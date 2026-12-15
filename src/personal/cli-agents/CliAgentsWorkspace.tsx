@@ -8,11 +8,13 @@ import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
 import { isCliKey, type CliAnswerDecision, type CliDeviceView, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { desktop } from "../api";
+import { api, desktop } from "../api";
+import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
-import { CliApiError, answerRequest, cliErrorText, hideSession, hideSessions } from "./api";
+import { CliApiError, answerRequest, cliErrorText, hideSession, hideSessions, markSeen } from "./api";
+import type { CliAttentionView } from "./attention";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -95,6 +97,7 @@ export interface CliAgentsWorkspaceProps {
   onOpenStatsDate?(date: string): void;
   /** the user's assistants, for "交给助手" */
   bots?: readonly CliBotChoice[];
+  onOpenBot?(botId: string): void;
   /** after a fork: open the assistant's new topic */
   onOpenTopic?(botId: string, conversationId: string): void;
   /** Timeline view is temporarily visible only to admin accounts. */
@@ -116,10 +119,31 @@ function SideDraftComposer(props: ComposerProps) {
   </section>;
 }
 
+function useSeen(view: CliAttentionView | undefined) {
+  const seen = useRef(new Set<string>());
+  const key = view?.key, since = view?.since, phase = view?.phase;
+  useEffect(() => {
+    if (!key || since === undefined || (phase !== "done" && phase !== "error")) return;
+    const result = JSON.stringify([key, since]);
+    const read = () => {
+      if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;
+      seen.current.add(result);
+      void markSeen({ key }).catch(() => { seen.current.delete(result); });
+    };
+    read();
+    window.addEventListener("focus", read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      window.removeEventListener("focus", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [key, since, phase]);
+}
+
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
-function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
   const handleSkinChange = useCallback((next: NexAgentSkinId) => {
@@ -134,8 +158,22 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams,
+  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
     pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
+  const attention = review ? undefined : snapshot;
+  const [reassign, setReassign] = useState<{ key: CliSessionKey; bot: CliBotChoice } | null>(null);
+  const saveOwner = async (key: CliSessionKey, bot?: CliBotChoice) => {
+    setReassign(null);
+    setActionError("");
+    try {
+      if (bot) await api("bots/sessions/link", { botId: bot.id, key });
+      else await api("bots/sessions/unlink", { key });
+    } catch (cause) { setActionError(cliErrorText(cause)); }
+  };
+  const changeOwner = (key: CliSessionKey, bot?: CliBotChoice) => {
+    if (bot && attention?.byKey.get(key)?.dispatch) setReassign({ key, bot });
+    else void saveOwner(key, bot);
+  };
   /** What SessionList reads: display title, tree parent and the mutation handles. */
   const listMeta = useMemo(() => {
     const byId = new Map(tree.map((row) => [row.id, row]));
@@ -224,6 +262,27 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     if (key) setMobileView("pane");
     onExitSettings?.();
   }, [onExitSettings]);
+  const visibleOrder = useRef<CliSessionKey[]>([]);
+  const slotted = typeof sidebar === "function" && sidebarList;
+  const listMounted = slotted ? !collapsed : !settingsView;
+  useEffect(() => {
+    if (!active || !listMounted) return;
+    const mac = /Mac/i.test(navigator.platform || navigator.userAgent);
+    const switchSession = (event: KeyboardEvent) => {
+      const modifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || !modifier || !event.altKey ||
+        event.shiftKey || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+      const keys = visibleOrder.current;
+      if (!keys.length || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      const index = selectedKey ? keys.indexOf(selectedKey) : -1;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const next = index < 0 ? (step === 1 ? 0 : keys.length - 1) : (index + step + keys.length) % keys.length;
+      event.preventDefault();
+      select(keys[next]);
+    };
+    window.addEventListener("keydown", switchSession);
+    return () => window.removeEventListener("keydown", switchSession);
+  }, [active, listMounted, select, selectedKey]);
   // An Agent's inspector opens one of its sessions here.
   useEffect(() => {
     const pick = (event: Event) => {
@@ -434,6 +493,9 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   // list, the list's search or archive, and last the app goes to the background.
   const listBack = useRef<(() => boolean) | null>(null) as BackStep, paneBack = useRef<(() => boolean) | null>(null) as BackStep;
   const showingSettings = Boolean(settingsView);
+  const paneAttention = paneSession ? attention?.byKey.get(paneSession.key) : undefined;
+  const paneVisible = active && !showingSettings && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected));
+  useSeen(paneVisible ? paneAttention : undefined);
   useEffect(() => {
     if (!active || desktop?.platform !== "android") return;
     // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture;
@@ -459,6 +521,11 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
       <SessionList
         back={listBack}
         groups={groups}
+        attention={attention}
+        bots={bots}
+        onChangeOwner={changeOwner}
+        onReadAll={() => { void markSeen({ all: true }).catch(() => undefined); }}
+        onVisibleOrder={keys => { visibleOrder.current = keys; }}
         emptyMessage={reading ?? (!groups.length && !error ? "还没有电脑接入" : undefined)}
         selectedKey={showingSettings ? null : selectedKey}
         timeline={review || !canViewTimeline ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
@@ -489,7 +556,6 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
       />
   );
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
-  const slotted = typeof sidebar === "function" && sidebarList;
   const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
   const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
   return (
@@ -539,6 +605,11 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                 <SessionPane
                   key={logicalPaneKey(paneSession.key)}
                   session={paneSession}
+                  attention={paneAttention}
+                  bots={bots}
+                  onOpenBot={onOpenBot}
+                  onChangeOwner={changeOwner}
+                  reportDraft={!!attention && status === "open"}
                   device={selectedDevice}
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   onTerminalOpen={sideChats.openTerminal}
@@ -666,6 +737,9 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
           onForked={(botId, conversationId) => { setForking(null); onOpenTopic(botId, conversationId); }}
         />
       ) : null}
+      {reassign && <ConfirmDialog open title="改由…负责"
+        description={`当前派活会被取消，改由 ${reassign.bot.name} 负责？`}
+        onClose={() => setReassign(null)} onConfirm={() => saveOwner(reassign.key, reassign.bot)}/>}
       {overlay}
     </div>
   );

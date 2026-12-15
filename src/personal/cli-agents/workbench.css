@@ -154,7 +154,8 @@
 .na-stage .cli-app .na-editing-name input{flex:1;min-width:0;width:0;border:1px solid var(--na-accent);border-radius:5px;padding:2px 4px;font:inherit;color:var(--na-ink);background:var(--na-paper);outline:none}
 /* the app-wide `button` rule centres its content: rows start at the left edge whatever the title length */
 .na-stage .cli-app .cli-row .cli-row-main{flex:1;display:flex;align-items:center;justify-content:flex-start;gap:6px;padding:4px 0;min-width:0;text-align:left}
-.na-stage .cli-app .cli-row-title{font-size:13px;min-width:0}
+/* The components layer resets the title minimum and context cap after this legacy sheet. */
+.na-stage .cli-app .cli-row-title{font-size:13px;flex:1 1 4em;min-width:4em!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .na-twist,.na-more{width:16px;min-width:16px;height:24px;display:inline-grid;place-items:center;padding:0!important;border:0;background:transparent;color:var(--na-muted)}
 .na-stage .cli-app .na-more{width:22px;min-width:22px;height:26px}.na-more{opacity:0}.cli-row:hover .na-more,.cli-row:focus-within .na-more,.cli-row.is-selected .na-more{opacity:1}
 .na-harness-samples{margin:10px 4px 0;padding-top:8px;border-top:1px solid var(--na-line)}
@@ -421,7 +422,14 @@
 .na-section-head{display:flex;align-items:center;justify-content:space-between;padding:4px 8px 3px;color:var(--na-muted);font-size:11px;font-weight:650;letter-spacing:.03em}
 .na-section-head small{font-weight:500}
 .na-stage .cli-app .na-active .cli-row{padding-left:4px}
-.na-row-context{max-width:42%;margin-inline-start:auto;overflow:hidden;color:var(--na-muted);font-size:11px;text-overflow:ellipsis;white-space:nowrap}
+.na-row-context{flex-shrink:1;min-width:0;max-width:35%!important;margin-inline-start:auto;overflow:hidden;color:var(--na-muted);font-size:11px;text-overflow:ellipsis;white-space:nowrap}
+.na-stage .cli-app .cli-row-main .na-worker-role{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.na-stage .cli-app .cli-row .cli-row-main:has(.na-owner-avatar){container:owned-session / inline-size;gap:4px}
+/* On narrow rails the title, avatar and status take priority over repeating the project name. */
+@container owned-session (max-width:190px){
+  .na-row-context:has(+ .cli-waiting-tag),.na-worker-role:has(~ .cli-waiting-tag){display:none}
+  .na-stage .cli-app .cli-row-main .cli-waiting-tag{display:block;max-width:42%;overflow:hidden;text-overflow:ellipsis;line-height:20px}
+}
 .na-stage .cli-app .cli-waiting-tag{flex:none;margin-inline-start:auto}
 .na-stage .cli-app .na-row-context + .cli-waiting-tag{margin-inline-start:0}
 .na-sr{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -445,8 +453,35 @@
 .na-stage .cli-app button.na-section-head{width:100%;gap:5px;justify-content:flex-start;min-height:26px;border:0;border-radius:6px;background:transparent;cursor:pointer;text-align:left}
 .na-stage .cli-app button.na-section-head:hover{background:var(--na-hover);color:var(--na-ink)}
 .na-stage .cli-app button.na-section-head small{margin-left:auto}
-.na-stage .cli-app .na-active:has(> button[aria-expanded="false"]){padding-bottom:4px}
+.na-stage .cli-app .na-active:has(.na-section-head[aria-expanded="false"]){padding-bottom:4px}
 .na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#2f9e5f}.na-dot[data-tone="waiting"]{background:#d68a12}
+.na-attention-heading{display:flex;align-items:center;min-width:0}
+.na-attention-heading .na-section-head{min-width:0;flex:1}
+.na-stage .cli-app .na-read-all{flex:none;font-size:12px;color:var(--na-muted);padding:4px 8px}
+.na-dot[data-tone="done"]{flex:none;background:#2f6fdb}
+.cli-app[data-dark="1"] .na-dot[data-tone="done"]{background:#6b9cff}
+.cli-app .cli-chip[data-tone="muted"]{color:var(--na-muted);background:var(--na-inset)}
+/* Work a Bot is carrying stays neutral: colour is kept for what needs the user. */
+.cli-app .cli-chip[data-tone="bot"]{color:var(--na-ink);background:var(--na-inset)}
+.na-owner-avatar{display:inline-grid;place-items:center;flex:none;width:16px;height:16px;border-radius:50%;background:var(--na-soft);color:var(--na-ink);font-size:11px;line-height:1}
+.na-owner{flex:none;min-width:0;max-height:40%;overflow:auto;padding:6px 16px;min-height:36px;font-size:13px;color:var(--na-muted);border-bottom:1px solid var(--na-line)}
+.na-owner-bar,.na-owner-question{display:flex;align-items:center;gap:6px;min-width:0}
+.na-owner-bar{flex-wrap:wrap;min-height:23px}
+.na-owner-name,.na-owner-task,.na-owner-choice>span:last-child{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.na-owner-name{max-width:45%;color:var(--na-ink)}
+.na-owner-task{flex:1 1 6em}
+.na-stage .cli-app .na-owner-bar>.cli-waiting-tag{margin-inline-start:0}
+.na-owner-bar>button,.na-owner-question>button{min-height:22px;padding:0;border:0;background:transparent;font:inherit;color:var(--na-accent);cursor:pointer}
+.na-owner-bar>button.na-owner-name{display:block;text-align:left;color:var(--na-ink)}
+.na-owner-bar>button.na-owner-more{margin-inline-start:auto;flex:none;width:22px;color:var(--na-muted)}
+.na-owner-bar>button:hover,.na-owner-question>button:hover,.na-stage .cli-app .na-read-all:hover{color:var(--na-ink);background:var(--na-hover)}
+.na-owner ul{margin:6px 0 0;padding-inline-start:22px;list-style:disc;overflow-wrap:anywhere}
+.na-owner-question{margin-top:6px;color:var(--na-ink)}
+.na-owner-question span{flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap}
+.na-owner-question button{flex:none}
+.na-menu.na-owner-menu{inset:auto;margin:0;overflow:auto}
+.na-menu .na-owner-choice{min-width:0}
+.na-menu .na-owner-choice .agent-glyph{flex:none}
 .na-stage .cli-app button.na-section-head{padding:4px 8px 3px;color:var(--na-muted);font-size:11px;font-weight:650;letter-spacing:.03em;line-height:1.4}
 .na-stage .cli-app button.na-section-head svg{flex:none}
 /* context ring: how much of the window the last request used */

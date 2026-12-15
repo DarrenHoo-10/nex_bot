@@ -2,9 +2,11 @@ import { DictationButton } from "../dictation/DictationButton";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight, GitBranch } from "lucide-react";
-import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { MAX_SEND_TEXT, cliModelDisplayLabel, cliPermissionLabel, isCliKey, utf8ByteLength, type CliContextUsage, type CliPermissionMode, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { CLI_VIDEO_MAX_BYTES } from "../../../shared/cli-images";
-import { cliErrorText, fetchSkills, uploadAttachment, type SendResult } from "./api";
+import { cliErrorText, fetchSkills, reportDraft, uploadAttachment, type SendResult } from "./api";
+import { isLaunchKey } from "./launch-key";
+import type { CliStream } from "./stream";
 import { desktop } from "../api";
 import { mediaFilesFromClipboard } from "../transcript-session";
 import {attachmentPreview,attachmentReferences,getExtras,isPickedImage,isPickedMedia,isPickedVideo,saveExtras,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type ComposerExtras} from "./composer-additions";
@@ -21,6 +23,39 @@ import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelem
 import type { ComposerTelemetryData } from "./composer-telemetry";
 
 const drafts = new Map<string, { text: string }>();
+
+const DRAFT_RENEW_MS = 10_000;
+// Switching away and back remounts the composer. Keep the throttle per
+// workspace stream and session, including across short empty drafts.
+const nextDraftReport = new WeakMap<CliStream, Map<CliSessionKey, number>>();
+function useDraftPresence(stream: CliStream | undefined, key: CliSessionKey, nonempty: boolean) {
+  useLayoutEffect(() => {
+    if (!stream?.isOpen || !nonempty || !isCliKey(key) || isLaunchKey(key)) return;
+    const next = nextDraftReport.get(stream) ?? new Map<CliSessionKey, number>();
+    nextDraftReport.set(stream, next);
+    const now = Date.now();
+    for (const [id, at] of next) if (at <= now) next.delete(id);
+    let timer: ReturnType<typeof setTimeout>;
+    let reported = false;
+    const renew = () => {
+      if (!stream.isOpen) return;
+      const delay = (next.get(key) ?? 0) - Date.now();
+      if (delay > 0) {
+        timer = setTimeout(renew, delay);
+        return;
+      }
+      reported = true;
+      next.set(key, Date.now() + DRAFT_RENEW_MS);
+      void reportDraft(key, true).catch(() => undefined);
+      timer = setTimeout(renew, DRAFT_RENEW_MS);
+    };
+    renew();
+    return () => {
+      clearTimeout(timer);
+      if (reported && stream.isOpen) void reportDraft(key, false).catch(() => undefined);
+    };
+  }, [stream, key, nonempty]);
+}
 
 // A send can finish while the popup is collapsed or looking at a different chat.
 // Keep its outcome in this renderer until its own composer can consume it.
@@ -77,6 +112,8 @@ export interface ComposerStarter {
 export const ATTACH_MAX = 8 * 1024 * 1024;
 
 export interface ComposerProps {
+  /** Supplied only by the connected main session pane. */
+  draftStream?: CliStream;
   draft?: SideDraftOptions;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
   /** a new session: same box, sending starts it */
@@ -113,7 +150,7 @@ export interface ComposerProps {
   celebrateNonce?: number;
 }
 
-export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -202,6 +239,9 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
     changeExtra({...current,files:[...current.files,...files.map(file=>({id:crypto.randomUUID(),file}))]});
   }
   const [text, setText] = useState(() => drafts.get(key)?.text ?? "");
+  // On a key promotion the textarea state may still belong to the old key
+  // until its restore effect runs. Consult the same per-key draft as restore.
+  useDraftPresence(draftStream, session.key, !!drafts.get(key)?.text);
   const floating = !!onFloatSent;
   const [sending,setSending]=useState(() => floating && floatPending.has(key));
   const [failedDraft, setFailedDraft] = useState<FloatFailure>();

@@ -5,7 +5,16 @@
 // A cli.send with a title opens a dispatch. When the session ends a turn after that send, the session's last reply
 // is recorded and the Agent that dispatched it is woken in the conversation it dispatched from, to review the result
 // with cli.review. Only the rules for Agents live here: what the user does in the Agent area is never restricted.
-import { CLI_LIMITS, isAbsoluteCwd, parseCliKey, type CliItem, type CliSessionView } from "../../../shared/cli-agents.ts";
+import {
+  CLI_LIMITS,
+  isAbsoluteCwd,
+  parseCliKey,
+  type CliAttentionDispatch,
+  type CliAttentionDispatchStatus,
+  type CliAttentionOwner,
+  type CliItem,
+  type CliSessionView,
+} from "../../../shared/cli-agents.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { IdentityError } from "../identity-provider.ts";
 import { CliOpError, type CliAgentHub, type CliTurnEvent } from "./hub.ts";
@@ -361,6 +370,60 @@ export class BotLinks {
   ownerOf(key: string): SessionOwner | null {
     const session = this.hub.session(key);
     return this.snapshot().owner(key, session?.deviceId ?? parseCliKey(key)?.deviceId, session?.cwd);
+  }
+
+  /** Whether the session currently has a running dispatch (read-only). */
+  hasRunningDispatch(key: string): boolean {
+    return Boolean(this.store.get(
+      "SELECT 1 FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND d.session_key=? AND d.status='running' LIMIT 1",
+      this.store.workspace, this.store.owner, key,
+    ));
+  }
+
+  /** One-shot read-only snapshot of every session's owner and latest active dispatch (running/reviewing/needs_user). */
+  attentionData(sessions: readonly CliSessionView[]): {
+    owners: Map<string, CliAttentionOwner>;
+    dispatches: Map<string, CliAttentionDispatch>;
+  } {
+    const snap = this.snapshot();
+    const names = new Map(
+      this.store
+        .all("SELECT id,name FROM bots WHERE workspace_id=? AND owner_user_id=?", this.store.workspace, this.store.owner)
+        .map((row) => [String(row.id), String(row.name)]),
+    );
+    const owners = new Map<string, CliAttentionOwner>();
+    for (const session of sessions) {
+      const owner = snap.owner(session.key, session.deviceId, session.cwd);
+      if (owner) {
+        owners.set(session.key, {
+          botId: owner.botId,
+          name: names.get(owner.botId) ?? "",
+          origin: owner.origin,
+        });
+      }
+    }
+    const dispatches = new Map<string, CliAttentionDispatch>();
+    const rows = this.store.all(
+      `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.done_when_json
+       FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
+       WHERE b.workspace_id=? AND b.owner_user_id=? AND d.status IN ${ACTIVE}
+       ORDER BY d.created_at ASC, d.rowid ASC`,
+      this.store.workspace, this.store.owner,
+    );
+    for (const row of rows) {
+      const key = String(row.session_key);
+      const question = typeof row.question === "string" && row.question.length > 0 ? row.question : undefined;
+      dispatches.set(key, {
+        id: String(row.id),
+        botId: String(row.bot_id),
+        title: String(row.title),
+        status: row.status as CliAttentionDispatchStatus,
+        reworkCount: Number(row.rework_count ?? 0),
+        ...(question !== undefined ? { question } : {}),
+        doneWhen: doneWhen(row),
+      });
+    }
+    return { owners, dispatches };
   }
 
   /** Links a session to an Agent. Moving it away from another Agent cancels that Agent's open dispatch on it. */

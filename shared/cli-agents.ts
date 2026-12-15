@@ -662,6 +662,53 @@ export function cliQuestionToSteer(requests: readonly CliRequestView[]): string 
 export type CliAnswerDecision = "allow" | "deny";
 
 // ---------------------------------------------------------------------------
+// Session attention (Agent area phase 2)
+
+/** What the Agent area shows about a session beyond its own state. */
+export type CliAttentionPhase = "error" | "needs_you" | "decide" | "done" | "working" | "dispatched" | "reviewing" | "idle";
+export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
+  "error",
+  "needs_you",
+  "decide",
+  "done",
+  "working",
+  "dispatched",
+  "reviewing",
+  "idle",
+];
+export type CliAttentionDispatchStatus = "running" | "reviewing" | "needs_user";
+export const CLI_ATTENTION_DISPATCH_STATUSES: readonly CliAttentionDispatchStatus[] = ["running", "reviewing", "needs_user"];
+export const CLI_ATTENTION_OWNER_ORIGINS = ["started", "linked", "assigned", "project"] as const;
+export interface CliAttentionDispatch {
+  id: string;
+  botId: string;
+  title: string;
+  status: CliAttentionDispatchStatus;
+  reworkCount: number;
+  question?: string;
+  doneWhen: string[];
+}
+export interface CliAttentionOwner {
+  botId: string;
+  name: string;
+  origin: "started" | "linked" | "assigned" | "project";
+}
+export interface CliAttentionView {
+  key: CliSessionKey;
+  phase: CliAttentionPhase;
+  /** smaller first: error 0, needs_you 10, decide 11, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
+  rank: number;
+  /** counted in the Agent badge: error, needs_you, decide */
+  counted: boolean;
+  /** Core epoch ms when the session entered this phase */
+  since: number;
+  owner?: CliAttentionOwner;
+  dispatch?: CliAttentionDispatch;
+  /** the last turn's error text, only with phase "error" */
+  error?: string;
+}
+
+// ---------------------------------------------------------------------------
 // Errors (plan 4.6)
 
 export type CliErrorCode =
@@ -1462,6 +1509,7 @@ export type ServerMessage =
   | { type: "cli.team"; runs?: CliTeamRunView[]; run?: CliTeamRunView }
   /** session-scoped live throughput / TTFT update (sent only to subscribers of `key`) */
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
+  | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
   | { type: "pong" };
 
 // ---------------------------------------------------------------------------
@@ -2024,6 +2072,45 @@ function requestView(value: unknown): CliRequestView {
 
 export function parseCliRequestView(value: unknown): CliRequestView | null {
   return guard(() => requestView(value));
+}
+
+function attentionOwner(value: unknown): CliAttentionOwner {
+  const o = rec(value);
+  return {
+    botId: str(o.botId, 128, 1),
+    name: str(o.name, 200),
+    origin: oneOf(o.origin, CLI_ATTENTION_OWNER_ORIGINS),
+  };
+}
+
+function attentionDispatch(value: unknown): CliAttentionDispatch {
+  const o = rec(value);
+  return pick({
+    id: str(o.id, 128, 1),
+    botId: str(o.botId, 128, 1),
+    title: str(o.title, CLI_LIMITS.title),
+    status: oneOf(o.status, CLI_ATTENTION_DISPATCH_STATUSES),
+    reworkCount: int(o.reworkCount, 0, 100),
+    question: optStr(o, "question", CLI_LIMITS.requestQuestion),
+    doneWhen: arr(o.doneWhen, 20).map((entry) => str(entry, 500)),
+  });
+}
+
+function attentionView(value: unknown): CliAttentionView {
+  const o = rec(value);
+  const phase = oneOf(o.phase, CLI_ATTENTION_PHASES);
+  const error = optStr(o, "error", CLI_LIMITS.turnError);
+  if (error !== undefined && phase !== "error") fail();
+  return pick({
+    key: key(o.key),
+    phase,
+    rank: int(o.rank, 0, 1000),
+    counted: bool(o.counted),
+    since: int(o.since, 0, COUNTER_MAX),
+    owner: present(o, "owner") ? attentionOwner(o.owner) : undefined,
+    dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
+    error,
+  });
 }
 
 /** `model` and `effort` of a start or continue; an effort the engine does not
@@ -2836,6 +2923,13 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
         }
         fail();
       }
+      case "attention":
+        return {
+          type: "attention",
+          sessions: arr(o.sessions, CLI_LIMITS.listSessions).map(attentionView),
+          needsYou: int(o.needsYou, 0, 1_000_000),
+          unread: int(o.unread, 0, 1_000_000),
+        };
       case "pong":
         return { type: "pong" };
       default:

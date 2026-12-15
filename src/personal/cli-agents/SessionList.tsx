@@ -1,5 +1,5 @@
 import { userErrorText } from "../../lib/http-errors";
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt } from "lucide-react";
 import { SkinPicker } from "./SkinPicker";
@@ -12,6 +12,9 @@ import { copyText } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
 import { useReview } from "./WorkbenchReview";
 import type { BackStep } from "../android-back";
+import type { AttentionSnapshot } from "./attention";
+import { AttentionStatus, focusMenuItem, OwnerAvatar, OwnerMenuItems, ResultDot, type OwnerActions } from "./SessionOwner";
+import { isLaunchKey } from "./launch-key";
 
 /** One logical-session row as the list sees it, from the review fixture or from Core. */
 export interface WorkbenchMeta {
@@ -35,8 +38,11 @@ export interface WorkbenchActions {
   remove(session: CliSessionView, row: WorkbenchMeta | undefined): Promise<void>;
 }
 
-export interface SessionListProps {
+export interface SessionListProps extends OwnerActions {
   groups: readonly DeviceGroup[];
+  attention?: AttentionSnapshot;
+  onReadAll?(): void;
+  onVisibleOrder?(keys: CliSessionKey[]): void;
   /** Directory feedback belongs below the navigation and search controls. */
   emptyMessage?: string;
   selectedKey: CliSessionKey | null;
@@ -91,7 +97,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
+export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,bots,onChangeOwner,onReadAll,onVisibleOrder}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -322,8 +328,21 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,wo
       </> : null}
     </>;
   }
+  // row() is called in display order, after every filter and disclosure. Only
+  // publish committed renders, with a pinned session taking its first position.
+  const visibleKeys = new Set<CliSessionKey>();
+  const previousOrder = useRef<CliSessionKey[] | null>(null);
+  useLayoutEffect(() => {
+    if (!onVisibleOrder) return;
+    const order = [...visibleKeys];
+    if (previousOrder.current && sameList(previousOrder.current, order)) return;
+    previousOrder.current = order;
+    onVisibleOrder(order);
+  });
   /** One session row, and under it the conversation line a content search matched. */
   function row(s:CliSessionView,has:boolean,context?:string,options?:{historyStyle?:boolean;activeSection?:boolean;teamSummary?:{working:number;paused:boolean}}):ReactNode {
+      visibleKeys.add(s.key);
+      const view=attention?.byKey.get(s.key);
       const asked=pending?.get(s.key)||0;
       const binding=workerBinding(s.key);
       const shown=askedSession(s,asked);
@@ -359,11 +378,13 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,wo
             {/* the dot on the CLI's mark is the state: green breathing while it runs, amber while it waits for you */}
             <span className={"na-engine "+s.engine} data-tone={tone} title={AGENT_LABEL[s.engine]+(status?" · "+status:"")}><HarnessMark agentId={s.engine} size="sm"/></span>
             <span className="cli-row-title">{label(s)}</span>
+            {view?.owner && <OwnerAvatar owner={view.owner} bots={bots}/>}
             {binding?.worker.role && !options?.activeSection && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
             {status&&tone!=="waiting"&&!(binding&&(tone==="reported"||tone==="failed"))?<span className="na-sr cli-chip" data-tone={tone}>{status}</span>:null}
             {context?<small className="na-row-context">{context}</small>:null}
             {options?.teamSummary?.working ? <span className="cli-chip cli-waiting-tag" data-tone="team">{options.teamSummary.working} 个工人工作中</span>
               : options?.teamSummary?.paused ? <span className="cli-chip cli-waiting-tag" data-tone="paused">协作已暂停</span>
+              : view && view.phase !== "idle" ? <AttentionStatus view={view} asked={asked}/>
               : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked>1?`等你处理 ${asked}`:"等你处理"}</span>
               : binding && tone==="failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
               : null}
@@ -393,8 +414,13 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,wo
     s.deviceId!==forking.parent.deviceId || s.engine!==forking.parent.engine || s.cwd!==forking.parent.cwd ||
     (forking.key ? s.key!==forking.key || forkReady : !!meta(s.key)?.parent && meta(s.key)?.parent!==forking.parent.key);
   const isFailedWorker=(s:CliSessionView)=>{const binding=workerBinding(s.key);return !!binding && !isWorkerVisible(binding.worker);};
-  const eligible=(agents:DeviceGroup["agents"])=>agents.flatMap(a=>a.sessions).filter(visibleDuringFork).filter(s=>!meta(s.key)?.deleted && meta(s.key)?.kind!=="side" && !s.sideOf && !isFailedWorker(s));
-  const listed=(agents:DeviceGroup["agents"])=>eligible(agents).filter(s=>isArchived(s)===archived);
+  const needsAttention = (s: CliSessionView) => (attention?.byKey.get(s.key)?.phase ?? "idle") !== "idle";
+  // Failed collaborators stay out of the project tree. A non-idle snapshot
+  // can still surface one in the attention section until the user sees it.
+  const eligible=(agents:DeviceGroup["agents"],includeAttention=false)=>agents.flatMap(a=>a.sessions).filter(visibleDuringFork)
+    .filter(s=>!meta(s.key)?.deleted && meta(s.key)?.kind!=="side" && !s.sideOf &&
+      (!isFailedWorker(s) || (includeAttention && needsAttention(s))));
+  const listed=(agents:DeviceGroup["agents"],includeAttention=false)=>eligible(agents,includeAttention).filter(s=>isArchived(s)===archived);
   /** Group sessions into projects with the same merge rules (same-name folders merge) everywhere. */
   const groupProjects=(rows:readonly CliSessionView[])=>{
     const byKey=new Map(rows.map(s=>[s.key,s]));
@@ -420,7 +446,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,wo
     const mine=matched.flatMap(project=>project.rows).filter(session=>isArchived(session)!==hidden);
     if(mine.length&&onHideProjectSessions)void onHideProjectSessions(device,mine,hidden).catch(cause=>setError(userErrorText(cause)));
   }
-  const allListedSessions=groups.flatMap(({agents})=>listed(agents));
+  const showActive = !byTime && !archived && !query;
+  const allListedSessions=groups.flatMap(({agents})=>listed(agents,showActive));
   const sessionsByKey=new Map(allListedSessions.map(s=>[s.key,s]));
   /** new projects to remember in front, per computer, once this render is on screen */
   const remembered:ProjectOrder={};
@@ -431,7 +458,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,wo
   const flat=byTime?allListedSessions.filter(s=>found(s,{label:"",root:""})).sort((a,b)=>b.lastActivityAt-a.lastActivityAt):[];
   /** running or waiting sessions on every computer, pinned above the projects.
    * Normally working collaboration workers fold into their lead row; waiting workers stay pinned. */
-  const active=byTime||archived||query?[]:allListedSessions.filter(s=>{
+  const active=!showActive?[]:allListedSessions.filter(s=>{
+    if(needsAttention(s))return true;
     const asked=pending?.get(s.key)||0;
     const shown=askedSession(s,asked);
     const binding=workerBinding(s.key);
@@ -443,9 +471,35 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,wo
     if(!activeRun || !isRunLive(activeRun.status))return false;
     const counts=activeWorkingWorkers(activeRun,sessionsByKey,pending);
     return counts.working>0 || activeRun.status==="paused";
-  }).sort((a,b)=>b.lastActivityAt-a.lastActivityAt);
+  }).sort((a,b)=>{
+    if(!attention)return b.lastActivityAt-a.lastActivityAt;
+    const left=attention.byKey.get(a.key),right=attention.byKey.get(b.key);
+    return (left?.rank ?? 30)-(right?.rank ?? 30) || (right?.since ?? b.lastActivityAt)-(left?.since ?? a.lastActivityAt);
+  });
+  const pinned = useRef<{ key: CliSessionKey; index: number } | null>(null);
+  const selectedIndex = attention && selectedKey ? active.findIndex(s => s.key === selectedKey) : -1;
+  const anchor = pinned.current;
+  if (selectedIndex >= 0 && anchor && anchor.key === selectedKey && anchor.index !== selectedIndex) {
+    const [current] = active.splice(selectedIndex, 1);
+    active.splice(Math.min(anchor.index, active.length), 0, current);
+  }
+  useLayoutEffect(() => {
+    if (!attention || pinned.current?.key !== selectedKey) pinned.current = null;
+    if (!pinned.current && selectedKey && selectedIndex >= 0) pinned.current = { key: selectedKey, index: selectedIndex };
+  }, [attention, selectedKey, selectedIndex]);
+  const sectionTitle = attention ? "需要关注" : "进行中";
+  const waitingDot = activeFolded && active.some(s => attention ? attention.byKey.get(s.key)?.counted
+    : askedSession(s,pending?.get(s.key)||0).state==="waiting" || workerBinding(s.key)?.worker.status==="waiting");
+  const doneDot = activeFolded && attention && active.some(s => attention.byKey.get(s.key)?.phase === "done");
+  const heading = <button type="button" className="na-section-head" aria-expanded={!activeFolded} onClick={toggleActive}
+    title={(activeFolded ? "展开" : "收起") + sectionTitle}>
+    {activeFolded?<ChevronRight size={13}/>:<ChevronDown size={13}/>}<span>{sectionTitle}</span>
+    {waitingDot ? <i className="na-dot" data-tone="waiting" aria-label="有会话等你处理"/> : doneDot ? <ResultDot/> : null}
+    <small>{activeFolded && attention?.needsYou ? attention.needsYou : active.length}</small>
+  </button>;
   // one computer that is online needs no computer row: its projects are the list
   const single=groups.length===1&&groups[0].device.online;
+  const menuTop = menu ? Math.max(5, Math.min(menu.y, innerHeight - 265)) : 0;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">
     {!archived&&onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:null}
     {timeline && <button type="button" className="na-timeline-entry" aria-pressed={timeline.selected} onClick={timeline.open}>
@@ -461,13 +515,10 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,wo
       </span>
     </div>
     {searchOpen&&<label className="na-search"><Search size={15}/><input ref={searchRef} aria-label="搜索会话" value={filter} placeholder="搜索会话标题或内容" onChange={e=>setFilter(e.target.value)} onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();closeSearch()}}}/>{filter?<button type="button" className="na-search-clear" aria-label="清除搜索" onClick={()=>{setFilter("");searchRef.current?.focus()}}><X size={13}/></button>:null}</label>}
-    {active.length?<section className="na-active" aria-label="进行中">
-      <button type="button" className="na-section-head" aria-expanded={!activeFolded} onClick={toggleActive} title={activeFolded?"展开进行中":"收起进行中"}>
-        {activeFolded?<ChevronRight size={13}/>:<ChevronDown size={13}/>}<span>进行中</span>
-        {/* folded, the heading still says what is moving */}
-        {activeFolded&&active.some(s=>askedSession(s,pending?.get(s.key)||0).state==="waiting" || workerBinding(s.key)?.worker.status==="waiting")?<i className="na-dot" data-tone="waiting" aria-label="有会话等你处理"/>:null}
-        <small>{active.length}</small>
-      </button>
+    {active.length?<section className="na-active" aria-label={sectionTitle}>
+      {attention && attention.unread > 0 && onReadAll ? <div className="na-attention-heading">
+        {heading}<button type="button" className="text-button na-read-all" onClick={onReadAll}>全部已读</button>
+      </div> : heading}
       {activeFolded?null:active.map(s=>{
         const binding=workerBinding(s.key);
         const leadSession=binding?sessionsByKey.get(binding.run.leadKey):undefined;
@@ -533,13 +584,14 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,wo
       <ul>{Object.entries(HARNESS_SAMPLES).map(([id,label])=><li key={id}><HarnessMark agentId={id} size="sm"/><span>{label}</span></li>)}</ul>
     </details>}
     {review||wbActions?<button className="text-button na-archive-toggle" onClick={()=>setArchived(!archived)}><Archive size={14}/>{archived?"返回会话目录":"已归档"}</button>:null}
-    {menu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="会话操作" onKeyDown={e=>{
-      const buttons=Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
-      const index=buttons.indexOf(document.activeElement as HTMLButtonElement);
-      if(!buttons.length || !["ArrowDown","ArrowUp","Home","End"].includes(e.key))return;
-      e.preventDefault();const next=e.key==="Home"?0:e.key==="End"?buttons.length-1:(index+(e.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length;buttons[next].focus();
-    }} onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))setMenu(null)}} style={{left:Math.max(5,Math.min(menu.x-140,innerWidth-198)),top:Math.max(5,Math.min(menu.y,innerHeight-265))}}>
+    {menu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="会话操作" onKeyDown={focusMenuItem}
+      onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))setMenu(null)}}
+      style={{left:Math.max(5,Math.min(menu.x-140,innerWidth-198)),top:menuTop,
+        maxHeight:attention ? Math.max(0, innerHeight-menuTop-5) : undefined, overflowY:attention ? "auto" : undefined}}>
       <small>{AGENT_LABEL[menu.row.engine]}</small>
+      {attention && onChangeOwner && !archived && !isLaunchKey(menu.row.key) && <OwnerMenuItems key={menu.row.key}
+        view={attention.byKey.get(menu.row.key)} sessionKey={menu.row.key} bots={bots} onChangeOwner={onChangeOwner}
+        close={() => { setMenu(null); trigger.current?.focus(); }}/>}
       {(review||wbActions)&&archived?(()=>{
         const dev=deviceOf(menu.row.deviceId);
         const legacyHiddenOnly=menu.row.hidden&&!menu.row.archived&&!ownRow(menu.row.key)?.archived;

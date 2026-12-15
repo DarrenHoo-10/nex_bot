@@ -1882,7 +1882,7 @@ export function AgentDesktop() {
   };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
   const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
-  const agentWaiting = state.cliAgents?.waiting ?? 0;
+  const agentWaiting = state.cliAgents?.needsYou ?? state.cliAgents?.waiting ?? 0;
   const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
     ? "me"
     : showingAgentWorkspace
@@ -1938,6 +1938,7 @@ export function AgentDesktop() {
     sidebar={renderSidebar} sidebarList={wide} directoryFooter={bottomTabs} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
+    onOpenBot={(id) => { mainAgentOpened.current = true; navigate("agent"); select(id); }}
     onOpenTopic={openForkedTopic} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null

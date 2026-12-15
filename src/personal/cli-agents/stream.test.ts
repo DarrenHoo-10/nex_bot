@@ -58,6 +58,17 @@ describe("reconnectDelay", () => {
 });
 
 describe("connection", () => {
+  it("ignores unknown and malformed snapshots without interrupting the next attention update", () => {
+    stream.start();
+    stream.subscribeList();
+    last().open();
+    const valid = { type: "attention", sessions: [], needsYou: 0, unread: 0 };
+    for (const message of [{ type: "future" }, { ...valid, sessions: [null] }, valid]) {
+      last().receive(JSON.stringify(message));
+    }
+    expect(events.filter(event => event.type === "message")).toEqual([{ type: "message", message: valid }]);
+  });
+
   it("connects with binary frames as ArrayBuffer and reports the status", () => {
     stream.start();
     expect(last().binaryType).toBe("arraybuffer");

@@ -311,6 +311,8 @@ export class CliAgentHub {
   teamSnapshot: (() => CliTeamRunView[]) | null = null;
   /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
+  /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
+  onSendObserver: ((actor: string, key: CliSessionKey) => void) | null = null;
   private readonly coreAnswerHandlers = new Map<string, CoreAnswerHandler>();
   private teamCallHandler: TeamCallHandler | null = null;
   private secretCallHandler: SecretCallHandler | null = null;
@@ -397,6 +399,7 @@ export class CliAgentHub {
     this.secretCallHandler = null;
     this.todoCallHandler = null;
     this.secretRequestsProvider = null;
+    this.onSendObserver = null;
     this.teamSnapshot = null;
     return closing;
   }
@@ -1639,6 +1642,10 @@ export class CliAgentHub {
         this.release(pending);
         if (mutating) this.markOp(opId, "failed", "device_offline");
         reject(new CliOpError("device_offline"));
+        return;
+      }
+      if ((op === "send" || op === "steer") && sessionKey) {
+        try { this.onSendObserver?.(actor, asKey(sessionKey)); } catch { /* observer must not break op */ }
       }
     });
     return { opId, promise };

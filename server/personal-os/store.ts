@@ -27,6 +27,7 @@ import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { botLinkSchema } from "./cli-agents/bot-link-schema.ts";
+import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
@@ -925,6 +926,10 @@ CREATE TABLE personal_connector_deliveries (
     if (!this.get("SELECT version FROM schema_migrations WHERE version=96")) this.transaction(() => {
       this.db.exec(botLinkSchema);
       this.insert("schema_migrations", { version: 96, checksum: hash(botLinkSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=97")) this.transaction(() => {
+      this.db.exec(cliAttentionSchema);
+      this.insert("schema_migrations", { version: 97, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

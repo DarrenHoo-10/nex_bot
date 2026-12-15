@@ -26,9 +26,14 @@ import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
 import { TeamPanel } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
 import type { BackStep } from "../android-back";
+import type { CliAttentionView } from "./attention";
+import { SessionOwner, type OwnerActions } from "./SessionOwner";
 
-export interface SessionPaneProps {
+export interface SessionPaneProps extends OwnerActions {
   session: CliSessionView;
+  attention?: CliAttentionView;
+  onOpenBot?(botId: string): void;
+  reportDraft?: boolean;
   device?: CliDeviceView;
   stream: CliStream;
   /** a continued session gets a new key */
@@ -88,7 +93,7 @@ const queuePauseReasons: Record<string, string> = {
 };
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onChangeOwner, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -618,6 +623,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           <PanelRightOpen size={17}/>
         </button>}
       </header>}
+      {attention && (attention.owner || attention.dispatch) && <SessionOwner key={attention.dispatch?.id ?? session.key}
+        view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onChangeOwner={onChangeOwner}/>}
       {!compact && workerBinding ? (
         <div className="na-worker-banner" role="region" aria-label="协作工人信息">
           <button
@@ -745,6 +752,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       </div>}
       <Composer
         session={shown} inputRef={composerInput} notes={notes} onNotes={updateNotes}
+        draftStream={reportDraft ? stream : undefined}
         onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
         compactOutstanding={compactOutstanding}
         features={features} launch={launch} onLaunch={chooseLaunch}

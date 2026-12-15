@@ -6,6 +6,7 @@
 import { CLI_ERROR_TEXT, type CliItem } from "../../../shared/cli-agents.ts";
 import type { Row } from "../store.ts";
 import { hasDotSegment, normalizeCwd, type BotLinks } from "./bot-links.ts";
+import type { CliInputGuard } from "./attention.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
 import { isCliToolAction, validateCliToolArgs } from "./tool-args.ts";
 
@@ -64,7 +65,7 @@ function failure(error: unknown, mutating: boolean) {
 }
 
 /** The executor the runtime calls for an approved (or never dangerous) cli.* call. */
-export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: BotLinks) {
+export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: BotLinks, guard?: CliInputGuard) {
   return async (call: Row, args: Record<string, unknown>): Promise<unknown> => {
     const action = String(call.tool_name);
     if (!isCliToolAction(action)) throw new Error("能力尚未配置");
@@ -112,9 +113,12 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         return assigned;
       }
       const key = String(args.key);
+      // Wait out the user's typing before a dispatch is opened or moved: its base turn is read when it is written,
+      // so a turn the user finishes during the wait is never taken for the Bot's result.
       if (action === "cli.review") {
         if (!links) throw new Error("能力尚未配置");
         const verdict = String(args.verdict);
+        if (verdict === "rework") await guard?.wait(key);
         const reviewed = await links.review(call, args, (body) => hub.send(actor, key, body));
         store.audit("cli.review", "cli_session", key, { ...detail, verdict, ...(typeof args.text === "string" ? { length: args.text.length } : {}) });
         return reviewed;
@@ -122,6 +126,7 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
       if (action === "cli.send") {
         const body = String(args.text);
         links?.checkWrite(botId, key);
+        await guard?.wait(key);
         // length only: what the assistant typed into the session is never stored in the audit log
         store.audit("cli.send", "cli_session", key, { ...detail, length: body.length, ...(typeof args.title === "string" ? { dispatch: true } : {}) });
         if (links) return await links.send(call, key, args, () => hub.send(actor, key, body));

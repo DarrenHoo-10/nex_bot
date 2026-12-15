@@ -8,6 +8,7 @@ import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
 import { indexTeams, parseTeamCard, type CliTeamRunView } from "./team";
+import type { CliAttentionView } from "./attention";
 
 vi.mock("../AgentDesktop", () => ({
   RichText: ({ value }: { value: string }) => createElement("p", null, value),
@@ -110,6 +111,37 @@ function sampleRun(status: CliTeamRunView["status"] = "active"): CliTeamRunView 
 }
 
 describe("collaboration failed-worker hiding and concise briefings", () => {
+  it("keeps team summaries ahead of attention chips and publishes each visible order only once", async () => {
+    const lead = session({ deviceId: "d1", key: LEAD_KEY, nativeId: "lead-1", title: "主控", lastActivityAt: Date.now() });
+    const worker = session({ deviceId: "d1", key: OK_KEY, engine: "agy", nativeId: "worker-ok", title: "工人",
+      state: "running", lastActivityAt: Date.now() });
+    const onVisibleOrder = vi.fn();
+    const draw = async (paused: boolean, views: CliAttentionView[]) => {
+      const failed = session({ deviceId: "d1", key: FAIL_KEY, engine: "agy", nativeId: "worker-fail", title: "失败协作者" });
+      const rows = [lead, paused ? { ...worker, state: "idle" as const } : worker, failed];
+      await act(async () => root.render(createElement(SessionList, {
+        groups: groupSessions([device({ id: "d1" })], rows, true),
+        selectedKey: null,
+        teams: indexTeams([sampleRun(paused ? "paused" : "active")]),
+        attention: { byKey: new Map(views.map(view => [view.key, view])), needsYou: views.length, unread: 0 },
+        pending: paused ? undefined : new Map([[lead.key, 2]]),
+        onSelect: vi.fn(), onVisibleOrder, onNew: vi.fn(), reloadSessions: async () => {},
+      })));
+    };
+    const waiting: CliAttentionView = { key: lead.key, phase: "needs_you", counted: true, rank: 10, since: 200 };
+    await draw(false, [waiting]);
+    expect(container.querySelector(".na-active .cli-waiting-tag")?.textContent).toBe("1 个工人工作中");
+    expect(container.querySelector(".cli-device .cli-waiting-tag")?.textContent).toBe("等你处理 2");
+    expect(onVisibleOrder).toHaveBeenCalledWith([lead.key, worker.key]);
+    await draw(true, []);
+    expect(container.querySelector(".na-active .cli-waiting-tag")?.textContent).toBe("协作已暂停");
+    expect(onVisibleOrder).toHaveBeenCalledTimes(1);
+    await draw(true, [{ ...waiting, key: FAIL_KEY, phase: "error", rank: 0 }]);
+    expect(container.querySelector(".na-active .cli-waiting-tag")?.textContent).toBe("出错");
+    expect(container.querySelector(".cli-device")?.textContent).not.toContain("失败协作者");
+    expect(onVisibleOrder).toHaveBeenLastCalledWith([FAIL_KEY, lead.key, worker.key]);
+  });
+
   it("hides failed collaborators in TeamPanel (active and history) and counts only visible workers", async () => {
     const activeRun = sampleRun("active");
     const failedOnlyHistory: CliTeamRunView = {

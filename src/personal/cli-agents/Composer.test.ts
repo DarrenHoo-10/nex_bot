@@ -15,6 +15,7 @@ const layout = vi.hoisted(() => ({ compact: false }));
 vi.mock("../components/use-compact-composer", () => ({ useCompactComposer: () => layout.compact }));
 import { Composer, deliveryNote, HELD_NOTE, UNCONFIRMED_NOTE, WAITING_NOTE } from "./Composer";
 import { session } from "./fixtures";
+import { CliStream } from "./stream";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -54,6 +55,83 @@ async function type(value: string) {
 }
 
 const submit = async () => { await act(async () => { sendButton().click(); }); await flush(); };
+
+describe("main pane draft presence", () => {
+  const post = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{"ok":true}'));
+  const reports = () => post.mock.calls.filter(([url, init]) => url === "/api/cli-agents/draft" && init?.method === "POST")
+    .map(([, init]) => JSON.parse(String(init?.body)));
+  const render = (nativeId: string, draftStream?: CliStream) => act(async () => {
+    root.render(createElement(Composer, {
+      session: session({ nativeId }), draftStream, onSend: async () => ({}), onInterrupt: async () => ({}),
+    }));
+  });
+  beforeEach(() => {
+    post.mockClear();
+    vi.stubGlobal("fetch", post);
+  });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it("renews nonempty text every 10s, throttles rapid edits and releases on clear or send", async () => {
+    const stream = new CliStream();
+    vi.spyOn(stream, "isOpen", "get").mockReturnValue(true);
+    const key = session({ nativeId: "draft-presence" }).key;
+    const start = { key, active: true }, stop = { key, active: false };
+    await render("draft-presence", stream);
+    vi.useFakeTimers();
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    expect(reports()).toEqual([]);
+    await type("草");
+    await advance(5_000);
+    await type("草稿");
+    await advance(4_999);
+    expect(reports()).toEqual([start]);
+    await advance(1);
+    expect(reports()).toEqual([start, start]);
+    await type("");
+    expect(reports()).toEqual([start, start, stop]);
+    await type("下一条");
+    await advance(9_999);
+    expect(reports()).toEqual([start, start, stop]);
+    await advance(1);
+    expect(reports()).toEqual([start, start, stop, start]);
+    await act(async () => { sendButton().click(); });
+    await advance(20_000);
+    expect(reports()).toEqual([start, start, stop, start, stop]);
+    expect(area().value).toBe("");
+  });
+
+  it("clears the old key on switch and the current key on unmount, without posting the previous text for the new key", async () => {
+    const stream = new CliStream();
+    vi.spyOn(stream, "isOpen", "get").mockReturnValue(true);
+    const first = session({ nativeId: "draft-first" }).key, second = session({ nativeId: "draft-second" }).key;
+    await render("draft-first", stream);
+    await type("第一条");
+    await render("draft-second", stream);
+    expect(reports()).toEqual([{ key: first, active: true }, { key: first, active: false }]);
+    expect(area().value).toBe("");
+    await type("第二条");
+    await act(async () => root.render(null));
+    expect(reports().slice(2)).toEqual([{ key: second, active: true }, { key: second, active: false }]);
+  });
+
+  it("stays silent by default, offline and on pending launches, and ignores a failed draft post", async () => {
+    const stream = new CliStream();
+    await render("draft-default");
+    await type("默认");
+    await render("draft-offline", stream);
+    await type("离线");
+    vi.spyOn(stream, "isOpen", "get").mockReturnValue(true);
+    await render("launch-draft", stream);
+    await type("启动中");
+    expect(reports()).toEqual([]);
+    await render("draft-online", stream);
+    post.mockRejectedValueOnce(new Error("offline"));
+    await type("继续");
+    expect(reports()).toEqual([{ key: session({ nativeId: "draft-online" }).key, active: true }]);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await type("");
+  });
+});
 
 it.each(["codex", "claude"] as const)("finds a %s skill by partial name and description and keeps the pending draft", async engine => {
   const row = session({ nativeId: "pick-skill", engine, liveIn: "terminal", terminal: undefined, sendVia: engine === "claude" ? "inbox" : "daemon" });

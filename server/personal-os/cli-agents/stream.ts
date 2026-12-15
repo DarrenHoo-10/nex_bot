@@ -21,6 +21,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CliOpError, errorCodeOf, type CliAgentHub, type StreamSink } from "./hub.ts";
+import type { CliAttention } from "./attention.ts";
 
 export type { StreamAuth } from "../owner-socket.ts";
 
@@ -29,6 +30,8 @@ export interface StreamOptions extends OwnerSocketAccess {
   pongTimeoutMs?: number;
   /** How often live sockets are re-authorized. */
   reauthMs?: number;
+  /** Agent area phase 2 attention snapshots and change stream. */
+  attention?: CliAttention;
 }
 
 const MAX_SOCKETS_PER_SESSION = 8;
@@ -53,6 +56,7 @@ interface Connection {
   subscriptions: Map<string, Subscription>;
   offList: (() => void) | null;
   offSummary: (() => void) | null;
+  offAttention: (() => void) | null;
   offRequests: (() => void) | null;
   offWorkbench: (() => void) | null;
   offTeam: (() => void) | null;
@@ -119,7 +123,7 @@ export class CliAgentStream {
   private attach(ws: WebSocket, sessionId: string, token: string) {
     const connection: Connection = {
       ws, sessionId, token, lastSeen: Date.now(), subscriptions: new Map(),
-      offList: null, offSummary: null, offRequests: null, offWorkbench: null, offTeam: null,
+      offList: null, offSummary: null, offAttention: null, offRequests: null, offWorkbench: null, offTeam: null,
       sink: undefined as unknown as StreamSink,
     };
     connection.sink = this.sinkFor(connection);
@@ -136,6 +140,7 @@ export class CliAgentStream {
     connection.subscriptions.clear();
     connection.offList?.();
     connection.offSummary?.();
+    connection.offAttention?.();
     connection.offRequests?.();
     connection.offWorkbench?.();
     connection.offTeam?.();
@@ -201,11 +206,15 @@ export class CliAgentStream {
   private subscribeList(connection: Connection) {
     connection.offList?.();
     connection.offSummary?.();
+    connection.offAttention?.();
     connection.offRequests?.();
     connection.offWorkbench?.();
     connection.offTeam?.();
     connection.offList = this.hub.onList((delta) => this.send(connection, { type: "list.delta", ...delta }));
     connection.offSummary = this.hub.onSummary((summary) => this.send(connection, { type: "summary", ...summary }));
+    connection.offAttention = this.options.attention
+      ? this.options.attention.onChange((snapshot) => this.send(connection, { type: "attention", ...snapshot }))
+      : null;
     connection.offWorkbench = this.hub.onWorkbench((message) => this.send(connection, message));
     connection.offTeam = this.hub.onTeam((message) => this.send(connection, message));
     const { devices, sessions } = this.hub.list();
@@ -216,6 +225,9 @@ export class CliAgentStream {
       type: "list.delta", upserts, removes: [], ...(index < rest.length - 1 ? { continues: true } : {}),
     }));
     this.send(connection, { type: "summary", ...this.hub.summary() });
+    if (this.options.attention) {
+      this.send(connection, { type: "attention", ...this.options.attention.snapshot() });
+    }
     if (this.hub.workbench?.list) {
       this.send(connection, { type: "workbench", sessions: this.hub.workbench.list() });
     }
