@@ -71,8 +71,20 @@ export class AssistantLifecycle {
       s.run("UPDATE bots SET status='deleted',version=version+1,memory_epoch=memory_epoch+1 WHERE id=?",bot);
       const replacement = action==="reset_memory" ? this.replace(bot) : null;
       s.run("UPDATE bot_lifecycle_operations SET replacement_id=? WHERE id=?",replacement,request);
-      if(replacement)s.run("UPDATE agent_roles SET bot_id=? WHERE bot_id=?",replacement,bot);
-      else s.run("DELETE FROM agent_roles WHERE bot_id=?",bot);
+      if(replacement){
+        s.run("UPDATE agent_roles SET bot_id=? WHERE bot_id=?",replacement,bot);
+        // Projects, session links and unfinished dispatches stay with the replacement; a waiting result is told to it again.
+        s.run("UPDATE bot_projects SET bot_id=? WHERE bot_id=?",replacement,bot);
+        s.run("UPDATE bot_cli_sessions SET bot_id=? WHERE bot_id=?",replacement,bot);
+        s.run("UPDATE bot_cli_dispatches SET bot_id=?,conversation_id=NULL,session_id=NULL,delivered_at=NULL,updated_at=? WHERE bot_id=? AND status IN ('running','reviewing','needs_user')",replacement,now(),bot);
+      }
+      else{
+        s.run("DELETE FROM agent_roles WHERE bot_id=?",bot);
+        s.run("DELETE FROM bot_projects WHERE bot_id=?",bot);
+        s.run("DELETE FROM bot_cli_sessions WHERE bot_id=?",bot);
+      }
+      // What the old Agent's finished dispatches recorded of a session goes with its memory.
+      s.run("DELETE FROM bot_cli_dispatches WHERE bot_id=?",bot);
       s.run("UPDATE stock_history_aliases SET deleted_at=COALESCE(deleted_at,?) WHERE bot_id=?",now(),bot);
       s.run("UPDATE todos SET bot_id=?,task_id=NULL,version=version+1 WHERE bot_id=?",replacement,bot);
       s.run(

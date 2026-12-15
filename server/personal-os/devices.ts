@@ -70,6 +70,8 @@ export class DeviceGateway {
   private readonly pairingCodes = new Map<string, { name: string; expiresAt: number }>();
   /** A device reported the outcome of a call (including a reconciled unknown one). */
   onCallSettled?: (callId: string) => void;
+  /** A device was revoked; listeners clean up links and open dispatches for it. */
+  onDeviceRevoked?: (deviceId: string) => void;
   /** Optional handler to mint TokenDance collector bootstrap credentials for a standalone device. */
   onCollectorBootstrap?: (deviceId: string, deviceName: string) => Promise<CollectorBootstrapPayload | null>;
   private readonly alive = new Set<WebSocket>();
@@ -709,6 +711,7 @@ export class DeviceGateway {
     this.telemetry.delete(deviceId);
     this.cpuHistories.delete(deviceId);
     this.cli?.deviceRevoked(deviceId);
+    this.onDeviceRevoked?.(deviceId);
     this.changed();
   }
   /** Sends one Agent mode message to a device. Throws an error with `code = "device_offline"` when there is no open link or the device never declared `cliAgents`. */

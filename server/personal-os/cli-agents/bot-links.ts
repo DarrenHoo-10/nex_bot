@@ -1,0 +1,765 @@
+// Which Agent looks after which Agent sessions, and the work an Agent hands to a session (design: 主 Bot 与 Agent
+// 会话关联). A session belongs to the Agent it is explicitly linked to; otherwise to the Agent whose project directory
+// (device + absolute path) holds the session's cwd, the longest match winning; otherwise to nobody.
+//
+// A cli.send with a title opens a dispatch. When the session ends a turn after that send, the session's last reply
+// is recorded and the Agent that dispatched it is woken in the conversation it dispatched from, to review the result
+// with cli.review. Only the rules for Agents live here: what the user does in the Agent area is never restricted.
+import { CLI_LIMITS, isAbsoluteCwd, parseCliKey, type CliItem, type CliSessionView } from "../../../shared/cli-agents.ts";
+import { id, now, type CoreStore, type Row } from "../store.ts";
+import { IdentityError } from "../identity-provider.ts";
+import { CliOpError, type CliAgentHub, type CliTurnEvent } from "./hub.ts";
+import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
+
+/** How long after a turn end the cache gets to receive the closing text (as the supervisor waits). */
+export const DISPATCH_SETTLE_MS = 2000;
+/** How long to wait before rechecking a turn whose number matches after_turn (sent while state was still running). */
+export const TURN_RECHECK_MS = 10_000;
+/** The session's last reply kept on a dispatch and shown to the reviewing Agent, in characters. */
+export const DISPATCH_RESULT_MAX = 4000;
+export const REWORK_MAX = 2;
+/** Sessions offered for linking in the profile panel. */
+export const CANDIDATES_MAX = 40;
+/** A turn end replayed after a resync that ended this long before the send is not the dispatch's result. */
+const STALE_TURN_MS = 120_000;
+const PROJECT_LABEL_MAX = 80;
+const ACTIVE = "('running','reviewing','needs_user')";
+const ACTOR = "bot-links";
+
+export type LinkOrigin = "started" | "linked" | "assigned";
+export type SessionOwner = { botId: string; origin: LinkOrigin | "project"; projectId?: string };
+export type DispatchStatus = "running" | "reviewing" | "accepted" | "needs_user" | "cancelled";
+
+export interface BotLinkHooks {
+  /** AgentModule.systemInput: a deduplicated system input that wakes the Agent in a conversation. */
+  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId?: string, display?: string): { taskId: string; conversationId: string } | null;
+  /** Returns or creates the Agent's open main conversation (AgentModule.mainConversation). */
+  mainConversation(botId: string): string;
+  /** A notice in the Agent's chat that does not wake it. */
+  publish(botId: string, content: string, sourceKey: string): void;
+  changed(): void;
+}
+
+const WINDOWS_DRIVE = /^[A-Za-z]:[\\/]/;
+// A share path: two separators then a server name (`\\nas\code` or `//nas/code`, as isAbsoluteCwd accepts).
+const WINDOWS_UNC = /^[\\/]{2}[^\\/]/;
+const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/;
+
+/** Whether a directory path contains any `.` or `..` segment (never resolved, always refused). */
+export function hasDotSegment(cwd: string): boolean {
+  const value = cwd.trim();
+  const segments = WINDOWS_PATH.test(value) ? value.split(/[\\/]/) : value.split("/");
+  return segments.some((segment) => segment === "." || segment === "..");
+}
+
+/** The stored form of a project directory: trimmed, collapsed separators, without trailing separators (the root keeps its own). */
+export function normalizeCwd(cwd: string): string {
+  let value = cwd.trim();
+  if (WINDOWS_UNC.test(value)) {
+    const rest = value.slice(2).replace(/^[\\/]+/, "").replace(/([\\/])[\\/]+/g, "$1");
+    value = value.slice(0, 2) + rest;
+    while (value.length > 2 && /[\\/]$/.test(value)) value = value.slice(0, -1);
+    return value;
+  }
+  if (WINDOWS_DRIVE.test(value)) {
+    value = value.replace(/([\\/])[\\/]+/g, "$1");
+    while (value.length > 3 && /[\\/]$/.test(value)) value = value.slice(0, -1);
+    return value;
+  }
+  value = value.replace(/\/+/g, "/");
+  while (value.length > 1 && value.endsWith("/")) value = value.slice(0, -1);
+  return value;
+}
+
+/** The comparison form: Windows paths ignore case and the kind of slash. */
+function cwdKey(cwd: string): string {
+  const value = normalizeCwd(cwd);
+  return WINDOWS_PATH.test(value) ? value.replace(/\\/g, "/").toLowerCase() : value;
+}
+
+/** Whether `cwd` is `root` or lies inside it, comparing whole path segments (`/a/bc` is not inside `/a/b`). */
+export function cwdWithin(cwd: string, root: string): boolean {
+  const inner = cwdKey(cwd), outer = cwdKey(root);
+  return inner === outer || inner.startsWith(outer.endsWith("/") ? outer : outer + "/");
+}
+
+function cut(value: string, max: number): string {
+  if (value.length <= max) return value;
+  let end = max;
+  const code = value.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return value.slice(0, end);
+}
+
+function doneWhen(row: Row): string[] {
+  try {
+    const parsed = JSON.parse(String(row.done_when_json ?? "[]"));
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch { return []; }
+}
+
+/** What the chat shows for that wake-up: the model gets the full text, the user one line. */
+export function dispatchNotice(row: Row): string {
+  const reason = row.result_reason === "error" ? "出错" : row.result_reason === "interrupted" ? "被中断" : "已结束";
+  return `Agent 会话「${String(row.title)}」这一轮${reason}，结果待验收`;
+}
+
+/** The fixed wake-up text for a dispatch whose turn ended. */
+export function dispatchWakeText(row: Row): string {
+  const reason = row.result_reason === "error" ? `出错：${String(row.result_error ?? "").trim() || "未知错误"}`
+    : row.result_reason === "interrupted" ? "被中断" : "完成";
+  const criteria = doneWhen(row);
+  const reply = String(row.result_text ?? "").trim();
+  return [
+    `Agent 会话「${String(row.title)}」这一轮已结束（${reason}）。`,
+    `会话 key：${String(row.session_key)}`,
+    "完成标准：",
+    ...(criteria.length ? criteria.map((item) => `- ${item}`) : ["未填写"]),
+    "会话最后的回复：",
+    reply || "（没有文字回复）",
+    `请对照完成标准核对（需要细节先用 cli.read），然后调用 cli.review：accepted 表示达标；rework 在 text 写明差距继续（还可返工 ${Math.max(0, REWORK_MAX - Number(row.rework_count ?? 0))} 次）；needs_user 在 text 写一个需要用户决定的问题。`,
+  ].join("\n");
+}
+
+type Project = { id: string; botId: string; deviceId: string; cwd: string; label: string; createdAt: number };
+
+interface Snapshot {
+  explicit: Map<string, { botId: string; origin: LinkOrigin }>;
+  projects: Project[];
+  owner(key: string, deviceId?: string, cwd?: string): SessionOwner | null;
+  project(deviceId: string, cwd: string): Project | undefined;
+}
+
+export class BotLinks {
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly seen = new Map<string, { turn: number; endedAt: number }>();
+  private readonly off: () => void;
+  private readonly sweep: ReturnType<typeof setInterval>;
+  private closed = false;
+
+  constructor(
+    private readonly store: CoreStore,
+    private readonly hub: CliAgentHub,
+    private readonly hooks: BotLinkHooks,
+    private readonly settleMs = DISPATCH_SETTLE_MS,
+    private readonly recheckMs = TURN_RECHECK_MS,
+  ) {
+    this.off = hub.onTurnEnd((event) => this.onTurn(event));
+    // Deliveries postponed for a busy conversation also go out when the runtime becomes idle (index.ts).
+    this.sweep = setInterval(() => this.drain(), 60_000);
+    this.sweep.unref?.();
+  }
+
+  private clearTimer(dispatchId: string) {
+    const old = this.timers.get(dispatchId);
+    if (old !== undefined) {
+      clearTimeout(old);
+      this.timers.delete(dispatchId);
+    }
+  }
+
+  close() {
+    this.closed = true;
+    this.off();
+    clearInterval(this.sweep);
+    for (const handle of this.timers.values()) clearTimeout(handle);
+    this.timers.clear();
+  }
+
+  // -------------------------------------------------------------------------
+  // Agents
+
+  private activeBot(botId: string): Row {
+    const bot = this.store.get("SELECT id,name FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, this.store.workspace, this.store.owner);
+    if (!bot) throw new Error("目标 Agent 不存在或已停用");
+    return bot;
+  }
+
+  private name(botId: string): string {
+    return String(this.store.get("SELECT name FROM bots WHERE id=?", botId)?.name ?? "其他 Agent");
+  }
+
+  mainBotId(): string | null {
+    const row = this.store.get("SELECT r.bot_id FROM agent_roles r JOIN bots b ON b.id=r.bot_id WHERE r.workspace_id=? AND r.owner_user_id=? AND r.role='main' AND b.status='active'", this.store.workspace, this.store.owner);
+    return row ? String(row.bot_id) : null;
+  }
+
+  /** Makes an active Agent the main Agent, replacing the previous one. */
+  setMain(botId: string) {
+    this.store.transaction(() => {
+      this.activeBot(botId);
+      this.store.run("INSERT INTO agent_roles(workspace_id,owner_user_id,role,bot_id) VALUES(?,?,'main',?) ON CONFLICT(workspace_id,owner_user_id,role) DO UPDATE SET bot_id=excluded.bot_id", this.store.workspace, this.store.owner, botId);
+      this.store.audit("agent.main.set", "bot", botId, {});
+    });
+    this.hooks.changed();
+  }
+
+  clearMain(botId: string) {
+    this.store.run("DELETE FROM agent_roles WHERE workspace_id=? AND owner_user_id=? AND role='main' AND bot_id=?", this.store.workspace, this.store.owner, botId);
+  }
+
+  /** An Agent is archived: it stops being main and loses its projects, session links and open dispatches.
+   * Runs inside the archive transaction. */
+  retire(botId: string) {
+    const open = this.store.all(`SELECT id FROM bot_cli_dispatches WHERE bot_id=? AND status IN ${ACTIVE}`, botId);
+    this.clearMain(botId);
+    this.store.run("DELETE FROM bot_projects WHERE bot_id=?", botId);
+    this.store.run("DELETE FROM bot_cli_sessions WHERE bot_id=?", botId);
+    this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE bot_id=? AND status IN ${ACTIVE}`, now(), botId);
+    for (const row of open) this.clearTimer(String(row.id));
+  }
+
+  /** A device is revoked: its project directories, session links and open dispatches end. */
+  retireDevice(deviceId: string) {
+    const prefix = deviceId + ":";
+    const len = prefix.length;
+    const cancelled = this.store.transaction(() => {
+      const open = this.store.all(`SELECT id FROM bot_cli_dispatches WHERE substr(session_key,1,?)=? AND status IN ${ACTIVE}`, len, prefix);
+      this.store.run("DELETE FROM bot_projects WHERE workspace_id=? AND owner_user_id=? AND device_id=?", this.store.workspace, this.store.owner, deviceId);
+      this.store.run("DELETE FROM bot_cli_sessions WHERE workspace_id=? AND owner_user_id=? AND substr(session_key,1,?)=?", this.store.workspace, this.store.owner, len, prefix);
+      this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE substr(session_key,1,?)=? AND status IN ${ACTIVE}`, now(), len, prefix);
+      return open;
+    });
+    for (const row of cancelled) this.clearTimer(String(row.id));
+    for (const key of this.seen.keys()) if (key.startsWith(prefix)) this.seen.delete(key);
+    this.hooks.changed();
+  }
+
+  // -------------------------------------------------------------------------
+  // Projects
+
+  private projectRows(): Project[] {
+    return this.store.all("SELECT p.* FROM bot_projects p JOIN bots b ON b.id=p.bot_id AND b.status='active' JOIN devices d ON d.id=p.device_id AND d.status!='revoked' WHERE p.workspace_id=? AND p.owner_user_id=? ORDER BY p.created_at,p.id", this.store.workspace, this.store.owner)
+      .map((row) => ({ id: String(row.id), botId: String(row.bot_id), deviceId: String(row.device_id), cwd: String(row.cwd), label: String(row.label), createdAt: Number(row.created_at) }));
+  }
+
+  projectsOf(botId: string): Project[] {
+    return this.projectRows().filter((project) => project.botId === botId);
+  }
+
+  /** Every active Agent's projects, for the state snapshot. */
+  projectsByBot(): Map<string, Project[]> {
+    const out = new Map<string, Project[]>();
+    for (const project of this.projectRows()) out.set(project.botId, [...(out.get(project.botId) ?? []), project]);
+    return out;
+  }
+
+  private validProject(deviceId: unknown, cwd: unknown) {
+    if (typeof deviceId !== "string" || !deviceId.trim() || deviceId.length > CLI_LIMITS.deviceId) throw new Error("设备无效");
+    const raw = typeof cwd === "string" ? cwd.trim() : "";
+    if (!isAbsoluteCwd(raw) || hasDotSegment(raw)) throw new Error("目录须为绝对路径");
+    if (!this.store.get("SELECT id FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='revoked'", deviceId.trim(), this.store.workspace, this.store.owner)) throw new Error("设备不存在");
+    return { deviceId: deviceId.trim(), cwd: normalizeCwd(raw) };
+  }
+
+  private sameProject(deviceId: string, cwd: string): Row | undefined {
+    const key = cwdKey(cwd);
+    return this.store.all("SELECT * FROM bot_projects WHERE workspace_id=? AND owner_user_id=? AND device_id=?", this.store.workspace, this.store.owner, deviceId)
+      .find((row) => cwdKey(String(row.cwd)) === key);
+  }
+
+  /** Cancels open dispatches whose session now belongs to someone else (or nobody). Runs inside the caller's transaction. */
+  private reconcile() {
+    const rows = this.store.all(`SELECT id,bot_id,session_key FROM bot_cli_dispatches WHERE status IN ${ACTIVE}`);
+    if (!rows.length) return;
+    const snap = this.snapshot();
+    const at = now();
+    for (const row of rows) {
+      const key = String(row.session_key);
+      const session = this.hub.session(key);
+      const explicit = snap.explicit.get(key);
+      // Without hub metadata or an explicit link, project ownership cannot be computed; leave the dispatch alone.
+      if (!session && !explicit) continue;
+      const owner = snap.owner(key, session?.deviceId, session?.cwd);
+      if (owner?.botId !== String(row.bot_id)) {
+        this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE id=?", at, row.id);
+        this.clearTimer(String(row.id));
+      }
+    }
+  }
+
+  addProject(botId: string, deviceId: unknown, cwd: unknown, label?: unknown): string {
+    if (label !== undefined && label !== null && (typeof label !== "string" || label.length > PROJECT_LABEL_MAX)) throw new Error("项目名称无效");
+    const projectId = this.store.transaction(() => {
+      this.activeBot(botId);
+      const target = this.validProject(deviceId, cwd);
+      const existing = this.sameProject(target.deviceId, target.cwd);
+      let resultId: string;
+      if (existing) {
+        if (existing.bot_id !== botId && this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", existing.bot_id)) throw new Error(`该目录已由 ${this.name(String(existing.bot_id))} 负责`);
+        this.store.run("UPDATE bot_projects SET bot_id=?,label=? WHERE id=?", botId, typeof label === "string" ? label.trim() : String(existing.label), existing.id);
+        resultId = String(existing.id);
+      } else {
+        const created = id();
+        this.store.insert("bot_projects", { id: created, ...this.store.scope(), bot_id: botId, device_id: target.deviceId, cwd: target.cwd, label: typeof label === "string" ? label.trim() : "", created_at: now() });
+        this.store.audit("agent.project.add", "bot", botId, { projectId: created, deviceId: target.deviceId });
+        resultId = created;
+      }
+      this.reconcile();
+      return resultId;
+    });
+    this.hooks.changed();
+    return projectId;
+  }
+
+  removeProject(projectId: unknown) {
+    if (typeof projectId !== "string" || !projectId.trim()) throw new Error("项目不存在");
+    this.store.transaction(() => {
+      const removed = this.store.run("DELETE FROM bot_projects WHERE id=? AND workspace_id=? AND owner_user_id=?", projectId.trim(), this.store.workspace, this.store.owner).changes;
+      if (!removed) throw new Error("项目不存在");
+      this.reconcile();
+    });
+    this.hooks.changed();
+  }
+
+  /** cli.assign of a project: the directory goes to `botId`, created when nobody had it. */
+  private moveProject(botId: string, deviceId: unknown, cwd: unknown): string {
+    return this.store.transaction(() => {
+      this.activeBot(botId);
+      const target = this.validProject(deviceId, cwd);
+      const existing = this.sameProject(target.deviceId, target.cwd);
+      let resultId: string;
+      if (existing) {
+        this.store.run("UPDATE bot_projects SET bot_id=? WHERE id=?", botId, existing.id);
+        resultId = String(existing.id);
+      } else {
+        const created = id();
+        this.store.insert("bot_projects", { id: created, ...this.store.scope(), bot_id: botId, device_id: target.deviceId, cwd: target.cwd, label: "", created_at: now() });
+        resultId = created;
+      }
+      this.reconcile();
+      return resultId;
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Session ownership
+
+  private snapshot(): Snapshot {
+    const explicit = new Map(this.store.all("SELECT s.session_key,s.bot_id,s.origin FROM bot_cli_sessions s JOIN bots b ON b.id=s.bot_id AND b.status='active' WHERE s.workspace_id=? AND s.owner_user_id=?", this.store.workspace, this.store.owner)
+      .map((row) => [String(row.session_key), { botId: String(row.bot_id), origin: row.origin as LinkOrigin }]));
+    const projects = this.projectRows();
+    const project = (deviceId: string, cwd: string) => {
+      let best: Project | undefined;
+      for (const entry of projects) {
+        if (entry.deviceId !== deviceId || !cwdWithin(cwd, entry.cwd)) continue;
+        if (!best || cwdKey(entry.cwd).length > cwdKey(best.cwd).length) best = entry;
+      }
+      return best;
+    };
+    const owner = (key: string, deviceId?: string, cwd?: string): SessionOwner | null => {
+      const link = explicit.get(key);
+      if (link) return { botId: link.botId, origin: link.origin };
+      if (!deviceId || !cwd) return null;
+      const hit = project(deviceId, cwd);
+      return hit ? { botId: hit.botId, origin: "project", projectId: hit.id } : null;
+    };
+    return { explicit, projects, owner, project };
+  }
+
+  /** Explicit link first, then the longest project directory holding the session's cwd on its device, else nobody. */
+  ownerOf(key: string): SessionOwner | null {
+    const session = this.hub.session(key);
+    return this.snapshot().owner(key, session?.deviceId ?? parseCliKey(key)?.deviceId, session?.cwd);
+  }
+
+  /** Links a session to an Agent. Moving it away from another Agent cancels that Agent's open dispatch on it. */
+  link(botId: string, key: string, origin: LinkOrigin, force = false) {
+    const parsed = parseCliKey(key);
+    if (!parsed) throw new Error("会话 key 无效");
+    const cancelled = this.store.transaction(() => {
+      this.activeBot(botId);
+      if (!this.store.get("SELECT id FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='revoked'", parsed.deviceId, this.store.workspace, this.store.owner)) {
+        throw new Error("设备不存在");
+      }
+      const current = this.store.get("SELECT bot_id FROM bot_cli_sessions WHERE session_key=?", key);
+      if (current?.bot_id === botId && !force) return [] as Row[];
+      this.store.run("INSERT INTO bot_cli_sessions(session_key,workspace_id,owner_user_id,bot_id,origin,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(session_key) DO UPDATE SET bot_id=excluded.bot_id,origin=excluded.origin,created_at=excluded.created_at",
+        key, this.store.workspace, this.store.owner, botId, origin, now());
+      const open = this.store.all(`SELECT id FROM bot_cli_dispatches WHERE session_key=? AND bot_id!=? AND status IN ${ACTIVE}`, key, botId);
+      this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND bot_id!=? AND status IN ${ACTIVE}`, now(), key, botId);
+      return open;
+    });
+    for (const row of cancelled) this.clearTimer(String(row.id));
+    this.hooks.changed();
+  }
+
+  /** Removes an explicit link; open dispatches whose session no longer belongs to the dispatching Agent are cancelled. */
+  unlink(key: string) {
+    if (!parseCliKey(key)) throw new Error("会话 key 无效");
+    this.store.transaction(() => {
+      this.store.run("DELETE FROM bot_cli_sessions WHERE session_key=? AND workspace_id=? AND owner_user_id=?", key, this.store.workspace, this.store.owner);
+      this.reconcile();
+    });
+    this.hooks.changed();
+  }
+
+  private sessionFields(session: CliSessionView) {
+    return { key: session.key, deviceId: session.deviceId, engine: session.engine, title: session.title, cwd: session.cwd, state: session.state, online: session.online, lastActivityAt: session.lastActivityAt };
+  }
+
+  /** What the profile panel shows for one Agent: its projects, the sessions it is responsible for and unowned ones. */
+  view(botId: string) {
+    if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='deleted'", botId, this.store.workspace, this.store.owner)) throw new IdentityError(404, "Agent 不存在");
+    const snap = this.snapshot();
+    const devices = new Map(this.store.all("SELECT id,name FROM devices WHERE workspace_id=? AND owner_user_id=?", this.store.workspace, this.store.owner).map((row) => [String(row.id), String(row.name)]));
+    const latest = new Map<string, Row>();
+    for (const row of this.store.all("SELECT * FROM bot_cli_dispatches WHERE bot_id=? ORDER BY created_at,rowid", botId)) latest.set(String(row.session_key), row);
+    const dispatch = (key: string) => {
+      const row = latest.get(key);
+      return row ? { id: String(row.id), title: String(row.title), status: row.status as DispatchStatus, reworkCount: Number(row.rework_count), question: row.question === null ? null : String(row.question) } : null;
+    };
+    const sessions: Array<Record<string, unknown>> = [], candidates: Array<Record<string, unknown>> = [], listed = new Set<string>();
+    const listing = this.hub.list();
+    for (const session of listing.sessions) {
+      const owner = snap.owner(session.key, session.deviceId, session.cwd);
+      if (owner?.botId === botId) {
+        listed.add(session.key);
+        if (session.hidden && owner.origin === "project") continue;
+        sessions.push({ ...this.sessionFields(session), origin: owner.origin, dispatch: dispatch(session.key) });
+      } else if (!owner && !session.hidden && !session.archived && candidates.length < CANDIDATES_MAX) candidates.push(this.sessionFields(session));
+    }
+    // A linked session the computer no longer lists can still be unlinked.
+    for (const [key, link] of snap.explicit) {
+      if (link.botId !== botId || listed.has(key)) continue;
+      const parsed = parseCliKey(key);
+      if (!parsed) continue;
+      sessions.push({ key, deviceId: parsed.deviceId, engine: parsed.engine, title: "", cwd: "", state: "stopped", online: false, lastActivityAt: 0, origin: link.origin, dispatch: dispatch(key), gone: true });
+    }
+    return {
+      projects: snap.projects.filter((project) => project.botId === botId).map((project) => ({ ...project, deviceName: devices.get(project.deviceId) ?? project.deviceId })),
+      sessions, candidates,
+      // The computers that run Agent sessions, for picking a project's device.
+      devices: listing.devices.filter((device) => device.cliAgents?.engines?.length).map((device) => ({ id: device.id, name: device.name, online: device.online })),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Rules for cli.* calls by Agents
+
+  /** cli.list: everything for the main Agent and Agents without projects; otherwise only the Agent's own sessions. */
+  listFor(botId: string, sessions: CliSessionView[]) {
+    const snap = this.snapshot();
+    const scoped = this.mainBotId() !== botId && snap.projects.some((project) => project.botId === botId);
+    const names = new Map(this.store.all("SELECT id,name FROM bots WHERE status='active'").map((row) => [String(row.id), String(row.name)]));
+    const open = new Map<string, Row>();
+    for (const row of this.store.all(`SELECT session_key,title,status,rework_count FROM bot_cli_dispatches WHERE status IN ${ACTIVE} ORDER BY created_at,rowid`)) open.set(String(row.session_key), row);
+    const out: Array<{ session: CliSessionView; owner?: { botId: string; name: string }; dispatch?: { title: string; status: string; reworks: number } }> = [];
+    for (const session of sessions) {
+      const owner = snap.owner(session.key, session.deviceId, session.cwd);
+      if (scoped && owner?.botId !== botId) continue;
+      const row = open.get(session.key);
+      out.push({ session, ...(owner ? { owner: { botId: owner.botId, name: names.get(owner.botId) ?? "" } } : {}), ...(row ? { dispatch: { title: String(row.title), status: String(row.status), reworks: Number(row.rework_count) } } : {}) });
+    }
+    return out;
+  }
+
+  /** cli.start: never inside another Agent's project; an Agent with projects only inside its own. */
+  checkStart(botId: string, deviceId: string, cwd: string) {
+    if (hasDotSegment(cwd)) throw new Error("目录不能包含 . 或 .. 段");
+    const target = normalizeCwd(cwd);
+    const snap = this.snapshot();
+    const hit = snap.project(deviceId, target);
+    if (hit && hit.botId !== botId) {
+      const name = this.name(hit.botId);
+      throw new Error(`该目录在 ${name} 负责的项目内，请用 agent.delegate 交给 ${name}，或请主 Bot 用 cli.assign 转交`);
+    }
+    if (!hit && snap.projects.some((project) => project.botId === botId)) throw new Error("该目录不在你负责的项目内");
+  }
+
+  /** cli.send and cli.interrupt: not into a session another Agent is responsible for. */
+  checkWrite(botId: string, key: string) {
+    const owner = this.ownerOf(key);
+    if (!owner || owner.botId === botId) return;
+    const name = this.name(owner.botId);
+    throw new Error(`该会话由 ${name} 负责，请用 agent.delegate 交给 ${name}，或请主 Bot 用 cli.assign 转交`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Dispatches
+
+  /** The turn a dispatch waits to see end, plus the last observed turn baseline for restart/recheck detection. */
+  private turnBase(key: string): { afterTurn: number; baseTurn: number | null; baseEndedAt: number | null } {
+    const last = this.hub.lastTurn(key);
+    const running = this.hub.session(key)?.state === "running" ? 1 : 0;
+    return {
+      afterTurn: (last?.turn ?? 0) + running,
+      baseTurn: last ? last.turn : null,
+      baseEndedAt: last ? last.endedAt : null,
+    };
+  }
+
+  private activeDispatch(key: string): Row | undefined {
+    return this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status IN ('running','reviewing') ORDER BY created_at DESC LIMIT 1", key);
+  }
+
+  private restore(row: Row, expected: { afterTurn: number; sentAt: number }) {
+    this.store.run("UPDATE bot_cli_dispatches SET status=?,rework_count=?,after_turn=?,base_turn=?,base_ended_at=?,sent_at=?,question=?,updated_at=? WHERE id=? AND status='running' AND after_turn=? AND sent_at=?",
+      row.status, row.rework_count, row.after_turn, row.base_turn, row.base_ended_at, row.sent_at, row.question, now(), row.id, expected.afterTurn, expected.sentAt);
+  }
+
+  /** cli.send by an Agent. `deliver` puts the text into the session (hub.send). */
+  async send(call: Row, key: string, args: Record<string, unknown>, deliver: () => Promise<unknown>): Promise<Record<string, unknown>> {
+    const botId = String(call.bot_id);
+    const title = typeof args.title === "string" ? args.title.trim() : "";
+    const definite = (error: unknown) => !(error instanceof CliOpError && error.code === "unknown");
+    if (title) {
+      const task = this.store.get("SELECT conversation_id,authorized_session_id FROM tasks WHERE id=?", call.task_id);
+      const conversationId = task?.conversation_id ?? call.conversation_id ?? null;
+      const criteria = Array.isArray(args.doneWhen) ? args.doneWhen.map((item) => String(item).trim()).slice(0, DISPATCH_DONE_WHEN_MAX) : [];
+      const dispatchId = id();
+      let linked = false;
+      this.store.transaction(() => {
+        const active = this.activeDispatch(key);
+        if (active) throw new Error(`该会话已有进行中的派活「${String(active.title)}」，同一会话同时只能有一单；补充说明请不带 title 发送`);
+        if (!this.ownerOf(key)) {
+          this.store.run("INSERT INTO bot_cli_sessions(session_key,workspace_id,owner_user_id,bot_id,origin,created_at) VALUES(?,?,?,?,'linked',?) ON CONFLICT(session_key) DO NOTHING", key, this.store.workspace, this.store.owner, botId, now());
+          linked = true;
+        }
+        const at = now();
+        const base = this.turnBase(key);
+        this.store.insert("bot_cli_dispatches", {
+          id: dispatchId, bot_id: botId, session_key: key, conversation_id: conversationId === null ? null : String(conversationId),
+          session_id: task?.authorized_session_id === undefined || task.authorized_session_id === null ? null : String(task.authorized_session_id),
+          title: Array.from(title).slice(0, DISPATCH_TITLE_MAX).join(""), done_when_json: JSON.stringify(criteria), status: "running", rework_count: 0,
+          after_turn: base.afterTurn, base_turn: base.baseTurn, base_ended_at: base.baseEndedAt, sent_at: at, created_at: at, updated_at: at,
+        });
+      });
+      try { await deliver(); }
+      catch (error) {
+        if (definite(error)) {
+          this.store.transaction(() => {
+            this.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
+            if (linked) this.store.run("DELETE FROM bot_cli_sessions WHERE session_key=? AND bot_id=? AND origin='linked'", key, botId);
+          });
+        } else {
+          // A question still waiting for the user on this session is superseded by the new work (which may have gone through).
+          this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND status='needs_user' AND id!=?", now(), key, dispatchId);
+        }
+        this.hooks.changed();
+        throw error;
+      }
+      // A question still waiting for the user on this session is superseded by the new work.
+      this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND status='needs_user' AND id!=?", now(), key, dispatchId);
+      this.hooks.changed();
+      return { sent: true, key, dispatchId };
+    }
+    const active = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND bot_id=? AND status IN ('running','reviewing') ORDER BY created_at DESC,rowid DESC LIMIT 1", key, botId);
+    if (active?.status === "reviewing") throw new Error("这一轮结果还没验收，请先用 cli.review");
+    const latest = active ?? this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND bot_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1", key, botId);
+    // A follow-up to running work moves the turn it waits for; an answer to a question reopens the dispatch.
+    const touched = latest && (latest.status === "running" || latest.status === "needs_user") ? latest : undefined;
+    let written: { afterTurn: number; sentAt: number } | undefined;
+    if (touched) {
+      const at = Math.max(now(), Number(touched.sent_at) + 1);
+      const base = this.turnBase(key);
+      written = { afterTurn: base.afterTurn, sentAt: at };
+      this.store.run("UPDATE bot_cli_dispatches SET status='running',after_turn=?,base_turn=?,base_ended_at=?,sent_at=?,question=NULL,updated_at=? WHERE id=?",
+        base.afterTurn, base.baseTurn, base.baseEndedAt, at, at, touched.id);
+    }
+    try { await deliver(); }
+    catch (error) {
+      if (touched && written && definite(error)) this.restore(touched, written);
+      throw error;
+    }
+    if (touched) this.hooks.changed();
+    return { sent: true, key, ...(touched ? { dispatchId: String(touched.id) } : {}) };
+  }
+
+  /** cli.review by the Agent that dispatched the work. `deliver` sends rework text into the session. */
+  async review(call: Row, args: Record<string, unknown>, deliver: (text: string) => Promise<unknown>): Promise<Record<string, unknown>> {
+    const botId = String(call.bot_id), key = String(args.key), verdict = String(args.verdict);
+    this.checkWrite(botId, key);
+    const row = this.store.get(`SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status IN ${ACTIVE} ORDER BY created_at DESC,rowid DESC LIMIT 1`, key);
+    if (!row) throw new Error("该会话没有待验收的派活");
+    if (row.bot_id !== botId) throw new Error(`这一单由 ${this.name(String(row.bot_id))} 派出，只有它能验收`);
+    if (row.status === "running") throw new Error("这一单还在进行中，等这一轮结果回来后再验收");
+    if (row.status === "needs_user") throw new Error("这一单正等用户决定，用户答复后不带 title 用 cli.send 继续");
+    const dispatchId = String(row.id), at = now();
+    if (verdict === "accepted") {
+      this.store.run("UPDATE bot_cli_dispatches SET status='accepted',updated_at=? WHERE id=? AND status='reviewing'", at, dispatchId);
+      this.hooks.changed();
+      return { reviewed: true, key, dispatchId, status: "accepted" };
+    }
+    const text = String(args.text ?? "").trim();
+    if (verdict === "rework") {
+      if (Number(row.rework_count) >= REWORK_MAX) throw new Error(`返工已达 ${REWORK_MAX} 次，请用 needs_user 交给用户`);
+      const sentAt = Math.max(at, Number(row.sent_at) + 1);
+      const base = this.turnBase(key);
+      const written = { afterTurn: base.afterTurn, sentAt };
+      const changed = this.store.run("UPDATE bot_cli_dispatches SET status='running',rework_count=rework_count+1,after_turn=?,base_turn=?,base_ended_at=?,sent_at=?,updated_at=? WHERE id=? AND status='reviewing'",
+        base.afterTurn, base.baseTurn, base.baseEndedAt, sentAt, sentAt, dispatchId).changes;
+      if (!changed) throw new Error("该会话没有待验收的派活");
+      try { await deliver(text); }
+      catch (error) {
+        if (!(error instanceof CliOpError && error.code === "unknown")) this.restore(row, written);
+        this.hooks.changed();
+        throw error;
+      }
+      this.hooks.changed();
+      return { reviewed: true, key, dispatchId, status: "running", reworks: Number(row.rework_count) + 1 };
+    }
+    const question = cut(text, REVIEW_QUESTION_MAX);
+    this.store.run("UPDATE bot_cli_dispatches SET status='needs_user',question=?,updated_at=? WHERE id=? AND status='reviewing'", question, at, dispatchId);
+    const main = this.mainBotId();
+    if (main && main !== botId) {
+      this.hooks.publish(main, `${this.name(botId)} 需要你决定（${String(row.title)}）：${question}`, `cli-dispatch-question:${dispatchId}:${String(row.sent_at)}`);
+    }
+    this.hooks.changed();
+    return { reviewed: true, key, dispatchId, status: "needs_user" };
+  }
+
+  /** cli.assign by the main Agent: a session (key) or a project (deviceId + cwd) goes to another Agent. */
+  assign(call: Row, args: Record<string, unknown>): Record<string, unknown> {
+    if (this.mainBotId() !== String(call.bot_id)) throw new Error("只有主 Bot 能用 cli.assign 转交会话或项目");
+    const target = String(args.botId).trim();
+    this.activeBot(target);
+    if (typeof args.key === "string") {
+      this.link(target, args.key, "assigned", true);
+      return { assigned: true, key: args.key, botId: target };
+    }
+    const projectId = this.moveProject(target, args.deviceId, args.cwd);
+    this.hooks.changed();
+    return { assigned: true, projectId, botId: target, deviceId: String(args.deviceId).trim(), cwd: normalizeCwd(String(args.cwd)) };
+  }
+
+  // -------------------------------------------------------------------------
+  // Collecting results
+
+  private restartedFromBase(row: Row, event: CliTurnEvent): boolean {
+    return row.base_ended_at !== null && row.base_ended_at !== undefined
+      && row.base_turn !== null && row.base_turn !== undefined
+      && event.turn <= Number(row.base_turn) && event.endedAt > Number(row.base_ended_at);
+  }
+
+  private counts(row: Row, event: CliTurnEvent, restarted = false): boolean {
+    const after = restarted || this.restartedFromBase(row, event)
+      ? Math.min(Number(row.after_turn), event.turn - 1)
+      : Number(row.after_turn);
+    return event.turn > after && event.endedAt + STALE_TURN_MS >= Number(row.sent_at);
+  }
+
+  private shouldRecheck(row: Row, event: CliTurnEvent): boolean {
+    const base = row.base_turn === null || row.base_turn === undefined ? 0 : Number(row.base_turn);
+    const after = Number(row.after_turn);
+    return after === base + 1 && event.turn === after && event.endedAt + STALE_TURN_MS >= Number(row.sent_at);
+  }
+
+  private onTurn(event: CliTurnEvent) {
+    if (this.closed) return;
+    const previous = this.seen.get(event.key);
+    this.seen.set(event.key, { turn: event.turn, endedAt: event.endedAt });
+    const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status='running'", event.key);
+    if (!row) return;
+    // The computer restarted and counts turns from 1 again: the first turn it reports is a new one.
+    const restarted = !!previous && event.turn <= previous.turn && event.endedAt > previous.endedAt;
+    if (this.counts(row, event, restarted)) { this.schedule(row, event); return; }
+    if (this.shouldRecheck(row, event)) this.scheduleRecheck(row, event);
+  }
+
+  private scheduleRecheck(row: Row, event: CliTurnEvent) {
+    const dispatchId = String(row.id);
+    this.clearTimer(dispatchId);
+    const expected = { afterTurn: Number(row.after_turn), sentAt: Number(row.sent_at) };
+    const handle = setTimeout(() => {
+      this.timers.delete(dispatchId);
+      if (this.closed) return;
+      const current = this.hub.lastTurn(event.key);
+      if (!current || current.turn !== event.turn || current.endedAt !== event.endedAt) return;
+      if (this.hub.session(event.key)?.state === "running") return;
+      const latest = this.store.get("SELECT * FROM bot_cli_dispatches WHERE id=? AND status='running'", dispatchId);
+      if (!latest || Number(latest.after_turn) !== expected.afterTurn || Number(latest.sent_at) !== expected.sentAt) return;
+      this.schedule(latest, event);
+    }, this.recheckMs);
+    handle.unref?.();
+    this.timers.set(dispatchId, handle);
+  }
+
+  private schedule(row: Row, event: CliTurnEvent) {
+    const dispatchId = String(row.id);
+    this.clearTimer(dispatchId);
+    const expected = { afterTurn: Number(row.after_turn), sentAt: Number(row.sent_at) };
+    const handle = setTimeout(() => {
+      this.timers.delete(dispatchId);
+      void this.collect(dispatchId, event, expected).catch((error) => console.warn("Dispatch result will be read again on the next turn end:", error instanceof Error ? error.message : error));
+    }, this.settleMs);
+    handle.unref?.();
+    this.timers.set(dispatchId, handle);
+  }
+
+  private lastReply(newestFirst: CliItem[]): { reply: string; sawUser: boolean } {
+    let reply = "";
+    for (const item of newestFirst) {
+      if (item.kind === "user") return { reply, sawUser: true };
+      if (!reply && item.kind === "assistant" && item.text.trim()) reply = item.text;
+    }
+    return { reply, sawUser: false };
+  }
+
+  private async collect(dispatchId: string, event: CliTurnEvent, expected: { afterTurn: number; sentAt: number }) {
+    if (this.closed) return;
+    const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE id=? AND status='running'", dispatchId);
+    // A follow-up sent while the reply settled waits for its own turn.
+    if (!row || Number(row.after_turn) !== expected.afterTurn || Number(row.sent_at) !== expected.sentAt) return;
+    const cached = this.lastReply(this.hub.recentItems(event.key, 50));
+    let reply = cached.reply;
+    if (!reply || !cached.sawUser) {
+      try { reply = this.lastReply([...(await this.hub.items(ACTOR, event.key)).items].reverse()).reply; }
+      catch { /* the computer is unreachable: review with what the cache had */ }
+    }
+    if (this.closed) return;
+    const changed = this.store.run(`UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,delivered_at=NULL,updated_at=?
+      WHERE id=? AND status='running' AND after_turn=? AND sent_at=?`,
+    event.turn, event.reason, event.error === undefined ? null : cut(event.error, CLI_LIMITS.turnError), cut(reply.trim(), DISPATCH_RESULT_MAX), now(), dispatchId, expected.afterTurn, expected.sentAt).changes;
+    if (!changed) return;
+    this.hooks.changed();
+    this.drain();
+  }
+
+  /** Core started: running dispatches whose turn already ended are collected, waiting results delivered. */
+  recover() {
+    if (this.closed) return;
+    for (const row of this.store.all("SELECT * FROM bot_cli_dispatches WHERE status='running'")) {
+      const last = this.hub.lastTurn(String(row.session_key));
+      if (!last) continue;
+      if (this.counts(row, last)) this.schedule(row, last);
+      else if (this.shouldRecheck(row, last)) this.scheduleRecheck(row, last);
+    }
+    this.drain();
+  }
+
+  /** Delivers results that wait for their conversation to become idle. */
+  drain() {
+    if (this.closed) return;
+    for (const row of this.store.all("SELECT * FROM bot_cli_dispatches WHERE status='reviewing' AND delivered_at IS NULL ORDER BY updated_at,rowid LIMIT 50")) {
+      try { this.deliver(row); }
+      catch (error) { console.warn("Dispatch result delivery will retry:", error instanceof Error ? error.message : error); }
+    }
+  }
+
+  private deliver(row: Row) {
+    const dispatchId = String(row.id), botId = String(row.bot_id);
+    const cancel = () => { this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE id=? AND status='reviewing'", now(), dispatchId); this.hooks.changed(); };
+    const delivered = () => { this.store.run("UPDATE bot_cli_dispatches SET delivered_at=? WHERE id=? AND delivered_at IS NULL", now(), dispatchId); };
+    if (!this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", botId)) { cancel(); return; }
+    let sourceKey = `cli-dispatch:${dispatchId}:${String(row.sent_at)}`;
+    // After a memory reset the replacement Agent is told again, under its own key.
+    const prior = this.store.get("SELECT bot_id FROM agent_messages WHERE source_key=?", sourceKey);
+    if (prior && prior.bot_id !== botId) sourceKey += `:${botId}`;
+    if (this.store.get("SELECT id FROM agent_messages WHERE source_key=?", sourceKey)) { delivered(); return; }
+    const asked = row.conversation_id === null ? null : String(row.conversation_id);
+    const validAsked = asked !== null && Boolean(
+      this.store.get("SELECT j.id FROM agent_jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.conversation_id=? AND j.bot_id=? AND j.stopped_at IS NULL AND c.status='open'", asked, botId)
+      || this.store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.conversation_id=? AND a.bot_id=? AND c.status='open'", asked, botId)
+      || this.store.get("SELECT t.conversation_id FROM agent_topics t JOIN conversations c ON c.id=t.conversation_id WHERE t.conversation_id=? AND t.bot_id=? AND c.status='open'", asked, botId),
+    );
+    const target = validAsked && asked ? asked : this.hooks.mainConversation(botId);
+    if (!target) { cancel(); return; }
+    if (this.store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", target, sourceKey)) { delivered(); return; }
+    if (this.store.get("SELECT id FROM tasks WHERE conversation_id=? AND ended_at IS NULL", target)) return;
+    const sessionId = row.session_id === null ? undefined : String(row.session_id);
+    const result = this.hooks.systemInput(botId, target, dispatchWakeText(row), sourceKey, sessionId, dispatchNotice(row));
+    if (result) { delivered(); this.hooks.changed(); }
+    else cancel();
+  }
+}

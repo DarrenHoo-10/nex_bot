@@ -11,6 +11,8 @@ export type CreateHubMode = "menu" | "bot" | "group";
 
 export interface CreateHubDialogProps {
   initialMode?: CreateHubMode;
+  /** The bot form creates the main Agent. */
+  main?: boolean;
   bots: RecordRow[];
   onClose(): void;
   onBotCreated(id: string): void;
@@ -24,6 +26,7 @@ function hexRgba(hex: string, alpha: number): string {
 
 export function CreateHubDialog({
   initialMode = "menu",
+  main = false,
   bots,
   onClose,
   onBotCreated,
@@ -52,6 +55,7 @@ export function CreateHubDialog({
   const [error, setError] = useState("");
 
   const busy = saving || uploading;
+  const botTitle = main ? "创建主 Bot" : "创建助手";
   const canGoBack = initialMode === "menu" && mode !== "menu";
 
   useEffect(() => {
@@ -120,6 +124,7 @@ export function CreateHubDialog({
         name: trimmed,
         instructions: botInstructions,
         appearance,
+        ...(main ? { main: true } : {}),
       });
       if (!mountedRef.current) return;
       onBotCreated(id);
@@ -205,7 +210,7 @@ export function CreateHubDialog({
     <dialog
       ref={dialogRef}
       className={`create-hub-dialog${mode === "menu" ? " is-entry" : ""}`}
-      aria-label={mode === "menu" ? "新建" : mode === "bot" ? "创建助手" : "新建群组"}
+      aria-label={mode === "menu" ? "新建" : mode === "bot" ? botTitle : "新建群组"}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onClose();
@@ -233,7 +238,7 @@ export function CreateHubDialog({
           {mode === "menu" ? (
             <span aria-hidden="true" />
           ) : (
-            <h2>{mode === "bot" ? "创建助手" : "新建群组"}</h2>
+            <h2>{mode === "bot" ? botTitle : "新建群组"}</h2>
           )}
           <button
             type="button"
@@ -404,7 +409,7 @@ export function CreateHubDialog({
                     name="name"
                     required
                     maxLength={80}
-                    placeholder="给新助手起个名字"
+                    placeholder={main ? "给主 Bot 起个名字" : "给新助手起个名字"}
                     value={botName}
                     disabled={saving}
                     onChange={(event) => setBotName(event.target.value)}
@@ -442,7 +447,7 @@ export function CreateHubDialog({
                 className="create-hub-btn is-primary"
                 disabled={busy || !botName.trim()}
               >
-                {saving ? "创建中…" : "创建助手"}
+                {saving ? "创建中…" : botTitle}
               </button>
             </footer>
           </form>

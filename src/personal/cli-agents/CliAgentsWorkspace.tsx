@@ -7,7 +7,7 @@ import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
-import type { CliAnswerDecision, CliDeviceView, CliLaunchOptions, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import { isCliKey, type CliAnswerDecision, type CliDeviceView, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
@@ -39,10 +39,23 @@ import { CliStream } from "./stream";
 
 const SELECTED_KEY = "nexbot.cliSelected";
 const SIDE_WIDTH_KEY = "nexagent.sideWidth";
+/** Set by the Agent inspector right before it opens a session here. */
+const OPEN_PANE_KEY = "nexbot.cliOpenPane";
 /** The right panel and the conversation never get narrower than these while dragging. */
 const SIDE_MIN = 320, CONVERSATION_MIN = 360;
 
 type Selection = CliSessionKey | "timeline" | null;
+function readOpenPaneKey(): CliSessionKey | null {
+  try {
+    const raw = sessionStorage.getItem(OPEN_PANE_KEY);
+    if (!raw) return null;
+    const target = JSON.parse(raw) as { key?: unknown; at?: unknown } | null;
+    if (!target || !isCliKey(target.key) || typeof target.at !== "number") return null;
+    const age = Date.now() - target.at;
+    return age >= 0 && age <= 10_000 ? target.key : null;
+  } catch { return null; }
+}
+
 function readSelected(): Selection {
   try {
     const fromQuery = new URLSearchParams(location.search).get("select") as CliSessionKey | null;
@@ -147,8 +160,9 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
   })), [sessions, listMeta, teams.index]);
   const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
+  const [openPaneKey] = useState(readOpenPaneKey);
   const [selection, setSelectedKey] = useState<Selection>(() => {
-    const initial = readSelected();
+    const initial = openPaneKey ?? readSelected();
     return initial === "timeline" && !canViewTimeline ? null : initial;
   });
   const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: CliSessionView, value?: { title?: string; row?: WorkbenchMeta; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
@@ -195,7 +209,9 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     reload,
     (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
   );
-  const [mobileView, setMobileView] = useState<"list" | "pane">("list");
+  // A session opened from an Agent's inspector lands on its pane, also when this workspace mounts for it.
+  const [mobileView, setMobileView] = useState<"list" | "pane">(openPaneKey ? "pane" : "list");
+  useEffect(() => { try { sessionStorage.removeItem(OPEN_PANE_KEY); } catch { /* storage unavailable */ } }, []);
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
@@ -208,6 +224,16 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     if (key) setMobileView("pane");
     onExitSettings?.();
   }, [onExitSettings]);
+  // An Agent's inspector opens one of its sessions here.
+  useEffect(() => {
+    const pick = (event: Event) => {
+      const key = (event as CustomEvent<unknown>).detail;
+      try { sessionStorage.removeItem(OPEN_PANE_KEY); } catch { /* storage unavailable */ }
+      if (typeof key === "string" && key) select(key as CliSessionKey);
+    };
+    window.addEventListener("nex-cli-select", pick);
+    return () => window.removeEventListener("nex-cli-select", pick);
+  }, [select]);
 
   const canForkCliSession = useCallback((target: CliSessionView, dev: CliDeviceView | undefined) => {
     if (isLaunchKey(target.key)) return false;
@@ -265,6 +291,10 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   const selected = sessions.find(s => s.key===selectedKey && !review?.records[s.key]?.deleted && !review?.records[s.key]?.archived && review?.records[s.key]?.kind!=="side" && (review || (listMeta.get(s.key)?.kind!=="side" && !s.sideOf))) ?? null;
   // a session being started opens as itself; the computer starts it in the background
   const paneSession = launching ? launchRow(launching) : selected;
+  const emptyPane = !paneSession && !creating && selection !== "timeline";
+  useEffect(() => {
+    if (!sidebarList && mobileView === "pane" && loaded && emptyPane) setMobileView("list");
+  }, [sidebarList, mobileView, loaded, emptyPane]);
   const openComposer = () => {
     if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });

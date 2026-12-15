@@ -36,6 +36,7 @@ import { customAvatarId } from "../../shared/personal-appearance.ts";
 import { CliAgentSupervisor } from "./cli-agents/supervisor.ts";
 import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
+import { BotLinks } from "./cli-agents/bot-links.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
 import { DictationStream } from "./dictation/stream.ts";
 import { configuredDictationProvider } from "./dictation/configuration.ts";
@@ -299,7 +300,16 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.cli = cliHub;
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
-  runtime.cliExecutor = cliToolExecutor(cliHub, store);
+  // Which Agent looks after which sessions and projects, and the work Agents hand to sessions (bot-links.ts).
+  const botLinks = new BotLinks(store, cliHub, {
+    systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
+    mainConversation: (botId) => agents.mainConversation(botId),
+    publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
+    changed: () => changed(),
+  });
+  gateway.onDeviceRevoked = (deviceId) => botLinks.retireDevice(deviceId);
+  agents.onArchive = (botId) => botLinks.retire(botId);
+  runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
@@ -397,7 +407,10 @@ export async function createPersonalApp(options: AppOptions) {
     });
   };
   runtime.onIdle = () => {
-    if (closing || !vault.hasPendingWakeups()) return;
+    if (closing) return;
+    // A dispatch result postponed for a busy conversation goes out once it is idle.
+    botLinks.drain();
+    if (!vault.hasPendingWakeups()) return;
     // A task ended: conversations postponed as busy may be idle now.
     vault.expediteBotWakeups();
     void drainVaultWakeups();
@@ -513,7 +526,7 @@ export async function createPersonalApp(options: AppOptions) {
       hostDeviceId: gateway.hostDeviceId,
       memoryEngine: { ...runtime.memory.ledger.status(), service: memoryPlugin.status().status },
       memoryPlugin: memoryPlugin.status(),
-      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+      bots: ((projects) => agents.contacts(scoped).map((bot) => ({ ...bot, ...(projects ? { projects: (projects.get(String(bot.id)) ?? []).map(({ id, deviceId, cwd, label }) => ({ id, deviceId, cwd, label })) } : {}), ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })))(session.user_id === store.owner ? botLinks.projectsByBot() : null),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
@@ -1204,6 +1217,10 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/routines/occurrence" && request.method === "GET") {
         json(response, 200, routines.occurrence(text(url.searchParams.get("id"), 256))); return;
       }
+      if (url.pathname === "/api/bots/links" && request.method === "GET") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        json(response, 200, botLinks.view(text(url.searchParams.get("botId"), 100))); return;
+      }
       if (url.pathname === "/api/jobs/detail" && request.method === "GET") {
         json(response, 200, jobs.detail(text(url.searchParams.get("id"), 100))); return;
       }
@@ -1496,7 +1513,33 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, result); return;
       }
       if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return; }
-      if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
+      if (url.pathname === "/api/bots") {
+        if (data.main !== undefined && typeof data.main !== "boolean") throw new Error("main 须为布尔值");
+        if (data.main === true && session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId);
+        if (data.main === true) botLinks.setMain(botId);
+        changed(); json(response, 200, { id: botId }); return;
+      }
+      if (url.pathname === "/api/bots/main") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        botLinks.setMain(text(data.botId, 100)); changed(); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/bots/projects/add") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const projectId = botLinks.addProject(text(data.botId, 100), data.deviceId, data.cwd, data.label); changed(); json(response, 200, { id: projectId }); return;
+      }
+      if (url.pathname === "/api/bots/projects/remove") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        botLinks.removeProject(data.id); changed(); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/bots/sessions/link") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        botLinks.link(text(data.botId, 100), text(data.key, 400), "linked"); changed(); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/bots/sessions/unlink") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        botLinks.unlink(text(data.key, 400)); changed(); json(response, 200, { ok: true }); return;
+      }
       if (url.pathname === "/api/bots/update") {
         agents.updateProfile(data); json(response, 200, { ok: true }); return;
       }
@@ -1634,7 +1677,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1667,6 +1710,7 @@ export async function createPersonalApp(options: AppOptions) {
   vault.purge();
   runtime.startRecovered();
   void drainVaultWakeups();
+  botLinks.recover();
   runtime.scheduleStartupMaintenance();
   routines.start();
   monitors.start();
@@ -1684,7 +1728,7 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliSupervisor, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliSupervisor, botLinks, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
@@ -1695,7 +1739,7 @@ export async function createPersonalApp(options: AppOptions) {
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
-    cliStream.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close();
+    cliStream.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); botLinks.close(); await cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
     try { archiveUploads.close(); } finally { store.close(); }

@@ -18,6 +18,8 @@ interface Props {
   onSearchResult(match: ConversationMatch): void;
   groupId?: string; onGroup?(id: string, seq?: number): void; onCreateMenu?(): void;
   onCreate(): void; onClose(): void; onToggle(): void;
+  /** The empty list's entry: create the main Agent. */
+  onCreateMain?(): void;
   /** NexAgent mode: the session list and "new session" take the place of the contacts */
   agent?: AgentSidebarSlot;
 }
@@ -63,10 +65,10 @@ export function ContactSidebar(props: Props) {
           const task = chat ?? (job ? { id: job.taskId ?? job.id, bot_id: bot.id, status: job.stage === "approval" ? "awaiting_approval" : job.stage } : undefined);
           const phrase = job ? `后台任务：${job.title}` : taskPhrase(task);
           return <div className="assistant-contact-row" key={str(bot.id)}><button className={`contact-item ${selectedId === bot.id && page === "agent" ? "is-selected" : ""}`} key={str(bot.id)} data-agent={bot.id} data-unread={Number(bot.unread_count) > 0 || undefined} data-working={!!task || undefined} title={collapsed ? str(bot.name) : undefined} aria-label={collapsed ? str(bot.name) : undefined} aria-current={selectedId === bot.id && page === "agent" ? "page" : undefined} onClick={() => props.onSelect(str(bot.id))}>
-            <Avatar bot={bot} allBots={state.bots} size={40} animate={!!task} state={companionState(task, state.approvals.some((a) => a.bot_id === bot.id), props.connected)}/><span className="contact-item-copy"><span className="contact-item-heading"><strong>{bot.name}</strong><time>{time(bot.last_message_at)}</time></span><span className="contact-item-preview"><span className={task ? "is-working" : ""}>{task ? phrase : messagePreview(str(bot.last_message)) || str(bot.instructions) || "开始一段对话"}</span>{Number(bot.unread_count) > 0 && <b className="contact-unread">{Number(bot.unread_count) > 99 ? "99+" : bot.unread_count}</b>}</span></span>
+            <Avatar bot={bot} allBots={state.bots} size={40} animate={!!task} state={companionState(task, state.approvals.some((a) => a.bot_id === bot.id), props.connected)}/><span className="contact-item-copy"><span className="contact-item-heading"><strong>{bot.name}</strong>{!collapsed && Number(bot.is_main) === 1 ? <span className="bot-link-main-badge" role="img" aria-label="主 Bot" title="主 Bot">主</span> : null}<time>{time(bot.last_message_at)}</time></span><span className="contact-item-preview"><span className={task ? "is-working" : ""}>{task ? phrase : messagePreview(str(bot.last_message)) || str(bot.instructions) || "开始一段对话"}</span>{Number(bot.unread_count) > 0 && <b className="contact-unread">{Number(bot.unread_count) > 99 ? "99+" : bot.unread_count}</b>}</span></span>
           </button>{!collapsed && bot.memory_epoch!=null && <AssistantActions botId={str(bot.id)} name={str(bot.name)} start={props.onAction}/>}</div>;
         })}</section> : null)}
-        {!contacts.length && <div className="sidebar-empty">你的 Agent 会出现在这里{<button className="text-button" onClick={props.onCreate}>创建第一个 Agent</button>}</div>}</> }
+        {!contacts.length && <div className="sidebar-empty">你的 Agent 会出现在这里{<button className="text-button" onClick={props.onCreateMain ?? props.onCreate}>创建主 Bot</button>}</div>}</> }
       </div>
       </>}
       {collapsed ? <button type="button" className="icon-button dock-add" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={19}/></button> : null}

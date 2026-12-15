@@ -171,6 +171,55 @@ it("pauses summary reads when disabled or unsupported and resumes on a settings 
 });
 
 describe("session list", () => {
+  it("opens a fresh inspector target before ?select= and consumes it on mount", async () => {
+    const first = session(), second = session({ nativeId: "s2", title: "资料面板目标" });
+    const previous = location.href;
+    try {
+      history.replaceState(null, "", "?select=" + encodeURIComponent(first.key));
+      sessionStorage.setItem("nexbot.cliOpenPane", JSON.stringify({ key: second.key, at: Date.now() }));
+      await mount({ devices: [device()], sessions: [first, second] }, first.key, { sidebarList: false });
+      expect(container.querySelector('.cli-row-main[title="资料面板目标"]')?.getAttribute("aria-current")).toBe("true");
+      expect(container.querySelector(".cli-app")?.getAttribute("data-mobile")).toBe("pane");
+      expect(localStorage.getItem("nexbot.cliSelected")).toBe(second.key);
+      expect(sessionStorage.getItem("nexbot.cliOpenPane")).toBeNull();
+    } finally {
+      history.replaceState(null, "", previous);
+    }
+  });
+
+  it.each(["expired", "legacy"])("ignores and removes %s inspector targets on mount", async (format) => {
+    const first = session(), second = session({ nativeId: "s2", title: "旧目标" });
+    const saved = format === "expired" ? JSON.stringify({ key: second.key, at: Date.now() - 10_001 }) : first.key;
+    sessionStorage.setItem("nexbot.cliOpenPane", saved);
+    await mount({ devices: [device()], sessions: [first, second] }, first.key, { sidebarList: false });
+    expect(localStorage.getItem("nexbot.cliSelected")).toBe(first.key);
+    expect(container.querySelector(".cli-app")?.getAttribute("data-mobile")).toBe("list");
+    expect(sessionStorage.getItem("nexbot.cliOpenPane")).toBeNull();
+  });
+
+  it("returns to the mobile list when the loaded directory lacks the requested session", async () => {
+    fixture.fetchSnapshot.mockReturnValueOnce(new Promise(() => {}));
+    sessionStorage.setItem("nexbot.cliOpenPane", JSON.stringify({ key: "dev1:claude:gone", at: Date.now() }));
+    await mount({ devices: [], sessions: [] }, undefined, { sidebarList: false });
+    const app = container.querySelector(".cli-app")!;
+    expect(app.getAttribute("data-mobile")).toBe("pane");
+    await act(async () => socket.open());
+    await act(async () => socket.push({ type: "list", devices: [device()], sessions: [session()] }));
+    expect(app.getAttribute("data-mobile")).toBe("list");
+    expect(app.querySelector(".na-directory-brand")).not.toBeNull();
+  });
+
+  it("selects the session an Agent's inspector asks for", async () => {
+    const first = session({ title: "第一个" }), second = session({ nativeId: "s2", title: "第二个" });
+    await mount({ devices: [device()], sessions: [first, second] }, first.key);
+    const row = (title: string) => container.querySelector(`.cli-row-main[title="${title}"]`);
+    expect(row("第一个")?.getAttribute("aria-current")).toBe("true");
+    await act(async () => { window.dispatchEvent(new CustomEvent("nex-cli-select", { detail: second.key })); });
+    expect(row("第二个")?.getAttribute("aria-current")).toBe("true");
+    expect(row("第一个")?.getAttribute("aria-current")).not.toBe("true");
+    expect(localStorage.getItem("nexbot.cliSelected")).toBe(second.key);
+  });
+
   it("keeps one directory and restores stream-only messages immediately on a mode switch", async () => {
     const row = session();
     fixture.fetchTeams.mockClear();

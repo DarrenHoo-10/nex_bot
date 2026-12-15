@@ -1,9 +1,11 @@
 // Assistant broker tools for Agent sessions: cli.list, cli.read, cli.start,
-// cli.send and cli.interrupt. The bot is the actor, so the same device checks,
-// operation records and audit rows as the web client apply. Starting, sending
-// and interrupting are dangerous effects and reach this executor only after
-// the approval step in the runtime.
+// cli.send, cli.interrupt, cli.review and cli.assign. The bot is the actor, so the
+// same device checks, operation records and audit rows as the web client apply.
+// Which Agent may drive which session, and the dispatches a titled cli.send opens,
+// are decided in bot-links.ts.
 import { CLI_ERROR_TEXT, type CliItem } from "../../../shared/cli-agents.ts";
+import type { Row } from "../store.ts";
+import { hasDotSegment, normalizeCwd, type BotLinks } from "./bot-links.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
 import { isCliToolAction, validateCliToolArgs } from "./tool-args.ts";
 
@@ -62,8 +64,8 @@ function failure(error: unknown, mutating: boolean) {
 }
 
 /** The executor the runtime calls for an approved (or never dangerous) cli.* call. */
-export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore) {
-  return async (call: { id?: unknown; bot_id?: unknown; tool_name?: unknown }, args: Record<string, unknown>): Promise<unknown> => {
+export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: BotLinks) {
+  return async (call: Row, args: Record<string, unknown>): Promise<unknown> => {
     const action = String(call.tool_name);
     if (!isCliToolAction(action)) throw new Error("能力尚未配置");
     validateCliToolArgs(action, args);
@@ -74,15 +76,18 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore) {
       if (action === "cli.list") {
         const { devices, sessions } = hub.list();
         const only = typeof args.deviceId === "string" ? args.deviceId : undefined;
-        const shown = sessions.filter((session) => !session.hidden && (!only || session.deviceId === only)).slice(0, LIST_MAX);
+        const visible = sessions.filter((session) => !session.hidden && (!only || session.deviceId === only));
+        // An Agent with projects sees its own sessions; each one names the Agent responsible and its open dispatch.
+        const entries = links ? links.listFor(botId, visible) : visible.map((session) => ({ session, owner: undefined, dispatch: undefined }));
         return {
           devices: devices.filter((device) => !only || device.id === only).map((device) => ({ id: device.id, name: device.name, online: device.online, engines: device.cliAgents?.engines ?? [] })),
-          sessions: shown.map((session) => ({
+          sessions: entries.slice(0, LIST_MAX).map(({ session, owner, dispatch }) => ({
             key: session.key, deviceId: session.deviceId, engine: session.engine, title: cut(session.title, 120).text, cwd: session.cwd,
             state: session.state, ...(session.waitingFor ? { waitingFor: cut(session.waitingFor, 200).text } : {}), ...(session.liveIn ? { liveIn: session.liveIn } : {}),
             online: session.online, lastActivityAt: session.lastActivityAt,
+            ...(owner ? { owner } : {}), ...(dispatch ? { dispatch: { ...dispatch, title: cut(dispatch.title, 120).text } } : {}),
           })),
-          total: sessions.filter((session) => !session.hidden && (!only || session.deviceId === only)).length,
+          total: entries.length,
         };
       }
       if (action === "cli.read") {
@@ -91,24 +96,44 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore) {
         return readView(await hub.items(actor, key, typeof args.before === "string" ? args.before : undefined));
       }
       if (action === "cli.start") {
-        const deviceId = String(args.deviceId), engine = args.engine as "claude" | "codex", cwd = String(args.cwd);
+        const deviceId = String(args.deviceId), engine = args.engine as "claude" | "codex", rawCwd = String(args.cwd);
+        if (hasDotSegment(rawCwd)) throw new Error("目录不能包含 . 或 .. 段");
+        const cwd = normalizeCwd(rawCwd);
+        links?.checkStart(botId, deviceId, cwd);
         store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd });
         const started = await hub.start(actor, deviceId, engine, cwd);
+        links?.link(botId, started.key, "started");
         return { started: true, key: started.key };
       }
+      if (action === "cli.assign") {
+        if (!links) throw new Error("能力尚未配置");
+        const assigned = links.assign(call, args);
+        store.audit("cli.assign", typeof args.key === "string" ? "cli_session" : "device", typeof args.key === "string" ? args.key : String(args.deviceId), { ...detail, to: String(args.botId) });
+        return assigned;
+      }
       const key = String(args.key);
+      if (action === "cli.review") {
+        if (!links) throw new Error("能力尚未配置");
+        const verdict = String(args.verdict);
+        const reviewed = await links.review(call, args, (body) => hub.send(actor, key, body));
+        store.audit("cli.review", "cli_session", key, { ...detail, verdict, ...(typeof args.text === "string" ? { length: args.text.length } : {}) });
+        return reviewed;
+      }
       if (action === "cli.send") {
         const body = String(args.text);
+        links?.checkWrite(botId, key);
         // length only: what the assistant typed into the session is never stored in the audit log
-        store.audit("cli.send", "cli_session", key, { ...detail, length: body.length });
+        store.audit("cli.send", "cli_session", key, { ...detail, length: body.length, ...(typeof args.title === "string" ? { dispatch: true } : {}) });
+        if (links) return await links.send(call, key, args, () => hub.send(actor, key, body));
         await hub.send(actor, key, body);
         return { sent: true, key };
       }
+      links?.checkWrite(botId, key);
       store.audit("cli.interrupt", "cli_session", key, detail);
       await hub.interrupt(actor, key);
       return { interrupted: true, key };
     } catch (error) {
-      return failure(error, action !== "cli.list" && action !== "cli.read");
+      return failure(error, action !== "cli.list" && action !== "cli.read" && action !== "cli.assign");
     }
   };
 }

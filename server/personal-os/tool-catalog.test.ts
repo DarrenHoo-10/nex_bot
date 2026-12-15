@@ -101,7 +101,8 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
   expect(tokens(prompt)).toBeLessThan(800);
   // Field types are a wire contract, not an optional instruction manual. Full
   // action help is still on demand; don't optimize the schema back to action-only.
-  expect(tokens(brokerDeclaration)).toBeLessThan(1400);
+  // 1400 → 1430: cli.send doneWhen and cli.review verdict (allowed verdicts are checked in tool-args.ts, not the schema).
+  expect(tokens(brokerDeclaration)).toBeLessThan(1430);
   for (const entry of toolCatalog) for (const key of entry.fields.split(" ").filter(Boolean))
     expect(brokerParameters.properties, `${entry.action}.${key}`).toHaveProperty(key);
   expect(brokerParameters.properties).toMatchObject({
