@@ -18,8 +18,8 @@ export const metadata: Metadata = {
     type: 'website',
   },
   icons: {
-    icon: '/app-icon.svg',
-    apple: '/app-icon.svg',
+    icon: '/nexbot-mark.svg',
+    apple: '/nexbot-mark.svg',
   },
 };
 
