@@ -12,7 +12,6 @@ struct ContactsList: View {
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
     @State private var groupTarget: NativeGroupTarget?
-    @State private var showCreateHub = false
     @State private var pendingCreatedGroupID: String?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
 
@@ -80,8 +79,8 @@ struct ContactsList: View {
                             if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
                                 VStack(spacing: 8) {
                                     Text("你的 Agent 会出现在这里").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                                    Button { AgentUI.shared.createAgent() } label: {
-                                        Text("创建第一个 Agent").font(.system(size: 12)).foregroundStyle(Theme.brand).contentShape(Rectangle())
+                                    Button { AgentUI.shared.createMainBot() } label: {
+                                        Text("创建主 Bot").font(.system(size: 12)).foregroundStyle(Theme.brand).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -100,13 +99,13 @@ struct ContactsList: View {
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
-        .sheet(isPresented: $showCreateHub, onDismiss: {
+        .sheet(item: Bindable(AgentUI.shared).createHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
                 groupTarget = NativeGroupTarget(id: id)
             }
-        }) {
-            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+        }) { launch in
+            CreateHubSheet(workspace: workspace, initialMode: launch.initialMode, main: launch.isMain) { id in
                 ui.page = .conversation
                 preferences.selectedAgentID = id
                 workspace.select(id)
@@ -216,14 +215,14 @@ struct ContactsList: View {
                 }
                 .buttonStyle(.plain)
                 .help(collapsed ? bot.name : "")
-                .accessibilityLabel(bot.name)
+                .accessibilityLabel(bot.isMain ? "\(bot.name)，主 Bot" : bot.name)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
     }
 
     private var addMenu: some View {
-        Button { showCreateHub = true } label: {
+        Button { AgentUI.shared.createHub = .menu } label: {
             Image(systemName: "plus").font(.system(size: 15)).foregroundStyle(Theme.foreground)
                 .frame(width: 40, height: 40)
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.muted.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
@@ -341,6 +340,7 @@ struct ContactRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(bot.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    if bot.isMain { MainBotBadge() }
                     Spacer(minLength: 4)
                     ZStack(alignment: .trailing) {
                         if let at = bot.lastMessageAt {

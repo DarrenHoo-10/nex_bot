@@ -129,6 +129,7 @@ struct InspectorWorkTab: View {
     var body: some View {
         if let item = AgentUI.shared.preview, AgentUI.shared.previewBotID == botID { PreviewCard(item: item) { AgentUI.shared.preview = nil } }
         AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
+        BotWorkLinksSection(workspace: workspace, botID: botID).id(botID)
         if !openJobs.isEmpty { jobs }
         routines
             .onAppear { workspace.setResourceVisible("work", true) }

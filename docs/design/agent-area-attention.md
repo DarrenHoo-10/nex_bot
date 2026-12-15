@@ -1,6 +1,6 @@
 # Agent 区：关注排序、负责 Bot 与输入避让（第二期）
 
-第一期见 [main-bot-agent-link.md](main-bot-agent-link.md)。本期让 Agent 区按「哪件事要用户处理」组织会话，并把会话的负责 Bot 和派活状态放到 Agent 区里。只改 Web 界面，Apple 端后续跟进。
+第一期见 [main-bot-agent-link.md](main-bot-agent-link.md)。本期让 Agent 区按「哪件事要用户处理」组织会话，并把会话的负责 Bot 和派活状态放到 Agent 区里。Web 和 Apple 端（iOS、Mac）都已实现。
 
 ## 1. 关注阶段
 
@@ -111,6 +111,13 @@
   - macOS：⌥⌘↓ / ⌥⌘↑。
   - 其他平台：Ctrl+Alt+↓ / Ctrl+Alt+↑。
 - **草稿**：仅在主会话窗格的输入框里，输入非空后上报一次，之后每 10 秒续报，清空、发送或切走时撤销。
+
+### Apple 端（iOS、Mac）
+- 行为与 Web 相同，界面在 `Shared/AgentSessionsView.swift`、`AgentSessionDetail.swift` 和 `AgentAttentionViews.swift`，纯逻辑在 NexClientKit 的 `CliAttention.swift`。
+- 选择负责 Bot 用弹出列表，主 Bot 排在第一，不列出当前负责的 Bot。
+- 已读条件里的「页面可见」对应 iOS 场景处于前台，「窗口有焦点」对应 Mac 窗口为 key window。
+- 键盘：两端都是 ⌥⌘↓ / ⌥⌘↑。iOS 在列表页由列表响应，进入会话后由会话页响应。
+- Agent 角标依次取：实时推送的 `needsYou`、状态里的 `cliAgents.needsYou`、旧 Core 的等待数。
 
 ## 5. 数据（迁移 97）
 

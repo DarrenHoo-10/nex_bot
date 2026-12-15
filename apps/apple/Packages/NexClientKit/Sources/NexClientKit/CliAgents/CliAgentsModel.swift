@@ -61,6 +61,12 @@ public final class CliAgentsModel {
     public private(set) var workbenchMeta: [CliSessionKey: CliWorkbenchMeta] = [:]
     public private(set) var teams: [CliTeamRunView] = []
     public private(set) var teamIndex: CliTeamIndex = .empty
+    /// Latest `attention` push from Core; nil until received or after disconnect/reconnect/account switch.
+    public private(set) var attention: CliAttentionSnapshot?
+    /// Deduplicated session keys currently visible in the session list, for keyboard stepping.
+    @ObservationIgnored public var visibleSessionKeys: [CliSessionKey] = []
+    @ObservationIgnored private var seenTracker = CliAttentionSeenTracker()
+    @ObservationIgnored private var seenGeneration = 0
     public private(set) var deletedKeys: Set<CliSessionKey> = []
     private var pendingRemovals: [CliSessionKey: UUID] = [:]
     public var removalError: String?
@@ -293,6 +299,7 @@ public final class CliAgentsModel {
         guard authorized else { return }
         let stream = streamFactory?(self) ?? CliAgentStream(requestProvider: { [weak self] in await self?.streamRequest() })
         self.stream = stream
+        attention = nil
         streamRevision += 1
         opened = false
         eventTask = Task { [weak self] in
@@ -343,6 +350,7 @@ public final class CliAgentsModel {
         terminal = nil
         if let stream { Task { await stream.stop() } }
         stream = nil
+        attention = nil
         link = .idle
     }
 
@@ -362,6 +370,10 @@ public final class CliAgentsModel {
         previousRequestIds = nil; previousStates = nil
         deletedKeys.removeAll(); pendingRemovals.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
+        attention = nil
+        seenGeneration &+= 1
+        seenTracker.reset()
+        visibleSessionKeys = []
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
         catalogs.removeAll(); supervision = nil
@@ -372,6 +384,7 @@ public final class CliAgentsModel {
     /// with the fresh token while preserving all list and session subscriptions.
     public func reconnect(force: Bool = false) {
         guard let stream else { start(); return }
+        if force { attention = nil }
         Task {
             let status = await stream.currentStatus()
             guard authorized, self.stream === stream else { return }
@@ -464,6 +477,41 @@ public final class CliAgentsModel {
     }
 
     public func refreshWorkbench() async { await refresh() }
+
+    // MARK: Attention & owner links
+
+    /// Sends `POST /api/cli-agents/seen { key }` once per `(key, since)` for `.done` / `.error`.
+    /// Rolls back on failure so the next focus / foreground transition retries silently.
+    @discardableResult
+    public func markSeenIfNeeded(_ view: CliAttentionView) -> Task<Void, Never>? {
+        guard authorized, !CliLaunches.isLaunchKey(view.key), let token = seenTracker.begin(view) else { return nil }
+        let gen = seenGeneration
+        let client = clientProvider()
+        return Task { [weak self] in
+            do {
+                try await client.markSeen(key: token.key)
+            } catch {
+                guard let self, self.seenGeneration == gen else { return }
+                self.seenTracker.rollback(token)
+            }
+        }
+    }
+
+    /// Marks every unread session result seen (`POST /api/cli-agents/seen { all: true }`).
+    public func markAllSeen() async {
+        guard authorized else { return }
+        try? await clientProvider().markAllSeen()
+    }
+
+    /// Assigns `botId` as the responsible Bot for `key` (`POST /api/bots/sessions/link`).
+    public func linkOwner(key: CliSessionKey, botId: String) async throws {
+        try await clientProvider().linkBotSession(botId: botId, key: key)
+    }
+
+    /// Removes an explicit Bot link from `key` (`POST /api/bots/sessions/unlink`).
+    public func unlinkOwner(key: CliSessionKey) async throws {
+        try await clientProvider().unlinkBotSession(key: key)
+    }
 
     // MARK: Selection and subscriptions
 
@@ -1614,6 +1662,7 @@ public final class CliAgentsModel {
         case .status(let status):
             fragments.removeAll()
             listBatch = nil
+            if status != .open { attention = nil }
             link = status
             if status == .open {
                 // Only HTTP carries deletedKeys. The first connection already has a snapshot in flight.
@@ -1767,6 +1816,9 @@ public final class CliAgentsModel {
             evaluateNotifications()
         case .requestResolved(let key, let id, let by):
             requests.resolve(key, id, by: by)
+        case .attention(let views, let needsYou, let unread):
+            let next = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
+            if attention != next { attention = next }
         case .summary, .pong, .termOpened, .termSize, .termClosed, .error:
             break
         }

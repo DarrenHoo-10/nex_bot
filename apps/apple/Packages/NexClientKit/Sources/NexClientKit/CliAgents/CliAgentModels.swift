@@ -872,6 +872,7 @@ public enum CliServerMessage: Sendable {
     case requests(key: CliSessionKey, requests: [CliRequest])
     case requestResolved(key: CliSessionKey, id: String, by: CliResolvedBy)
     case telemetry(key: CliSessionKey, telemetry: CliSessionTelemetry?)
+    case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int)
     case pong
 
     private struct Envelope: Decodable { let type: String }
@@ -886,6 +887,7 @@ public enum CliServerMessage: Sendable {
     private struct RequestsBody: Decodable { let key: String; let requests: LossyList<CliRequest> }
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
+    private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
 
     /// Nil for anything that is not a known, well-formed message.
@@ -926,6 +928,9 @@ public enum CliServerMessage: Sendable {
         case "requests": return body(RequestsBody.self).map { b in .requests(key: b.key, requests: b.requests.values.filter { $0.key == b.key }) }
         case "request.resolved": return body(ResolvedBody.self).map { .requestResolved(key: $0.key, id: $0.id, by: $0.by) }
         case "telemetry": return body(TelemetryBody.self).map { .telemetry(key: $0.key, telemetry: $0.telemetry) }
+        case "attention":
+            guard let b = body(AttentionBody.self), b.needsYou >= 0, b.unread >= 0 else { return nil }
+            return .attention(sessions: b.sessions.values, needsYou: b.needsYou, unread: b.unread)
         case "pong": return .pong
         default: return nil
         }

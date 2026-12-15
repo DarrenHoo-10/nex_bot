@@ -691,6 +691,23 @@ extension CoreClient {
         return (try? JSONDecoder().decode(CliTeamSettings.self, from: data)) ?? .defaults
     }
 
+    /// `POST /api/cli-agents/seen` with `{ key }`: marks one session's latest result seen by Core clock.
+    public func markSeen(key: CliSessionKey) async throws {
+        try await post(Self.cliBase + "/seen", body: CliKeyBody(key: key))
+    }
+
+    /// `POST /api/cli-agents/seen` with `{ all: true }`: marks all unread results seen.
+    public func markAllSeen() async throws {
+        struct Body: Encodable { let all: Bool }
+        try await post(Self.cliBase + "/seen", body: Body(all: true))
+    }
+
+    /// `POST /api/cli-agents/draft` with `{ key, active }`: tells Core whether the user has an active draft in `key`.
+    public func reportDraft(key: CliSessionKey, active: Bool) async throws {
+        struct Body: Encodable { let key: String; let active: Bool }
+        try await post(Self.cliBase + "/draft", body: Body(key: key, active: active))
+    }
+
     /// `ws(s)://host/api/cli-agents/stream` with the bearer in the `Authorization` header.
     public func cliStreamRequest() -> URLRequest? {
         authorizedWebSocketRequest(Self.cliBase + "/stream")

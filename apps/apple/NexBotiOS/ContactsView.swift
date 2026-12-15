@@ -10,7 +10,7 @@ struct ContactsView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var query = ""
     @State private var showCreate = false
-    @State private var showCreateHub = false
+    @State private var createHub: CreateHubLaunch?
     @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
@@ -109,13 +109,13 @@ struct ContactsView: View {
             nav.isSplit = split
         }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
-        .sheet(isPresented: $showCreateHub, onDismiss: {
+        .sheet(item: $createHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
                 groupTarget = NativeGroupTarget(id: id)
             }
-        }) {
-            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+        }) { launch in
+            CreateHubSheet(workspace: workspace, initialMode: launch.initialMode, main: launch.isMain) { id in
                 workspace.select(id)
                 preferences.selectedAgentID = id
                 if isSplit { nav.path = [] } else { nav.openChat(id) }
@@ -296,15 +296,15 @@ struct ContactsView: View {
         }
     }
 
-    /// 创建你的第一个 Agent.
+    /// 创建你的主 Bot.
     private var welcome: some View {
         VStack(spacing: 14) {
             Spacer()
             BrandMark(size: 56)
-            Text("创建你的第一个 Agent").font(.title3.weight(.bold))
-            Text("给它一个名字，身份与职责可以之后补充。消息、记忆和工作会持续保留。")
+            Text("创建你的主 Bot").font(.title3.weight(.bold))
+            Text("主 Bot 是默认入口，负责把工作交给其他 Bot。")
                 .font(.subheadline).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
-            Button("创建 Agent") { showCreate = true }
+            Button("创建主 Bot") { createHub = .mainBot }
                 .buttonStyle(PillButtonStyle(primary: true)).padding(.top, 6)
             Spacer()
             Spacer()
@@ -326,7 +326,7 @@ struct ContactsView: View {
             .padding(.vertical, 3)
             Spacer(minLength: 4)
             if !isAgent {
-                Button { showCreateHub = true } label: {
+                Button { createHub = .menu } label: {
                     Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
                         .frame(width: 36, height: 36).glass(Circle(), strong: true, lift: .card)
                 }
@@ -339,7 +339,9 @@ struct ContactsView: View {
     }
 
     private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
+        let summary = workspace.state?.cliAgents
+        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
     }
 
     private var searchField: some View {
@@ -399,9 +401,10 @@ struct ContactRow: View {
         HStack(spacing: 12) {
             workspace.avatar(of: bot, size: 40)
             VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline) {
+                HStack(alignment: .center, spacing: 6) {
                     Text(bot.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Spacer()
+                    if bot.isMain { MainBotBadge() }
+                    Spacer(minLength: 4)
                     if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                 }
                 HStack(alignment: .center) {

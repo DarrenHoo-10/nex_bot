@@ -23,6 +23,10 @@ struct AgentSettingsTab: View {
                 IdentityField(workspace: workspace, botID: botID)
             }
 
+            group("主 Bot") {
+                MainBotField(workspace: workspace, botID: botID)
+            }
+
             group("用量") {
                 let usage = state?.usage(botID: botID)
                 row("累计调用") { Text("\(usage?.calls ?? 0) 次").font(.footnote) }
@@ -211,5 +215,54 @@ private struct IdentityField: View {
         defer { pending = false }
         do { try await workspace.updateIdentity(botID: botID, name: bot.name, instructions: draft); editing = false }
         catch { errorText = message(of: error) }
+    }
+}
+
+/// Main Bot toggle in 设置 tab (web `MainAgentField`).
+private struct MainBotField: View {
+    let workspace: WorkspaceStore
+    let botID: String
+    @State private var pending = false
+    @State private var errorText: String?
+
+    private var isMain: Bool { workspace.bot(botID)?.isMain == true }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if isMain {
+                Text("当前为主 Bot")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.muted)
+            } else {
+                Button(pending ? "设置中…" : "设为主 Bot") {
+                    Task { await promote() }
+                }
+                .buttonStyle(PillButtonStyle())
+                .disabled(pending)
+            }
+            if let errorText {
+                Text(errorText)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.danger)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle()
+        .onChange(of: botID) { _, _ in
+            errorText = nil
+        }
+    }
+
+    private func promote() async {
+        guard !pending else { return }
+        pending = true
+        errorText = nil
+        defer { pending = false }
+        do {
+            try await workspace.setMainBot(botID: botID)
+        } catch {
+            errorText = message(of: error)
+        }
     }
 }

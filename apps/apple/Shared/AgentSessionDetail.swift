@@ -224,6 +224,9 @@ private extension CliItem {
 /// or the Workspace Inspector (Git / Activity / Notes / Side Chats). Aligned to Windows/Web.
 struct AgentSessionDetail: View {
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
     let model: CliAgentsModel
     let workspace: WorkspaceStore
     let key: CliSessionKey
@@ -267,6 +270,26 @@ struct AgentSessionDetail: View {
     #endif
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
+    @State private var detailVisible = false
+    @State private var ownerPickerOpen = false
+    @State private var queuedOwnerBot: Bot?
+    @State private var confirmingReassignBot: Bot?
+    @State private var ownerActionError = ""
+
+    private struct SeenTrigger: Equatable {
+        let key: CliSessionKey
+        let phase: CliAttentionPhase?
+        let since: Int?
+        let active: Bool
+    }
+
+    private var isWindowKey: Bool {
+        #if os(macOS)
+        controlActiveState == .key
+        #else
+        true
+        #endif
+    }
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
@@ -283,6 +306,9 @@ struct AgentSessionDetail: View {
 
     var body: some View {
         let _ = nexAgentSkinRaw
+        let attentionView = CliLaunches.isLaunchKey(key) ? nil : model.attention?.byKey[key]
+        let canMarkSeen = detailVisible && model.selectedKey == key && scenePhase == .active && isWindowKey && !CliLaunches.isLaunchKey(key)
+        let seenTrigger = SeenTrigger(key: key, phase: attentionView?.phase, since: attentionView?.since, active: canMarkSeen)
         Group {
             if let session {
                 content(session)
@@ -292,9 +318,17 @@ struct AgentSessionDetail: View {
             }
         }
         .onAppear {
+            detailVisible = true
             model.openSession(key)
         }
-        .onDisappear { model.closeSession(key) }
+        .onDisappear {
+            detailVisible = false
+            model.closeSession(key)
+        }
+        .onChange(of: seenTrigger, initial: true) { _, trigger in
+            guard trigger.active, let view = model.attention?.byKey[trigger.key] else { return }
+            model.markSeenIfNeeded(view)
+        }
         .task(id: key) {
             guard !CliLaunches.isLaunchKey(key) else { return }
             notes = (try? await model.notes(for: key)) ?? []
@@ -331,7 +365,56 @@ struct AgentSessionDetail: View {
             executionTarget = nil
             if inspectorTab == .execution { inspectorTab = .git }
             teamPanelOpen = false
+            ownerPickerOpen = false
+            queuedOwnerBot = nil
+            confirmingReassignBot = nil
+            ownerActionError = ""
         }
+        .sheet(isPresented: $ownerPickerOpen, onDismiss: {
+            if let bot = queuedOwnerBot {
+                queuedOwnerBot = nil
+                handleOwnerPick(bot)
+            }
+        }) {
+            let view = model.attention?.byKey[key]
+            AgentOwnerPickerSheet(
+                title: view?.owner != nil ? "改由…负责" : "设置负责 Bot",
+                bots: workspace.state?.bots ?? [],
+                currentBotId: view?.owner?.botId ?? view?.dispatch?.botId
+            ) { bot in
+                queuedOwnerBot = bot
+            }
+            .environment(workspace)
+        }
+        .alert(
+            "改由…负责",
+            isPresented: Binding(get: { confirmingReassignBot != nil }, set: { if !$0 { confirmingReassignBot = nil } }),
+            presenting: confirmingReassignBot
+        ) { bot in
+            Button("取消", role: .cancel) { confirmingReassignBot = nil }
+            Button("确认") {
+                confirmingReassignBot = nil
+                performLinkOwner(bot)
+            }
+        } message: { bot in
+            Text("当前派活会被取消，改由 \(bot.name) 负责？")
+        }
+        #if os(iOS)
+        .background {
+            if executionTarget == nil && !sidePaneOpen && !teamPanelOpen && !forking && !ownerPickerOpen && confirmingReassignBot == nil {
+                Group {
+                    Button("") { stepDetailSession(1) }
+                        .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+                    Button("") { stepDetailSession(-1) }
+                        .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+                }
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        #endif
         .alert("分支会话启动失败", isPresented: Binding(get: { branchError != nil }, set: { if !$0 { branchError = nil } })) {
             Button("知道了", role: .cancel) { branchError = nil }
         } message: {
@@ -366,6 +449,42 @@ struct AgentSessionDetail: View {
         sidePaneOpen = true
         teamPanelOpen = false
     }
+
+    private func handleOwnerPick(_ bot: Bot) {
+        if let dispatch = model.attention?.byKey[key]?.dispatch, dispatch.botId != bot.id {
+            confirmingReassignBot = bot
+        } else {
+            performLinkOwner(bot)
+        }
+    }
+
+    private func performLinkOwner(_ bot: Bot) {
+        let targetKey = key
+        Task {
+            ownerActionError = ""
+            do { try await model.linkOwner(key: targetKey, botId: bot.id) }
+            catch { ownerActionError = CliErrorText.text(for: error) }
+        }
+    }
+
+    private func performUnlinkOwner() {
+        let targetKey = key
+        Task {
+            ownerActionError = ""
+            do { try await model.unlinkOwner(key: targetKey) }
+            catch { ownerActionError = CliErrorText.text(for: error) }
+        }
+    }
+
+    #if os(iOS)
+    private func stepDetailSession(_ delta: Int) {
+        let keys = model.visibleSessionKeys.isEmpty
+            ? model.displaySessions.filter { !model.isDeleted($0) && !model.isSideSession($0) && !model.isArchived($0) }.map(\.key)
+            : model.visibleSessionKeys
+        guard let next = CliAttention.stepSession(visibleKeys: keys, selectedKey: key, delta: delta) else { return }
+        onKeyChange(next)
+    }
+    #endif
 
     private func openInspector(_ tab: AgentWorkbenchTab) {
         inspectorTab = tab
@@ -461,6 +580,36 @@ struct AgentSessionDetail: View {
             #if os(macOS)
             macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.flatMap(Self.launchStatus))
             #endif
+            if !CliLaunches.isLaunchKey(key), let view = model.attention?.byKey[key], view.owner != nil || view.dispatch != nil {
+                AgentSessionOwnerBar(
+                    view: view,
+                    asked: pendingCards.count,
+                    bots: workspace.state?.bots ?? [],
+                    onOpenBot: openAssistant,
+                    onRequestChangeOwner: { ownerPickerOpen = true },
+                    onUnlink: { performUnlinkOwner() }
+                )
+            }
+            if !ownerActionError.isEmpty {
+                HStack(spacing: 8) {
+                    Text(ownerActionError)
+                        .font(.caption)
+                        .foregroundStyle(Theme.danger)
+                    Spacer(minLength: 4)
+                    Button {
+                        ownerActionError = ""
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Theme.nexAgentInset)
+                .overlay(alignment: .bottom) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
+            }
             if let workerBinding {
                 AgentTeamWorkerBanner(
                     binding: workerBinding,
@@ -4213,7 +4362,15 @@ private struct AgentComposer: View {
     @State private var clearingNotes = false
     @State private var catalog = CliModelCatalog(models: [])
     @State private var permission: (mode: CliPermissionMode, pending: Bool)?
+    @State private var reportedDraftKey: CliSessionKey?
+    @State private var draftRenewTask: Task<Void, Never>?
     @FocusState private var composerFocused: Bool
+
+    private struct DraftPresenceState: Equatable {
+        let key: CliSessionKey
+        let nonempty: Bool
+        let ready: Bool
+    }
 
     private var features: [String] { model.device(session.deviceId)?.cliAgents?.features ?? [] }
     private var canSetOnResume: Bool { features.contains("launchOptions") }
@@ -4318,6 +4475,11 @@ private struct AgentComposer: View {
 
     var body: some View {
         let _ = nexAgentSkinRaw
+        let draftPresence = DraftPresenceState(
+            key: session.key,
+            nonempty: !draft.isEmpty,
+            ready: model.attention != nil && model.connected && !CliLaunches.isLaunchKey(session.key)
+        )
         VStack(alignment: .leading, spacing: 6) {
             composerCard(running: canStop, stopped: session.state == .stopped)
             let issue = sending || model.hasCompact(session.key) ? error : (compactIssue ?? error)
@@ -4400,11 +4562,45 @@ private struct AgentComposer: View {
             let options = await model.models(deviceId: session.deviceId, engine: session.engine)
             if !Task.isCancelled { catalog = options }
         }
+        .onChange(of: draftPresence, initial: true) { _, state in
+            syncDraftPresence(state)
+        }
+        .onDisappear {
+            clearDraftPresence(sendFalse: model.attention != nil && model.connected)
+        }
         #if os(iOS)
         .sheet(isPresented: $showingModels) {
             AgentComposerModelOptions(catalog: catalog, model: $chosenModel, levels: effortLevels, selection: selectedEffort, chooseEffort: setEffort)
         }
         #endif
+    }
+
+    private func syncDraftPresence(_ state: DraftPresenceState) {
+        if let previous = reportedDraftKey, previous != state.key || !state.nonempty || !state.ready {
+            clearDraftPresence(sendFalse: model.attention != nil && model.connected)
+        }
+        guard state.ready, state.nonempty else { return }
+        guard reportedDraftKey != state.key else { return }
+        let targetKey = state.key
+        reportedDraftKey = targetKey
+        let client = self.client
+        draftRenewTask?.cancel()
+        draftRenewTask = Task {
+            while !Task.isCancelled {
+                _ = try? await client.reportDraft(key: targetKey, active: true)
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            }
+        }
+    }
+
+    private func clearDraftPresence(sendFalse: Bool) {
+        draftRenewTask?.cancel()
+        draftRenewTask = nil
+        guard let previous = reportedDraftKey else { return }
+        reportedDraftKey = nil
+        guard sendFalse else { return }
+        let client = self.client
+        Task { _ = try? await client.reportDraft(key: previous, active: false) }
     }
 
     private func composerCard(running: Bool, stopped: Bool) -> some View {

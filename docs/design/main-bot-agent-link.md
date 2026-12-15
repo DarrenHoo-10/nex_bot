@@ -1,6 +1,6 @@
 # 主 Bot 与 Agent 会话关联（第一期）
 
-状态：方案已定，实现中。范围是 Core + Web 前端（Windows、Android 共用）。Apple 端在正式发版前对齐。Agent 区的交互优化放到下一期。
+状态：已实现。范围是 Core、Web 前端（Windows、Android 共用）和 Apple 端（iOS、Mac）。Agent 区的交互优化见 [agent-area-attention.md](agent-area-attention.md)。
 
 界面沿用现有叫法：联系人叫「Agent」，编程会话叫「Agent 会话」。文中的主 Bot 就是用户说的主 Bot。
 
@@ -103,6 +103,11 @@
     - 显式关联的会话可以「解除关联」。
     - 「关联会话」从无主会话里选。
 - 资料面板「设置」页：已经是主 Bot 的显示「主 Bot」，否则显示「设为主 Bot」按钮。
+
+### Apple 端（iOS、Mac）
+- 行为和文案与 Web 相同。项目与会话两块是共用视图 `Shared/BotWorkLinks.swift`，iOS 放在资料页「工作」tab，Mac 放在检查器「工作」页。
+- 点关联会话时，通过 `AgentNotifier.onOpenCliSession` 切到 Agent 区并选中该会话。
+- 启动打开主 Bot 只做一次。从通知、深链或每日待办进入时不改选中。iPhone 直接进入主 Bot 的聊天，iPad 和 Mac 只选中主 Bot。
 
 ## 7. 接口
 

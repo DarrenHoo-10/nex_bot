@@ -64,6 +64,8 @@ enum Theme {
     static let successSoft = dynamic(light: 0x16A34A, dark: 0x4ADE80, lightAlpha: 0.12, darkAlpha: 0.16)
     static let danger = dynamic(light: 0xDC2626, dark: 0xF87171)
     static let offline = dynamic(light: 0x93979C, dark: 0x7A8699)
+    /// Unread result indicator dot in Agent area (`#2f6fdb` light / `#6b9cff` dark).
+    static let attentionDone = dynamic(light: 0x2F6FDB, dark: 0x6B9CFF)
 
     // MARK: - Cool Sapphire Atmosphere & Glass Surfaces
     static let skyBase = dynamic(light: 0xDCE6F5, dark: 0x060B14)

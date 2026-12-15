@@ -13,6 +13,7 @@ struct MainView: View {
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
     @State private var selectedTodo: String?
+    @State private var mainBotOpened = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let inspectorWidth: CGFloat = 296
 
@@ -30,7 +31,9 @@ struct MainView: View {
     }
 
     private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
+        let summary = workspace.state?.cliAgents
+        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
     }
 
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
@@ -196,6 +199,7 @@ struct MainView: View {
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
+            mainBotOpened = true
             selectedTodo = id
             ui.page = .todos
         })
@@ -221,11 +225,13 @@ struct MainView: View {
             }
             AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
             AgentNotifier.shared.onOpenBot = { botID in
+                mainBotOpened = true
                 ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
+                mainBotOpened = true
                 ui.page = .agents
                 ui.agentTimeline = false
                 ui.agentComposing = nil
@@ -255,7 +261,13 @@ struct MainView: View {
         }
         .onChange(of: workspace.selectedBotID) { _, next in
             AgentUI.shared.reader = nil
-            if let next { preferences.selectedAgentID = next }
+            if let next {
+                mainBotOpened = true
+                preferences.selectedAgentID = next
+            }
+        }
+        .onChange(of: workspace.state != nil, initial: true) { _, ready in
+            if ready { openInitialBotIfNeeded() }
         }
         .onChange(of: workspace.contentCacheScope) { old, new in
             AgentUI.shared.reader = nil
@@ -263,16 +275,30 @@ struct MainView: View {
         }
         .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }
         .task(id: workspace.connection) {
-            if workspace.connection == .connected, workspace.selectedBotID == nil {
-                let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
-                if let bot = saved ?? workspace.bots.first { workspace.select(bot.id) }
-            }
+            openInitialBotIfNeeded()
         }
         .onChange(of: model.credential?.token) { old, new in
             if new == nil { agents.stop(); return }
             if old != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {
                 agents.reconnect(force: true)
             }
+        }
+    }
+
+    private func openInitialBotIfNeeded() {
+        guard workspace.state != nil else { return }
+        if !mainBotOpened {
+            mainBotOpened = true
+            let hasFocusedTarget = workspace.selectedBotID.flatMap { workspace.conversation(for: $0).focusedMessageID } != nil
+            if ui.page == .conversation, !hasFocusedTarget, let main = workspace.bots.first(where: \.isMain) {
+                preferences.selectedAgentID = main.id
+                workspace.select(main.id)
+                return
+            }
+        }
+        if workspace.connection == .connected, workspace.selectedBotID == nil {
+            let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
+            if let bot = saved ?? workspace.bots.first { workspace.select(bot.id) }
         }
     }
 }
