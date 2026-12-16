@@ -136,7 +136,7 @@ Fake MCP    : ${mcp.origin}/mcp   (add it as a connector and test; tools: echo, 
 Model       : configured (state.config present)
 Temp dir    : ${root}
 PID         : ${process.pid}
-Commands (stdin): reply <text> | approval | devices | computer-on | computer-script <agent> <deviceName|"device name"> <jsonPath> | clear-scripts | preview-status |
+Commands (stdin): reply <text> | approval | devices | computer-on | computer-script <agent> <deviceName|"device name"> <jsonPath> | clear-scripts | preview-status | web-url |
                   device-exec <deviceName|"device name"> <command> | send <agent> <text> | history <agent> <n> | revoke-others | forget <agent> |
                   memory <agent> <title> | <content> | routine <agent> <name> | peer | status | quit
 Ctrl-C or "quit" stops everything and removes only the temp dir.
@@ -181,6 +181,8 @@ async function command(line) {
     const dropped = model.scripts.length; model.scripts.length = 0; streamQueue.length = 0;
     console.log(`OK cleared ${dropped} queued model turn(s)`);
   }
+  // The built web UI (dist-personal/server/ui) signs in from this link; this mode also keeps the host device.
+  else if (cmd === "web-url") console.log(`web ${core.origin}/#token=${encodeURIComponent(token)}`);
   else if (cmd === "preview-status") {
     console.log("preview " + JSON.stringify({ viewers: core.computerPreview?.size ?? 0, streams: core.computerPreview?.activeStreams ?? 0, droppedFromDevice: core.gateway?.droppedPreviewMessages ?? 0, droppedBackpressure: core.computerPreview?.droppedBackpressureFrames ?? 0 }));
   }

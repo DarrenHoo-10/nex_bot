@@ -14,6 +14,23 @@ struct InputTests {
         }
     }
 
+    @Test func pointerIsAFractionOfTheWindow() throws {
+        let bounds = CGRect(x: 200, y: 300, width: 640, height: 480)
+        #expect(InputTarget.pointer(CGPoint(x: 360, y: 420), in: bounds) == ["x": .double(0.25), "y": .double(0.25)])
+        #expect(InputTarget.pointer(CGPoint(x: 200, y: 780), in: bounds) == ["x": .double(0), "y": .double(1)])
+        #expect(InputTarget.pointer(CGPoint(x: 200 + 640.0 / 3, y: 300), in: bounds) == ["x": .double(0.3333), "y": .double(0)])
+        #expect(InputTarget.pointer(CGPoint(x: 199, y: 400), in: bounds) == nil)
+        #expect(InputTarget.pointer(CGPoint(x: 300, y: 781), in: bounds) == nil)
+        #expect(InputTarget.pointer(CGPoint(x: 0, y: 0), in: .zero) == nil)
+
+        let marked = inputResult("pid-events").pointing(["x": .double(0.5), "y": .double(0.5)])
+        #expect(marked.structured?["via"] == .string("pid-events"))
+        #expect(marked.structured?["pointer"] == ["x": .double(0.5), "y": .double(0.5)])
+        #expect(inputResult("pid-events").pointing(nil).structured?["pointer"] == nil)
+        let failed = ToolResult.error("timeout", "No reply").pointing(["x": .double(0.5), "y": .double(0.5)])
+        #expect(failed.structured?["pointer"] == nil)
+    }
+
     @Test func backgroundEventsCarryWindowRouting() throws {
         let window = WindowInfo(pid: 1, windowId: 4242, appName: "A", title: "T",
                                 bounds: CGRect(x: 200, y: 300, width: 640, height: 480), layer: 0,

@@ -281,6 +281,27 @@ def fixture_suite(d, st_path):
     check("set_value while another view has focus", st.get("name") == "Carol", f"{r['text'][:150]} state={st.get('name')}", r["_ms"])
     canvas_event("press_key", {"key": "b"}, "key b", "set_value gave focus back to the canvas")
 
+    # A background pixel click on a text area that does not hold focus must move focus there, or the text typed
+    # next lands in the field focused before (the Name field here).
+    r, els = elements(d, pid, wid)
+    name = find(els, label="Name")
+    notes = find(els, role="AXTextArea")
+    if check("notes text area present", name and notes, json.dumps({"name": bool(name), "notes": bool(notes)})):
+        d.call("click", {"element_token": name["element_token"]})
+        name_before = state(st_path).get("name")
+        nx, ny = center(notes)
+        r = d.call("click", {"pid": pid, "window_id": wid, "x": nx, "y": ny})
+        p = (r.get("structured") or {}).get("pointer") or {}
+        check("pixel click reports where it landed", not r.get("isError") and 0 < p.get("x", -1) < 1 and 0 < p.get("y", -1) < 1,
+              f"{r['text'][:150]} pointer={p}", r["_ms"])
+        memo = "memo%d" % (time.time() * 1000 % 100000)  # a reused fixture may already hold older notes
+        r = d.call("type_text", {"pid": pid, "window_id": wid, "text": memo})
+        st = state(st_path, lambda s: memo in (s.get("notes") or ""))
+        check("pixel click on a text area moves focus before typing (background)",
+              memo in (st.get("notes") or "") and st.get("name") == name_before,
+              f"{r['text'][:150]} notes={st.get('notes')!r} name={st.get('name')!r}", r["_ms"])
+        d.call("click", {"pid": pid, "window_id": wid, "x": cx, "y": cy})  # give the canvas focus back
+
     cur1 = (d.call("get_cursor_position", {}).get("structured") or {})
     check("real cursor unchanged by background input", cur0 and cur1 and abs(cur0.get("x", 0) - cur1.get("x", 0)) < 1 and abs(cur0.get("y", 0) - cur1.get("y", 0)) < 1,
           f"{cur0} -> {cur1}")

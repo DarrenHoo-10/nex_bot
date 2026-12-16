@@ -6,6 +6,17 @@ func inputResult(_ via: String, confirmed: Bool = false) -> ToolResult {
     return .ok("\(via) \(effect)", structured: ["via": .string(via), "effect": .string(effect)])
 }
 
+extension ToolResult {
+    /// Adds `structured.pointer` (see `InputTarget.pointer(at:)`) so a live preview can mark where the action landed.
+    func pointing(_ pointer: JSONValue?) -> ToolResult {
+        guard let pointer, !isError, var fields = structured?.objectValue ?? (structured == nil ? [:] : nil) else { return self }
+        fields["pointer"] = pointer
+        var result = self
+        result.structured = .object(fields)
+        return result
+    }
+}
+
 extension ToolArgs {
     func inputMode() throws -> String {
         let mode = try string("delivery_mode") ?? "background"
@@ -139,6 +150,24 @@ struct InputTarget {
         }
         return try visible(point)
     }
+
+    /// A screen point as fractions (0…1) of the target window, origin top-left: the same frame a preview captures.
+    /// Nil without a window or outside it.
+    func pointer(at point: CGPoint?) -> JSONValue? {
+        guard let point, let bounds = window?.bounds else { return nil }
+        return Self.pointer(point, in: bounds)
+    }
+
+    static func pointer(_ point: CGPoint, in bounds: CGRect) -> JSONValue? {
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let x = (point.x - bounds.minX) / bounds.width, y = (point.y - bounds.minY) / bounds.height
+        guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { return nil }
+        let rounded = { (v: CGFloat) in JSONValue.double((Double(v) * 10_000).rounded() / 10_000) }
+        return .object(["x": rounded(x), "y": rounded(y)])
+    }
+
+    /// Where an element action lands: the element's center.
+    var elementPoint: CGPoint? { element?.frame.map { CGPoint(x: $0.midX, y: $0.midY) } }
 
     func center() throws -> CGPoint {
         let frame = element == nil ? (window?.bounds ?? desktop?.frame) : element?.frame

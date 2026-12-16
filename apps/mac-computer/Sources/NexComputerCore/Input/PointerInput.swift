@@ -48,12 +48,13 @@ enum PointerInput {
         if let requested, actions[requested] == nil { throw ToolError.invalid("Unsupported click action") }
         let target = try InputTarget(args)
         let pixel = try target.element == nil ? target.pixel(args) : nil
+        let landed = target.pointer(at: pixel ?? target.elementPoint)
         if target.background, flags.isEmpty {
             if let node = target.element {
                 if requested == nil, button == .left, count == 1, node.isText || node.isSecure {
                     try target.ticket.check()
                     if node.set(kAXFocusedAttribute, kCFBooleanTrue) {
-                        return inputResult("ax-focus", confirmed: node.focused)
+                        return inputResult("ax-focus", confirmed: node.focused).pointing(landed)
                     }
                 }
                 let action: String?
@@ -65,8 +66,11 @@ enum PointerInput {
                 }
                 if let key = requested ?? action, let name = actions[key],
                    requested != nil || node.actions.contains(name),
-                   let result = try perform(name, on: node, target: target) { return result }
+                   let result = try perform(name, on: node, target: target) { return result.pointing(landed) }
             } else if let pixel, let hit = target.hit(at: pixel) {
+                if requested == nil, button == .left, count == 1 {
+                    try focusTextField(at: hit, target: target)
+                }
                 let action: String?
                 switch kind {
                 case .double: action = "AXOpen"
@@ -75,7 +79,7 @@ enum PointerInput {
                 }
                 if let action, let node = hit.ancestorForInput({ $0.actions.contains(action) }),
                    target.owns(node), let result = try perform(action, on: node, target: target) {
-                    return result
+                    return result.pointing(landed)
                 }
             }
         }
@@ -83,7 +87,17 @@ enum PointerInput {
         let point = try pixel ?? target.center()
         return try await target.deliver {
             try await InputEvents.run(target, flags: flags) { try await $0.click(at: point, button: button, count: count) }
-        }
+        }.pointing(landed)
+    }
+
+    /// Pid-targeted mouse events reach an app that is not active, but AppKit does not move keyboard focus for them,
+    /// so text typed next would land in whichever field held focus before. Focus the clicked field through AX first;
+    /// the pixel click still follows and places the caret.
+    private static func focusTextField(at hit: AXNode, target: InputTarget) throws {
+        guard let field = hit.ancestorForInput({ $0.isText || $0.isSecure }), target.owns(field),
+              field.enabled, !field.focused else { return }
+        try target.ticket.check()
+        _ = field.set(kAXFocusedAttribute, kCFBooleanTrue)
     }
 
     private static func perform(_ action: String, on node: AXNode, target: InputTarget) throws -> ToolResult? {
@@ -106,7 +120,7 @@ enum PointerInput {
         guard !target.background else { return inputResult("noop", confirmed: true) }
         return try await target.deliver {
             try await InputEvents.run(target) { try $0.move(to: point) }
-        }
+        }.pointing(target.pointer(at: point))
     }
 
     static func scroll(_ args: ToolArgs) async throws -> ToolResult {
@@ -119,13 +133,15 @@ enum PointerInput {
         let amount = try args.inputInteger("amount", default: 3, minimum: 1, maximum: Int(Int32.max))
         let target = try InputTarget(args)
         let pixel = try args.has("x") || args.has("y") ? target.pixel(args) : nil
+        // A scroll without a point or element goes to the window center; that is not worth marking.
+        let landed = target.pointer(at: pixel ?? target.elementPoint)
         if by == "page", target.background, flags.isEmpty {
             let action = "AXScroll\(direction.capitalized)ByPage"
             let initial = target.element ?? pixel.flatMap(target.hit)
             if let initial, let node = initial.ancestorForInput({ node in
                 (CFEqual(node.element, initial.element) || node.role == kAXScrollAreaRole) && node.actions.contains(action)
             }), target.owns(node), try node.inputAction(action, via: "ax-scroll", ticket: target.ticket) {
-                return inputResult("ax-scroll")
+                return inputResult("ax-scroll").pointing(landed)
             }
         }
         let point = try pixel ?? target.center()
@@ -133,7 +149,7 @@ enum PointerInput {
         let dy = direction == "up" ? amount : (direction == "down" ? -amount : 0)
         return try await target.deliver {
             try await InputEvents.run(target, flags: flags) { try $0.scroll(at: point, dx: Int32(dx), dy: Int32(dy)) }
-        }
+        }.pointing(landed)
     }
 
     static func drag(_ args: ToolArgs) async throws -> ToolResult {
@@ -144,6 +160,6 @@ enum PointerInput {
                                 steps: args.inputInteger("steps", default: 12, minimum: 1, maximum: Int.max - 2))
         return try await target.deliver {
             try await InputEvents.run(target, flags: flags) { try await $0.drag(path) }
-        }
+        }.pointing(target.pointer(at: path.end))
     }
 }
