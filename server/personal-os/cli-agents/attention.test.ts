@@ -931,8 +931,8 @@ describe("Bot dispatch input guard integration", () => {
     );
     await f.chat(b1, "再发一条", "bot-own-send-2");
     expect(f.result("bot-send-2")).toMatchObject({ sent: true, key });
-    // Ensure it did not sit through a cooldown
-    expect(Date.now() - secondStart).toBeLessThan(1500);
+    // Ensure it did not sit through a wait timeout (worker spawn on Windows can take ~1.7s)
+    expect(Date.now() - secondStart).toBeLessThan(4000);
   }, 60_000);
 
   it("rolls back new dispatch, follow-up and rework on wait timeout and returns the exact message to the model", async () => {
@@ -1003,4 +1003,174 @@ describe("Bot dispatch input guard integration", () => {
     });
     expect(d1.ops("send")).toHaveLength(0);
   }, 60_000);
+});
+
+describe("review fixes (#4, #5, #7, #14)", () => {
+  it("resolves needs_user on human send and never lets decide hide a running session (#4)", async () => {
+    const f = await fixture({ graceMs: 0 });
+    const d1 = await f.connect("mac-decide", [wire("s1", "/w/app", { state: "idle" })]);
+    const k1 = d1.key("s1");
+    const b1 = f.bot("后端助手");
+    const clock = 50_000;
+    const attention = new CliAttention(f.app.store, f.app.cliHub, f.app.botLinks, () => {}, { clock: () => clock });
+    cleanups.push(() => attention.close());
+
+    f.app.store.insert("bot_cli_dispatches", {
+      id: "d-decide-1", bot_id: b1, session_key: k1, title: "定方案", done_when_json: "[]",
+      status: "needs_user", rework_count: 0, after_turn: 1, sent_at: 40_000, question: "选 A 还是 B？",
+      created_at: 40_000, updated_at: 40_000,
+    });
+    attention.flush();
+    expect(attention.snapshot().sessions.find((s) => s.key === k1)?.phase).toBe("decide");
+    expect(attention.snapshot().needsYou).toBe(1);
+
+    // While the session is running, working takes precedence over decide.
+    d1.sessions([wire("s1", "/w/app", { state: "running" })]);
+    await until(() => f.app.cliHub.session(k1)?.state === "running", "s1 running");
+    attention.flush();
+    expect(attention.snapshot().sessions.find((s) => s.key === k1)?.phase).toBe("working");
+    expect(attention.snapshot().needsYou).toBe(0);
+
+    // Back to idle -> decide returns; then a direct human send clears needs_user and notifies Bot.
+    d1.sessions([wire("s1", "/w/app", { state: "idle" })]);
+    await until(() => f.app.cliHub.session(k1)?.state === "idle", "s1 idle");
+    attention.flush();
+    expect(attention.snapshot().sessions.find((s) => s.key === k1)?.phase).toBe("decide");
+
+    await f.app.cliHub.send("owner-session-1", k1, "选 A");
+    attention.flush();
+    expect(f.app.store.get("SELECT status FROM bot_cli_dispatches WHERE id='d-decide-1'")?.status).toBe("cancelled");
+    expect(attention.snapshot().needsYou).toBe(0);
+    expect(attention.snapshot().sessions.find((s) => s.key === k1)?.phase).not.toBe("decide");
+    expect(f.app.store.all("SELECT content FROM agent_messages WHERE bot_id=? AND content LIKE '%定方案%'", b1)).toHaveLength(1);
+  });
+
+  it("classifies turn unread/error by turn actor: automated actors silent, human send during dispatch counts (#5)", async () => {
+    const f = await fixture({ graceMs: 0 });
+    const d1 = await f.connect("mac-actors", [
+      wire("s-team", "/w/team", { state: "idle" }),
+      wire("s-sup", "/w/sup", { state: "idle" }),
+      wire("s-bot-plain", "/w/bot", { state: "idle" }),
+      wire("s-human-disp", "/w/hdisp", { state: "idle" }),
+    ]);
+    const [kTeam, kSup, kBotPlain, kHumanDisp] = [d1.key("s-team"), d1.key("s-sup"), d1.key("s-bot-plain"), d1.key("s-human-disp")];
+    const b1 = f.bot("助手");
+    let clock = 60_000;
+    const attention = new CliAttention(f.app.store, f.app.cliHub, f.app.botLinks, () => {}, { clock: () => clock });
+    cleanups.push(() => attention.close());
+
+    // Team queued via workbench keeps its `team:*` actor on drain -> error & done do NOT trigger needsYou/unread.
+    await f.app.cliWorkbench.submit("team:run-1:lead", kTeam, {
+      delivery: "queue", text: "汇总结果", clientMessageId: "cm-team-1", requestId: "req-team-1",
+    });
+    await until(() => d1.ops("send").some((op) => op.args.ref === "claude:s-team"), "team queued sent");
+    clock += 100;
+    d1.turn("s-team", 1, "error", clock, "worker timeout");
+    await until(() => f.app.cliHub.lastTurn(kTeam)?.turn === 1, "team turn ended");
+    attention.flush();
+    expect(attention.snapshot().sessions.find((s) => s.key === kTeam)).toBeUndefined();
+    expect(attention.snapshot().needsYou).toBe(0);
+
+    // Supervisor and untitled Bot sends do NOT create done unread or error needsYou.
+    await f.app.cliHub.send("supervisor", kSup, "继续");
+    await f.app.cliHub.send(`bot:${b1}`, kBotPlain, "看一下状态");
+    clock += 100;
+    d1.turn("s-sup", 1, "end", clock);
+    d1.turn("s-bot-plain", 1, "error", clock, "api error");
+    await until(() => f.app.cliHub.lastTurn(kBotPlain)?.turn === 1, "bot plain ended");
+    attention.flush();
+    expect(attention.snapshot().sessions.find((s) => s.key === kSup)).toBeUndefined();
+    expect(attention.snapshot().sessions.find((s) => s.key === kBotPlain)).toBeUndefined();
+    expect(attention.snapshot().needsYou).toBe(0);
+    expect(attention.snapshot().unread).toBe(0);
+
+    // Human send during an active Bot dispatch IS a human turn (shows done once dispatch finishes, or error if failed).
+    f.app.store.insert("bot_cli_dispatches", {
+      id: "d-active", bot_id: b1, session_key: kHumanDisp, title: "派活", done_when_json: "[]",
+      status: "running", rework_count: 0, after_turn: 5, sent_at: clock, created_at: clock, updated_at: clock,
+    });
+    await f.app.cliHub.send("owner-web-session", kHumanDisp, "我自己问一句");
+    clock += 100;
+    d1.turn("s-human-disp", 1, "error", clock, "user turn failed");
+    await until(() => f.app.cliHub.lastTurn(kHumanDisp)?.turn === 1, "human during dispatch ended");
+    attention.flush();
+    expect(attention.snapshot().sessions.find((s) => s.key === kHumanDisp)?.phase).toBe("error");
+    expect(attention.snapshot().needsYou).toBe(1);
+  });
+
+  it("only calls global changed() on needsYou delta, cleans removed rows, trims old idle project owners, enforces maxWait, and ignores unknown /seen (#7, #14)", async () => {
+    const f = await fixture({ graceMs: 0 });
+    const nowMs = 100 * 60 * 60_000;
+    const oldMs = nowMs - 72 * 60 * 60_000;
+    const d1 = await f.connect("mac-perf", [
+      wire("s-recent", "/w/proj", { state: "idle", lastActivityAt: nowMs - 1000 }),
+      wire("s-old", "/w/proj", { state: "idle", lastActivityAt: oldMs }),
+      wire("s-drop", "/w/other", { state: "idle", lastActivityAt: nowMs - 500 }),
+    ]);
+    const [kRecent, kOld, kDrop] = [d1.key("s-recent"), d1.key("s-old"), d1.key("s-drop")];
+    const b1 = f.bot("项目助手");
+    f.app.botLinks.addProject(b1, d1.id, "/w/proj");
+
+    let clock = nowMs;
+    let globalChanged = 0;
+    const attention = new CliAttention(f.app.store, f.app.cliHub, f.app.botLinks, () => { globalChanged += 1; }, {
+      debounceMs: 40,
+      maxWaitMs: 90,
+      clock: () => clock,
+    });
+    cleanups.push(() => attention.close());
+
+    // Old (>48h) idle project-owned session is omitted from snapshot, while recent (<48h) stays included.
+    const initial = attention.snapshot();
+    expect(initial.sessions.some((s) => s.key === kRecent && s.owner?.botId === b1)).toBe(true);
+    expect(initial.sessions.some((s) => s.key === kOld)).toBe(false);
+    // Watching the old session brings its owner into the snapshot for SessionOwner bar.
+    const unwatch = f.app.cliHub.subscribe(kOld, () => {});
+    attention.flush();
+    expect(attention.snapshot().sessions.some((s) => s.key === kOld && s.owner?.botId === b1)).toBe(true);
+    unwatch();
+
+    // Non-needsYou transition (done -> seen -> idle) pushes to listeners WITHOUT calling global changed().
+    globalChanged = 0;
+    clock += 100;
+    d1.turn("s-drop", 1, "end", clock);
+    await until(() => f.app.cliHub.lastTurn(kDrop)?.turn === 1, "drop turn");
+    attention.flush();
+    expect(attention.snapshot().unread).toBe(1);
+    expect(globalChanged).toBe(0);
+
+    // needsYou transition (error) DOES call global changed().
+    clock += 100;
+    d1.turn("s-drop", 2, "error", clock, "boom");
+    await until(() => f.app.cliHub.lastTurn(kDrop)?.turn === 2, "drop error turn");
+    attention.flush();
+    expect(attention.snapshot().needsYou).toBe(1);
+    expect(globalChanged).toBe(1);
+
+    // #14: seen() on an unknown key does NOT insert a row into cli_session_attention.
+    const unknownKey = `${d1.id}:claude:nonexistent`;
+    attention.seen(unknownKey);
+    expect(f.app.store.get("SELECT * FROM cli_session_attention WHERE session_key=?", unknownKey)).toBeUndefined();
+
+    // Removing a session deletes its row from cli_session_attention.
+    expect(f.app.store.get("SELECT * FROM cli_session_attention WHERE session_key=?", kDrop)).toBeDefined();
+    d1.sessions([wire("s-recent", "/w/proj", { state: "idle", lastActivityAt: nowMs - 1000 }), wire("s-old", "/w/proj", { state: "idle", lastActivityAt: oldMs })], { full: true });
+    await until(() => f.app.cliHub.session(kDrop) === null, "s-drop removed");
+    expect(f.app.store.get("SELECT * FROM cli_session_attention WHERE session_key=?", kDrop)).toBeUndefined();
+
+    // Debounce maxWait guarantees flush even under continuous notify() bursts.
+    let pushes = 0;
+    const off = attention.onChange(() => { pushes += 1; });
+    clock += 100;
+    d1.turn("s-recent", 1, "end", clock);
+    await until(() => f.app.cliHub.lastTurn(kRecent)?.turn === 1, "recent turn");
+    // Repeatedly schedule every 20ms (< 40ms debounce) while advancing clock past maxWaitMs (90ms).
+    for (let i = 0; i < 6; i++) {
+      clock += 25;
+      attention.notify();
+      await wait(20);
+    }
+    expect(pushes).toBeGreaterThanOrEqual(1);
+    off();
+  });
 });

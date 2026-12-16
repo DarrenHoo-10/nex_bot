@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS bot_cli_dispatches (
   after_turn INTEGER NOT NULL DEFAULT 0,
   base_turn INTEGER,
   base_ended_at INTEGER,
+  prompt_hash TEXT,
   sent_at INTEGER NOT NULL,
   result_turn INTEGER,
   result_reason TEXT,
@@ -42,6 +43,8 @@ CREATE TABLE IF NOT EXISTS bot_cli_dispatches (
   result_text TEXT,
   question TEXT,
   delivered_at INTEGER,
+  delivery_task_id TEXT,
+  delivery_attempts INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;

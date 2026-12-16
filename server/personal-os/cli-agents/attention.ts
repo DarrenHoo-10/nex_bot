@@ -5,17 +5,25 @@ import {
   CLI_LIMITS,
   type CliAttentionPhase,
   type CliAttentionView,
+  type CliSessionKey,
 } from "../../../shared/cli-agents.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
-import type { CliAgentHub, CliTurnEvent } from "./hub.ts";
+import type { CliAgentHub, CliListDelta, CliTurnEvent } from "./hub.ts";
 
 export const ATTENTION_DEBOUNCE_MS = 300;
+export const ATTENTION_MAX_WAIT_MS = 1_500;
+/** Idle project-owned sessions older than 48h are omitted from the snapshot unless explicitly linked or watched. */
+export const IDLE_OWNER_WINDOW_MS = 48 * 60 * 60_000;
+export const IDLE_OWNER_MAX = 200;
 export const DRAFT_TTL_MS = 20_000;
 export const HUMAN_SEND_COOLDOWN_MS = 30_000;
 export const INPUT_GUARD_MAX_MS = 90_000;
 export const INPUT_GUARD_STEP_MS = 1_000;
 export const INPUT_GUARD_TIMEOUT_MESSAGE = "用户正在这个会话里输入，请稍后再发";
+export const INPUT_GUARD_ABORTED_MESSAGE = "任务已停止，已取消发送";
+
+const SQL_IN_CHUNK = 500;
 
 const PHASE_RANK: Record<CliAttentionPhase, number> = {
   error: 0,
@@ -38,6 +46,8 @@ export interface CliAttentionSnapshot {
 
 export interface CliAttentionOptions {
   debounceMs?: number;
+  maxWaitMs?: number;
+  idleOwnerWindowMs?: number;
   clock?: () => number;
 }
 
@@ -45,16 +55,24 @@ const EMPTY_SNAPSHOT_JSON = JSON.stringify({ sessions: [], needsYou: 0, unread: 
 
 export class CliAttention {
   private readonly debounceMs: number;
+  private readonly maxWaitMs: number;
+  private readonly idleOwnerWindowMs: number;
   private readonly clock: () => number;
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
+  private readonly lastSendActor = new Map<string, string>();
+  private readonly idleSince = new Map<string, number>();
   private readonly offTurnEnd: () => void;
+  private readonly offSend: () => void;
   private readonly offList: () => void;
   private readonly offRequests: () => void;
   private readonly offSummary: () => void;
+  private readonly offWatch: () => void;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private firstDirtyAt: number | null = null;
   private cached: CliAttentionSnapshot | null = null;
   private dirty = true;
   private lastPublishedJson: string | null = null;
+  private lastPublishedNeedsYou: number | null = null;
   private closed = false;
 
   constructor(
@@ -65,11 +83,23 @@ export class CliAttention {
     options: CliAttentionOptions = {},
   ) {
     this.debounceMs = options.debounceMs ?? ATTENTION_DEBOUNCE_MS;
+    this.maxWaitMs = Math.max(this.debounceMs, options.maxWaitMs ?? ATTENTION_MAX_WAIT_MS);
+    this.idleOwnerWindowMs = options.idleOwnerWindowMs ?? IDLE_OWNER_WINDOW_MS;
     this.clock = options.clock ?? now;
+    // Drop orphaned attention rows left by sessions that were deleted while Core was down.
+    this.store.run(
+      "DELETE FROM cli_session_attention WHERE workspace_id=? AND owner_user_id=? AND session_key NOT IN (SELECT key FROM cli_agent_sessions)",
+      this.store.workspace,
+      this.store.owner,
+    );
     this.offTurnEnd = hub.onTurnEnd((event) => this.onTurnEnd(event));
-    this.offList = hub.onList(() => this.schedule());
+    this.offSend = hub.onSend((actor, key) => this.onSend(actor, key));
+    this.offList = hub.onList((delta) => this.onList(delta));
     this.offRequests = hub.onRequests(() => this.schedule());
     this.offSummary = hub.onSummary(() => this.schedule());
+    this.offWatch = hub.onWatchChange((key) => {
+      if (this.botLinks.ownerOf(key)) this.schedule();
+    });
   }
 
   close(): void {
@@ -78,11 +108,16 @@ export class CliAttention {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.firstDirtyAt = null;
     this.offTurnEnd();
+    this.offSend();
     this.offList();
     this.offRequests();
     this.offSummary();
+    this.offWatch();
     this.listeners.clear();
+    this.lastSendActor.clear();
+    this.idleSince.clear();
   }
 
   /** Called when BotLinks ownership or dispatch state changes. */
@@ -90,7 +125,7 @@ export class CliAttention {
     this.schedule();
   }
 
-  /** Current full attention snapshot. */
+  /** Current attention snapshot. */
   snapshot(): CliAttentionSnapshot {
     if (!this.cached || this.dirty) {
       const next = this.compute();
@@ -98,6 +133,7 @@ export class CliAttention {
       this.dirty = false;
       if (this.lastPublishedJson === null) {
         this.lastPublishedJson = JSON.stringify(next);
+        this.lastPublishedNeedsYou = next.needsYou;
       }
     }
     return this.cached;
@@ -115,9 +151,10 @@ export class CliAttention {
     return () => { this.listeners.delete(listener); };
   }
 
-  /** Marks one session as seen at current Core time and recomputes immediately. */
+  /** Marks one existing session as seen at current Core time and recomputes immediately. Unknown keys are ignored. */
   seen(key: string): void {
     if (this.closed) return;
+    if (!this.hub.session(key)) return;
     const at = this.clock();
     this.store.run(
       `INSERT INTO cli_session_attention(session_key, workspace_id, owner_user_id, turn_by_bot, seen_at)
@@ -144,10 +181,60 @@ export class CliAttention {
     this.flush();
   }
 
+  private onSend(actor: string, key: CliSessionKey): void {
+    if (this.closed) return;
+    this.lastSendActor.set(key, actor);
+  }
+
+  private onList(delta: CliListDelta): void {
+    if (this.closed) return;
+    if (delta.removes.length) {
+      this.store.transaction(() => {
+        for (let offset = 0; offset < delta.removes.length; offset += SQL_IN_CHUNK) {
+          const chunk = delta.removes.slice(offset, offset + SQL_IN_CHUNK);
+          const placeholders = chunk.map(() => "?").join(",");
+          this.store.run(
+            `DELETE FROM cli_session_attention WHERE workspace_id=? AND owner_user_id=? AND session_key IN (${placeholders})`,
+            this.store.workspace,
+            this.store.owner,
+            ...chunk,
+          );
+        }
+      });
+      for (const key of delta.removes) {
+        this.lastSendActor.delete(key);
+        this.idleSince.delete(key);
+      }
+    }
+    this.schedule();
+  }
+
+  /** Determines whether a finished turn was started by an automated actor (Bot, team, supervisor, secret wakeup). */
+  private isAutomatedTurn(key: string, prevTurnEndedAt: number | null): boolean {
+    const observed = this.lastSendActor.get(key);
+    if (observed !== undefined) {
+      this.lastSendActor.delete(key);
+      return !isHumanSendActor(observed);
+    }
+    const op = this.store.get(
+      `SELECT created_by, created_at FROM cli_agent_ops
+       WHERE session_key=? AND op IN ('send','steer') AND status!='failed'
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      key,
+    );
+    if (op && (prevTurnEndedAt === null || Number(op.created_at) >= prevTurnEndedAt)) {
+      return !isHumanSendActor(String(op.created_by ?? ""));
+    }
+    if (this.store.get("SELECT 1 FROM cli_team_workers WHERE session_key=? LIMIT 1", key)) {
+      return true;
+    }
+    return this.botLinks.hasRunningDispatch(key);
+  }
+
   private onTurnEnd(event: CliTurnEvent): void {
     if (this.closed) return;
     const existing = this.store.get(
-      "SELECT turn_device_ended_at FROM cli_session_attention WHERE session_key=?",
+      "SELECT turn_ended_at, turn_device_ended_at FROM cli_session_attention WHERE session_key=?",
       event.key,
     );
     // Same device endedAt means a replayed turn after reconnect/restart: ignore so read turns stay read.
@@ -155,7 +242,8 @@ export class CliAttention {
       return;
     }
     const at = this.clock();
-    const byBot = this.botLinks.hasRunningDispatch(event.key) ? 1 : 0;
+    const prevEndedAt = typeof existing?.turn_ended_at === "number" ? existing.turn_ended_at : null;
+    const byBot = this.isAutomatedTurn(event.key, prevEndedAt) ? 1 : 0;
     const turnError = typeof event.error === "string" && event.error.length > 0
       ? event.error.slice(0, CLI_LIMITS.turnError)
       : null;
@@ -185,11 +273,16 @@ export class CliAttention {
   private schedule(): void {
     if (this.closed) return;
     this.dirty = true;
+    const t = this.clock();
+    if (this.firstDirtyAt === null) this.firstDirtyAt = t;
+    const remainingMax = Math.max(0, this.maxWaitMs - (t - this.firstDirtyAt));
+    const delay = Math.min(this.debounceMs, remainingMax);
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = null;
+      this.firstDirtyAt = null;
       this.recompute();
-    }, this.debounceMs);
+    }, delay);
     this.timer.unref?.();
   }
 
@@ -200,6 +293,7 @@ export class CliAttention {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.firstDirtyAt = null;
     this.dirty = true;
     this.recompute();
   }
@@ -211,18 +305,40 @@ export class CliAttention {
     this.dirty = false;
     const digest = JSON.stringify(next);
     const previous = this.lastPublishedJson ?? EMPTY_SNAPSHOT_JSON;
+    const prevNeedsYou = this.lastPublishedNeedsYou ?? 0;
     this.lastPublishedJson = digest;
+    this.lastPublishedNeedsYou = next.needsYou;
     if (digest === previous) return;
     for (const listener of Array.from(this.listeners)) {
       try { listener(next); } catch { /* a broken listener must not stop the others */ }
     }
-    this.changed();
+    // Only notify global /api/state (SSE + channel scans) when the badge count actually changes.
+    if (next.needsYou !== prevNeedsYou) {
+      this.changed();
+    }
+  }
+
+  private loadRows(keys: readonly string[]): Map<string, Row> {
+    const existingRows = new Map<string, Row>();
+    if (!keys.length) return existingRows;
+    for (let offset = 0; offset < keys.length; offset += SQL_IN_CHUNK) {
+      const chunk = keys.slice(offset, offset + SQL_IN_CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      for (const row of this.store.all(
+        `SELECT * FROM cli_session_attention WHERE workspace_id=? AND owner_user_id=? AND session_key IN (${placeholders})`,
+        this.store.workspace,
+        this.store.owner,
+        ...chunk,
+      )) {
+        existingRows.set(String(row.session_key), row);
+      }
+    }
+    return existingRows;
   }
 
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
-    const listed = this.hub.list().sessions;
-    const visible = listed.filter((session) => !session.hidden && !session.archived);
+    const visible = this.hub.visibleSessions();
     const { owners, dispatches } = this.botLinks.attentionData(visible);
     const asked = new Set(
       this.store
@@ -231,19 +347,17 @@ export class CliAttention {
     );
     for (const card of this.hub.secretRequestsProvider?.() ?? []) asked.add(card.key);
 
-    const existingRows = new Map<string, Row>();
-    for (const row of this.store.all(
-      "SELECT * FROM cli_session_attention WHERE workspace_id=? AND owner_user_id=?",
-      this.store.workspace,
-      this.store.owner,
-    )) {
-      existingRows.set(String(row.session_key), row);
+    const existingRows = this.loadRows(visible.map((session) => session.key));
+    const visibleKeys = new Set(visible.map((session) => session.key));
+    for (const key of this.idleSince.keys()) {
+      if (!visibleKeys.has(key)) this.idleSince.delete(key);
     }
 
     const views: CliAttentionView[] = [];
     const updates: Array<{ key: string; phase: CliAttentionPhase; since: number }> = [];
     let needsYou = 0;
     let unread = 0;
+    let idleProjectOwners = 0;
 
     for (const session of visible) {
       const row = existingRows.get(session.key);
@@ -259,7 +373,7 @@ export class CliAttention {
       let phase: CliAttentionPhase;
       if (session.online && (session.state === "waiting" || asked.has(session.key))) {
         phase = "needs_you";
-      } else if (dispatch?.status === "needs_user") {
+      } else if (dispatch?.status === "needs_user" && session.state !== "running") {
         phase = "decide";
       } else if (turnReason === "error" && unseenHumanTurn && session.state !== "running") {
         phase = "error";
@@ -275,15 +389,34 @@ export class CliAttention {
         phase = "idle";
       }
 
-      const inSnapshot = phase !== "idle" || owner !== undefined || dispatch !== undefined;
+      let showIdleOwner = false;
+      if (phase === "idle" && !dispatch && owner !== undefined) {
+        if (owner.origin !== "project" || this.hub.isWatched(session.key)) {
+          showIdleOwner = true;
+        } else if (idleProjectOwners < IDLE_OWNER_MAX && session.lastActivityAt >= at - this.idleOwnerWindowMs) {
+          showIdleOwner = true;
+          idleProjectOwners += 1;
+        }
+      }
+      const inSnapshot = phase !== "idle" || dispatch !== undefined || showIdleOwner;
+
       const prevPhase = typeof row?.phase === "string" ? row.phase : null;
       const prevSince = typeof row?.phase_since === "number" ? row.phase_since : null;
       let since: number;
       if (prevPhase === phase && prevSince !== null) {
         since = prevSince;
+      } else if (phase === "idle" && row === undefined) {
+        const cachedIdle = this.idleSince.get(session.key);
+        if (cachedIdle !== undefined) {
+          since = cachedIdle;
+        } else {
+          since = at;
+          if (inSnapshot) this.idleSince.set(session.key, since);
+        }
       } else {
         since = at;
-        if (inSnapshot || row !== undefined) {
+        this.idleSince.delete(session.key);
+        if (phase !== "idle" || row !== undefined) {
           updates.push({ key: session.key, phase, since });
         }
       }
@@ -410,17 +543,19 @@ export class CliInputGuard {
     return false;
   }
 
-  /** Waits until `key` is no longer blocked, or throws the user-typing error after `maxMs`. */
-  async wait(key: string, options: { maxMs?: number; stepMs?: number } = {}): Promise<void> {
+  /** Waits until `key` is no longer blocked, throws if aborted, or throws the user-typing error after `maxMs`. */
+  async wait(key: string, options: { maxMs?: number; stepMs?: number; shouldAbort?: () => boolean } = {}): Promise<void> {
     const maxMs = options.maxMs ?? this.defaultMaxMs;
     const stepMs = Math.max(1, options.stepMs ?? this.defaultStepMs);
     const deadline = this.clock() + maxMs;
     while (this.blocked(key)) {
+      if (options.shouldAbort?.()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
       const remaining = deadline - this.clock();
       if (remaining <= 0) {
         throw new Error(INPUT_GUARD_TIMEOUT_MESSAGE);
       }
       await this.sleep(Math.min(stepMs, remaining));
     }
+    if (options.shouldAbort?.()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
   }
 }

@@ -528,7 +528,7 @@ export class CliAgentWorkbench {
     // two leaves a pending row instead of a message nobody can account for.
     const entryId = this.store.transaction(() => {
       this.images?.publish(input.text, session.deviceId);
-      return this.insertEntry(workbenchId, key, input, { status: input.regenerate ? "claimed" : "pending" });
+      return this.insertEntry(workbenchId, key, input, { status: input.regenerate ? "claimed" : "pending", actor });
     });
     if (input.delivery === "queue" || endedGuide || (input.delivery === "send" && afterCompact)) {
       this.pushQueue(workbenchId);
@@ -712,7 +712,7 @@ export class CliAgentWorkbench {
     return row && row.op_id !== null ? String(row.op_id) : null;
   }
 
-  private insertEntry(workbenchId: string, key: string, input: WorkbenchSubmitInput, extra: { status: CliQueueStatus; compactFingerprint?: string }): string {
+  private insertEntry(workbenchId: string, key: string, input: WorkbenchSubmitInput, extra: { status: CliQueueStatus; compactFingerprint?: string; actor?: string }): string {
     const at = now();
     const entryId = id();
     const next = Number(this.store.get("SELECT next_seq FROM cli_agent_queue_state WHERE workbench_id=?", workbenchId)?.next_seq ?? 1);
@@ -721,7 +721,12 @@ export class CliAgentWorkbench {
       this.store.insert("cli_agent_outbox", {
         id: entryId, workbench_id: workbenchId, session_key: key, seq,
         client_message_id: input.clientMessageId, request_id: input.requestId,
-        body: this.store.encrypt(JSON.stringify({ text: input.text, ...(input.regenerate ? { regenerate: true } : {}), ...(input.attachments?.length ? { attachments: input.attachments } : {}) })),
+        body: this.store.encrypt(JSON.stringify({
+          text: input.text,
+          ...(extra.actor ? { actor: extra.actor } : {}),
+          ...(input.regenerate ? { regenerate: true } : {}),
+          ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+        })),
         revises_message_id: input.revisesMessageId ?? null,
         delivery: input.delivery, status: extra.status, error_code: null,
         op_id: null, version: 1, created_at: at, updated_at: at,
@@ -991,6 +996,11 @@ export class CliAgentWorkbench {
     catch { return {}; }
   }
 
+  private entryActor(row: Row): string {
+    const { actor } = this.entryBody(row);
+    return typeof actor === "string" && actor ? actor : "workbench";
+  }
+
   private entryText(row: Row): string {
     const { text } = this.entryBody(row);
     return typeof text === "string" ? text : "";
@@ -1089,7 +1099,7 @@ export class CliAgentWorkbench {
     this.pushQueue(workbenchId);
     const outcome: DispatchOutcome = {};
     const before = this.hub.lastTurn(key);
-    const failure = await this.dispatch("workbench", key, session.deviceId, "send", String(head.id), outcome);
+    const failure = await this.dispatch(this.entryActor(head), key, session.deviceId, "send", String(head.id), outcome);
     if (!failure) {
       this.pushQueue(workbenchId);
       // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.

@@ -342,6 +342,8 @@ export class CliAgentHub {
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
   onSendObserver: ((actor: string, key: CliSessionKey) => void) | null = null;
+  private readonly sendListeners = new Set<(actor: string, key: CliSessionKey) => void>();
+  private readonly watchListeners = new Set<(key: CliSessionKey, watched: boolean) => void>();
   private readonly coreAnswerHandlers = new Map<string, CoreAnswerHandler>();
   private teamCallHandler: TeamCallHandler | null = null;
   private secretCallHandler: SecretCallHandler | null = null;
@@ -435,6 +437,8 @@ export class CliAgentHub {
     this.kbCallHandler = null;
     this.secretRequestsProvider = null;
     this.onSendObserver = null;
+    this.sendListeners.clear();
+    this.watchListeners.clear();
     this.teamSnapshot = null;
     return closing;
   }
@@ -2032,7 +2036,11 @@ export class CliAgentHub {
         return;
       }
       if ((op === "send" || op === "steer") && sessionKey) {
-        try { this.onSendObserver?.(actor, asKey(sessionKey)); } catch { /* observer must not break op */ }
+        const typedKey = asKey(sessionKey);
+        try { this.onSendObserver?.(actor, typedKey); } catch { /* observer must not break op */ }
+        for (const listener of [...this.sendListeners]) {
+          try { listener(actor, typedKey); } catch { /* listener must not break op */ }
+        }
       }
     });
     return { opId, promise };
@@ -2411,10 +2419,17 @@ export class CliAgentHub {
     const parsed = parseCliKey(key);
     if (!parsed) throw new CliOpError("invalid");
     let listeners = this.watchers.get(key);
+    const becameWatched = !listeners;
     if (!listeners) { listeners = new Map(); this.watchers.set(key, listeners); }
     const previous = this.watchView(parsed.deviceId, key);
     listeners.set(listener, view ?? "raw");
     if (listeners.size === 1 || previous !== this.watchView(parsed.deviceId, key)) this.watchOp("watch", key);
+    if (becameWatched) {
+      const typedKey = asKey(key);
+      for (const watchListener of [...this.watchListeners]) {
+        try { watchListener(typedKey, true); } catch { /* ignore */ }
+      }
+    }
     const queue = this.workbench?.queueForSessionKey(key);
     if (queue) listener({ type: "queue", queue });
     const telemetry = this.telemetries.get(key);
@@ -2431,6 +2446,10 @@ export class CliAgentHub {
       this.tailRefreshAt.delete(key);
       this.conversation.stop(key);
       this.watchOp("unwatch", key);
+      const typedKey = asKey(key);
+      for (const watchListener of [...this.watchListeners]) {
+        try { watchListener(typedKey, false); } catch { /* ignore */ }
+      }
     };
   }
 
@@ -2556,6 +2575,29 @@ export class CliAgentHub {
   list(): { devices: CliDeviceView[]; sessions: CliSessionView[] } {
     const rows = this.store.all("SELECT * FROM cli_agent_sessions ORDER BY last_activity_at DESC,key LIMIT ?", CLI_LIMITS.listSessions);
     return { devices: this.listDevices(rows), sessions: rows.map((row) => this.view(row)) };
+  }
+
+  /** Visible, non-archived sessions without the extra device metadata query. */
+  visibleSessions(): CliSessionView[] {
+    const rows = this.store.all("SELECT * FROM cli_agent_sessions WHERE hidden=0 ORDER BY last_activity_at DESC,key LIMIT ?", CLI_LIMITS.listSessions);
+    return rows.map((row) => this.view(row)).filter((session) => !session.archived);
+  }
+
+  /** Whether any client is currently subscribed to live updates for `key`. */
+  isWatched(key: string): boolean {
+    return (this.watchers.get(key)?.size ?? 0) > 0;
+  }
+
+  /** Observes every send/steer op reaching the hub with its actor and session key. */
+  onSend(listener: (actor: string, key: CliSessionKey) => void): () => void {
+    this.sendListeners.add(listener);
+    return () => { this.sendListeners.delete(listener); };
+  }
+
+  /** Fires when a session gains its first watcher or loses its last watcher. */
+  onWatchChange(listener: (key: CliSessionKey, watched: boolean) => void): () => void {
+    this.watchListeners.add(listener);
+    return () => { this.watchListeners.delete(listener); };
   }
 
   session(key: string): CliSessionView | null {

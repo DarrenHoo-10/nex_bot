@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { CLI_ERROR_TEXT, type CliItem } from "../../../shared/cli-agents.ts";
 import type { Row } from "../store.ts";
 import { hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR, type BotLinks } from "./bot-links.ts";
-import type { CliInputGuard } from "./attention.ts";
+import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
 import { isCliToolAction, validateCliToolArgs } from "./tool-args.ts";
 
@@ -162,6 +162,13 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         return assigned;
       }
       const key = String(args.key);
+      const isTaskStopped = (): boolean => {
+        const taskId = typeof call.task_id === "string" && call.task_id ? call.task_id : "";
+        if (!taskId || !store.get) return false;
+        const task = store.get("SELECT status, ended_at FROM tasks WHERE id=?", taskId);
+        if (!task) return false;
+        return task.ended_at !== null || task.status === "cancelling" || task.status === "cancelled" || task.status === "failed";
+      };
       // Wait out the user's typing before a dispatch is opened or moved: its base turn is read when it is written,
       // so a turn the user finishes during the wait is never taken for the Bot's result.
       if (action === "cli.review") {
@@ -170,7 +177,8 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         if (verdict === "rework") {
           links.checkWrite(botId, key);
           if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
-          await guard?.wait(key);
+          await guard?.wait(key, { shouldAbort: isTaskStopped });
+          if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
         }
         const reviewed = await links.review(call, args, (body) => hub.send(actor, key, body));
         store.audit("cli.review", "cli_session", key, { ...detail, verdict, ...(typeof args.text === "string" ? { length: args.text.length } : {}) });
@@ -180,7 +188,9 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         const body = String(args.text);
         links?.checkWrite(botId, key);
         if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
-        await guard?.wait(key);
+        await guard?.wait(key, { shouldAbort: isTaskStopped });
+        if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
+        links?.checkWrite(botId, key);
         if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log

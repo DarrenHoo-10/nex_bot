@@ -334,11 +334,11 @@ export async function createPersonalApp(options: AppOptions) {
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
     mainConversation: (botId) => agents.mainConversation(botId),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
-    changed: () => { notifyAttention?.(); changed(); },
+    changed: (scope) => { notifyAttention?.(); if (scope !== "dispatch") changed(); },
   });
   const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
   notifyAttention = () => cliAttention.notify();
-  gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); cliAttention.notify(); };
+  gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
   agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
   runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard);
   const cliImages = new CliImages(store, options.key);
@@ -1651,23 +1651,29 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/bots/main") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        botLinks.setMain(text(data.botId, 100)); changed(); json(response, 200, { ok: true }); return;
+        botLinks.setMain(text(data.botId, 100)); json(response, 200, { ok: true }); return;
       }
       if (url.pathname === "/api/bots/projects/add") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        const projectId = botLinks.addProject(text(data.botId, 100), data.deviceId, data.cwd, data.label); changed(); json(response, 200, { id: projectId }); return;
+        const projectId = botLinks.addProject(text(data.botId, 100), data.deviceId, data.cwd, data.label); json(response, 200, { id: projectId }); return;
       }
       if (url.pathname === "/api/bots/projects/remove") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        botLinks.removeProject(data.id); changed(); json(response, 200, { ok: true }); return;
+        botLinks.removeProject(data.id); json(response, 200, { ok: true }); return;
       }
       if (url.pathname === "/api/bots/sessions/link") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        botLinks.link(text(data.botId, 100), text(data.key, 400), "linked"); changed(); json(response, 200, { ok: true }); return;
+        botLinks.link(text(data.botId, 100), text(data.key, 400), "linked"); json(response, 200, { ok: true }); return;
       }
       if (url.pathname === "/api/bots/sessions/unlink") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        botLinks.unlink(text(data.key, 400)); changed(); json(response, 200, { ok: true }); return;
+        botLinks.unlink(text(data.key, 400)); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/bots/dispatches/cancel") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const result = botLinks.cancelDispatch({ id: data.id, key: data.key });
+        cliAttention.flush();
+        json(response, 200, { ok: true, ...result }); return;
       }
       if (url.pathname === "/api/bots/update") {
         agents.updateProfile(data); json(response, 200, { ok: true }); return;

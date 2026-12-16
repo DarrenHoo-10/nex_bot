@@ -11,7 +11,7 @@ export const DISPATCH_TITLE_MAX = 40;
 export const DISPATCH_DONE_WHEN_MAX = 6;
 export const DISPATCH_DONE_WHEN_ITEM_MAX = 200;
 export const REVIEW_QUESTION_MAX = 1000;
-export const REVIEW_VERDICTS = ["accepted", "rework", "needs_user"] as const;
+export const REVIEW_VERDICTS = ["accepted", "rework", "needs_user", "cancelled"] as const;
 export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
 
 const chars = (value: string) => Array.from(value).length;
@@ -55,7 +55,7 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
     }
   } else if (action === "cli.review") {
     key();
-    if (!REVIEW_VERDICTS.includes(args.verdict as ReviewVerdict)) throw new Error("verdict 须为 accepted、rework 或 needs_user");
+    if (!REVIEW_VERDICTS.includes(args.verdict as ReviewVerdict)) throw new Error("verdict 须为 accepted、rework、needs_user 或 cancelled");
     if (args.verdict === "rework" || args.verdict === "needs_user") {
       if (typeof args.text !== "string" || !args.text.trim()) throw new Error(args.verdict === "rework" ? "rework 须在 text 写明差距" : "needs_user 须在 text 写一个需要用户决定的问题");
       if (args.text.length > (args.verdict === "rework" ? MAX_SEND_TEXT : REVIEW_QUESTION_MAX)) throw new Error("text 太长");
