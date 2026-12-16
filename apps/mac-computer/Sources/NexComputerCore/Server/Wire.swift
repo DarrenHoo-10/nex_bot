@@ -5,6 +5,7 @@ import Foundation
 /// The nex-computer wire protocol, shared by the socket daemon and `stdio` mode. One JSON object per line.
 ///
 ///   request:  {"id": 1, "method": "ping" | "tools/list" | "tools/call", "params": {"name": "...", "arguments": {...}}}
+///             {"id": 2, "method": "frame/capture", "params": {"window_id": 3616}}   (preview frames, see FrameCapture)
 ///   response: {"id": 1, "result": ...}   or   {"id": 1, "error": {"code": "...", "message": "..."}}
 ///
 /// `tools/call` results are `ToolResult.toJSON()`. Transport errors (bad JSON, unknown method) use `error`;
@@ -77,6 +78,14 @@ public enum Wire {
             let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
             logToolCall(name: name, elapsedMs: elapsedMs, result: result)
             return resultLine(id: id, result.toJSON())
+        case "frame/capture":
+            do {
+                return resultLine(id: id, try await FrameCapture.capture(ToolArgs(json: request["params"])))
+            } catch let error as ToolError {
+                return errorLine(id: id, code: error.code, message: error.message)
+            } catch {
+                return errorLine(id: id, code: "internal_error", message: "frame capture failed: \(error)")
+            }
         default:
             return errorLine(id: id, code: "method_not_found", message: "unknown method \(method)")
         }

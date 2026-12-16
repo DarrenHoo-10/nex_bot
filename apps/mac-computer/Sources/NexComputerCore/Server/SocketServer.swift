@@ -573,6 +573,10 @@ final class ConnectionSession: @unchecked Sendable {
     private var stopping = false
     private var externalShutdown = false
     private var tasks: [UUID: Task<Void, Never>] = [:]
+    /// In-flight request ids (serialized JSON id) to their task, so `{"method":"cancel","params":{"id":…}}` can stop one.
+    private var requestTasks: [String: UUID] = [:]
+    /// Tasks stopped by a `cancel` request still write their response; tasks stopped by shutdown do not.
+    private var cancelledByRequest: Set<UUID> = []
     private let tasksGroup = DispatchGroup()
     private let loopGroup = DispatchGroup()
 
@@ -673,8 +677,30 @@ final class ConnectionSession: @unchecked Sendable {
     private func taskFinished(_ taskId: UUID) {
         lock.lock()
         tasks.removeValue(forKey: taskId)
+        cancelledByRequest.remove(taskId)
+        if let key = requestTasks.first(where: { $0.value == taskId })?.key { requestTasks.removeValue(forKey: key) }
         lock.unlock()
         tasksGroup.leave()
+    }
+
+    private func wasCancelledByRequest(_ taskId: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelledByRequest.contains(taskId)
+    }
+
+    /// Handles `cancel` inline (it must not queue behind the request it stops). Returns the response line.
+    private func cancelRequest(id: JSONValue, target: JSONValue?) -> String {
+        guard let target, target != .null else {
+            return Wire.errorLine(id: id, code: "invalid_request", message: "cancel needs params.id")
+        }
+        lock.lock()
+        let taskId = requestTasks[target.serialized()]
+        let task = taskId.flatMap { tasks[$0] }
+        if let taskId, task != nil { cancelledByRequest.insert(taskId) }
+        lock.unlock()
+        task?.cancel()
+        return Wire.resultLine(id: id, ["cancelled": .bool(task != nil)])
     }
 
     private func dispatchLine(_ line: String) -> Bool {
@@ -697,15 +723,26 @@ final class ConnectionSession: @unchecked Sendable {
             return queued
         }
 
+        let request = try? JSONValue.parse(line)
+        let requestId = request?["id"] ?? .null
+        if request?["method"]?.stringValue == "cancel" {
+            lock.unlock()
+            let response = cancelRequest(id: requestId, target: request?["params"]?["id"])
+            return writer.tryEnqueueWrite(response, maxPending: max(maxInFlight * 2, 16)) { [weak self] in
+                self?.abortFromWriteFailure()
+            }
+        }
+
         let taskId = UUID()
+        if requestId != .null { requestTasks[requestId.serialized()] = taskId }
         tasksGroup.enter()
         let task = Task.detached { [weak self, handler = self.handler] in
             defer {
                 self?.taskFinished(taskId)
             }
-            if Task.isCancelled { return }
+            if Task.isCancelled && self?.wasCancelledByRequest(taskId) != true { return }
             let response = await handler(line)
-            if Task.isCancelled { return }
+            if Task.isCancelled && self?.wasCancelledByRequest(taskId) != true { return }
             guard let self, !self.isStopping else { return }
             let wrote = await self.writer.writeAsync(response, maxPending: max(self.maxInFlight * 2, 16))
             if !wrote {

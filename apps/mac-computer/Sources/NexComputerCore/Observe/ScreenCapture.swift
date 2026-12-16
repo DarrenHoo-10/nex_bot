@@ -239,7 +239,8 @@ public enum ScreenCapture {
     public static func captureWindow(
         _ windowInfo: WindowInfo,
         isMinimized: Bool = false,
-        maxDimension: Int = defaultMaxDimension
+        maxDimension: Int = defaultMaxDimension,
+        quality: Double = jpegQuality
     ) async throws -> CapturedImage? {
         guard hasScreenRecordingPermission else {
             throw ToolError(
@@ -294,7 +295,7 @@ public enum ScreenCapture {
 
         let (targetW, targetH) = scaledSize(width: rawImage.width, height: rawImage.height, maxDimension: maxDimension)
         guard let finalImage = resizeCGImage(rawImage, width: targetW, height: targetH),
-              let jpeg = encodeJPEG(finalImage, quality: jpegQuality)
+              let jpeg = encodeJPEG(finalImage, quality: quality)
         else {
             return nil
         }
@@ -405,7 +406,8 @@ public enum ScreenCapture {
     /// Captures an entire display at native backing scale, then scales down to `maxDimension`.
     public static func captureDisplay(
         displayId requestedId: CGDirectDisplayID?,
-        maxDimension: Int = defaultMaxDimension
+        maxDimension: Int = defaultMaxDimension,
+        quality: Double = jpegQuality
     ) async throws -> (displayId: CGDirectDisplayID, bounds: CGRect, scaleFactor: Double, image: CapturedImage) {
         guard hasScreenRecordingPermission else {
             throw ToolError(
@@ -469,7 +471,7 @@ public enum ScreenCapture {
 
         let (targetW, targetH) = scaledSize(width: rawImage.width, height: rawImage.height, maxDimension: maxDimension)
         guard let finalImage = resizeCGImage(rawImage, width: targetW, height: targetH),
-              let jpeg = encodeJPEG(finalImage, quality: jpegQuality)
+              let jpeg = encodeJPEG(finalImage, quality: quality)
         else {
             throw ToolError("internal_error", "failed to encode desktop JPEG")
         }

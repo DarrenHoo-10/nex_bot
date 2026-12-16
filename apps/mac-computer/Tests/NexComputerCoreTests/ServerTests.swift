@@ -91,6 +91,19 @@ final class ServerTests: XCTestCase {
         XCTAssertEqual(resp["error"]?["code"]?.stringValue, "method_not_found")
     }
 
+    func testFrameCaptureValidatesArgumentsAndStaysOutOfToolsList() async throws {
+        for params in [#"{"window_id":"x"}"#, #"{"window_id":4294967296}"#, #"{"window_id":1,"max_dimension":1.5}"#,
+                       #"{"display_id":-1}"#] {
+            let resp = try JSONValue.parse(await Wire.handle(line: #"{"id":5,"method":"frame/capture","params":"# + params + "}"))
+            XCTAssertEqual(resp["id"]?.intValue, 5)
+            XCTAssertEqual(resp["error"]?["code"]?.stringValue, "invalid_arguments", params)
+        }
+        let list = try JSONValue.parse(await Wire.handle(line: #"{"id":6,"method":"tools/list"}"#))
+        let names = (list["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        XCTAssertFalse(names.contains("frame/capture"))
+        XCTAssertTrue(names.contains("get_window_state"))
+    }
+
     func testWireHandleBadJSON() async throws {
         let respStr = await Wire.handle(line: #"{not valid json"#)
         let resp = try JSONValue.parse(respStr)
@@ -515,6 +528,52 @@ final class ServerTests: XCTestCase {
         close(clientFD)
         XCTAssertEqual(cancelled.wait(timeout: .now() + 2.0), .success)
         XCTAssertTrue(sawCancel.value)
+    }
+
+    func testCancelStopsOneRequestAndStillAnswersIt() throws {
+        let dir = try makeShortTempDir(mode: 0o700)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("one.sock").path
+        let started = DispatchSemaphore(value: 0)
+        let srv = SocketServer(
+            path: sockPath,
+            defaultDirectory: dir.appendingPathComponent("def").path,
+            requestHandler: { line in
+                let id = (try? JSONValue.parse(line))?["id"]?.intValue ?? 0
+                started.signal()
+                let stopped = (try? await Task.sleep(nanoseconds: 10_000_000_000)) == nil
+                return #"{"id":\#(id),"result":{"stopped":\#(stopped)}}"#
+            }
+        )
+        try srv.start()
+        defer { srv.shutdown(timeout: 1.0) }
+
+        let fd = try XCTUnwrap(SocketClient.connect(path: sockPath))
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        let writer = LineWriter(fd: fd)
+        XCTAssertTrue(writer.write(#"{"id":7,"method":"tools/call","params":{"name":"click"}}"#))
+        XCTAssertTrue(writer.write(#"{"id":9,"method":"tools/call","params":{"name":"click"}}"#))
+        XCTAssertEqual(started.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(started.wait(timeout: .now() + 2.0), .success)
+        XCTAssertTrue(writer.write(#"{"id":8,"method":"cancel","params":{"id":7}}"#))
+
+        var buffer = [UInt8](), lines: [JSONValue] = []
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while lines.count < 2 {
+            let n = read(fd, &chunk, chunk.count)
+            guard n > 0 else { break }
+            buffer += chunk[0..<n]
+            while let nl = buffer.firstIndex(of: 10) {
+                lines.append(try JSONValue.parse(String(decoding: buffer[..<nl], as: UTF8.self)))
+                buffer.removeSubrange(...nl)
+            }
+        }
+        let byId = Dictionary(lines.map { ($0["id"]?.intValue ?? -1, $0) }, uniquingKeysWith: { a, _ in a })
+        XCTAssertEqual(byId[8]?["result"]?["cancelled"], .bool(true))
+        XCTAssertEqual(byId[7]?["result"]?["stopped"], .bool(true))
+        XCTAssertNil(byId[9], "the other request keeps running")
     }
 
     func testSocketServerGracefulShutdownWaitsForCleanupAndBoundsStuckTasks() throws {
