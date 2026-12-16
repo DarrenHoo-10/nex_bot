@@ -211,7 +211,7 @@ struct Composer: View {
     private var controlsDisabled: Bool { conversation.isSending || workspace.connection != .connected || bot == nil }
 
     private var addMenuOpen: Binding<Bool> {
-        Binding(get: { menu == .add || menu == .permissions }, set: { if !$0, menu != .models { ui.composerMenu = nil } })
+        Binding(get: { menu == .add || menu == .permissions || menu == .routine }, set: { if !$0, menu != .models { ui.composerMenu = nil } })
     }
     private var modelMenuOpen: Binding<Bool> {
         Binding(get: { menu == .models }, set: { if !$0, menu == .models { close() } })
@@ -221,6 +221,11 @@ struct Composer: View {
         switch menu {
         case .add: addMenu
         case .permissions: permissionMenu
+        case .routine:
+            RoutineSentenceView(workspace: workspace, botID: botID) {
+                if ui.composerMenu == .routine { close() }
+            }
+            .frame(width: 380)
         case .models, nil: EmptyView()
         }
     }
@@ -231,6 +236,7 @@ struct Composer: View {
             .heading("添加"),
             .row(.init(id: "file", icon: "paperclip", title: "文件", key: "file", enabled: !conversation.isUploadingAttachments, action: { close(); chooseFiles() })),
             .row(.init(id: "skills", icon: "book", title: "技能", key: "skill", action: { close(); showSkills = true })),
+            .row(.init(id: "routine", icon: "alarm", title: "定时任务", key: "routine", action: { ui.composerMenu = .routine })),
             .heading("指令"),
             .row(.init(id: "permission", icon: full ? "exclamationmark.shield" : "checkmark.shield", title: "权限", key: "permission", value: mode.title,
                        action: { ui.composerMenu = .permissions })),

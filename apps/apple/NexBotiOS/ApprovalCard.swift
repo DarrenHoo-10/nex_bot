@@ -16,6 +16,19 @@ struct ApprovalCard: View {
     }
 
     var body: some View {
+        if approval.isPlanProposal, let plan = NexBotPlan.fromApproval(approval) {
+            NexBotPlanCard(
+                plan: plan,
+                onDecide: { allow in
+                    await decide(allow, false)
+                }
+            )
+        } else {
+            standardCard
+        }
+    }
+
+    private var standardCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(heading).font(.subheadline.weight(.semibold))
             Text(approval.rememberLabel ?? approval.title).font(.caption).foregroundStyle(Theme.muted)

@@ -40,7 +40,7 @@ struct ConversationView: View {
     private var bot: Bot? { workspace.bot(botID) }
     private var isActive: Bool { activeState == .key && scenePhase == .active }
     private var isMainChatActive: Bool { isActive && openTopicID == nil }
-    private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID } }
+    private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
 
     /// `version:updated_at` of every memory this agent can see; a change makes the 已更新记忆 pill appear.
     private var memorySignatures: [String: String] {
@@ -250,12 +250,21 @@ private struct MessageList: View {
     @Environment(\.colorScheme) private var scheme
 
     private var botID: String { conversation.botID }
+    private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
+    private var livePlans: [NexBotPlan] {
+        var list = botPlans.filter(\.isLive)
+        let covered = Set(list.compactMap(\.approvalID))
+        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !covered.contains(approval.id) {
+            if let fallback = NexBotPlan.fromApproval(approval) { list.append(fallback) }
+        }
+        return list
+    }
     private var tasks: [AgentTask] {
         let excluded = conversation.topicActiveTaskIDs
         return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
     }
     private var processing: Bool {
-        workspace.connection == .connected && conversation.streaming.isEmpty
+        workspace.connection == .connected && conversation.streaming.isEmpty && livePlans.isEmpty
             && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
     }
 
@@ -265,8 +274,11 @@ private struct MessageList: View {
     private var focusKey: String { "\(focusedID ?? "")|\(conversation.isLoaded)" }
     private var loadKey: String { "\(botID)|\(conversation.isLoaded)|\(conversation.unreadJumpRevision)" }
 
+    private var livePlansKey: String {
+        livePlans.map { "\($0.id):\($0.status.rawValue):\($0.doneCount):\($0.currentStepNumber)" }.joined(separator: ",")
+    }
     private var tailKey: String {
-        "\(conversation.messages.last?.seq ?? 0)|\(conversation.topics.count)|\(conversation.optimisticMessages.count)|\(conversation.streaming.map { $0.text.count }.reduce(0, +))|\(workspace.approvals.count)|\(conversation.activeTask?.id ?? "")|\(processing)"
+        "\(conversation.messages.last?.seq ?? 0)|\(conversation.topics.count)|\(conversation.optimisticMessages.count)|\(conversation.streaming.map { $0.text.count }.reduce(0, +))|\(workspace.approvals.count)|\(livePlansKey)|\(conversation.activeTask?.id ?? "")|\(processing)"
     }
 
     /// Centers the searched message. Row heights are estimated until laid out, so the jump is repeated once they are known.
@@ -308,6 +320,22 @@ private struct MessageList: View {
 
     var body: some View {
         let items = conversation.timelineItems
+        let endedByTaskID: [String: NexBotPlan] = Dictionary(
+            botPlans.filter { !$0.isLive }.map { ($0.taskID, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let planBeforeMessageID: [String: NexBotPlan] = {
+            var result: [String: NexBotPlan] = [:]
+            var placed: Set<String> = []
+            for item in items {
+                if case .message(let m) = item, m.role == "assistant", let taskID = m.taskID,
+                   let plan = endedByTaskID[taskID], !placed.contains(taskID) {
+                    placed.insert(taskID)
+                    result[m.id] = plan
+                }
+            }
+            return result
+        }()
         let findMatches: [TranscriptSearchMatch] = findOpen ? TranscriptSearch.search(searchEntries(from: items), query: findQuery) : []
         let findIndex: Int = {
             guard !findMatches.isEmpty else { return 0 }
@@ -363,12 +391,17 @@ private struct MessageList: View {
                                 guard message.isJobReport, let jobID = message.jobID else { return false }
                                 return conversation.messages.contains { $0.seq > message.seq && $0.isFromUser && $0.jobID == jobID }
                             }()
+                            let askAnswer = nextUserAnswer(after: message, in: conversation.messages, optimistic: conversation.optimisticMessages)
                             VStack(alignment: .leading, spacing: 0) {
                                 if focusedID == nil && message.id == conversation.unreadAnchorID {
                                     UnreadDivider()
                                 }
+                                if let endedPlan = planBeforeMessageID[message.id] {
+                                    NexBotPlanCard(plan: endedPlan)
+                                        .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
+                                }
                                 MessageRow(message: message, bot: bot, workspace: workspace, actionMessageID: $actionMessageID, joined: joined,
-                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply,
+                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, askAnswer: askAnswer,
                                            onOpenImage: onOpenImage,
                                            onOpenGallery: { clickedLink, clickedImage, clickedData in
                                                openConversationGallery(messageID: message.id, link: clickedLink, image: clickedImage, data: clickedData)
@@ -437,7 +470,20 @@ private struct MessageList: View {
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     ForEach(conversation.streaming, id: \.taskId) { stream in
-                        StreamingReply(workspace: workspace, bot: bot, stream: stream)
+                        StreamingReply(workspace: workspace, bot: bot, stream: stream, showStatus: !livePlans.contains(where: { $0.taskID == stream.taskId }))
+                    }
+                    ForEach(livePlans) { plan in
+                        NexBotPlanCard(
+                            plan: plan,
+                            onDecide: { allow in
+                                guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
+                                try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
+                            },
+                            onStop: {
+                                try await workspace.cancelTask(plan.taskID)
+                            }
+                        )
+                        .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
                     }
                     if processing {
                         NexBotThinkingRow(
@@ -490,7 +536,7 @@ private struct MessageList: View {
                         ProgressView().controlSize(.large)
                         Text("正在载入历史会话…").font(.system(size: 12)).foregroundStyle(Theme.muted)
                     }
-                } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty && conversation.streaming.isEmpty && !processing {
+                } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty && conversation.streaming.isEmpty && livePlans.isEmpty && !processing {
                     welcome
                 }
             }
@@ -784,6 +830,7 @@ private struct MessageRow: View {
     /// Last message of its group: it carries the avatar and the time.
     var groupEnd = true
     var hasJobReply = false
+    var askAnswer: String? = nil
     let onOpenImage: (ChatImagePreview) -> Void
     var onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)? = nil
     let onOpenVideo: (ChatVideoPreview) -> Void
@@ -910,12 +957,33 @@ private struct MessageRow: View {
             }
             if !message.streamProgress.isEmpty || !message.toolSteps.isEmpty {
                 MoreContent(durationMs: workDurationMs(steps: message.toolSteps, endedAt: message.createdAt)) {
-                    if !message.streamProgress.isEmpty { MarkdownText(source: message.streamProgress) }
+                    if !message.streamProgress.isEmpty {
+                        let firstLine = message.streamProgress.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+                        NexBotThinkingSection(preview: firstLine) {
+                            MarkdownText(source: message.streamProgress)
+                        }
+                    }
                     if !message.toolSteps.isEmpty {
-                        InlineToolStepsList(workspace: workspace, steps: message.toolSteps) { path in
+                        NexBotToolStepsList(workspace: workspace, steps: message.toolSteps) { path in
                             AgentUI.shared.previewFile(path, botID: botID)
                         }
                     }
+                }
+            }
+            if let screenStep = message.toolSteps.last(where: \.screen) {
+                AgentScreenView(
+                    workspace: workspace,
+                    step: screenStep,
+                    live: message.toolSteps.contains { $0.status == "executing" || $0.status == "running" }
+                ) { data, _ in
+                    guard let image = NSImage(data: data) else { return }
+                    let filename = screenStep.toolName == "device.phone" ? "手机画面.png" : "电脑画面.png"
+                    onOpenImage(ChatImagePreview(
+                        image: image,
+                        animationData: data,
+                        copyData: { data },
+                        save: { _ = try FilePanels.save(data, suggested: filename) }
+                    ))
                 }
             }
             if !message.content.isEmpty {
@@ -936,6 +1004,22 @@ private struct MessageRow: View {
                     }
                     if !body.isEmpty { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
                 }
+            }
+            if message.role == "assistant", let refs = message.references {
+                MessageReferencesView(
+                    references: refs,
+                    onOpenLibrary: { ui.openLibrary(itemID: $0) },
+                    onOpenAttachment: { id, name in AgentUI.shared.previewAttachment(id: id, name: name, botID: botID) }
+                )
+            }
+            if message.role == "assistant", !message.asks.isEmpty {
+                AskCardsView(
+                    asks: message.asks,
+                    answer: askAnswer,
+                    busy: workspace.conversation(for: botID).isSending,
+                    onAnswer: { text in Task { _ = await workspace.conversation(for: botID).send(text: text) } },
+                    onConnect: { ui.openSettings(for: $0) }
+                )
             }
             if message.role != "assistant" || groupEnd || actionsVisible { meta }
         }
@@ -1066,6 +1150,7 @@ private struct StreamingReply: View {
     let workspace: WorkspaceStore
     let bot: Bot?
     let stream: NexClientKit.StreamingText
+    var showStatus = true
 
     var body: some View {
         let link = workspace.state?.delegations.first { $0.childTaskID == stream.taskId }
@@ -1084,11 +1169,13 @@ private struct StreamingReply: View {
                         ChatMarkdown(source: stream.text, hug: true, pending: true)
                             .padding(.horizontal, 16).padding(.vertical, 10)
                             .cardSurface(Bubble.assistant(tail: true))
-                        HStack(spacing: 8) {
-                            Text("正在回复…").font(.system(size: 11)).foregroundStyle(Theme.muted)
-                            TypingDots()
+                        if showStatus {
+                            HStack(spacing: 8) {
+                                Text("正在回复…").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                                TypingDots()
+                            }
+                            .padding(.horizontal, 6)
                         }
-                        .padding(.horizontal, 6)
                     }
                 }
             }

@@ -37,13 +37,25 @@ struct ChatView: View {
     private var conversation: ConversationStore { workspace.conversation(for: botID) }
     private var bot: Bot? { workspace.bot(botID) }
     private var isMainChatActive: Bool { scenePhase == .active && openTopicID == nil }
-    private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID } }
+    private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
+    private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
+    private var livePlans: [NexBotPlan] {
+        var list = botPlans.filter(\.isLive)
+        let covered = Set(list.compactMap(\.approvalID))
+        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !covered.contains(approval.id) {
+            if let fallback = NexBotPlan.fromApproval(approval) { list.append(fallback) }
+        }
+        return list
+    }
+    private var livePlansKey: String {
+        livePlans.map { "\($0.id):\($0.status.rawValue):\($0.doneCount):\($0.currentStepNumber)" }.joined(separator: ",")
+    }
     private var tasks: [AgentTask] {
         let excluded = conversation.topicActiveTaskIDs
         return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
     }
     private var processing: Bool {
-        workspace.connection == .connected && conversation.streaming.isEmpty && approvals.isEmpty
+        workspace.connection == .connected && conversation.streaming.isEmpty && approvals.isEmpty && livePlans.isEmpty
             && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
     }
     private var hasModel: Bool { workspace.state?.config != nil }
@@ -175,6 +187,7 @@ struct ChatView: View {
                 .onChange(of: conv.optimisticMessages.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: conv.streaming) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: approvals.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
+                .onChange(of: livePlansKey) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: processing) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: conv.sendRevision) {
                     actionMessageID = nil
@@ -199,9 +212,23 @@ struct ChatView: View {
                 transcriptHeader(conv, proxy: proxy)
                 transcriptRows(conv)
                 optimisticRows(conv)
-                if conv.isLoaded && conv.timelineItems.isEmpty && conv.optimisticMessages.isEmpty && conv.streaming.isEmpty && !processing { welcome }
+                if conv.isLoaded && conv.timelineItems.isEmpty && conv.optimisticMessages.isEmpty && conv.streaming.isEmpty && livePlans.isEmpty && !processing { welcome }
                 ForEach(conv.streaming, id: \.taskId) { part in
-                    StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot).padding(.top, 14)
+                    StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
+                }
+                ForEach(livePlans) { plan in
+                    NexBotPlanCard(
+                        plan: plan,
+                        onDecide: { allow in
+                            guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
+                            try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
+                        },
+                        onStop: {
+                            try await workspace.cancelTask(plan.taskID)
+                        },
+                        onError: { errorText = $0 }
+                    )
+                    .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
                 }
                 if processing {
                     ThinkingIndicator(name: bot?.name ?? "Agent", phrase: tasks.first?.phrase ?? "正在发送…", workspace: workspace, bot: bot).padding(.top, 14)
@@ -316,6 +343,22 @@ struct ChatView: View {
     @ViewBuilder
     private func transcriptRows(_ conv: ConversationStore) -> some View {
         let items = conv.timelineItems
+        let endedByTaskID: [String: NexBotPlan] = Dictionary(
+            botPlans.filter { !$0.isLive }.map { ($0.taskID, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let planBeforeMessageID: [String: NexBotPlan] = {
+            var result: [String: NexBotPlan] = [:]
+            var placed: Set<String> = []
+            for item in items {
+                if case .message(let m) = item, m.role == "assistant", let taskID = m.taskID,
+                   let plan = endedByTaskID[taskID], !placed.contains(taskID) {
+                    placed.insert(taskID)
+                    result[m.id] = plan
+                }
+            }
+            return result
+        }()
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
             let previous = index > 0 ? items[index - 1] : nil
             let next = index + 1 < items.count ? items[index + 1] : nil
@@ -323,12 +366,16 @@ struct ChatView: View {
                index == 0 || !Calendar.current.isDate(date, inSameDayAs: previous?.createdAt ?? .distantPast) {
                 DateDivider(date: date)
             }
-            timelineRow(item, previous: previous, next: next, conv: conv)
+            let endedPlan: NexBotPlan? = {
+                if case .message(let m) = item { return planBeforeMessageID[m.id] }
+                return nil
+            }()
+            timelineRow(item, previous: previous, next: next, conv: conv, endedPlan: endedPlan)
         }
     }
 
     @ViewBuilder
-    private func timelineRow(_ item: ChatTimelineItem, previous: ChatTimelineItem?, next: ChatTimelineItem?, conv: ConversationStore) -> some View {
+    private func timelineRow(_ item: ChatTimelineItem, previous: ChatTimelineItem?, next: ChatTimelineItem?, conv: ConversationStore, endedPlan: NexBotPlan?) -> some View {
         switch item {
         case .message(let message):
             let previousMsg: AgentMessage? = {
@@ -343,16 +390,36 @@ struct ChatView: View {
                 guard message.isJobReport, let jobID = message.jobID else { return false }
                 return conv.messages.contains { $0.seq > message.seq && $0.isFromUser && $0.jobID == jobID }
             }()
+            let askAnswer = nextUserAnswer(after: message, in: conv.messages, optimistic: conv.optimisticMessages)
             VStack(alignment: .leading, spacing: 0) {
                 if focusedID == nil && message.id == conv.unreadAnchorID {
                     UnreadDivider()
                 }
+                if let endedPlan {
+                    NexBotPlanCard(plan: endedPlan)
+                        .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+                }
                 MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", actionMessageID: $actionMessageID, bot: bot,
                            groupEnd: MessageGrouping.ends(message, next: nextMsg),
                            hasJobReply: hasJobReply,
+                           askAnswer: askAnswer,
                            onOpenImage: { msgID, link, image, data in
                                openConversationGallery(conv: conv, messageID: msgID, link: link, image: image, data: data)
                            },
+                           onOpenScreen: { data, label in
+                               guard let uiImage = UIImage(data: data) else { return }
+                               let filename = label.hasPrefix("手机画面") ? "手机画面.png" : "电脑画面.png"
+                               imagePreview = ImagePreview(
+                                   image: uiImage,
+                                   animationData: data,
+                                   copyData: { data },
+                                   prepareSave: { try TempFiles.write(data, name: filename) }
+                               )
+                           },
+                           onOpenLibrary: { nav.openLibrary(itemID: $0) },
+                           onOpenAttachment: { id, name in nav.push(.file(bot: botID, target: .attachment(AttachmentLink(id: id, name: name)))) },
+                           onAnswerAsk: { text in Task { _ = await conv.send(text: text) } },
+                           onConnectAsk: { nav.openSettings(for: $0) },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onOpenStep: { step in Task { await openStep(step) } },
                            onOpenFile: { path in openFile(path) },

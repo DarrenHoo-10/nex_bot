@@ -173,8 +173,11 @@ struct MainView: View {
                     case .todos:
                         TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.page = .conversation; workspace.select(id) }
                     case .library:
-                        MemoryLibraryView(workspace: workspace) { ui.page = .conversation }
-                            .background(Theme.card)
+                        MemoryLibraryView(workspace: workspace, initialItemID: ui.libraryItemID) {
+                            ui.libraryItemID = nil
+                            ui.page = .conversation
+                        }
+                        .background(Theme.card)
                     case .agents:
                         AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
                     case .me:
@@ -327,6 +330,9 @@ struct MainView: View {
         })
         .onChange(of: ui.page == .todos) { _, visible in
             if !visible { selectedTodo = nil }
+        }
+        .onChange(of: ui.page == .library) { _, visible in
+            if !visible { ui.libraryItemID = nil }
         }
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
             AppUpdater.shared.stop()

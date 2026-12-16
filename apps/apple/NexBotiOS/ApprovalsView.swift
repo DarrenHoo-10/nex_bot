@@ -16,8 +16,8 @@ struct ApprovalsView: View {
                     Button("拒绝", role: .destructive) { Task { await decide(approval, false) } }
                 }
                 .swipeActions(edge: .leading) {
-                    Button("允许一次") { Task { await decide(approval, true) } }.tint(Theme.success)
-                    if approval.rememberLabel != nil {
+                    Button(approval.isPlanProposal ? "批准" : "允许一次") { Task { await decide(approval, true) } }.tint(Theme.success)
+                    if approval.canRemember && !approval.isPlanProposal {
                         Button("始终允许") { Task { await decide(approval, true, remember: true) } }.tint(Theme.brand)
                     }
                 }

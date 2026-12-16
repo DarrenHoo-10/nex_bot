@@ -20,6 +20,8 @@ final class Navigation {
     enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
     enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, target: ChatFileTarget), todos, library, agentSessions }
     var selectedTodo: String?
+    /// Optional `document:<id>` / `memory:<id>` opened from a reply's reference card.
+    var libraryItemID: String?
     var path: [Route] = []
     /// Top-level three-tab root navigation (`Bot` / `Agent` / `我的`), aligned with Web/Android and Mac.
     var rootTab: RootTab = .bot
@@ -78,6 +80,19 @@ final class Navigation {
     /// Connectors and devices are Settings categories, not pages of their own.
     func openConnectors() { openSettings(.connectors) }
     func openDevices() { openSettings(.devices) }
+    /// Opens the knowledge library, optionally directly on a specific `document:<id>` or `memory:<id>` item.
+    func openLibrary(itemID: String? = nil) {
+        libraryItemID = itemID
+        push(.library)
+    }
+    func openSettings(for destination: TaskAskConnectDestination) {
+        switch destination {
+        case .model: openSettings(.model)
+        case .secrets: openSettings(.secrets)
+        case .devices: openSettings(.devices)
+        case .connectors: openSettings(.connectors)
+        }
+    }
     /// Pushes the agent detail screen at the requested tab.
     func openAgentDetail(_ botID: String, tab: AgentDetailTab = .work) { detailTab = tab; push(.agentDetail(botID)) }
     /// Pushes the Settings index (when `category` is nil) or pushes directly into a Settings category
@@ -121,7 +136,8 @@ final class Navigation {
                 .toolbar(.visible, for: .navigationBar)
                 .toolbarBackground(Theme.background, for: .navigationBar)
         case .library:
-            MemoryLibraryView(workspace: workspace) {
+            MemoryLibraryView(workspace: workspace, initialItemID: libraryItemID) {
+                self.libraryItemID = nil
                 if self.path.last == .library { self.path.removeLast() }
             }
             .navigationBarBackButtonHidden()

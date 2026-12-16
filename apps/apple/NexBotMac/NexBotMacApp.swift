@@ -84,12 +84,28 @@ final class UIState {
     /// Optional YYYY-MM-DD date deep-link for Settings -> 用量统计.
     var statsFocusDate: String?
     var statsFocusNonce = 0
+    /// Optional `document:<id>` / `memory:<id>` deep-link when opening the knowledge library from a reply reference card.
+    var libraryItemID: String?
+
+    /// Opens the knowledge library, optionally directly on a specific `document:<id>` or `memory:<id>` item.
+    func openLibrary(itemID: String? = nil) {
+        libraryItemID = itemID
+        page = .library
+    }
 
     /// Opens the Settings window, optionally at a category (e.g. 模型 from the 驱动模型 pill, 连接器 from the composer).
     func openSettings(_ category: SettingsCategory? = nil) {
         accountMenuOpen = false
         if let category { UserDefaults.standard.set(category.rawValue, forKey: SettingsCategory.storageKey) }
         settingsTick += 1
+    }
+    func openSettings(for destination: TaskAskConnectDestination) {
+        switch destination {
+        case .model: openSettings(.model)
+        case .secrets: openSettings(.secrets)
+        case .devices: openSettings(.devices)
+        case .connectors: openSettings(.connectors)
+        }
     }
     func openStatsDate(_ date: String) {
         statsFocusDate = date

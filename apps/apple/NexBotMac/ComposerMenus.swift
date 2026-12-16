@@ -2,7 +2,7 @@ import SwiftUI
 import NexClientKit
 
 /// Which composer popover is open.
-enum ComposerMenuKind: Equatable { case add, permissions, models }
+enum ComposerMenuKind: Equatable { case add, permissions, models, routine }
 
 /// One row of a composer menu.
 struct ComposerMenuRow: Identifiable {

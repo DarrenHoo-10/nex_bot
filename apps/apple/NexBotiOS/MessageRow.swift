@@ -58,7 +58,13 @@ struct MessageRow: View {
     /// Last message of its group: it carries the avatar and the time.
     var groupEnd = true
     var hasJobReply = false
+    var askAnswer: String? = nil
     var onOpenImage: ((String, AttachmentLink, UIImage, Data?) -> Void)? = nil
+    var onOpenScreen: ((Data, String) -> Void)? = nil
+    var onOpenLibrary: ((String) -> Void)? = nil
+    var onOpenAttachment: ((String, String) -> Void)? = nil
+    var onAnswerAsk: ((String) -> Void)? = nil
+    var onConnectAsk: ((TaskAskConnectDestination) -> Void)? = nil
     var onQuote: (_ author: String, _ text: String) -> Void = { _, _ in }
     var onOpenStep: (ToolStep) -> Void = { _ in }
     var onOpenFile: ((String) -> Void)? = nil
@@ -203,10 +209,24 @@ struct MessageRow: View {
             if message.role == "peer" && message.a2aDirection == nil { peerAuthor }
             if !message.streamProgress.isEmpty || !message.toolSteps.isEmpty {
                 MoreContent(durationMs: workDurationMs(steps: message.toolSteps, endedAt: message.createdAt)) {
-                    if !message.streamProgress.isEmpty { ChatMarkdown(source: message.streamProgress) }
-                    if !message.toolSteps.isEmpty {
-                        InlineToolStepsList(workspace: workspace, steps: message.toolSteps, onPreviewFile: onOpenFile)
+                    if !message.streamProgress.isEmpty {
+                        let firstLine = message.streamProgress.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+                        NexBotThinkingSection(preview: firstLine) {
+                            ChatMarkdown(source: message.streamProgress)
+                        }
                     }
+                    if !message.toolSteps.isEmpty {
+                        NexBotToolStepsList(workspace: workspace, steps: message.toolSteps, onPreviewFile: onOpenFile)
+                    }
+                }
+            }
+            if let screenStep = message.toolSteps.last(where: \.screen) {
+                AgentScreenView(
+                    workspace: workspace,
+                    step: screenStep,
+                    live: message.toolSteps.contains { $0.status == "executing" || $0.status == "running" }
+                ) { data, label in
+                    onOpenScreen?(data, label)
                 }
             }
             let conversation = workspace.conversation(for: message.botID)
@@ -218,6 +238,22 @@ struct MessageRow: View {
             if !body.isEmpty {
                 if quotable && !replied { reply(body).chatActionTrigger(message.id, active: $actionMessageID) }
                 else { reply(body) }
+            }
+            if message.role == "assistant", let refs = message.references {
+                MessageReferencesView(
+                    references: refs,
+                    onOpenLibrary: onOpenLibrary,
+                    onOpenAttachment: onOpenAttachment
+                )
+            }
+            if message.role == "assistant", !message.asks.isEmpty, let onAnswerAsk, let onConnectAsk {
+                AskCardsView(
+                    asks: message.asks,
+                    answer: askAnswer,
+                    busy: conversation.isSending,
+                    onAnswer: onAnswerAsk,
+                    onConnect: onConnectAsk
+                )
             }
             if groupEnd || message.role != "assistant" || actionMessageID == message.id {
                 HStack(spacing: 10) {
@@ -317,6 +353,7 @@ struct StreamingRow: View {
     var replyingTo: String?
     var workspace: WorkspaceStore?
     var bot: Bot?
+    var showStatus = true
     @State private var folded = true
 
     var body: some View {
@@ -334,11 +371,13 @@ struct StreamingRow: View {
                     ChatMarkdown(source: text, pending: true, hug: true)
                         .padding(.horizontal, 16).padding(.vertical, 10).cardSurface(Bubble.assistant(tail: true))
                 }
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("正在回复…").font(.caption).foregroundStyle(Theme.muted)
+                if showStatus {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("正在回复…").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                    .padding(.horizontal, 6)
                 }
-                .padding(.horizontal, 6)
             }
         }
         .padding(.trailing, 28).frame(maxWidth: .infinity, alignment: .leading)

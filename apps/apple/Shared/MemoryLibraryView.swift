@@ -27,16 +27,26 @@ struct LibraryScope: Hashable {
     }
 }
 
+private struct LibraryViewIdentity: Hashable {
+    let scope: LibraryScope
+    let itemID: String?
+}
+
 struct MemoryLibraryView: View {
     let workspace: WorkspaceStore
+    /// Optional `document:<id>` or `memory:<id>` opened from a reply's reference card.
+    var initialItemID: String? = nil
     let exit: () -> Void
 
     var body: some View {
         Group {
             if let scope = LibraryScope(workspace) {
-                LibraryWindow(workspace: workspace, scope: scope, exit: exit).id(scope)
+                LibraryWindow(workspace: workspace, scope: scope, initialItemID: initialItemID, exit: exit)
+                    .id(LibraryViewIdentity(scope: scope, itemID: initialItemID))
             } else {
-                LibraryShell(exit: exit) { ProgressView(workspace.notice ?? "正在连接…") }
+                LibraryShell(backLabel: initialItemID != nil ? "返回对话" : "NexBot", exit: exit) {
+                    ProgressView(workspace.notice ?? "正在连接…")
+                }
             }
         }
         .foregroundStyle(Theme.foreground).background(Theme.card)
@@ -49,6 +59,7 @@ struct MemoryLibraryView: View {
 private struct LibraryWindow: View {
     let workspace: WorkspaceStore
     let scope: LibraryScope
+    let initialItemID: String?
     let exit: () -> Void
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [LibraryRoute] = []
@@ -60,7 +71,7 @@ private struct LibraryWindow: View {
             if suspended || scenePhase == .background {
                 Theme.card
             } else {
-                LibraryWorkspace(workspace: workspace, scope: scope, path: $path, exit: exit, revalidate: generation > 0)
+                LibraryWorkspace(workspace: workspace, scope: scope, initialItemID: initialItemID, path: $path, exit: exit, revalidate: generation > 0)
                     .id(generation)
             }
         }
@@ -82,16 +93,20 @@ private struct LibraryWindow: View {
 
 private struct LibraryWorkspace: View {
     @State private var model: LibraryModel
+    let initialItemID: String?
     @Binding var path: [LibraryRoute]
     let exit: () -> Void
     let revalidate: Bool
     @State private var retry = 0
+    @State private var showingDirectItem: Bool
 
-    init(workspace: WorkspaceStore, scope: LibraryScope, path: Binding<[LibraryRoute]>, exit: @escaping () -> Void, revalidate: Bool) {
+    init(workspace: WorkspaceStore, scope: LibraryScope, initialItemID: String?, path: Binding<[LibraryRoute]>, exit: @escaping () -> Void, revalidate: Bool) {
         _model = State(initialValue: LibraryModel(workspace: workspace, scope: scope))
+        self.initialItemID = initialItemID
         _path = path
         self.exit = exit
         self.revalidate = revalidate
+        _showingDirectItem = State(initialValue: initialItemID != nil)
     }
 
     private func back() {
@@ -100,7 +115,9 @@ private struct LibraryWorkspace: View {
 
     var body: some View {
         ZStack {
-            if let error = model.failure {
+            if showingDirectItem, let itemID = initialItemID {
+                LibraryDirectItemView(model: model, itemID: itemID, exit: exit, openShelf: { showingDirectItem = false })
+            } else if let error = model.failure {
                 LibraryShell(exit: exit) {
                     LibraryFailure(message: error) { path.removeAll(); retry += 1 }
                 }
@@ -128,13 +145,14 @@ private struct LibraryWorkspace: View {
 }
 
 private struct LibraryShell<Content: View>: View {
+    var backLabel: String = "NexBot"
     let exit: () -> Void
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button(action: exit) { Label("NexBot", systemImage: "chevron.left").frame(minHeight: 44) }
+                Button(action: exit) { Label(backLabel, systemImage: "chevron.left").frame(minHeight: 44) }
                     .buttonStyle(.plain).foregroundStyle(Theme.brandInk)
                 Spacer()
                 Text("知识库").font(.headline)
@@ -548,10 +566,102 @@ extension MemoryLibrary.Origin {
     }
 }
 
+/// Full-page direct item view opened from a reply's reference card (`document:<id>` / `memory:<id>`).
+/// Going back returns directly to the conversation ("返回对话"); the user can also switch to the full shelf.
+private struct LibraryDirectItemView: View {
+    let model: LibraryModel
+    let itemID: String
+    let exit: () -> Void
+    let openShelf: () -> Void
+    @State private var item: MemoryLibrary.Item?
+    @State private var loaded = false
+    @State private var error: String?
+    @State private var retry = 0
+    @State private var showEvidence = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button(action: exit) {
+                    Label("返回对话", systemImage: "chevron.left")
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.brandInk)
+                Spacer()
+                Button("全部知识库", action: openShelf)
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(.horizontal, 18)
+            Divider()
+
+            Group {
+                if model.current, let item {
+                    LibraryItemContent(item: item, showEvidence: $showEvidence)
+                } else if let error {
+                    LibraryFailure(message: error) { retry += 1 }
+                } else if loaded {
+                    VStack(spacing: 12) {
+                        Text("记忆已失效").foregroundStyle(Theme.muted)
+                        HStack(spacing: 10) {
+                            Button("重试") { retry += 1 }.buttonStyle(.bordered)
+                            Button("查看知识库", action: openShelf).buttonStyle(.bordered)
+                        }
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView("正在读取记忆…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+        .libraryBack(exit)
+        .task(id: retry) {
+            error = nil
+            loaded = false
+            do {
+                let snapshot = try await model.workspace.memoryLibrary()
+                guard model.current, !Task.isCancelled else { return }
+                item = snapshot.items.first { $0.id == itemID }
+                loaded = true
+            } catch {
+                guard !Task.isCancelled else { return }
+                if !model.handle(error) {
+                    self.error = CoreError.wrap(error).message
+                }
+            }
+        }
+    }
+}
+
 private struct LibraryDetail: View {
     let item: MemoryLibrary.Item
     @State var showEvidence: Bool
     @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(item.origin.label).font(.subheadline).foregroundStyle(Theme.muted)
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 16)
+            LibraryItemContent(item: item, showEvidence: $showEvidence)
+        }
+        #if os(macOS)
+        .frame(minWidth: 460, idealWidth: 600, minHeight: 360, idealHeight: 540)
+        #endif
+    }
+}
+
+private struct LibraryItemContent: View {
+    let item: MemoryLibrary.Item
+    @Binding var showEvidence: Bool
 
     private var scopeLabel: String {
         if item.scope == .workspace { return "共享" }
@@ -564,41 +674,32 @@ private struct LibraryDetail: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(item.origin.label).font(.subheadline).foregroundStyle(Theme.muted)
-                Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 20).padding(.vertical, 16)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(verbatim: item.title).font(.title2.bold()).textSelection(.enabled)
-                        Text("\(scopeLabel) · 更新于 \(date(item.updatedAt))").font(.subheadline).foregroundStyle(Theme.muted)
-                    }
-                    Text(verbatim: item.content).lineSpacing(5).textSelection(.enabled)
-                    if !item.evidence.isEmpty {
-                        Divider()
-                        DisclosureGroup("依据 \(item.evidence.count) 条", isExpanded: $showEvidence) {
-                            ForEach(item.evidence.indices, id: \.self) { index in
-                                let source = item.evidence[index]
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text([source.assistant, source.origin.label, date(source.updatedAt)].filter { !$0.isEmpty }.joined(separator: " · "))
-                                        .font(.caption).foregroundStyle(Theme.muted)
-                                    Text(verbatim: source.content).lineSpacing(4).textSelection(.enabled)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(item.origin.label).font(.caption).foregroundStyle(Theme.muted)
+                    Text(verbatim: item.title).font(.title2.bold()).textSelection(.enabled)
+                    Text("\(scopeLabel) · 更新于 \(date(item.updatedAt))").font(.subheadline).foregroundStyle(Theme.muted)
+                }
+                Text(verbatim: item.content).lineSpacing(5).textSelection(.enabled)
+                if !item.evidence.isEmpty {
+                    Divider()
+                    DisclosureGroup("依据 \(item.evidence.count) 条", isExpanded: $showEvidence) {
+                        ForEach(item.evidence.indices, id: \.self) { index in
+                            let source = item.evidence[index]
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text([source.assistant, source.origin.label, date(source.updatedAt)].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(Theme.muted)
+                                Text(verbatim: source.content).lineSpacing(4).textSelection(.enabled)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.bottom, 24)
             }
+            .frame(maxWidth: 720, alignment: .leading)
+            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 24)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 600, minHeight: 360, idealHeight: 540)
-        #endif
     }
 }

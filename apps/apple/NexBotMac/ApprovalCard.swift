@@ -24,6 +24,20 @@ struct ApprovalCard: View {
     private var botName: String { workspace.bot(approval.botID)?.name ?? "Agent" }
 
     var body: some View {
+        if approval.isPlanProposal, let plan = workspace.state?.plan(for: approval) ?? NexBotPlan.fromApproval(approval) {
+            NexBotPlanCard(
+                plan: plan,
+                onDecide: { allow in
+                    try await workspace.decide(approval, allow: allow, remember: false)
+                }
+            )
+            .accessibilityIdentifier("approval-card")
+        } else {
+            standardCard
+        }
+    }
+
+    private var standardCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("\(botName) 需要你的批准" + (jobTitle.map { " · 后台任务「\($0)」" } ?? ""))
                 .font(.system(size: 13, weight: .semibold))
