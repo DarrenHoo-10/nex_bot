@@ -16,14 +16,14 @@ import { join } from "node:path";
 
 import { boundRetentionDays, pruneMonthFiles } from "../decision-log.ts";
 import { monthKey } from "../usage-ledger.ts";
-import type { DeciderFailure, DeciderProvider, DeciderSeam } from "./types.ts";
+import type { DeciderFailure, DeciderProvider, DecisionScene } from "./types.ts";
 
 export const DECIDER_LOG_DIR = "decider-log";
 const PRUNE_EVERY_MS = 60 * 60_000;
 
 export interface DeciderLogRow {
   at: string;
-  seam: DeciderSeam;
+  seam: DecisionScene;
   provider: DeciderProvider;
   ok: boolean;
   reason?: DeciderFailure;
@@ -31,6 +31,7 @@ export interface DeciderLogRow {
   /** The chosen option key of the first choice question. */
   choice?: string;
   pTop: number | null;
+  pYes?: number;
   margin: number | null;
   latencyMs: number;
   inputTokens?: number;

@@ -1,19 +1,17 @@
 import { DictationButton } from "./dictation/DictationButton";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, AtSign, Menu, MoreHorizontal, Paperclip, Send } from "lucide-react";
+import { ArrowLeft, AtSign, Check, Menu, MoreHorizontal, Paperclip, Send, Shield } from "lucide-react";
 import { useTranscriptScroll } from "../lib/bottom-follow";
 import { api, desktop, str, type RecordRow, type State } from "./api";
 import { AgentAvatar } from "./components/AgentAvatar";
 import {
-  defaultGroupRules,
   type PersonalGroup,
   type GroupHistory,
   type GroupMessage,
   type GroupFile,
-  type GroupRules,
 } from "../../shared/personal-groups";
 import "./groups.css";
-import { MessageSelectionBar, SelectableMessage } from "./components/MessageSelection";
+import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 
 type Input = Record<string, unknown>;
 async function groupApi<T>(op: string, input: Input = {}, signal?: AbortSignal): Promise<T> {
@@ -262,13 +260,10 @@ function GroupEditor({
   saved(id?: string): void;
   initial: string;
 }) {
-  const { data: defaults } = useGroupData<{ rules: GroupRules; version: number }>("defaults", {});
-  const [version] = useState(group?.version),
-    [inherit, setInherit] = useState(group?.inheritsRules ?? true);
+  const [version] = useState(group?.version);
   const [name, setName] = useState(group?.name ?? ""),
     [members, setMembers] = useState(group?.memberIds ?? []);
-  const [managers, setManagers] = useState(group?.managerIds ?? []),
-    [rules, setRules] = useState<GroupRules>(group?.rules ?? defaultGroupRules);
+  const [managers, setManagers] = useState(group?.managerIds ?? []);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [deleting, setDeleting] = useState(false);
@@ -284,12 +279,26 @@ function GroupEditor({
       const result = await groupApi<{ id: string }>(op, { ...body, clientId: opKey.current.key });
       opKey.current = null;
       refreshGroups();
-      if (op !== "update-defaults") saved(removed ? undefined : result.id);
+      saved(removed ? undefined : result.id);
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
+  }
+  function toggleMember(id: string) {
+    if (busy) return;
+    setMembers((prev) => {
+      if (prev.includes(id)) {
+        setManagers((mgrs) => mgrs.filter((m) => m !== id));
+        return prev.filter((item) => item !== id);
+      }
+      return [...prev, id];
+    });
+  }
+  function toggleManager(id: string) {
+    if (busy) return;
+    setManagers((prev) => (prev.includes(id) ? prev.filter((m) => m !== id) : [...prev, id]));
   }
   return (
     <div className="group-editor">
@@ -304,78 +313,66 @@ function GroupEditor({
         onSubmit={(e) => {
           e.preventDefault();
           void change(group ? "update" : "create", {
-            name,
+            name: name.trim(),
             memberIds: members,
             managerIds: managers.filter((m) => members.includes(m)),
-            rules: inherit ? null : rules,
+            ...(group ? {} : { rules: null }),
           });
         }}
       >
-        <label>
-          群名
-          <input value={name} required maxLength={100} onChange={(e) => setName(e.target.value)} />
+        <label className="group-editor-field">
+          <span className="group-editor-cap">群名称</span>
+          <input value={name} required maxLength={100} placeholder="输入群组名称" onChange={(e) => setName(e.target.value)} />
         </label>
-        <fieldset>
-          <legend>群成员</legend>
-          <People bots={bots} selected={members} change={setMembers} />
-        </fieldset>
-        {!!members.length && (
-          <fieldset>
-            <legend>可管理群的助手</legend>
-            <People bots={bots.filter((b) => members.includes(str(b.id)))} selected={managers} change={setManagers} />
-          </fieldset>
-        )}
-        <label className="group-inherit">
-          <input
-            type="checkbox"
-            checked={inherit}
-            onChange={(e) => {
-              if (!e.target.checked && defaults) setRules(defaults.rules);
-              setInherit(e.target.checked);
-            }}
-          />
-          使用工作区 Jev 规则
-        </label>
-        {inherit && defaults?.rules.instructions && <small>{defaults.rules.instructions}</small>}
-        {!inherit && (
-          <>
-            <label>
-              Jev 路由规则
-              <textarea
-                value={rules.instructions}
-                maxLength={4000}
-                placeholder="例如，访谈分析交给研究助手，文案交给写作助手"
-                onChange={(e) => setRules({ ...rules, instructions: e.target.value })}
-              />
-            </label>
-            <details>
-              <summary>判定参数</summary>
-              {(["minimum", "margin", "history"] as const).map((field, i) => (
-                <label key={field}>
-                  {["最低概率", "候选分差", "上下文消息数"][i]}
-                  <input
-                    type="number"
-                    min={[0.5, 0, 1][i]}
-                    max={[1, 1, 30][i]}
-                    step={field === "history" ? 1 : 0.01}
-                    required
-                    value={rules[field]}
-                    onChange={(e) => setRules({ ...rules, [field]: Number(e.target.value) })}
-                  />
-                </label>
-              ))}
-            </details>
-            {defaults && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void change("update-defaults", { rules, version: defaults.version })}
-              >
-                设为工作区默认规则
-              </button>
-            )}
-          </>
-        )}
+        <div className="group-editor-field">
+          <span className="group-editor-cap">
+            <span>群成员</span>
+            <small>已选 {members.length}</small>
+          </span>
+          <div className="group-roster">
+            {bots.map((bot) => {
+              const id = str(bot.id);
+              const selected = members.includes(id);
+              const isManager = selected && managers.includes(id);
+              return (
+                <div
+                  key={id}
+                  className={`group-roster-row${selected ? " is-selected" : ""}`}
+                  role="checkbox"
+                  aria-checked={selected}
+                  tabIndex={0}
+                  onClick={() => toggleMember(id)}
+                  onKeyDown={(event) => {
+                    if (event.key === " " || event.key === "Enter") {
+                      event.preventDefault();
+                      toggleMember(id);
+                    }
+                  }}
+                >
+                  <span className="group-roster-check" aria-hidden="true">
+                    {selected ? <Check size={12} strokeWidth={3} /> : null}
+                  </span>
+                  <AgentAvatar bot={bot} allBots={bots} size={34} />
+                  <span className="group-roster-name">{str(bot.name)}</span>
+                  {selected ? (
+                    <button
+                      type="button"
+                      className={`group-mgr-chip${isManager ? " is-on" : ""}`}
+                      aria-pressed={isManager}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        toggleManager(id);
+                      }}
+                    >
+                      <Shield size={11} />
+                      <span>{isManager ? "管理员" : "管理"}</span>
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
         <button disabled={busy || !name.trim()} className="group-primary">
           {group ? "保存" : "创建群组"}
         </button>
@@ -450,6 +447,7 @@ function GroupChat({
   const [optimisticMessages, setOptimisticMessages] = useState<Array<GroupMessage & { afterSeq: number }>>([]);
   const [sendPinNonce, setSendPinNonce] = useState(0);
   const [selection,setSelection] = useState<Set<string> | null>(null);
+  const { active: actionMessage, toggle: toggleActions } = useMessageActions(id, !!selection);
   const [deleted,setDeleted] = useState<string[]>([]);
   const { data, error: loadError } = useGroupData<GroupHistory>("history", { groupId: id, before }, { keepPreviousData: true });
   const field = useRef<HTMLTextAreaElement>(null);
@@ -740,7 +738,7 @@ function GroupChat({
             if (next.has(id)) next.delete(id); else next.add(id);
             return next;
           })}>
-          <article id={"group-message-" + m.id} data-mine={!m.senderId}>
+          <article id={"group-message-" + m.id} data-mine={!m.senderId} {...messageActionTarget(m.id, actionMessage === m.id, toggleActions)}>
             <strong className="group-author">
               {m.senderId && <AgentAvatar bot={bots.find((b) => b.id === m.senderId)} allBots={bots} size={22} />}{" "}
               {m.author}
@@ -760,7 +758,7 @@ function GroupChat({
             ))}
             <div className="group-actions">
               <small>{m.note || routeLabels[m.route]}</small>
-              <button onClick={() => setQuote(m)}>引用</button>
+              {actionMessage === m.id && <button onClick={() => { setQuote(m); toggleActions(m.id); }}>引用</button>}
               {!group.archived && !m.senderId && ["quiet", "manual", "choose", "pending"].includes(m.route) && (
                 <button
                   onClick={() => {

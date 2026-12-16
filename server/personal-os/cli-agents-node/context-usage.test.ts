@@ -48,6 +48,21 @@ describe("context usage", () => {
     expect(claudeWindow(dir, "claude-opus-5-5", 50_000, {}, "proxy/claude-opus-5-5[1m]")).toBe(262_144);
   });
 
+  it("uses postTokens until a new main request and never restores pre-compact usage from older chunks", async () => {
+    const file = path.join(temp(), "c1.jsonl");
+    const assistant = (input_tokens: number) => ({ type: "assistant", message: { model: "m", usage: { input_tokens } } });
+    const usage = async (postTokens?: number, next?: number) => {
+      const records = [assistant(526617), { type: "system", subtype: "compact_boundary", compactMetadata: { postTokens } },
+        { type: "user", isCompactSummary: true, message: { content: "x".repeat(170000) } }, ...(next ? [assistant(next)] : [])];
+      const text = records.map(r => JSON.stringify(r)).join("\n") + "\n";
+      writeFileSync(file, text);
+      return (await parseTranscriptEdges(file, "c1", Buffer.byteLength(text), Date.now()))?.contextUsed;
+    };
+    expect(await usage(38000)).toBe(38000);
+    expect(await usage()).toBeUndefined();
+    expect(await usage(38000, 40000)).toBe(40000);
+  });
+
   it("keeps the last main-thread request of a transcript, not a subagent's", async () => {
     const file = path.join(temp(), "s1.jsonl");
     const lines = [

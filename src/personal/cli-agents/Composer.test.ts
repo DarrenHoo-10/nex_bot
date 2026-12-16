@@ -77,6 +77,93 @@ it.each(["codex", "claude"] as const)("finds a %s skill by partial name and desc
   expect(onSend).toHaveBeenCalledWith(invocation + "\n\n分析这个项目");
 });
 
+it("lists only discovered rows, ranks commands like skills and never submits a selection", async () => {
+  const onSend = vi.fn(async () => ({}));
+  const onCompact = vi.fn(async () => true);
+  const command = { name: "compare", description: "比较改动", kind: "command" };
+  fetchSkills.mockResolvedValueOnce([{ name: "agent", description: "比较" }, command]);
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ nativeId: "command-picker" }), features: ["compact", "skills"],
+    onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("/");
+  expect([...container.querySelectorAll("[data-skill-result] strong")].map(row => row.textContent)).toEqual(["agent", "compare"]);
+  expect(container.textContent).not.toContain("终端");
+  const down = () => new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+  await act(async () => { area().dispatchEvent(down()); });
+  expect(document.activeElement).toBe(container.querySelector('[data-skill-result="agent"]'));
+  await act(async () => { document.activeElement!.dispatchEvent(down()); });
+  expect(document.activeElement).toBe(container.querySelector('[data-skill-result="compare"]'));
+  await act(async () => { area().focus(); });
+  await type("/com");
+  await act(async () => { area().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+  expect(area().value).toBe("/compare ");
+  expect(onCompact).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it("selects a session command immediately while skills load without switching panes or sending", async () => {
+  const onSend = vi.fn(async () => ({}));
+  const onCompact = vi.fn(async () => true);
+  const commands = [{ name: "compact", description: "压缩上下文" }, { name: "model", description: "切换模型" }];
+  fetchSkills.mockReturnValueOnce(new Promise(() => {}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ nativeId: "immediate-commands", commands }), features: ["compact", "skills"],
+    onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("/com");
+  expect(container.querySelector("[data-skill-result] strong")?.textContent).toBe("compact");
+  expect(container.querySelector(".skill-picker")?.textContent).not.toContain("终端");
+  await act(async () => { area().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+  expect(area().value).toBe("/compact ");
+  expect(onCompact).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  await submit();
+  expect(onCompact).toHaveBeenCalledWith(undefined);
+  expect(onSend).not.toHaveBeenCalled();
+});
+
+it.each(["claude", "codex"] as const)("retains the protected transport for explicitly typed /compact on %s", async engine => {
+  const onCompact = vi.fn(async () => true);
+  const onSend = vi.fn(async () => ({}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ engine, nativeId: "compact-explicit", commands: [{ name: "compact", description: "压缩上下文" }] }), features: ["compact", "skills"],
+    onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("/compact");
+  expect(container.querySelector("[data-skill-result] strong")?.textContent).toBe("compact");
+  await submit();
+  expect(onCompact).toHaveBeenCalledWith(undefined);
+  await type("/compact 保留接口约定");
+  await submit();
+  expect(onCompact).toHaveBeenCalledTimes(engine === "claude" ? 2 : 1);
+  expect(area().value).toBe(engine === "claude" ? "" : "/compact 保留接口约定");
+  expect(onSend).not.toHaveBeenCalled();
+  await type("");
+});
+
+it("keeps notes and draft independent of the context button and refuses a mixed /compact", async () => {
+  const notes = [{ id: "note", message: "turn", start: 0, end: 4, quote: "片段", body: "批注", num: 1 }];
+  const onNotes = vi.fn();
+  const onCompact = vi.fn(async () => true);
+  const onSend = vi.fn(async () => ({}));
+  await act(async () => root.render(createElement(Composer, {
+    session: session({ nativeId: "compact-notes" }), features: ["compact"], notes, onNotes, onCompact, onSend, onInterrupt: async () => ({}),
+  })));
+  await type("草稿内容");
+  await act(async () => container.querySelector<HTMLButtonElement>("[aria-label=上下文用量]")!.click());
+  await act(async () => container.querySelector<HTMLButtonElement>(".na-ctx-compact")!.click());
+  expect(onCompact).toHaveBeenCalledWith();
+  expect(area().value).toBe("草稿内容");
+  await type("/compact");
+  await submit();
+  expect(onCompact).toHaveBeenCalledTimes(1);
+  expect(onNotes).not.toHaveBeenCalled();
+  expect(onSend).not.toHaveBeenCalled();
+  expect(area().value).toBe("/compact");
+  await type("");
+});
+
 it("clears pending annotations from the open list and keeps the message draft", async () => {
   const pending = [{ id: "note", message: "turn", start: 0, end: 4, quote: "原文片段", body: "批注", num: 1 }];
   const onNotes = vi.fn();
@@ -86,7 +173,12 @@ it("clears pending annotations from the open list and keeps the message draft", 
   })));
   await type("保留这条草稿");
   await act(async () => container.querySelector<HTMLButtonElement>(".na-notes-chip-toggle")!.click());
+  await act(async () => container.querySelector<HTMLElement>(".na-note-quote")!.click());
   expect(container.querySelector(".na-compose-pop[data-panel=notes]")).not.toBeNull();
+  await act(async () => container.querySelector<HTMLElement>(".na-notes-chip")!.click());
+  expect(container.querySelector(".na-compose-pop[data-panel=notes]")).toBeNull();
+  expect(onNotes).not.toHaveBeenCalled();
+  await act(async () => container.querySelector<HTMLButtonElement>(".na-notes-chip-toggle")!.click());
   await act(async () => container.querySelector<HTMLButtonElement>("button[aria-label=清除待发送注释]")!.click());
   expect(onNotes).toHaveBeenCalledWith([]);
   expect(container.querySelector(".na-compose-pop[data-panel=notes]")).toBeNull();
@@ -137,6 +229,49 @@ describe("composer for a session outside nex_bot's terminals", () => {
     await act(async()=>finish());
     expect(area().value).toBe("下一条草稿");
     expect(sendButton().disabled).toBe(false);
+  });
+
+  it("only collapses the floating composer after confirmed delivery with no newer edit", async () => {
+    let finish!: () => void;
+    const onSend = vi.fn(async (): Promise<unknown> => ({ delivery: "confirmed" }))
+      .mockResolvedValueOnce({ delivery: "unconfirmed" })
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const onFloatSent = vi.fn();
+    await act(async () => root.render(createElement(Composer, {
+      session: session({ nativeId: "float-send" }), onSend, onFloatSent, onInterrupt: async () => ({}),
+    })));
+    await type("请确认");
+    await submit();
+    expect(note()).toBe(UNCONFIRMED_NOTE);
+    expect(onFloatSent).not.toHaveBeenCalled();
+    await type("第一条");
+    await submit();
+    await type("下一条");
+    await act(async () => finish());
+    expect(area().value).toBe("下一条");
+    expect(onFloatSent).not.toHaveBeenCalled();
+    await submit();
+    expect(onFloatSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores a failed floating send in its original session even after switching", async () => {
+    let fail!: (error: Error) => void;
+    const onSend = () => new Promise<void>((_resolve, reject) => { fail = reject; });
+    const onFloatSent = vi.fn();
+    const select = async (id: string) => act(async () => root.render(createElement(Composer, {
+      key: id, session: session({ nativeId: id }), onSend, onFloatSent, onInterrupt: async () => ({}),
+    })));
+    await select("float-a");
+    await type("请继续");
+    await submit();
+    await select("float-b");
+    await type("另一份草稿");
+    await act(async () => fail(new CliApiError("发送失败", "invalid", 400, "发送失败")));
+    expect(area().value).toBe("另一份草稿");
+    await select("float-a");
+    expect(area().value).toBe("请继续");
+    expect(container.querySelector("[role=alert]")?.textContent).toBe("发送失败");
+    expect(onFloatSent).not.toHaveBeenCalled();
   });
 
   it("tells a waiting session when its answer will be read", async () => {
@@ -207,7 +342,7 @@ describe("images", () => {
     await act(async () => { root.render(createElement(Composer, { session: row, onSend, onInterrupt: async () => ({}), features: ["attach"] })); });
     await paste(png());
     for (let i = 0; i < 20 && !container.querySelector(".na-file-thumb"); i++) await flush();
-    expect(container.querySelector<HTMLImageElement>(".na-file-chip[data-image] img.na-file-thumb")?.src).toMatch(/^data:image\/png;base64,/);
+    expect(container.querySelector<HTMLImageElement>(".na-file-chip[data-image] img.na-file-thumb")?.src).toMatch(/^(?:blob:|data:image\/png;base64,)/);
     await type("看看这个报错");
     await submit();
     expect(uploadAttachment).toHaveBeenCalledWith(row.key, expect.objectContaining({ name: "shot.png" }));
@@ -228,6 +363,18 @@ describe("images", () => {
     expect(onSend).toHaveBeenCalledTimes(1);
     expect(area().value).toBe("下一条");
     expect(preview).toHaveBeenLastCalledWith(null);
+  });
+
+  it("removes the local bubble and restores the unsent image on upload failure", async () => {
+    uploadAttachment.mockRejectedValueOnce(new CliApiError("upload", "invalid", 400, "图片上传失败"));
+    const onSend = vi.fn(), preview = vi.fn();
+    await act(async () => { root.render(createElement(Composer, { session: session({ nativeId: "upload-failure" }), onSend, onUploadPreview: preview, onInterrupt: async () => ({}) })); });
+    await paste(png()); await type("这张图"); await submit();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(preview).toHaveBeenLastCalledWith(null);
+    expect(area().value).toBe("这张图");
+    expect(container.querySelector(".na-file-chip[data-image]")).not.toBeNull();
+    expect(container.textContent).toContain("图片上传失败");
   });
 
   it("sends an image even when the execution device cannot upload files", async () => {

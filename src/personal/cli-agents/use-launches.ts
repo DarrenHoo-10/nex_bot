@@ -16,6 +16,8 @@ export interface LaunchRequest {
   deviceId: string;
   engine: CliEngine;
   cwd: string;
+  /** Main checkout for grouping the pending row, not the directory to launch in. */
+  repoRoot?: string;
   /** a new worktree on this branch; absent runs in `cwd` itself */
   branch?: string;
   /** base branch to create the new worktree from (only with `branch`) */
@@ -73,8 +75,7 @@ export function launchRow(launch: Launch): CliSessionView {
     nativeId: launch.key.split(":")[2] ?? launch.id,
     configDir: "",
     cwd: launch.cwd,
-    // a new worktree belongs to the repository it is made from
-    repoRoot: launch.cwd,
+    repoRoot: launch.repoRoot,
     title: title || "新会话",
     ...(launch.branch || launch.switchBranch ? { gitBranch: launch.branch || launch.switchBranch } : {}),
     ...(launch.permissions ? { permissions: launch.permissions } : {}),
@@ -188,8 +189,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
             // the session must be listed on the computer before files can go next to it
             const references = await attachmentReferences(attempt.files, key, upload);
             const text = [launch.message.trim(), ...references].filter(Boolean).join("\n\n");
-            const existingEcho = echoes.current.get(key);
-            echoes.current.set(key, { text, at: launch.createdAt, ...(existingEcho?.images ? { images: existingEcho.images } : {}) });
+            if (!echoes.current.get(key)?.images?.length) echoes.current.set(key, { text, at: launch.createdAt });
             const outcome = await sendMessage(key, text, { delivery: "send", clientMessageId: attempt.clientMessageId, requestId: attempt.sendRequestId });
             // A held or failed entry already lives in the queue; show it there, not as an accepted first turn.
             if (outcome.queued) echoes.current.delete(key);

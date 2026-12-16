@@ -1,7 +1,7 @@
 import SwiftUI
 import NexClientKit
 
-/// The connected app: contacts list at the root, everything else pushed. No tab bar, as in the web UI.
+/// The connected app: three top-level tabs (Bot / Agent / 我的) at the root, detail views pushed on top.
 struct ConnectedView: View {
     let model: AppModel
     let workspace: WorkspaceStore
@@ -22,7 +22,7 @@ struct ConnectedView: View {
 
     private var chatVisible: Bool {
         if case .file? = nav.path.last { return false }
-        return !nav.agentMode && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
+        return nav.rootTab == .bot && (nav.isSplit ? nav.path.isEmpty : nav.currentBotID != nil)
     }
 
     var body: some View {
@@ -32,16 +32,10 @@ struct ConnectedView: View {
             .environment(preferences)
             .environment(updater)
             .modifier(DailyTodoPresentation(workspace: workspace) { id in
-                nav.agentMode = false
+                nav.rootTab = .bot
                 nav.selectedTodo = id
                 nav.push(.todos)
             })
-            .sheet(isPresented: $nav.showMenu) {
-                AccountMenu(model: model, nav: nav)
-                    .environment(workspace)
-                    .environment(nav)
-                    .environment(preferences)
-            }
             // iOS cannot install itself: tell the person once per version and link the installer.
             .task(id: scenePhase) { await pollUpdates() }
             .alert("新版本 \(update?.version ?? "") 可用", isPresented: Binding(get: { update != nil }, set: { if !$0 { update = nil } })) {
@@ -57,6 +51,7 @@ struct ConnectedView: View {
         sceneBoundContacts
             .onChange(of: model.credential?.token, initial: false, handleTokenChange)
             .onAppear(perform: configureLifecycle)
+            .onDisappear { if model.workspace !== workspace { agents.stop() } }
     }
 
     private var sceneBoundContacts: some View {
@@ -67,7 +62,7 @@ struct ConnectedView: View {
 
     private var agentStreamBoundContacts: some View {
         workspaceBoundContacts
-            .onChange(of: nav.agentMode, initial: false, handleNavAgentModeChange)
+            .onChange(of: nav.rootTab, initial: false, handleNavTabChange)
             .onChange(of: nav.path, initial: false, handleNavPathChange)
     }
 
@@ -87,12 +82,13 @@ struct ConnectedView: View {
     }
 
     private func handleTokenChange(_ old: String?, _ new: String?) {
-        if old != nil, new != nil, old != new {
+        if new == nil { agents.stop(); return }
+        if old != nil, old != new {
             syncAgentStream(reconnect: true, forceReplace: true)
         }
     }
 
-    private func handleNavAgentModeChange(_: Bool, _: Bool) {
+    private func handleNavTabChange(_: Navigation.RootTab, _: Navigation.RootTab) {
         syncAgentStream()
     }
 
@@ -107,6 +103,7 @@ struct ConnectedView: View {
     private func handleCacheScopeChange(_ old: String?, _ new: String?) {
         if old != nil || new != nil {
             agents.invalidateCachedTranscripts(waitForScope: new == nil)
+            if new != nil { syncAgentStream() }
         }
     }
 
@@ -122,16 +119,16 @@ struct ConnectedView: View {
             preferences.selectedAgentID = botID
             workspace.select(botID)
         }
-        AgentNotifier.shared.activeBotID = { nav.agentMode ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
+        AgentNotifier.shared.activeBotID = { nav.rootTab != .bot || nav.path.last == .library ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
         AgentNotifier.shared.onOpenBot = { botID in
-            nav.agentMode = false
+            nav.rootTab = .bot
             preferences.selectedAgentID = botID
             workspace.showLatest(botID: botID)
             workspace.select(botID)
             nav.openChat(botID)
         }
         AgentNotifier.shared.onOpenCliSession = { key in
-            nav.agentMode = true
+            nav.rootTab = .agent
             nav.path = []
             agents.start()
             agents.select(key)
@@ -154,15 +151,14 @@ struct ConnectedView: View {
         }
     }
 
-    /// Centralizes NexAgent WebSocket lifecycle on the persistent root view so switching back to NexBot
-    /// stops the socket when notifications are disabled, while brief `.inactive` transitions keep it alive.
+    /// Pushing a session hides the list, so only the persistent root owns the phone's stream.
     private func syncAgentStream(reconnect: Bool = false, forceReplace: Bool = false) {
         let inAgentUI = nav.agentMode || nav.path.contains(.agentSessions)
-        let shouldRun = workspace.connection == .connected && (agents.notificationsOn || (inAgentUI && scenePhase != .background))
-        if shouldRun {
-            if reconnect { agents.reconnect(force: forceReplace) } else { agents.start() }
-        } else if !agents.notificationsOn && (!inAgentUI || scenePhase == .background) {
-            agents.stop()
+        if !agents.notificationsOn && (!inAgentUI || scenePhase == .background) {
+            agents.suspend(background: scenePhase == .background)
+        } else if workspace.contentCacheScope != nil {
+            agents.start()
+            if reconnect { agents.reconnect(force: forceReplace) }
         }
     }
 }

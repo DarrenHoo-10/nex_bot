@@ -423,3 +423,17 @@ ALTER TABLE cli_agent_items ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1;
 CREATE INDEX IF NOT EXISTS cli_agent_items_order
   ON cli_agent_items(session_key, seq, ts);
 `;
+
+/** The raw item cache serves old clients and tools. A long run must not evict
+ * its own prompt or previous answers from the offline conversation. */
+export const cliConversationSchema = `
+CREATE TABLE cli_agent_conversation (
+  session_key TEXT NOT NULL REFERENCES cli_agent_sessions(key) ON DELETE CASCADE,
+  item_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+  ts INTEGER NOT NULL, seq INTEGER NOT NULL, epoch INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  PRIMARY KEY(session_key, item_id)
+) STRICT;
+CREATE INDEX cli_agent_conversation_turn ON cli_agent_conversation(session_key, turn_id);
+CREATE INDEX cli_agent_conversation_order ON cli_agent_conversation(session_key, seq, ts);
+`;

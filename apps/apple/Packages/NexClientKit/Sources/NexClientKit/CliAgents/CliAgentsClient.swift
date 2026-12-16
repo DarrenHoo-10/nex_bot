@@ -36,7 +36,7 @@ private struct CliSupervisionBody: Encodable { let settings: Settings
     struct Settings: Encodable { let transientRetry: Bool?; let usageLimit: Bool?; let wakeup: Bool?; let triage: Bool?; let decide: Bool?; let wake: Bool? }
 }
 
-public struct CliTranslationSelection: Codable, Sendable {
+public struct CliTranslationSelection: Codable, Sendable, Equatable {
     public let connectionId: String
     public let model: String
 
@@ -45,7 +45,7 @@ public struct CliTranslationSelection: Codable, Sendable {
     }
 }
 
-public struct CliTranslationSettings: Decodable, Sendable {
+public struct CliTranslationSettings: Decodable, Sendable, Equatable {
     public let selection: CliTranslationSelection?
     public let available: Bool
     public let version: Int
@@ -85,14 +85,36 @@ extension CoreClient {
     /// Core refuses a message over this many UTF-8 bytes.
     public static let cliMaxSendBytes = 32 * 1024
     public static let cliMaxAttachBytes = 8 * 1024 * 1024
-    public static let cliPageSize = 40
+    public static let cliPageSize = 20 // complete conversation turns
+    public static let cliDetailPageSize = 50 // process records
 
     /// `GET /api/cli-agents`: computers, sessions and pending requests. A malformed row is dropped, not fatal.
     public func cliSnapshot() async throws -> CliSnapshot { try await get(Self.cliBase) }
 
-    /// The newest page of a session's transcript, or the page before the item `before`.
+    /// The newest 20 turns or the page before a raw turn anchor. Older Cores ignore `view`.
     public func cliItems(key: CliSessionKey, before: String? = nil) async throws -> CliItemsPage {
-        var query = [("key", key)]
+        var query = [("key", key), ("view", "conversation")]
+        if let before { query.append(("before", before)) }
+        return try await get(Self.cliBase + "/items", query: query, timeout: 30)
+    }
+
+    /// The Git inspector needs status labels, not the underlying tool history.
+    public func cliActivity(key: CliSessionKey) async throws -> CliSessionActivity {
+        struct Row: Decodable, Sendable { let title: String; let state: String }
+        struct Summary: Decodable, Sendable { let view: String; let todos: [Row]; let agents: [Row]; let jobs: [Row] }
+        let summary: Summary = try await get(Self.cliBase + "/items", query: [("view", "activity"), ("key", key)], timeout: 30)
+        guard summary.view == "activity" else { throw CoreError(kind: .http, message: "活动读取失败") }
+        func entries(_ rows: [Row], _ kind: String) -> [CliSessionActivity.Entry] {
+            rows.enumerated().map { index, row in
+                CliSessionActivity.Entry(id: "\(kind):\(index):\(row.title)", title: row.title, state: row.state)
+            }
+        }
+        return CliSessionActivity(todos: entries(summary.todos, "todo"), agents: entries(summary.agents, "agent"), jobs: entries(summary.jobs, "job"))
+    }
+
+    /// Unlike conversation pages, detail pages use the oldest *record* id as the cursor.
+    public func cliTurnDetails(key: CliSessionKey, turnId: String, epoch: Int, before: String? = nil) async throws -> CliItemsPage {
+        var query = [("key", key), ("view", "detail"), ("turnId", turnId), ("epoch", String(epoch))]
         if let before { query.append(("before", before)) }
         return try await get(Self.cliBase + "/items", query: query, timeout: 30)
     }
@@ -199,9 +221,24 @@ extension CoreClient {
         return r.key
     }
 
-    public func cliEnqueue(key: CliSessionKey, text: String) async throws {
-        struct Body: Encodable { let key: String; let text: String; let delivery = "queue"; let requestId = UUID(); let clientMessageId = UUID() }
-        try await post(Self.cliBase + "/send", body: Body(key: key, text: text), timeout: 90)
+    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: UUID = UUID()) async throws -> CliSendResult {
+        let body = CliSendBody(key: key, text: text, delivery: "queue", clientMessageId: clientMessageId.uuidString, requestId: UUID().uuidString)
+        return try await post(Self.cliBase + "/send", body: body, timeout: 90)
+    }
+
+    public func cliCompact(key: CliSessionKey, requestId: UUID, instructions: String, retry: CliQueuedEntry?) async throws -> CliSessionQueue {
+        struct Body: Encodable {
+            let key: CliSessionKey
+            let requestId: String
+            let instructions: String?
+            let retryEntryId: String?
+            let expectedVersion: Int?
+        }
+        struct Response: Decodable, Sendable { let queue: CliSessionQueue }
+        let body = Body(key: key, requestId: requestId.uuidString, instructions: retry == nil && !instructions.isEmpty ? instructions : nil,
+                        retryEntryId: retry?.id, expectedVersion: retry?.version)
+        let result: Response = try await post(Self.cliBase + "/compact", body: body)
+        return result.queue
     }
 
     public func cliEditQueued(_ entry: CliQueuedEntry, text: String) async throws {
@@ -225,18 +262,26 @@ extension CoreClient {
         try await post(Self.cliBase + "/queue/resume", body: CliKeyBody(key: key))
     }
 
-    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil) async throws -> CliSendResult {
-        if let revisesMessageId, !revisesMessageId.isEmpty {
-            let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: UUID().uuidString, requestId: UUID().uuidString, revisesMessageId: revisesMessageId)
-            return try await post(Self.cliBase + "/send", body: body, timeout: 90)
+    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
+        if let revisesMessageId {
+            // Never fall back to /send: an older Core would append a second prompt.
+            let id = requestId ?? UUID().uuidString
+            let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: id, requestId: id, revisesMessageId: revisesMessageId)
+            let result: CliSendResult = try await post(Self.cliBase + "/regenerate", body: body, timeout: 90)
+            if result.status == "withdrawn" { throw CoreError(kind: .http, message: "本轮已结束", code: "turn_changed") }
+            if result.status == "failed" { throw CoreError(kind: .http, message: "重新生成失败") }
+            guard result.status == "sent" || result.status == "confirmed", result.held != true, result.delivery != "unconfirmed" else {
+                throw CoreError(kind: .http, message: result.held == true ? CliSendResult.heldNote : "投递结果待确认", code: "unknown")
+            }
+            return result
         }
         return try await post(Self.cliBase + "/send", body: CliSendBody(key: key, text: text), timeout: 90)
     }
 
     /// Idempotent workbench send using stable `clientMessageId` and `requestId` so retries never duplicate delivery.
-    @discardableResult public func cliSendIdempotent(key: CliSessionKey, text: String, clientMessageId: String, requestId: String) async throws -> CliSendResult {
+    @discardableResult public func cliSendIdempotent(key: CliSessionKey, text: String, clientMessageId: String, requestId: String, queued: Bool = false) async throws -> CliSendResult {
         guard text.utf8.count <= Self.cliMaxSendBytes else { throw CoreError(kind: .http, message: "内容太长", status: 400, code: "too_large") }
-        let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: clientMessageId, requestId: requestId)
+        let body = CliSendBody(key: key, text: text, delivery: queued ? "queue" : "send", clientMessageId: clientMessageId, requestId: requestId)
         return try await post(Self.cliBase + "/send", body: body, timeout: 90)
     }
 
@@ -275,6 +320,10 @@ extension CoreClient {
     }
 
     public func cliUploadImage(key: CliSessionKey, image: CliImageUpload) async throws -> String {
+        try await cliUploadMedia(key: key, image: image).reference
+    }
+
+    func cliUploadMedia(key: CliSessionKey, image: CliImageUpload) async throws -> (path: String, reference: String) {
         let maxBytes = image.isVideo ? ChatAttachment.maxVideoBytes : ChatAttachment.maxBytes
         guard !image.data.isEmpty, image.data.count <= maxBytes else {
             throw CoreError(kind: .http, message: image.isVideo ? ChatAttachment.videoTooLargeMessage : "图片不能超过 5 MB", status: 413)
@@ -287,7 +336,7 @@ extension CoreClient {
             throw CoreError(kind: .unsupported, message: image.isVideo ? "Core 版本过旧，升级后可发送视频" : "Core 版本过旧，升级后可发送图片")
         }
         let name = String(image.name.map { "[]\\\r\n".contains($0) ? "_" : $0 })
-        return "![\(name)](\(result.path))"
+        return (result.path, "![\(name)](\(result.path))")
     }
 
     public func cliDownloadImage(_ path: String, workspaceID: String? = nil) async throws -> Data {

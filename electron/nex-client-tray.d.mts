@@ -29,6 +29,7 @@ export function createClientTray(options: {
   nativeImage: { createFromPath(path: string): { resize(options: { width: number; height: number }): unknown } };
   iconPath: string;
   getWindow(): ClientTrayWindowLike | null | undefined;
+  floatMenu?(): { open: boolean; toggle(): void } | undefined;
   onQuit?(): void;
   platform?: string;
 }): ClientTrayHandle;

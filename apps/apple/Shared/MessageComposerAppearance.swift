@@ -24,6 +24,19 @@ private struct MessageComposerSurface: ViewModifier {
     }
 }
 
+struct ComposerAddIcon: View {
+    var body: some View {
+        Image(systemName: "plus")
+            .font(.system(size: 15, weight: .medium))
+            #if os(iOS)
+            .frame(width: 44, height: 44)
+            #else
+            .frame(width: 28, height: 28)
+            #endif
+            .contentShape(Rectangle())
+    }
+}
+
 struct ComposerContextIndicator: View {
     let fraction: Double?
     let tint: Color
@@ -34,7 +47,7 @@ struct ComposerContextIndicator: View {
             ZStack {
                 if let share = fraction {
                     Circle().stroke(Theme.nexAgentBorder, lineWidth: 2.2)
-                    Circle().trim(from: 0, to: max(0.04, share))
+                    Circle().trim(from: 0, to: min(1, max(0.04, share)))
                         .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 } else {

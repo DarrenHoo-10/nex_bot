@@ -20,7 +20,7 @@
 import type { AppConfig } from "../config.ts";
 import { deciderCredential, type ServiceCredential } from "../included-services.ts";
 import { jevBackend } from "./jev.ts";
-import { appendDeciderLog, stateHash } from "./log.ts";
+import { DECISION_POLICIES, DecisionService } from "./service.ts";
 import { KEY_CHECK_QUESTION, KEY_CHECK_STATE, relayAccepts, relaySeam } from "./relay.ts";
 import type {
   Answers, AskOptions, BackendResult, ChoiceAnswer, ChoiceQuestion, DeciderBackend, DeciderFailure, DeciderJob,
@@ -30,11 +30,9 @@ import type {
 export { DECIDER_JOBS } from "./types.ts";
 
 /** Used when a caller passes no timeout. Room routing passes its own. */
-export const DEFAULT_DECIDER_TIMEOUT_MS = 1_500;
+export const DEFAULT_DECIDER_TIMEOUT_MS = DECISION_POLICIES.roomRouting.timeout;
 /** The Settings key check is one tiny call a person is waiting on. */
-export const KEY_CHECK_TIMEOUT_MS = 10_000;
-const MIN_TIMEOUT_MS = 50;
-const MAX_TIMEOUT_MS = 30_000;
+export const KEY_CHECK_TIMEOUT_MS = DECISION_POLICIES.keyCheck.timeout;
 
 /** A request the switches never let through. */
 const offBackend: { id: "off"; decide(): Promise<BackendResult> } = {
@@ -176,8 +174,7 @@ export interface Decider {
 }
 
 export function createDecider(deps: DeciderDeps): Decider {
-  const fetchImpl = deps.fetch ?? fetch;
-  const now = deps.now ?? (() => performance.now());
+  const service = new DecisionService(deps);
 
   function gate(cfg: AppConfig, seam: DeciderSeam): DeciderFailure | null {
     if (deciderProvider(cfg) === "off") return "disabled";
@@ -196,59 +193,9 @@ export function createDecider(deps: DeciderDeps): Decider {
     request: { key: string; baseUrl?: string; state: unknown; questions: Qs },
     options: AskOptions,
   ): Promise<DeciderResult<Answers<Qs>>> {
-    const provider = backend.id === "off" ? undefined : backend.id;
-    if (options.signal?.aborted) return { ok: false, ...(provider ? { provider } : {}), reason: "cancelled" };
-    const timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, options.timeoutMs ?? DEFAULT_DECIDER_TIMEOUT_MS));
-    const controller = new AbortController();
-    const onAbort = () => controller.abort();
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    // The race, not only the abort, bounds the call: a body that stalls
-    // after its headers must not hold a room turn past the budget.
-    const timedOut = new Promise<BackendResult>((resolve) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        resolve({ ok: false, reason: "timeout" });
-      }, timeoutMs);
-    });
-    const started = now();
-    let outcome: BackendResult;
-    try {
-      const decided = Promise.resolve()
-        .then(() => backend.decide({ ...request, signal: controller.signal, fetch: fetchImpl }))
-        .catch((): BackendResult => ({ ok: false, reason: "malformed" }));
-      outcome = await Promise.race([decided, timedOut]);
-    } finally {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
-    }
-    const latencyMs = Math.max(0, Math.round(now() - started));
-    if (!outcome.ok && outcome.reason !== "timeout" && options.signal?.aborted) outcome = { ok: false, reason: "cancelled" };
-    if (provider && deps.dataDir) {
-      const first = outcome.ok ? Object.values(outcome.answers).find((answer) => answer.type === "choice") as ChoiceAnswer | undefined : undefined;
-      appendDeciderLog(deps.dataDir, {
-        at: new Date().toISOString(),
-        seam,
-        provider,
-        ok: outcome.ok,
-        ...(!outcome.ok ? { reason: outcome.reason, ...(outcome.status ? { status: outcome.status } : {}) } : {}),
-        ...(first ? { choice: first.choice } : {}),
-        pTop: first?.pTop ?? null,
-        margin: first?.margin ?? null,
-        latencyMs,
-        ...(outcome.ok && outcome.inputTokens !== undefined ? { inputTokens: outcome.inputTokens } : {}),
-        stateHash: stateHash(request.state),
-      });
-    }
-    if (!outcome.ok) return { ok: false, ...(provider ? { provider } : {}), reason: outcome.reason, ...(outcome.status ? { status: outcome.status } : {}), latencyMs };
-    return {
-      ok: true,
-      provider: provider!,
-      answers: outcome.answers as Answers<Qs>,
-      latencyMs,
-      ...(outcome.inputTokens !== undefined ? { inputTokens: outcome.inputTokens } : {}),
-      ...(outcome.model ? { model: outcome.model } : {}),
-    };
+    if (backend.id === "off") return { ok: false, reason: "disabled" };
+    const { key, baseUrl, state, questions } = request;
+    return service.ask(seam, { key, baseUrl }, { state, questions }, options, backend);
   }
 
   async function ask<Qs extends Record<string, DeciderQuestion>>(

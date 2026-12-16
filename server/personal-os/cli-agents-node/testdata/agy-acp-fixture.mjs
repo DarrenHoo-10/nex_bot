@@ -58,6 +58,9 @@ lines.on("line", (line) => {
       break;
     case "session/new":
       reply(id, { sessionId: "c75d00aa-0000-4000-8000-000000000002", configOptions });
+      update("c75d00aa-0000-4000-8000-000000000002", { sessionUpdate: "available_commands_update", availableCommands: [
+        { name: "review", description: "Review changes" }, { name: "/review" }, { name: "bad\nname" },
+      ] });
       break;
     case "session/resume": {
       // A test can make reopening a long conversation slow, as the real backend is.

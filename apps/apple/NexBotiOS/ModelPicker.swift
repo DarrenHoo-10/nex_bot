@@ -2,7 +2,7 @@ import SwiftUI
 import NexClientKit
 
 // The shared searchable model picker (web `ModelPicker.tsx`) as a bottom sheet: a search field and a lazy list.
-// Used for the default model (设置 › 模型), the assistant's chat model (＋ 菜单 › 模型) and the memory model (设置 › 长期记忆).
+// Used for model settings, including memory and backup models (设置 › 模型 › 常用模型), and the chat model.
 // `ModelMultiList` is the multi-select list of the 显示的模型 editor.
 
 // MARK: - Catalog loading

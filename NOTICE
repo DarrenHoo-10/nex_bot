@@ -40,3 +40,10 @@ The iOS companion app bundles a prebuilt WebRTC library for Live calls
 (stasel/WebRTC), built from the WebRTC project, Copyright (c) 2011, The WebRTC
 project authors, used under the BSD 3-Clause License. WebRTC includes
 third-party components under their own licenses, listed with the library.
+
+The web UI bundles the Inter typeface (@fontsource-variable/inter), Copyright
+2016 The Inter Project Authors, used under the SIL Open Font License 1.1, and
+the unmodified MiSans VF typeface (@luzixu/mi-sans, official WOFF2 subsets),
+Copyright Xiaomi Inc., used under the MiSans Font Intellectual Property License
+Agreement (https://hyperos.mi.com/font/download). 本软件使用了 MiSans 字体，
+字体版权归小米科技有限责任公司所有。

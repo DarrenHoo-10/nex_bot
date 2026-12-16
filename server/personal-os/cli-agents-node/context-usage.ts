@@ -15,6 +15,11 @@ export function claudeUsed(usage: unknown): number {
   return count(u.input_tokens) + count(u.cache_creation_input_tokens) + count(u.cache_read_input_tokens) + count(u.output_tokens);
 }
 
+export function claudeCompactUsage(metadata: unknown) {
+  const data = rec(metadata);
+  return { before: count(data?.preTokens), after: count(data?.postTokens) };
+}
+
 /** A Codex `token_count` event's payload: the last request's tokens and the model's window. */
 export function codexContext(payload: unknown): CliContextUsage | undefined {
   const info = rec(rec(payload)?.info);

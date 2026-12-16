@@ -21,6 +21,7 @@ struct NativeGroupPanel: View {
     @State private var before: Int?
     @State private var history: NativeGroupHistory?
     @State private var messageSelection: Set<String>?
+    @State private var actionMessageID: String?
     @State private var editing: NativeGroup?
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
@@ -174,7 +175,9 @@ struct NativeGroupPanel: View {
                                 Button { download(file) } label: { Label(file.name, systemImage: "paperclip") }
                             }
                             messageActions(message, page)
-                        }.chatSelectable(message.id, selection: $messageSelection).id(message.id)
+                        }
+                        .chatActionTrigger(message.id, active: $actionMessageID)
+                        .chatSelectable(message.id, selection: $messageSelection).id(message.id)
                     }
                     Color.clear.frame(height: 1).id("group-bottom")
                         .onAppear { following = true }
@@ -182,6 +185,9 @@ struct NativeGroupPanel: View {
                 }.padding().frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
+            .onTapGesture { actionMessageID = nil }
+            .onChange(of: messageSelection != nil) { actionMessageID = nil }
+            .onChange(of: groupID) { actionMessageID = nil }
             .onChange(of: scrollToBottomTick) { _, _ in
                 following = true
                 proxy.scrollTo("group-bottom", anchor: .bottom)
@@ -197,7 +203,9 @@ struct NativeGroupPanel: View {
             let labels = ["pending": "Jev 正在选人", "choose": "请选择回复助手", "manual": "请 @ 助手", "stopped": "已停止"]
             if let note = m.note.isEmpty ? labels[m.route] : m.note { Text(note).foregroundStyle(.secondary) }
             if !page.group.archived {
-                Button("引用") { reply = m; assigning = nil }
+                if actionMessageID == m.id {
+                    Button("引用") { actionMessageID = nil; reply = m; assigning = nil }
+                }
                 if m.senderId == nil && ["manual", "quiet", "pending", "choose"].contains(m.route) {
                     Button("补 @") { assigning = m; reply = nil; targets = []; discussion = false }
                 }

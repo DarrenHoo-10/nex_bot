@@ -391,10 +391,10 @@ struct FinanceTopicsView: View {
                     Text(current.contextSubtitle).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
                 }
             } else {
+                Text(bot?.name ?? "话题").font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 if let bot {
                     AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
                 }
-                Text(bot?.name ?? "话题").font(.system(size: 15, weight: .semibold))
             }
             Spacer(minLength: 8)
             Button("模型") { modelOpen = true }
@@ -420,7 +420,11 @@ struct FinanceTopicsView: View {
                 .disabled(sending || pending != nil)
             }
         }
+        #if os(macOS)
+        .workspaceHeaderRow()
+        #else
         .padding(.horizontal, 16).padding(.vertical, 11)
+        #endif
         .background(Theme.card)
     }
 
@@ -901,14 +905,20 @@ private struct TopicImageThumbnail: View {
                     Image(nsImage: ns).resizable().scaledToFill()
                         .frame(width: 220, height: 150)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contextMenu { Button("存储原图…", action: onSave) }
+                        .contextMenu {
+                            Button { copy() } label: { Label("复制图片", systemImage: "doc.on.doc") }
+                            Button { onSave() } label: { Label("下载图片…", systemImage: "arrow.down.to.line") }
+                        }
                 }
                 #else
                 if let ui = UIImage(data: bytes) {
                     Image(uiImage: ui).resizable().scaledToFill()
                         .frame(width: 220, height: 150)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contextMenu { Button("存储原图", action: onSave) }
+                        .contextMenu {
+                            Button { copy() } label: { Label("复制图片", systemImage: "doc.on.doc") }
+                            Button { onSave() } label: { Label("下载图片", systemImage: "square.and.arrow.down") }
+                        }
                 }
                 #endif
             } else if failed {
@@ -927,6 +937,15 @@ private struct TopicImageThumbnail: View {
         .task(id: link.id) {
             do { bytes = try await workspace.attachmentImage(id: link.id) }
             catch { failed = true }
+        }
+    }
+
+    private func copy() {
+        Task { @MainActor in
+            if let file = try? await workspace.downloadAttachment(id: link.id), ImageClipboard.copy(data: file.data) {
+                return
+            }
+            if let bytes { _ = ImageClipboard.copy(data: bytes) }
         }
     }
 }

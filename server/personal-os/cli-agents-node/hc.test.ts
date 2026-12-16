@@ -502,6 +502,18 @@ describe("handshake and calls", () => {
     expect((await slow).text).toBe("slow");
   });
 
+  it("cancels a guarded send on its own socket without disconnecting the terminal client", async () => {
+    fake.handlers.set("terminal.send", () => HANG);
+    const core = client();
+    const controller = new AbortController();
+    const send = core.sendGuarded({ terminal: "a", text: "/compact", if: "idle" }, { signal: controller.signal });
+    await waitFor(() => fake.calls.some(call => call.method === "terminal.send"));
+    controller.abort();
+    await expect(send).rejects.toMatchObject({ kind: "hc_closed" });
+    await waitFor(() => fake.conns.size === 1);
+    await expect(core.get("a")).resolves.toMatchObject({ name: "a" });
+  });
+
   it("times out a call the core never answers", async () => {
     fake.handlers.set("terminal.read", () => HANG);
     const core = client({ requestTimeoutMs: 80 });

@@ -21,6 +21,7 @@ import {
   isCliEngine,
   isCliModel,
   parseCliKey,
+  parseCliNoteContext,
   randomWorktreeName,
   utf8ByteLength,
   type CliDeliveryAction,
@@ -111,6 +112,8 @@ export interface CliRouteExtras {
   tokendance?: TokenDanceClient;
   /** Core device inventory mapper for deviceId <-> installationId enrichment */
   devices?: () => CoreDeviceEntry[];
+  /** Device ID of the computer hosting Core itself, when paired locally. */
+  hostDeviceId?: () => string | undefined;
 }
 
 export class CliAgentRoutes {
@@ -126,7 +129,7 @@ export class CliAgentRoutes {
   ) {
     this.translation = new CliTranslation(store);
     this.worktreeAliases = new CliWorktreeAliasStore(store);
-    this.files = new CliFiles(hub, store);
+    this.files = new CliFiles(hub, store, Date.now, extras.hostDeviceId);
   }
 
   /** Null when the path is not an Agent mode route. */
@@ -199,7 +202,12 @@ export class CliAgentRoutes {
         case "/api/cli-agents/translate": return await this.translate(data);
         case "/api/cli-agents/start": return await this.start(request, data);
         case "/api/cli-agents/continue": return await this.continueSession(request, data);
+        case "/api/cli-agents/regenerate":
+          // Old Core must reject this request instead of delivering it as an ordinary send.
+          if (!this.extras.workbench || data.delivery !== "send" || !data.revisesMessageId) return cliErrorResult("invalid");
+          return await this.send(request, data, undefined, true);
         case "/api/cli-agents/send": return await this.send(request, data);
+        case "/api/cli-agents/compact": return this.compact(request, data);
         case "/api/cli-agents/steer-waiting": return await this.steerWaiting(request, data);
         case "/api/cli-agents/interrupt": return await this.interrupt(request, data);
         case "/api/cli-agents/probe": {
@@ -248,6 +256,20 @@ export class CliAgentRoutes {
       if (error instanceof CliOpError) return cliErrorResult(error.code, error.message);
       throw error;
     }
+  }
+
+  private compact(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
+    const workbench = this.extras.workbench;
+    if (!workbench) return cliErrorResult("not_found");
+    const key = this.key(data.key);
+    const { requestId, instructions, retryEntryId, expectedVersion } = data;
+    if (!key || typeof requestId !== "string" || !requestId || requestId.length > 128) return cliErrorResult("invalid");
+    if (instructions !== undefined && typeof instructions !== "string") return cliErrorResult("invalid");
+    const retry = this.entryInput({ entryId: retryEntryId, expectedVersion });
+    if ((retryEntryId !== undefined || expectedVersion !== undefined) && (!retry || instructions !== undefined)) return cliErrorResult("invalid");
+    const queue = workbench.compact(key, requestId, instructions, retry ?? undefined);
+    this.store.audit("cli.compact", "cli_session", key, { sessionId: request.sessionId, retry: !!retry });
+    return { status: 200, body: { queue } };
   }
 
   private queueEdit(data: Record<string, unknown>): CliRouteResult | Promise<CliRouteResult> {
@@ -392,13 +414,15 @@ export class CliAgentRoutes {
     if (typeof quote !== "string" || !quote.trim()) return cliErrorResult("invalid");
     if (typeof body !== "string" || !body.trim()) return cliErrorResult("invalid");
     if (quote.length > MAX_NOTE_QUOTE || body.length > MAX_NOTE_BODY) return cliErrorResult("too_large");
+    const context = parseCliNoteContext(data.context);
+    if (data.context !== undefined && !context) return cliErrorResult("invalid");
     const integer = (value: unknown, max: number): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max;
     if (num !== undefined && (!integer(num, 100_000) || num < 1)) return cliErrorResult("invalid");
     if ((start === undefined) !== (end === undefined)) return cliErrorResult("invalid");
     if (start !== undefined && (!integer(start, 10_000_000) || !integer(end, 10_000_000) || end <= start)) return cliErrorResult("invalid");
     this.store.audit("cli.note_create", "cli_session", ref, { sessionId: request.sessionId, length: body.length });
     const note = workbench.createNote(ref, {
-      ...(typeof id === "string" ? { id } : {}), message, quote, body,
+      ...(typeof id === "string" ? { id } : {}), message, quote, body, context,
       ...(typeof num === "number" ? { num } : {}),
       ...(typeof start === "number" && typeof end === "number" ? { start, end } : {}),
     });
@@ -563,7 +587,19 @@ export class CliAgentRoutes {
     if (!key) return cliErrorResult("invalid");
     const before = request.search.get("before") ?? undefined;
     if (before !== undefined && (before.length < 1 || before.length > 200)) return cliErrorResult("invalid");
-    const page = await this.hub.items(request.sessionId, key, before);
+    const view = request.search.get("view") ?? undefined;
+    if (view === "activity") {
+      if (before || request.search.has("turnId")) return cliErrorResult("invalid");
+      const activity = await this.hub.sessionActivity(request.sessionId, key);
+      return { status: 200, body: { view, ...activity } };
+    }
+    if (view !== undefined && view !== "conversation" && view !== "detail") return cliErrorResult("invalid");
+    const turnId = request.search.get("turnId") ?? undefined;
+    const epoch = request.search.has("epoch") ? Number(request.search.get("epoch")) : undefined;
+    if (view === "detail" && (!turnId || turnId.length > 200)) return cliErrorResult("invalid");
+    if (epoch !== undefined && (!Number.isSafeInteger(epoch) || epoch < 1)) return cliErrorResult("invalid");
+    const page = await this.hub.items(request.sessionId, key, before, { view, turnId, epoch });
+    if (view === "detail") return { status: 200, body: { ...page, key, turnId } };
     const translation = this.translation.settings();
     const translationVerdicts = this.translation.verdictsForItems(key, page.items);
     // An untouched setting keeps the browser's local translation behavior.
@@ -590,7 +626,10 @@ export class CliAgentRoutes {
     const text = this.hub.translationSource(key, itemId, source, { manual: isManual, settled: isSettled });
     if (!text) return { status: 200, body: { translation: null } };
     try {
-      return { status: 200, body: await this.translation.translateDetailed(text, { sessionKey: key, itemId, manual: isManual }) };
+      return { status: 200, body: await this.translation.translateDetailed(text, {
+        sessionKey: key, itemId, manual: isManual,
+        stillCurrent: () => this.hub.cachedReply(key, itemId)?.text === text,
+      }) };
     } catch (error) {
       // the reason stays in Core's log (no text, no key): "翻译失败" alone hid a wrong address for days
       console.warn("[translation] failed:", error instanceof Error ? error.message : String(error));
@@ -863,7 +902,7 @@ export class CliAgentRoutes {
     return this.send(request, { ...data, delivery: "steer" }, waitingSteer);
   }
 
-  private async send(request: CliRouteRequest, data: Record<string, unknown>, waitingSteer?: WaitingSteer): Promise<CliRouteResult> {
+  private async send(request: CliRouteRequest, data: Record<string, unknown>, waitingSteer?: WaitingSteer, regenerate = false): Promise<CliRouteResult> {
     const key = this.key(data.key);
     const text = data.text;
     if (!key || typeof text !== "string" || text.length < 1) return cliErrorResult("invalid");
@@ -890,6 +929,7 @@ export class CliAgentRoutes {
         clientMessageId,
         requestId,
         ...waitingSteer,
+        regenerate,
         ...(typeof revisesMessageId === "string" ? { revisesMessageId } : {}),
         ...(Array.isArray(attachments) ? { attachments: attachments as string[] } : {}),
       });
@@ -1059,6 +1099,8 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/start",
   "/api/cli-agents/continue",
   "/api/cli-agents/send",
+  "/api/cli-agents/regenerate",
+  "/api/cli-agents/compact",
   "/api/cli-agents/steer-waiting",
   "/api/cli-agents/interrupt",
   "/api/cli-agents/probe",

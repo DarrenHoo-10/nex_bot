@@ -1,4 +1,4 @@
-import { CoreStore, now, text, type Row } from './store.ts';
+import { CoreStore, hash, now, text, type Row } from './store.ts';
 import { embedTexts, type EmbeddingSettings } from './embeddings.ts';
 import { rerankDocuments, type RerankFormat, type RerankSettings } from './rerank.ts';
 
@@ -64,6 +64,20 @@ export class RetrievalConfig {
       return { source: 'custom', baseUrl: String(row.base_url), model: String(row.model), ...(row.dimensions ? { dimensions: Number(row.dimensions) } : {}), ...(this.key('embedding') ? { apiKey: this.key('embedding') } : {}) };
     }
     return this.defaults.embedding ? { source: 'default', ...this.defaults.embedding } : undefined;
+  }
+  /** Stable generation fingerprint of the effective embedding configuration (source, endpoint, credentials, model, dimensions, custom version/reset). */
+  embeddingFingerprint(cfg = this.embedding()): string {
+    if (!cfg) return '';
+    const row = this.custom('embedding');
+    const customState = row ? `${row.enabled ? 1 : 0}:${Number(row.version ?? 0)}` : 'default';
+    return hash(JSON.stringify({
+      source: cfg.source,
+      baseUrl: cfg.baseUrl,
+      model: cfg.model,
+      dimensions: cfg.dimensions ?? null,
+      apiKeyHash: cfg.apiKey ? hash(cfg.apiKey) : '',
+      customState,
+    }));
   }
   /** The reranker in effect, or undefined when there is none. */
   rerank(): (RerankSettings & { source: 'custom' | 'default' }) | undefined {

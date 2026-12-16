@@ -122,33 +122,20 @@ public enum MemoryLabels {
     }
 }
 
-/// Avatar picker data (names and colors) matching `avatars/appearance.ts`.
-public enum AvatarCatalog {
-    public struct Named: Sendable, Hashable, Identifiable { public let id: String; public let name: String }
-    public struct Color: Sendable, Hashable, Identifiable { public let id: String; public let name: String; public let hex: UInt32 }
-    public static let shapes: [Named] = [.init(id: "soft", name: "软方"), .init(id: "bean", name: "豆荚"), .init(id: "pebble", name: "卵石"), .init(id: "bud", name: "新芽")]
-    public static let colors: [Color] = [
-        .init(id: "teal", name: "松青", hex: 0x23756d), .init(id: "ink", name: "墨色", hex: 0x414853), .init(id: "blue", name: "雾蓝", hex: 0x426dac),
-        .init(id: "clay", name: "陶红", hex: 0xb26351), .init(id: "plum", name: "灰紫", hex: 0x7c608f),
-    ]
-    /// The 20 classic portraits in picker order.
-    public static let portraits: [Named] = [
-        .init(id: "fox", name: "赤狐"), .init(id: "owl", name: "知更"), .init(id: "cat", name: "芝麻"), .init(id: "bear", name: "麦芽"),
-        .init(id: "rabbit", name: "棉朵"), .init(id: "dog", name: "吐司"), .init(id: "panda", name: "竹白"), .init(id: "koala", name: "尤加"),
-        .init(id: "tiger", name: "橘山"), .init(id: "deer", name: "林间"), .init(id: "penguin", name: "南极"), .init(id: "seal", name: "海盐"),
-        .init(id: "otter", name: "栗子"), .init(id: "octopus", name: "墨墨"), .init(id: "frog", name: "青禾"), .init(id: "robot", name: "小钛"),
-        .init(id: "astronaut", name: "阿波罗"), .init(id: "star", name: "星芒"), .init(id: "cloud", name: "云团"), .init(id: "sprout", name: "芽芽"),
-    ]
-    public static func portraitName(_ id: String) -> String { portraits.first { $0.id == id }?.name ?? id }
-    /// "{色名}{形名}", the accessibility label of a companion combination.
-    public static func companionName(shape: String, color: String) -> String {
-        (colors.first { $0.id == color }?.name ?? color) + (shapes.first { $0.id == shape }?.name ?? shape)
+/// Built-in avatar IDs in the same order as shared/personal-appearance.ts.
+public enum PlushAvatar: String, CaseIterable, Sendable {
+    case blue, green, apricot, iris, petal, slate
+
+    public var name: String {
+        switch self {
+        case .blue: "NexBot"
+        case .green: "NexAgent"
+        case .apricot: "杏糖"
+        case .iris: "紫苏"
+        case .petal: "桃桃"
+        case .slate: "墨团"
+        }
     }
-    /// Preview state buttons: idle 待命, thinking 思考, working 执行, approval 待确认, done 完成, offline 断线.
-    public static let previewStates: [Named] = [
-        .init(id: "idle", name: "待命"), .init(id: "thinking", name: "思考"), .init(id: "working", name: "执行"),
-        .init(id: "approval", name: "待确认"), .init(id: "done", name: "完成"), .init(id: "offline", name: "断线"),
-    ]
 }
 
 /// Detects `code` spans that name a previewable file.

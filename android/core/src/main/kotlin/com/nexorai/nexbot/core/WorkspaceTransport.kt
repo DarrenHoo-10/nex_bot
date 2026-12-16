@@ -68,7 +68,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             else -> builder.post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
         }
         (if (usesLongTimeout(route, query.ifEmpty { null }, method)) longHttp else http).newCall(builder.build()).execute().use { response ->
-            if ((preview || avatar || botAvatar || cliPreview) && token() != bearer) throw IOException("登录已失效")
+            if ((preview || avatar || botAvatar || cliPreview || isFileRaw(route) || route == "/api/preview") && token() != bearer) throw IOException("登录已失效")
             if (preview && response.code == 304 && old != null) return old.reply
             val source = response.body?.source() ?: return Reply(response.code, ByteArray(0))
             val limit = 32L * 1024 * 1024
@@ -123,9 +123,13 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
      * security headers (the page's CSP sandbox must reach the WebView unchanged). */
     fun streamFile(path: String): MediaStream {
         val route = path.substringBefore('?')
-        require(isCliSite(route) || isCliFileRaw(route)) { "不支持的请求地址" }
+        require(isCliSite(route) || isFileRaw(route)) { "不支持的请求地址" }
         val bearer = token()?.takeIf { it.isNotBlank() } ?: throw IOException("登录已失效")
         val response = longHttp.newCall(Request.Builder().url(origin.trimEnd('/') + path).header("Authorization", "Bearer $bearer").get().build()).execute()
+        if (token() != bearer) {
+            response.close()
+            throw IOException("登录已失效")
+        }
         val body = response.body
         val headers = linkedMapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff")
         for (name in listOf("Content-Security-Policy", "Access-Control-Allow-Origin", "Cross-Origin-Resource-Policy", "Referrer-Policy", "Content-Disposition", "Content-Length")) {
@@ -242,6 +246,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             "/api/cli-agents/start",
             "/api/cli-agents/continue",
             "/api/cli-agents/send",
+            "/api/cli-agents/regenerate",
             "/api/cli-agents/steer-waiting",
             "/api/cli-agents/queue/steer",
             "/api/cli-agents/translate",
@@ -252,7 +257,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             "/api/cli-agents/file/site",
         )
         fun usesLongTimeout(route: String, query: String?, method: String) =
-            (method == "GET" && (isCliImage(route) || attachmentPreview.matches(route) || isBotAvatar(route))) ||
+            (method == "GET" && (isCliImage(route) || attachmentPreview.matches(route) || isBotAvatar(route) || isFileRaw(route) || route == "/api/preview")) ||
                 route == "/api/attachments" || route == "/api/attachments/archive" || route == "/api/bots/avatars" ||
                 route == "/api/cli-agents/images" || route in longCliRoutes
         private val imageTypes = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/webp" to "webp", "image/gif" to "gif")
@@ -261,7 +266,7 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
         /** A sandboxed NexAgent page preview: the token in the path is its credential; segments stay percent-encoded. */
         fun isCliSite(encodedPath: String) = encodedPath.startsWith("/api/cli-agents/site/") && !encodedPath.contains("..") &&
             !encodedPath.contains('\\') && !encodedPath.contains("//") && encodedPath.none { it.code < 32 }
-        fun isCliFileRaw(path: String) = path == "/api/cli-agents/file/raw"
+        fun isFileRaw(path: String) = path == "/api/cli-agents/file/raw" || path == "/api/preview/raw"
         private val botAvatarPath = Regex("^/api/bots/avatars/[A-Za-z0-9_-]{8,64}$")
         fun isBotAvatar(path: String) = botAvatarPath.matches(path)
         private val attachmentPreview = Regex("^/api/attachments/[a-zA-Z0-9-]+$")
@@ -278,8 +283,8 @@ class WorkspaceTransport(private val origin: String, private val token: () -> St
             require(method !in setOf("PATCH", "DELETE") || secretItemRoute.matches(path.substringBefore('?'))) { "不支持的请求方法" }
             require(path.startsWith("/api/") && !path.contains('\\') && !path.contains('#') && !path.any { it.code < 32 }) { "不支持的请求地址" }
             val route = path.substringBefore('?')
-            require(!route.contains('%') && !route.contains("..") && !route.contains("//")) { "不支持的请求地址" }
-            require(route !in setOf("/api/session", "/api/auth/start", "/api/auth/respond", "/api/auth/refresh")) { "登录由客户端管理" }
+            require(!route.contains('%') && !route.contains("..") && !route.contains("//") && !route.contains("/./") && route == route.trim()) { "不支持的请求地址" }
+            require(route !in setOf("/api/session", "/api/auth/start", "/api/auth/respond", "/api/auth/refresh", "/api/devices/phone")) { "登录和手机连接由客户端管理" }
         }
     }
 }

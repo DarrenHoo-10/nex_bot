@@ -431,6 +431,33 @@ extension WorkspaceStore {
 
     // MARK: Memory
 
+    public func memoryLibrary() async throws -> MemoryLibrary {
+        try await act(refresh: false) { try await client.memoryLibrary() }
+    }
+
+    // Library changes never invalidate the conversation feed or start a workspace reload.
+    public func memoryShelf() async throws -> MemoryShelf {
+        try await act(refresh: false) { try await client.memoryShelf() }
+    }
+    public func memoryBook(id: String) async throws -> LibraryBook {
+        try await act(refresh: false) { try await client.memoryBook(id: id) }
+    }
+    public func searchLibrary(query: String) async throws -> [LibrarySearchHit] {
+        try await act(refresh: false) { try await client.searchLibrary(query: query) }
+    }
+    public func librarySources(bookID: String, revision: String) async throws -> [LibrarySource] {
+        try await act(refresh: false) { try await client.librarySources(bookID: bookID, revision: revision) }
+    }
+    public func initializeLibraryReading(revision: String) async throws {
+        try await act(refresh: false) { try await client.initializeLibraryReading(revision: revision) }
+    }
+    public func updateLibraryReading(_ update: LibraryReadingUpdate) async throws {
+        try await act(refresh: false) { try await client.updateLibraryReading(update) }
+    }
+    public func setLibraryComposition(enabled: Bool) async throws {
+        try await act(refresh: false) { try await client.setLibraryComposition(enabled: enabled) }
+    }
+
     /// Adds (`existing == nil`) or edits a memory. For an existing one the scope cannot change and its version is echoed.
     @discardableResult
     public func saveMemory(botID: String, existing: Memory? = nil, title: String, content: String, scope: String = "bot") async throws -> MemorySaveResult {
@@ -594,8 +621,8 @@ extension WorkspaceStore {
     }
     /// Saves the unified memory switch and, when given, the memory model (`""` follows the account default model) and
     /// the backup model (`""` removes it). `version` is the ``MemorySummary/version`` the caller last saw.
-    public func saveMemorySettings(enabled: Bool, model: String? = nil, fallbackModel: String? = nil, version: Int) async throws -> MemorySummary {
-        do { return try await client.saveMemorySettings(enabled: enabled, model: model, fallbackModel: fallbackModel, version: version) } catch { throw report(error) }
+    public func saveMemorySettings(enabled: Bool, model: String? = nil, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, version: Int) async throws -> MemorySummary {
+        do { return try await client.saveMemorySettings(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, version: version) } catch { throw report(error) }
     }
 }
 
@@ -611,7 +638,9 @@ extension WorkspaceStore {
     public func updateConnection(_ connection: ModelConnection, enabled: Bool? = nil, defaultModel: String? = nil) async throws {
         try await saveConnection(id: connection.id, version: connection.version, name: connection.name, provider: connection.provider, endpoint: connection.endpoint, enabled: enabled ?? connection.enabled, defaultModel: defaultModel)
     }
-    public func setDefaultConnection(id: String) async throws { try await act { try await client.setDefaultConnection(id: id) } }
+    public func setDefaultConnection(id: String, model: String? = nil, version: Int? = nil) async throws {
+        try await act { try await client.setDefaultConnection(id: id, model: model, version: version) }
+    }
     public func removeConnection(_ connection: ModelConnection) async throws { try await act { try await client.removeConnection(id: connection.id, version: connection.version) } }
     public func saveModelOptions(connectionID: String, model: String, version: Int, imageInput: Bool, reasoning: [ReasoningLevel], contextWindow: Int?, maxOutputTokens: Int?) async throws {
         try await act { try await client.saveModelOptions(connectionID: connectionID, model: model, version: version, imageInput: imageInput, reasoning: reasoning, contextWindow: contextWindow, maxOutputTokens: maxOutputTokens) }
@@ -620,13 +649,13 @@ extension WorkspaceStore {
     public func listModels(connectionID: String) async throws -> ModelCatalog { try await act(refresh: false) { try await client.listModels(connectionID: connectionID) } }
     public func cliTranslationSettings() async throws -> CliTranslationSettings {
         let settings = try await act(refresh: false) { try await client.cliTranslationSettings() }
-        cliTranslationEnabled = settings.version > 0 && settings.available
+        cliTranslationState = settings
         return settings
     }
 
     public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int) async throws -> CliTranslationSettings {
         let settings = try await act(refresh: false) { try await client.saveCliTranslationSettings(selection, version: version) }
-        cliTranslationEnabled = settings.version > 0 && settings.available
+        cliTranslationState = settings
         return settings
     }
 

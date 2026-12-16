@@ -7,9 +7,11 @@ import type {
   CliStatsQuotaWindow,
   CliStatsQuotasResponse,
 } from "../../../shared/cli-stats";
-import { isFreshQuotaSample } from "../../../shared/cli-stats";
+import { isFreshQuotaSample, quotaHarnessAccounts } from "../../../shared/cli-stats";
+import { QUOTA_STATUS_LABELS } from "./quota-display";
 import { LIVE_TPS_WINDOW_MS, LiveOutputRate } from "../../../shared/live-output-rate";
-import { fetchStatsOverview, fetchStatsQuotas } from "./api";
+import { useStatsCache, useStatsRequest } from "./stats-cache";
+import { useStatsToday } from "./TokenActivityCalendar";
 
 export const NEXAGENT_COMPANIONS_KEY = "nexagent.companions";
 
@@ -38,10 +40,16 @@ export interface QuotaWindowSummary {
   scope?: string;
 }
 
-export interface QuotaProviderSummary {
+export interface QuotaAccountSummary {
   id: string;
   label: string;
   harnessId: string;
+  accountId?: string;
+  sources: string;
+  plan?: string;
+  sampledAt: number;
+  onDevice: boolean;
+  live: boolean;
   statusLabel: string;
   statusTone: "ok" | "tight" | "exhaust" | "idle";
   fiveHour?: QuotaWindowSummary;
@@ -55,10 +63,11 @@ export interface SessionTurnMetrics {
 }
 
 export interface ComposerTelemetryData {
-  fiveHour?: QuotaWindowSummary;
-  weekly?: QuotaWindowSummary;
-  providers: QuotaProviderSummary[];
-  preferredProviderId?: string;
+  accounts: QuotaAccountSummary[];
+  preferredAccountId?: string;
+  quotaMessage?: string;
+  refreshQuotas?(): void;
+  refreshing?: boolean;
   liveTps: number | null;
   ttftMs: number | null;
   cacheHitRate: number | null;
@@ -67,6 +76,10 @@ export interface ComposerTelemetryData {
 export interface WorkspaceTelemetryState {
   overview: CliStatsOverviewResponse | null;
   quotas: CliStatsQuotasResponse | null;
+  quotaError?: boolean;
+  quotaLoading?: boolean;
+  quotaDenied?: boolean;
+  refreshQuotas?(): void;
   refresh(): void;
 }
 
@@ -117,35 +130,15 @@ export function formatTpsNumber(tps: number | null | undefined): string {
   return tps.toFixed(0);
 }
 
-function normalizeProviderId(harnessId: string, windowProvider?: string): string {
-  if (/^(agy|antigravity)$/i.test(harnessId)) return "gemini";
-  const raw = (windowProvider || harnessId || "").toLowerCase();
-  if (raw.includes("gemini") || raw.includes("antigravity") || raw === "agy") return "gemini";
-  if (raw.includes("claude")) return "claude";
-  if (raw.includes("codex") || raw.includes("openai") || raw.includes("gpt")) return "codex";
-  if (raw.includes("zcode") || raw.includes("glm")) return "zcode";
-  return raw || "agent";
+function quotaEngine(engine: CliEngine): string {
+  if (engine === "agy") return "antigravity";
+  if (engine === "claude") return "claude-code";
+  return engine;
 }
 
-function providerLabel(id: string): string {
-  switch (id) {
-    case "gemini": return "Gemini";
-    case "claude": return "Claude";
-    case "codex": return "Codex";
-    case "zcode": return "ZCode";
-    default: return id.charAt(0).toUpperCase() + id.slice(1);
-  }
-}
-
-function engineToProviderId(engine?: CliEngine): string {
-  switch (engine) {
-    case "agy": return "gemini";
-    case "claude": return "claude";
-    case "codex": return "codex";
-    case "zcode": return "zcode";
-    default: return "claude";
-  }
-}
+const quotaLabels: Record<string, string> = {
+  antigravity: "Gemini", "claude-code": "Claude", codex: "Codex", zcode: "ZCode",
+};
 
 function friendlyWindowLabel(w: CliStatsQuotaWindow): string {
   if (w.windowMinutes === 300) return "5h窗口";
@@ -166,61 +159,54 @@ function paceSummary(windows: readonly QuotaWindowSummary[]): { label: string; t
   return { label: "空闲", tone: "idle" };
 }
 
-export function buildQuotaProviders(
-  quotas: CliStatsQuotasResponse | null,
-  deviceId?: string,
-  now = Date.now(),
-): QuotaProviderSummary[] {
-  if (!quotas?.configured || !quotas.devices?.length) return [];
-  const byProvider = new Map<string, { installationId: string; harnessId: string; windows: QuotaWindowSummary[] }>();
-
-  for (const device of quotas.devices) {
-    for (const agent of device.agents ?? []) {
-      if (deviceId && device.deviceId !== deviceId && device.installationId !== deviceId
-        && !agent.sources?.some(s => s.deviceId === deviceId || s.installationId === deviceId)) continue;
-      if (!["ready", "ok"].includes(agent.status) || !isFreshQuotaSample(Date.parse(agent.observedAt), now)) continue;
+/** Use the same owner-scoped accounts as the dashboard. Device affinity only affects the initial selection. */
+export function buildQuotaAccounts(
+  quotas: CliStatsQuotasResponse | null, deviceId?: string, now = Date.now(), failed = false,
+): QuotaAccountSummary[] {
+  if (!quotas?.configured) return [];
+  const result: QuotaAccountSummary[] = [];
+  for (const { harnessId, accounts } of quotaHarnessAccounts(quotas.devices)) {
+    for (const { id, agent, sources } of accounts) {
+      const sampledAt = Date.parse(agent.observedAt);
+      const windows: QuotaWindowSummary[] = [];
+      const split = harnessId === "antigravity" || new Set(agent.windows.map(w => w.provider)).size > 1;
       for (const win of agent.windows) {
         if (win.resetsAt && (win.resetsAt < 1e12 ? win.resetsAt * 1000 : win.resetsAt) <= now) continue;
-        const providerId = normalizeProviderId(agent.harnessId, win.provider);
-        const existing = byProvider.get(providerId);
-        if (existing && existing.installationId !== device.installationId) continue;
-        const scope = /^(agy|antigravity)$/i.test(agent.harnessId) && win.provider !== "Google" ? win.provider : undefined;
+        if (!Number.isFinite(win.usedPercent)) continue;
+        const scope = split && win.provider !== "Google" ? win.provider : undefined;
         const used = Math.max(0, Math.min(100, win.usedPercent));
-        const remaining = Math.round((100 - used) * 100) / 100;
-        const mapped: QuotaWindowSummary = {
+        windows.push({
           label: [friendlyWindowLabel(win), scope].filter(Boolean).join(" · "),
-          remainingPercent: remaining,
-          usedPercent: used,
-          windowMinutes: win.windowMinutes,
-          resetsIn: formatResetCountdown(win.resetsAt, now),
-          scope,
-        };
-        if (!existing) {
-          byProvider.set(providerId, { installationId: device.installationId, harnessId: agent.harnessId, windows: [mapped] });
-        } else if (!existing.windows.some((entry) => entry.label === mapped.label)) {
-          existing.windows.push(mapped);
-        }
+          usedPercent: used, remainingPercent: Math.round((100 - used) * 100) / 100,
+          windowMinutes: win.windowMinutes, resetsIn: formatResetCountdown(win.resetsAt, now), scope,
+        });
       }
+      // Freshness ranks the initial selection. The sample time identifies older readings.
+      const ready = agent.status === "ready" || agent.status === "ok";
+      const measured = ready || agent.status === "stale";
+      const readable = measured && windows.length > 0 && Number.isFinite(sampledAt) && sampledAt > 0;
+      const live = readable && ready && !failed && isFreshQuotaSample(sampledAt, now);
+      const status = !windows.length && agent.windows.length ? "expired" : measured ? "unavailable" : agent.status;
+      const pace = readable ? paceSummary(windows) : { label: QUOTA_STATUS_LABELS[status] ?? "暂不可用", tone: "idle" as const };
+      result.push({
+        id: JSON.stringify([harnessId, id]), harnessId, label: quotaLabels[harnessId] ?? harnessId,
+        accountId: agent.accountId, plan: agent.plan, sampledAt, live,
+        sources: sources.map(s => s.deviceName || s.installationId.slice(0, 8)).join("、"),
+        onDevice: !!deviceId && sources.some(s => s.deviceId === deviceId || s.installationId === deviceId),
+        statusLabel: pace.label, statusTone: pace.tone, windows: readable ? windows : [],
+        fiveHour: readable ? summaryWindow(windows, 300) : undefined,
+        weekly: readable ? summaryWindow(windows, 10080) : undefined,
+      });
     }
   }
-
-  const result: QuotaProviderSummary[] = [];
-  for (const [id, entry] of byProvider.entries()) {
-    const fiveHour = summaryWindow(entry.windows, 300);
-    const weekly = summaryWindow(entry.windows, 10080);
-    const status = paceSummary(entry.windows);
-    result.push({
-      id,
-      label: providerLabel(id),
-      harnessId: entry.harnessId,
-      statusLabel: status.label,
-      statusTone: status.tone,
-      fiveHour,
-      weekly,
-      windows: entry.windows,
-    });
-  }
   return result;
+}
+
+/** A pinned selection changes the quota view only. Prefer the current engine and device on first open. */
+export function selectedQuota(telemetry?: ComposerTelemetryData, selectedId?: string) {
+  const accounts = telemetry?.accounts ?? [];
+  return accounts.find(a => a.id === selectedId) ?? accounts.find(a => a.id === telemetry?.preferredAccountId)
+    ?? accounts.find(a => a.live) ?? accounts[0];
 }
 
 const MIN_TPS = 0.5;
@@ -247,61 +233,30 @@ export function deriveHistoricalTurnMetrics(_items: readonly CliItem[]) {
   return { ttftMs: null, recentTps: null, avgTps: null, streaming: false };
 }
 
-/** Shared workspace-level polling for cache hit rate and quotas. */
+/** Warm the exact same unfiltered queries the dashboard opens. The seven-day
+ * fallback only supplies composer metrics, never the dashboard's today value. */
 export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState {
-  const [overview, setOverview] = useState<CliStatsOverviewResponse | null>(null);
-  const [quotas, setQuotas] = useState<CliStatsQuotasResponse | null>(null);
-  const [tick, setTick] = useState(0);
+  const cache = useStatsCache();
+  const day = useStatsToday();
+  const todayQuery = useMemo(() => ({ range: "today" as const, tzOffsetMinutes: -new Date().getTimezoneOffset() }), [day]);
+  const weekQuery = useMemo(() => ({ ...todayQuery, range: "7d" as const }), [todayQuery]);
+  const today = useStatsRequest(cache.overview, enabled, day, todayQuery);
+  const quotas = useStatsRequest(cache.quotas, enabled, day);
+  const summary = today.data?.summary;
+  const needsWeek = Boolean(today.data?.configured && (!summary ||
+    (summary.cacheHitRate.value == null && (summary.outputTps.p50 ?? summary.outputTps.value) == null)));
+  const week = useStatsRequest(cache.overview, enabled && needsWeek, day, weekQuery);
+  const overview = needsWeek ? week.data ?? today.data : today.data;
 
+  // A completed turn is an automatic refresh and respects the same deadlines as polling.
   const refresh = useCallback(() => {
-    setTick((n) => n + 1);
-  }, []);
-
-  useEffect(() => {
-    if (!enabled) return;
-    let alive = true;
-    const controller = new AbortController();
-    const tzOffsetMinutes = -new Date().getTimezoneOffset();
-
-    const load = async () => {
-      try {
-        const [todayOv, quotaRes] = await Promise.all([
-          fetchStatsOverview({ range: "today", tzOffsetMinutes }, controller.signal).catch(() => null),
-          fetchStatsQuotas(undefined, controller.signal).catch(() => null),
-        ]);
-        if (!alive) return;
-        if (quotaRes) setQuotas(quotaRes);
-
-        const hasTodayData = Boolean(
-          todayOv?.configured &&
-            todayOv.summary &&
-            (todayOv.summary.cacheHitRate.value !== null ||
-              (todayOv.summary.outputTps.p50 ?? todayOv.summary.outputTps.value) !== null),
-        );
-        if (hasTodayData && todayOv) {
-          setOverview(todayOv);
-          return;
-        }
-        if (todayOv?.configured) {
-          const fallbackOv = await fetchStatsOverview({ range: "7d", tzOffsetMinutes }, controller.signal).catch(() => null);
-          if (!alive) return;
-          setOverview(fallbackOv ?? todayOv);
-        }
-      } catch {
-        // Silent fallback: telemetry never disrupts chat.
-      }
-    };
-
-    void load();
-    const timer = setInterval(() => { void load(); }, 60_000);
-    return () => {
-      alive = false;
-      controller.abort();
-      clearInterval(timer);
-    };
-  }, [enabled, tick]);
-
-  return useMemo(() => ({ overview, quotas, refresh }), [overview, quotas, refresh]);
+    today.refreshIfDue();
+    quotas.refreshIfDue();
+  }, [today.refreshIfDue, quotas.refreshIfDue]);
+  return useMemo(() => ({
+    overview, quotas: quotas.data, refresh, quotaError: !!quotas.error, quotaLoading: quotas.loading,
+    quotaDenied: quotas.denied, refreshQuotas: quotas.refresh,
+  }), [overview, quotas.data, refresh, quotas.error, quotas.loading, quotas.denied, quotas.refresh]);
 }
 
 interface LiveTracker {
@@ -417,12 +372,16 @@ export function composeTelemetry(
   workspace: WorkspaceTelemetryState | undefined,
   turn: SessionTurnMetrics | undefined,
   session: Pick<CliSessionView, "engine" | "deviceId" | "telemetry" | "online" | "state">,
-  now = Date.now(),
 ): ComposerTelemetryData | undefined {
   const { engine, deviceId, telemetry: sessionTelemetry } = session;
-  const providers = buildQuotaProviders(workspace?.quotas ?? null, deviceId, now);
-  const targetProvider = engineToProviderId(engine);
-  const preferred = providers.find((p) => p.id === targetProvider);
+  const response = workspace?.quotas;
+  const failed = !!(workspace?.quotaError || response?.error);
+  const accounts = workspace?.quotaDenied ? [] : buildQuotaAccounts(response ?? null, deviceId, Date.now(), failed);
+  const matching = accounts.filter(a => a.harnessId === quotaEngine(engine));
+  const preferred = matching.find(a => a.onDevice && a.live) ?? matching.find(a => a.onDevice)
+    ?? matching.find(a => a.live) ?? matching[0];
+  const quotaMessage = workspace?.quotaDenied ? "无权查看额度"
+    : failed ? (accounts.length ? "刷新失败" : "额度读取失败") : undefined;
 
   const summary = workspace?.overview?.configured ? workspace.overview.summary : undefined;
   const rawCache = summary?.cacheHitRate?.value;
@@ -439,15 +398,14 @@ export function composeTelemetry(
   }
   const ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs) ?? sanitizeTtft(turn?.ttftMs) ?? null;
 
-  if (!providers.length && liveTps === null && cacheHitRate === null && ttftMs === null) {
+  if (!workspace && liveTps === null && cacheHitRate === null && ttftMs === null) {
     return undefined;
   }
 
   return {
-    fiveHour: preferred?.fiveHour,
-    weekly: preferred?.weekly,
-    providers,
-    preferredProviderId: preferred?.id,
+    accounts, preferredAccountId: preferred?.id, quotaMessage,
+    refreshQuotas: workspace?.quotaDenied ? undefined : workspace?.refreshQuotas,
+    refreshing: workspace?.quotaLoading,
     liveTps,
     ttftMs,
     cacheHitRate,

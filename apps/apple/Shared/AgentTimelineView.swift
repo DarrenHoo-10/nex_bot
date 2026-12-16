@@ -62,15 +62,20 @@ struct AgentTimelineView: View {
             HStack {
                 #if os(macOS)
                 ViewThatFits(in: .horizontal) {
-                    HStack { Text("时间线").font(.headline); Spacer(); navigation }
-                    VStack(alignment:.leading) { Text("时间线").font(.headline); navigation }
+                    HStack { Text("时间线").font(.system(size: 15, weight: .semibold)); Spacer(); navigation }
+                    VStack(alignment: .leading) { Text("时间线").font(.system(size: 15, weight: .semibold)); navigation }
                 }
                 #else
                 navigation
                 #endif
                 rangeMenu
                 expandAll
-            }.padding(10)
+            }
+            #if os(macOS)
+            .workspaceHeaderRow()
+            #else
+            .padding(10)
+            #endif
             if let snapshot, snapshot.supportsSummaries {
                 Button(snapshot.summaryModel.map { "摘要 · " + $0 } ?? "设置摘要模型", action: openModelSettings)
                     .font(.caption).padding(.horizontal,10).padding(.bottom,6)

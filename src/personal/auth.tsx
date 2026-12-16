@@ -185,7 +185,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
   if (status?.authenticated) return <Account.Provider key={status.sessionId} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); } }}>
     {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
     <div style={{ display: home ? "none" : "contents" }}>{children}</div>
-    {home && <HomePage signedIn login={<section className="login-card"><BrandMark size={56}/><h1>NexBot</h1><a className="home-button is-primary" href="#workspace">进入工作台</a></section>}/>}
+    {home && <HomePage signedIn/>}
     {confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
   </Account.Provider>;
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;

@@ -338,6 +338,24 @@ public enum CliSessions {
     }
 }
 
+public enum CliCompact {
+    public static let command = "/compact"
+
+    /// nil means ordinary text. A bare command has an empty focus, not a chat payload.
+    public static func instructions(in text: String, engine: CliEngine? = nil) -> String? {
+        if let engine, engine != .claude && engine != .codex { return nil }
+        let input = text.drop(while: \.isWhitespace)
+        guard input.first == "/", input.prefix(command.count).lowercased() == command else { return nil }
+        let rest = input.dropFirst(command.count)
+        guard rest.isEmpty || rest.first?.isWhitespace == true else { return nil }
+        return rest.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    public static func isNotice(_ text: String) -> Bool {
+        text == "上下文已压缩" || text.hasPrefix("上下文已压缩 · ")
+    }
+}
+
 // MARK: Transcript
 
 public enum CliBlock: Sendable, Hashable, Identifiable {
@@ -355,15 +373,35 @@ public enum CliBlock: Sendable, Hashable, Identifiable {
     }
 }
 
-public enum CliTranscriptRow: Identifiable {
-    case block(CliBlock)
-    case progress(id: String, blocks: [CliBlock], durationMs: Int? = nil)
+/// Only `items` become chat bubbles. `localDetails` exists exclusively for an old Core
+/// that sent the classic transcript instead of the conversation projection.
+public struct CliConversationTurn: Identifiable, Sendable {
+    public let id: String
+    public let info: CliTurnInfo
+    public fileprivate(set) var items: [CliItem]
+    public let localDetails: [CliItem]?
 
-    public var id: String {
-        switch self {
-        case .block(let block): block.id
-        case .progress(let id, _, _): id
-        }
+    public var conclusion: CliItem? {
+        let segment = items.suffix(from: (items.lastIndex { $0.kind == .user } ?? -1) + 1)
+        return segment.last { $0.kind == .assistant && $0.replyPhase != "artifact" } ?? segment.last { $0.kind == .assistant }
+    }
+
+    public var showsProgress: Bool {
+        info.state == .running && !items.contains { $0.kind == .assistant && $0.replyPhase == "final" }
+    }
+
+    public var preview: String? {
+        guard showsProgress, info.provisionalId == nil,
+              let text = info.preview?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
+    }
+
+    /// A provisional reply can get a newer timestamp on each chunk. Its preview
+    /// follows the displayed records, including any captured guide.
+    public func pendingQueueStart<Row: Identifiable>(in rows: [Row]) -> Int where Row.ID == String {
+        guard showsProgress else { return 0 }
+        if let id = info.provisionalId, let index = rows.lastIndex(where: { $0.id == id }) { return index + 1 }
+        return preview == nil ? 0 : rows.count
     }
 }
 
@@ -455,96 +493,114 @@ public enum CliTranscript {
         return rest > 0 ? "用时 \(hours)小时\(rest)分钟" : "用时 \(hours)小时"
     }
 
-    private static func blockTsBounds(_ blocks: [CliBlock]) -> (first: Int, last: Int) {
-        var first = 0, last = 0
-        func record(_ ts: Int) {
-            guard ts > 0 else { return }
-            if first == 0 || ts < first { first = ts }
-            if ts > last { last = ts }
-        }
-        for block in blocks {
-            switch block {
-            case .user(let item), .assistant(let item): record(item.ts)
-            case .activity(_, let items): for item in items { record(item.ts) }
-            case .notice: break
-            }
-        }
-        return (first, last)
-    }
-
-    public static func rows(_ items: [CliItem], active: Bool) -> [CliTranscriptRow] {
-        var rows: [CliTranscriptRow] = []
+    /// A conversation page is already classified. Group by the raw anchor, not by the first
+    /// bubble's id: the placeholder can disappear and the user can guide a turn mid-reply.
+    public static func conversation(_ items: [CliItem], active: Bool) -> [CliConversationTurn] {
+        var turns: [CliConversationTurn] = []
         var pending: [CliItem] = []
-        var marked = false
-        var turnStart = 0
-        func flush(closed: Bool, aborted: Bool = false, turnEnd: Int = 0) {
-            let blocks = group(pending)
-            let openedAt = turnStart
-            pending.removeAll(keepingCapacity: true)
-            turnStart = 0
-            guard closed else { rows.append(contentsOf: blocks.map(CliTranscriptRow.block)); return }
-            let interrupted: Bool
-            if case .notice(_, .error, _) = blocks.last { interrupted = true } else { interrupted = aborted }
-            let explicit = blocks.contains { block in
-                if case .assistant(let item) = block { return item.replyPhase == "final" }
-                return false
-            }
-            let tail = blocks.last { block in
-                switch block {
-                case .assistant(let item): item.replyPhase != "artifact"
-                case .activity: true
-                default: false
+        // Native boundary and completion records can describe the same compaction.
+        // Coalesce before SwiftUI groups each visible item into its own block.
+        func appendVisible(_ item: CliItem, to visible: inout [CliItem]) {
+            if item.kind == .notice, item.level == .info, CliCompact.isNotice(item.text) {
+                func merge(into rows: inout [CliItem]) -> Bool {
+                    guard let last = rows.last, last.kind == .notice, last.level == .info,
+                          CliCompact.isNotice(last.text) else { return false }
+                    if item.text.count > last.text.count { rows[rows.count - 1].text = item.text }
+                    return true
                 }
+                if merge(into: &visible) { return }
+                if visible.isEmpty, let previous = turns.lastIndex(where: { !$0.items.isEmpty }),
+                   merge(into: &turns[previous].items) { return }
             }
-            var progress: [CliBlock] = []
-            var anchorTs = openedAt > 0 ? openedAt : 0
-            func emitProgress(next: CliBlock? = nil) {
-                guard let last = progress.last else { return }
-                let bounds = blockTsBounds(progress)
-                let endTs: Int
-                if case .assistant(let item) = next, item.ts > 0 { endTs = item.ts }
-                else if turnEnd > 0 { endTs = turnEnd }
-                else { endTs = bounds.last }
-                let startTs = anchorTs > 0 && anchorTs <= endTs ? anchorTs : bounds.first
-                let durationMs = startTs > 0 && endTs > startTs ? endTs - startTs : nil
-                rows.append(.progress(id: "progress:" + last.id, blocks: progress, durationMs: durationMs))
-                progress.removeAll(keepingCapacity: true)
+            visible.append(item)
+        }
+        func flush(live: Bool = false) {
+            guard let first = pending.first else { return }
+            defer { pending.removeAll(keepingCapacity: true) }
+            if let id = first.turnId, let info = pending.first(where: { $0.turnInfo != nil })?.turnInfo {
+                var visible: [CliItem] = []
+                for item in pending {
+                    switch item.kind {
+                    case .assistant: if item.replyPhase == "commentary" { continue }
+                    case .user: if isCommandRecord(item.text) { continue }
+                    case .notice: if item.text.isEmpty || item.taskEnd != nil { continue }
+                    case .turn, .tool, .thinking: continue
+                    }
+                    appendVisible(item, to: &visible)
+                }
+                if info.state == .failed && !visible.contains(where: { $0.kind == .notice && $0.level == .error }) {
+                    visible.append(CliItem(id: "failed:" + id, ts: info.endedAt ?? first.ts, kind: .notice, text: "执行失败", level: .error, turnId: id))
+                }
+                turns.append(CliConversationTurn(id: id, info: info, items: visible, localDetails: nil))
+                return
             }
-            for block in blocks {
-                switch block {
-                case .activity: progress.append(block)
-                case .assistant(let item) where item.replyPhase != "artifact" && item.replyPhase != "final" &&
-                    (interrupted || explicit || block.id != tail?.id || item.replyPhase == "commentary"):
-                    progress.append(block)
-                default:
-                    emitProgress(next: block)
-                    rows.append(.block(block))
-                    switch block {
-                    case .user(let item), .assistant(let item):
-                        if item.ts > 0 { anchorTs = item.ts }
-                    default: break
+            let id = first.id
+            var details: [CliItem] = []
+            var visible: [CliItem] = []
+            let interrupted = pending.last.map { ($0.kind == .turn && $0.phase == .aborted) || ($0.kind == .user && isInterruptRecord($0.text)) } == true
+            let hasFinal = pending.contains { $0.kind == .assistant && $0.replyPhase == "final" }
+            let tail = pending.last { item in
+                item.kind != .turn && !(item.kind == .notice && item.level == .info) && !(item.kind == .assistant && item.replyPhase == "artifact")
+            }
+            let failed = tail?.kind == .notice && tail?.level == .error
+            let state: CliTurnInfo.State = interrupted ? .aborted : live ? .running : failed ? .failed : .ended
+            var provisionalId: String?
+            for var item in pending {
+                switch item.kind {
+                case .turn: continue
+                case .user:
+                    if isInterruptRecord(item.text) { continue }
+                case .tool, .thinking:
+                    details.append(item)
+                    continue
+                case .notice:
+                    guard !item.text.isEmpty, item.taskEnd == nil else { continue }
+                    if item.level == .info && !CliCompact.isNotice(item.text) { details.append(item); continue }
+                case .assistant:
+                    if item.replyPhase != "final", item.replyPhase != "artifact" {
+                        guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id,
+                              !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            details.append(item)
+                            continue
+                        }
+                        if live { provisionalId = item.id } else { item.replyPhase = "final" }
                     }
                 }
+                item.turnId = id
+                appendVisible(item, to: &visible)
             }
-            emitProgress()
+            if interrupted, let last = pending.last {
+                visible.append(CliItem(id: last.id, ts: last.ts, kind: .notice, text: "已中断", turnId: id))
+            }
+            if !visible.isEmpty || !details.isEmpty || live {
+                let info = CliTurnInfo(state: state, startedAt: first.ts, endedAt: live ? nil : pending.last?.ts,
+                                       hasDetails: !details.isEmpty, revision: "",
+                                       preview: live && !hasFinal ? details.last(where: { $0.kind == .assistant })?.text : nil,
+                                       provisionalId: provisionalId)
+                turns.append(CliConversationTurn(id: id, info: info, items: visible, localDetails: details))
+            }
         }
         for item in items {
-            if item.kind == .turn {
-                flush(closed: true, aborted: item.phase == .aborted, turnEnd: item.phase == .started ? 0 : item.ts)
-                marked = item.phase == .started
-                turnStart = item.phase == .started && item.ts > 0 ? item.ts : 0
-                if item.phase == .aborted { rows.append(.block(.notice(id: item.id, level: .info, text: "已中断"))) }
-            } else {
-                if !marked && item.kind == .user && !item.queued && !item.id.hasPrefix("guide:") { flush(closed: true) }
+            if item.turnId != nil {
+                if pending.first?.turnId != item.turnId { flush() }
                 pending.append(item)
+                continue
             }
+            // Classic Cores delimit turns with markers, or (for older harnesses) a new prompt.
+            if item.kind == .turn {
+                if item.phase == .started { flush(); pending.append(item) }
+                else if !pending.isEmpty || turns.last?.info.state != .aborted { pending.append(item); flush() }
+                continue
+            }
+            if item.kind == .user {
+                if isCommandRecord(item.text) || item.text.drop(while: \.isWhitespace).hasPrefix("<subagent_notification>") { continue }
+                if isInterruptRecord(item.text) { pending.append(item); flush(); continue }
+                if !item.queued, pending.first?.kind != .turn, !item.id.hasPrefix("guide:") { flush() }
+            }
+            pending.append(item)
         }
-        flush(closed: !active)
-        return rows.enumerated().compactMap { index, row in
-            if index > 0, case .block(.notice(_, .info, "上下文已压缩")) = row,
-               case .block(.notice(_, .info, "上下文已压缩")) = rows[index - 1] { return nil }
-            return row
-        }
+        flush(live: active)
+        return turns
     }
 
     public static func completedReplies(_ items: [CliItem], active: Bool) -> Set<String> {
@@ -603,6 +659,9 @@ public enum CliTranscript {
         pattern: #"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|</?[A-Za-z][^>\r\n]*>|https?://[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|(?<![\w/\\])(?:\.?[\w-]+(?:\.[\w-]+)*)\.(?:tsx?|jsx?|mjs|cjs|json|md|mdx|css|scss|less|html?|xml|svg|png|jpe?g|webp|gif|py|rs|go|java|kts?|swift|c|cpp|h|hpp|sh|zsh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|lock|sql|sqlite3?|db|txt|log|csv|pdf|exe|apk|ipa|dmg|zip|tar|gz|plist|pbxproj|xcodeproj|xcworkspace)\b|(?<![\w.-])\.(?:env|gitignore|dockerignore|npmrc|eslintrc|prettierrc)(?:\.[\w-]+)*\b|\b(?:Dockerfile|Makefile|Procfile)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b"#
     )
     private static let englishWordRegex = try! NSRegularExpression(pattern: #"[A-Za-z]{3,}"#)
+    private static let englishPhraseRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z'’-])[A-Za-z]+(?:['’-][A-Za-z]+)*(?:[ \t]+[A-Za-z]+(?:['’-][A-Za-z]+)*){2,}"#)
+    private static let commandStartRegex = try! NSRegularExpression(pattern: #"^\s*(?:git|npm|pnpm|yarn|npx|bun|node|python|pip|cargo|docker|kubectl|curl|sudo)\s"#)
+    private static let sentenceWordRegex = try! NSRegularExpression(pattern: #"\b(?:a|an|the|this|that|i|we|you|it|is|are|was|were|will|can|please)\b"#, options: .caseInsensitive)
     private static let hanRegex = try! NSRegularExpression(pattern: #"\p{Han}"#)
     private static let letterRegex = try! NSRegularExpression(pattern: #"\p{L}"#)
 
@@ -627,7 +686,8 @@ public enum CliTranscript {
             if let mark { fence = mark; continue }
             if indentedCodeLineRegex.firstMatch(in: line, range: range) != nil &&
                 listItemProseLineRegex.firstMatch(in: line, range: range) == nil { continue }
-            if literalProseLineRegex.firstMatch(in: line, range: range) != nil { continue }
+            if literalProseLineRegex.firstMatch(in: line, range: range) != nil ||
+                commandStartRegex.firstMatch(in: line, range: range) != nil { continue }
             let cleaned = inlineNonProseRegex.stringByReplacingMatches(in: line, range: range, withTemplate: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty { out.append(cleaned) }
@@ -635,22 +695,31 @@ public enum CliTranscript {
         return out
     }
 
-    /// True when Markdown prose outside code/links/paths/filenames contains English words worth checking for translation.
-    public static func hasEnglishCandidate(_ source: String) -> Bool {
-        stripProseLines(source).contains { line in
-            let range = NSRange(line.startIndex..., in: line)
-            return englishWordRegex.firstMatch(in: line, range: range) != nil
+    private static func hasEnglishProse(_ prose: String) -> Bool {
+        let range = NSRange(prose.startIndex..., in: prose)
+        guard englishWordRegex.firstMatch(in: prose, range: range) != nil else { return false }
+        guard hanRegex.firstMatch(in: prose, range: range) != nil else { return true }
+        return englishPhraseRegex.matches(in: prose, range: range).contains { match in
+            guard let bounds = Range(match.range, in: prose) else { return false }
+            let phrase = String(prose[bounds])
+            let span = NSRange(phrase.startIndex..., in: phrase)
+            guard commandStartRegex.firstMatch(in: phrase, range: span) == nil else { return false }
+            let words = phrase.split(whereSeparator: \.isWhitespace)
+            if words.count == 3 && sentenceWordRegex.firstMatch(in: phrase, range: span) == nil { return false }
+            return words.filter { $0.first?.isLowercase == true }.count >= 2
         }
     }
 
-    /// Fallback rule for exposing the manual "翻译成中文" button:
-    /// strip code blocks, inline code, links, paths, and filenames; if translatable English words
-    /// remain and Chinese characters make up less than 50% of the remaining prose letters, allow
-    /// showing the translation button.
+    public static func hasEnglishCandidate(_ source: String) -> Bool {
+        stripProseLines(source).contains { line in
+            englishWordRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+        }
+    }
+
     public static func canOfferManualTranslation(_ source: String) -> Bool {
         let prose = stripProseLines(source).joined(separator: "\n")
         let range = NSRange(prose.startIndex..., in: prose)
-        guard englishWordRegex.firstMatch(in: prose, range: range) != nil else { return false }
+        guard hasEnglishProse(prose) else { return false }
         let letters = letterRegex.numberOfMatches(in: prose, range: range)
         guard letters > 0 else { return false }
         let han = hanRegex.numberOfMatches(in: prose, range: range)
@@ -790,7 +859,16 @@ public enum CliTranscript {
         if let epoch, state.epoch > 0, epoch > state.epoch {
             return SyncState(epoch: epoch, items: page, more: more)
         }
+        // Projected snapshots replace *whole turns*, including the old provisional tail or
+        // placeholder even when its seq lies outside the new page's visible interval.
+        if let anchor = page.first?.turnId {
+            if more, let at = state.items.firstIndex(where: { $0.turnId == anchor }), at > 0 {
+                return SyncState(epoch: nextEpoch, items: Array(state.items[..<at]) + page, more: state.more)
+            }
+            return SyncState(epoch: nextEpoch, items: page, more: more)
+        }
         if page.isEmpty {
+            if state.items.first?.turnId != nil { return SyncState(epoch: nextEpoch, items: [], more: more) }
             return state.items.isEmpty
                 ? SyncState(epoch: nextEpoch, items: state.items, more: more)
                 : SyncState(epoch: nextEpoch, items: state.items, more: state.more)
@@ -816,8 +894,32 @@ public enum CliTranscript {
         return SyncState(epoch: nextEpoch, items: next.items, more: nextMore)
     }
 
-    /// User messages in the list, to tell whether earlier turns are in view.
-    public static func userTurns(_ items: [CliItem]) -> Int { items.filter { $0.kind == .user }.count }
+    /// Match the prompts shown in the transcript, excluding CLI bookkeeping and interruptions.
+    public static func userTurns(_ items: [CliItem]) -> Int {
+        items.reduce(0) { count, item in
+            guard item.kind == .user, !isCommandRecord(item.text), !isInterruptRecord(item.text) else { return count }
+            return count + 1
+        }
+    }
+
+    /// A projected page already holds full turns. Never cut through one when closing a session.
+    static func cachedSuffix(_ items: [CliItem]) -> [CliItem] {
+        guard items.first?.turnId != nil else { return Array(items.suffix(200)) }
+        var turns = Set<String>()
+        for index in items.indices.reversed() {
+            if let id = items[index].turnId, turns.insert(id).inserted, turns.count > CoreClient.cliPageSize {
+                return Array(items[(index + 1)...])
+            }
+        }
+        return items
+    }
+
+    /// Keep the usual six-page prefetch only for classic pages unless the tail still has no prompt.
+    static func shouldLoadEarlierTurns(_ items: [CliItem], pages: Int) -> Bool {
+        guard !items.isEmpty, items.first?.turnId == nil, pages < 24 else { return false }
+        let turns = userTurns(items)
+        return turns == 0 || (turns < 3 && pages < 6)
+    }
 
     /// An older page goes in front; items already shown win over the page's copy.
     public static func prepend(_ existing: [CliItem], _ older: [CliItem]) -> [CliItem] {
@@ -850,8 +952,11 @@ public enum CliTranscript {
                 else { blocks.append(.activity(id: item.id, items: [item])) }
             case .notice:
                 guard !item.text.isEmpty else { continue }
-                if item.level == .info, item.text == "上下文已压缩",
-                   case .notice(_, .info, let lastText)? = blocks.last, lastText == item.text { continue }
+                if item.level == .info, CliCompact.isNotice(item.text),
+                   case .notice(let id, .info, let lastText)? = blocks.last, CliCompact.isNotice(lastText) {
+                    if item.text.count > lastText.count { blocks[blocks.count - 1] = .notice(id: id, level: .info, text: item.text) }
+                    continue
+                }
                 if item.level == .error, let reason = modelFailureReason(item.text) { blocks.append(.notice(id: item.id, level: .error, text: "模型调用失败：" + reason)) }
                 else { blocks.append(.notice(id: item.id, level: item.level, text: item.text)) }
             case .turn: if item.phase == .aborted { blocks.append(.notice(id: item.id, level: .info, text: "已中断")) }
@@ -1196,7 +1301,8 @@ public enum CliTranscript {
     }
 
     public static func isCommandRecord(_ text: String) -> Bool {
-        text.range(of: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#, options: .regularExpression) != nil
+        CliCompact.instructions(in: text) != nil ||
+            text.range(of: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#, options: .regularExpression) != nil
     }
 
     /// Why a model call failed, in a few words, for an error the CLI recorded ("API Error: …"); nil for any other notice.

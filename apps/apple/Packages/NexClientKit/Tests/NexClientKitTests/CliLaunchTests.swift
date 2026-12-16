@@ -29,6 +29,16 @@ final class CliLaunchLogicTests: XCTestCase {
         XCTAssertEqual(CliLaunches.row(switched).gitBranch, "dev")
     }
 
+    func testWorktreePlaceholderUsesMainProjectWithoutChangingLaunchDirectory() {
+        let request = CliLaunchRequest(deviceId: "d1", engine: .claude, cwd: "/checkouts/topic", repoRoot: "/work/app")
+        let row = CliLaunches.row(CliLaunches.make(request, now: 1))
+        XCTAssertEqual(row.cwd, "/checkouts/topic")
+        XCTAssertEqual(CliSessions.projectRoot(row), "/work/app")
+
+        let legacy = CliLaunchRequest(deviceId: "d1", engine: .codex, cwd: "/work/.nexbot-worktrees/app/topic")
+        XCTAssertEqual(CliSessions.projectRoot(CliLaunches.row(CliLaunches.make(legacy, now: 2))), "/work/app")
+    }
+
     func testCatalogAndCapabilityDecode() throws {
         let json = #"{"models":[{"id":"auto/claude-opus-5-5[1m]","label":"Opus 5.5","efforts":["low","high"]},{"label":"no id"},{"id":"opus","label":"Opus"}],"current":"opus","currentEffort":"high"}"#
         let catalog = try JSONDecoder().decode(CliModelCatalog.self, from: Data(json.utf8))
@@ -108,6 +118,26 @@ final class CliLaunchModelTests: XCTestCase {
         model.launchRetryNanos = 10_000_000
         await model.refresh()
         return (model, stub)
+    }
+
+    func testLocalImageEchoAndUploadedPathUseTheSameBytes() async throws {
+        let stub = StubCore()
+        let path = "/api/cli-agents/images/12345678-0000-4000-8000-000000000000"
+        stub.handle { request in
+            if request.method == "POST", request.path == "/api/cli-agents/images" { return .json(["path": path]) }
+            return .json(["error": "unexpected image download"], status: 404)
+        }
+        let client = stub.client()
+        let model = CliAgentsModel(client: { client }, defaults: UserDefaults(suiteName: "cli-preview-\(UUID().uuidString)")!)
+        let image = CliImageUpload(name: "local.png", data: Data([137, 80, 78, 71]))
+        let message = try await model.imageMessage("d1:claude:s1", text: "检查", images: [image])
+        XCTAssertEqual(message, "检查\n\n![local.png](\(path))")
+        let preview = try await model.downloadImage(path)
+        XCTAssertEqual(preview, image.data)
+        XCTAssertEqual(stub.recorded().count, 1)
+        let launch = model.launch(CliLaunchRequest(deviceId: "d1", engine: .claude, cwd: "/work/app", images: [image]))
+        XCTAssertEqual(model.echoes[launch]?.localImages, [image])
+        model.stop()
     }
 
     func testLaunchShowsAtOnceThenHandsOverToTheSession() async {

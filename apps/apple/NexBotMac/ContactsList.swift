@@ -12,6 +12,8 @@ struct ContactsList: View {
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
     @State private var groupTarget: NativeGroupTarget?
+    @State private var showCreateHub = false
+    @State private var pendingCreatedGroupID: String?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
 
     private var collapsed: Bool { !ui.railOpen }
@@ -23,9 +25,6 @@ struct ContactsList: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
-            if collapsed {
-                modeToggleCollapsed
-            }
             if ui.agentsVisible && !collapsed {
                 let _ = nexAgentSkinRaw
                 let canViewTimeline = workspace.state?.workspaceAdmin == true
@@ -40,10 +39,16 @@ struct ContactsList: View {
                 )
             } else {
                 searchField
-                TodosRailButton(active: ui.todosVisible, collapsed: collapsed, disabled: workspace.state == nil,
-                                count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true) {
-                    ui.todosVisible = true
+                VStack(spacing: collapsed ? 0 : 2) {
+                    WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
+                                        summary: workspace.state?.todoSummary) { ui.page = .todos }
+                    if !ui.agentsVisible {
+                        WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
+                            ui.page = .library
+                        }
+                    }
                 }
+                .disabled(workspace.state == nil)
                 if !collapsed {
                     HStack {
                         Text("对话")
@@ -51,7 +56,9 @@ struct ContactsList: View {
                         Text("\(workspace.bots.count)")
                     }
                     .font(.system(size: 11)).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 6)
+                    .padding(.horizontal, WorkspaceDirectory.labelInset)
+                    .frame(minHeight: WorkspaceDirectory.labelHeight)
+                    .padding(.top, WorkspaceDirectory.gap)
                 }
 
                 if workspace.state == nil {
@@ -88,16 +95,30 @@ struct ContactsList: View {
                 }
             }
             Spacer(minLength: 0)
-            accountCard
         }
-        .padding(.horizontal, collapsed ? 11 : 10).padding(.bottom, 10)
+        .padding(.horizontal, collapsed ? 11 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(isPresented: $showCreateHub, onDismiss: {
+            if let id = pendingCreatedGroupID {
+                pendingCreatedGroupID = nil
+                groupTarget = NativeGroupTarget(id: id)
+            }
+        }) {
+            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+                ui.page = .conversation
+                preferences.selectedAgentID = id
+                workspace.select(id)
+            } onGroupCreated: { id in
+                pendingCreatedGroupID = id
+            }
+        }
         .task(id: ui.railOpen) {
             guard ui.railOpen, focusSearchOnOpen else { return }
             focusSearchOnOpen = false
             try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, !ui.agentsVisible else { return }
             searchFocused = true
         }
         #if DEBUG
@@ -110,7 +131,7 @@ struct ContactsList: View {
     private var topBar: some View {
         HStack(spacing: 6) {
             if !collapsed {
-                modeSwitcher
+                brandTitle
                 Spacer(minLength: 0)
                 if !ui.agentsVisible {
                     addMenu.disabled(workspace.state == nil)
@@ -120,67 +141,19 @@ struct ContactsList: View {
                 .accessibilityIdentifier("rail-toggle")
         }
         .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
-        .padding(.leading, collapsed ? 0 : 4).padding(.top, 44).padding(.bottom, 8)
-        .frame(height: 92)
+        .workspaceHeaderRow(leading: collapsed ? 0 : 4, trailing: 0)
     }
 
-    /// Single-brand one-click mode switcher aligned with Windows/Web (`ModeSwitcher.tsx`).
-    private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
-    }
-
-    private var modeSwitcher: some View {
+    private var brandTitle: some View {
         let isAgent = ui.agentsVisible
-        let waiting = isAgent ? 0 : agentWaitingCount
-        let nextLabel = isAgent ? "NexBot" : "NexAgent"
-        return Button { ui.agentsVisible.toggle() } label: {
-            HStack(spacing: 8) {
-                BrandMark(size: 28, agent: isAgent)
-                Text(isAgent ? "NexAgent" : "NexBot")
-                    .font(.system(size: 15.5, weight: .bold))
-                    .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
-                    .lineLimit(1)
-                if waiting > 0 {
-                    Text(waiting > 99 ? "99+" : "\(waiting)")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 18, minHeight: 18)
-                        .padding(.horizontal, waiting > 9 ? 5 : 4)
-                        .background(Theme.brand, in: Capsule())
-                }
-            }
-            .padding(.horizontal, 6).padding(.vertical, 4)
-            .contentShape(Rectangle())
+        return HStack(spacing: 8) {
+            BrandMark(size: 26, agent: isAgent)
+            Text(isAgent ? "NexAgent" : "NexBot")
+                .font(.system(size: 15.5, weight: .bold))
+                .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
+                .lineLimit(1)
         }
-        .plainActionFeedback()
-        .help("切换到 \(nextLabel)")
-        .accessibilityLabel("切换到 \(nextLabel)")
-        .disabled(workspace.state == nil)
-    }
-
-    private var modeToggleCollapsed: some View {
-        let waiting = ui.agentsVisible ? 0 : agentWaitingCount
-        return Button { ui.agentsVisible.toggle() } label: {
-            ZStack(alignment: .topTrailing) {
-                BrandMark(size: 22, agent: !ui.agentsVisible)
-                    .frame(width: 40, height: 36)
-                    .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                if waiting > 0 {
-                    Text(waiting > 99 ? "99+" : "\(waiting)")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4).padding(.vertical, 1)
-                        .background(Theme.brand, in: Capsule())
-                        .offset(x: 4, y: -4)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(ui.agentsVisible ? "切换到 NexBot" : "切换到 NexAgent")
-        .accessibilityLabel(ui.agentsVisible ? "切换到 NexBot" : "切换到 NexAgent")
-        .disabled(workspace.state == nil)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 6).padding(.vertical, 4)
     }
 
     private func roundButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
@@ -189,7 +162,7 @@ struct ContactsList: View {
 
     @ViewBuilder private var searchField: some View {
         if collapsed {
-            Button { focusSearchOnOpen = true; ui.railOpen = true } label: {
+            Button { focusSearchOnOpen = !ui.agentsVisible; ui.railOpen = true } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(Theme.muted)
                     .frame(width: 40, height: 36).background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous)).contentShape(Rectangle())
             }
@@ -209,11 +182,11 @@ struct ContactsList: View {
                     .buttonStyle(.plain).help("清空搜索").accessibilityLabel("清空搜索")
                 }
             }
-            .padding(.horizontal, 12).frame(height: 36)
+            .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
             .background(searchFocused ? Theme.card : Theme.wash, in: shape)
             .overlay(shape.strokeBorder(searchFocused ? Theme.brand : .clear, lineWidth: 1))
             .overlay(shape.stroke(searchFocused ? Theme.brandSoft : .clear, lineWidth: 3))
-            .padding(.horizontal, 2).padding(.bottom, 6)
+            .padding(.bottom, WorkspaceDirectory.gap)
         }
     }
 
@@ -226,105 +199,77 @@ struct ContactsList: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 2)
             }
             ForEach(bots) { bot in
+                let selected = ui.page == .conversation && workspace.selectedBotID == bot.id
                 Button {
-                    ui.todosVisible = false
-                    ui.agentsVisible = false
+                    ui.page = .conversation
                     preferences.selectedAgentID = bot.id
                     workspace.showLatest(botID: bot.id)
                     workspace.select(bot.id)
                 } label: {
                     if collapsed {
-                        DockRow(bot: bot, appearance: workspace.appearance(bot), state: workspace.companionState(bot.id), selected: !ui.todosVisible && !ui.agentsVisible && workspace.selectedBotID == bot.id)
+                        DockRow(bot: bot, appearance: workspace.appearance(bot), state: workspace.companionState(bot.id), selected: selected)
                     } else {
                         ContactRow(bot: bot, workspace: workspace, appearance: workspace.appearance(bot), state: workspace.companionState(bot.id),
                                    phrase: workspace.state?.workingPhrase(botID: bot.id) ?? "",
-                                   selected: !ui.todosVisible && !ui.agentsVisible && workspace.selectedBotID == bot.id)
+                                   selected: selected)
                     }
                 }
                 .buttonStyle(.plain)
                 .help(collapsed ? bot.name : "")
                 .accessibilityLabel(bot.name)
-                .accessibilityAddTraits(workspace.selectedBotID == bot.id ? .isSelected : [])
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
     }
 
     private var addMenu: some View {
-        Menu {
-            Button("创建助手") { AgentUI.shared.createAgent() }
-            Button("新建群组") { groupTarget = .create }
-        } label: {
+        Button { showCreateHub = true } label: {
             Image(systemName: "plus").font(.system(size: 15)).foregroundStyle(Theme.foreground)
                 .frame(width: 40, height: 40)
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.muted.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
                 .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help("添加联系人").accessibilityLabel("添加联系人")
+        .buttonStyle(.plain)
+        .help("新建").accessibilityLabel("新建")
     }
 
     private var dockAdd: some View {
         addMenu.disabled(workspace.state == nil)
         .padding(.top, 4).padding(.bottom, 6)
     }
-
-    private var accountCard: some View {
-        Button { ui.accountMenuOpen.toggle() } label: {
-            HStack(spacing: 10) {
-                PersonAvatar(initial: workspace.account?.initial ?? "N", size: 30, agentMode: ui.agentsVisible)
-                if !collapsed {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(accountName).font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ui.agentsVisible ? Theme.nexAgentInk : Theme.foreground)
-                            .lineLimit(1)
-                        if workspace.connection != .connected { Text("正在重新连接…").font(.system(size: 10)).foregroundStyle(Theme.muted) }
-                    }
-                    Spacer()
-                    Image(systemName: ui.accountMenuOpen ? "chevron.down" : "chevron.up").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
-            .padding(.horizontal, collapsed ? 0 : 8).frame(height: 46)
-            .background(ui.accountMenuOpen ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.top, 4)
-        .accessibilityLabel("账号菜单")
-    }
-
-    private var accountName: String { workspace.account?.displayName ?? "NexorAI 账号" }
 }
 
-private struct TodosRailButton: View {
+private struct WorkspaceRailButton: View {
+    let title: String
+    let symbol: String
     let active: Bool
     let collapsed: Bool
-    let disabled: Bool
-    let count: Int
-    let attention: Bool
+    var summary: TodoSummary? = nil
     let action: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let count = summary?.total ?? 0
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: "checklist").font(.system(size: 16, weight: .medium))
+                Image(systemName: symbol).font(.system(size: 16, weight: .medium)).frame(width: 20)
                     .overlay(alignment: .topTrailing) {
-                        if collapsed && attention {
-                            TodoCountBadge(count: count, attention: true)
+                        if collapsed, let summary, summary.attention {
+                            TodoCountBadge(count: summary.total, attention: true)
                                 .fixedSize().offset(x: 10, y: -8)
                         }
                     }
                 if !collapsed {
-                    Text("待办").font(.system(size: 13, weight: active ? .semibold : .medium))
-                    Spacer()
-                    TodoCountBadge(count: count, attention: attention)
+                    Text(title).font(.system(size: 13, weight: active ? .semibold : .medium)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let summary { TodoCountBadge(count: summary.total, attention: summary.attention).fixedSize() }
                 }
             }
             .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
-            .padding(.horizontal, collapsed ? 0 : 12).frame(maxWidth: .infinity).frame(height: 40)
+            .padding(.horizontal, collapsed ? 0 : WorkspaceDirectory.labelInset)
+            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight)
             .background {
                 if active {
                     if scheme == .dark {
@@ -341,8 +286,9 @@ private struct TodosRailButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .accessibilityLabel(count > 0 ? "待办，\(count) 项需要处理" : "待办")
-        .disabled(disabled)
+        .help(collapsed ? title : "")
+        .accessibilityLabel(count > 0 ? "\(title)，\(count) 项需要处理" : title)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 

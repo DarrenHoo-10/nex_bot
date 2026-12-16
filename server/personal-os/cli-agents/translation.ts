@@ -4,14 +4,17 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { fromAnthropic, toAnthropic } from "../memory-gateway.ts";
 import { text, type CoreStore } from "../store.ts";
 import {
-  canOfferManualCliTranslation,
+  CLI_TRANSLATION_POLICY_VERSION,
+  hasCliTranslationText,
+  hasTranslatableEnglishCandidate,
+  isCliLiteralLine,
   type CliItem,
-  type CliTranslationDecider,
-  type CliTranslationVerdict,
   type CliTranslationVerdictRecord,
 } from "../../../shared/cli-agents.ts";
 import { openAiBase } from "../../../shared/model-catalog.mjs";
-import { jevAvailable, tryJevTranslationFilter } from "./translation-jev.ts";
+import { decisionStatus } from "../decisions.ts";
+import { judgeTranslation } from "./translation-jev.ts";
+import { readTranslationTag, translationTag, writeTranslationTag, type TranslationTag } from "./translation-tags.ts";
 
 import { selectedConnection, type ModelSelection as Selection } from "./model-selection.ts";
 interface TranslationModel extends Selection {
@@ -23,7 +26,6 @@ export const MAX_TRANSLATION_SOURCE = 32_768;
 const CHUNK_SIZE = 2000;
 const MAX_CACHED = 150;
 const MAX_PERSISTED = 4000;
-const MAX_PERSISTED_VERDICTS = 8000;
 const MAX_PENDING = 64;
 const CONCURRENCY = 3;
 
@@ -31,13 +33,11 @@ export interface TranslateOptions {
   sessionKey?: string;
   itemId?: string;
   manual?: boolean;
+  stillCurrent?(): boolean;
 }
 
-export interface CliTranslationOutcome {
+export interface CliTranslationOutcome extends Partial<CliTranslationVerdictRecord> {
   translation: string | null;
-  verdict?: CliTranslationVerdict;
-  offerManual?: boolean;
-  decidedBy?: CliTranslationDecider;
 }
 const MARKER = /\[\[NEX_(\d+)\]\]/g;
 const PROMPT = [
@@ -50,11 +50,9 @@ const PROMPT = [
 
 // Use Markdown source positions so block code, HTML, link definitions and
 // structural prefixes stay outside model calls. Also keep bare logs and diff lines.
-const LITERAL_LINE = /^(?:\s*\||\s*(?:diff --git |index [0-9a-f]+\.\.|[+-]{3} |@@ |[+-](?=\S)|[$%]\s+|(?:INFO|WARN|ERROR|DEBUG|TRACE)(?:\s|:)|\d{4}-\d{2}-\d{2}[ T]\d\d:))/;
 const INLINE = /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|<\/?[A-Za-z][^>\r\n]*>|https?:\/\/[^\s<>()]+|(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|(?<![\w:/])\/)[\w@.~-][^\s`"'<>),;]*|[\w@.-]+(?:[\\/][\w@.-]+)+|(?<![\w/\\])(?:\.?[\w-]+(?:\.[\w-]+)*)\.(?:tsx?|jsx?|mjs|cjs|json|md|mdx|css|scss|less|html?|xml|svg|png|jpe?g|webp|gif|py|rs|go|java|kts?|swift|c|cpp|h|hpp|sh|zsh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|lock|sql|sqlite3?|db|txt|log|csv|pdf|exe|apk|ipa|dmg|zip|tar|gz|plist|pbxproj|xcodeproj|xcworkspace)\b|(?<![\w.-])\.(?:env|gitignore|dockerignore|npmrc|eslintrc|prettierrc)(?:\.[\w-]+)*\b|\b(?:Dockerfile|Makefile|Procfile)\b|(?<![\w-])--[A-Za-z][\w-]*|\b(?:[0-9a-f]{7,40}|[A-Z][A-Z_0-9]{2,})\b|\*{1,3}|_{1,3}|~~|!\[|\[|\]|\r?\n[ \t]*(?:>[ \t]*)*/g;
 
 interface Part { text: string; prose?: string }
-const NO_TRANSLATION = { translation: null, cacheable: true, decidedBy: "rule" as CliTranslationDecider };
 interface MarkdownNode {
   type: string;
   position?: { start: { offset?: number }; end: { offset?: number } };
@@ -105,7 +103,7 @@ function translationParts(source: string): Part[] {
       // GFM tables and transcript lines can look like ordinary paragraphs to
       // CommonMark. Keep their separators and raw formatting intact.
       if (/(?:^|\n)\s*\|?\s*:?-{3,}:?\s*\|/.test(content) ||
-          content.split("\n").some(line => LITERAL_LINE.test(line))) add(content);
+          content.split("\n").some(isCliLiteralLine)) add(content);
       else addProse(content);
       cursor = end;
       return;
@@ -169,57 +167,14 @@ export class CliTranslation {
     return createHash("sha256").update(source).digest("hex");
   }
 
-  private readPersistedVerdict(sessionKey: string, itemId: string, sourceHash: string): CliTranslationVerdictRecord | undefined {
-    try {
-      const row = this.store.get(
-        "SELECT verdict,offer_manual,decided_by FROM cli_agent_translation_verdicts WHERE session_key=? AND item_id=? AND source_hash=?",
-        sessionKey, itemId, sourceHash,
-      );
-      if (!row) return undefined;
-      const verdict = row.verdict === "chinese" || row.verdict === "non_chinese" ? row.verdict : undefined;
-      const decidedBy = row.decided_by === "jev" || row.decided_by === "rule" ? row.decided_by : undefined;
-      if (!verdict || !decidedBy) return undefined;
-      return { verdict, offerManual: Number(row.offer_manual) === 1, decidedBy };
-    } catch {
-      return undefined;
-    }
-  }
-
-  private writePersistedVerdict(sessionKey: string, itemId: string, sourceHash: string, record: CliTranslationVerdictRecord) {
-    try {
-      this.store.transaction(() => {
-        this.store.run(
-          "INSERT INTO cli_agent_translation_verdicts(session_key,item_id,source_hash,verdict,offer_manual,decided_by,updated_at) VALUES(?,?,?,?,?,?,?) " +
-          "ON CONFLICT(session_key,item_id,source_hash) DO UPDATE SET verdict=excluded.verdict,offer_manual=excluded.offer_manual,decided_by=excluded.decided_by,updated_at=excluded.updated_at",
-          sessionKey, itemId, sourceHash, record.verdict, record.offerManual ? 1 : 0, record.decidedBy, Date.now(),
-        );
-        const total = Number(this.store.get("SELECT COUNT(*) n FROM cli_agent_translation_verdicts")?.n ?? 0);
-        if (total > MAX_PERSISTED_VERDICTS) {
-          this.store.run(
-            "DELETE FROM cli_agent_translation_verdicts WHERE rowid IN (SELECT rowid FROM cli_agent_translation_verdicts ORDER BY updated_at ASC, rowid ASC LIMIT ?)",
-            total - MAX_PERSISTED_VERDICTS,
-          );
-        }
-      });
-    } catch {
-      // Session may have been deleted concurrently while translation was in flight.
-    }
-  }
-
   verdictsForItems(sessionKey: string, items: readonly CliItem[]): Record<string, CliTranslationVerdictRecord> {
-    const out: Record<string, CliTranslationVerdictRecord> = {};
+    const out: Record<string, CliTranslationVerdictRecord> = Object.create(null);
     for (const item of items) {
       if (item.kind !== "assistant" || !item.text) continue;
-      const found = this.readPersistedVerdict(sessionKey, item.id, this.sourceHash(item.text));
-      if (found) out[item.id] = found;
+      const tag = readTranslationTag(this.store, sessionKey, item.id, this.sourceHash(item.text));
+      if (tag) out[item.id] = tag.record;
     }
     return out;
-  }
-
-  private jevKey() {
-    const key = process.env.TYPESAFE_API_KEY?.trim();
-    const coreId = process.env.NEX_TRANSLATION_JEV_CORE_ID?.trim();
-    if (key && coreId && coreId === this.store.get("SELECT core_id FROM workspaces WHERE id=?", this.store.workspace)?.core_id) return key;
   }
 
   private readSettings() {
@@ -323,48 +278,15 @@ export class CliTranslation {
     return { hit: false };
   }
 
-  private buildVerdict(source: string, translation: string | null, decidedBy: CliTranslationDecider): CliTranslationVerdictRecord {
-    if (translation !== null) return { verdict: "non_chinese", offerManual: true, decidedBy };
-    const offerManual = canOfferManualCliTranslation(source);
-    return { verdict: offerManual ? "non_chinese" : "chinese", offerManual, decidedBy };
-  }
-
   async translate(source: string, options: TranslateOptions = {}): Promise<string | null> {
     return (await this.translateDetailed(source, options)).translation;
   }
 
   translateDetailed(source: string, options: TranslateOptions = {}): Promise<CliTranslationOutcome> {
     const model = this.currentModel();
-    if (!model) return Promise.resolve({ translation: null });
-    const manual = options.manual === true;
-    const { sessionKey, itemId } = options;
-    const sHash = sessionKey && itemId ? this.sourceHash(source) : undefined;
-    const autoJevKey = jevAvailable() ? this.jevKey() : undefined;
-    const autoKey = createHash("sha256").update(JSON.stringify([model, !!autoJevKey, source])).digest("hex");
-    const manualKey = createHash("sha256").update(JSON.stringify([model, "manual", source])).digest("hex");
-    const manualHit = this.lookupCache(manualKey, sessionKey, itemId, true);
-    if (manualHit.hit) {
-      const storedVerdict = sessionKey && itemId && sHash ? this.readPersistedVerdict(sessionKey, itemId, sHash) : undefined;
-      const verdictRecord = storedVerdict ?? this.buildVerdict(source, manualHit.value, "rule");
-      if (sessionKey && itemId && sHash && !storedVerdict) this.writePersistedVerdict(sessionKey, itemId, sHash, verdictRecord);
-      return Promise.resolve({ translation: manualHit.value, ...verdictRecord });
-    }
-    const autoHit = this.lookupCache(autoKey, sessionKey, itemId, manual);
-    if (autoHit.hit) {
-      const storedVerdict = sessionKey && itemId && sHash ? this.readPersistedVerdict(sessionKey, itemId, sHash) : undefined;
-      const verdictRecord = storedVerdict ?? this.buildVerdict(source, autoHit.value, autoJevKey ? "jev" : "rule");
-      if (sessionKey && itemId && sHash && !storedVerdict) this.writePersistedVerdict(sessionKey, itemId, sHash, verdictRecord);
-      return Promise.resolve({ translation: autoHit.value, ...verdictRecord });
-    }
-    // Reuse persisted "chinese" verdict across model switches without re-calling Jev.
-    if (!manual && sessionKey && itemId && sHash) {
-      const storedVerdict = this.readPersistedVerdict(sessionKey, itemId, sHash);
-      if (storedVerdict && storedVerdict.verdict === "chinese" && (storedVerdict.decidedBy === "jev" || !autoJevKey)) {
-        return Promise.resolve({ translation: null, ...storedVerdict });
-      }
-    }
-    const key = manual ? manualKey : autoKey;
-    const pendingKey = sessionKey && itemId ? `${sessionKey}\0${itemId}\0${key}` : key;
+    if (!model || !source || source.length > MAX_TRANSLATION_SOURCE) return Promise.resolve({ translation: null });
+    const hash = this.sourceHash(source);
+    const pendingKey = JSON.stringify([options.sessionKey, options.itemId, hash, model, !!options.manual]);
     const existing = this.pending.get(pendingKey);
     if (existing) return existing;
     if (this.pending.size >= MAX_PENDING) return Promise.reject(new Error("translation queue full"));
@@ -372,18 +294,7 @@ export class CliTranslation {
     const result = new Promise<CliTranslationOutcome>((resolve, reject) => {
       this.queue.push(() => {
         this.active++;
-        void this.translateSource(source, model, signal, manual ? undefined : autoJevKey, manual).then(({ translation, cacheable, decidedBy }) => {
-          if (!this.stillSelected(model)) { resolve({ translation: null }); return; }
-          const verdictRecord = cacheable ? this.buildVerdict(source, translation, decidedBy) : undefined;
-          if (cacheable && (!manual || translation !== null)) {
-            this.remember(key, translation);
-            if (sessionKey && itemId) this.writePersisted(sessionKey, itemId, key, translation);
-          }
-          if (verdictRecord && sessionKey && itemId && sHash && (!manual || translation !== null)) {
-            this.writePersistedVerdict(sessionKey, itemId, sHash, verdictRecord);
-          }
-          resolve({ translation, ...verdictRecord });
-        }, reject).finally(() => {
+        void this.translateSource(source, hash, model, signal, options).then(resolve, reject).finally(() => {
           this.active--;
           this.pending.delete(pendingKey);
           this.next();
@@ -399,21 +310,41 @@ export class CliTranslation {
     if (this.active < CONCURRENCY) this.queue.shift()?.();
   }
 
-  private async translateSource(source: string, model: TranslationModel, signal: AbortSignal, jevKey?: string, manual = false) {
-    // Prevent a literal marker in the source colliding with a generated marker.
-    if (/\[\[NEX_/.test(source)) return NO_TRANSLATION;
-    const parts = translationParts(source);
-    // Keep obviously non-English paragraphs local after removing protected spans.
-    const candidates = parts.flatMap(({ prose }) => prose && /[a-z]{3,}/i.test(prose) ? [prose] : []);
-    if (!this.stillSelected(model)) return NO_TRANSLATION;
-    const approved = !manual && jevKey && candidates.length ? await tryJevTranslationFilter(candidates, jevKey, signal) : undefined;
-    const decidedBy: CliTranslationDecider = approved !== undefined ? "jev" : "rule";
-    const cacheable = manual || !jevKey || !candidates.length || approved !== undefined;
-    const prose = parts.filter(part => part.prose !== undefined &&
-      (manual
-        ? /[a-z]{3,}/i.test(part.prose)
-        : (approved ? approved.has(part.prose) : legacyTranslationFilter(part.text))));
-    if (!prose.length) return { translation: null, cacheable, decidedBy };
+  private async decide(source: string, hash: string, candidates: Part[], han: number, signal: AbortSignal, stillCurrent: () => boolean): Promise<TranslationTag> {
+    if (!candidates.length) return translationTag(hash, []);
+    const status = decisionStatus(this.store, "agentTranslation");
+    if (status.available) {
+      const answer = await judgeTranslation(this.store, candidates.map(part => part.prose!), han, signal, stillCurrent);
+      if (answer) return translationTag(hash, answer.selected, answer.confidence);
+    }
+    const selected = hasTranslatableEnglishCandidate(source)
+      ? candidates.flatMap((part, i) => legacyTranslationFilter(part.text) ? [i] : []) : [];
+    const retryAt = Math.max(decisionStatus(this.store, "agentTranslation").resumeAt, Date.now() + (status.configured ? 60_000 : 300_000));
+    return translationTag(hash, selected, undefined, retryAt);
+  }
+
+  private async translateSource(source: string, hash: string, model: TranslationModel, signal: AbortSignal, options: TranslateOptions): Promise<CliTranslationOutcome> {
+    const { sessionKey, itemId, manual } = options;
+    const current = () => !signal.aborted && this.stillSelected(model) && options.stillCurrent?.() !== false;
+    // A literal marker in the source would collide with a generated marker.
+    if (!current() || /\[\[NEX_/.test(source)) return { translation: null };
+    let tag = !manual && sessionKey && itemId ? readTranslationTag(this.store, sessionKey, itemId, hash) : undefined;
+    if (tag?.record.decision === "skip") return { translation: null, ...tag.record };
+    const parts = hasCliTranslationText(source) ? translationParts(source) : [];
+    const candidates = parts.filter(part => part.prose && /[a-z]{3,}/i.test(part.prose));
+    if (!manual && (!tag || tag.selected.some(i => i >= candidates.length))) {
+      const han = parts.reduce((sum, part) => sum + (part.prose?.match(/\p{Script=Han}/gu)?.length ?? 0), 0);
+      tag = await this.decide(source, hash, candidates, han, signal, current);
+      if (!current()) return { translation: null };
+      // A model switch or a translation failure must not trigger another semantic decision.
+      if (sessionKey && itemId) writeTranslationTag(this.store, sessionKey, itemId, tag);
+    }
+    const selected = tag?.selected ?? candidates.map((_, i) => i);
+    if (!selected.length) return { translation: null, ...tag?.record };
+    const key = this.sourceHash(JSON.stringify([CLI_TRANSLATION_POLICY_VERSION, model, hash, selected]));
+    const cached = this.lookupCache(key, sessionKey, itemId, !!manual);
+    if (cached.hit) return { translation: cached.value, ...tag?.record };
+    const prose = selected.map(i => candidates[i]);
     for (let start = 0; start < prose.length;) {
       let end = start;
       let length = 0;
@@ -423,14 +354,20 @@ export class CliTranslation {
       }
       const batch = prose.slice(start, end);
       const masked = maskParts(batch);
-      if (!this.stillSelected(model)) return NO_TRANSLATION;
+      if (!current()) return { translation: null };
       const output = await this.complete(masked.text, model, signal);
       const restored = masked.restore(output);
       batch.forEach((part, index) => { part.text = restored[index]!; });
       start = end;
     }
+    if (!current()) return { translation: null };
     const result = parts.map(part => part.text).join("");
-    return { translation: result === source ? null : result, cacheable, decidedBy };
+    const translation = result === source ? null : result;
+    if (translation || !manual) {
+      this.remember(key, translation);
+      if (sessionKey && itemId) this.writePersisted(sessionKey, itemId, key, translation);
+    }
+    return { translation, ...tag?.record };
   }
 
   private async complete(source: string, selection: TranslationModel, signal: AbortSignal): Promise<string> {

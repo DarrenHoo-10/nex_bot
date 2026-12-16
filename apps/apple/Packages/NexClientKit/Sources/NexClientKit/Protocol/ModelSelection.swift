@@ -36,19 +36,24 @@ public struct ModelVisibility: Sendable, Hashable, Codable {
 public struct MemorySummary: Sendable, Hashable, Codable {
     public var enabled: Bool
     public var model: String
-    /// Takes a memory or tidy-up request whose model failed; one of the default connection's models.
+    public var modelConnectionId: String?
+    public var fallbackConnectionId: String?
+    /// The backup may use another provider.
     public var fallbackModel: String
     public var version: Int
     public var totalTokens: Int
     /// Some usage could not be measured: show the total as "≥ n".
     public var incomplete: Bool
-    public init(enabled: Bool = false, model: String = "", fallbackModel: String = "", version: Int = 0, totalTokens: Int = 0, incomplete: Bool = false) {
-        self.enabled = enabled; self.model = model; self.fallbackModel = fallbackModel; self.version = version; self.totalTokens = totalTokens; self.incomplete = incomplete
+    public init(enabled: Bool = false, model: String = "", modelConnectionId: String? = nil, fallbackModel: String = "", fallbackConnectionId: String? = nil, version: Int = 0, totalTokens: Int = 0, incomplete: Bool = false) {
+        self.enabled = enabled; self.model = model; self.modelConnectionId = modelConnectionId
+        self.fallbackConnectionId = fallbackConnectionId; self.fallbackModel = fallbackModel; self.version = version; self.totalTokens = totalTokens; self.incomplete = incomplete
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         enabled = c.lenient(.init("enabled"))?.boolValue ?? false
         model = c.lenient(.init("model"))?.stringValue ?? ""
+        modelConnectionId = c.lenient(.init("modelConnectionId"))?.stringValue
+        fallbackConnectionId = c.lenient(.init("fallbackConnectionId"))?.stringValue
         fallbackModel = c.lenient(.init("fallbackModel"))?.stringValue ?? ""
         version = c.lenient(.init("version"))?.intValue ?? 0
         totalTokens = c.lenient(.init("totalTokens"))?.intValue ?? 0
@@ -56,6 +61,8 @@ public struct MemorySummary: Sendable, Hashable, Codable {
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
+        try c.encodeIfPresent(modelConnectionId, forKey: .init("modelConnectionId"))
+        try c.encodeIfPresent(fallbackConnectionId, forKey: .init("fallbackConnectionId"))
         try c.encode(enabled, forKey: .init("enabled")); try c.encode(model, forKey: .init("model")); try c.encode(fallbackModel, forKey: .init("fallbackModel"))
         try c.encode(version, forKey: .init("version"))
         try c.encode(totalTokens, forKey: .init("totalTokens")); try c.encode(incomplete, forKey: .init("incomplete"))
@@ -77,7 +84,7 @@ struct ModelVisibilityBody: Encodable {
         try c.encode(version, forKey: .init("version"))
     }
 }
-struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let fallbackModel: String?; let version: Int }
+struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let modelConnectionId: String?; let fallbackModel: String?; let fallbackConnectionId: String?; let version: Int }
 
 extension CoreClient {
     /// `POST /api/bots/model`. `model == ""` follows the account default model. Errors: 请等待当前任务结束或停止任务后切换模型,
@@ -97,7 +104,7 @@ extension CoreClient {
     public func memorySummary() async throws -> MemorySummary { try await post("/api/memory/summary", body: EmptyBody()) }
     /// `POST /api/memory/settings` (owner only). `model == nil` keeps the stored memory model; `""` follows the default model.
     /// `fallbackModel == nil` keeps the stored backup model; `""` removes it.
-    public func saveMemorySettings(enabled: Bool, model: String?, fallbackModel: String? = nil, version: Int) async throws -> MemorySummary {
-        try await post("/api/memory/settings", body: MemorySettingsBody(enabled: enabled, model: model, fallbackModel: fallbackModel, version: version))
+    public func saveMemorySettings(enabled: Bool, model: String?, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, version: Int) async throws -> MemorySummary {
+        try await post("/api/memory/settings", body: MemorySettingsBody(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, version: version))
     }
 }

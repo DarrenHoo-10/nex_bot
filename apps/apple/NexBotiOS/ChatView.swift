@@ -18,12 +18,13 @@ struct ChatView: View {
     @State private var atBottom = true
     @State private var unseenCount = 0
     @State private var lastObservedSeq = 0
-    @State private var inlineAttachment: SharedFile?
     @State private var knownMemories: [String: String]?
     @State private var memoryNotice: String?
     @State private var jobSheet: JobSheetItem?
     @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
+    @State private var actionMessageID: String?
+    @State private var imagePreview: ImagePreview?
     private let bottomID = "bottom"
 
     /// The search hit being viewed; the window around it replaces the latest messages.
@@ -57,7 +58,7 @@ struct ChatView: View {
             .errorAlert($errorText)
             .sheet(isPresented: $showMemory) { MemoryEditorSheet(workspace: workspace, botID: botID) }
             .sheet(item: $jobSheet) { JobDetailView(workspace: workspace, jobID: $0.id) }
-            .sheet(item: $inlineAttachment) { file in QuickLookSheet(url: file.url).ignoresSafeArea() }
+            .fullScreenCover(item: $imagePreview) { preview in NativeImageViewer(preview: preview) }
             .onAppear {
                 workspace.select(botID)
                 conv.isActive = isMainChatActive
@@ -108,17 +109,7 @@ struct ChatView: View {
                 transcriptReader(conv)
                     .safeAreaInset(edge: .top, spacing: 0) { topInsetBar }
                     .safeAreaInset(edge: .bottom, spacing: 0) { bottomInsetBar(conv) }
-                    .environment(\.openURL, OpenURLAction { url in
-                        if let path = ChatLinks.path(from: url) {
-                            openFile(path)
-                            return .handled
-                        }
-                        if let link = ChatLinks.attachment(from: url) {
-                            Task { await openInlineAttachment(link) }
-                            return .handled
-                        }
-                        return Markdown.isOpenable(url) ? .systemAction : .discarded
-                    })
+                    .chatFileLinks { nav.push(.file(bot: botID, target: $0)) }
             }
         }
         .background { WorkspaceSurface(kind: .stage) }
@@ -163,8 +154,9 @@ struct ChatView: View {
                 ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent", quote: $quote, menu: $composerMenu)
             }
         }
-        .onChange(of: botID) { messageSelection = nil }
-        .onChange(of: openTopicID) { messageSelection = nil }
+        .onChange(of: botID) { messageSelection = nil; actionMessageID = nil }
+        .onChange(of: openTopicID) { messageSelection = nil; actionMessageID = nil }
+        .onChange(of: messageSelection != nil) { actionMessageID = nil }
     }
 
     private func transcriptReader(_ conv: ConversationStore) -> some View {
@@ -185,6 +177,7 @@ struct ChatView: View {
                 .onChange(of: approvals.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: processing) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: conv.sendRevision) {
+                    actionMessageID = nil
                     atBottom = true; unseenCount = 0; proxy.scrollTo(bottomID, anchor: .bottom)
                 }
                 .task(id: unreadKey) { await applyUnreadScroll(conv, proxy: proxy) }
@@ -221,6 +214,10 @@ struct ChatView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(.bottom)
+        .onTapGesture { actionMessageID = nil }
+        .onChange(of: actionMessageID) {
+            if actionMessageID != nil && atBottom && focusedID == nil { proxy.scrollTo(bottomID, anchor: .bottom) }
+        }
         .overlay {
             if composerMenu != nil { Color.black.opacity(0.001).onTapGesture { composerMenu = nil } }
         }
@@ -233,6 +230,67 @@ struct ChatView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) { jumpToBottomButton(conv, proxy: proxy) }
+    }
+
+    private func openConversationGallery(conv: ConversationStore, messageID: String, link: AttachmentLink, image: UIImage, data: Data?) {
+        var galleryItems: [ImagePreviewItem] = []
+        var matchIndex = -1
+        for msg in conv.messages {
+            if msg.isJobStart || msg.secretCard != nil || msg.role == "system" { continue }
+            if let dir = msg.a2aDirection, ["sent", "returned", "received", "replied"].contains(dir) { continue }
+            let links: [AttachmentLink] = msg.isFromUser
+                ? AttachmentLink.parse(msg.content).links.filter(\.isImage)
+                : AttachmentLink.embeddedImages(msg.content).filter(\.isImage)
+            for itemLink in links {
+                let isClicked = msg.id == messageID && itemLink.id == link.id
+                if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
+                let msgID = msg.id
+                let ws = workspace
+                var loadAction: (@MainActor () async throws -> (image: UIImage, animationData: Data?))? = nil
+                if !isClicked {
+                    loadAction = { @MainActor in
+                        let bytes = try await ws.attachmentImage(id: itemLink.id)
+                        guard let loaded = UIImage(data: bytes) else { throw ImageViewerError.unreadable }
+                        let anim: Data? = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                        return (image: loaded, animationData: anim)
+                    }
+                }
+                galleryItems.append(ImagePreviewItem(
+                    id: "\(msgID):\(itemLink.id)",
+                    initialImage: isClicked ? image : nil,
+                    initialAnimationData: isClicked ? data : nil,
+                    load: loadAction,
+                    copyData: {
+                        if let file = try? await ws.downloadAttachment(id: itemLink.id) { return file.data }
+                        if isClicked { return data }
+                        return try? await ws.attachmentImage(id: itemLink.id)
+                    },
+                    prepareSave: {
+                        let file = try await ws.downloadAttachment(id: itemLink.id)
+                        let name = file.filename == "attachment" ? (itemLink.picture ? itemLink.name + ".png" : itemLink.name) : file.filename
+                        return try TempFiles.write(file.data, name: name)
+                    },
+                    onDelete: {
+                        try await conv.deleteImage(itemLink, messageID: msgID)
+                    }
+                ))
+            }
+        }
+        if galleryItems.isEmpty {
+            let ws = workspace
+            imagePreview = ImagePreview(image: image, animationData: data, copyData: {
+                if let file = try? await ws.downloadAttachment(id: link.id) { return file.data }
+                return data
+            }, prepareSave: {
+                let file = try await ws.downloadAttachment(id: link.id)
+                let name = file.filename == "attachment" ? (link.picture ? link.name + ".png" : link.name) : file.filename
+                return try TempFiles.write(file.data, name: name)
+            }, onDelete: {
+                try await conv.deleteImage(link, messageID: messageID)
+            })
+        } else {
+            imagePreview = ImagePreview(items: galleryItems, initialIndex: max(0, matchIndex))
+        }
     }
 
     @ViewBuilder
@@ -289,9 +347,12 @@ struct ChatView: View {
                 if focusedID == nil && message.id == conv.unreadAnchorID {
                     UnreadDivider()
                 }
-                MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", bot: bot,
+                MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", actionMessageID: $actionMessageID, bot: bot,
                            groupEnd: MessageGrouping.ends(message, next: nextMsg),
                            hasJobReply: hasJobReply,
+                           onOpenImage: { msgID, link, image, data in
+                               openConversationGallery(conv: conv, messageID: msgID, link: link, image: image, data: data)
+                           },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onOpenStep: { step in Task { await openStep(step) } },
                            onOpenFile: { path in openFile(path) },
@@ -509,14 +570,6 @@ struct ChatView: View {
         withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(bottomID, anchor: .bottom) }
     }
 
-    private func openInlineAttachment(_ link: AttachmentLink) async {
-        do {
-            let file = try await workspace.downloadAttachment(id: link.id)
-            let name = file.filename == "attachment" ? link.name : file.filename
-            inlineAttachment = SharedFile(url: try TempFiles.write(file.data, name: name))
-        } catch { errorText = message(of: error) }
-    }
-
     private func loadOlder(_ conv: ConversationStore, _ proxy: ScrollViewProxy) async {
         let anchor = conv.messages.first.map { "msg:\($0.id)" }
         await conv.loadOlder()
@@ -528,7 +581,7 @@ struct ChatView: View {
     }
 
     private func openFile(_ path: String) {
-        nav.push(.file(bot: botID, path: path))
+        nav.push(.file(bot: botID, target: .path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path))))
     }
 
     /// A tool step: `device.read` opens its file, others the call preview (local fallback when unavailable).

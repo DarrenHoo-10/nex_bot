@@ -13,44 +13,32 @@ struct SettingsModelPane: View {
     private var connection: ModelConnection? { connections.first { $0.id == selected } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 18) {
             paneHeader("模型")
-            HStack(alignment: .top, spacing: 0) {
-                providerList.frame(width: 196)
-                Hairline(vertical: true)
-                VStack(alignment: .leading, spacing: 0) {
-                    if let connection {
-                        ProviderForm(workspace: workspace, connection: connection, onCreated: { _ in }).id("form-\(connection.id)-\(connection.version)")
-                        if connection.configured { ProviderModels(workspace: workspace, connection: connection, active: active).id("models-\(connection.id)") }
-                    } else {
-                        ProviderForm(workspace: workspace, connection: nil, onCreated: { selected = $0 }).id("form-new")
+            ModelSettingsSections(workspace: workspace, active: active) { visible in
+                HStack(alignment: .top, spacing: 0) {
+                    providerList.frame(width: 196)
+                    Hairline(vertical: true)
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let connection {
+                            ProviderForm(workspace: workspace, connection: connection, onCreated: { _ in }).id("form-\(connection.id)-\(connection.version)")
+                            if connection.configured { ProviderModels(workspace: workspace, connection: connection, active: visible).id("models-\(connection.id)") }
+                        } else {
+                            ProviderForm(workspace: workspace, connection: nil, onCreated: { selected = $0 }).id("form-new")
+                        }
                     }
+                    .padding(20).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(20).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
             }
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
-            .padding(.top, 20)
-            MBCard {
-                ImageModelSection(workspace: workspace, active: active)
-                    .id("\(workspace.state?.config?.providerID ?? "")|\(workspace.state?.config?.endpoint ?? "")")
-            }
-            .padding(.top, 20)
-            MBCard {
-                TranslationModelSection(workspace: workspace, active: active)
-            }
-            .padding(.top, 16)
-            MBCard {
-                SummaryModelSection(workspace: workspace, active: active)
-            }
-            .padding(.top, 16)
-            MBCard {
-                RetrievalSection(workspace: workspace, active: active)
-            }
-            .padding(.top, 16)
         }
-        .onAppear { if connection == nil { selected = connections.first?.id ?? "new" } }
-        .onChange(of: connections.map(\.id)) { if selected != "new" && connection == nil { selected = connections.first?.id ?? "new" } }
+        .onAppear { if connection == nil { selected = preferred } }
+        .onChange(of: connections.map(\.id)) { if selected != "new" && connection == nil { selected = preferred } }
+    }
+
+    private var preferred: String {
+        connections.first(where: \.isDefault)?.id ?? connections.first?.id ?? "new"
     }
 
     private var providerList: some View {
@@ -117,11 +105,18 @@ private struct ProviderForm: View {
                         .toggleStyle(.switch).tint(Theme.brand).labelsHidden().controlSize(.small).disabled(saving || connection.isDefault)
                         .help(connection.isDefault ? "默认供应商不能停用" : "启用供应商").accessibilityLabel("启用供应商")
                     Menu {
-                        Button(connection.isDefault ? "已是默认供应商" : "设为默认供应商") { run { try await workspace.setDefaultConnection(id: connection.id) } }.disabled(connection.isDefault)
                         Button("删除供应商", role: .destructive) { confirmRemove = true }.disabled(connection.isDefault)
                     } label: { Image(systemName: "ellipsis").font(.system(size: 13)).foregroundStyle(Theme.muted).frame(width: 28, height: 28) }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多操作")
                 }
+            }
+            if let connection, connection.configured {
+                ProviderDefaultModel(workspace: workspace, connection: connection, saving: saving, onDefault: {
+                    run { try await workspace.setDefaultConnection(id: connection.id, version: connection.version) }
+                }, onModel: { model in
+                    run { try await workspace.updateConnection(connection, defaultModel: model) }
+                })
+                Divider()
             }
             MBInput(label: "名称", text: edit($name), placeholder: "例如：公司 API", mono: false)
             MBInput(label: "Base URL", text: edit($endpoint), placeholder: "https://api.example.com/v1", mono: false)

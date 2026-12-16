@@ -68,7 +68,7 @@ struct AgentEditorSheet: View {
                 try await workspace.updateIdentity(botID: botID, name: String(trimmed.prefix(80)), instructions: instructions)
                 dismiss()
             } else {
-                let id = try await workspace.createAgent(name: String(trimmed.prefix(80)), instructions: instructions, appearance: appearance?.request)
+                let id = try await workspace.createAgent(name: String(trimmed.prefix(80)), instructions: instructions, appearance: appearance)
                 dismiss()
                 onCreated(id)
             }

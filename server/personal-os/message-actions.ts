@@ -1,6 +1,7 @@
 import type { AgentModule } from './agents.ts';
 import { bindForwardFiles, checkForwardQuota, linkedFiles, prepareForwardFiles, type ForwardPart } from './forward-files.ts';
 import { canonical, hash, id, now, text, type CoreStore, type Row } from './store.ts';
+import { vectorCache } from './vector-cache.ts';
 
 type Scope = { botId: string; groupId?: never } | { botId?: never; groupId: string };
 type Input = Record<string, unknown>;
@@ -46,6 +47,7 @@ export class MessageActions {
       this.store.run("UPDATE agent_messages SET deleted_at=? WHERE id IN (SELECT value FROM json_each(?))",time,selection);
     }
     this.store.insert('message_deletion_jobs', { id:jobId,bot_id:scope.botId ?? null,group_id:scope.groupId ?? null,message_ids:selection,created_at:time });
+    vectorCache(this.store).invalidate();
     this.store.run('UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1');
     return { ok:true, jobId };
   }

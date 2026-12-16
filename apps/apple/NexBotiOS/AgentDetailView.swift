@@ -94,8 +94,8 @@ struct AgentDetailView: View {
         VStack(spacing: 4) {
             if let bot {
                 Button { sheet = .avatar } label: {
-                    if workspace.appearance(of: bot).isQ {
-                        workspace.avatar(of: bot, size: 210, animated: true)
+                    if case .plush = workspace.appearance(of: bot) {
+                        workspace.avatar(of: bot, size: 144, animated: true)
                     } else {
                         HeroHalo(accent: workspace.appearance(of: bot).accent) { workspace.avatar(of: bot, size: 96, animated: true) }
                     }

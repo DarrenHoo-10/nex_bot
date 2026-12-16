@@ -195,6 +195,9 @@ class CoreClient(
 
     suspend fun clients(): ClientSessions = get("/api/clients", ClientSessions.serializer())
 
+    /** Single-use DCP ticket, kept separate from the UI transport and never persisted. */
+    suspend fun phoneTicket(): JsonObject = post("/api/devices/phone", EMPTY_BODY, JsonObject.serializer())
+
     suspend fun revokeSession(sessionId: String) {
         post("/api/clients/revoke", jsonBody("sessionId" to sessionId), OkReply.serializer())
     }

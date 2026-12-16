@@ -140,11 +140,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
                                     armHold()
                                 }
                                 if holding {
-                                    controller.updateDrag(
-                                        translation: value.translation,
-                                        locationX: value.location.x,
-                                        screenWidth: currentWindowWidth()
-                                    )
+                                    controller.updateDrag(translation: value.translation, location: value.location)
                                 } else if hypot(value.translation.width, value.translation.height) >= DictationController.shortTapMove {
                                     cancelledByMove = true
                                     armTask?.cancel()
@@ -159,8 +155,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
                                     holding = false
                                     controller.endHold(
                                         translation: value.translation,
-                                        locationX: value.location.x,
-                                        screenWidth: currentWindowWidth(),
+                                        location: value.location,
                                         onShortTap: onTapToType
                                     )
                                 } else if !cancelledByMove {
@@ -184,11 +179,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
                     Task { @MainActor in
                         await Task.yield()
                         if controller.phase == .recording && !gestureActive && controller.inputMode == .hold {
-                            if controller.zone == .cancel || controller.awaitingPermission {
-                                controller.cancel()
-                            } else {
-                                controller.finish(send: false, edit: controller.zone == .edit)
-                            }
+                            controller.interruptHold()
                         }
                     }
                 }
@@ -280,7 +271,7 @@ private struct DictationBackdropView: View {
 
     private var bubbleStatusText: String {
         if controller.phase == .finishing { return "正在识别…" }
-        if controller.waitingMic { return "请允许使用麦克风" }
+        if controller.waitingMic { return "正在启动麦克风…" }
         if controller.slowConnect { return "连接中…" }
         if controller.heardSpeech { return "正在识别…" }
         return "请开始说话…"
@@ -289,18 +280,15 @@ private struct DictationBackdropView: View {
     private var cueText: String {
         let base: String
         if controller.phase == .finishing {
-            base = "整理中…"
+            base = controller.zone == .send ? "识别后发送" : "识别后填入"
         } else {
             switch controller.zone {
             case .cancel: base = "松手 取消"
             case .edit: base = "松手 编辑"
-            case .send:
-                if controller.waitingMic { base = "请允许使用麦克风" }
-                else if controller.slowConnect { base = "连接中…" }
-                else { base = controller.canSend ? "松手 发送" : "松手 填入" }
+            case .send: base = "松手 发送"
             }
         }
-        if controller.phase == .recording && controller.zone == .send && controller.elapsedSeconds >= DictationController.warnSeconds {
+        if controller.phase == .recording && controller.zone == .edit && controller.elapsedSeconds >= DictationController.warnSeconds {
             let remain = max(0, DictationController.maxSeconds - controller.elapsedSeconds)
             return "\(base) · 剩余 \(remain)s"
         }
@@ -310,8 +298,8 @@ private struct DictationBackdropView: View {
     private var cueColor: Color {
         switch controller.zone {
         case .cancel: return Color(red: 0.988, green: 0.647, blue: 0.647)
-        case .edit: return Color.white.opacity(0.92)
-        case .send: return Color.white.opacity(0.62)
+        case .edit: return Color.white.opacity(0.62)
+        case .send: return Self.sendColor
         }
     }
 
@@ -386,7 +374,7 @@ private struct DictationBackdropView: View {
 
                         HStack(spacing: 8) {
                             waveBars
-                            Text(controller.isFinishing ? "整理中…" : "识别中")
+                            Text("识别中")
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .foregroundStyle(surfaceInk.opacity(0.68))
@@ -417,16 +405,22 @@ private struct DictationBackdropView: View {
 
             Spacer(minLength: 24)
 
-            // Bottom angled Cancel / Edit pills + curved hold dock
             VStack(spacing: 14) {
                 HStack {
                     zonePill(title: "取消", active: controller.zone == .cancel, activeBg: Self.cancelColor, activeFg: .white)
                         .rotationEffect(.degrees(-10))
                         .offset(y: controller.zone == .cancel ? 4 : 10)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                            controller.cancelTarget = $0.insetBy(dx: -18, dy: -18)
+                        }
                     Spacer(minLength: 48)
-                    zonePill(title: "编辑", active: controller.zone == .edit, activeBg: Self.editColor, activeFg: Self.editInk)
+                    zonePill(title: "发送", active: controller.zone == .send, activeBg: Self.sendColor, activeFg: Self.sendInk)
                         .rotationEffect(.degrees(10))
-                        .offset(y: controller.zone == .edit ? 4 : 10)
+                        .offset(y: controller.zone == .send ? 4 : 10)
+                        .opacity(controller.canSend ? 1 : 0.42)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                            controller.sendTarget = $0.insetBy(dx: -18, dy: -18)
+                        }
                 }
                 .frame(maxWidth: 460)
                 .padding(.horizontal, 20)
@@ -434,7 +428,7 @@ private struct DictationBackdropView: View {
                 ZStack {
                     DictationArcShape()
                         .fill(
-                            controller.zone == .send
+                            controller.zone == .edit
                                 ? AnyShapeStyle(LinearGradient(
                                     colors: [Color(white: 0.83), Color(white: 0.72)],
                                     startPoint: .top,
@@ -444,7 +438,7 @@ private struct DictationBackdropView: View {
                         )
                     Image(systemName: "waveform")
                         .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(controller.zone == .send ? Color(white: 0.12).opacity(0.56) : Color.white.opacity(0.5))
+                        .foregroundStyle(controller.zone == .edit ? Color(white: 0.12).opacity(0.56) : Color.white.opacity(0.5))
                         .padding(.bottom, safeBottom * 0.45)
                         .offset(y: 6)
                 }
@@ -472,7 +466,7 @@ private struct DictationBackdropView: View {
                             .allowsHitTesting(false)
                     }
 
-                    TextEditor(text: $controller.editText)
+                    TextEditor(text: Binding(get: { controller.editText }, set: { controller.updateEditText($0) }))
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(Self.editInk)
                         .scrollContentBackground(.hidden)
@@ -486,6 +480,10 @@ private struct DictationBackdropView: View {
                 .background(Self.editColor, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .environment(\.colorScheme, .light)
                 .shadow(color: .black.opacity(0.34), radius: 22, y: 10)
+
+                if let error = controller.editError {
+                    Text(error).font(.callout).foregroundStyle(.white)
+                }
 
                 HStack(spacing: 12) {
                     Button {

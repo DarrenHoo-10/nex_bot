@@ -5,6 +5,7 @@ import NexClientKit
 /// Core tests the settings with a real request before it stores them. The API key is write-only: it is never shown or logged.
 struct RetrievalSection: View {
     let workspace: WorkspaceStore
+    var active = true
 
     @State private var view: RetrievalView?
     @State private var error = ""
@@ -19,7 +20,8 @@ struct RetrievalSection: View {
                 }
             }
         }
-        .task {
+        .task(id: active) {
+            guard active else { return }
             do {
                 let result = try await workspace.retrievalSettings()
                 if !Task.isCancelled { view = result; error = "" }

@@ -6,8 +6,7 @@ import NexClientKit
 /// DEBUG-only automation for the agent dialogs, driven by the file in `NEXBOT_DEBUG_UI_FILE` (consumed line by line).
 /// Open dialogs: `newagent`, `editagent`, `avatar`, `policy`, `memoryadd`, `memoryedit`, `closesheets`.
 /// Chat: `quote`, `mention`, `actions`, `share`, `previewfile <path>`, `previewstep`, `togglepin`, `welcome`.
-/// Direct Core calls: `createagent name|instructions`, `identity name|instructions`, `appearance companion bean plum`,
-/// `appearance portrait fox`, `policysave a,b,c`,
+/// Direct Core calls: `createagent name|instructions`, `identity name|instructions`, `appearance plush green`, `policysave a,b,c`,
 /// `memorysave title|content|scope`, `memorydelete`, `recall q`, `reflect q`, `expand q`, `forgetpreview q`, `forgetconfirm q`,
 /// `resume`, `archive`.
 @MainActor func runAgentDebugCommands(workspace: WorkspaceStore, ui: UIState, preferences: ContactPreferences) async {
@@ -56,9 +55,9 @@ import NexClientKit
                 case "identity": try await workspace.updateIdentity(botID: id, name: fields[0], instructions: fields.count > 1 ? fields[1] : "")
                 case "appearance":
                     let w = arg.split(separator: " ").map(String.init)
-                    if w.first == "companion", w.count == 3 { try await workspace.updateAppearance(botID: id, .companion(shape: w[1], color: w[2])) }
-                    else if w.first == "graphic", w.count == 2, AvatarCatalog.graphic(w[1]) != nil { try await workspace.updateAppearance(botID: id, .graphic(w[1])) }
-                    else if w.first == "portrait", w.count == 2 { try await workspace.updateAppearance(botID: id, .portrait(w[1])) }
+                    if w.first == "plush", w.count == 2, let avatar = PlushAvatar(rawValue: w[1]) {
+                        try await workspace.updateAppearance(botID: id, .plush(avatar))
+                    }
                 case "policysave": try await workspace.updatePolicy(botID: id, tools: arg.split(separator: ",").map(String.init))
                 case "memorysave":
                     try await workspace.saveMemory(botID: id, existing: workspace.state?.memories(botID: id).first { $0.title == fields[0] }, title: fields[0], content: fields[1], scope: fields.count > 2 ? fields[2] : "bot")

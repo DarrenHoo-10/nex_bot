@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { secretRefsIn } from "../../shared/secrets.ts";
+import { phoneReads } from "./phone.ts";
 
 // A bounded in-process adapter to @trycua/cua-driver (MIT). No external daemon,
 // user-installed helper or third-party plugin is required by the shipped app.
@@ -44,6 +45,7 @@ export const computerOperations: readonly string[] = [...computerReads, ...compu
 
 export function isDeviceRead(action: string, args: Record<string, unknown>) {
   return ["device.info", "device.list", "device.read"].includes(action)
+    || (action === "device.phone" && phoneReads.includes(String(args.operation)))
     || (action === "device.computer" && computerReads.includes(String(args.operation)));
 }
 

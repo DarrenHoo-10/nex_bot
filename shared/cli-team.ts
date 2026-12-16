@@ -4,6 +4,8 @@
 import type { CliContextUsage, CliEngine, CliPermissionMode, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
+import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
+import { parseNexKbArgs } from "./cli-kb-args.mjs";
 
 export type CliTeamRunStatus = "active" | "paused" | "finished" | "cancelled";
 export type CliTeamWorkerStatus = "starting" | "running" | "waiting" | "reported" | "stopped" | "failed";
@@ -442,7 +444,9 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (SHELL_META_RE.test(trimmed) || ESCAPED_QUOTE_RE.test(trimmed)) return null;
 
   const tokens: string[] = [];
+  const unquotedBackslash: boolean[] = [];
   let current = "";
+  let currentHasUnquotedBackslash = false;
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i]!;
@@ -458,15 +462,36 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
     if (/\s/.test(ch)) {
       if (current) {
         tokens.push(current);
+        unquotedBackslash.push(currentHasUnquotedBackslash);
         current = "";
+        currentHasUnquotedBackslash = false;
       }
       continue;
     }
+    if (ch === "\\") currentHasUnquotedBackslash = true;
     current += ch;
   }
   if (quote !== null) return null;
-  if (current) tokens.push(current);
+  if (current) {
+    tokens.push(current);
+    unquotedBackslash.push(currentHasUnquotedBackslash);
+  }
   if (tokens.length === 0) return null;
+
+  // Reject unquoted backslashes conservatively (POSIX shells interpret them as escapes that could
+  // hide a `--file` option outside `fileArgs`), permitting only unambiguous Windows paths already
+  // bound to `--file` / `--findings`.
+  const SAFE_WIN_PATH_RE = /^(?:[A-Za-z]:\\|\.\\|\.\.\\)[^\s]+$/;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!unquotedBackslash[i]) continue;
+    const tok = tokens[i]!;
+    const prev = i > 0 ? tokens[i - 1] : undefined;
+    const isFileFlagVal = (prev === "--file" || prev === "--findings") && SAFE_WIN_PATH_RE.test(tok) && !tok.includes("\\-");
+    const isEqFileFlagVal =
+      (tok.startsWith("--file=") && SAFE_WIN_PATH_RE.test(tok.slice("--file=".length)) && !tok.includes("\\-")) ||
+      (tok.startsWith("--findings=") && SAFE_WIN_PATH_RE.test(tok.slice("--findings=".length)) && !tok.includes("\\-"));
+    if (!isFileFlagVal && !isEqFileFlagVal) return null;
+  }
 
   const bin = tokens[0]!;
   if (!PURE_NEX_BIN_RE.test(bin)) return null;
@@ -490,6 +515,26 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       subcommand: parsedTodo.sub ? `todo ${parsedTodo.sub}` : "todo",
       tokens,
       fileArgs: parsedTodo.fileArgs,
+    };
+  }
+  if (sub === "memory") {
+    const parsedMemory = parseNexMemoryArgs(tokens.slice(2));
+    if (!parsedMemory.ok) return null;
+    return {
+      bin,
+      subcommand: parsedMemory.sub ? `memory ${parsedMemory.sub}` : "memory",
+      tokens,
+      fileArgs: parsedMemory.fileArgs,
+    };
+  }
+  if (sub === "kb") {
+    const parsedKb = parseNexKbArgs(tokens.slice(2));
+    if (!parsedKb.ok) return null;
+    return {
+      bin,
+      subcommand: parsedKb.sub ? `kb ${parsedKb.sub}` : "kb",
+      tokens,
+      fileArgs: parsedKb.fileArgs,
     };
   }
   if (sub !== "--help" && sub !== "-h" && !isCliTeamCommand(sub)) {

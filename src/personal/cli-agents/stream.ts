@@ -2,7 +2,7 @@
 // session subscriptions that survive reconnects, terminal streams, binary
 // frames and a keep-alive. Core pings at the protocol level too; this ping is
 // for the proxies in front of it and for noticing a dead link.
-import { parseServerMessage, WS_PING_MS, FRAME_PAYLOAD_MAX, type ClientMessage, type CliSessionKey, type ServerMessage } from "../../../shared/cli-agents";
+import { parseServerMessage, CLI_LIMITS, MAX_ITEMS_PER_MESSAGE, WS_PING_MS, FRAME_PAYLOAD_MAX, type ClientMessage, type CliSessionKey, type ServerMessage } from "../../../shared/cli-agents";
 import { decodeTermFrame, encodeTermFrame, splitPayload, TERM_INPUT, TERM_OUTPUT } from "../../../shared/cli-agent-frames";
 
 export const RECONNECT_MIN_MS = 1000;
@@ -66,6 +66,7 @@ export class CliStream {
   private listeners = new Set<(event: StreamEvent) => void>();
   private sessions = new Map<CliSessionKey, number>();
   private wantList = 0;
+  private pendingList?: Extract<ServerMessage, { type: "list" }>;
   /** term.open requests the page gave up on before Core answered */
   private abandoned = new Set<string>();
   private attempt = 0;
@@ -165,8 +166,10 @@ export class CliStream {
     const count = this.sessions.get(key) ?? 0;
     this.sessions.set(key, count + 1);
     if (count === 0) {
+      // A conversation page may span more records than the known-hash window.
+      known = known?.slice(-MAX_ITEMS_PER_MESSAGE);
       if (known) this.sessionKnown.set(key, known);
-      this.send({ type: "sub.session", key, known, sync: 2 });
+      this.send({ type: "sub.session", key, known, sync: 2, view: "conversation" });
     }
     let done = false;
     return () => {
@@ -226,6 +229,7 @@ export class CliStream {
   private setStatus(status: StreamStatus, code?: number): void {
     if (this.current === status && code === undefined) return;
     this.current = status;
+    this.pendingList = undefined;
     this.emit(code === undefined ? { type: "status", status } : { type: "status", status, code });
   }
 
@@ -249,7 +253,7 @@ export class CliStream {
       this.startPing();
       // what the page wants survives a drop: ask for all of it again
       if (this.wantList > 0) this.send({ type: "sub.list" });
-      for (const key of this.sessions.keys()) this.send({ type: "sub.session", key, known: this.sessionKnown.get(key), sync: 2 });
+      for (const key of this.sessions.keys()) this.send({ type: "sub.session", key, known: this.sessionKnown.get(key), sync: 2, view: "conversation" });
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket) return;
@@ -280,6 +284,24 @@ export class CliStream {
       try { parsed = JSON.parse(data); } catch { return; }
       const message = parseServerMessage(parsed);
       if (!message || message.type === "pong") return;
+      if (message.type === "list") {
+        this.pendingList = undefined;
+        if (message.continues) {
+          this.pendingList = { type: "list", devices: message.devices, sessions: message.sessions };
+          return;
+        }
+      } else if (message.type === "list.delta" && this.pendingList) {
+        const list = this.pendingList;
+        if (list.sessions.length + message.upserts.length > CLI_LIMITS.listSessions) {
+          this.pendingList = undefined;
+          return;
+        }
+        list.sessions.push(...message.upserts);
+        if (message.continues) return;
+        this.pendingList = undefined;
+        this.emit({ type: "message", message: list });
+        return;
+      }
       if (message.type === "term.opened" && this.abandoned.delete(message.req)) {
         this.closeTerm(message.sid);
         return;

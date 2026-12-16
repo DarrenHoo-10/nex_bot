@@ -10,9 +10,10 @@ import { remoteClipboardWriteAllowed, trustedMicrophoneAllowed } from "./app-per
 import { ClientDevice } from "./nex-client-device.mjs";
 import { installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
-import { localFileTarget } from "./nex-client-files.mjs";
+import { localFileTarget, localMediaResponse, localMediaTarget } from "./nex-client-files.mjs";
 import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
 import { createClientTray } from "./nex-client-tray.mjs";
+import { createClientFloat } from "./nex-client-float.mjs";
 import { activateExistingWindow } from "./single-instance.mjs";
 import { fetchModelCatalog } from "../shared/model-catalog.mjs";
 
@@ -29,6 +30,15 @@ let pendingSms, pendingBrowser, pendingChoice, choiceTimer;
 function clearChoice() {
   clearTimeout(choiceTimer);
   pendingChoice = undefined;
+}
+let floating, floatEpoch;
+const LOCAL_MEDIA_PREFIX = "/__nex-local-media/";
+const localMediaTokens = new Map();
+const floatOrigin = () => !quitting && saved && floatEpoch === loginEpoch ? origin : undefined;
+function resetFloat() {
+  floatEpoch = undefined;
+  floating?.close();
+  tray?.refresh();
 }
 let sensitiveClipboardTimer = null, sensitiveClipboardValue = "";
 function clearSensitiveClipboard() {
@@ -228,8 +238,9 @@ async function login(settings) {
   pendingSms = pendingBrowser = undefined;
   if (epoch !== loginEpoch) throw cancelled;
   await device?.start(saved);
-  tray?.refresh();
   if (epoch !== loginEpoch) throw cancelled;
+  floatEpoch = epoch;
+  tray?.refresh();
   await window.loadURL(origin + "/");
   void updater?.check(origin, { background: true });
 }
@@ -246,6 +257,7 @@ else {
   app.on("before-quit", (event) => {
     clearSensitiveClipboard();
     quitting = true;
+    resetFloat();
     tray?.destroy();
     tray = undefined;
     ensureProcessExits(installing ? 4000 : 5000);
@@ -285,16 +297,30 @@ else {
       saved = { ...saved, origin: targetOrigin }; repointed = true;
       writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
     }
+    const titleBarOverlay = { color: "#00000000", symbolColor: "#536174", height: 44 };
     window = new BrowserWindow({ width: 1240, height: 880, minWidth: 760, minHeight: 600, title: "NexBot", icon: path.join(root, "electron", "client", "nexbot-icon.png"), autoHideMenuBar: true,
-      ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay: { color: "#00000000", symbolColor: "#536174", height: 36 } } : {}),
+      ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay } : {}),
       webPreferences: { preload: path.join(root, "electron", "nex-client-preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false, partition: `nex-client-${randomBytes(12).toString("hex")}` } });
     if (process.platform === "win32") {
+      floating = createClientFloat({
+        owner: window, getOrigin: floatOrigin, changed: () => tray?.refresh(),
+        showMain: () => tray?.show() || activateExistingWindow([window]),
+        expired: () => window.webContents.send("nex:session-expired"),
+      });
+      window.once("closed", resetFloat);
+      ipcMain.handle("client:open-float", (event, key) => {
+        validate(event);
+        if (!floatOrigin() || event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
+        floating.open(key);
+      });
       // Shell-owned chrome also works with older Core UI and the offline login page.
       const chromeCss = readFileSync(path.join(root, "electron", "client", "window-chrome.css"), "utf8");
       window.webContents.on("dom-ready", () => { void window.webContents.insertCSS(chromeCss).catch(() => {}); });
       ipcMain.on("client:chrome-theme", (event, dark) => {
         try { validate(event); } catch { return; }
-        if (typeof dark === "boolean") window.setTitleBarOverlay({ color: "#00000000", symbolColor: dark ? "#dce5f1" : "#536174" });
+        if (typeof dark !== "boolean") return;
+        window.setTitleBarOverlay({ ...titleBarOverlay, symbolColor: dark ? "#dce5f1" : titleBarOverlay.symbolColor });
+        floating.theme(dark);
       });
     }
     const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(root, "dist-personal");
@@ -318,6 +344,10 @@ else {
         nativeImage,
         iconPath: path.join(root, "electron", "client", "nexbot-icon.png"),
         getWindow: () => window,
+        floatMenu: () => floating && floatOrigin() ? {
+          open: floating.isOpen(),
+          toggle: () => floating.isOpen() ? floating.close() : floating.open(),
+        } : undefined,
         onQuit: quitApp,
       });
     } catch {
@@ -345,12 +375,26 @@ else {
       powerMonitor.on("resume", () => checkBackground(true));
     }
     const bundledUi = path.join(resourceRoot, "client-ui");
-    installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin);
+    const handleLocalMedia = (req) => {
+      if ((req.method !== "GET" && req.method !== "HEAD") || !origin) return null;
+      let parsed;
+      try { parsed = new URL(req.url); } catch { return null; }
+      if (parsed.origin !== origin || !parsed.pathname.startsWith(LOCAL_MEDIA_PREFIX)) return null;
+      const entry = localMediaTokens.get(parsed.pathname.slice(LOCAL_MEDIA_PREFIX.length));
+      if (!entry) return new Response("Not found", { status: 404 });
+      return localMediaResponse(req, entry);
+    };
+    const installedLocalUi = installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin, handleLocalMedia);
+    if (!installedLocalUi) {
+      const protocolHandler = (req) => handleLocalMedia(req) ?? window.webContents.session.fetch(req, { bypassCustomProtocolHandlers: true });
+      window.webContents.session.protocol.handle("https", protocolHandler);
+      window.webContents.session.protocol.handle("http", protocolHandler);
+    }
     installClipboardImagePaste(window.webContents, clipboard, () => origin);
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-attach-webview", (event) => event.preventDefault());
     window.webContents.on("will-navigate", (event, url) => { if (url !== connectionPage && (!origin || new URL(url).origin !== origin)) event.preventDefault(); });
-    const permissionAllowed = (contents, permission, requesting, details) => !!saved && contents === window.webContents
+    const permissionAllowed = (contents, permission, requesting, details) => !!saved && (contents === window.webContents || Boolean(floating?.owns(contents)))
       && ((trustedMicrophoneAllowed(permission, contents.getURL(), origin, details)
           && trustedMicrophoneAllowed(permission, requesting, origin, details))
         || (remoteClipboardWriteAllowed(permission, contents.getURL(), origin, details)
@@ -395,10 +439,10 @@ else {
       if (epoch !== loginEpoch) throw new Error("登录已变化");
       return target.reconcile(String(id), Number(version));
     });
-    ipcMain.handle("client:device-stop", async (event) => { validate(event); await device?.stop({ revoke: true }); });
-    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resuming = false; void device?.stop(); });
+    ipcMain.handle("client:device-stop", async (event) => { validate(event); floating?.close(); await device?.stop({ revoke: true }); });
+    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resetFloat(); resuming = false; void device?.stop(); });
     ipcMain.handle("client:connect", async (event, settings) => {
-      validate(event, true); loginEpoch++; resuming = !!settings.resume;
+      validate(event, true); loginEpoch++; resetFloat(); resuming = !!settings.resume;
       if (settings.method !== "choice") clearChoice();
       try { return await login(settings); } catch (error) { resuming = false; if (!error.cancelled) connectionError = error.message; throw error; }
     });
@@ -437,6 +481,7 @@ else {
       validate(event);
       if (!saved || !loginSession || loginSession.coreId !== saved.coreId || !/^[A-Za-z0-9_-]{43}$/.test(loginSession.token)) throw new Error("Invalid login session");
       const epoch = ++loginEpoch;
+      resetFloat();
       const verified = await request(origin, "/api/session", { token: loginSession.token });
       if (epoch !== loginEpoch || !saved) throw cancelled;
       if (!verified.authenticated || verified.coreId !== saved.coreId || verified.sessionId !== loginSession.sessionId) throw new Error("登录已失效，请重新连接");
@@ -445,16 +490,17 @@ else {
       saved = { ...saved, account: undefined, token: loginSession.token, sessionId: verified.sessionId, expiresAt: verified.expiresAt };
       writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
       await device?.start(saved);
+      if (epoch === loginEpoch) { floatEpoch = epoch; tray?.refresh(); }
     });
     ipcMain.handle("client:forget-login", async (event) => {
       // Returning to the login screen (e.g. session expiry) stops the local executor without
       // revoking the device record on Core; explicit logout already calls client:device-stop.
-      validate(event); loginEpoch++; await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
+      validate(event); loginEpoch++; resetFloat(); localMediaTokens.clear(); await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
       saved = undefined; origin = undefined; tray?.refresh(); await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:disconnect", async (event) => {
       validate(event);
-      loginEpoch++; await device?.stop({ revoke: true });
+      loginEpoch++; resetFloat(); localMediaTokens.clear(); await device?.stop({ revoke: true });
       if (saved) await request(saved.origin, "/api/auth/logout", {}, saved.token).catch(() => {});
       saved = undefined; origin = undefined; tray?.refresh();
       if (existsSync(credentials)) unlinkSync(credentials);
@@ -475,8 +521,21 @@ else {
       shell.showItemInFolder(file.path);
       return { ok: true };
     });
-    ipcMain.handle("client:copy-sensitive", (event, value) => {
+    ipcMain.handle("client:local-media-url", async (event, value) => {
       validate(event);
+      if (!origin) return { ok: false, error: "请先连接服务" };
+      const file = await localMediaTarget(value);
+      if (file.error) return { ok: false, error: file.error };
+      const token = randomBytes(24).toString("base64url");
+      localMediaTokens.set(token, file);
+      while (localMediaTokens.size > 24) {
+        const oldest = localMediaTokens.keys().next().value;
+        if (oldest !== undefined) localMediaTokens.delete(oldest);
+      }
+      return { ok: true, url: `${origin}${LOCAL_MEDIA_PREFIX}${token}` };
+    });
+    ipcMain.handle("client:copy-sensitive", (event, value) => {
+      if (!floating?.accepts(event)) validate(event);
       if (typeof value !== "string" || value.length > 65_536) throw new Error("无效的复制内容");
       clipboard.writeText(value);
       sensitiveClipboardValue = value;
@@ -484,10 +543,21 @@ else {
       sensitiveClipboardTimer = setTimeout(() => { clearSensitiveClipboard(); }, 30_000);
       sensitiveClipboardTimer.unref?.();
     });
+    ipcMain.handle("client:copy-image", (event, payload) => {
+      if (!floating?.accepts(event)) validate(event);
+      const base64 = typeof payload?.base64 === "string" ? payload.base64 : "";
+      if (!base64 || base64.length > 28 * 1024 * 1024) throw new Error("图片无效或过大");
+      const bytes = Buffer.from(base64, "base64");
+      if (!bytes.length || bytes.length > 20 * 1024 * 1024) throw new Error("图片无效或过大");
+      const image = nativeImage.createFromBuffer(bytes);
+      if (image.isEmpty()) throw new Error("无法解析图片内容");
+      clipboard.writeImage(image);
+      return true;
+    });
     ipcMain.handle("client:content-protection", (event, on) => {
-      validate(event);
+      if (!floating?.accepts(event)) validate(event);
       if (typeof on !== "boolean") throw new Error("无效的保护状态");
-      window.setContentProtection(on);
+      BrowserWindow.fromWebContents(event.sender)?.setContentProtection(on);
     });
     ipcMain.handle("client:quit", (event) => { validate(event); setTimeout(() => quitApp(), 50); });
     const unsupportedUpdate = () => ({ status: "unsupported", current: app.isPackaged ? app.getVersion() : "开发版" });

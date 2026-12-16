@@ -31,6 +31,13 @@ private struct MessageSelectionRow: ViewModifier {
 }
 
 extension View {
+    func chatActionTrigger(_ id: String, active: Binding<String?>) -> some View {
+        let toggle = { active.wrappedValue = active.wrappedValue == id ? nil : id }
+        return contentShape(Rectangle())
+            .onTapGesture(perform: toggle)
+            .accessibilityAction(named: "切换消息操作") { toggle() }
+    }
+
     func chatSelectable(_ id: String, selection: Binding<Set<String>?>) -> some View {
         modifier(MessageSelectionRow(id: id, selection: selection))
     }

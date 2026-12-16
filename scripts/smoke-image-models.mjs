@@ -179,6 +179,8 @@ try {
   await click('[aria-label="关闭图片预览"]');
   await until(()=>evaluate("!document.querySelector('.image-lightbox') && !!document.querySelector('.message-image')"),"closing preserves image");
   await click('.message-image');
+  await until(()=>evaluate("!!document.querySelector('.image-lightbox-frame img')"),"image lightbox image");
+  await evaluate("(()=>{const img=document.querySelector('.image-lightbox-frame img');const r=img.getBoundingClientRect();img.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));})()");
   await click('.image-lightbox-delete');
   await until(()=>evaluate("!document.querySelector('.message-image')"),"image deleted from message",15000);
   cases.push("image-lightbox-close-preserves-image-and-trash-deletes");

@@ -16,6 +16,7 @@ import com.nexorai.nexbot.core.LoginTransaction
 import com.nexorai.nexbot.core.MessageFeed
 import com.nexorai.nexbot.core.MessageRow
 import com.nexorai.nexbot.core.SessionInfo
+import com.nexorai.nexbot.core.ResumedSession
 import com.nexorai.nexbot.core.StreamingText
 import com.nexorai.nexbot.core.SyncPolicy
 import com.nexorai.nexbot.core.SyncState
@@ -72,6 +73,7 @@ class Repository(
     private val backgroundGraceMs: Long = 60_000,
     /** Opens a URL in the system browser (never a WebView); false when nothing could open it. */
     private val openBrowser: (String) -> Boolean = { false },
+    private val onSessionEnd: () -> Unit = {},
 ) {
     enum class Phase { Starting, Login, Ready }
 
@@ -164,9 +166,10 @@ class Repository(
     /** Polls a browser login now instead of at its next interval. */
     private val browserWake = Channel<Unit>(Channel.CONFLATED)
 
-    fun start() {
+    fun start(background: Boolean = false) {
         if (started) return
         started = true
+        if (background) foreground = false
         scope.launch { bootstrap() }
     }
 
@@ -184,10 +187,21 @@ class Repository(
             return
         }
         val core = clientFactory(saved.origin).also { it.useToken(saved.token) }
-        val resumed = try {
-            core.resume(saved.token)
-        } catch (_: Exception) {
-            null
+        // The OS can start the accessibility service before the network is available.
+        // A background startup must not discard the saved login on a transient failure.
+        var retry = 1_000L
+        var resumed: ResumedSession? = null
+        while (clock() < saved.expiresAt) {
+            try {
+                resumed = core.resume(saved.token)
+                break
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (foreground || (failure is CoreException && failure.status in listOf(401, 403))) break
+                delay(retry)
+                retry = (retry * 2).coerceAtMost(15_000)
+            }
         }
         if (resumed == null || !resumed.authenticated || resumed.coreId != saved.publicCoreId) {
             expire(saved, null)
@@ -484,24 +498,26 @@ class Repository(
         }
     }
 
+    suspend fun phoneTicket(sessionId: String): kotlinx.serialization.json.JsonObject {
+        val current = _state.value
+        check(current.phase == Phase.Ready && current.connection?.sessionId == sessionId)
+        return requireNotNull(client).phoneTicket()
+    }
+
     fun logout() {
-        scope.launch {
-            runCatching { client?.logout() }
-            stopLive()
-            withContext(Dispatchers.IO) { store.clear() }
-            client = null
-            loadedSync = null
-            localHistory.clear()
-            cursor = null
-            selectedSeq = 0
-            _state.value = UiState(phase = Phase.Login)
-        }
+        // Drop local authority immediately. The old client's network request must
+        // never clear a new login if it finishes late.
+        val previous = client
+        expire(null, null)
+        if (previous != null) scope.launch { runCatching { previous.logout() } }
     }
 
     private suspend fun enterReady() {
         _state.update { it.copy(connected = false, error = null) }
-        reload(forceSnapshot = true)
-        startStream()
+        if (foreground) {
+            reload(forceSnapshot = true)
+            startStream()
+        }
         startPolling()
         pendingBotId?.let { botId ->
             pendingBotId = null
@@ -521,8 +537,9 @@ class Repository(
         localHistory.clear()
         cursor = null
         selectedSeq = 0
-        store.clear()
         _state.value = UiState(phase = Phase.Login, connection = connection, notice = message)
+        synchronized(store) { store.clear() }
+        onSessionEnd()
         stopLive()
     }
 
@@ -982,10 +999,12 @@ class Repository(
         val connection = _state.value.connection ?: return
         if (refreshInFlight || connection.expiresAt <= refreshCeiling) return
         if (!SyncPolicy.shouldRefresh(clock(), connection.expiresAt)) return
+        val refreshing = client ?: return
         refreshInFlight = true
         scope.launch {
             try {
-                val session = client?.refresh() ?: return@launch
+                val session = refreshing.refresh()
+                if (client !== refreshing) return@launch
                 if (SyncPolicy.shouldRefresh(clock(), session.expiresAt)) {
                     refreshCeiling = session.expiresAt
                 } else {
@@ -997,14 +1016,19 @@ class Repository(
                     sessionId = session.sessionId,
                     expiresAt = session.expiresAt,
                 )
-                withContext(Dispatchers.IO) { store.save(updated) }
-                _state.update { it.copy(connection = updated) }
+                withContext(Dispatchers.IO) {
+                    synchronized(store) {
+                        val state = _state.value
+                        if (state.phase == Phase.Ready && state.connection == connection) store.save(updated)
+                    }
+                }
+                if (client === refreshing) _state.update { it.copy(connection = updated) }
             } catch (failure: CoreException) {
-                if (failure.status == 401) expire(connection, "登录已过期，请重新登录")
+                if (client === refreshing && failure.status == 401) expire(connection, "登录已过期，请重新登录")
             } catch (_: Exception) {
                 // Keep the existing session; the stream will report a real loss.
             } finally {
-                refreshInFlight = false
+                if (client === refreshing) refreshInFlight = false
             }
         }
     }

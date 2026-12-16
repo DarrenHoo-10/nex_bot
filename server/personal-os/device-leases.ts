@@ -10,7 +10,8 @@ export const resourceNames: Record<string, string> = { screen: "屏幕" };
  * calls keep the per-device queue. A new exclusive resource is one more mapping here, not a schema change.
  */
 export function leaseResources(action: string, args: Record<string, unknown>): string[] {
-  if (action === "device.computer" && !computerReads.includes(String(args.operation))) return ["screen"];
+  // A phone snapshot belongs to the same task as the next action, never to a competing chat.
+  if (action === "device.phone" || (action === "device.computer" && !computerReads.includes(String(args.operation)))) return ["screen"];
   return [];
 }
 

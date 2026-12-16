@@ -29,26 +29,50 @@ final class UIState {
     var railOpen = UserDefaults.standard.string(forKey: UIState.railKey) != "0" {
         didSet { UserDefaults.standard.set(railOpen ? "1" : "0", forKey: UIState.railKey) }
     }
+    /// The far-left 3-tab navigation rail (`Bot` / `Agent` / `我的`) is open; persisted under `nexbot.navRail` ("0" = closed).
+    static let navRailKey = "nexbot.navRail"
+    var navRailOpen = UserDefaults.standard.string(forKey: UIState.navRailKey) != "0" {
+        didSet { UserDefaults.standard.set(navRailOpen ? "1" : "0", forKey: UIState.navRailKey) }
+    }
     var accountMenuOpen = false
     /// The sidebar search text; non-empty replaces the contact list with message hits.
     var contactSearch = ""
-    /// 待办 and Agent 会话 take the place of the conversation; only one of them at a time.
-    var todosVisible = false { didSet { if todosVisible { agentsVisible = false } } }
-    var agentsVisible = false { didSet { if agentsVisible { todosVisible = false } } }
+    /// Top-level three-tab navigation (`Bot`, `Agent`, `我的`) in the far-left rail.
+    enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
+    /// One main pane at a time; switching back to NexBot restores the selected conversation.
+    enum Page { case conversation, todos, library, agents, me }
+    var page = Page.conversation
+    var agentsVisible: Bool { page == .agents }
+    var rootTab: RootTab {
+        switch page {
+        case .agents: .agent
+        case .me: .me
+        case .conversation, .todos, .library: .bot
+        }
+    }
+    func selectTab(_ tab: RootTab) {
+        accountMenuOpen = false
+        switch tab {
+        case .bot:
+            if page == .agents || page == .me || page == .library { page = .conversation }
+        case .agent:
+            page = .agents
+        case .me:
+            page = .me
+        }
+    }
+    func toggleMode() { page = agentsVisible ? .conversation : .agents }
     var agentTimeline = false
     /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentComposing: AgentNewTarget?
-    /// Width of the left sidebar in NexAgent mode, persisted under `nexagent.railWidth`.
-    static let agentRailWidthKey = "nexagent.railWidth"
-    var agentRailWidth: CGFloat = {
-        let saved = UserDefaults.standard.double(forKey: UIState.agentRailWidthKey)
-        return saved >= 220 && saved <= 520 ? CGFloat(saved) : 272
+    /// Both modes reuse the saved NexAgent width. Window constraints only affect the rendered width.
+    static let railWidthKey = "nexagent.railWidth"
+    static let railWidths: ClosedRange<CGFloat> = 220...520
+    var railWidth: CGFloat = {
+        let saved = CGFloat(UserDefaults.standard.double(forKey: UIState.railWidthKey))
+        return UIState.railWidths.contains(saved) ? saved : 252
     }() {
-        didSet {
-            let clamped = min(520, max(220, agentRailWidth))
-            if clamped != agentRailWidth { agentRailWidth = clamped; return }
-            UserDefaults.standard.set(Double(clamped), forKey: UIState.agentRailWidthKey)
-        }
+        didSet { UserDefaults.standard.set(Double(railWidth), forKey: UIState.railWidthKey) }
     }
     /// The open composer popover (＋ menu, permission or model); DEBUG commands set it for screenshots.
     var composerMenu: ComposerMenuKind?

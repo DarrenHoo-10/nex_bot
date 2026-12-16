@@ -209,6 +209,51 @@ describe("answering", () => {
     expect(device.ops("answer")).toHaveLength(1);
   });
 
+  it.each(["send", "answer"])("lets a terminal choice unblock Codex while keeping both operations exclusive until settled (%s first)", async first => {
+    const { f, device } = await ready();
+    const hub = f.app.cliHub, ref = "codex:s2", key = `${device.id}:${ref}`;
+    device.sessions([wire("s2", { engine: "codex", liveIn: "nexbot", terminal: "t2" })]);
+    await until(() => hub.session(key), "Codex session");
+    device.onOp = () => undefined;
+    const send = () => hub.op("owner", device.id, key, "send", { ref, text: "hello" });
+    const pending = send();
+    const sending = await until(() => device.ops("send")[0], "input waiting for startup");
+    device.send({ ...question("menu"), ref, tool: "TerminalPrompt" });
+    device.send({ ...question("unrelated"), ref });
+    await until(() => hub.requests(key).length === 2, "both questions");
+    await expect(hub.answer("owner", "unrelated", "deny")).rejects.toMatchObject({ code: "busy" });
+    const choice = hub.answer("owner", "menu", "allow", { "Which color?": "blue" });
+    const answering = await until(() => device.ops("answer")[0], "terminal answer");
+    expect(answering.args.id).toBe("menu");
+    const finishSend = async () => {
+      device.send({ type: "cli.reply", opId: sending.opId, ok: true, result: { turn: 1, started: true } });
+      await pending;
+    };
+    const finishAnswer = async () => {
+      device.send({ type: "cli.reply", opId: answering.opId, ok: true, result: { outcome: "ok" } });
+      await choice;
+    };
+    await (first === "send" ? finishSend() : finishAnswer());
+    expect(hub.busy(key)).toBe(true);
+    await expect(send()).rejects.toMatchObject({ code: "busy" });
+    await (first === "send" ? finishAnswer() : finishSend());
+    expect(hub.busy(key)).toBe(false);
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("retires a terminal choice if the screen changes while the answer is claimed", async () => {
+    const { f, device, key, heard } = await ready();
+    device.send({ ...question("menu"), tool: "TerminalPrompt" });
+    await until(() => f.app.cliHub.requests(key).length === 1, "stored");
+    device.onOp = () => {
+      device.send({ type: "cli.request.resolved", id: "menu", by: "terminal" });
+      return { ok: false, error: { code: "not_found", message: "request is closed" } };
+    };
+    await expect(f.app.cliHub.answer("owner", "menu", "deny")).rejects.toMatchObject({ code: "not_found" });
+    expect(f.app.cliHub.requests(key)).toHaveLength(0);
+    expect(heard).toContainEqual({ type: "request.resolved", key, id: "menu", by: "terminal" });
+  });
+
   it("denies a permission with an optional message", async () => {
     const { f, device, key } = await ready();
     device.send(permission("r1"));

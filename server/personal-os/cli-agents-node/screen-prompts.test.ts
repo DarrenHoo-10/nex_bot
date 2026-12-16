@@ -57,6 +57,21 @@ const CODEX = [
   "  Press enter to confirm or esc to cancel",
 ].join("\n");
 
+const HOOK_CHOICES = ["Review hooks", "Trust all and continue", "Continue without trusting (hooks won't run)"];
+const HOOK_WARNING = "Hooks can run outside the sandbox after you trust them.";
+function codexHooks(cursor = 0) {
+  return [
+    "  Hooks need review",
+    "  5 hooks are new or changed.",
+    `  ${HOOK_WARNING}`,
+    "", "",
+    ...HOOK_CHOICES.map((label, i) => `${cursor === i ? "›" : " "} ${i + 1}. ${label}`),
+    "",
+    "  enter confirm · esc skip",
+    "",
+  ].join("\n");
+}
+
 // the same dialog with the question right above the options
 const CODEX_QUESTION_LAST = [
   "  $ git init probe2",
@@ -145,6 +160,33 @@ describe("parsePromptScreen", () => {
     expect(parsedUnnumbered).not.toBeNull();
     expect(parsedUnnumbered.allow).toMatchObject({ keys: ["down", "enter"], label: "Yes, I accept" });
     expect(parsedUnnumbered.deny).toMatchObject({ keys: ["enter"], label: "No, exit" });
+  });
+
+  it("keeps the Codex hooks warning and choices separate from directory trust and tool approval", () => {
+    const prompt = parsePromptScreen("Previous user question?\n" + codexHooks() + "\n".repeat(60))!;
+    expect(prompt.mode).toBe("choice");
+    expect(prompt.trust).toBeUndefined();
+    expect(prompt.allow).toBeUndefined();
+    expect(prompt.always).toBeUndefined();
+    expect(prompt.deny?.label).toBe(HOOK_CHOICES[2]);
+    expect(promptQuestionCard(prompt, "codex")).toEqual({
+      tool: TERMINAL_PROMPT_TOOL,
+      summary: "Hooks need review",
+      questions: [{
+        header: "Codex", question: `Hooks need review\n5 hooks are new or changed.\n${HOOK_WARNING}`,
+        options: HOOK_CHOICES.map((label) => ({ label })), multiSelect: false, allowOther: false,
+      }],
+    });
+    const wrapped = codexHooks(2).replace("trusting (hooks", "trusting\n     (hooks").replaceAll("\n", "\r\n");
+    expect(parsePromptScreen(wrapped)?.fingerprint).toBe(prompt.fingerprint);
+  });
+
+  it("ignores incomplete hook menus and earlier menus above a live composer", () => {
+    for (const frame of [
+      codexHooks(-1), codexHooks().replace("  2.", "› 2."), codexHooks().replace(HOOK_WARNING, ""),
+      codexHooks().replace("enter confirm · esc skip", ""), codexHooks().replace(/  3\..*\n/, ""),
+      codexHooks() + "› Ask Codex to do anything\n  ? for shortcuts",
+    ]) expect(parsePromptScreen(frame)).toBeNull();
   });
 
   it("ignores screens that are no approval dialog", () => {
@@ -331,6 +373,45 @@ describe("ScreenPrompts", () => {
     await prompts.scan();
     expect(reads).toBe(0);
     expect(prompts.openCount).toBe(0);
+  });
+
+  const codex: ScreenTerminal = { ref: "codex:01a24e52-9c92-77b1-8231-310183ef07a8", engine: "codex", address: "t-2", instance: "original" };
+
+  it.each([
+    [0, 0, ["enter"]], [0, 1, ["down", "enter"]], [0, 2, ["down", "down", "enter"]], [2, 0, ["up", "up", "enter"]],
+  ] as const)("answers the explicit hooks choice using the current cursor (%i to %i)", async (cursor, target, keys) => {
+    const r = rig();
+    r.state.terminals = [codex];
+    r.state.screen = codexHooks();
+    await r.prompts.scan();
+    await r.prompts.scan();
+    expect(r.requests()).toHaveLength(1);
+    const card = r.requests()[0]!;
+    expect(card).toMatchObject({ kind: "question", tool: TERMINAL_PROMPT_TOOL, ref: codex.ref });
+    const question = card.questions![0]!.question;
+    const answer = { id: card.id, decision: "allow" as const };
+    await expect(r.prompts.answer(answer)).rejects.toMatchObject({ code: "invalid" });
+    await expect(r.prompts.answer({ ...answer, answers: { [question]: "Yes" } })).rejects.toMatchObject({ code: "invalid" });
+    await expect(r.prompts.answer({ ...answer, answers: { Other: HOOK_CHOICES[1]! } })).rejects.toMatchObject({ code: "invalid" });
+    expect(r.pressed).toEqual([]);
+    r.state.screen = codexHooks(cursor);
+    await r.prompts.answer({ ...answer, answers: { [question]: HOOK_CHOICES[target]! } });
+    expect(r.pressed).toEqual(keys);
+  });
+
+  it.each(["changed count", "restarted", "late", "replaced"])("rejects a stale hooks choice before pressing any keys (%s)", async cause => {
+    const r = rig();
+    r.state.terminals = [codex];
+    r.state.screen = codexHooks();
+    await r.prompts.scan();
+    const card = r.requests()[0]!;
+    if (cause === "changed count") r.state.screen = codexHooks().replace("5 hooks", "6 hooks");
+    if (cause === "restarted") r.state.terminals = [{ ...codex, instance: "other" }];
+    if (cause === "replaced") r.state.terminals = [{ ...codex, address: "t-3" }];
+    if (cause === "late") r.state.now = card.expiresAt;
+    await expect(r.prompts.answer({ id: card.id, decision: "allow", answers: { [card.questions![0]!.question]: HOOK_CHOICES[1]! } })).rejects.toMatchObject({ code: "not_found" });
+    expect(r.pressed).toEqual([]);
+    expect(r.prompts.openCount).toBe(0);
   });
 
   it("turns a Codex directory trust dialog into a question card with all options and navigates via cursor + Enter", async () => {

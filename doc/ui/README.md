@@ -9,12 +9,10 @@
 
 ## 通透环境风格（2026-10-24，开发预览）
 
-头像采用 [已选方案](avatar-concepts/README.md)：十二款新头像已统一加入开发版“角色”，不显示性别分组、编号或名称，并支持状态动效。“经典图库”入口已移除；原有二十款动态角色、经典头像资源、默认分配及当前已选形象全部保留。A/B/C 与 F-A 至 M-C 试稿未采用；尚未部署或发布。
+当前助手头像采用[绒毛系列](../../docs/design/nexbot-plush.html)。下方旧版截图保留为历史记录。
 
 用户选定浅蓝、银白环境光与磨砂面板的方向。联系人、聊天、助手详情、菜单及设置沿用现有功能和信息结构。
 `src/personal/atmosphere.css` 集中定义浅色 / 深色材质、细边框、头像与输入框层次；不改第三方原始令牌。
-现有代码仍是此前的磨砂树脂头像实现，已不再是后续头像设计方向。
-保留 20 个形状 / 颜色搭配与全部状态表情、动效；已保存的经典头像继续正常显示。
 桌面使用内收圆角外框，1040px 及以下恢复铺满窗口；浮动侧栏使用足够不透明的背景。
 正文和输入框仍保持最多 800px 的阅读宽度，保留减少动态效果的偏好，并支持减少透明效果。
 
@@ -66,9 +64,7 @@ node scripts/smoke-personal-workspace.mjs
 | 右侧助手设置 | [inspector-settings-light.png](inspector-settings-light.png) | 助手详情 → 设置；区别于全局设置 |
 | 身份信息原位编辑 | [inspector-identity-edit-light.png](inspector-identity-edit-light.png) | 点击“关于”下方内容，在原位置输入并保存或取消 |
 | 账号菜单 | [account-menu-light.png](account-menu-light.png) | 左下头像或账号；设置、主题切换与退出 |
-| 助手形象选择 | [avatar-picker.png](avatar-picker.png) | 点击右侧助手头像；形状、颜色和状态预览 |
-| 角色选择（开发版） | [桌面](graphic-avatar-picker.png)、[窄屏](graphic-avatar-picker-mobile.png) | 十二款新角色与原有角色统一展示，无名称、编号和性别分组；经典图库入口移除，见 [隔离验收](../../docs/verification/graphic-avatars.md) |
-| 经典头像图库 | [avatar-collection.png](avatar-collection.png) | 1200 × 1160；20 张经典头像的独立总览，并非产品页面 |
+| 助手形象选择 | [桌面](../../docs/design/nexbot-plush.jpg)、[手机](../../docs/design/nexbot-plush-mobile.png) | 六款绒毛头像与八种状态的设计稿 |
 | MCP 连接器 | [connectors-light.png](connectors-light.png) | 账号菜单 → 设置 → 连接器；工具与 Agent 授权 |
 | 添加连接器 | [connector-add-light.png](connector-add-light.png) | 连接器 → 添加连接器 |
 | 连接器工具授权 | [connector-grant-light.png](connector-grant-light.png) | 连接器详情 → Agent 授权编辑 |
@@ -111,7 +107,7 @@ node scripts/smoke-personal-workspace.mjs
 - 全局设置以 `src/personal/panels.tsx`、`src/personal/auth.tsx` 和 `src/personal/settings.css` 为准；入口在 `src/personal/components/ContactSidebar.tsx`。
 - 聊天和右侧详情在 `src/personal/AgentDesktop.tsx`；公共布局在 `workspace.css`、`identity.css`；连接器在 `ConnectorsPage.tsx`。
 - 连接器和设备已收进设置分类，账号菜单不再提供单独入口；聊天区的管理快捷入口会定位到相应设置分类。设备页使用账号登录记录；其他设备按最近 90 秒内的登录心跳显示在线状态。
-- 蓝色应用图标使用 `src/personal/assets/nexbot-mark.svg`；角色头像可选多种颜色，截图中的青色或紫色角色不是应用强调色。
+- 蓝色应用图标使用 `src/personal/assets/nexbot-mark.svg`。内置助手头像使用 `public/companions/plush/` 中的图层。
 - 头像选择器的状态按钮用于预览。聊天中的思考、执行、待确认和完成表情由真实任务状态驱动；左侧联系人在思考、执行工具时也播放对应动画，空闲及等待确认时静止；静态截图不能证明动效，应结合演示验收脚本。
 - 拉取 `main` 后，以本目录截图和源码为准。默认薄客户端仍加载服务端页面，拉取源码本身不会更新正式站点；本机 Windows 使用可选的本地 UI 包。Mac 对照可运行下面的独立验收脚本，正式客户端构建与发布另行处理。
 - Mac 端沿用同一 Web UI；原生标题栏、字体渲染、系统权限和桌面连接页需在 macOS 单独验收。不要据此复制 Windows 系统装饰。

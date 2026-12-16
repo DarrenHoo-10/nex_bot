@@ -59,6 +59,7 @@ export class AssistantMemory {
   health?: MemoryHealth;
   /** Workspace-wide upkeep that is not one assistant's, run from the pump while memory is on and nothing runs: the NexAgent decisions (nexagent-memory.ts). */
   external?: () => Promise<unknown>;
+  composeLibrary?: (settings: Row, signal: AbortSignal) => Promise<void>;
   constructor(readonly store: CoreStore, readonly changed: () => void = () => {}) {
     store.run("UPDATE assistant_usage SET status='unknown',finished_at=? WHERE status='running'", now());
     // Recalled: topics, and the facts no topic covers (a fact is covered while it is evidence of an active topic).
@@ -79,17 +80,55 @@ export class AssistantMemory {
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=?", botId, this.store.workspace, this.store.owner)) throw new Error('助手不存在');
     const settings = this.store.get('SELECT * FROM assistant_memory_settings WHERE bot_id=?', botId) ?? { bot_id: botId, enabled: 0, daily_budget: 100000, version: 0, cursor_seq: 0, cursor_offset: 0, updated_at: 0, last_success: null, last_error: null, next_attempt: 0, consolidated_at: 0, profile_at: 0 };
     const global = this.globalSettings();
-    return { ...settings, model: global.model, fallbackModel: global.fallbackModel };
+    return { ...settings, model: global.model, modelConnectionId: global.modelConnectionId,
+      fallbackModel: global.fallbackModel, fallbackConnectionId: global.fallbackConnectionId };
   }
   enabled(botId: string) {
     const policy = this.store.get('SELECT * FROM bot_policies WHERE bot_id=?', botId);
     return !!this.globalSettings().enabled && !!this.settings(botId).enabled && !!policy && this.store.get('SELECT status FROM bots WHERE id=?',botId)?.status==='active' && policyTools(policy).includes('memory.search');
   }
-  globalSettings() { return this.store.get('SELECT enabled,model,fallback_model fallbackModel,version FROM workspace_memory_settings WHERE id=1')!; }
-  /** The backup model of memory and tidy-up calls, on the default connection like the memory model; undefined when none is set. */
-  fallback(): FallbackModel | undefined {
-    const model = String(this.globalSettings().fallbackModel ?? '').trim();
-    return model ? { connectionId: this.store.defaultConnection()?.id as string | undefined, model } : undefined;
+  globalSettings() {
+    return this.store.get(`SELECT enabled,model,model_connection_id modelConnectionId,
+      fallback_model fallbackModel,fallback_connection_id fallbackConnectionId,version FROM workspace_memory_settings WHERE id=1`)!;
+  }
+  private available(connectionId: string, model: string) {
+    const row = this.store.connection(connectionId);
+    return !!row?.enabled && row.status === 'active' && !!row.credential_ref &&
+      this.store.modelVisibility(connectionId).models?.includes(model) !== false;
+  }
+  /** Never resolve an unavailable pinned model against a different provider with the same model ID. */
+  selected(settings: Row, backup = false): Required<FallbackModel> | undefined {
+    const model = String((backup ? settings.fallbackModel : settings.model) ?? '').trim();
+    if (!model) return;
+    const id = backup ? settings.fallbackConnectionId : settings.modelConnectionId;
+    const connectionId = String(id ?? this.store.defaultConnection()?.id ?? '');
+    if (this.available(connectionId, model)) return { connectionId, model };
+  }
+  fallback(settings = this.globalSettings()) {
+    return this.selected(settings, true);
+  }
+  private memoryModels(settings: Row) {
+    const fallback = this.fallback(settings);
+    const provider = settings.model ? undefined : this.store.defaultConnection();
+    const primary = settings.model ? this.selected(settings) : provider?.default_model && provider.enabled
+      ? { connectionId: String(provider.id), model: String(provider.default_model) } : undefined;
+    if (primary) return { ...primary, fallback };
+    if (fallback) return { ...fallback, fallback: undefined };
+    throw new Error('记忆模型不可用，请在模型设置中重新选择');
+  }
+  private saveSelection(data: Record<string, unknown>, old: Row, backup: boolean) {
+    const key = backup ? 'fallbackModel' : 'model';
+    const idKey = backup ? 'fallbackConnectionId' : 'modelConnectionId';
+    const label = backup ? '备用模型' : '记忆模型';
+    const value = data[key] === undefined ? old[key] : data[key];
+    if (typeof value !== 'string' || value.trim().length > 200) throw new Error(label + ' ID 无效');
+    const model = value.trim();
+    if (!model) return { model, connectionId: null };
+    // Older clients resend the model when toggling memory. Preserve the exact binding on such a round trip.
+    if (data[idKey] === undefined && model === old[key]) return { model, connectionId: old[idKey] ?? null };
+    const id = data[idKey] === undefined ? this.store.defaultConnection()?.id : data[idKey];
+    if (typeof id !== 'string' || !id || !this.available(id, model)) throw new Error(label + '或供应商不可用，请重新选择');
+    return { model, connectionId: id };
   }
   summary() {
     const totals = this.store.get("SELECT COALESCE(SUM(COALESCE(u.input_tokens,0)+COALESCE(u.output_tokens,0)),0) tokens,COALESCE(SUM(CASE WHEN u.input_tokens IS NULL OR u.output_tokens IS NULL THEN 1 ELSE 0 END),0) unknown FROM assistant_usage u JOIN bots b ON b.id=u.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND u.purpose NOT IN ('compact','maintain','cli-session-summary')", this.store.workspace, this.store.owner)!;
@@ -99,13 +138,13 @@ export class AssistantMemory {
     const old = this.globalSettings();
     if (Number(data.version)!==Number(old.version)) throw new Error('记忆设置已变化，请刷新');
     if (typeof data.enabled!=='boolean') throw new Error('记忆开关无效');
-    const model = data.model===undefined ? String(old.model) : data.model;
-    if (typeof model!=='string' || model.trim().length>200) throw new Error('记忆模型 ID 无效');
-    const fallbackModel = data.fallbackModel===undefined ? String(old.fallbackModel ?? '') : data.fallbackModel;
-    if (typeof fallbackModel!=='string' || fallbackModel.trim().length>200) throw new Error('备用模型 ID 无效');
+    const primary = this.saveSelection(data, old, false);
+    const fallback = this.saveSelection(data, old, true);
     this.pause();
     this.store.transaction(() => {
-      this.store.run('UPDATE workspace_memory_settings SET enabled=?,model=?,fallback_model=?,version=version+1 WHERE id=1', data.enabled ? 1 : 0,model.trim(),fallbackModel.trim());
+      this.store.run(`UPDATE workspace_memory_settings SET enabled=?,model=?,model_connection_id=?,
+        fallback_model=?,fallback_connection_id=?,version=version+1 WHERE id=1`,
+        data.enabled ? 1 : 0, primary.model, primary.connectionId, fallback.model, fallback.connectionId);
       for (const bot of this.store.all('SELECT id FROM bots WHERE workspace_id=? AND owner_user_id=?',this.store.workspace,this.store.owner)) {
         const settings = this.settings(String(bot.id));
         const starting = !settings.version || (!old.enabled && data.enabled);
@@ -129,7 +168,7 @@ export class AssistantMemory {
     if (model.length > 200) throw new Error('模型 ID 过长');
     if (data.enabled) this.store.modelConfig(botId);
     this.store.transaction(() => {
-      this.saveGlobal({ enabled: data.enabled, model, fallbackModel: data.fallbackModel, version: this.globalSettings().version });
+      this.saveGlobal({ ...data, model, version: this.globalSettings().version });
       this.store.run('UPDATE assistant_memory_settings SET model=?,daily_budget=? WHERE bot_id=?',model,budget,botId);
     });
     this.changed(); return this.settings(botId);
@@ -237,11 +276,16 @@ export class AssistantMemory {
   }
   start() { if (!this.timer) this.timer = setInterval(() => { void this.flush(); }, 5000); }
   flush() {
-    // Memory health (memory-health.ts) is checked from the pump; it is a notice to the owner, never a failure of the pump.
+    if (this.closing) return this.pending ?? Promise.resolve();
+    const before = this.store.totalChanges;
+    // A newly raised health alert can create a todo even when the memory pump has no work.
     try { this.health?.check(); } catch { /* checked again on a later tick */ }
     void this.health?.watch().catch(() => {});
     if (this.pending) return this.pending;
-    this.pending = this.pump().catch(() => {}).finally(() => { this.pending = undefined; if (!this.closing) this.changed(); });
+    this.pending = this.pump().catch(() => {}).finally(() => {
+      this.pending = undefined;
+      if (!this.closing && this.store.totalChanges !== before) this.changed();
+    });
     return this.pending;
   }
   async pump() {
@@ -256,7 +300,12 @@ export class AssistantMemory {
       const botId = String(settings.bot_id);
       if (!this.enabled(botId)) continue;
       this.controller = new AbortController(); this.activeBot = botId;
-      try { await this.process(settings, this.controller.signal); }
+      try {
+        const signal = this.controller.signal;
+        await this.process(settings, signal);
+        // A failed reading edition must not roll back the extraction checkpoint or trigger extraction backoff.
+        if (!signal.aborted && !this.closing) await this.composeLibrary?.(settings, signal).catch(() => {});
+      }
       catch (error) { this.store.run('UPDATE assistant_memory_settings SET last_error=?,next_attempt=? WHERE bot_id=? AND version=?', this.controller.signal.aborted ? null : error instanceof Error ? error.message : '记忆整理失败', now()+60000, botId, settings.version); }
       finally { this.controller = undefined; this.activeBot = undefined; }
       break; // One bank per tick; round-robin by last_success.
@@ -269,6 +318,7 @@ export class AssistantMemory {
     // Native group tasks cannot write personal knowledge. Their transcripts stay within the group.
     if (job.group_id || this.store.get("SELECT id FROM bots WHERE id=? AND status='deleted'",job.bot_id)) {
       this.store.run('UPDATE message_deletion_jobs SET completed_at=? WHERE id=?',now(),job.id);
+      vectorCache(this.store).invalidate();
       return;
     }
     // The turn can still produce a memory.write receipt after its chat bubble has disappeared.
@@ -290,6 +340,7 @@ export class AssistantMemory {
       if (!memory) {
         if (job.bot_id && await this.reviewDeletionSources?.(job, controller.signal)) return;
         this.store.run('UPDATE message_deletion_jobs SET completed_at=? WHERE id=?', now(), job.id);
+        vectorCache(this.store).invalidate();
         return;
       }
       if (!this.enabled(botId)) {
@@ -343,7 +394,7 @@ export class AssistantMemory {
   async call(settings: Row, purpose: string, instruction: string, content: unknown, signal: AbortSignal) {
     this.check(settings, signal);
     const controller=new AbortController();
-    const job=assistantCompletion(this.store, { botId: String(settings.bot_id), purpose, connectionId: this.store.defaultConnection()?.id as string | undefined, model: String(settings.model) || this.store.modelConfig().model, fallback: this.fallback(), dailyBudget: Number(settings.daily_budget), instruction: rules + '\n' + instruction, content: JSON.stringify(content), signal:AbortSignal.any([signal,controller.signal]) });
+    const job=assistantCompletion(this.store, { botId: String(settings.bot_id), purpose, ...this.memoryModels(settings), dailyBudget: Number(settings.daily_budget), instruction: rules + '\n' + instruction, content: JSON.stringify(content), signal:AbortSignal.any([signal,controller.signal]) });
     this.requests.set(controller,{botId:String(settings.bot_id),job});
     let result:string;try{result=await job;}finally{this.requests.delete(controller);}
     if(controller.signal.aborted)throw new Error('记忆请求已取消');
@@ -351,7 +402,9 @@ export class AssistantMemory {
   }
   /** Tokens of input one background model call may carry: a quarter of the model's window, at most 12,000. */
   window(settings: Row): number {
-    return Math.min(12000, Math.floor(this.store.modelLimitSettings({ ...this.store.modelConfig(String(settings.bot_id)), model: String(settings.model) || this.store.modelConfig().model }).contextWindow / 4));
+    const primary = this.memoryModels(settings);
+    const size = (choice: Required<FallbackModel>) => this.store.modelConfig(undefined, choice).contextWindow;
+    return Math.min(12000, Math.floor(Math.min(size(primary), primary.fallback ? size(primary.fallback) : Infinity) / 4));
   }
   /** Takes memories out of recall for good (status 'retired'): they stay in the table, but not in the index or among the vectors. */
   retire(ids: string[]) {
@@ -436,12 +489,14 @@ export class AssistantMemory {
   async embedPending(settings: Row, signal: AbortSignal) {
     const botId = String(settings.bot_id), embedding = this.retrieval.config.embedding();
     if (!embedding) return;
+    const startFingerprint = this.retrieval.config.embeddingFingerprint(embedding);
     const pending = this.retrieval.pending(botId, embedding, EMBED_BATCH * EMBED_BATCHES_PER_PASS);
     for (const request of embedRequests(pending)) {
       this.check(settings, signal);
+      if (this.retrieval.config.embeddingFingerprint() !== startFingerprint) break;
       if (this.retrieval.embeddedToday(botId) >= EMBED_DAILY_TOKENS) throw new Error(EMBED_BUDGET_EXHAUSTED);
       const controller = new AbortController();
-      const job = this.retrieval.embed(botId, embedding, request, AbortSignal.any([signal, controller.signal]));
+      const job = this.retrieval.embed(botId, embedding, request, AbortSignal.any([signal, controller.signal]), startFingerprint);
       this.requests.set(controller, { botId, job });
       try { await job; } finally { this.requests.delete(controller); }
       if (controller.signal.aborted) throw new Error('记忆请求已取消');
@@ -453,7 +508,7 @@ export class AssistantMemory {
     const cursor = imported ? Number(imported.from_seq)-1 : Number(settings.cursor_seq), offset = imported ? Number(imported.offset) : Number(settings.cursor_offset);
     const messages = this.store.all("SELECT * FROM visible_agent_messages WHERE bot_id=? AND seq>=? AND seq<=? AND role IN ('user','assistant','peer') AND (source_key NOT LIKE 'stock-history:%' OR ?) ORDER BY seq LIMIT 20", botId, cursor+(offset ? 0 : 1), imported?.to_seq ?? Number.MAX_SAFE_INTEGER, imported?1:0);
     const batch: Array<{ id: string; role: string; text: string; at: number }> = []; const refs: Source[] = [];
-    let remaining = Math.min(12000, Math.floor(this.store.modelLimitSettings({ ...this.store.modelConfig(botId), model: String(settings.model) || this.store.modelConfig().model }).contextWindow / 4));
+    let remaining = this.window(settings);
     let nextSeq = cursor, nextOffset = offset;
     for (const message of messages) {
       const start = Number(message.seq) === cursor ? offset : 0;
@@ -510,7 +565,7 @@ export class AssistantMemory {
     const rows = this.store.all('SELECT * FROM conversation_episodes WHERE bot_id=? AND created_at>? ORDER BY created_at LIMIT 10', botId, cursor);
     if (!rows.length) return;
     const batch: Array<{ id: string; role: string; text: string; at: number }> = [], refs: Source[] = [];
-    let remaining = Math.min(12000, Math.floor(this.store.modelLimitSettings({ ...this.store.modelConfig(botId), model: String(settings.model) || this.store.modelConfig().model }).contextWindow / 4)), last = cursor;
+    let remaining = this.window(settings), last = cursor;
     for (const row of rows) {
       const content = episodeText(row), summary = String(row.summary), size = tokens(summary);
       if (batch.length && size > remaining) break;

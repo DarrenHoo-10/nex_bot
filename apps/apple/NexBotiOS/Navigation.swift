@@ -17,11 +17,21 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 /// Root is the contacts list; chats, the approvals list, settings and the other pages are pushed on top.
 @MainActor @Observable
 final class Navigation {
-    enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, path: String), todos, agentSessions }
+    enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
+    enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, target: ChatFileTarget), todos, library, agentSessions }
     var selectedTodo: String?
     var path: [Route] = []
-    /// Top-level dual-brand mode (`NexBot` vs `NexAgent`), matching Android/Web and Mac.
-    var agentMode = false
+    /// Top-level three-tab root navigation (`Bot` / `Agent` / `我的`), aligned with Web/Android and Mac.
+    var rootTab: RootTab = .bot
+    /// Whether the iPad regular-width left 3-tab rail is expanded (persisted under `nexbot.navRail`).
+    static let navRailKey = "nexbot.navRail"
+    var sideRailOpen = UserDefaults.standard.string(forKey: Navigation.navRailKey) != "0" {
+        didSet { UserDefaults.standard.set(sideRailOpen ? "1" : "0", forKey: Navigation.navRailKey) }
+    }
+    var agentMode: Bool {
+        get { rootTab == .agent }
+        set { rootTab = newValue ? .agent : .bot }
+    }
     /// Whether iPad split-view is active (contacts in sidebar, active chat at detail root).
     var isSplit = false
     /// Callback wired by ConnectedView to switch the split-view detail root cleanly.
@@ -42,6 +52,17 @@ final class Navigation {
     }
 
     // MARK: Router
+
+    /// Switches top-level root tabs (`Bot`, `Agent`, `我的`) and returns to that tab's root.
+    func selectTab(_ tab: RootTab) {
+        showMenu = false
+        if rootTab != tab {
+            rootTab = tab
+            path = []
+        } else if !path.isEmpty {
+            path = []
+        }
+    }
 
     /// Pushes a route unless it is already on top.
     func push(_ route: Route) { showMenu = false; if path.last != route { path.append(route) } }
@@ -99,16 +120,21 @@ final class Navigation {
                 .toolbarRole(.editor)
                 .toolbar(.visible, for: .navigationBar)
                 .toolbarBackground(Theme.background, for: .navigationBar)
-        case .agentSessions:
-            VStack(spacing: 0) {
-                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }
-                AgentDirectoryAccountButton(workspace: workspace)
+        case .library:
+            MemoryLibraryView(workspace: workspace) {
+                if self.path.last == .library { self.path.removeLast() }
             }
-            .toolbar(.visible, for: .navigationBar)
+            .navigationBarBackButtonHidden()
+            .toolbar(.hidden, for: .navigationBar)
+        case .agentSessions:
+            AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }
+                .navigationTitle("NexAgent")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar(.visible, for: .navigationBar)
         case .settings: SettingsView(model: model, workspace: workspace)
         case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, category: category)
         case .agentDetail(let id): AgentDetailView(workspace: workspace, botID: id)
-        case .file(let bot, let path): ChatFileReader(workspace: workspace, botID: bot, path: path).navigationTitle("文件预览").navigationBarTitleDisplayMode(.inline)
+        case .file(let bot, let target): ChatFileReader(workspace: workspace, botID: bot, target: target).navigationTitle("文件预览").navigationBarTitleDisplayMode(.inline)
         }
     }
 }

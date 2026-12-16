@@ -31,7 +31,7 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     names.push(...page.items.map((item) => item.action));
     offset = page.nextOffset;
   }
-  expect(new Set(names)).toEqual(new Set([...actions, "memory.core.update", "memory.topic", "device.linux_command", "job.start", "job.list", "job.message", "job.stop"]));
+  expect(new Set(names)).toEqual(new Set([...actions, "memory.core.update", "memory.topic", "device.linux_command", "device.phone", "job.start", "job.list", "job.message", "job.stop"]));
   expect(names.length).toBe(new Set(names).size);
   const result = searchTools(store, bot, { query: "routine.save" });
   expect(result.items[0]).toMatchObject({ action: "routine.save", common: false, parameters: {
@@ -51,6 +51,9 @@ it("lists authorized tools with pagination and returns usable action-specific sc
     expect(Object.values(found.parameters!.properties).every((schema) => schema !== undefined)).toBe(true);
   }
   expect(searchTools(store, bot, { query: "job.report" }, "owner").items).toEqual([]);
+  for (const origin of ["job", "delegated", "routine"] as const) expect(searchTools(store, bot, { query: "device.phone" }, origin).items).toEqual([]);
+  expect(searchTools(store, bot, { query: "device.phone" }, "owner", false).items).toEqual([]);
+  expect(searchTools(store, bot, { query: "安卓手机" }, "owner").items[0].action).toBe("device.phone");
   expect(searchTools(store, bot, { query: "job.start" }, "job").items).toHaveLength(1);
   for (const query of ["子代理", "子agent", "subagent"])
     expect(searchTools(store, bot, { query }, "owner").items.some((item) => item.action === "job.start")).toBe(true);

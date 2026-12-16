@@ -12,6 +12,9 @@ export const DECIDER_JOBS: readonly DeciderJob[] = ["roomRouting"];
 /** Where a decision is asked from: a job, or the Settings key check (which
  * runs whatever the switches say, because it tests the key itself). */
 export type DeciderSeam = DeciderJob | "keyCheck";
+export type PersonalDecisionScene = "groupRouting" | "feishuInteraction" | "agentTranslation";
+export type DecisionScene = DeciderSeam | PersonalDecisionScene;
+export type JevAssets = Record<string, { type: "image"; format: "jpeg" | "png"; data_base64: string }>;
 
 /** Why no decision came back. Every one of these means "use today's rule". */
 export type DeciderFailure =
@@ -44,7 +47,7 @@ export interface ChoiceQuestion<K extends string = string> {
   type: "choice";
   instructions: string;
   /** Option key → what it means. Keys are what comes back in `choice`. */
-  options: Record<K, string>;
+  options: Record<K, string | Record<string, unknown>>;
 }
 
 export interface ScoreQuestion {
@@ -95,7 +98,7 @@ export type AnswerFor<Q> =
     : Q extends ScoreQuestion ? ScoreAnswer
       : YesNoAnswer;
 
-export type Answers<Qs extends Record<string, DeciderQuestion>> = { [Id in keyof Qs]: AnswerFor<Qs[Id]> };
+export type Answers<Qs extends Record<string, DeciderQuestion>> = { [Id in keyof Qs]: AnswerFor<NonNullable<Qs[Id]>> };
 
 export type DeciderResult<T> =
   | { ok: true; provider: DeciderProvider; answers: T; latencyMs: number; inputTokens?: number; model?: string }
@@ -112,6 +115,9 @@ export interface AskOptions {
 export interface BackendRequest {
   key: string;
   baseUrl?: string;
+  proxy?: string;
+  assets?: JevAssets;
+  personal?: boolean;
   state: unknown;
   questions: Record<string, DeciderQuestion>;
   signal: AbortSignal;

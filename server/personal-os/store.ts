@@ -8,7 +8,7 @@ import { isLegacyDefaultTools } from "./policy-defaults.ts";
 import type { AttachmentObjects } from './attachment-objects.ts';
 import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
-import { appearanceSchema } from "./appearance-schema.ts";
+import { appearanceSchema, migratePlushAvatars } from "./appearance-schema.ts";
 import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, parseAppearance } from "../../shared/personal-appearance.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
@@ -16,6 +16,8 @@ import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
 import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
 import { routineSchema } from "./routine-schema.ts";
 import { memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
+import { memoryLibrarySchema } from "./memory-library-schema.ts";
+import { applyUnifiedMemorySchema, memoryVectorsV96Sql, unifiedMemorySchemaSql } from "./unified-memory-schema.ts";
 import { applyTreeSchema, treeMigrationSql } from "./topic-tree-schema.ts";
 import { accessMigrationSql, applyAccessSchema, applyResidentSchema, residentMigrationSql } from "./topic-access-schema.ts";
 import { clipTokens, tokens } from "./token-estimate.ts";
@@ -23,7 +25,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
@@ -838,12 +840,106 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliItemsSeqSchema);
       this.insert("schema_migrations", { version: 88, checksum: hash(cliItemsSeqSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=89")) this.transaction(() => {
+      // Only the generator's in-progress version may skip invalidation. Once the version row
+      // exists, even an in-place redaction of that same document must revoke cached content.
+      const schema = `DROP TRIGGER IF EXISTS privacy_memory_content_update;
+        CREATE TRIGGER privacy_memory_content_update AFTER UPDATE ON memory_content
+        WHEN OLD.content IS NOT NEW.content AND NOT EXISTS (
+          SELECT 1 FROM memory_documents d WHERE d.id=NEW.document_id AND d.id GLOB 'nexagent-*'
+            AND d.scope='workspace' AND d.status='active'
+            AND json_extract(d.source_json,'$.generatedBy')='nexagent-decisions'
+            AND NOT EXISTS (SELECT 1 FROM memory_document_versions v WHERE v.document_id=d.id AND v.version=d.version)
+            AND (SELECT active FROM memory_privacy_maintenance WHERE id=1)=0
+        ) BEGIN UPDATE sync_state SET privacy_epoch=privacy_epoch+1 WHERE id=1; END;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 89, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=90")) this.transaction(() => {
+      this.db.exec(cliConversationSchema);
+      this.insert("schema_migrations", { version: 90, checksum: hash(cliConversationSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=91")) this.transaction(() => {
+      const schema = `ALTER TABLE cli_agent_translation_verdicts ADD COLUMN policy_version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN confidence REAL CHECK(confidence BETWEEN 0 AND 1);
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN retry_at INTEGER;
+        ALTER TABLE cli_agent_translation_verdicts ADD COLUMN selected_parts TEXT NOT NULL DEFAULT '[]';`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 91, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=92")) this.transaction(() => {
+      migratePlushAvatars(this);
+      this.insert("schema_migrations", { version: 92, checksum: hash("plush-avatars-v1"), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=93")) this.transaction(() => {
+      this.db.exec(memoryLibrarySchema);
+      this.insert("schema_migrations", { version: 93, checksum: hash(memoryLibrarySchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=94")) {
+      // Expand the platform CHECK while preserving the v18 session, v87 machine identity
+      // and the composite key referenced by the grant tables.
+      const schema = `CREATE TABLE devices_v94 (
+        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL, name TEXT NOT NULL,
+        platform TEXT NOT NULL CHECK (platform IN ('windows','macos','linux','android')),
+        protocol_version TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('enrolling','bound','revoked')),
+        capabilities_json TEXT NOT NULL CHECK (json_valid(capabilities_json)), last_seen_at INTEGER,
+        created_at INTEGER NOT NULL, revoked_at INTEGER, version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+        session_id TEXT, machine_id TEXT, UNIQUE (id, workspace_id, owner_user_id),
+        FOREIGN KEY (workspace_id, owner_user_id) REFERENCES memberships(workspace_id, user_id),
+        CHECK ((status = 'revoked') = (revoked_at IS NOT NULL)),
+        CHECK (platform != 'android' OR (session_id IS NOT NULL AND machine_id IS NULL))
+      ) STRICT;
+      INSERT INTO devices_v94 SELECT id,workspace_id,owner_user_id,name,platform,protocol_version,status,
+        capabilities_json,last_seen_at,created_at,revoked_at,version,session_id,machine_id FROM devices;
+      DROP TABLE devices;
+      ALTER TABLE devices_v94 RENAME TO devices;
+      CREATE UNIQUE INDEX android_session ON devices(session_id) WHERE platform='android' AND status='bound';`;
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          const before = this.get("SELECT COUNT(*) n FROM devices")!.n;
+          // Dropping the old table also drops its v5 sync triggers and any named indexes.
+          const dependents = this.all("SELECT sql FROM sqlite_schema WHERE tbl_name='devices' AND type IN ('index','trigger') AND sql IS NOT NULL");
+          this.db.exec(schema);
+          for (const { sql } of dependents) this.db.exec(String(sql));
+          if (this.get("SELECT COUNT(*) n FROM devices")!.n !== before || this.get("PRAGMA foreign_key_check")) throw new Error("设备表迁移校验失败");
+          this.insert("schema_migrations", { version: 94, checksum: hash(schema), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
     this.db.exec("PRAGMA secure_delete=ON;");
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=95")) this.transaction(() => {
+      // Older explicit choices were made against the then-default connection. Empty means follow automatically.
+      const schema = `ALTER TABLE workspace_memory_settings ADD COLUMN model_connection_id TEXT;
+        ALTER TABLE workspace_memory_settings ADD COLUMN fallback_connection_id TEXT;`;
+      const backfill = `UPDATE workspace_memory_settings SET
+          model_connection_id=CASE WHEN model<>'' THEN ? END,
+          fallback_connection_id=CASE WHEN fallback_model<>'' THEN ? END WHERE id=1;`;
+      const connection = this.defaultConnection()?.id ?? null;
+      this.db.exec(schema);
+      this.run(backfill, connection, connection);
+      this.insert("schema_migrations", { version: 95, checksum: hash(schema + backfill), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=96")) {
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          applyUnifiedMemorySchema(this.db);
+          if (this.get("PRAGMA foreign_key_check")) throw new Error("统一记忆与知识库迁移外键校验失败");
+          this.insert("schema_migrations", { version: 96, checksum: hash(unifiedMemorySchemaSql + memoryVectorsV96Sql), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
   all(sql: string, ...args: SQLInputValue[]): Row[] { return this.db.prepare(sql).all(...args) as Row[]; }
   run(sql: string, ...args: SQLInputValue[]) { return this.db.prepare(sql).run(...args); }
+  get totalChanges() { return Number(this.get('SELECT total_changes() AS n')!.n); }
   insert(table: string, data: Record<string, SQLInputValue>) {
     const fields = Object.keys(data);
     this.run(`INSERT INTO ${table}(${fields.join(",")}) VALUES(${fields.map(() => "?").join(",")})`, ...Object.values(data));
@@ -994,10 +1090,14 @@ CREATE TABLE personal_connector_deliveries (
     const row = this.connection(text(value.id, 100));
     if (!row) throw new Error("供应商不存在或已删除");
     if (!row.enabled) throw new Error("请先启用这个供应商");
-    if (!String(row.default_model)) throw new Error("请先为这个供应商选择默认模型");
+    if (value.version !== undefined && value.version !== Number(row.version)) throw new Error("供应商已在其他设备修改，请刷新后再试");
+    const model = value.model === undefined ? String(row.default_model) : text(value.model, 200);
+    if (!model) throw new Error("请先为这个供应商选择默认模型");
+    if (value.model !== undefined && this.modelVisibility(String(row.id)).models?.includes(model) === false) throw new Error("所选模型未启用");
     this.transaction(() => {
-      this.run("UPDATE model_connections SET is_default=CASE WHEN id=? THEN 1 ELSE 0 END,version=version+1 WHERE is_default=1 OR id=?", row.id, row.id);
-      this.audit("model.connection.default", "connection", String(row.id), {});
+      this.run("UPDATE model_connections SET is_default=0,version=version+1 WHERE is_default=1 AND id<>?", row.id);
+      this.run("UPDATE model_connections SET is_default=1,default_model=?,version=version+1 WHERE id=?", model, row.id);
+      this.audit("model.connection.default", "connection", String(row.id), { model });
     });
   }
   /** Removes a provider: its key is erased and assistants using it go back to the default provider. */

@@ -8,19 +8,20 @@ export interface WorkerConfig {
   // no input, no answering model, no tools; it saves through `snapshot`, reports `done` and exits. It has no task.
   mode?: "answer" | "maintain";
   taskId?: string; conversationId: string; runtimeId: string; generation: number; dir: string;
+  /** Also includes already applied inputs when a task resumes. */
+  taskInputIds?: string[];
+  cacheReceipt?: { at: number; tokens: number };
   provider: string; endpoint: string; model: string; apiKey: string; systemPrompt: string; volatilePrompt: string;
   contextWindow: number; maxOutputTokens: number;
   // The provider ("供应商") the model belongs to, and the reasoning effort the model offers nearest to the
   // assistant's choice (see reasoning.ts). "off" or absent: no reasoning parameters are sent.
   connectionId?: string; reasoning?: "off" | "low" | "medium" | "high" | "xhigh" | "max"; imageInput?: boolean;
-  // Window of the tidy-up model, which every summarizer request goes to (digests, turn summaries, episode archives).
-  // Summarizer batches and window checks are sized by it, not by the chat model's window. Defaults to contextWindow.
+  // Window shared by the summarizer and its chat fallback for digests, turn summaries and episode archives.
   tidyWindow?: number;
-  // Soft compaction threshold S in tokens (resolved and clamped by Core): background reduction starts above it,
-  // never at or below it. The hard limit H is derived from the window and the output ceiling.
+  // Configurable idle compaction threshold. Live requests use the model window and output reserve.
   contextBudget?: number;
   // Reduction targets (entry:<id> tool results, range:<first>..<last> history batches) that Core has seen fail and
-  // is backing off from or has given up on. Only a reduction forced by a request above H tries them again.
+  // is backing off from or has given up on. A live history fold can try them again.
   blocked?: string[];
   // Set by Core when the input that opens this run's turn also opens a new episode (a 6 h gap or an explicit
   // new topic): before the first model request the worker closes the previous episode (see closeEpisode).
@@ -51,9 +52,13 @@ export interface WorkerEvent {
   modelStatus?: "succeeded" | "failed" | "cancelled";
   firstEntry?: string; lastEntry?: string; contextTokens?: number;
   summaryMaxTokens?: number;
+  /** Intermediate batches carry history forward but cannot commit the conversation's working note. */
+  partialBatch?: boolean;
   // What a compact request is for: a single tool result digest (plain text), a summary of earlier turns
   // (JSON {workingNote, history}, the default) or the archive of a closed episode (structured JSON).
   summaryKind?: "result" | "history" | "episode";
+  /** A text-only summary already obtained via a metered chat-prefix request. */
+  prefixHistory?: string;
   // The episode a summaryKind 'episode' request closes: its entry range and times (from the entries' own timestamps).
   episode?: { firstEntry: string; lastEntry: string; startedAt: number; endedAt: number };
   cacheRead?: number; cacheWrite?: number;

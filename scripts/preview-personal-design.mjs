@@ -25,8 +25,9 @@ try {
   const bot = await api("bots", { name: "个人助手", instructions: "陪你整理日常、推进工作，把需要关注的事放在眼前。" });
   const research = await api("bots", { name: "研究伙伴", instructions: "寻找依据，整理资料，帮你看清问题。" });
   const writer = await api("bots", { name: "写作搭档", instructions: "一起梳理想法，把文字写得清楚自然。" });
-  for (const [id, shape, color] of [[bot.id, "soft", "teal"], [research.id, "bud", "plum"], [writer.id, "bean", "clay"]]) await api("bots/appearance", { id, version: 0, appearance: { kind: "companion", shape, color } });
-  if (previewAvatars) await api("bots/appearance", { id: bot.id, version: 1, appearance: { kind: "graphic", id: "female-06" } });
+  for (const [id, avatar] of [[bot.id, previewAvatars ? "petal" : "blue"], [research.id, "iris"], [writer.id, "apricot"]]) {
+    await api("bots/appearance", { id, version: 0, appearance: { kind: "plush", id: avatar } });
+  }
   const connector = await api("connectors/save", { name: "示例知识库", url: mcp.origin + "/mcp", transport: "http" });
   await api("connectors/test", { id: connector.id, version: 1 });
   core.agents.publish(bot.id, "user", "message", "帮我把今天的工作安排得清楚一点。", "design-input", null, null, Date.now() - 180_000);

@@ -253,6 +253,8 @@ it("runs AGY through ACP without herdr and continues the native conversation onc
   // "auto-accept edits" is Antigravity's own `auto_edit` mode
   expect(readFileSync(path.join(agyDir, "modes.log"), "utf8").trim().split(/\r?\n/)).toEqual(["auto_edit"]);
   const freshKey = created.data.key as string;
+  const catalog = await s.call(`cli-agents/skills?deviceId=${s.deviceId}&engine=agy&key=${encodeURIComponent(freshKey)}`);
+  expect(catalog.data).toEqual({ skills: [], commands: [{ name: "review", description: "Review changes" }] });
   const sent = await s.call("cli-agents/send", { key: freshKey, text: "request approval" });
   expect(sent.status).toBe(200);
   let approval: { id: string; kind: string; summary: string } | undefined;
@@ -264,6 +266,19 @@ it("runs AGY through ACP without herdr and continues the native conversation onc
   await until(() => s.hub.list().sessions.find((row) => row.key === freshKey)?.state === "idle", "the approved turn to end");
   const after = await s.call(`cli-agents/items?key=${encodeURIComponent(freshKey)}`);
   expect(after.data.items).toContainEqual(expect.objectContaining({ kind: "assistant", text: "approved fixture" }));
+
+  // A waiting ACP turn must actually cancel before a fresh prompt can start.
+  expect((await s.call("cli-agents/send", { key: freshKey, text: "request approval" })).status).toBe(200);
+  await until(() => s.hub.list().sessions.find(row => row.key === freshKey)?.state === "waiting", "second approval");
+  const current = await s.call(`cli-agents/items?key=${encodeURIComponent(freshKey)}&view=conversation`);
+  const original = current.data.items.findLast((item: { kind: string }) => item.kind === "user");
+  expect(original.text).toBe("request approval");
+  const revision = { key: freshKey, text: "updated request", delivery: "send", revisesMessageId: original.id, clientMessageId: "agy-edit", requestId: "agy-edit" };
+  expect((await s.call("cli-agents/regenerate", revision)).status).toBe(200);
+  await until(() => s.hub.list().sessions.find(row => row.key === freshKey)?.state === "idle", "revised prompt");
+  const revised = await s.call(`cli-agents/items?key=${encodeURIComponent(freshKey)}`);
+  expect(revised.data.items.findLast((item: { kind: string }) => item.kind === "user")).toMatchObject({ text: "updated request" });
+  expect(JSON.stringify(revised.data.items)).not.toContain("[NexAgent revision");
 }, 40_000);
 
 it("continues an AGY conversation whose reopening outlasts the 8 s request timeout", async () => {

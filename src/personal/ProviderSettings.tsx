@@ -5,6 +5,7 @@ import { api, listConnectionModels, modelName, type Connection, type State } fro
 import { useModelSelection } from "./useModelSelection";
 import { ConfirmDialog } from "./ui/Dialog";
 import { Switch } from "./ui/Switch";
+import { ModelMenu } from "./components/ModelMenu";
 
 const formats = [{ value: "openai", label: "OpenAI 兼容 (/chat/completions)" }, { value: "anthropic", label: "Anthropic Messages (/v1/messages)" }];
 const errorText = (error: unknown) => userErrorText(error, "操作失败");
@@ -15,7 +16,7 @@ const errorText = (error: unknown) => userErrorText(error, "操作失败");
  */
 export function ProviderSettings({ state, refresh, active }: { state: State; refresh: () => Promise<void>; active: boolean }) {
   const connections = state.connections ?? [];
-  const [selected, setSelected] = useState<string>(connections[0]?.id ?? "new");
+  const [selected, setSelected] = useState<string>(() => connections.find(item => item.isDefault)?.id ?? connections[0]?.id ?? "new");
   const connection = connections.find((item) => item.id === selected);
   useEffect(() => { if (selected !== "new" && !connection) setSelected(connections[0]?.id ?? "new"); }, [selected, connection, connections]);
   return <section className="preferences-section provider-settings" data-provider-settings>
@@ -35,7 +36,7 @@ export function ProviderSettings({ state, refresh, active }: { state: State; ref
   </section>;
 }
 
-/** Name, API format, base URL and key; for a saved provider also 启用 and its menu (设为默认, 删除). */
+/** The saved provider’s default is immediately editable, independently of the credentials draft. */
 function ProviderForm({ connection, refresh, onCreated }: { connection?: Connection; refresh: () => Promise<void>; onCreated?: (id: string) => void }) {
   const [name, setName] = useState(connection?.name ?? ""), [provider, setProvider] = useState(connection?.provider ?? "openai");
   const [endpoint, setEndpoint] = useState(connection?.endpoint ?? ""), [apiKey, setApiKey] = useState(""), [showKey, setShowKey] = useState(false);
@@ -69,12 +70,27 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
         <div className="provider-menu" ref={menuRoot}>
           <button type="button" aria-label="更多操作" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><MoreHorizontal size={18}/></button>
           {menu ? <div role="menu" className="provider-menu-list">
-            <button type="button" role="menuitem" disabled={pending || connection.isDefault} onClick={() => { setMenu(false); void act(() => api("connections/default", { id: connection.id })); }}>{connection.isDefault ? "已是默认供应商" : "设为默认供应商"}</button>
             <button type="button" role="menuitem" className="danger-link" disabled={pending || connection.isDefault} onClick={() => { setMenu(false); setConfirmDelete(true); }}>删除供应商</button>
           </div> : null}
         </div>
       </> : null}
     </div>
+    {connection?.configured && <div className="provider-default">
+      <div className="provider-default-heading">
+        <span>默认模型</span>
+        {connection.isDefault ? <span className="provider-tag accent">默认供应商</span> :
+          <button type="button" disabled={pending || !connection.enabled || !connection.defaultModel}
+            onClick={() => void act(() => api("connections/default", { id: connection.id, version: connection.version }))}>设为默认供应商</button>}
+      </div>
+      <ModelMenu connections={[connection]} label="选择此供应商的默认模型" selectionOnly
+        choice={{ connectionId: connection.id, model: connection.defaultModel, reasoning: null }}
+        displayValue={modelName(connection, connection.defaultModel) || "请选择默认模型"}
+        disabled={pending || !connection.enabled}
+        onChange={({ model }) => void act(() => api("connections/save", {
+          id: connection.id, version: connection.version, name: connection.name, provider: connection.provider,
+          endpoint: connection.endpoint, enabled: connection.enabled, defaultModel: model,
+        }))}/>
+    </div>}
     <fieldset disabled={pending}>
       <label className="field">名称<input required maxLength={60} value={name} onChange={(event) => { setName(event.target.value); setSaved(false); }} placeholder="例如：公司 API"/></label>
       <label className="field">Base URL<input required type="url" spellCheck={false} value={endpoint} onChange={(event) => { setEndpoint(event.target.value); setSaved(false); }} placeholder="https://api.example.com/v1"/></label>
@@ -193,7 +209,7 @@ function ProviderModels({ connection, refresh, active }: { connection: Connectio
           {editing === model ? <ModelEditor connection={connection} model={model} refresh={refresh} close={() => setEditing("")}/> : null}
         </li>;
       })}
-      {!rows.length ? <li className="provider-model-empty">{loading ? "正在获取模型…" : "没有模型，可点「获取模型」或手动添加"}</li> : null}
+      {!rows.length ? <li className="provider-model-empty">{loading ? "正在获取模型…" : terms.length ? "没有匹配的模型" : "没有模型，可点「获取模型」或手动添加"}</li> : null}
     </ul>
   </div>;
 }

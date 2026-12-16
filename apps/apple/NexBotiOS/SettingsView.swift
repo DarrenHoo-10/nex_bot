@@ -57,6 +57,7 @@ struct SettingsDetailView: View {
     @State private var revoking: ClientSession?
     @State private var errorText: String?
     @State private var methodsRefresh = 0
+    @State private var statsEndNonce = 0
     @State private var sessionsLoaded = false
     @State private var sessionsFailed = false
     @State private var modelForm: ModelForm
@@ -67,28 +68,17 @@ struct SettingsDetailView: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                switch category {
-                case .account: account
-                case .model: SettingsModelView(workspace: workspace, form: modelForm)
-                case .memory: SettingsMemoryView(workspace: workspace)
-                case .team: AgentTeamSettingsView(workspace: workspace)
-                case .stats: AgentStatsView(client: workspace.client, devices: [], embeddedInScrollView: true)
-                case .connectors: ConnectorsView(workspace: workspace)
-                case .secrets: SecretsManagementView(workspace: workspace)
-                case .devices: DevicesView(workspace: workspace)
-                case .about: AboutSettingsView(workspace: workspace)
-                }
+        Group {
+            if category == .stats {
+                AgentStatsView(client: workspace.client, devices: [], scrollToEndNonce: statsEndNonce)
+                    .onDebugUI { cmd, _ in if cmd == "s-bottom" { statsEndNonce += 1 } }
+            } else {
+                settingsScroll
+                    .refreshable {
+                        if category == .account { methodsRefresh += 1; await load() }
+                        await workspace.refresh()
+                    }
             }
-            .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 32)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Color.clear.frame(height: 1).id("bottom")
-        }
-        .onDebugUI { cmd, _ in
-            if cmd == "s-bottom" { proxy.scrollTo("bottom", anchor: .bottom) }
-        }
         }
         .background(Theme.background)
         .navigationTitle(category.rawValue)
@@ -100,10 +90,6 @@ struct SettingsDetailView: View {
         }
         .onDisappear { workspace.setResourceVisible("settings", false) }
         .task { if category == .account { await load() } }
-        .refreshable {
-            if category == .account { methodsRefresh += 1; await load() }
-            await workspace.refresh()
-        }
         .errorAlert($errorText)
         .onDebugUI { cmd, _ in if cmd == "settingslogout" { confirmLogout = true } }
         .sheet(isPresented: $confirmLogout) { LogoutConfirmationSheet(model: model, isPresented: $confirmLogout) }
@@ -113,6 +99,32 @@ struct SettingsDetailView: View {
                     do { try await workspace.revokeSession(session.sessionID) }
                     catch { errorText = coreMessage(error) }
                 }
+            }
+        }
+    }
+
+    private var settingsScroll: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    switch category {
+                    case .account: account
+                    case .model: SettingsModelView(workspace: workspace, form: modelForm)
+                    case .memory: SettingsMemoryView(workspace: workspace)
+                    case .team: AgentTeamSettingsView(workspace: workspace)
+                    case .stats: EmptyView() // Owns its scroll view and refresh action.
+                    case .connectors: ConnectorsView(workspace: workspace)
+                    case .secrets: SecretsManagementView(workspace: workspace)
+                    case .devices: DevicesView(workspace: workspace)
+                    case .about: AboutSettingsView(workspace: workspace)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 32)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Color.clear.frame(height: 1).id("bottom")
+            }
+            .onDebugUI { cmd, _ in
+                if cmd == "s-bottom" { proxy.scrollTo("bottom", anchor: .bottom) }
             }
         }
     }

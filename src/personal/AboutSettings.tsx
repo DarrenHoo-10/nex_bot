@@ -52,7 +52,7 @@ export function AboutSettings() {
           <BrandMark size={42}/>
           <div className="about-brand-meta">
             <h3>NexBot</h3>
-            <dl className="preferences-facts"><div><dt>当前版本</dt><dd>{update?.current || "—"}</dd></div></dl>
+            <dl className="preferences-facts"><div><dt>当前版本</dt><dd>{update?.current || "—"}</dd></div><div><dt>字体</dt><dd>Inter · MiSans（小米）</dd></div></dl>
           </div>
           <div className="preferences-actions">
             {ready && updater.installUpdate ? <>

@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
 class NexBotApp : Application() {
+    internal val phoneAccess by lazy { com.nexorai.nexbot.phone.PhoneAccess(this, repository) }
     lateinit var repository: Repository
         private set
 
@@ -22,6 +23,7 @@ class NexBotApp : Application() {
         repository = Repository(
             store = PrefsConnectionStore(this, KeystoreSecretBox()),
             notifier = NotificationNotifier(this),
+            onSessionEnd = { phoneAccess.revoke() },
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
             deviceName = {
                 val model = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"

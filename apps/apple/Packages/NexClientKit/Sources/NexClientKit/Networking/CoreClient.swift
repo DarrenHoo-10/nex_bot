@@ -17,6 +17,7 @@ final class RedirectRefuser: NSObject, URLSessionTaskDelegate, Sendable {
 public struct CoreClient: Sendable {
     public let origin: CoreOrigin
     public let token: String?
+    public let statsCache = CliStatsCache()
     let session: URLSession
     static let refuser = RedirectRefuser()
 
@@ -55,8 +56,8 @@ public struct CoreClient: Sendable {
     }
 
     /// `GET` of a non-JSON body. Returns the bytes and the response headers (lower-cased names).
-    func getData(_ path: String, timeout: TimeInterval = 60) async throws -> (data: Data, headers: [String: String]) {
-        let r = try request(path, query: [], body: nil, timeout: timeout)
+    func getData(_ path: String, query: [(String, String)] = [], timeout: TimeInterval = 60) async throws -> (data: Data, headers: [String: String]) {
+        let r = try request(path, query: query, body: nil, timeout: timeout)
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(for: r, delegate: Self.refuser) } catch { throw CoreError.wrap(error) }
         let http = response as? HTTPURLResponse
