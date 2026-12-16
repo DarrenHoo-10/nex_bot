@@ -4494,8 +4494,8 @@
     transition: border-color 150ms var(--na-ease, ease), box-shadow 150ms var(--na-ease, ease), background-color 150ms var(--na-ease, ease);
   }
   .rk-workspace form.message-composer:focus-within {
-    border-color: color-mix(in srgb, var(--na-ink, var(--foreground)) 28%, var(--na-line-strong, var(--border-strong)));
-    box-shadow: 0 2px 12px rgba(28, 25, 23, 0.06), 0 0 0 3px var(--na-soft, var(--brand-soft));
+    border-color: var(--na-line-strong, var(--border-strong));
+    box-shadow: var(--na-shadow-card, var(--shadow-card));
   }
   .na-stage .cli-app .na-message-box .cli-composer-actions .primary,
   .rk-workspace .conversation-input .send:not(.stop) {

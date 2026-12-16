@@ -552,8 +552,15 @@ export function conversationTurns(items: readonly CliItem[], active: boolean): C
       for (const [index, item] of rows.entries()) {
         const next = rows[index + 1];
         const beforeLocalMessage = next?.kind === "user" && (next.id.startsWith("guide:") || (live && next.id.startsWith("outbox:")));
-        if (item.kind === "tool" || item.kind === "thinking" || (item.kind === "assistant" && !isGuideSnapshot(item) && item.replyPhase !== "artifact" && item.replyPhase !== "final" &&
-          (explicit || (item !== tail && !beforeLocalMessage) || item.replyPhase === "commentary" || state === "aborted" || state === "failed"))) {
+        const keepStreamingOrAborted = item.kind === "assistant" && item.text.trim() &&
+          ((live && !explicit && state === "running") || state === "aborted");
+        if (item.kind === "tool" || item.kind === "thinking") {
+          legacyDetails.push(item);
+        } else if (keepStreamingOrAborted) {
+          visible.push(item.replyPhase === "commentary" ? { ...item, replyPhase: undefined } : item);
+          if (item !== tail || state === "aborted") legacyDetails.push(item);
+        } else if (item.kind === "assistant" && !isGuideSnapshot(item) && item.replyPhase !== "artifact" && item.replyPhase !== "final" &&
+          (explicit || (item !== tail && !beforeLocalMessage) || item.replyPhase === "commentary" || state === "failed")) {
           legacyDetails.push(item);
           if (item.kind === "assistant" && item.text.trim()) preview = item.text;
         } else visible.push(item);

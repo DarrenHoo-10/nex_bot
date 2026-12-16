@@ -802,8 +802,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .composer.ds-composer-card:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 6px 24px rgba(77, 107, 254, 0.11);
+  border-color: var(--border);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
 }
 .composer textarea {
   border: 0;

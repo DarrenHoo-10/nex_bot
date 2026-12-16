@@ -1413,8 +1413,8 @@ struct AgentNewSessionPage: View {
         }
         .padding(14)
         .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(focused && !dictating ? Theme.nexAgentAccent.opacity(0.65) : Theme.nexAgentBorderStrong, lineWidth: 1))
-        .shadow(color: Theme.shadowInk.opacity(focused && !dictating ? 0.06 : 0.035), radius: focused && !dictating ? 8 : 5, y: 2)
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong, lineWidth: 1))
+        .shadow(color: Theme.shadowInk.opacity(0.035), radius: 5, y: 2)
         .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 18)
     }
 
