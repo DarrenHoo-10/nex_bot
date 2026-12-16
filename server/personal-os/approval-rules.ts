@@ -39,7 +39,7 @@ export function approvalRuleScope(args: Record<string, unknown>) {
   // A session key stands for one session, a device id for starting new ones there.
   const target = action.startsWith("device.") ? text(args.deviceId, 100)
     : action === "skill.delete" ? text(args.skillId, 80)
-    : action === "cli.start" || (action === "cli.assign" && args.key === undefined) ? text(args.deviceId, 128)
+    : action === "cli.start" ? text(args.deviceId, 128)
       : action.startsWith("cli.") ? text(args.key, 400)
     : action === "connector.call" ? text(args.connectorId, 100)
       : action === "agent.update" ? text(args.botId, 100) : "";
@@ -52,9 +52,9 @@ export function approvalRuleScope(args: Record<string, unknown>) {
 export function approvalRuleLabel(store: CoreStore, scope: ReturnType<typeof approvalRuleScope>, options?: { secretOriginMismatch?: boolean; secretMismatchScenes?: readonly string[] }): string {
   if (options?.secretOriginMismatch) return secretOriginMismatchLabel(options.secretMismatchScenes ?? []);
   if (scope.action === "skill.delete") return `删除自定义技能 · ${scope.target}`;
-  const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建 Agent", "agent.update": "更新 Agent", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.delete": "删除密钥", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话", "cli.review": "验收 Agent 会话派活", "cli.assign": "转交 Agent 会话或项目" };
+  const labels: Record<string, string> = { "device.exec": "执行终端命令", "device.computer": "操作电脑", "connector.call": "调用连接器", "agent.create": "创建 Agent", "agent.update": "更新 Agent", "memory.delete": "撤回记忆", "memory.forget": "清理记忆", "secret.delete": "删除密钥", "cli.start": "启动 Agent 会话", "cli.send": "给 Agent 会话发消息", "cli.interrupt": "中断 Agent 会话" };
   if (scope.action.startsWith("cli.")) {
-    const device = scope.action === "cli.start" || !scope.target.includes(":") ? scope.target : scope.target.split(":")[0];
+    const device = scope.action === "cli.start" ? scope.target : scope.target.split(":")[0];
     const name = device ? store.get("SELECT name FROM devices WHERE id=?", device)?.name ?? device : "";
     return [labels[scope.action] ?? scope.action, name, scope.action === "cli.start" ? scope.operation : ""].filter(Boolean).join(" · ");
   }
