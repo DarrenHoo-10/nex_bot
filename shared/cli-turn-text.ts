@@ -20,7 +20,14 @@ const CODEX_REQUEST = /^#{1,3}\s*My request for Codex:[^\S\n]*\n?/m;
 const CODEX_PREAMBLE = /^\s*#\s*(Files mentioned by the user|Response annotations|Context from my IDE setup)\b/;
 const CODEX_GOAL = /^\s*<codex_internal_context\s+source="user_goal"[^>]*>\s*User set the goal:\s*"([\s\S]*?)(?:"\s*\n|"?\s*<\/codex_internal_context>|"?$)/;
 const CODEX_CONTINUE = /^\s*<codex_internal_context\s+source="goal"/;
-const CONTEXT_BLOCK = /<(persona-context|system-reminder|environment_context|user_instructions|codex_internal_context|local-command-stdout|local-command-stderr|local-command-caveat|command-message|command-args|ide_[a-z_]+|user-prompt-submit-hook|task-notification|agent-message|cross-session-message|teammate-message|bash-stdout|bash-stderr)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/g;
+export const LEADING_MEMORY_CONTEXT = /^\s*<nexbot-memory-context\b[^>]*>[\s\S]*?(?:<\/nexbot-memory-context>\s*|$)/;
+
+/** Whether a user item in a CLI transcript was injected by the NexAgent team scheduler rather than a direct prompt. */
+export function isTeamPromptText(raw: string): boolean {
+  const cleaned = (raw ?? "").replace(/\r\n?/g, "\n").replace(LEADING_MEMORY_CONTEXT, "");
+  return TEAM_ENVELOPE.test(cleaned) || TEAM_HEAD.test(cleaned) || TEAM_POINTERS.some(([pattern]) => pattern.test(cleaned));
+}
+const CONTEXT_BLOCK = /<(persona-context|nexbot-memory-context|system-reminder|environment_context|user_instructions|codex_internal_context|local-command-stdout|local-command-stderr|local-command-caveat|command-message|command-args|ide_[a-z_]+|user-prompt-submit-hook|task-notification|agent-message|cross-session-message|teammate-message|bash-stdout|bash-stderr)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/g;
 const COMMAND_NAME = /<command-name>\s*([^<\s]*)\s*<\/command-name>/;
 const BASH_INPUT = /<bash-input>([\s\S]*?)(?:<\/bash-input>|$)/;
 const IMAGE = /!\[[^\]\n]*\](?:\([^)\s]*\)?)?|<image\b[^>]*>(?:\s*<\/image>)?|\[Image #\d+\]/g;
@@ -84,7 +91,7 @@ function firstLine(text: string) {
 
 /** The request of a turn in the user's own words. Returns "" when the stored text held only context or an image. */
 export function requestText(raw: string): string {
-  let text = unwrapPastedContent((raw ?? "").replace(/\r\n?/g, "\n"));
+  let text = unwrapPastedContent((raw ?? "").replace(/\r\n?/g, "\n")).replace(LEADING_MEMORY_CONTEXT, "");
   const fromTeam = team(text);
   if (fromTeam !== null) return fromTeam;
   for (const [pattern, line] of TEAM_POINTERS) if (pattern.test(text)) return line;

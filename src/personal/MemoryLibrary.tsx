@@ -149,8 +149,18 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       return {
         id: book.id, title: book.title, revision: book.revision, scope: book.scope, updatedAt: book.updatedAt,
         cover: book.cover, position: book.position,
-        chapters: book.chapters.map(({ id, title, revision, updatedAt, contributors, saved, unread }) =>
-          ({ id, title, revision, updatedAt, contributors, saved, unread })),
+        ...(book.bookSlug ? { bookSlug: book.bookSlug } : {}),
+        ...(book.wikiBook ? { wikiBook: true } : {}),
+        ...(book.editable ? { editable: true } : {}),
+        chapters: book.chapters.map(({ id, title, revision, updatedAt, contributors, saved, unread, documentId, pageSlug, version, summary, isIndex }) =>
+          ({
+            id, title, revision, updatedAt, contributors, saved, unread,
+            ...(documentId ? { documentId } : {}),
+            ...(pageSlug ? { pageSlug } : {}),
+            ...(version !== undefined ? { version } : {}),
+            ...(summary ? { summary } : {}),
+            ...(isIndex ? { isIndex: true } : {}),
+          })),
       };
     }) }));
   }, []);
@@ -197,7 +207,7 @@ export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSetti
       <LibraryStatus error={failure} retry={refresh}/>
     </div> : <>
       {shelf && <LibraryShelf active={!target && !memories} shelf={shelf} controls={controls} account={account}
-        onExit={onExit} onSettings={onSettings} update={update} checkAccess={checkAccess}
+        onExit={onExit} onSettings={onSettings} refresh={refresh} update={update} checkAccess={checkAccess}
         open={entry => setStack([entry])} browse={setMemories}/>}
       {(shelf === null || memories) && <MemoryBrowser key={shelf === null ? "legacy" : "all"} revision={refreshId} controls={controls}
         target={memories} onSettings={onSettings} onBack={shelf === null || memories?.fromReply ? onExit : () => setMemories(undefined)} checkAccess={checkAccess}/>}

@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
@@ -8,7 +8,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { DICTATION_PATH } from "../../shared/dictation.ts";
 import * as dictationConfiguration from "./dictation/configuration.ts";
 import type { DictationProvider } from "./dictation/provider.ts";
-import { createPersonalApp } from "./index.ts";
+import { createPersonalApp, type AppOptions } from "./index.ts";
 import { createWorkspaceService } from "./workspaces.ts";
 import { startFakeGithub } from "./testing/fake-github.ts";
 import { startFakeIdentity } from "./testing/fake-identity.ts";
@@ -16,18 +16,19 @@ import { startFakeModel } from "../runtime/pi/p0/fake-model.ts";
 
 const cleanup: Array<() => Promise<void>> = [];
 interface FixtureBody {
+  status?: string;
   token: string; sessionId: string; coreId: string; id: string; taskId: string;
   deviceId: string; documentId: string; version: number; authenticated: boolean;
   bots: Array<{ id: string; name: string }>; connectors: unknown[];
   node: { connected: boolean }; onlineDevices: string[];
 }
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
-async function fixture(githubOrigin?: string) {
+async function fixture(githubOrigin?: string, extra: Pick<AppOptions, "maxWorkspaces" | "userServiceSecret"> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-accounts-fixture-"));
   cleanup.push(async () => { rmSync(root, { recursive: true, force: true }); });
   const provider = await startFakeIdentity(), model = await startFakeModel();
   cleanup.push(() => provider.close(), () => model.close());
-  const options = { ...(githubOrigin ? { github: { fixtureOrigin: githubOrigin }, publicOrigin: "https://nex.example.test" } : {}), dir: root, key: randomBytes(32), token: "synthetic-bootstrap", identity: { fixtureOrigin: provider.origin } };
+  const options = { ...(githubOrigin ? { github: { fixtureOrigin: githubOrigin }, publicOrigin: "https://nex.example.test" } : {}), dir: root, key: randomBytes(32), token: "synthetic-bootstrap", identity: { fixtureOrigin: provider.origin }, ...extra };
   const legacy = await createPersonalApp(options);
   const operator = legacy.store.get("SELECT * FROM user_sessions WHERE id=?", legacy.store.session)!;
   const challenge = legacy.identity!.start({ account: "owner@example.test", name: "Original owner" }, operator);
@@ -78,6 +79,88 @@ it("preserves the original owner, provisions only after verification, and keeps 
   await f.restart();
   expect((await f.api("state", a.data.token)).status).toBe(401);
   expect((await f.api("state", f.owner.token)).status).toBe(200);
+});
+
+it("gives a new phone number its own workspace and refuses new accounts beyond the configured limit", async () => {
+  const userServiceSecret = randomBytes(32);
+  const f = await fixture(undefined, { maxWorkspaces: 1, userServiceSecret });
+  f.provider.state.nexbotSessions = true;
+  f.provider.state.coreSecret = userServiceSecret;
+  async function phone(account: string) {
+    const start = await f.api("auth/start", "", { method: "sms", account, name: "手机" });
+    expect(start.status).toBe(200);
+    const verified = await f.api("auth/respond", "", { ...start.data, code: f.provider.state.codes.get("+86" + account) });
+    if (verified.data.status !== "choose_account") return verified;
+    expect(verified.data.token).toBeUndefined();
+    expect(f.provider.state.phoneSubjects.has("+86" + account)).toBe(false);
+    return f.api("auth/respond", "", { ...verified.data, choice: "register" });
+  }
+  const first = await phone("13800000001");
+  expect(first.status).toBe(200);
+  expect(f.app.workspaces.size).toBe(1);
+  const child = [...f.app.workspaces.values()][0];
+  expect(child.store.get("SELECT subject FROM external_identities")!.subject).toBe("synthetic-phone-0001");
+  expect((await f.api("state", first.data.token)).data.bots).toEqual([]);
+  const logouts = f.provider.state.logoutCount;
+  const second = await phone("13800000002");
+  expect(second.status).toBe(503);
+  expect(f.provider.state.logoutCount).toBe(logouts + 1);
+  expect(f.app.workspaces.size).toBe(1);
+  // The same number returns to its workspace; the limit only counts new accounts.
+  const again = await phone("13800000001");
+  expect(again.status).toBe(200);
+  expect((await f.api("session", "", { token: again.data.token })).data).toMatchObject({ authenticated: true });
+  expect(f.app.workspaces.size).toBe(1);
+});
+
+async function phoneFixture() {
+  const userServiceSecret = randomBytes(32);
+  const f = await fixture(undefined, { userServiceSecret });
+  f.provider.state.nexbotSessions = true;
+  f.provider.state.coreSecret = userServiceSecret;
+  async function phone(account: string) {
+    const start = await f.api("auth/start", "", { method: "sms", account, name: "手机" });
+    expect(start.status).toBe(200);
+    const verified = await f.api("auth/respond", "", { ...start.data, code: f.provider.state.codes.get("+86" + account) });
+    if (verified.data.status !== "choose_account") return verified;
+    expect(verified.data.token).toBeUndefined();
+    expect(f.provider.state.phoneSubjects.has("+86" + account)).toBe(false);
+    return f.api("auth/respond", "", { ...verified.data, choice: "register" });
+  }
+  return { f, phone };
+}
+
+it("deletes an account's workspace in the background and lets the number start over", async () => {
+  const { f, phone } = await phoneFixture();
+  const first = await phone("13800000003");
+  expect(first.status).toBe(200);
+  const key = [...f.app.workspaces.keys()][0];
+  expect((await f.api("account/delete", first.data.token, { confirm: "DELETE" })).status).toBe(202);
+  expect(f.provider.state.deleteCount).toBe(1);
+  expect((await f.api("state", first.data.token)).status).toBe(401);
+  await vi.waitFor(() => {
+    expect(existsSync(path.join(f.root, "account-workspaces", key))).toBe(false);
+    expect(readdirSync(path.join(f.root, "deleted-workspaces"))).toEqual([]);
+  }, { timeout: 15_000, interval: 100 });
+  expect(f.app.workspaces.size).toBe(0);
+  expect((await f.api("state", f.owner.token)).status).toBe(200);
+  const again = await phone("13800000003");
+  expect(again.status).toBe(200);
+  expect([...f.app.workspaces.values()][0].store.get("SELECT subject FROM external_identities")!.subject).toBe("synthetic-phone-0003-2");
+  expect((await f.api("state", again.data.token)).data.bots).toEqual([]);
+});
+
+it("finishes an interrupted deletion on restart without reopening the workspace", async () => {
+  const { f, phone } = await phoneFixture();
+  const signedIn = await phone("13800000004");
+  const key = [...f.app.workspaces.keys()][0];
+  await f.app.close();
+  writeFileSync(path.join(f.root, "deleted-workspaces", key + ".json"), JSON.stringify({ key, at: Date.now() }));
+  await f.restart();
+  expect(f.app.workspaces.size).toBe(0);
+  await vi.waitFor(() => expect(readdirSync(path.join(f.root, "deleted-workspaces"))).toEqual([]), { timeout: 15_000, interval: 100 });
+  expect(existsSync(path.join(f.root, "account-workspaces", key))).toBe(false);
+  expect((await f.api("state", signedIn.data.token)).status).toBe(401);
 });
 
 it("isolates actual model messages, memory, connectors and adversarial foreign object IDs", async () => {

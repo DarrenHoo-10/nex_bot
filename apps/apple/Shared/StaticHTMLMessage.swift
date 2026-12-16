@@ -49,6 +49,13 @@ final class StaticHTMLWKWebView: WKWebView {
         }
     }
 
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        for item in menu.items where item.identifier?.rawValue == "WKMenuItemIdentifierCopyLink" {
+            item.title = "复制链接"
+        }
+    }
+
     override func scrollWheel(with event: NSEvent) {
         let isGestureEvent = !event.phase.isEmpty || !event.momentumPhase.isEmpty
         if !isGestureEvent {

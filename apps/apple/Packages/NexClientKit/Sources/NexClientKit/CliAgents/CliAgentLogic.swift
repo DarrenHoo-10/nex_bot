@@ -545,11 +545,13 @@ public enum CliTranscript {
             let failed = tail?.kind == .notice && tail?.level == .error
             let state: CliTurnInfo.State = interrupted ? .aborted : live ? .running : failed ? .failed : .ended
             var provisionalId: String?
+            var abortedAssistants: [CliItem] = []
             for var item in pending {
                 switch item.kind {
                 case .turn: continue
                 case .user:
                     if isInterruptRecord(item.text) { continue }
+                    abortedAssistants.removeAll()
                 case .tool, .thinking:
                     details.append(item)
                     continue
@@ -558,24 +560,41 @@ public enum CliTranscript {
                     if item.level == .info && !CliCompact.isNotice(item.text) { details.append(item); continue }
                 case .assistant:
                     if item.replyPhase != "final", item.replyPhase != "artifact" {
-                        guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id,
-                              !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        let nonEmpty = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if live, !hasFinal, !interrupted, !failed, nonEmpty {
+                            if item.replyPhase == nil, item.id == tail?.id { provisionalId = item.id }
                             details.append(item)
-                            continue
+                            if item.replyPhase == "commentary" { item.replyPhase = nil }
+                        } else {
+                            guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id, nonEmpty else {
+                                if interrupted, nonEmpty { abortedAssistants.append(item) }
+                                details.append(item)
+                                continue
+                            }
+                            item.replyPhase = "final"
                         }
-                        if live { provisionalId = item.id } else { item.replyPhase = "final" }
+                    } else {
+                        abortedAssistants.removeAll()
                     }
                 }
                 item.turnId = id
                 appendVisible(item, to: &visible)
             }
+            if interrupted {
+                for var kept in abortedAssistants {
+                    kept.turnId = id
+                    kept.replyPhase = nil
+                    appendVisible(kept, to: &visible)
+                }
+            }
             if interrupted, let last = pending.last {
                 visible.append(CliItem(id: last.id, ts: last.ts, kind: .notice, text: "已中断", turnId: id))
             }
             if !visible.isEmpty || !details.isEmpty || live {
+                let hasVisibleAssistant = visible.contains { $0.kind == .assistant }
                 let info = CliTurnInfo(state: state, startedAt: first.ts, endedAt: live ? nil : pending.last?.ts,
                                        hasDetails: !details.isEmpty, revision: "",
-                                       preview: live && !hasFinal ? details.last(where: { $0.kind == .assistant })?.text : nil,
+                                       preview: live && !hasFinal && !hasVisibleAssistant ? details.last(where: { $0.kind == .assistant })?.text : nil,
                                        provisionalId: provisionalId)
                 turns.append(CliConversationTurn(id: id, info: info, items: visible, localDetails: details))
             }

@@ -11,10 +11,19 @@ enum CreateHubMode: Hashable {
     case group
 }
 
+enum CreateHubLaunch: String, Identifiable, Hashable {
+    case menu
+    case mainBot
+    var id: String { rawValue }
+    var initialMode: CreateHubMode { self == .mainBot ? .bot : .menu }
+    var isMain: Bool { self == .mainBot }
+}
+
 /// Unified Liquid Glass modal for creating an assistant or a group in place.
 struct CreateHubSheet: View {
     let workspace: WorkspaceStore
     var initialMode: CreateHubMode = .menu
+    var main = false
     var onBotCreated: (String) -> Void
     var onGroupCreated: (String) -> Void
 
@@ -48,11 +57,13 @@ struct CreateHubSheet: View {
     init(
         workspace: WorkspaceStore,
         initialMode: CreateHubMode = .menu,
+        main: Bool = false,
         onBotCreated: @escaping (String) -> Void,
         onGroupCreated: @escaping (String) -> Void
     ) {
         self.workspace = workspace
         self.initialMode = initialMode
+        self.main = main
         self.onBotCreated = onBotCreated
         self.onGroupCreated = onGroupCreated
         _mode = State(initialValue: initialMode)
@@ -63,6 +74,7 @@ struct CreateHubSheet: View {
 
     private var busy: Bool { saving || uploading }
     private var canGoBack: Bool { initialMode == .menu && mode != .menu }
+    private var botTitle: String { main ? "创建主 Bot" : "创建助手" }
 
     private var shownCustomID: String? {
         if case .custom(let id) = appearance { return id }
@@ -110,7 +122,7 @@ struct CreateHubSheet: View {
                     entryBody
                 case .bot:
                     botBody
-                    footer(submitTitle: saving ? "创建中…" : "创建助手", disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    footer(submitTitle: saving ? "创建中…" : botTitle, disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                         Task { await createBot() }
                     }
                 case .group:
@@ -188,7 +200,7 @@ struct CreateHubSheet: View {
             Spacer()
 
             if mode != .menu {
-                Text(mode == .bot ? "创建助手" : "新建群组")
+                Text(mode == .bot ? botTitle : "新建群组")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
             }
@@ -364,7 +376,7 @@ struct CreateHubSheet: View {
                                     .foregroundStyle(Theme.muted.opacity(0.75))
                             }
                         }
-                        TextField("给新助手起个名字", text: $botName)
+                        TextField(main ? "给主 Bot 起个名字" : "给新助手起个名字", text: $botName)
                             .textFieldStyle(.plain)
                             .font(.system(size: 15, weight: .medium))
                             .padding(.horizontal, 14)
@@ -563,7 +575,7 @@ struct CreateHubSheet: View {
                     } else {
                         HStack(spacing: -12) {
                             ForEach(pickedBots.prefix(5)) { bot in
-                                AgentAvatar(appearance: .of(bot, firstID: workspace.bots.first?.id), size: 42)
+                                AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 42)
                                     .padding(4)
                                     .background(Theme.card, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.border, lineWidth: 1))
@@ -598,7 +610,7 @@ struct CreateHubSheet: View {
                         ForEach(workspace.bots) { bot in
                             GroupMemberRosterRow(
                                 bot: bot,
-                                appearance: .of(bot, firstID: workspace.bots.first?.id),
+                                appearance: .of(bot, in: workspace.bots),
                                 selected: members.contains(bot.id),
                                 isManager: members.contains(bot.id) && managers.contains(bot.id),
                                 disabled: busy,
@@ -713,11 +725,21 @@ struct CreateHubSheet: View {
         errorText = nil
         defer { saving = false }
         do {
-            let id = try await workspace.createAgent(
-                name: String(trimmed.prefix(80)),
-                instructions: botInstructions,
-                appearance: appearance
-            )
+            let trimmedName = String(trimmed.prefix(80))
+            let id: String
+            if main {
+                id = try await workspace.createMainAgent(
+                    name: trimmedName,
+                    instructions: botInstructions,
+                    appearance: appearance
+                )
+            } else {
+                id = try await workspace.createAgent(
+                    name: trimmedName,
+                    instructions: botInstructions,
+                    appearance: appearance
+                )
+            }
             dismiss()
             onBotCreated(id)
         } catch {

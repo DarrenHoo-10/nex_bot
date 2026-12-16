@@ -1,9 +1,21 @@
-import type { MemoryEvidence, MemoryLibraryItem } from "../../shared/memory-library.ts";
+import type { LibraryCover, MemoryEvidence, MemoryLibraryItem } from "../../shared/memory-library.ts";
 import { looksSecret } from "../../shared/secrets.ts";
 import type { MemoryModule } from "./memory.ts";
 import { sensitivityOf } from "./memory-scope.ts";
 import { hash, type Row } from "./store.ts";
 import { sourceRefs, type Source } from "./topic-memory.ts";
+
+export interface LibraryWikiMeta {
+  bookId: string;
+  bookSlug: string;
+  bookTitle: string;
+  cover?: LibraryCover;
+  documentId: string;
+  pageSlug: string;
+  pageOrder: number;
+  isIndex: boolean;
+  summary: string;
+}
 
 /** Only `item` goes on the legacy wire. A contributor and a bot allowed to read a topic are different things. */
 export interface LibraryMaterial {
@@ -16,6 +28,9 @@ export interface LibraryMaterial {
   version: number;
   refs: Source[];
   evidence: LibraryMaterial[];
+  documentId?: string;
+  summary?: string;
+  wiki?: LibraryWikiMeta;
 }
 
 function origin(row: Row): MemoryEvidence["origin"] {
@@ -61,11 +76,16 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
     }
   }
 
-  const documents = store.all(`SELECT d.id,d.title,d.scope,d.bot_id,d.version,d.created_at,d.updated_at,c.content,t.bot_id AS writer,
+  const documents = store.all(`SELECT d.id,d.title,d.scope,d.bot_id,d.version,d.created_at,d.updated_at,
+    d.book_id,d.page_slug,d.page_order,d.summary,
+    b.slug AS book_slug,b.title AS book_title,b.cover AS book_cover,b.index_document_id AS book_index_id,b.status AS book_status,
+    c.content,t.bot_id AS writer,
     json_extract(d.source_json,'$.actor') actor,json_extract(d.source_json,'$.generatedBy') generator
     FROM memory_documents d JOIN memory_content c ON c.document_id=d.id
+    LEFT JOIN kb_books b ON b.id=d.book_id
     LEFT JOIN tool_calls t ON t.id=json_extract(d.source_json,'$.callId')
     WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active'
+    AND (d.book_id IS NULL OR b.status='active')
     AND (t.task_id IS NULL OR NOT EXISTS (SELECT 1 FROM message_deletion_jobs j JOIN json_each(j.message_ids) r
       JOIN agent_messages m ON m.id=r.value WHERE j.completed_at IS NULL AND m.task_id=t.task_id))`, store.workspace, store.owner);
   for (const doc of documents) {
@@ -73,15 +93,40 @@ export function libraryMaterials({ store, core, personal }: MemoryModule): Libra
     if (doc.scope === "bot" && !name) continue;
     const content = String(doc.content), decisions = doc.generator === "nexagent-decisions";
     const latest = decisions ? content.lastIndexOf("\n- ") : -1;
+    const docId = String(doc.id);
     const item: MemoryLibraryItem = {
-      id: `document:${doc.id}`, kind: "document", title: String(doc.title), content,
+      id: `document:${docId}`, kind: "document", title: String(doc.title), content,
       ...(latest >= 0 ? { preview: content.slice(latest + 3).trim() } : {}),
       updatedAt: Number(doc.updated_at), scope: doc.scope === "bot" ? "bot" : "workspace",
       assistants: name ? [name] : [], evidence: [],
       origin: decisions ? "nexagent" : doc.actor === "owner" ? "manual" : "assistant",
     };
     const contributor = decisions ? "NexAgent" : doc.actor === "owner" ? undefined : names.get(String(doc.writer ?? "")) ?? name;
-    items.push({ item, botId, contributor, createdAt: Number(doc.created_at), version: Number(doc.version), refs: [], evidence: [] });
+    const wiki: LibraryWikiMeta | undefined = doc.book_id
+      ? {
+          bookId: String(doc.book_id),
+          bookSlug: String(doc.book_slug ?? doc.book_id),
+          bookTitle: String(doc.book_title ?? doc.title),
+          ...(doc.book_cover ? { cover: String(doc.book_cover) as LibraryCover } : {}),
+          documentId: docId,
+          pageSlug: String(doc.page_slug ?? docId),
+          pageOrder: Number(doc.page_order ?? 0),
+          isIndex: String(doc.book_index_id ?? "") === docId,
+          summary: String(doc.summary ?? ""),
+        }
+      : undefined;
+    items.push({
+      item,
+      botId,
+      contributor,
+      createdAt: Number(doc.created_at),
+      version: Number(doc.version),
+      refs: [],
+      evidence: [],
+      documentId: docId,
+      summary: String(doc.summary ?? ""),
+      ...(wiki ? { wiki } : {}),
+    });
   }
 
   const rows = store.all(`SELECT m.*,t.owner AS topic_owner,t.sensitivity AS topic_sensitivity

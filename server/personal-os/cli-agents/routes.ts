@@ -33,6 +33,7 @@ import {
 import type { CoreStore } from "../store.ts";
 import { forkToTopic, type ForkAgents } from "./fork.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
+import type { CliAttention, CliInputGuard } from "./attention.ts";
 import { CliFiles } from "./files.ts";
 import { parseSettings, type CliAgentSupervisor } from "./supervisor.ts";
 import { MAX_TRANSLATION_SOURCE, CliTranslation } from "./translation.ts";
@@ -47,6 +48,7 @@ import {
   type TokenDanceClient,
 } from "./tokendance-client.ts";
 
+import { readBoard } from "./board.ts";
 import { readTimeline, timelineRange } from "./timeline.ts";
 
 export interface CliRouteRequest {
@@ -114,6 +116,8 @@ export interface CliRouteExtras {
   devices?: () => CoreDeviceEntry[];
   /** Device ID of the computer hosting Core itself, when paired locally. */
   hostDeviceId?: () => string | undefined;
+  attention?: CliAttention;
+  inputGuard?: CliInputGuard;
 }
 
 export class CliAgentRoutes {
@@ -158,6 +162,7 @@ export class CliAgentRoutes {
           case "/api/cli-agents/requests": return this.requests(request);
           case "/api/cli-agents/queue": return this.queue(request);
           case "/api/cli-agents/supervision": return this.supervision();
+          case "/api/cli-agents/board": return { status: 200, body: readBoard(this.store) };
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
           case "/api/cli-agents/sessions/git": return await this.gitInfo(request);
@@ -236,6 +241,8 @@ export class CliAgentRoutes {
         case "/api/cli-agents/worktrees/delete": return this.deleteWorktree(request, data);
         case "/api/cli-agents/attach": return await this.attach(request);
         case "/api/cli-agents/images": return await this.uploadImage(request);
+        case "/api/cli-agents/seen": return this.seen(data);
+        case "/api/cli-agents/draft": return this.draft(data);
         default: return this.hide(data);
       }
     } catch (error) {
@@ -986,6 +993,32 @@ export class CliAgentRoutes {
     return this.hub.hide(key, data.hidden) ? { status: 200, body: { ok: true } } : cliErrorResult("not_found");
   }
 
+  private seen(data: Record<string, unknown>): CliRouteResult {
+    const attention = this.extras.attention;
+    if (!attention) return cliErrorResult("not_found");
+    const hasAll = Object.hasOwn(data, "all") && data.all !== undefined;
+    const hasKey = Object.hasOwn(data, "key") && data.key !== undefined;
+    if (hasAll === hasKey) return cliErrorResult("invalid");
+    if (hasAll) {
+      if (data.all !== true) return cliErrorResult("invalid");
+      attention.seenAll();
+      return { status: 200, body: { ok: true } };
+    }
+    const key = this.key(data.key);
+    if (!key) return cliErrorResult("invalid");
+    attention.seen(key);
+    return { status: 200, body: { ok: true } };
+  }
+
+  private draft(data: Record<string, unknown>): CliRouteResult {
+    const guard = this.extras.inputGuard;
+    if (!guard) return cliErrorResult("not_found");
+    const key = this.key(data.key);
+    if (!key || typeof data.active !== "boolean") return cliErrorResult("invalid");
+    guard.draft(key, data.active);
+    return { status: 200, body: { ok: true } };
+  }
+
   private parseStatsParams(search: URLSearchParams): StatsQueryParams {
     const str = (key: string, max = 128) => {
       const v = search.get(key)?.trim();
@@ -1126,6 +1159,8 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/worktrees/delete",
   "/api/cli-agents/attach",
   "/api/cli-agents/images",
+  "/api/cli-agents/seen",
+  "/api/cli-agents/draft",
 ]);
 
 const GET_ROUTES = new Set([
@@ -1138,6 +1173,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/requests",
   "/api/cli-agents/queue",
   "/api/cli-agents/supervision",
+  "/api/cli-agents/board",
   "/api/cli-agents/teams",
   "/api/cli-agents/team-settings",
   "/api/cli-agents/sessions/git",

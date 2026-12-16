@@ -1440,6 +1440,7 @@
   .rk-workspace .preferences-actions button,
   .rk-workspace .preferences-page .ds-account-actions button,
   .rk-workspace .preferences-page .ds-session-item button,
+  .rk-workspace .preferences-page .account-delete-button,
   .rk-workspace .preferences-page .signed-in-device > button,
   .rk-workspace .preferences-page .actions > button {
     min-height: 36px;
@@ -1538,10 +1539,124 @@
     font-size: 12.5px;
   }
   .rk-workspace .preferences-account .ds-account-actions button:hover:not(:disabled),
-  .rk-workspace .preferences-page .ds-session-item button:hover:not(:disabled) {
+  .rk-workspace .preferences-page .ds-session-item button:hover:not(:disabled),
+  .rk-workspace .preferences-page .account-delete-button:hover:not(:disabled) {
     color: var(--destructive);
     border-color: color-mix(in srgb, var(--destructive) 36%, transparent);
     background: color-mix(in srgb, var(--destructive) 8%, transparent);
+  }
+  .rk-workspace .method-list {
+    padding: 0 clamp(12px, 3vw, 20px);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--card);
+  }
+  .rk-workspace .method-row,
+  .rk-workspace .method-heading,
+  .rk-workspace .method-code-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .rk-workspace .method-row { min-height: 74px; padding: 10px 0; font-size: 14px; }
+  .rk-workspace .method-row + .method-row { border-top: 1px solid var(--border); }
+  .rk-workspace .method-row > svg,
+  .rk-workspace .method-heading h2 svg { width: 22px; height: 22px; flex: none; }
+  .rk-workspace .method-row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .rk-workspace .method-row strong { font-weight: 600; }
+  .rk-workspace .method-row small,
+  .rk-workspace .method-detail small { display: block; font-size: 13px; color: var(--muted-foreground); }
+  .rk-workspace .method-bound,
+  .rk-workspace .method-note {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 13px;
+    color: var(--muted-foreground);
+  }
+  .rk-workspace .method-bound svg { color: var(--brand-ink); }
+  .rk-workspace .method-note { margin: 12px 0 0; font-size: 12px; }
+  .rk-workspace .method-note svg { flex: none; }
+  .rk-workspace .method-row button {
+    min-width: 64px;
+    min-height: 38px;
+    border: 0;
+    border-radius: var(--radius-md);
+    background: var(--brand-soft);
+    color: var(--brand-ink);
+    font-size: 14px;
+    font-weight: 550;
+  }
+  .rk-workspace .method-row button:hover { background: var(--secondary); }
+  .rk-workspace .method-dialog {
+    width: min(400px, calc(100% - 30px));
+    max-height: 92dvh;
+    margin: auto;
+    padding: 20px 24px 24px;
+    border: 0;
+    border-radius: var(--radius-xl);
+    background: var(--card);
+    color: var(--foreground);
+    font-size: 14px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+  }
+  .rk-workspace .method-dialog::backdrop { background: rgb(10 23 45 / 38%); }
+  .rk-workspace .method-heading { margin-bottom: 14px; }
+  .rk-workspace .method-heading h2 { display: flex; align-items: center; gap: 9px; margin: 0; font-size: 19px; font-weight: 620; }
+  .rk-workspace .method-dialog button,
+  .rk-workspace .method-dialog a {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    width: 100%;
+    min-height: 44px;
+    border: 0;
+    padding: 0;
+    font-size: 14px;
+    font-weight: 550;
+    text-decoration: none;
+  }
+  .rk-workspace .method-dialog button:not(.primary),
+  .rk-workspace .method-dialog a { background: transparent; color: var(--brand-ink); }
+  .rk-workspace .method-dialog .method-heading button { width: 40px; flex: none; color: var(--muted-foreground); margin-right: -8px; }
+  .rk-workspace .method-dialog > button:last-child { margin-top: 6px; border: 1px solid var(--border); border-radius: var(--radius-md); color: var(--foreground); }
+  .rk-workspace .method-dialog p { margin: 0 0 16px; color: var(--muted-foreground); line-height: 1.65; }
+  .rk-workspace .method-dialog .method-error { color: var(--destructive); margin: 10px 0; font-size: 13px; }
+  .rk-workspace .method-detail { background: var(--secondary); padding: 12px 14px; margin-bottom: 16px; border-radius: var(--radius-md); }
+  .rk-workspace .method-detail small:not(:first-child) { margin-top: 10px; }
+  .rk-workspace .method-dialog input[name="code"] { letter-spacing: 0.32em; font-variant-numeric: tabular-nums; }
+  @media (max-width: 620px) {
+    .rk-workspace .method-dialog {
+      width: 100%;
+      max-width: none;
+      margin: auto 0 0;
+      border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+      padding: 16px 20px max(22px, env(safe-area-inset-bottom));
+    }
+    .rk-workspace .preferences-page .method-dialog .field input { height: 46px; font-size: 16px; }
+  }
+  /* Account deletion confirms in the shared account dialog with a destructive action. */
+  .account-logout-modal .logout-symbol.is-danger {
+    background: rgba(220, 38, 38, 0.10);
+    color: #dc2626;
+  }
+  .account-logout-modal[data-dark="1"] .logout-symbol.is-danger {
+    background: rgba(248, 113, 113, 0.16);
+    color: #fca5a5;
+  }
+  .account-logout-modal button.danger {
+    background: #dc2626;
+    border-color: transparent;
+    color: #ffffff;
+  }
+  .account-logout-modal button.danger:hover:not(:disabled) {
+    background: #b91c1c;
+  }
+  .account-logout-modal[data-dark="1"] button.danger {
+    background: #ef4444;
   }
   .rk-workspace .preferences-page .ds-session-list {
     border: 1px solid var(--border-strong);
@@ -2730,7 +2845,7 @@
 
   /* NexAgent Sidebar & Session List */
   .na-stage .cli-app .na-new-session {
-    justify-content: flex-start;
+    justify-content: center;
     gap: 8px;
     min-height: var(--directory-action-height);
     margin: 0;
@@ -4389,8 +4504,8 @@
     transition: border-color 150ms var(--na-ease, ease), box-shadow 150ms var(--na-ease, ease), background-color 150ms var(--na-ease, ease);
   }
   .rk-workspace form.message-composer:focus-within {
-    border-color: color-mix(in srgb, var(--na-ink, var(--foreground)) 28%, var(--na-line-strong, var(--border-strong)));
-    box-shadow: 0 2px 12px rgba(28, 25, 23, 0.06), 0 0 0 3px var(--na-soft, var(--brand-soft));
+    border-color: var(--na-line-strong, var(--border-strong));
+    box-shadow: var(--na-shadow-card, var(--shadow-card));
   }
   .na-stage .cli-app .na-message-box .cli-composer-actions .primary,
   .rk-workspace .conversation-input .send:not(.stop) {

@@ -445,7 +445,7 @@ struct JobDetailView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             if let bot {
-                AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(job?.title ?? "后台任务")
@@ -541,7 +541,7 @@ struct JobDetailView: View {
         case .assistant(let progress, let question):
             HStack(alignment: .bottom, spacing: 8) {
                 if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                         .padding(.bottom, 18)
                 } else {
                     Color.clear.frame(width: 26, height: 1)
@@ -580,7 +580,7 @@ struct JobDetailView: View {
         let streaming = detail?.streaming ?? ""
         return HStack(alignment: .bottom, spacing: 8) {
             if let bot {
-                AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), state: .working, size: 26)
+                AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), state: .working, size: 26)
                     .padding(.bottom, 16)
             } else {
                 Color.clear.frame(width: 26, height: 1)

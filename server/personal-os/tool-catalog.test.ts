@@ -101,9 +101,22 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
   expect(tokens(prompt)).toBeLessThan(800);
   // Field types are a wire contract, not an optional instruction manual. Full
   // action help is still on demand; don't optimize the schema back to action-only.
-  expect(tokens(brokerDeclaration)).toBeLessThan(1400);
+  // 1400 → 1430: cli.send doneWhen and cli.review verdict (allowed verdicts are checked in tool-args.ts, not the schema).
+  // 1430 → 1470: cli.start worktree/branch/baseBranch and cli.send shareDir so tool.search matches runtime args.
+  expect(tokens(brokerDeclaration)).toBeLessThan(1470);
   for (const entry of toolCatalog) for (const key of entry.fields.split(" ").filter(Boolean))
     expect(brokerParameters.properties, `${entry.action}.${key}`).toHaveProperty(key);
+  const { store: schemaStore, bot: schemaBot } = directoryFixture();
+  const cliStartSchema = searchTools(schemaStore, schemaBot, { query: "cli.start" }).items[0].parameters!;
+  expect(cliStartSchema.properties).toMatchObject({
+    worktree: { type: "boolean" },
+    branch: { type: "string" },
+    baseBranch: { type: "string" },
+  });
+  const cliSendSchema = searchTools(schemaStore, schemaBot, { query: "cli.send" }).items[0].parameters!;
+  expect(cliSendSchema.properties).toMatchObject({
+    shareDir: { type: "boolean" },
+  });
   expect(brokerParameters.properties).toMatchObject({
     title: { type: "string" }, sources: { type: "array", items: { type: "string" } }, note: { type: "string" },
     date: { anyOf: [{ type: "string" }, { type: "null" }] },

@@ -291,6 +291,9 @@ struct AgentNewSessionPage: View {
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
     @State private var message = ""
+    @State private var textCards: [PastedTextCard] = []
+    @State private var previewingPastedCard: PastedTextCard?
+    @State private var suppressPasteDetect = false
     @State private var chosenModel = ""
     @State private var effort = ""
     private static let savedPermissionsKey = "nexagent.new-session.permissions"
@@ -409,8 +412,10 @@ struct AgentNewSessionPage: View {
         }
         return selectedBranch.isEmpty ? "分支、Worktree 与权限" : "分支 · \(selectedBranch)"
     }
-    private var text: String { message.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var tooLong: Bool { text.utf8.count > CoreClient.cliMaxSendBytes }
+    private var fullMessage: String {
+        textCards.isEmpty ? message.trimmingCharacters(in: .whitespacesAndNewlines) : PastedTextCard.combine(draft: message, cards: textCards)
+    }
+    private var tooLong: Bool { fullMessage.utf8.count > CoreClient.cliMaxSendBytes }
     private var canChoose: Bool { device?.cliAgents?.features.contains("launchOptions") == true }
     private var canChoosePermissions: Bool { !permissionModes.isEmpty }
     private var fallbackModel: String { catalog.current ?? "" }
@@ -429,44 +434,73 @@ struct AgentNewSessionPage: View {
     private var resolvedEffort: String? {
         CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: selectedEffort)
     }
-    private var ready: Bool { blocker == nil && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: text, engine: engine) == nil }
+    private var ready: Bool { blocker == nil && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: fullMessage, engine: engine) == nil }
     private var status: String? {
         if deviceId.isEmpty { return "等待电脑连接" }
-        if CliCompact.instructions(in: text, engine: engine) != nil { return "仅可在已有会话中压缩上下文" }
+        if CliCompact.instructions(in: fullMessage, engine: engine) != nil { return "仅可在已有会话中压缩上下文" }
         return blocker ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
     }
 
     var body: some View {
         let _ = nexAgentSkinRaw
         #if os(macOS)
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("新建会话").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                Spacer()
-            }
-            .workspaceHeaderRow()
-            .background(Theme.nexAgentCanvas)
-            Divider().overlay(Theme.nexAgentBorder)
-
-            ScrollView {
-                VStack(spacing: 20) {
-                    VStack(spacing: 14) {
-                        brandHeader
-                        if !calendarDays.isEmpty {
-                            AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true, onSelectDate: onOpenStatsDate)
-                                .frame(maxWidth: 780)
-                                .padding(.horizontal, 20)
-                        }
-                    }
-                    composerStage
-                    Spacer(minLength: 24)
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("新建会话").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                    Spacer()
                 }
-                .padding(.top, 28)
-                .frame(maxWidth: .infinity)
+                .workspaceHeaderRow()
+                .background(Theme.nexAgentCanvas)
+                Divider().overlay(Theme.nexAgentBorder)
+
+                ScrollView {
+                    VStack(spacing: 20) {
+                        VStack(spacing: 14) {
+                            brandHeader
+                            if !calendarDays.isEmpty {
+                                AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true, onSelectDate: onOpenStatsDate)
+                                    .frame(maxWidth: 780)
+                                    .padding(.horizontal, 20)
+                            }
+                        }
+                        composerStage
+                        Spacer(minLength: 24)
+                    }
+                    .padding(.top, 28)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let card = previewingPastedCard {
+                Rectangle().fill(Theme.nexAgentBorder).frame(width: 1)
+                PastedTextPreviewPane(
+                    card: card,
+                    surface: .nexAgent,
+                    onShowInInput: {
+                        suppressPasteDetect = true
+                        message = PastedTextCard.appendToDraft(message, cardText: card.text)
+                        textCards.removeAll { $0.id == card.id }
+                        previewingPastedCard = nil
+                        focused = true
+                    },
+                    onClose: { previewingPastedCard = nil }
+                )
+                .frame(width: 360)
             }
         }
         .background(Theme.nexAgentCanvas)
         .modifier(newSessionLifecycle)
+        .onChange(of: message) { oldText, newText in
+            if suppressPasteDetect {
+                suppressPasteDetect = false
+            } else if !dictating, let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
+                suppressPasteDetect = true
+                message = oldText
+                textCards.append(PastedTextCard(text: pasted))
+            }
+        }
         .task(id: client?.statsCache.generation) {
             calendarDays = []
             streakDays = 0
@@ -556,6 +590,31 @@ struct AgentNewSessionPage: View {
         .sheet(isPresented: presenting(.model)) {
             AgentComposerModelOptions(catalog: catalog, model: $chosenModel, levels: effortLevels, selection: selectedEffort) { effort = $0 }
         }
+        .sheet(item: $previewingPastedCard) { card in
+            PastedTextPreviewPane(
+                card: card,
+                surface: .nexAgent,
+                onShowInInput: {
+                    suppressPasteDetect = true
+                    message = PastedTextCard.appendToDraft(message, cardText: card.text)
+                    textCards.removeAll { $0.id == card.id }
+                    previewingPastedCard = nil
+                    focused = true
+                },
+                onClose: { previewingPastedCard = nil }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .onChange(of: message) { oldText, newText in
+            if suppressPasteDetect {
+                suppressPasteDetect = false
+            } else if !dictating, let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
+                suppressPasteDetect = true
+                message = oldText
+                textCards.append(PastedTextCard(text: pasted))
+            }
+        }
         .modifier(newSessionLifecycle)
         #endif
     }
@@ -604,7 +663,7 @@ struct AgentNewSessionPage: View {
             model: model,
             engines: engines,
             picker: picker,
-            onPickSkill: { skill in message = skill.adding(to: message, engine: engine); focused = true },
+            onPickSkill: { skill in suppressPasteDetect = true; message = skill.adding(to: message, engine: engine); focused = true },
             onPickerChange: { next in
                 if next != .options {
                     branchListExpanded = false
@@ -1256,6 +1315,24 @@ struct AgentNewSessionPage: View {
     private var box: some View {
         DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: ready) {
             VStack(alignment: .leading, spacing: 10) {
+                PastedTextCardStrip(
+                    cards: textCards,
+                    surface: .nexAgent,
+                    selectedID: previewingPastedCard?.id,
+                    disabled: blocker != nil,
+                    onPreview: { previewingPastedCard = $0 },
+                    onShowInInput: { card in
+                        suppressPasteDetect = true
+                        message = PastedTextCard.appendToDraft(message, cardText: card.text)
+                        textCards.removeAll { $0.id == card.id }
+                        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+                        focused = true
+                    },
+                    onRemove: { card in
+                        textCards.removeAll { $0.id == card.id }
+                        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+                    }
+                )
                 TextField("要做什么？", text: $message, axis: .vertical)
                     .lineLimit(3...8).textFieldStyle(.plain).font(.system(size: 15))
                     .focused($focused)
@@ -1272,7 +1349,9 @@ struct AgentNewSessionPage: View {
                         onError: { imageError = $0 }
                     )
                     #if os(macOS)
-                    .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError)
+                    .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError) { longText in
+                        textCards.append(PastedTextCard(text: longText))
+                    }
                     #endif
                 AgentImageDrafts(images: $images)
                 if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
@@ -1334,8 +1413,8 @@ struct AgentNewSessionPage: View {
         }
         .padding(14)
         .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(focused && !dictating ? Theme.nexAgentAccent.opacity(0.65) : Theme.nexAgentBorderStrong, lineWidth: 1))
-        .shadow(color: Theme.shadowInk.opacity(focused && !dictating ? 0.06 : 0.035), radius: focused && !dictating ? 8 : 5, y: 2)
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong, lineWidth: 1))
+        .shadow(color: Theme.shadowInk.opacity(0.035), radius: 5, y: 2)
         .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 18)
     }
 
@@ -1356,7 +1435,7 @@ struct AgentNewSessionPage: View {
         if let chosenPermissions { Self.savePermission(chosenPermissions, for: engine) }
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
-                                                message: text, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
+                                                message: fullMessage, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
                                                 permissions: chosenPermissions, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
                                                 worktreeName: wtName,

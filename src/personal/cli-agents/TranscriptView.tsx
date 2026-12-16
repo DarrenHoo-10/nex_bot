@@ -13,7 +13,7 @@ import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
-import { Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, X } from "lucide-react";
+import { ArrowDown, Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, X } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
@@ -492,7 +492,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const [error, setError] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const scroll = useTranscriptScroll({ scrollRef, contentRef: listRef, observeKey: sessionKey });
+  const [showScrollPill, setShowScrollPill] = useState(false);
+  const scroll = useTranscriptScroll({
+    scrollRef,
+    contentRef: listRef,
+    observeKey: sessionKey,
+    pillShowDistance: compact ? 140 : 220,
+    pillHideDistance: compact ? 70 : 120,
+    onPillChange: setShowScrollPill,
+  });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
   const latestTranscript = useRef({ sessionKey, ...transcript, translationEnabled, translationVerdicts });
   latestTranscript.current = { sessionKey, ...transcript, translationEnabled, translationVerdicts };
@@ -857,7 +865,21 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return () => cancelAnimationFrame(id);
   }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
   const dock = useContext(ExecutionDock);
-  const turns = useMemo(() => conversationTurns(outbox.timeline, active), [outbox.timeline, active]);
+  const turns = useMemo(() => {
+    const all = conversationTurns(outbox.timeline, active);
+    if (!compact || !active || !all.length) return all;
+    const last = all[all.length - 1]!;
+    if (last.info.state !== "running") return all;
+    let lastUserIdx = -1;
+    for (let i = last.blocks.length - 1; i >= 0; i--) {
+      if (last.blocks[i]!.kind === "user") { lastUserIdx = i; break; }
+    }
+    const tailStart = lastUserIdx + 1;
+    const streamingTail = last.blocks.slice(tailStart);
+    if (streamingTail.length <= 1) return all;
+    const latest = streamingTail[streamingTail.length - 1]!;
+    return [...all.slice(0, -1), { ...last, blocks: [...last.blocks.slice(0, tailStart), latest] }];
+  }, [outbox.timeline, active, compact]);
   const visibleRows = useMemo(() => turns.flatMap(turn => turn.blocks), [turns]);
   const selectedDetail = dock?.target?.key === sessionKey ? dock.target : undefined;
   const selectedTurn = selectedDetail && selectedDetail.epoch === transcript.epoch && preview === null
@@ -1151,8 +1173,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (queued?.status === "pending") pendingStart ??= renderedRows.length;
       else pendingStart = undefined;
       if (queued) {
-        renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions}
-          onEditingChange={open => outbox.setEditor(queued.id, open)} />);
+        renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions} />);
         continue;
       }
       if (row.kind === "user") seenAssistant = false;
@@ -1294,6 +1315,17 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>
+      {showScrollPill ? (
+        <button
+          type="button"
+          className={`na-scroll-pill${compact ? " is-compact" : ""}`}
+          aria-label="回到底部"
+          onClick={() => scroll.pinToBottom("smooth")}
+        >
+          <ArrowDown size={15} strokeWidth={2.2} aria-hidden="true"/>
+          <span>回到底部</span>
+        </button>
+      ) : null}
       {!compact ? <MessageTimeline sessionKey={sessionKey} turns={timelineTurns} activeTurnId={activeTurnId} onJump={jumpToTurn} /> : null}
       {imageGallery ? <ImageLightbox items={imageGallery.items} initialIndex={imageGallery.index} onClose={() => setImageGallery(null)}/> : null}
       </ImageGalleryContext.Provider>

@@ -382,4 +382,37 @@ final class TodosTests: XCTestCase {
         XCTAssertEqual(action["version"] as? Int, 7); XCTAssertEqual(action["id"] as? String, item.id)
         XCTAssertEqual(action["action"] as? String, "complete")
     }
+
+    func testTodoAttachmentsDecodeBackwardsCompatibleAndSaveRequestOmitsNilAttachmentIds() throws {
+        // Older Core payload without `attachments` decodes cleanly with empty array.
+        let legacyJSON = """
+        {"id":"t1","title":"旧待办","description":"","owner":"me","date":"2026-12-16","priority":"普通","status":"todo","version":1,"steps":[],"result":"","log":[],"createdAt":0,"updatedAt":0}
+        """
+        let legacy = try JSONDecoder().decode(TodoItem.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacy.attachments, [])
+
+        // New payload with `attachments` decodes all fields.
+        let att = TodoAttachment(
+            id: "att_1",
+            name: "screenshot.png",
+            mime: "image/png",
+            size: 1024,
+            url: "/api/attachments/att_1",
+            previewUrl: "/api/attachments/att_1?preview=1&compact=1"
+        )
+        var withAtt = TodoItem(date: "2026-12-16")
+        withAtt.title = "带图待办"
+        withAtt.attachments = [att]
+        let decoded = try JSONDecoder().decode(TodoItem.self, from: try JSONEncoder().encode(withAtt))
+        XCTAssertEqual(decoded.attachments, [att])
+        XCTAssertTrue(att.isImage)
+
+        // Partial save with attachmentIds == nil omits key so Core preserves existing attachments.
+        let partialBody = try JSONSerialization.jsonObject(with: JSONEncoder().encode(TodoSaveRequest(item: withAtt))) as! [String: Any]
+        XCTAssertNil(partialBody["attachmentIds"])
+
+        // Explicit attachmentIds is encoded when provided.
+        let explicitBody = try JSONSerialization.jsonObject(with: JSONEncoder().encode(TodoSaveRequest(item: withAtt, attachmentIds: ["att_1"]))) as! [String: Any]
+        XCTAssertEqual(explicitBody["attachmentIds"] as? [String], ["att_1"])
+    }
 }

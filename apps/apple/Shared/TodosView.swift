@@ -1,5 +1,10 @@
 import SwiftUI
 import NexClientKit
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// Full unified Todo workspace shared by Mac and iPhone/iPad, aligned with `src/personal/todo/TodoWorkspace.tsx`:
 /// formatted period headings, Day status groups, 7-column Week board, Month calendar with event pills,
@@ -701,6 +706,11 @@ struct TodosView: View {
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(Theme.muted)
                             }
+                            if !item.attachments.isEmpty {
+                                Label("\(item.attachments.count)", systemImage: "photo")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.muted)
+                            }
                         }
                     }
                     Spacer(minLength: 6)
@@ -831,7 +841,7 @@ struct TodosView: View {
             Image(systemName: "person.fill").font(.system(size: size * 0.48)).foregroundStyle(Theme.brand)
                 .frame(width: size, height: size).background(Theme.brandSoft, in: Circle())
         } else if let bot = workspace.bot(owner) {
-            AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: size)
+            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: size)
         } else {
             Image(systemName: "person.fill").font(.system(size: size * 0.48)).foregroundStyle(Theme.muted)
                 .frame(width: size, height: size).background(Theme.secondary, in: Circle())
@@ -1036,6 +1046,7 @@ struct TodoDetailsPane: View {
     @State private var revising = false
     @State private var showingResult = false
     @State private var deleting = false
+    @State private var previewAttachment: TodoAttachment?
 
     private var lockedByAI: Bool { item.runningAI }
     private var failedTaskStatus: String? {
@@ -1181,6 +1192,43 @@ struct TodoDetailsPane: View {
                             .textSelection(.enabled)
                     }
 
+                    if !item.attachments.isEmpty {
+                        let imageAttachments = item.attachments.filter(\.isImage)
+                        let fileAttachments = item.attachments.filter { !$0.isImage }
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("附件").font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+                                Spacer()
+                                Text("\(item.attachments.count)").font(.caption2).foregroundStyle(Theme.muted).monospacedDigit()
+                            }
+                            if !imageAttachments.isEmpty {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84, maximum: 116), spacing: 8)], alignment: .leading, spacing: 8) {
+                                    ForEach(imageAttachments) { attachment in
+                                        TodoAttachmentThumbnail(workspace: workspace, attachment: attachment) {
+                                            previewAttachment = attachment
+                                        }
+                                    }
+                                }
+                            }
+                            if !fileAttachments.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(fileAttachments) { attachment in
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "doc.fill").font(.caption).foregroundStyle(Theme.muted)
+                                            Text(attachment.name).font(.caption).foregroundStyle(Theme.foreground).lineLimit(1)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.horizontal, 10).padding(.vertical, 6)
+                                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+                                    }
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
                     if !item.steps.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
@@ -1305,7 +1353,10 @@ struct TodoDetailsPane: View {
             footerActions
                 .padding(14)
         }
-        .onChange(of: item.id) { _, _ in feedback = ""; revising = false }
+        .onChange(of: item.id) { _, _ in feedback = ""; revising = false; previewAttachment = nil }
+        .sheet(item: $previewAttachment) { attachment in
+            TodoAttachmentPreviewSheet(workspace: workspace, attachment: attachment)
+        }
         .confirmationDialog("删除这条待办？", isPresented: $deleting, titleVisibility: .visible) {
             Button("删除", role: .destructive) { Task { await onAction("delete", nil) } }
             Button("取消", role: .cancel) {}
@@ -1363,5 +1414,137 @@ struct TodoDetailsPane: View {
             if busy { ProgressView().controlSize(.small) }
         }
         .disabled(busy)
+    }
+}
+
+private func todoPlatformImage(from data: Data) -> Image? {
+    #if os(macOS)
+    guard let image = NSImage(data: data) else { return nil }
+    return Image(nsImage: image)
+    #else
+    guard let image = UIImage(data: data) else { return nil }
+    return Image(uiImage: image)
+    #endif
+}
+
+private struct TodoAttachmentThumbnail: View {
+    let workspace: WorkspaceStore
+    let attachment: TodoAttachment
+    let onTap: () -> Void
+
+    @State private var image: Image?
+    @State private var animationData: Data?
+    @State private var failed = false
+
+    var body: some View {
+        Button(action: onTap) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Theme.card)
+                if let image {
+                    ChatAnimatedImage(still: image, data: animationData, contentMode: .fill, maxPixels: 320)
+                        .frame(width: 88, height: 88)
+                        .clipped()
+                } else if failed {
+                    VStack(spacing: 4) {
+                        Image(systemName: "photo").font(.system(size: 16)).foregroundStyle(Theme.muted)
+                        Text("加载失败").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                    }
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(width: 88, height: 88)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.border))
+        }
+        .buttonStyle(.plain)
+        .help("查看原图：\(attachment.name)")
+        .accessibilityLabel("附件图片 \(attachment.name)")
+        .task(id: attachment.id) {
+            image = nil
+            animationData = nil
+            failed = false
+            do {
+                let bytes = try await workspace.attachmentImage(id: attachment.id)
+                guard !Task.isCancelled else { return }
+                animationData = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                image = todoPlatformImage(from: bytes)
+                failed = image == nil
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+}
+
+private struct TodoAttachmentPreviewSheet: View {
+    let workspace: WorkspaceStore
+    let attachment: TodoAttachment
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var image: Image?
+    @State private var animationData: Data?
+    @State private var loading = true
+    @State private var errorText = ""
+    @State private var reloadToken = 0
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.background.ignoresSafeArea()
+                if let image {
+                    ChatAnimatedImage(still: image, data: animationData, contentMode: .fit, maxPixels: 2048)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(16)
+                } else if loading {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在加载原图…").font(.caption).foregroundStyle(Theme.muted)
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "photo").font(.title2).foregroundStyle(Theme.muted)
+                        Text(errorText.isEmpty ? "无法加载原图" : errorText)
+                            .font(.caption).foregroundStyle(Theme.danger)
+                            .multilineTextAlignment(.center)
+                        Button("重试") { reloadToken += 1 }
+                            .buttonStyle(.bordered)
+                    }
+                    .padding(24)
+                }
+            }
+            .navigationTitle(attachment.name.isEmpty ? "查看原图" : attachment.name)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 540, idealWidth: 720, minHeight: 420, idealHeight: 560)
+        #endif
+        .task(id: "\(attachment.id)#\(reloadToken)") {
+            loading = true
+            errorText = ""
+            do {
+                let bytes = try await workspace.attachmentFullImage(id: attachment.id)
+                guard !Task.isCancelled else { return }
+                animationData = bytes.starts(with: [0x47, 0x49, 0x46]) ? bytes : nil
+                if let decoded = todoPlatformImage(from: bytes) {
+                    image = decoded
+                } else {
+                    errorText = "无法解析图片内容"
+                }
+            } catch {
+                if !Task.isCancelled {
+                    errorText = CoreError.wrap(error).message
+                }
+            }
+            if !Task.isCancelled { loading = false }
+        }
     }
 }

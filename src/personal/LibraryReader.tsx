@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft, ChevronDown, ChevronUp, Expand, FileText, PanelLeft, PanelLeftClose, Quote, Search, Shrink, X,
+  ArrowLeft, ChevronDown, ChevronUp, Expand, FilePlus2, FileText, PanelLeft, PanelLeftClose, Pencil, Quote, Search, Shrink, Trash2, X,
 } from "lucide-react";
 import type { LibraryBook, LibraryBookSummary, LibrarySource } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
@@ -32,6 +32,7 @@ export function LibraryReader(props: ReaderProps) {
   const { summary, target, opened, refresh, checkAccess } = props;
   const [book, setBook] = useState<LibraryBook>();
   const [failure, setFailure] = useState("");
+  const [notice, setNotice] = useState(target.notice ?? "");
   const [request, setRequest] = useState({ expected: summary.revision, target });
   const reload = (restore?: ReadingTarget["restore"]) => {
     setBook(undefined);
@@ -64,12 +65,12 @@ export function LibraryReader(props: ReaderProps) {
     <button className="lib-link" type="button" onClick={props.close}><ArrowLeft size={17}/>{props.backLabel}</button>
     <LibraryStatus error={withdrawn ? "文档已变化" : failure} retry={() => reload()}/>
   </div>;
-  return <ReaderView {...props} book={book} target={request.target} reload={reload} stale={stale}/>;
+  return <ReaderView {...props} book={book} target={request.target} reload={reload} stale={stale} notice={notice} setNotice={setNotice}/>;
 }
 
-type Panel = "sources" | "find" | "outline";
-function ReaderView({ book, target, controls, blocked, update, settings, backLabel, close, related, reload, summary, checkAccess, stale }: ReaderProps & {
-  book: LibraryBook; reload(restore: ReadingTarget["restore"]): void; stale(): void;
+type Panel = "sources" | "find" | "outline" | "edit" | "create-page";
+function ReaderView({ book, target, controls, blocked, update, settings, backLabel, close, related, reload, summary, checkAccess, stale, refresh, notice: editorNotice, setNotice: setEditorNotice }: ReaderProps & {
+  book: LibraryBook; reload(restore?: ReadingTarget["restore"]): void; stale(): void; notice: string; setNotice(value: string): void;
 }) {
   const { prefs } = settings;
   const [panel, setPanel] = useState<Panel | undefined>(target.sourceId ? "sources" : undefined);
@@ -79,6 +80,14 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
   const [narrow, setNarrow] = useState(false);
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
+  const [editorTitle, setEditorTitle] = useState("");
+  const [editorSlug, setEditorSlug] = useState("");
+  const [editorSummary, setEditorSummary] = useState("");
+  const [editorContent, setEditorContent] = useState("");
+  const [editorChapterId, setEditorChapterId] = useState<string>();
+  const [editorBusy, setEditorBusy] = useState(false);
+  const [editorError, setEditorError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const outline = useRef<HTMLElement>(null);
   const findInput = useRef<HTMLInputElement>(null);
@@ -93,9 +102,137 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
   const openRelated = useCallback((next: ReadingTarget) => related(savePlace(), next), [related, savePlace]);
   const sources = useCallback((id?: string) => { setSourceId(id); setPanel("sources"); }, []);
   const start = useCallback(() => { setPanel(undefined); actions.current?.jump(); }, [actions]);
+  const jump = useCallback((anchor: string) => { setPanel(undefined); actions.current?.jump(anchor); }, [actions]);
   const phrase = find ? query : "";
-  const { content, count } = useMemo(() => renderDocument({ book, summary, headings, update, query: phrase, sources, related: openRelated, start }),
-    [book, summary, headings, update, phrase, sources, openRelated, start]);
+  const { content, count } = useMemo(() => renderDocument({ book, summary, headings, update, query: phrase, sources, related: openRelated, jump, start }),
+    [book, summary, headings, update, phrase, sources, openRelated, jump, start]);
+
+  const activeChapter = useMemo(() => {
+    const curId = current ? (() => { try { return (JSON.parse(current) as [string])[0]; } catch { return undefined; } })() : undefined;
+    return book.chapters.find(c => c.id === curId && c.documentId) ?? book.chapters.find(c => c.documentId) ?? book.chapters[0];
+  }, [book.chapters, current]);
+
+  const openCreatePage = () => {
+    setEditorTitle("");
+    setEditorSlug("");
+    setEditorSummary("");
+    setEditorContent("");
+    setEditorChapterId(undefined);
+    setEditorError("");
+    setConfirmDelete(false);
+    setPanel("create-page");
+  };
+
+  const openEditPage = () => {
+    const targetChapter = book.wikiBook
+      ? activeChapter
+      : book.chapters.find(c => c.documentId && c.rawContent !== undefined);
+    if (!targetChapter || targetChapter.rawContent === undefined) {
+      setEditorNotice("当前文档缺少完整原文，请刷新后重试");
+      return;
+    }
+    setEditorTitle(book.wikiBook ? targetChapter.title : book.title);
+    setEditorSlug(targetChapter.pageSlug ?? "");
+    setEditorSummary(targetChapter.summary ?? "");
+    setEditorContent(targetChapter.rawContent);
+    setEditorChapterId(targetChapter.id);
+    setEditorError("");
+    setConfirmDelete(false);
+    setPanel("edit");
+  };
+
+  const submitEditor = async () => {
+    if (!editorTitle.trim() || !editorContent.trim()) {
+      setEditorError("请填写标题和正文");
+      return;
+    }
+    setEditorBusy(true);
+    setEditorError("");
+    try {
+      const targetKind = book.wikiBook ? "book" : "legacy_doc";
+      const legacyDocId = book.chapters.find(c => c.documentId)?.documentId;
+      const bookKey = book.wikiBook ? book.id : (legacyDocId ?? book.id);
+      if (panel === "create-page") {
+        const res = await postLibrary("create-page", {
+          book: bookKey,
+          targetKind,
+          title: editorTitle.trim(),
+          ...(editorSlug.trim() ? { slug: editorSlug.trim() } : {}),
+          ...(editorSummary.trim() ? { summary: editorSummary.trim() } : {}),
+          content: editorContent,
+        });
+        setEditorNotice(res.warnings[0] ?? "");
+        setPanel(undefined);
+        refresh();
+        if (res.bookId !== book.id) {
+          related(
+            { focused, collapsed },
+            { bookId: res.bookId, ...(res.chapterId ? { chapterId: res.chapterId } : {}), ...(res.warnings[0] ? { notice: res.warnings[0] } : {}) },
+          );
+          return;
+        }
+        reload();
+        return;
+      } else {
+        const targetChapter = book.wikiBook
+          ? (book.chapters.find(c => c.id === editorChapterId) ?? activeChapter)
+          : book.chapters.find(c => c.documentId && c.rawContent !== undefined);
+        const pageId = book.wikiBook ? targetChapter?.documentId : undefined;
+        if (book.wikiBook && !pageId) {
+          setEditorError("缺少页面标识，请刷新后重试");
+          return;
+        }
+        const res = await postLibrary("update-page", {
+          book: book.wikiBook ? bookKey : (targetChapter?.documentId ?? bookKey),
+          targetKind,
+          ...(pageId ? { page: pageId } : {}),
+          title: editorTitle.trim(),
+          summary: editorSummary.trim(),
+          content: editorContent,
+          ...(targetChapter?.version !== undefined ? { expectedVersion: targetChapter.version } : {}),
+        });
+        setEditorNotice(res.warnings[0] ?? "");
+      }
+      setPanel(undefined);
+      refresh();
+      reload();
+    } catch (error) {
+      if (!checkAccess(error)) setEditorError(userErrorText(error, "保存失败"));
+    } finally {
+      setEditorBusy(false);
+    }
+  };
+
+  const runDelete = async () => {
+    const targetKind = book.wikiBook ? "book" : "legacy_doc";
+    const targetChapter = book.wikiBook
+      ? (book.chapters.find(c => c.id === editorChapterId) ?? activeChapter)
+      : book.chapters.find(c => c.documentId && c.rawContent !== undefined);
+    const pageId = book.wikiBook ? targetChapter?.documentId : undefined;
+    if (book.wikiBook && !pageId) {
+      setEditorError("缺少页面标识，请刷新后重试");
+      return;
+    }
+    setEditorBusy(true);
+    setEditorError("");
+    try {
+      const res = await postLibrary("delete", {
+        book: book.wikiBook ? book.id : (targetChapter?.documentId ?? book.id),
+        targetKind,
+        ...(pageId ? { page: pageId } : {}),
+        ...(targetChapter?.version !== undefined ? { expectedVersion: targetChapter.version } : {}),
+      });
+      setPanel(undefined);
+      refresh();
+      if (res.bookDeleted) close();
+      else reload();
+    } catch (error) {
+      if (!checkAccess(error)) setEditorError(userErrorText(error, "删除失败"));
+    } finally {
+      setEditorBusy(false);
+      setConfirmDelete(false);
+    }
+  };
 
   const dismiss = () => {
     setPanel(undefined);
@@ -172,11 +309,17 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
         </div> : <div className="lib-toolbar-actions">
           {book.revision !== summary.revision && <button type="button" className="lib-link" onClick={() => reload(savePlace())}>有更新</button>}
           {!useOutline && <button className="lib-icon" type="button" aria-label="展开大纲" title="展开大纲" onClick={() => narrow ? setPanel("outline") : setCollapsed(false)}><PanelLeft size={17}/></button>}
+          {book.editable && <button className="lib-icon" type="button" aria-label="新建专题页" title="新建专题页" onClick={openCreatePage}><FilePlus2 size={17}/></button>}
+          {book.editable && activeChapter?.rawContent !== undefined && <button className="lib-icon" type="button" aria-label="编辑当前页" title="编辑当前页" onClick={openEditPage}><Pencil size={16}/></button>}
           <button className="lib-icon" type="button" aria-label="在文档中查找" title="在文档中查找" onClick={openFind}><Search size={17}/></button>
           <button className="lib-icon" type="button" aria-label="来源" title="来源" onClick={() => sources()}><Quote size={17}/><span>来源</span></button>
           <i/><button className="lib-icon" type="button" aria-label="专注阅读" title="专注阅读" onClick={() => setFocused(true)}><Expand size={16}/></button>
         </div>}
       </header> : <button type="button" className="lib-icon lib-exit-focus" onClick={exitFocus} aria-label="退出专注阅读" title="退出专注阅读"><Shrink size={17}/></button>}
+      {editorNotice && <div className="lib-editor-notice" role="status">
+        <span>{editorNotice}</span>
+        <button type="button" className="lib-icon" aria-label="关闭提示" onClick={() => setEditorNotice("")}><X size={15}/></button>
+      </div>}
       <div className="lib-reading-viewport" ref={viewport} tabIndex={-1}>
         <article className="lib-manuscript" style={{ fontSize: prefs.size }} aria-label={book.title}>{content}</article>
       </div>
@@ -197,6 +340,29 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
       <section className="lib-sources" role="dialog" aria-modal="true" aria-label="文档来源">
         <div className="lib-panel-heading"><h2>文档来源</h2><button className="lib-icon" type="button" aria-label="关闭" onClick={dismiss} ref={panelFocus}><X size={18}/></button></div>
         <Sources book={book} id={sourceId} query={target.query} checkAccess={checkAccess} stale={stale}/>
+      </section>
+    </>}
+    {(panel === "edit" || panel === "create-page") && <>
+      <button type="button" className="lib-veil lib-shaded" aria-label="关闭编辑" onClick={dismiss}/>
+      <section className="lib-editor-modal" role="dialog" aria-modal="true" aria-label={panel === "create-page" ? "新建专题页" : "编辑页面"}>
+        <div className="lib-panel-heading">
+          <h2>{panel === "create-page" ? "新建专题页" : "编辑页面"}</h2>
+          <button className="lib-icon" type="button" aria-label="关闭" onClick={dismiss} ref={panelFocus}><X size={18}/></button>
+        </div>
+        <div className="lib-editor-body">
+          <label className="lib-field"><span>标题</span><input value={editorTitle} maxLength={200} onChange={e => setEditorTitle(e.target.value)}/></label>
+          {panel === "create-page" && <label className="lib-field"><span>页标识（可选，用于 [[双链]]）</span><input value={editorSlug} maxLength={64} placeholder="例如 tokens" onChange={e => setEditorSlug(e.target.value)}/></label>}
+          <label className="lib-field"><span>摘要（可选）</span><input value={editorSummary} maxLength={300} onChange={e => setEditorSummary(e.target.value)}/></label>
+          <label className="lib-field"><span>正文（Markdown，支持 [[页标识]] 互链）</span><textarea rows={14} value={editorContent} onChange={e => setEditorContent(e.target.value)}/></label>
+          {editorError && <p className="lib-editor-error" role="alert">{editorError}</p>}
+        </div>
+        <div className="lib-editor-actions">
+          {panel === "edit" && (confirmDelete ? <button type="button" className="lib-danger" disabled={editorBusy} onClick={() => void runDelete()}>确认删除</button>
+            : <button type="button" className="lib-danger-ghost" disabled={editorBusy} onClick={() => setConfirmDelete(true)}><Trash2 size={15}/>删除</button>)}
+          <div className="lib-editor-spacer"/>
+          <button type="button" disabled={editorBusy} onClick={dismiss}>取消</button>
+          <button type="button" className="lib-primary" disabled={editorBusy} onClick={() => void submitEditor()}>{editorBusy ? "保存中…" : "保存"}</button>
+        </div>
       </section>
     </>}
   </div>;

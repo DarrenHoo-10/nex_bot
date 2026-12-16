@@ -130,7 +130,7 @@ interface FakeDevice {
   reconnect(): Promise<void>;
 }
 
-async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win-dev"): Promise<FakeDevice> {
+async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win-dev", features = CAP.features): Promise<FakeDevice> {
   const pair = (await f.call("devices", { name })).data as { deviceId: string; token: string };
   const origin = f.app.origin.replace("http:", "ws:");
   let workerSeq = 0;
@@ -292,7 +292,7 @@ async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win
         computer: false,
         platform: "win32",
         identity: { hostname: name, supported: ["device.info"] },
-        cliAgents: CAP,
+        cliAgents: { ...CAP, features },
       }));
     });
     await Promise.race([until(() => device.msgs.some((m) => m.type === "bound"), "bound"), failed]);
@@ -528,6 +528,88 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
 });
 
 describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
+  async function launchFixture(features = CAP.features) {
+    const f = await fixture();
+    const dev = await connectDevice(f, "win-dev", features);
+    const leadRef: CliSessionRef = "agy:lead-launch";
+    const leadKey = `${dev.id}:${leadRef}`;
+    dev.sessions([{
+      engine: "agy", nativeId: "lead-launch", configDir: "C:/cfg", cwd: "C:/repo",
+      title: "工人启动", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.session(leadKey)?.online, "lead online");
+    return { f, dev, leadRef, leadKey } as const;
+  }
+
+  it.each([
+    { source: "worktree", branch: "feat/x", missing: "", base: "feat/x" },
+    { source: "folder", branch: "feat/x", missing: "", base: undefined },
+    { source: "worktree", branch: "feat/../x", missing: "", base: undefined },
+    { source: "worktree", branch: "feat/x", missing: "gitBranch", base: undefined },
+  ])("selects the worktree base for $source on $branch (missing feature: $missing)", async ({ source, branch, missing, base }) => {
+    const { dev, leadRef } = await launchFixture(CLI_FEATURES.filter((feature) => feature !== missing));
+    const baseOnOp = dev.onOp;
+    dev.onOp = (message) => message.op === "git"
+      ? { ok: true, result: { source, branch, head: "abc1234" } }
+      : baseOnOp(message);
+
+    const start = await dev.teamCall(leadRef, "start", { agent: "agy", title: "实现", body: "实现功能", in: "worktree" });
+    expect(start.ok).toBe(true);
+    expect(dev.started[0]?.worktree).toBeDefined();
+    expect(dev.started[0]?.worktree?.baseBranch).toBe(base);
+    expect(dev.msgs.filter((m) => m.type === "cli.op" && m.op === "git")).toHaveLength(1);
+    const ref = dev.started[0]!.ref as CliSessionRef;
+    const direct = await until(() => dev.sentTexts.find((s) => s.ref === ref), "AGY task delivered");
+    const task = await dev.teamCall(ref, "task");
+    expect(task.data?.baseRef).toBe("abc1234");
+    for (const text of [direct.text, task.text]) {
+      if (base) expect(text).toContain(`工作树只包含主会话分支 ${base} 已提交的内容。`);
+      else expect(text).not.toContain("工作树只包含主会话分支");
+    }
+  });
+
+  it("retries the same worktree request and permissions even if the lead switches branches", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const baseOnOp = dev.onOp;
+    let branch = "feat/x";
+    dev.onOp = (message) => {
+      if (message.op === "git") return { ok: true, result: { source: "worktree", branch, head: "abc1234" } };
+      if (message.op === "start" && branch === "feat/x") {
+        branch = "feat/y";
+        return { ok: false, error: { code: "device_offline" } };
+      }
+      return baseOnOp(message);
+    };
+    const start = await dev.teamCall(leadRef, "start", { agent: "codex", role: "验收", title: "验收", body: "检查结果", in: "worktree" });
+    expect(start.data?.deferred).toBe(true);
+    f.app.cliTeams.recover();
+    await until(() => dev.sentTexts.some((s) => s.ref === dev.started[0]?.ref), "retried task delivered");
+    const starts = dev.msgs.filter((m) => m.type === "cli.op" && m.op === "start");
+    expect(starts).toHaveLength(2);
+    expect(starts[0]!.args).toMatchObject({ permissions: "readonly", worktree: { baseBranch: "feat/x" } });
+    expect(starts[1]!.args).toEqual(starts[0]!.args);
+    expect(dev.msgs.filter((m) => m.type === "cli.op" && m.op === "git")).toHaveLength(1);
+    const task = await dev.teamCall(dev.started[0]!.ref as CliSessionRef, "task");
+    expect(task.text).toContain("工作树只包含主会话分支 feat/x 已提交的内容。");
+    expect(task.data?.baseRef).toBe("abc1234");
+  });
+
+  it.each([
+    { agent: "codex", role: "Code Reviewer", modes: true, expected: "readonly" },
+    { agent: "codex", role: "复核", modes: false, expected: "full" },
+    { agent: "claude", role: "审查", modes: true, expected: "full" },
+    { agent: "agy", role: "评审", modes: true, expected: "full" },
+  ])("launches $agent $role with $expected (permissionModes: $modes) and shows the same mode", async ({ agent, role, modes, expected }) => {
+    const { f, dev, leadRef, leadKey } = await launchFixture(CLI_FEATURES.filter((feature) => modes || feature !== "permissionModes"));
+
+    const start = await dev.teamCall(leadRef, "start", { agent, role, title: "检查", body: "检查结果" });
+    expect(start.ok).toBe(true);
+    expect(start.data?.permissions).toBe(expected);
+    expect(dev.started[0]?.permissions).toBe(expected);
+    const teams = await f.get(`cli-agents/teams?lead=${encodeURIComponent(leadKey)}`);
+    expect(teams.data.runs[0].workers[0].permissions).toBe(expected);
+  });
+
   it("runs Flow 9.1 (Claude lead -> AGY impl -> Codex readonly review -> follow-up -> done), enforces worker refusal & 5-worker cap", async () => {
     const f = await fixture();
     const dev = await connectDevice(f);
@@ -622,12 +704,11 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       title: "审查登录限流",
       body: "只读审查边界问题。",
       in: "agy-1",
-      permissions: "readonly",
     });
     expect(startCodex.ok).toBe(true);
     expect(startCodex.data?.worker).toBe("codex-1");
     expect(dev.started[1]?.cwd).toBe(dev.started[0]?.cwd);
-    expect(dev.started[1]?.permissions).toBe("full");
+    expect(dev.started[1]?.permissions).toBe("readonly");
 
     const codexRef = dev.started[1]!.ref as CliSessionRef;
     // Codex terminal worker gets constant 1-line pointer, NOT pasted spec
@@ -638,6 +719,8 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const codexTask = await dev.teamCall(codexRef, "task");
     expect(codexTask.ok).toBe(true);
     expect(codexTask.text).toContain("只读审查边界问题");
+    expect(codexTask.text).toContain("nex_report");
+    expect(codexTask.text).not.toContain("--file <汇报文件>");
     expect(codexTask.text).toContain("abc1234");
 
     // Codex reports findings
@@ -879,7 +962,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.sentTexts.filter((s) => s.ref === downstreamRef).length).toBe(sentBefore);
   });
 
-  it("enforces full-access permissions for collaboration workers, falls back to pointers above 32 KiB, and propagates multi-level --after failures", async () => {
+  it("keeps AGY workers at full access, falls back to pointers above 32 KiB, and propagates multi-level --after failures", async () => {
     const f = await fixture();
     const dev = await connectDevice(f);
     const leadRef: CliSessionRef = "agy:lead-r2";
@@ -890,7 +973,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     }], { full: true });
     await until(() => f.app.cliHub.session(leadKey)?.online, "lead online");
 
-    // 1. Collaboration workers always launch with permissions="full" (even if omitted or `ask` is passed).
+    // 1. AGY workers always launch with permissions="full" (even if omitted or `ask` is passed).
     const bigSpec = "X".repeat(40 * 1024);
     const s1 = await dev.teamCall(leadRef, "start", { agent: "agy", title: "大任务", body: bigSpec, permissions: "ask" });
     expect(s1.ok).toBe(true);
@@ -1015,6 +1098,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     let droppedStartOpId = "";
     let dropNextStart = true;
     dev.onOp = (message) => {
+      if (message.op === "git") return { ok: true, result: { source: "worktree", branch: "feat/x", head: "abc1234" } };
       if (message.op === "start" && dropNextStart) {
         dropNextStart = false;
         droppedStartOpId = String(message.opId);
@@ -1023,7 +1107,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       return baseOnOp(message);
     };
 
-    const s1 = await dev.teamCall(leadRef, "start", { agent: "agy", title: "丢失回执1", body: "恢复启动" });
+    const s1 = await dev.teamCall(leadRef, "start", { agent: "agy", title: "丢失回执1", body: "恢复启动", in: "worktree" });
     expect(s1.ok).toBe(false);
     expect(droppedStartOpId).toBeTruthy();
     const disp1 = f.app.store.get("SELECT status, start_op_id FROM cli_team_dispatches WHERE start_op_id=?", droppedStartOpId);
@@ -1039,7 +1123,9 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       { engine: "agy", nativeId: "w-recovered-1", configDir: "C:/cfg", cwd: "C:/repo", title: "丢失回执1", state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now() },
     ], { full: true });
     dev.send({ type: "cli.reply", opId: droppedStartOpId, ok: true, result: { ref: recoveredRef, cwd: "C:/repo" } });
-    await until(() => dev.sentTexts.some((entry) => entry.ref === recoveredRef), "recovered worker received task");
+    const recoveredTask = await until(() => dev.sentTexts.find((entry) => entry.ref === recoveredRef), "recovered worker received task");
+    expect(recoveredTask.text).toContain("工作树只包含主会话分支 feat/x 已提交的内容。");
+    expect(recoveredTask.text).toContain("abc1234");
 
     // 4b. Drop start reply for worker 2, stop worker 2 while unknown, then late reply arrives -> Core stops real device session!
     dropNextStart = true;
@@ -1088,7 +1174,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.sentTexts.filter((entry) => entry.ref === leadRef && entry.text.includes("汇报测试"))).toHaveLength(1);
   });
 
-  it("exposes live harness models, resolves/validates --model upfront, enforces full permissions, and excludes launch failures from maxWorkers", async () => {
+  it("exposes live harness models, resolves/validates --model upfront, ignores explicit permissions, and excludes launch failures from maxWorkers", async () => {
     const f = await fixture();
     const dev = await connectDevice(f);
     const leadRef: CliSessionRef = "claude:lead-models";
@@ -1114,7 +1200,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const agentsRes = await dev.teamCall(leadRef, "agents");
     expect(agentsRes.ok).toBe(true);
     expect(agentsRes.text).toContain("MODEL_PLACEHOLDER_M525");
-    expect(agentsRes.text).toContain("full（固定最高权限）");
+    expect(agentsRes.text).toContain("full（审查角色自动 readonly）");
 
     // 2. Invalid `--model` is rejected upfront with the live available model list and creates NO worker or run row.
     const badModel = await dev.teamCall(leadRef, "start", { agent: "agy", title: "无效模型", body: "测模型校验", model: "nonexistent-99" });
@@ -1123,7 +1209,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.started).toHaveLength(0);
     expect((await f.get(`cli-agents/teams?lead=${encodeURIComponent(leadKey)}`)).data.runs).toHaveLength(0);
 
-    // 3. Nicknames / display labels resolve cleanly to exact harness model IDs, and permissions stay forced to "full".
+    // 3. Resolve exact harness model IDs. A review title or explicit permissions alone cannot change the mode.
     const byHydrogen = await dev.teamCall(leadRef, "start", {
       agent: "agy", title: "写贪吃蛇", body: "实现贪吃蛇", model: "hydrogen", effort: "high", permissions: "edits",
     });

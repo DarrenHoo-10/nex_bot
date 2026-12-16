@@ -13,12 +13,16 @@ struct MainView: View {
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
     @State private var selectedTodo: String?
+    @State private var mainBotOpened = false
+    @State private var pinnedSessions: AgentPinnedSessionsStore
+    @State private var externalPeek: AgentPeekTarget?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let inspectorWidth: CGFloat = 296
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
         _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
     }
 
     private var panelOpen: Bool {
@@ -30,7 +34,41 @@ struct MainView: View {
     }
 
     private var agentWaitingCount: Int {
-        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
+        let summary = workspace.state?.cliAgents
+        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+    }
+
+    private var existingAgentSessionKeys: Set<CliSessionKey> {
+        Set(
+            agents.displaySessions
+                .filter { !agents.isDeleted($0) && !agents.isSideSession($0) && !CliLaunches.isLaunchKey($0.key) }
+                .map(\.key)
+        )
+    }
+
+    private var pinnedScope: String? {
+        let raw = workspace.sync?.coreId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? nil : raw
+    }
+
+    private var mainAgentSessionKey: CliSessionKey? {
+        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        return (ui.agentComposing == nil && !ui.agentBoard && !(canViewTimeline && ui.agentTimeline)) ? agents.selectedKey : nil
+    }
+
+    private var visiblePinnedSessions: [CliSessionKey] {
+        guard ui.page == .agents, agents.loaded, let scope = pinnedScope, pinnedSessions.scope == scope else { return [] }
+        return pinnedSessions.visible(excluding: mainAgentSessionKey, existing: existingAgentSessionKeys)
+    }
+
+    private var agentMultiActions: AgentSessionMultiActions {
+        AgentSessionMultiActions(
+            peek: { key in externalPeek = AgentPeekTarget(key: key) },
+            pinRight: { key in pinnedSessions.pin(key) },
+            isPinned: { key in pinnedSessions.contains(key) },
+            unpin: { key in pinnedSessions.unpin(key) }
+        )
     }
 
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
@@ -96,13 +134,24 @@ struct MainView: View {
     private func columns(windowWidth: CGFloat, topInset: CGFloat) -> some View {
         let reader = AgentUI.shared.reader
         let reading = reader != nil && reader?.botID == workspace.selectedBotID && ui.page == .conversation && workspace.state != nil
+        let pastedPreview = AgentUI.shared.pastedTextPreview
+        let previewingCard: PastedTextCard? = {
+            guard !reading, let pastedPreview, pastedPreview.botID == workspace.selectedBotID,
+                  ui.page == .conversation, workspace.state != nil else { return nil }
+            return AgentUI.shared.pastedTextCards[pastedPreview.botID]?.first { $0.id == pastedPreview.cardID }
+        }()
+        let hasRightDrawer = reading || previewingCard != nil
+        let showPinnedPane = !visiblePinnedSessions.isEmpty
         let navRailWidth: CGFloat = ui.navRailOpen ? 64 : 0
         let contentWidth = max(320, windowWidth - navRailWidth)
         let readerWidth = min(560, max(248, contentWidth * 0.32))
-        let allowsInspector = !reading || contentWidth >= 1380
+        let pinnedWidth = min(540, max(320, contentWidth * 0.38))
+        let allowsInspector = !hasRightDrawer || contentWidth >= 1380
         // Reserve space for the inspector even in NexAgent so switching modes keeps the divider fixed.
         let reserved = ui.inspectorVisible ? inspectorWidth : 0
-        let required = reading ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
+        let required = showPinnedPane
+            ? max(340 + reserved, 260 + pinnedWidth)
+            : hasRightDrawer ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
         let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, contentWidth - required))
         return HStack(spacing: 0) {
             if ui.navRailOpen {
@@ -127,7 +176,7 @@ struct MainView: View {
                         MemoryLibraryView(workspace: workspace) { ui.page = .conversation }
                             .background(Theme.card)
                     case .agents:
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
                     case .me:
                         MacMeView(workspace: workspace)
                     case .conversation:
@@ -155,6 +204,23 @@ struct MainView: View {
                     .frame(width: readerWidth)
                     .padding(.top, topInset)
                     .overlay(alignment: .leading) { Divider() }
+            } else if let previewingCard, let botID = pastedPreview?.botID {
+                PastedTextPreviewPane(
+                    card: previewingCard,
+                    surface: .chat,
+                    onShowInInput: {
+                        let conv = workspace.conversation(for: botID)
+                        conv.draft = PastedTextCard.appendToDraft(conv.draft, cardText: previewingCard.text)
+                        AgentUI.shared.pastedTextCards[botID]?.removeAll { $0.id == previewingCard.id }
+                        AgentUI.shared.pastedTextPreview = nil
+                        ui.composerFocusTick += 1
+                    },
+                    onClose: { AgentUI.shared.pastedTextPreview = nil }
+                )
+                .id(previewingCard.id)
+                .frame(width: readerWidth)
+                .padding(.top, topInset)
+                .overlay(alignment: .leading) { Divider() }
             }
             if panelOpen, allowsInspector, let id = workspace.selectedBotID {
                 InspectorView(workspace: workspace, botID: id)
@@ -171,7 +237,32 @@ struct MainView: View {
                     }
                     .transition(.opacity)
             }
+            if showPinnedPane {
+                AgentPinnedSessionsPane(
+                    model: agents,
+                    workspace: workspace,
+                    store: pinnedSessions,
+                    mainSessionKey: mainAgentSessionKey,
+                    existingKeys: existingAgentSessionKeys,
+                    openAssistant: { id in ui.page = .conversation; workspace.select(id) },
+                    openInMain: { key in
+                        ui.page = .agents
+                        ui.agentTimeline = false
+                        ui.agentBoard = false
+                        ui.agentComposing = nil
+                        agents.select(key)
+                    }
+                )
+                .frame(width: pinnedWidth)
+                .padding(.top, topInset)
+                .background { Theme.nexAgentCanvas.ignoresSafeArea() }
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.nexAgentBorder).frame(width: 1)
+                }
+                .transition(.opacity)
+            }
         }
+        .agentMultiSessionActions(agentMultiActions)
     }
 
     var body: some View {
@@ -195,7 +286,42 @@ struct MainView: View {
         .animation(motion, value: ui.navRailOpen)
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
+        .animation(motion, value: !visiblePinnedSessions.isEmpty)
+        .onChange(of: pinnedScope, initial: true) { _, scope in
+            guard let scope else { return }
+            pinnedSessions.setScope(scope)
+            if agents.loaded { pinnedSessions.prune(existing: existingAgentSessionKeys) }
+        }
+        .onChange(of: agents.loaded, initial: true) { _, loaded in
+            if loaded, let scope = pinnedScope, pinnedSessions.scope == scope {
+                pinnedSessions.prune(existing: existingAgentSessionKeys)
+            }
+        }
+        .onChange(of: existingAgentSessionKeys) { _, keys in
+            if agents.loaded, let scope = pinnedScope, pinnedSessions.scope == scope {
+                pinnedSessions.prune(existing: keys)
+            }
+        }
+        .sheet(item: $externalPeek) { target in
+            AgentSessionPeekSheet(
+                model: agents,
+                bots: workspace.state?.bots ?? [],
+                key: target.key,
+                pinDisabled: target.key == mainAgentSessionKey,
+                onOpen: {
+                    ui.page = .agents
+                    ui.agentTimeline = false
+                    ui.agentBoard = false
+                    ui.agentComposing = nil
+                    agents.select(target.key)
+                },
+                onPinRight: {
+                    pinnedSessions.pin(target.key)
+                }
+            )
+        }
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
+            mainBotOpened = true
             selectedTodo = id
             ui.page = .todos
         })
@@ -213,6 +339,10 @@ struct MainView: View {
         #endif
         .onAppear {
             agents.installNotifier()
+            let store = pinnedSessions
+            agents.onSessionRekey = { [weak store] oldKey, newKey in
+                store?.rekey(from: oldKey, to: newKey)
+            }
             agents.onUnauthorized = {
                 Task {
                     await workspace.refresh()
@@ -221,13 +351,16 @@ struct MainView: View {
             }
             AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
             AgentNotifier.shared.onOpenBot = { botID in
+                mainBotOpened = true
                 ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
+                mainBotOpened = true
                 ui.page = .agents
                 ui.agentTimeline = false
+                ui.agentBoard = false
                 ui.agentComposing = nil
                 agents.start()
                 agents.select(key)
@@ -243,6 +376,7 @@ struct MainView: View {
                 if ui.page == .library { ui.page = .conversation }
             }
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             AppUpdater.shared.stop()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
@@ -250,29 +384,54 @@ struct MainView: View {
             if ui.agentsVisible || agents.notificationsOn { agents.reconnect() }
         }
         .onChange(of: ui.page == .conversation, initial: true) { _, visible in
-            if !visible { AgentUI.shared.reader = nil }
+            if !visible {
+                AgentUI.shared.reader = nil
+                AgentUI.shared.pastedTextPreview = nil
+            }
             workspace.setChatVisible(visible)
         }
         .onChange(of: workspace.selectedBotID) { _, next in
             AgentUI.shared.reader = nil
-            if let next { preferences.selectedAgentID = next }
+            AgentUI.shared.pastedTextPreview = nil
+            if let next {
+                mainBotOpened = true
+                preferences.selectedAgentID = next
+            }
+        }
+        .onChange(of: workspace.state != nil, initial: true) { _, ready in
+            if ready { openInitialBotIfNeeded() }
         }
         .onChange(of: workspace.contentCacheScope) { old, new in
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
         .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }
         .task(id: workspace.connection) {
-            if workspace.connection == .connected, workspace.selectedBotID == nil {
-                let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
-                if let bot = saved ?? workspace.bots.first { workspace.select(bot.id) }
-            }
+            openInitialBotIfNeeded()
         }
         .onChange(of: model.credential?.token) { old, new in
             if new == nil { agents.stop(); return }
             if old != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {
                 agents.reconnect(force: true)
             }
+        }
+    }
+
+    private func openInitialBotIfNeeded() {
+        guard workspace.state != nil else { return }
+        if !mainBotOpened {
+            mainBotOpened = true
+            let hasFocusedTarget = workspace.selectedBotID.flatMap { workspace.conversation(for: $0).focusedMessageID } != nil
+            if ui.page == .conversation, !hasFocusedTarget, let main = workspace.bots.first(where: \.isMain) {
+                preferences.selectedAgentID = main.id
+                workspace.select(main.id)
+                return
+            }
+        }
+        if workspace.connection == .connected, workspace.selectedBotID == nil {
+            let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
+            if let bot = saved ?? workspace.bots.first { workspace.select(bot.id) }
         }
     }
 }

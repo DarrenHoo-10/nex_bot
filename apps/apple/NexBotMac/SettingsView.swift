@@ -21,7 +21,7 @@ struct SettingsView: View {
                 }
                 .frame(width: 192)
                 ZStack(alignment: .topLeading) {
-                    pane(.account) { scroll { AccountPane { confirmingLogout = true } } }
+                    pane(.account) { scroll { AccountPane(active: category == .account) { confirmingLogout = true } } }
                     if let ws = model.workspace {
                         pane(.model) { scroll { SettingsModelPane(workspace: ws, active: category == .model) } }
                         pane(.memory) { scroll { SettingsMemoryPane(workspace: ws, active: category == .memory) } }
@@ -153,7 +153,12 @@ private struct OutlineButton: View {
 
 private struct AccountPane: View {
     @Environment(AppModel.self) private var model
+    @Environment(LocalDeviceController.self) private var device
+    let active: Bool
     let requestLogout: () -> Void
+    @State private var confirmingDelete = false
+    @State private var deleting = false
+    @State private var deleteError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -175,9 +180,36 @@ private struct AccountPane: View {
                 }
             }
             if let workspace = model.workspace {
+                if active { AccountMethodsSection(workspace: workspace).id(ObjectIdentifier(workspace)) }
                 DailyPanelToggle(workspace: workspace)
                 SessionsSection(workspace: workspace)
+                VStack(alignment: .leading, spacing: 8) {
+                    OutlineButton(title: deleting ? "正在注销…" : "注销账号", danger: true) { confirmingDelete = true }
+                        .disabled(deleting)
+                    if let deleteError { Text(deleteError).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+                }
+                .padding(.top, 8)
             }
+        }
+        .alert("注销账号", isPresented: $confirmingDelete) {
+            Button("取消", role: .cancel) {}
+            Button("注销", role: .destructive, action: deleteAccount)
+        } message: {
+            Text("注销后账号立即失效，所有数据将被删除且无法恢复。")
+        }
+    }
+
+    /// Like 退出登录 once Core accepted: the login is cleared, then the updater and this Mac's executor stop.
+    /// Core's refusal (the owner account) is shown under the button.
+    private func deleteAccount() {
+        deleting = true; deleteError = nil
+        Task {
+            do {
+                try await model.deleteAccount()
+                AppUpdater.shared.stop()
+                await device.stop(revoke: true)
+            } catch { deleteError = message(of: error) }
+            deleting = false
         }
     }
 }

@@ -82,6 +82,8 @@ export class AgentModule {
   onPublished?: (botId: string, event: PublishedMessage) => void;
   /** Background jobs; set by the app once the job module exists. */
   jobs?: JobModule;
+  /** Runs inside the archive transaction: the Agent's main role, projects, session links and open dispatches end (bot-links.ts). */
+  onArchive?: (botId: string) => void;
   constructor(readonly store: CoreStore, readonly runtime: TaskRuntime) {
     store.transaction(() => {
       for (const bot of store.all("SELECT id FROM bots WHERE status!='deleted'")) this.ensure(String(bot.id));
@@ -225,6 +227,7 @@ export class AgentModule {
       for (const job of this.jobs?.openFor(botId) ?? []) this.store.run("UPDATE agent_jobs SET stopped_at=? WHERE id=? AND stopped_at IS NULL", now(), job.id);
       this.store.run("UPDATE agent_routines SET enabled=0,version=version+1 WHERE bot_id=?", botId);
       this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='助手已归档',finished_at=? WHERE status='pending' AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", now(), botId);
+      this.onArchive?.(botId);
       this.store.audit("agent.archive", "bot", botId, { version: version + 1 });
     });
     this.runtime.changed();
@@ -248,8 +251,9 @@ export class AgentModule {
       return messageId;
     });
   }
-  /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card). */
-  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session): { taskId: string; conversationId: string } | null {
+  /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card).
+   * `display` is what the chat shows when the model needs more than the user should read. */
+  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string): { taskId: string; conversationId: string } | null {
     content = text(content);
     sourceKey = text(sourceKey, 200);
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, this.store.workspace, this.store.owner)) {
@@ -274,7 +278,7 @@ export class AgentModule {
       if (!this.store.get("SELECT conversation_id FROM agent_topics WHERE conversation_id=?", targetConv)) {
         this.store.run("UPDATE agent_inboxes SET active_task_id=? WHERE bot_id=?", acceptedTaskId, botId);
       }
-      this.publish(botId, "system", "activity", content, sourceKey, acceptedTaskId, null, now(), targetConv);
+      this.publish(botId, "system", "activity", display ? text(display) : content, sourceKey, acceptedTaskId, null, now(), targetConv);
       return acceptedTaskId;
     });
     this.runtime.input(targetConv, content, sourceKey, sessionId, "system");
@@ -284,6 +288,17 @@ export class AgentModule {
   active(botId: string) {
     // Only direct owner work can be steered by the primary conversation.
     return this.store.get("SELECT t.* FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE l.bot_id=? AND l.origin='owner' AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=t.conversation_id) AND t.ended_at IS NULL ORDER BY t.created_at LIMIT 1", botId);
+  }
+  /** Returns this Agent's open main conversation, creating and binding it when absent (e.g. a fresh replacement). */
+  mainConversation(botId: string): string {
+    return this.store.transaction(() => {
+      this.ensure(botId);
+      const bound = this.store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", botId);
+      if (bound) return String(bound.conversation_id);
+      const conversationId = this.store.createConversation(botId, "连续对话");
+      this.store.run("INSERT INTO assistant_conversations VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET conversation_id=excluded.conversation_id", botId, conversationId);
+      return conversationId;
+    });
   }
   send(botId: string, content: string, clientId: string, sessionId?: string): {taskId:string;conversationId:string;messageId:string};
   send(botId: string, content: string, clientId: string, sessionId: string | undefined, options: TopicInputOptions): {taskId:string|null;conversationId:string;messageId:string;queued?:boolean};
@@ -302,9 +317,7 @@ export class AgentModule {
       const receipt = this.store.get("SELECT * FROM agent_input_receipts WHERE bot_id=? AND client_message_id=?", botId, clientId);
       if (receipt) { if (receipt.request_hash !== digest) throw new Error("同一消息 ID 的内容不同"); return { taskId: String(receipt.task_id), conversationId: String(receipt.conversation_id), replay: true }; }
       const active = this.active(botId);
-      const bound = this.store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", botId);
-      const conversationId = active ? String(active.conversation_id) : bound ? String(bound.conversation_id) : this.store.createConversation(botId, "连续对话");
-      if (!active) this.store.run("INSERT INTO assistant_conversations VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET conversation_id=excluded.conversation_id", botId, conversationId);
+      const conversationId = active ? String(active.conversation_id) : this.mainConversation(botId);
       const taskId = this.store.accept(conversationId, content, clientId, sessionId);
       this.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", taskId, botId, "owner", `owner-task:${taskId}`);
       this.store.insert("agent_input_receipts", { bot_id: botId, client_message_id: clientId, request_hash: digest, task_id: taskId, conversation_id: conversationId });
@@ -828,6 +841,6 @@ export class AgentModule {
     const mainUnread = "(SELECT COUNT(*) FROM " + visibleInbox + " m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))";
     const topicUnread = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%')";
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
-    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at");
+    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at,EXISTS(SELECT 1 FROM agent_roles r WHERE r.bot_id=b.id AND r.role='main' AND r.workspace_id=b.workspace_id AND r.owner_user_id=b.owner_user_id) is_main FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY is_main DESC,b.created_at");
   }
 }

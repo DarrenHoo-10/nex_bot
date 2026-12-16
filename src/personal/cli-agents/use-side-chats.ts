@@ -1,11 +1,12 @@
-import {useCallback,useRef,useState} from "react";
-import type {CliSessionKey,CliSessionView} from "../../../shared/cli-agents";
+import {useCallback,useEffect,useRef,useState} from "react";
+import {isCliKey,type CliSessionKey,type CliSessionView} from "../../../shared/cli-agents";
 import {useReview} from "./WorkbenchReview";
 import {CliApiError,branchSession,deleteWorkbenchSession,sendMessage,startSession} from "./api";
 import {transferGoal} from "./composer-additions";
 import {discardComposerDraft} from "./Composer";
 import {resolveFileRef,type FileRef} from "../../../shared/cli-files";
 import {fileTabTitle,type FileTabTarget} from "./FileTab";
+import {listTitle} from "./session-model";
 
 export interface ExecutionTarget {
   key: CliSessionKey;
@@ -22,8 +23,27 @@ interface Draft {
 export interface SideChatHost {
   /** Core's rows by native key: kind, parent session and display title */
   meta:ReadonlyMap<CliSessionKey,{title:string;parent?:CliSessionKey|null;kind?:"fork"|"side"|"worker"}>;
+  /** Optional display title resolver (e.g. including worker titles) for pinned tabs. */
+  title?(key:CliSessionKey):string;
   /** a row or a session was created: read the tree and the session list again */
   refresh():void;
+}
+
+export interface SideChatOptions {
+  /** Pinned tabs are desktop-only (>=1024px); when false they are neither shown nor pinned. */
+  pinnedEnabled?: boolean;
+  /** True once the session list has loaded, so persisted missing keys can be pruned safely. */
+  sessionsLoaded?: boolean;
+  /** Account/workspace identifier so switching accounts never shares or clears another account's pins. */
+  storageScope?: string;
+}
+
+export interface SideTab {
+  id: string;
+  title: string;
+  pinned?: CliSessionKey;
+  file?: boolean;
+  page?: boolean;
 }
 
 /** What a draft has already done in Core. A retry of a failed first send picks
@@ -34,15 +54,69 @@ interface Attempt {
 }
 
 const MAX_FILE_TABS=3;
+export const MAX_PINNED_TABS=3;
+export const PINNED_SESSIONS_KEY="nexbot.cliPinned";
+export const pinnedStorageKey=(scope?:string)=>scope ? `${PINNED_SESSIONS_KEY}:${scope}` : PINNED_SESSIONS_KEY;
+const pinTabId=(key:CliSessionKey)=>"pin:"+key;
 export const quotedText=(quote:string,text:string)=>"引用「"+quote+"」\n\n"+text;
 const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 
-export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[],host?:SideChatHost) {
+function readPinned(storageKey:string):CliSessionKey[] {
+  try {
+    let raw=localStorage.getItem(storageKey);
+    // Pins saved before they were kept per account move to the first account that reads them.
+    if(!raw && storageKey!==PINNED_SESSIONS_KEY){
+      const legacy=localStorage.getItem(PINNED_SESSIONS_KEY);
+      if(legacy){localStorage.setItem(storageKey,legacy);localStorage.removeItem(PINNED_SESSIONS_KEY);raw=legacy;}
+    }
+    if(!raw)return [];
+    const parsed:unknown=JSON.parse(raw);
+    if(!Array.isArray(parsed))return [];
+    const seen=new Set<CliSessionKey>();
+    const keys:CliSessionKey[]=[];
+    for(const entry of parsed) {
+      if(isCliKey(entry) && !seen.has(entry)){seen.add(entry);keys.push(entry);}
+    }
+    return keys.slice(-MAX_PINNED_TABS);
+  } catch { return []; }
+}
+
+function writePinned(storageKey:string,keys:readonly CliSessionKey[]):void {
+  try {
+    if(keys.length)localStorage.setItem(storageKey,JSON.stringify(keys));
+    else localStorage.removeItem(storageKey);
+  } catch { /* storage unavailable */ }
+}
+
+export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[],host?:SideChatHost,options?:SideChatOptions) {
   const review=useReview();
+  const pinnedEnabled=options?.pinnedEnabled ?? true;
+  const sessionsLoaded=options?.sessionsLoaded ?? true;
+  const storageKey=pinnedStorageKey(options?.storageScope);
+  const storageKeyRef=useRef(storageKey);
+  storageKeyRef.current=storageKey;
   const [drafts,setDrafts]=useState<Draft[]>([]);
   const [active,setActive]=useState<string|null>(null);
   const [closed,setClosed]=useState<string[]>([]);
   const [terminals,setTerminals]=useState<CliSessionKey[]>([]);
+  // per-account pinned sessions, kept across main-session switches and persisted in localStorage
+  const [pinned,setPinned]=useState<CliSessionKey[]>(()=>{
+    const saved=readPinned(storageKey);
+    if(!sessionsLoaded)return saved;
+    const present=new Set(sessions.map(s=>s.key));
+    const valid=saved.filter(key=>present.has(key));
+    if(valid.length!==saved.length)writePinned(storageKey,valid);
+    return valid;
+  });
+  const loadedScopeRef=useRef(storageKey);
+  useEffect(()=>{
+    if(loadedScopeRef.current===storageKey)return;
+    loadedScopeRef.current=storageKey;
+    setPinned(readPinned(storageKey));
+    setActive(current=>current?.startsWith("pin:") ? null : current);
+  },[storageKey]);
+  // sessions promoted to a new key (e.g. stopped side chat resumed) stay visible until Core lists the new key
+  const [promoted,setPromoted]=useState<Array<{key:CliSessionKey;parent:CliSessionKey;title:string;session:CliSessionView}>>([]);
   // file viewer tabs, kept per main session like side chats
   const [files,setFiles]=useState<(FileTabTarget&{parent:CliSessionKey;title?:string})[]>([]);
   const terminalId="terminal:"+parent;
@@ -53,31 +127,80 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const attempts=useRef(new Map<string,Attempt>());
   const parentRef=useRef(parent);
   parentRef.current=parent;
+  const pinnedEnabledRef=useRef(pinnedEnabled);
+  pinnedEnabledRef.current=pinnedEnabled;
   const local=drafts.filter(d=>d.parent===parent);
   const byKey=new Map(sessions.map(s=>[s.key,s]));
   const byKeyRef=useRef(byKey);
   byKeyRef.current=byKey;
+  useEffect(()=>{
+    if(!sessionsLoaded || loadedScopeRef.current!==storageKey)return;
+    setPinned(current=>{
+      const next=current.filter(key=>byKeyRef.current.has(key));
+      if(next.length===current.length)return current;
+      writePinned(storageKeyRef.current,next);
+      return next;
+    });
+  },[sessionsLoaded,sessions,storageKey]);
   // a side chat NexAgent started (a workbench row), or one the desktop app recorded (a /btw question, Core's `sideOf`)
   const nativeSide=(key:CliSessionKey):CliSessionKey|undefined=>{const s=byKey.get(key);return s?.sideOf?`${s.deviceId}:${s.engine}:${s.sideOf}` as CliSessionKey:undefined};
   const sideOf=(key:CliSessionKey)=>review ? (review.records[key]?.kind==="side" && !review.records[key].deleted ? review.records[key].parent : undefined)
     : (host?.meta.get(key)?.kind==="side" ? host.meta.get(key)?.parent ?? undefined : nativeSide(key));
   const remote=sessions.filter(s=>parent!==null && sideOf(s.key)===parent);
-  const remoteTitle=(key:CliSessionKey)=>(review?.records[key]?.title ?? host?.meta.get(key)?.title) || byKey.get(key)?.title || "侧边聊天";
+  const remoteKeys=new Set(remote.map(s=>s.key));
+  const pendingPromoted=promoted.filter(p=>parent!==null && p.parent===parent && !remoteKeys.has(p.key));
+  const remoteTitle=(key:CliSessionKey)=>(review?.records[key]?.title ?? host?.meta.get(key)?.title) || byKey.get(key)?.title || pendingPromoted.find(p=>p.key===key)?.title || "侧边聊天";
+  const pinnedTitle=(key:CliSessionKey)=>{
+    const custom=host?.title?.(key);
+    if(custom)return custom;
+    const entry=byKey.get(key);
+    const rename=review?.records[key]?.title ?? host?.meta.get(key)?.title;
+    return entry ? listTitle(entry,rename) : rename || "会话";
+  };
+  const pinnedTabs:SideTab[]=pinnedEnabled
+    ? pinned.filter(key=>key!==parent && byKey.has(key)).map(key=>({id:pinTabId(key),title:pinnedTitle(key),pinned:key}))
+    : [];
   const target=executions.find(entry=>entry.parent===parent && byKey.has(entry.key));
   const execution=active===executionId ? target : undefined;
-  const tabs=[
+  const tabs:SideTab[]=[
+    ...pinnedTabs,
     ...remote.filter(s=>!closed.includes(s.key) && !local.some(d=>d.target===s.key)).map(s=>({id:s.key,title:remoteTitle(s.key)})),
-    ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||"侧边聊天"})),
+    ...pendingPromoted.filter(p=>!closed.includes(p.key) && !local.some(d=>d.target===p.key)).map(p=>({id:p.key,title:p.title})),
+    ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||d.message.slice(0,24)||"侧边聊天"})),
     ...files.filter(f=>f.parent===parent).map(f=>({id:f.id,title:f.title||fileTabTitle(f),file:true,page:/\.html?$/i.test(f.ref.path)})),
     ...(parent && terminals.includes(parent)?[{id:terminalId,title:"远程终端"}]:[]),
     ...(target?[{id:executionId,title:"执行详情"}]:[])
   ];
   const selected=tabs.find(t=>t.id===active);
   const file=files.find(f=>f.id===active && f.parent===parent);
-  const isChatTab=(t:{id:string;file?:boolean})=>t.id!==terminalId && t.id!==executionId && !t.file;
+  const isChatTab=(t:SideTab)=>t.id!==terminalId && t.id!==executionId && !t.file && !t.pinned;
   const draft=local.find(d=>d.id===active);
+  const pinnedSession=selected?.pinned ? byKey.get(selected.pinned) : undefined;
+  const draftSession=draft && draft.sent && draft.target
+    ? (sessions.find(s=>s.key===draft.target) ?? {...draft.source,key:draft.target,title:draft.quote.slice(0,24)||"侧边聊天",state:"running" as const,updatedAt:Date.now()})
+    : undefined;
   // Keep the source compact pane subscribed while its own detail tab is visible.
-  const session=execution?.source ? byKey.get(execution.key) : draft ? (draft.sent ? sessions.find(s=>s.key===draft.target) : undefined) : remote.find(s=>s.key===active);
+  const session=execution?.source ? byKey.get(execution.key) : pinnedSession ?? (draft ? draftSession : (remote.find(s=>s.key===active) ?? pendingPromoted.find(p=>p.key===active)?.session));
+  const pin=useCallback((key:CliSessionKey)=>{
+    if(!pinnedEnabledRef.current || !byKeyRef.current.has(key))return;
+    setPinned(current=>{
+      if(current.includes(key))return current;
+      const next=[...current.slice(-(MAX_PINNED_TABS-1)),key];
+      writePinned(storageKeyRef.current,next);
+      return next;
+    });
+    setActive(pinTabId(key));
+  },[]);
+  const rekeyPinned=useCallback((previous:CliSessionKey,nextKey:CliSessionKey)=>{
+    if(previous===nextKey)return;
+    setPinned(current=>{
+      if(!current.includes(previous))return current;
+      const next=current.map(entry=>entry===previous?nextKey:entry).filter((entry,index,list)=>list.indexOf(entry)===index);
+      writePinned(storageKeyRef.current,next);
+      return next;
+    });
+    setActive(current=>current===pinTabId(previous)?pinTabId(nextKey):current);
+  },[]);
   function openExecution(next: ExecutionTarget) {
     if(!parent || (next.key!==parent && next.key!==session?.key))return;
     const source=next.key===parent ? undefined : active ?? undefined;
@@ -92,7 +215,7 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     const record=review?.records[source.key];
     const side=review ? record?.kind==="side" ? record.parent : undefined : sideOf(source.key);
     const owner=side ?? source.key;
-    if(!fresh && !quote && owner===parent) {
+    if(!fresh && !quote && !message && owner===parent) {
       if(selected && isChatTab(selected))return;
       const existing=tabs.filter(isChatTab).at(-1)?.id ?? remote[0]?.key;
       if(existing){setClosed(c=>c.filter(k=>k!==existing));setActive(existing);return}
@@ -136,6 +259,16 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
       setExecutions(current=>current.filter(entry=>entry.parent!==parent));
       if(active===executionId)setActive(null);
     }
+    const pinnedKey=id.startsWith("pin:") ? id.slice(4) as CliSessionKey : undefined;
+    if(pinnedKey && pinned.includes(pinnedKey)) {
+      setPinned(current=>{
+        const next=current.filter(key=>key!==pinnedKey);
+        writePinned(storageKeyRef.current,next);
+        return next;
+      });
+      if(active===id)setActive(tabs.filter(tab=>tab.id!==id).at(-1)?.id??null);
+      return;
+    }
     if(files.some(f=>f.id===id)) {
       setFiles(current=>current.filter(f=>f.id!==id));
       if(active===id)setActive(tabs.filter(tab=>tab.id!==id).at(-1)?.id??null);
@@ -156,6 +289,7 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
       attempts.current.delete(id);
     }
     const remoteKey=item?.target ?? id;
+    setPromoted(current=>current.filter(p=>p.key!==remoteKey && p.key!==id));
     setClosed(current=>[...current,remoteKey]);
     if(id===active)setActive(tabs.filter(t=>t.id!==id).at(-1)?.id??null);
   }
@@ -216,12 +350,37 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
       patch(d.id,{sent:true});
     }finally{sending.current.delete(d.id);patch(d.id,{busy:false})}
   }
-  function changeSession(key:CliSessionKey) {
-    if(draft)patch(draft.id,{target:key});else setActive(key);
+  function changeSession(key:CliSessionKey, previous?:CliSessionKey) {
+    if(previous && previous!==key) {
+      rekeyPinned(previous, key);
+    }
+    if(selected?.pinned) {
+      const oldKey=selected.pinned;
+      if(oldKey!==key) rekeyPinned(oldKey, key);
+      setActive(pinTabId(key));
+      return;
+    }
+    if(draft){
+      patch(draft.id,{target:key});
+      return;
+    }
+    const prevKey = active as CliSessionKey | null;
+    const prevSession = session ?? (prevKey ? byKey.get(prevKey) : undefined);
+    const owner = parentRef.current;
+    if (owner && prevSession) {
+      const title = prevKey ? remoteTitle(prevKey) : prevSession.title || "侧边聊天";
+      setPromoted(current => [
+        ...current.filter(p => p.key !== key && p.key !== prevKey),
+        { key, parent: owner, title, session: { ...prevSession, key, state: "running", updatedAt: Date.now() } },
+      ]);
+      setClosed(current => current.filter(k => k !== key));
+      host?.refresh();
+    }
+    setActive(key);
   }
   /** An HTML page names its tab with its own <title>. */
   function titleFile(id:string,title:string) {
     setFiles(current=>current.some(f=>f.id===id && f.title!==title)?current.map(f=>f.id===id?{...f,title}:f):current);
   }
-  return {selected,tabs,draft,session,file,open,openFile,titleFile,openTerminal,terminalId,execution,executionId,openExecution,close,send,patch,select:setActive,changeSession};
+  return {selected,tabs,draft,session,pinned,pinnedSession,pin,rekeyPinned,file,open,openFile,titleFile,openTerminal,terminalId,execution,executionId,openExecution,close,send,patch,select:setActive,changeSession};
 }

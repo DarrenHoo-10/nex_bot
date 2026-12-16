@@ -198,7 +198,7 @@ private struct NavRailButton<Icon: View>: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(title)
-        .accessibilityLabel(badge > 0 ? "\(title)，\(badge) 项待处理" : title)
+        .accessibilityLabel(badge > 0 ? (agentAccent ? "Agent，\(badge) 个需要你处理" : "\(title)，\(badge) 项待处理") : title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

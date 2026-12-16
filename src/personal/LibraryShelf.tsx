@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDownWideNarrow, ArrowLeft, BookOpen, Bot, Check, ChevronRight, History, Inbox, Layers, LayoutGrid,
-  List, LockKeyhole, Menu, PanelLeftClose, PanelLeftOpen, Search, SquareTerminal, Star, X,
+  List, LockKeyhole, Menu, PanelLeftClose, PanelLeftOpen, Plus, Search, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { LibraryBookSummary, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
@@ -20,6 +20,8 @@ interface Props {
   account(compact: boolean): ReactNode;
   onExit(): void;
   onSettings(): void;
+  /** Reloads the shelf, e.g. after a new book is created. */
+  refresh(): void;
   update: UpdateReading;
   checkAccess(error: unknown): boolean;
   open(target: ReadingTarget): void;
@@ -77,13 +79,18 @@ function useSearch(query: string, revision: string, active: boolean, checkAccess
   return { results: current, retry: () => setAttempt(value => value + 1) };
 }
 
-export function LibraryShelf({ active, shelf, controls, account, onExit, onSettings, update, checkAccess, open, browse }: Props) {
+export function LibraryShelf({ active, shelf, controls, account, onExit, onSettings, refresh, update, checkAccess, open, browse }: Props) {
   const [area, setArea] = useState<Area>("home");
   const [order, setOrder] = useState<Order>("default");
   const [list, setList] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [menu, setMenu] = useState<"nav" | "sort">();
+  const [menu, setMenu] = useState<"nav" | "sort" | "create">();
   const [query, setQuery] = useState("");
+  const [newTitle, setNewTitle] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [newContent, setNewContent] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const lastOpened = useRef<HTMLElement | null>(null);
@@ -212,6 +219,9 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
             }}/>
           {query ? <button type="button" className="lib-icon" aria-label="清空搜索" onClick={clear}><X size={15}/></button> : <kbd>/</kbd>}
         </div>
+        <button type="button" className="lib-icon" aria-label="新建知识库" title="新建知识库" onClick={() => {
+          setNewTitle(""); setNewDesc(""); setNewContent(""); setCreateError(""); setMenu("create");
+        }}><Plus size={18}/></button>
         {area === "home" && !needle && books.length > 0 && <>
           <div className="lib-sort">
             <button type="button" className="lib-icon" aria-label="排序" title="排序" aria-expanded={menu === "sort"} onClick={() => setMenu(menu === "sort" ? undefined : "sort")}><ArrowDownWideNarrow size={18}/></button>
@@ -271,5 +281,36 @@ export function LibraryShelf({ active, shelf, controls, account, onExit, onSetti
         </div>
       </div>
     </div>
+    {menu === "create" && <>
+      <button type="button" className="lib-veil lib-shaded" aria-label="关闭新建知识库" onClick={dismiss}/>
+      <section className="lib-editor-modal" role="dialog" aria-modal="true" aria-label="新建知识库">
+        <div className="lib-panel-heading"><h2>新建知识库</h2><button className="lib-icon" type="button" aria-label="关闭" onClick={dismiss} ref={closeMenu}><X size={18}/></button></div>
+        <div className="lib-editor-body">
+          <label className="lib-field"><span>书名</span><input value={newTitle} maxLength={200} placeholder="例如：前端规范" onChange={e => setNewTitle(e.target.value)}/></label>
+          <label className="lib-field"><span>简介（可选）</span><input value={newDesc} maxLength={500} onChange={e => setNewDesc(e.target.value)}/></label>
+          <label className="lib-field"><span>索引页正文（Markdown）</span><textarea rows={10} value={newContent} placeholder="可先写总览并用 [[专题页]] 建立互链" onChange={e => setNewContent(e.target.value)}/></label>
+          {createError && <p className="lib-editor-error" role="alert">{createError}</p>}
+        </div>
+        <div className="lib-editor-actions">
+          <div className="lib-editor-spacer"/>
+          <button type="button" disabled={creating} onClick={dismiss}>取消</button>
+          <button type="button" className="lib-primary" disabled={creating} onClick={() => {
+            if (!newTitle.trim()) { setCreateError("请填写书名"); return; }
+            setCreating(true); setCreateError("");
+            void postLibrary("create-book", {
+              title: newTitle.trim(),
+              ...(newDesc.trim() ? { description: newDesc.trim() } : {}),
+              indexContent: newContent.trim() || `# ${newTitle.trim()}\n\n待补充索引与专题页。`,
+            }).then(res => {
+              dismiss();
+              refresh();
+              open({ bookId: res.bookId, ...(res.warnings[0] ? { notice: res.warnings[0] } : {}) });
+            }).catch((error: unknown) => {
+              if (!checkAccess(error)) setCreateError(userErrorText(error, "创建失败"));
+            }).finally(() => setCreating(false));
+          }}>{creating ? "创建中…" : "创建"}</button>
+        </div>
+      </section>
+    </>}
   </div>;
 }

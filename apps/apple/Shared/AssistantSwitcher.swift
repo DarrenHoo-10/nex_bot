@@ -98,7 +98,7 @@ struct AssistantSwitcher: View {
     private func option(_ assistant: Bot, highlighted: Bool) -> some View {
         Button { choose(assistant.id) } label: {
             HStack(spacing: 8) {
-                AgentAvatar(appearance: .of(assistant, firstID: assistants.first?.id), size: 30).accessibilityHidden(true)
+                AgentAvatar(appearance: .of(assistant, in: assistants), size: 30).accessibilityHidden(true)
                 Text(assistant.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
             }
             .padding(.horizontal, 8)

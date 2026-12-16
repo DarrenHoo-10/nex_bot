@@ -11,11 +11,18 @@ public struct LibraryPosition: Decodable, Sendable, Equatable {
     }
 }
 
+public struct LibraryWikiLink: Decodable, Sendable, Equatable {
+    public let bookId, bookSlug, chapterId, pageSlug, title, linkText: String
+}
+
 public struct LibraryChapterSummary: Decodable, Sendable, Identifiable {
     public let id, title, revision: String
     public let updatedAt: Double
     public let contributors: [String]
     public var saved, unread: Bool
+    public let documentId, pageSlug, summary: String?
+    public let version: Int?
+    public let isIndex: Bool?
 }
 
 public enum LibraryCover: String, Decodable, Sendable {
@@ -29,6 +36,8 @@ public struct LibraryBookSummary: Decodable, Sendable, Identifiable {
     public let updatedAt: Double
     public var chapters: [LibraryChapterSummary]
     public var position: LibraryPosition?
+    public let bookSlug: String?
+    public let wikiBook, editable: Bool?
 }
 
 public struct MemoryShelf: Decodable, Sendable {
@@ -57,6 +66,10 @@ public struct LibraryChapter: Decodable, Sendable, Identifiable {
     public let saved, unread: Bool
     public let blocks: [LibraryBlock]
     public let changedBlockIds: [String]
+    public let documentId, pageSlug, summary, rawContent: String?
+    public let version: Int?
+    public let isIndex: Bool?
+    public let outLinks, backLinks: [LibraryWikiLink]?
 }
 
 public struct LibraryBook: Decodable, Sendable, Identifiable {
@@ -72,6 +85,8 @@ public struct LibraryBook: Decodable, Sendable, Identifiable {
     public let memoryCount, documentCount: Int
     public let sourceIds: [String]
     public let related: [Related]
+    public let bookSlug: String?
+    public let wikiBook, editable: Bool?
 }
 
 public struct LibrarySource: Decodable, Sendable, Identifiable {
@@ -132,5 +147,60 @@ extension CoreClient {
     public func setLibraryComposition(enabled: Bool) async throws {
         let receipt: LibraryReceipt = try await post("/api/memory/library/options", body: ["composeEnabled": enabled])
         guard receipt.ok else { throw CoreError(kind: .decoding, message: "整理设置未保存") }
+    }
+    public struct LibraryCreateBookResult: Decodable, Sendable {
+        public let ok: Bool
+        public let bookId, slug: String
+        public let warnings: [String]
+    }
+    public struct LibraryCreatePageResult: Decodable, Sendable {
+        public let ok: Bool
+        public let bookId, documentId, pageSlug: String
+        public let chapterId: String?
+        public let version: Int
+        public let warnings: [String]
+    }
+    public struct LibraryUpdatePageResult: Decodable, Sendable {
+        public let ok: Bool
+        public let documentId: String
+        public let version: Int
+        public let warnings: [String]
+    }
+    public struct LibraryDeleteResult: Decodable, Sendable {
+        public let ok: Bool
+        public let kind: String
+        public let count: Int
+        public let bookDeleted: Bool
+    }
+    public func createLibraryBook(title: String, description: String? = nil, indexContent: String? = nil) async throws -> LibraryCreateBookResult {
+        var payload: [String: String] = ["title": title]
+        if let description, !description.isEmpty { payload["description"] = description }
+        if let indexContent, !indexContent.isEmpty { payload["indexContent"] = indexContent }
+        return try await post("/api/memory/library/create-book", body: payload)
+    }
+    public func createLibraryPage(book: String, targetKind: String? = nil, title: String, slug: String? = nil, summary: String? = nil, content: String) async throws -> LibraryCreatePageResult {
+        var payload: [String: String] = ["book": book, "title": title, "content": content]
+        if let targetKind, !targetKind.isEmpty { payload["targetKind"] = targetKind }
+        if let slug, !slug.isEmpty { payload["slug"] = slug }
+        if let summary, !summary.isEmpty { payload["summary"] = summary }
+        return try await post("/api/memory/library/create-page", body: payload)
+    }
+    public func updateLibraryPage(book: String, targetKind: String? = nil, page: String? = nil, title: String, summary: String? = nil, content: String, expectedVersion: Int? = nil) async throws -> LibraryUpdatePageResult {
+        struct Body: Encodable, Sendable {
+            let book: String
+            let targetKind, page, title, summary, content: String?
+            let expectedVersion: Int?
+        }
+        return try await post("/api/memory/library/update-page", body: Body(book: book, targetKind: targetKind, page: page, title: title, summary: summary, content: content, expectedVersion: expectedVersion))
+    }
+    public func deleteLibraryTarget(book: String, targetKind: String? = nil, page: String? = nil, expectedVersion: Int? = nil) async throws -> LibraryDeleteResult {
+        struct Body: Encodable, Sendable {
+            let book: String
+            let targetKind, page: String?
+            let expectedVersion: Int?
+        }
+        let result: LibraryDeleteResult = try await post("/api/memory/library/delete", body: Body(book: book, targetKind: targetKind, page: page, expectedVersion: expectedVersion))
+        guard result.ok else { throw CoreError(kind: .decoding, message: "知识库删除失败") }
+        return result
     }
 }

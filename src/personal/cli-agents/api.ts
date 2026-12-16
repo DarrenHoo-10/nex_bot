@@ -1,6 +1,7 @@
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
+import { api } from "../api";
 import {
   CLI_ATTACH_MAX_BYTES,
   CLI_ATTACH_NAME_MAX,
@@ -51,6 +52,8 @@ import {
   type CliTeamRunView,
   type CliTeamSettings,
 } from "./team";
+import { parseBoard } from "./board";
+import type { CliBoard } from "../../../shared/cli-board";
 import type {
   CliStatsActivityResponse,
   CliStatsModelsResponse,
@@ -60,6 +63,18 @@ import type {
 } from "../../../shared/cli-stats";
 
 import { httpErrorText, isTechnicalMessage, readJson, userErrorText } from "../../lib/http-errors";
+
+export function markSeen(target: { key: CliSessionKey } | { all: true }) {
+  return call<{ ok: true }>("/seen", target);
+}
+
+export function reportDraft(key: CliSessionKey, active: boolean) {
+  return call<{ ok: true }>("/draft", { key, active });
+}
+
+export function cancelDispatch(target: { id?: string; key?: CliSessionKey }) {
+  return api<{ ok: true; cancelled: boolean; id?: string; key?: CliSessionKey }>("bots/dispatches/cancel", target);
+}
 
 export function fetchSummarySettings(signal: AbortSignal) {
   return call<{available:boolean}>("/summary-settings",undefined,"GET",signal);
@@ -71,6 +86,10 @@ export function fetchSessionSummary(key: string, signal: AbortSignal) {
 
 export function fetchTimeline(from: number, to: number, signal: AbortSignal) {
   return call<import("../../../shared/cli-timeline").CliTimeline>(`/timeline?from=${from}&to=${to}`, undefined, "GET", signal);
+}
+
+export async function fetchBoard(signal?: AbortSignal): Promise<CliBoard> {
+  return parseBoard(await call<unknown>("/board", undefined, "GET", signal));
 }
 
 export class CliApiError extends Error {

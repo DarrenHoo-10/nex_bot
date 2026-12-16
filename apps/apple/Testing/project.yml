@@ -47,6 +47,10 @@ targetTemplates:
       - path: ../Shared/WorkspaceSurface.swift
       - path: ../Shared/AgentTimelineView.swift
       - path: ../Shared/AgentSessionsView.swift
+      - path: ../Shared/AgentAttentionViews.swift
+      - path: ../Shared/AgentTaskBoardView.swift
+      - path: ../Shared/AgentSessionPeek.swift
+      - path: ../Shared/AgentPinnedSessions.swift
       - path: ../Shared/AgentSessionDetail.swift
       - path: ../Shared/SessionFindBar.swift
       - path: ../Shared/SecretViews.swift

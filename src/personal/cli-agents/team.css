@@ -240,7 +240,7 @@
 }
 .cli-app[data-dark="1"] .na-team-panel-error { color: #f38a84; }
 
-/* Strictly aligned 2-column worker list: [open button (title + meta + status)] [28px fixed action/chevron slot] */
+/* Aligned 2-column worker list: [open button (title + meta + status)] [trailing actions / stop / chevron slot] */
 .na-team-worker-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -250,7 +250,7 @@
 }
 .na-team-worker-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 28px;
+  grid-template-columns: minmax(0, 1fr) auto;
   min-width: 0;
   align-items: center;
   gap: 6px;
@@ -279,6 +279,10 @@
   text-align: left;
   cursor: pointer;
 }
+.na-stage .cli-app .na-team-worker-open:disabled {
+  cursor: default;
+  opacity: 1;
+}
 .na-team-worker-avatar {
   flex: none;
   display: inline-grid;
@@ -289,7 +293,11 @@
   background: var(--na-inset);
   border: 1px solid color-mix(in srgb, var(--na-line) 70%, transparent);
 }
-.na-team-worker-item:hover .na-team-worker-avatar {
+.na-team-worker-item:hover .na-stage .cli-app .na-team-worker-open:disabled {
+  cursor: default;
+  opacity: 1;
+}
+.na-team-worker-avatar {
   background: var(--na-paper);
 }
 .na-team-worker-body {
@@ -338,13 +346,43 @@
   font-weight: 550;
 }
 .cli-app[data-dark="1"] .na-team-perm-readonly { color: #7cc4eb; }
+.na-team-worker-reason {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #b8322b;
+  overflow-wrap: anywhere;
+}
+.cli-app[data-dark="1"] .na-team-worker-reason { color: #f38a84; }
 
-/* Uniform 28px right column: circular icon-only stop button for live workers, quiet chevron for settled ones */
+/* Trailing action column: optional peek/pin icons plus stop button or chevron */
 .na-team-worker-slot {
-  display: grid;
-  place-items: center;
-  width: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 28px;
   height: 28px;
+}
+.na-stage .cli-app .na-team-worker-action {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--na-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.na-stage .cli-app .na-team-worker-action:hover:enabled {
+  color: var(--na-ink);
+  background: var(--na-hover);
 }
 .na-team-worker-chevron {
   color: var(--na-muted);

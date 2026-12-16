@@ -83,7 +83,7 @@ struct RootBottomTabBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(badge > 0 ? "\(tab.rawValue)，\(badge) 项待处理" : tab.rawValue)
+        .accessibilityLabel(rootTabAccessibilityLabel(tab, badge: badge))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -204,9 +204,15 @@ struct RootSideRail: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(badge > 0 ? "\(tab.rawValue)，\(badge) 项待处理" : tab.rawValue)
+        .accessibilityLabel(rootTabAccessibilityLabel(tab, badge: badge))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
+}
+
+private func rootTabAccessibilityLabel(_ tab: Navigation.RootTab, badge: Int) -> String {
+    guard badge > 0 else { return tab.rawValue }
+    if tab == .agent { return "Agent，\(badge) 个需要你处理" }
+    return "\(tab.rawValue)，\(badge) 项待处理"
 }
 
 /// Centered left-edge handle shown when the iPad 3-tab side rail is collapsed.

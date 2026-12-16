@@ -22,6 +22,10 @@ struct InspectorSettingsTab: View {
                 IdentityField(workspace: workspace, botID: botID)
             }
 
+            group("主 Bot") {
+                MainBotField(workspace: workspace, botID: botID)
+            }
+
             group("用量") {
                 HStack {
                     stat("累计调用", "\(usage?.calls ?? 0) 次")
@@ -228,6 +232,54 @@ private struct IdentityField: View {
             defer { pending = false }
             do { try await workspace.updateIdentity(botID: botID, name: bot.name, instructions: draft); editing = false }
             catch { self.error = message(of: error) }
+        }
+    }
+}
+
+/// Main Bot toggle in 设置 tab (web `MainAgentField`).
+private struct MainBotField: View {
+    let workspace: WorkspaceStore
+    let botID: String
+    @State private var pending = false
+    @State private var error: String?
+
+    private var isMain: Bool { workspace.bot(botID)?.isMain == true }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if isMain {
+                Text("当前为主 Bot")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted)
+            } else {
+                MBButton(title: "设为主 Bot", busy: pending, enabled: !pending) {
+                    promote()
+                }
+            }
+            if let error {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.danger)
+                    .textSelection(.enabled)
+            }
+        }
+        .fieldCard()
+        .onChange(of: botID) { _, _ in
+            error = nil
+        }
+    }
+
+    private func promote() {
+        guard !pending else { return }
+        pending = true
+        error = nil
+        Task {
+            defer { pending = false }
+            do {
+                try await workspace.setMainBot(botID: botID)
+            } catch {
+                self.error = message(of: error)
+            }
         }
     }
 }

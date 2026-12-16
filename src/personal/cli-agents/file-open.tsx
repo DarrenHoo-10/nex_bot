@@ -30,11 +30,19 @@ export function useLocalDeviceId(): string | undefined {
 export function FileRefInline({ fileRef, children, className }: { fileRef: FileRef; children: ReactNode; className?: string }) {
   const open = useSessionFileOpener();
   if (!open) return <>{children}</>;
+  const label = fileRef.line ? `${fileRef.path}:${fileRef.line}` : fileRef.path;
   const activate = (event: MouseEvent | KeyboardEvent) => {
     event.preventDefault();
     event.stopPropagation();
     open(fileRef, event.ctrlKey || event.metaKey);
   };
   return <span role="link" tabIndex={0} className={className ? `file-ref ${className}` : "file-ref"} title={`打开 ${fileRef.path}`}
-    onClick={activate} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") activate(event); }}>{children}</span>;
+    onClick={activate}
+    onContextMenu={(event) => {
+      if (!desktop?.showLinkContextMenu || window.getSelection()?.toString()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void desktop.showLinkContextMenu(label);
+    }}
+    onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") activate(event); }}>{children}</span>;
 }

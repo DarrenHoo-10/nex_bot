@@ -514,6 +514,24 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/memory/expand")[0].json["ref"] as? String, "r1")
         let preview = try await store.previewForget(botID: "b1", query: "q")
         XCTAssertEqual(preview.confirmationDetail(botNames: ["b1": "工作助手"]), "将清理 2 条记忆、1 条消息，并停止及清理 0 项相关工作。受影响的 Agent：工作助手、已归档 Agent。混合多个来源的回复会整条清理。")
+        let wmOnlyPreview = ForgetPreview(row: [
+            "documents": .array([]),
+            "messages": .array([]),
+            "tasks": .array([]),
+            "bots": .array([]),
+            "workspaceMemories": .array([.string("wm1"), .string("wm2")]),
+            "revision": .string("rev-wm"),
+        ])
+        XCTAssertEqual(wmOnlyPreview.confirmationDetail(botNames: [:]), "将清理 2 条项目/工作区记忆、0 条消息，并停止及清理 0 项相关工作。受影响的 Agent：无。混合多个来源的回复会整条清理。")
+        let kbOnlyPreview = ForgetPreview(row: [
+            "documents": .array([]),
+            "messages": .array([]),
+            "tasks": .array([]),
+            "bots": .array([]),
+            "kbBooks": .array([.string("kb1")]),
+            "revision": .string("rev-kb"),
+        ])
+        XCTAssertEqual(kbOnlyPreview.confirmationDetail(botNames: [:]), "将清理 1 本知识库、0 条消息，并停止及清理 0 项相关工作。受影响的 Agent：无。混合多个来源的回复会整条清理。")
         XCTAssertEqual(core.recorded("/api/state").count, stateCalls, "read-only calls do not refresh")
         let result = try await store.forget(botID: "b1", query: "q", preview: preview)
         XCTAssertEqual(result.statusText, "原文已清理，正在清理引擎派生记忆。完成前旧 bank 不可读取。")

@@ -63,6 +63,7 @@ final class UIState {
     }
     func toggleMode() { page = agentsVisible ? .conversation : .agents }
     var agentTimeline = false
+    var agentBoard = false
     /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentComposing: AgentNewTarget?
     /// Both modes reuse the saved NexAgent width. Window constraints only affect the rendered width.
@@ -268,7 +269,7 @@ extension WorkspaceStore {
     func companionState(_ botID: String) -> CompanionState {
         CompanionState(task: state?.avatarTask(botID: botID), approval: approvals.contains { $0.botID == botID }, connected: connection == .connected)
     }
-    func appearance(_ bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, firstID: bots.first?.id) }
+    func appearance(_ bot: Bot) -> AgentAppearance { AgentAppearance.of(bot, in: bots) }
 }
 
 /// Gives the main window the web UI's 1440 x 960 on first launch, then lets AppKit remember the user's size.

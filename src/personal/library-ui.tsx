@@ -10,6 +10,7 @@ export type ReadingTarget = {
   sourceId?: string;
   preferChange?: boolean;
   query?: string;
+  notice?: string;
   restore?: { position?: LibraryPosition; focused: boolean; collapsed: boolean };
 };
 export type UpdateReading = (update: LibraryReadingUpdate) => Promise<boolean>;
@@ -24,7 +25,7 @@ export function useLibraryControls(controls: LibraryControls, active: boolean, b
 }
 
 export function postLibrary<K extends Exclude<keyof LibraryRequests, "shelf" | "book">>(
-  path: K, body: LibraryRequests[K]["body"], signal: AbortSignal,
+  path: K, body: LibraryRequests[K]["body"], signal?: AbortSignal,
 ) {
   return api<LibraryRequests[K]["response"]>(`memory/library/${path}`, body, signal);
 }

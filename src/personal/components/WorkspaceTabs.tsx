@@ -100,7 +100,7 @@ export function WorkspaceTabs({
           type="button"
           className={`workspace-tab ${active === "agent" ? "is-active" : ""}`}
           data-tab="agent"
-          aria-label={showAgentBadge ? `Agent，${agentWaiting} 个等你处理` : "Agent"}
+          aria-label={showAgentBadge ? `Agent，${agentWaiting} 个需要你处理` : "Agent"}
           aria-current={active === "agent" ? "page" : undefined}
           title="Agent"
           onClick={() => onSelect("agent")}

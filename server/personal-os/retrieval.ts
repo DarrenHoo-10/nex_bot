@@ -203,6 +203,17 @@ export class Retrieval {
     let ranked =[...fused.values()].sort((a, b) => b.rrf - a.rrf || describe(b.kind, b.row).updatedAt - describe(a.kind, a.row).updatedAt).slice(0, FUSED_TOP)
       .map((entry) => ({ ...this.candidate(entry.kind, entry.row, entry.rrf, entry.sources), similarity: entry.similarity }));
 
+    const checkAccept = this.accept(botId, audience);
+    const revalidate = (list: typeof ranked) =>
+      list.filter((item) => {
+        if (item.kind !== 'memory' && item.kind !== 'document' && item.kind !== 'episode') return true;
+        const live = sourceRow(this.store, item.kind, botId, item.refId);
+        if (!live || !checkAccept(item.kind, live)) return false;
+        if (item.kind === 'document' && Number(live.version ?? 0) !== Number(item.row.version ?? 0)) return false;
+        return embeddingHash(item.kind, live) === embeddingHash(item.kind, item.row);
+      });
+
+    ranked = revalidate(ranked);
     let reranked = false;
     const reranker = this.config.rerank();
     if (reranker && ranked.length && !overall.aborted) {
@@ -216,11 +227,17 @@ export class Retrieval {
           scores = (await this.recorded({ botId, taskId: options.taskId, purpose: 'rerank', model: reranker.model, reserved: tokens(clipped) + tokens(documents) }, () => rerankDocuments(reranker, clipped, documents, overall))).scores;
           this.reranks.set(key, { at: now(), scores }); this.trim(this.reranks);
         }
-        ranked = ranked.flatMap((item, index) => scores[index] !== undefined && scores[index]! >= RERANK_THRESHOLD ? [{ ...item, score: scores[index]!, sources: [...item.sources, 'rerank'] }] : []).sort((a, b) => b.score - a.score);
+        ranked = revalidate(
+          ranked.flatMap((item, index) => scores[index] !== undefined && scores[index]! >= RERANK_THRESHOLD ? [{ ...item, score: scores[index]!, sources: [...item.sources, 'rerank'] }] : []).sort((a, b) => b.score - a.score),
+        );
         reranked = true;
-      } catch { degraded.push('rerank'); }
+      } catch {
+        degraded.push('rerank');
+        ranked = revalidate(ranked);
+      }
     }
     if (!reranked) ranked = ranked.filter((item) => item.sources.includes('bm25') || (item.similarity ?? 0) >= VECTOR_ONLY_MIN_SIMILARITY);
+    ranked = revalidate(ranked);
     return { candidates: ranked.slice(0, options.limit ?? FUSED_TOP).map(({ similarity: _similarity, ...item }) => item), reranked, vector: vectorUsed, budget: reranked ? RECALL_BUDGET : RECALL_BUDGET_UNRANKED, degraded, ...(routing?.topics.length ? { routed: routing.topics } : {}), ...(routing?.blocked?.length ? { blocked: routing.blocked } : {}) };
   }
 
@@ -229,18 +246,28 @@ export class Retrieval {
     return pendingEmbeddings(this.store, botId, settings.model, settings.dimensions, limit);
   }
   /**
-   * Embeds up to 32 pending items in one request and stores their vectors. An item whose text changed while the
-   * request was out is skipped (it is pending again); a failed request stores nothing and throws.
+   * Embeds up to 32 pending items in one request and stores their vectors. Re-reads live source rows right before
+   * sending so edited, deleted, or hidden items never leave Core; an item whose text or embedding config changed
+   * while the request was out is skipped; a failed request stores nothing and throws.
    */
-  async embed(botId: string, settings: EmbeddingSettings, items: PendingEmbedding[], signal?: AbortSignal): Promise<number> {
+  async embed(botId: string, settings: EmbeddingSettings, items: PendingEmbedding[], signal?: AbortSignal, expectedFingerprint?: string): Promise<number> {
     if (!items.length) return 0;
-    const { vectors } = await this.recorded({ botId, purpose: 'embed', model: settings.model, reserved: tokens(items.map((item) => item.input)) }, () => embedTexts(settings, items.map((item) => item.input), signal));
+    if (expectedFingerprint !== undefined && this.config.embeddingFingerprint() !== expectedFingerprint) return 0;
+    const liveItems = items.filter((item) => {
+      const row = sourceRow(this.store, item.kind, botId, item.refId);
+      return Boolean(row && embeddingHash(item.kind, row) === item.hash);
+    });
+    if (!liveItems.length) return 0;
+    const { vectors } = await this.recorded({ botId, purpose: 'embed', model: settings.model, reserved: tokens(liveItems.map((item) => item.input)) }, () => embedTexts(settings, liveItems.map((item) => item.input), signal));
     return this.store.transaction(() => {
+      if (expectedFingerprint !== undefined && this.config.embeddingFingerprint() !== expectedFingerprint) return 0;
       let stored = 0;
-      items.forEach((item, index) => {
+      liveItems.forEach((item, index) => {
+        const vec = vectors[index];
+        if (!vec) return;
         const row = sourceRow(this.store, item.kind, botId, item.refId);
         if (!row || embeddingHash(item.kind, row) !== item.hash) return;
-        storeVector(this.store, item, settings.model, vectors[index], now(), botId); stored++;
+        storeVector(this.store, item, settings.model, vec, now(), botId); stored++;
       });
       return stored;
     });

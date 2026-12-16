@@ -16,7 +16,7 @@ import { approvalRuleLabel, approvalRuleScope } from "../approval-rules.ts";
 import { toolCatalog } from "../tool-catalog.ts";
 import type { CliItem } from "../../../shared/cli-agents.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
-import { READ_TEXT_MAX, READ_TOTAL_MAX, readView } from "./tools.ts";
+import { cliToolExecutor, cliWorktreeRequestId, READ_TEXT_MAX, READ_TOTAL_MAX, readView } from "./tools.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -44,7 +44,12 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.read", { key: KEY, before: "item-1" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "codex", cwd: "C:/work/proj" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/home/me/proj" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/home/me/proj", worktree: true })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/home/me/proj", worktree: false })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/home/me/proj", worktree: true, branch: "feat/demo", baseBranch: "release/1.0" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue" })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", title: "任务", shareDir: true })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", shareDir: false })).not.toThrow();
     expect(() => validateCliToolArgs("cli.interrupt", { key: KEY })).not.toThrow();
   });
 
@@ -54,11 +59,32 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "   " })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "x".repeat(40_000) })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: "dev-1:other:s1", text: "hi" })).toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "hi", shareDir: "yes" })).toThrow();
     expect(() => validateCliToolArgs("cli.interrupt", {})).toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "gemini", cwd: "/x" })).toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "relative/dir" })).toThrow();
     expect(() => validateCliToolArgs("cli.start", { engine: "claude", cwd: "/x" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: "yes" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", branch: "feat/a" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: false, branch: "feat/a" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", baseBranch: "main" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, branch: "-oProxyCommand=evil" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, branch: "feat demo" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, branch: "a..b" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, branch: "foo.lock" })).toThrow();
+    expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/x", worktree: true, baseBranch: "bad branch" })).toThrow();
     expect(() => validateCliToolArgs("cli.list", { deviceId: "" })).toThrow();
+  });
+
+  it("derives deterministic valid worktree requestIds for any tool call id", () => {
+    const re = /^[A-Za-z0-9-]{8,64}$/;
+    expect(cliWorktreeRequestId("550e8400-e29b-41d4-a716-446655440000")).toBe("550e8400-e29b-41d4-a716-446655440000");
+    for (const raw of ["c1", "call_1:abc", "x".repeat(80), ""]) {
+      const derived = cliWorktreeRequestId(raw);
+      expect(derived).toMatch(re);
+      expect(cliWorktreeRequestId(raw)).toBe(derived);
+    }
+    expect(cliWorktreeRequestId("call_1")).not.toBe(cliWorktreeRequestId("call:1"));
   });
 });
 
@@ -145,7 +171,7 @@ describe("policy, risk and approval scope", () => {
   });
 });
 
-async function ready(items: CliItem[] = [], sessionExtra: Record<string, unknown> = {}) {
+async function ready(items: CliItem[] = [], sessionExtra: Record<string, unknown> = {}, capExtra: Record<string, unknown> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-cli-tools-"));
   cleanups.push(() => {
     if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith("nex-cli-tools-")) throw Error("Unsafe cleanup");
@@ -163,17 +189,21 @@ async function ready(items: CliItem[] = [], sessionExtra: Record<string, unknown
   cleanups.push(() => { ws.terminate(); });
   const msgs: Array<Record<string, any>> = [];
   const ops = () => msgs.filter((m) => m.type === "cli.op");
+  let startCount = 0;
   ws.on("message", (raw, isBinary) => {
     if (isBinary) return;
     const message = JSON.parse(raw.toString());
     msgs.push(message);
     if (message.type !== "cli.op") return;
-    const result = message.op === "read" ? { items, more: false } : message.op === "start" ? { ref: "claude:fresh", terminal: "term-1" } : message.op === "send" ? { turn: 1, started: true } : message.op === "interrupt" ? { outcome: "ok" } : {};
+    const startResult = message.args?.worktree
+      ? { ref: `claude:wt-${++startCount}`, terminal: "term-wt", cwd: `/work/.nexbot-worktrees/repo/${message.args.worktree.branch.replace(/[^a-zA-Z0-9._-]/g, "-")}` }
+      : { ref: "claude:fresh", terminal: "term-1" };
+    const result = message.op === "read" ? { items, more: false } : message.op === "start" ? startResult : message.op === "send" ? { turn: 1, started: true } : message.op === "interrupt" ? { outcome: "ok" } : {};
     ws.send(JSON.stringify({ type: "cli.reply", opId: message.opId, ok: true, result }));
   });
   ws.on("open", () => ws.send(JSON.stringify({
     type: "hello", policyVersion: 1, read: true, exec: true, computer: false, platform: "macos",
-    identity: { hostname: "tools-device", supported: ["device.info"] }, cliAgents: CAP,
+    identity: { hostname: "tools-device", supported: ["device.info"] }, cliAgents: { ...CAP, ...capExtra },
   })));
   await until(() => msgs.find((m) => m.type === "bound"), "bound");
   ws.send(JSON.stringify({
@@ -264,6 +294,66 @@ describe("a background job driving a session", () => {
     await until(() => f.app.store.get("SELECT id FROM agent_job_reports WHERE job_id=?", job.jobId), "job report");
     expect(f.app.store.get("SELECT id FROM approvals")).toBeUndefined();
     expect(f.ops().filter((op) => op.op === "send")).toHaveLength(0);
+  }, 60_000);
+
+  it("starts a worktree session with explicit/default branch, enforces project ownership on original cwd, checks gitBranch capability, and dedups retries by call id", async () => {
+    const f = await ready([], {}, { features: ["gitBranch"] });
+    const otherBot = f.app.store.createBot("其他助手");
+    f.app.botLinks.addProject(f.bot, f.deviceId, "/work/repo");
+    f.app.botLinks.addProject(otherBot, f.deviceId, "/work/foreign");
+
+    f.fake.scripts.push(
+      f.tool("wt-explicit", { action: "cli.start", deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true, branch: "feat/isolated", baseBranch: "release" }),
+      f.tool("wt-default", { action: "cli.start", deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true }),
+      f.tool("wt-foreign", { action: "cli.start", deviceId: f.deviceId, engine: "claude", cwd: "/work/foreign", worktree: true }),
+      f.say("已开工作树"),
+    );
+    const job = f.app.jobs.start({ botId: f.bot, title: "Fix Parser", prompt: "在隔离工作树里修解析器", sourceKey: "cli-job-wt" });
+    await until(() => f.app.store.get("SELECT id FROM agent_job_reports WHERE job_id=?", job.jobId), "wt job report");
+
+    const startOps = f.ops().filter((op) => op.op === "start");
+    expect(startOps).toHaveLength(2);
+    expect(startOps[0].args).toMatchObject({
+      engine: "claude", cwd: "/work/repo",
+      worktree: { branch: "feat/isolated", baseBranch: "release", requestId: expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/) },
+    });
+    expect(f.result("wt-explicit")).toEqual({
+      started: true, key: `${f.deviceId}:claude:wt-1`,
+      cwd: "/work/.nexbot-worktrees/repo/feat-isolated", branch: "feat/isolated",
+    });
+    expect(f.app.store.get("SELECT bot_id,origin FROM bot_cli_sessions WHERE session_key=?", `${f.deviceId}:claude:wt-1`)).toEqual({ bot_id: f.bot, origin: "started" });
+
+    const defaultBranch = String(startOps[1].args.worktree.branch);
+    expect(defaultBranch).toMatch(/^bot\/fix-parser-[0-9a-f]{6}$/);
+    expect(startOps[1].args.worktree.requestId).toMatch(/^[A-Za-z0-9-]{8,64}$/);
+    expect(f.result("wt-default")).toEqual({
+      started: true, key: `${f.deviceId}:claude:wt-2`,
+      cwd: `/work/.nexbot-worktrees/repo/${defaultBranch.replace(/[^a-zA-Z0-9._-]/g, "-")}`, branch: defaultBranch,
+    });
+    expect(f.result("wt-foreign").error).toContain("该目录在 其他助手 负责的项目内");
+
+    // Retrying the same tool call id reuses the same requestId and default branch, returning the exact same session without a second device op.
+    const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.app.botLinks);
+    const retryCall = { id: "call-retry-wt-001", bot_id: f.bot, tool_name: "cli.start", task_id: null, conversation_id: null };
+    const first = await exec(retryCall, { deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true }) as Record<string, unknown>;
+    const second = await exec(retryCall, { deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true }) as Record<string, unknown>;
+    expect(second).toEqual(first);
+    expect(f.ops().filter((op) => op.op === "start")).toHaveLength(3);
+
+    // Device without gitBranch feature refuses baseBranch but still allows default worktree start.
+    const legacy = await ready();
+    const legacyExec = cliToolExecutor(legacy.app.cliHub, legacy.app.store, legacy.app.botLinks);
+    const refused = await legacyExec(
+      { id: "call-legacy-base-01", bot_id: legacy.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+      { deviceId: legacy.deviceId, engine: "claude", cwd: "/work/repo", worktree: true, baseBranch: "release" },
+    );
+    expect(refused).toMatchObject({ code: "invalid", error: "电脑端版本过旧，升级后可用" });
+    expect(legacy.ops().filter((op) => op.op === "start")).toHaveLength(0);
+    const allowed = await legacyExec(
+      { id: "call-legacy-wt-01", bot_id: legacy.bot, tool_name: "cli.start", task_id: null, conversation_id: null },
+      { deviceId: legacy.deviceId, engine: "claude", cwd: "/work/repo", worktree: true },
+    ) as Record<string, unknown>;
+    expect(allowed).toMatchObject({ started: true, key: `${legacy.deviceId}:claude:wt-1`, branch: expect.stringMatching(/^bot\/work-[0-9a-f]{6}$/) });
   }, 60_000);
 });
 

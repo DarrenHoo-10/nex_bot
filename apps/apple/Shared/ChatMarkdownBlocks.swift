@@ -700,6 +700,11 @@ private struct ChatMarkdownTable: View {
 }
 
 private struct ChatMarkdownInline: View {
+    private struct CopyableLink: Hashable {
+        let label: String
+        let target: String
+    }
+
     let content: [ChatInline]
     let fontSize: CGFloat
     var strong = false
@@ -710,13 +715,95 @@ private struct ChatMarkdownInline: View {
     @Environment(\.chatLocalFileLinks) private var localFiles
 
     var body: some View {
-        Text(Self.attributed(content, size: fontSize, bold: strong, boldWeight: boldWeight, onAccent: onAccent, files: localFiles))
+        let textView = Text(Self.attributed(content, size: fontSize, bold: strong, boldWeight: boldWeight, onAccent: onAccent, files: localFiles))
             .font(.system(size: fontSize))
             .foregroundStyle(ink)
             .lineSpacing(fontSize * lineSpacingFactor)
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
+        #if os(macOS)
+        let links = Self.extractLinks(content, files: localFiles)
+        if links.isEmpty {
+            textView
+        } else {
+            textView.contextMenu {
+                if links.count == 1, let only = links.first {
+                    Button {
+                        Self.copyToPasteboard(only.target)
+                    } label: {
+                        Label("复制链接", systemImage: "link")
+                    }
+                } else {
+                    ForEach(links, id: \.self) { link in
+                        Button {
+                            Self.copyToPasteboard(link.target)
+                        } label: {
+                            Label("复制链接：\(Self.shortLabel(link))", systemImage: "link")
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    Self.copyToPasteboard(Self.plainText(content))
+                } label: {
+                    Label("复制文本", systemImage: "doc.on.doc")
+                }
+            }
+        }
+        #else
+        textView
+        #endif
     }
+
+    #if os(macOS)
+    private static func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private static func shortLabel(_ link: CopyableLink) -> String {
+        let raw = link.label.isEmpty ? link.target : link.label
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.count > 40 ? String(cleaned.prefix(39)) + "…" : cleaned
+    }
+
+    private static func extractLinks(_ nodes: [ChatInline], files: Bool) -> [CopyableLink] {
+        var out: [CopyableLink] = []
+        var seen = Set<String>()
+        func add(label: String, target: String) {
+            guard !target.isEmpty, seen.insert(target).inserted else { return }
+            out.append(CopyableLink(label: label, target: target))
+        }
+        func walk(_ list: [ChatInline]) {
+            for node in list {
+                switch node {
+                case .code(let text):
+                    let matched = files ? (CliFileRefs.parse(text) != nil) : FilePathMatcher.isFilePath(text)
+                    if matched { add(label: text, target: text) }
+                case .emphasis(let children), .strong(let children), .strikethrough(let children):
+                    walk(children)
+                case .link(let destination, let children):
+                    let label = plainText(children)
+                    if let destination {
+                        if AttachmentLink.inlineID(from: destination) != nil {
+                            add(label: label, target: destination)
+                        } else if let url = URL(string: destination), Markdown.isOpenable(url) {
+                            add(label: label, target: url.absoluteString)
+                        } else if files, let ref = CliFileRefs.parse(destination, loose: true) {
+                            let target = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+                            add(label: label, target: target.isEmpty ? ref.path : target)
+                        }
+                    }
+                    walk(children)
+                case .text, .image:
+                    break
+                }
+            }
+        }
+        walk(nodes)
+        return out
+    }
+    #endif
 
     nonisolated static func plainText(_ nodes: [ChatInline]) -> String {
         nodes.map { node in

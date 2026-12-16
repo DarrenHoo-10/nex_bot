@@ -14,6 +14,12 @@ struct QuoteDraft: Equatable {
     }
 }
 
+/// Persists pasted text cards per assistant while switching conversations on iOS.
+@MainActor
+private enum IOSPastedTextDrafts {
+    static var cards: [String: [PastedTextCard]] = [:]
+}
+
 /// Which composer popover is open: the ＋ menu (添加 / 指令) or the permission menu.
 enum ComposerMenu: Equatable { case add, permissions }
 
@@ -41,18 +47,25 @@ struct ComposerView: View {
     @State private var showPolicy = false
     @State private var draftImage: ImagePreview?
     @State private var draftVideo: ChatVideoPreview?
+    @State private var textCards: [PastedTextCard] = []
+    @State private var previewingPastedCard: PastedTextCard?
+    @State private var suppressPasteDetect = false
+    @State private var lastDraftBotID = ""
     @State private var revokingRule = false
     @FocusState private var composerFocused: Bool
 
     private var hasModel: Bool { workspace.state?.config != nil }
-    private var canSend: Bool { !dictating && conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) }
+    private var canSend: Bool {
+        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !textCards.isEmpty)
+        return !dictating && hasBody && hasModel && !workspace.isSavingAgentModel(botID)
+    }
     private var bot: Bot? { workspace.bot(botID) }
     /// The assistant's own model; empty while it follows the default.
     private var chatModel: String { bot?.selectedModel ?? "" }
     private var mode: ApprovalMode { bot?.approvalMode ?? .full }
     private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
     private var showStop: Bool {
-        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty
+        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && textCards.isEmpty
     }
     private var allCancelling: Bool { !tasks.isEmpty && tasks.allSatisfy { $0.status == "cancelling" } }
     private var errorText: String? { conversation.sendError ?? actionError }
@@ -90,6 +103,27 @@ struct ComposerView: View {
             if menu == .add { addMenu.transition(.opacity) }
             if menu == .permissions { permissionMenu.frame(maxWidth: .infinity, alignment: .leading).transition(.opacity) }
             VStack(spacing: 4) {
+                if !textCards.isEmpty {
+                    PastedTextCardStrip(
+                        cards: textCards,
+                        surface: .chat,
+                        selectedID: previewingPastedCard?.id,
+                        disabled: conversation.isSending,
+                        onPreview: { previewingPastedCard = $0 },
+                        onShowInInput: { card in
+                            suppressPasteDetect = true
+                            conversation.draft = PastedTextCard.appendToDraft(conversation.draft, cardText: card.text)
+                            textCards.removeAll { $0.id == card.id }
+                            if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+                            composerFocused = true
+                        },
+                        onRemove: { card in
+                            textCards.removeAll { $0.id == card.id }
+                            if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+                        }
+                    )
+                    .padding(.horizontal, 4).padding(.top, 2)
+                }
                 if !conversation.attachments.isEmpty {
                     attachmentChips.padding(.horizontal, 4).padding(.top, 2)
                 }
@@ -103,7 +137,18 @@ struct ComposerView: View {
                             .frame(minHeight: 34, alignment: .topLeading)
                             .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
                             .accessibilityLabel("发送给 Agent 的消息")
-                            .onChange(of: conversation.draft) { showMentionsDismissed = false; menu = nil }
+                            .onChange(of: conversation.draft) { oldText, newText in
+                                showMentionsDismissed = false
+                                menu = nil
+                                if suppressPasteDetect {
+                                    suppressPasteDetect = false
+                                } else if lastDraftBotID == botID, !dictating,
+                                          let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
+                                    suppressPasteDetect = true
+                                    conversation.draft = oldText
+                                    textCards.append(PastedTextCard(text: pasted))
+                                }
+                            }
                             .dictationHoldField(
                                 controller: dictation,
                                 client: workspace.client,
@@ -177,7 +222,38 @@ struct ComposerView: View {
             Task { await addPhotos(items) }
         }
         .sheet(isPresented: $showSkills) {
-            ChatSkillPicker(load: { try await workspace.skills() }) { conversation.draft = $0.adding(to: conversation.draft) }
+            ChatSkillPicker(load: { try await workspace.skills() }) {
+                suppressPasteDetect = true
+                conversation.draft = $0.adding(to: conversation.draft)
+            }
+        }
+        .sheet(item: $previewingPastedCard) { card in
+            PastedTextPreviewPane(
+                card: card,
+                surface: .chat,
+                onShowInInput: {
+                    suppressPasteDetect = true
+                    conversation.draft = PastedTextCard.appendToDraft(conversation.draft, cardText: card.text)
+                    textCards.removeAll { $0.id == card.id }
+                    previewingPastedCard = nil
+                    composerFocused = true
+                },
+                onClose: { previewingPastedCard = nil }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .onAppear {
+            lastDraftBotID = botID
+            textCards = IOSPastedTextDrafts.cards[botID] ?? []
+        }
+        .onChange(of: botID) { _, next in
+            lastDraftBotID = next
+            textCards = IOSPastedTextDrafts.cards[next] ?? []
+            previewingPastedCard = nil
+        }
+        .onChange(of: textCards) { _, value in
+            IOSPastedTextDrafts.cards[botID] = value.isEmpty ? nil : value
         }
         .sheet(isPresented: $showModels) {
             ChatModelSheet(workspace: workspace, botID: botID, onError: { actionError = $0 }, composer: true)
@@ -587,11 +663,24 @@ struct ComposerView: View {
         let keepKeyboard = composerFocused
         menu = nil; actionError = nil
         let submittedDraft = conversation.draft
-        let hasText = !submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let submittedCards = textCards
+        let combined = PastedTextCard.combine(draft: submittedDraft, cards: submittedCards)
+        let hasText = !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let replying = conversation.replyJob != nil
-        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + submittedDraft : ""
-        if await conversation.send(text: text) {
-            if conversation.draft == submittedDraft { conversation.draft = "" }
+        let text = hasText ? (replying ? "" : quote?.prefix ?? "") + combined : ""
+        let preserveWS = !submittedCards.isEmpty
+        if await conversation.send(text: text, preserveWhitespace: preserveWS) {
+            if conversation.draft == submittedDraft {
+                suppressPasteDetect = true
+                conversation.draft = ""
+            }
+            if !submittedCards.isEmpty {
+                let sentIds = Set(submittedCards.map(\.id))
+                textCards.removeAll { sentIds.contains($0.id) }
+                if let previewId = previewingPastedCard?.id, sentIds.contains(previewId) {
+                    previewingPastedCard = nil
+                }
+            }
             if !replying { quote = nil }
         }
         if keepKeyboard { composerFocused = true }

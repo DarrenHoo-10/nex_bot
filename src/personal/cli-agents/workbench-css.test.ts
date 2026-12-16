@@ -14,6 +14,22 @@ function rule(selector: string, source = css): string {
 }
 
 describe("workbench tree styles", () => {
+  it("reserves four characters for titles and lets project context yield to fixed-size status and owner marks", () => {
+    const title = rule(".na-stage .cli-app .cli-row-title");
+    expect(title).toContain("min-width:4em!important");
+    expect(title).toContain("text-overflow:ellipsis");
+    const context = rule(".na-row-context");
+    expect(context).toContain("flex-shrink:1");
+    expect(context).toContain("min-width:0");
+    expect(context).toContain("max-width:35%!important");
+    expect(context).toContain("text-overflow:ellipsis");
+    expect(rule(".na-owner-avatar")).toContain("flex:none");
+    expect(rule(".na-stage .cli-app .cli-waiting-tag")).toContain("flex:none");
+    expect(rule(".na-owner-bar")).toContain("flex-wrap:wrap");
+    expect(rule(".na-dot[data-tone=\"done\"]")).toContain("#2f6fdb");
+    expect(rule('.cli-app[data-dark="1"] .na-dot[data-tone="done"]')).toContain("#6b9cff");
+  });
+
   it("starts every session row at the left edge whatever the title length", () => {
     const row = rule(".na-stage .cli-app .cli-row .cli-row-main");
     expect(row).toContain("justify-content:flex-start");

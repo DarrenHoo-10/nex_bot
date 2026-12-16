@@ -12,6 +12,8 @@ import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
 import { ChatChart } from "./components/ChatChart";
 import { ChatFileReader } from "./components/ChatFileReader";
+import { PastedTextCards, PastedTextPreviewPane } from "./components/PastedTextCards";
+import { combineTextAndPasteCards, createPastedTextCard, insertPasteCardIntoText, isLongTextPaste, type PastedTextCard } from "./paste-cards";
 import type { ChatPreviewTarget } from "./components/FileContent";
 import { isChatFilePath } from "../../shared/chat-file-formats";
 import { canPreviewFile, parseFileRef, type FileRef } from "../../shared/cli-files";
@@ -32,6 +34,8 @@ import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, SettingsPage, type SettingsC
 import { ProviderSettings } from "./ProviderSettings";
 import { AvatarPicker } from "./components/AvatarPicker";
 import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialog";
+import { BotWorkLinks, MainAgentField } from "./components/BotWorkLinks";
+import { firstCreatedBotId } from "./avatars/appearance";
 import { AgentAvatar as Avatar } from "./components/AgentAvatar";
 import type { TodoItem } from "../../shared/personal-todos";
 import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
@@ -164,7 +168,13 @@ function FileRefButton({ fileRef, code = false, children }: { fileRef: FileRef; 
   const openFile = useContext(FileOpenContext), preview = useContext(FilePreviewContext);
   const label = fileRef.line ? `${fileRef.path}:${fileRef.line}` : fileRef.path;
   return <button type="button" className={code ? "file-ref is-code" : "file-ref"} title={openFile && desktop?.openPath ? `打开 ${label}（Ctrl+点击用默认应用打开）` : `打开 ${label}`}
-    onClick={(event) => { event.preventDefault(); if (openFile) openFile(fileRef, event.ctrlKey || event.metaKey); else preview?.(fileRef); }}>
+    onClick={(event) => { event.preventDefault(); if (openFile) openFile(fileRef, event.ctrlKey || event.metaKey); else preview?.(fileRef); }}
+    onContextMenu={(event) => {
+      if (!desktop?.showLinkContextMenu || window.getSelection()?.toString()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void desktop.showLinkContextMenu(label);
+    }}>
     <InsideFileLink.Provider value={true}>{children}</InsideFileLink.Provider>
   </button>;
 }
@@ -421,6 +431,8 @@ export function AgentDesktop() {
   };
   const [botId, setBotId] = useState(localStorage.getItem("nexbot.selectedAgent") ?? "");
   const pendingCreatedBotId = useRef<string | undefined>(undefined);
+  // Startup opens the main Agent once; an explicit jump before the first state wins.
+  const mainAgentOpened = useRef(false);
   const bot = state?.bots.find((entry) => entry.id === botId);
   const connections = state?.connections ?? [];
   const defaultConnection = connections.find((item) => item.isDefault);
@@ -542,11 +554,46 @@ export function AgentDesktop() {
     if (fileInput.current) fileInput.current.value = "";
   };
   uploadRef.current = upload;
+  const pasteDrafts = useRef(new Map<string, PastedTextCard[]>());
+  const [pasteCards, setPasteCards] = useState<PastedTextCard[]>([]);
+  const [pastePreview, setPastePreview] = useState<PastedTextCard | null>(null);
+  const setPastes = (target: string, next: PastedTextCard[]) => {
+    if (next.length) pasteDrafts.current.set(target, next);
+    else pasteDrafts.current.delete(target);
+    if (destination.current === target) setPasteCards(next);
+  };
   const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const files = mediaFilesFromClipboard(event.clipboardData);
-    if (!files.length) return;
+    if (files.length) {
+      event.preventDefault();
+      void upload(files);
+      return;
+    }
+    const pastedText = event.clipboardData?.getData("text/plain") ?? "";
+    if (!isLongTextPaste(pastedText)) return;
     event.preventDefault();
-    void upload(files);
+    const current = pasteDrafts.current.get(draftKey) ?? [];
+    setPastes(draftKey, [...current, createPastedTextCard(pastedText)]);
+  };
+  const expandPasteCard = (card: PastedTextCard) => {
+    const el = composerRef.current;
+    const currentText = drafts.current.get(draftKey) ?? draft;
+    const nextText = insertPasteCardIntoText(
+      currentText,
+      card.content,
+      document.activeElement === el ? el?.selectionStart : null,
+      document.activeElement === el ? el?.selectionEnd : null,
+    );
+    changeDraft(nextText);
+    const remaining = (pasteDrafts.current.get(draftKey) ?? []).filter((entry) => entry.id !== card.id);
+    setPastes(draftKey, remaining);
+    if (pastePreview?.id === card.id) setPastePreview(null);
+    composerRef.current?.focus();
+  };
+  const removePasteCard = (card: PastedTextCard) => {
+    const remaining = (pasteDrafts.current.get(draftKey) ?? []).filter((entry) => entry.id !== card.id);
+    setPastes(draftKey, remaining);
+    if (pastePreview?.id === card.id) setPastePreview(null);
   };
   const retryUpload = (item: PendingUpload) => {
     const controller = new AbortController();
@@ -726,7 +773,7 @@ export function AgentDesktop() {
       if (!sidebarOpen) { setSidebarOpen(true); return; }
       void desktop?.minimize?.();
     };
-    const select = (event: Event) => { historyTarget.current=undefined;setFocusedMessage("");loaded.current=undefined;setTopicId(undefined);setBotId(String((event as CustomEvent).detail)); setPage("agent"); setSidebarOpen(false); };
+    const select = (event: Event) => { mainAgentOpened.current = true; historyTarget.current=undefined;setFocusedMessage("");loaded.current=undefined;setTopicId(undefined);setBotId(String((event as CustomEvent).detail)); setPage("agent"); setSidebarOpen(false); };
     const downloadError = () => setError("附件下载失败，请重试");
     window.addEventListener("nex-android-back", back);
     window.addEventListener("nex-android-agent", select);
@@ -876,6 +923,15 @@ export function AgentDesktop() {
     historySync.current = next.sync;
     authorizeLocalCache(next.sync, accountStatus?.sessionId);
     const persistedScope = accountStatus?.sessionId ? localCacheScope() : undefined;
+    // Decide before fetching history or marking the previously selected Agent read.
+    if (!mainAgentOpened.current) {
+      mainAgentOpened.current = true;
+      const main = next.bots.find((b) => Number(b.is_main) === 1);
+      if (main && pageRef.current === "agent" && !historyTarget.current && main.id !== current) {
+        publishedSync.current = next.sync; setState(next); setBotId(str(main.id)); releaseSend();
+        return;
+      }
+    }
     if (current && !next.bots.some(bot=>bot.id===current)) {
       const replacement=next.bots.find(bot=>bot.replaces_id===current);
       drafts.current.delete(draftKey); attachmentDrafts.current.delete(draftKey); pendingDrafts.current.delete(draftKey);
@@ -1239,6 +1295,8 @@ export function AgentDesktop() {
       setMessages(cached?.messages ?? []);
       setStreaming([]); liveOffsets.current.clear();
       setDraft(drafts.current.get(draftKey) ?? "");
+      setPasteCards(pasteDrafts.current.get(draftKey) ?? []);
+      setPastePreview(null);
       setAttachments(attachmentDrafts.current.get(draftKey) ?? []);
       setPending(pendingDrafts.current.get(draftKey) ?? []);
       setDraftPreview(undefined);
@@ -1359,10 +1417,18 @@ export function AgentDesktop() {
   askHandlers.current = { answerAsk, connectAsk };
   const askActions = useMemo<AskActions>(() => ({ answer: (text) => askHandlers.current.answerAsk(text), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
   const send = (event: FormEvent) => {
-    event.preventDefault(); const raw = draft.trim(), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
+    event.preventDefault(); const raw = combineTextAndPasteCards(draft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
-    if (replyJob) { sendJobReply(raw, target, replyJob); if (keepFocus) composerRef.current?.focus({ preventScroll: true }); return; }
+    if (replyJob) {
+      const savedPastes = pasteCards;
+      setPastes(draftKey, []);
+      setPastePreview(null);
+      sendJobReply(raw, target, replyJob);
+      if (savedPastes.length && !raw) setPastes(draftKey, savedPastes);
+      if (keepFocus) composerRef.current?.focus({ preventScroll: true });
+      return;
+    }
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
     const prefix = quote ? `> ${quote.author}：${quote.text.replace(/\s+/g, " ").slice(0, 140)}\n\n` : "";
     const content = prefix + raw, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([draftKey, replyConversation, editInput, content, attachmentIds]);
@@ -1374,9 +1440,10 @@ export function AgentDesktop() {
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
     setShowScrollPill(false);
-    const savedDraft = draft, savedQuote = quote;
+    const savedDraft = draft, savedQuote = quote, savedPastes = pasteCards;
     drafts.current.delete(draftKey);
-    if (destination.current === draftKey) { setDraft(""); setQuote(undefined); }
+    pasteDrafts.current.delete(draftKey);
+    if (destination.current === draftKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setQuote(undefined); }
     if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
     const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
@@ -1428,8 +1495,10 @@ export function AgentDesktop() {
           });
         }
         if (!drafts.current.has(draftKey)) drafts.current.set(draftKey, savedDraft);
+        if (savedPastes.length && !(pasteDrafts.current.get(draftKey)?.length)) pasteDrafts.current.set(draftKey, savedPastes);
         if (destination.current === draftKey) {
           setDraft((current) => current || savedDraft);
+          setPasteCards((current) => current.length ? current : savedPastes);
           setQuote((current) => current ?? savedQuote);
         }
         throw error;
@@ -1642,9 +1711,10 @@ export function AgentDesktop() {
     setError("");
   }, [latestMessages, conversation, jobView, armChatEntry]);
   const assistantAction=(id:string,action:"reset_memory"|"delete")=>setDialog(<AssistantActionDialog botId={id} action={action} updated={reload} close={closeDialog}/>);
-  const editAvatar = () => { if (bot && state) setDialog(<AvatarPicker bot={bot} firstId={str(state.bots[0]?.id)} onChange={async () => { await reload(); }} close={closeDialog}/>); };
+  const editAvatar = () => { if (bot && state) setDialog(<AvatarPicker bot={bot} firstId={firstCreatedBotId(state.bots)} onChange={async () => { await reload(); }} close={closeDialog}/>); };
   const editBot = (existing?: RecordRow) => existing ? setDialog(<Editor title="Agent 身份" onClose={closeDialog} fields={[{ name: "name", label: "名字", value: str(existing?.name), required: true }, { name: "instructions", label: "补充身份、职责与沟通方式（选填）", value: str(existing?.instructions), multiline: true, hint: "名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。" }]} onSubmit={(data) => run(async () => { await api("bots/update", { ...data, id: existing.id, version: existing.version }); closeDialog(); })}/>)
     : setDialog("create-bot");
+  const createMainAgent = () => setDialog("create-main");
   const editMemory = (existing?: RecordRow) => setDialog(<Editor title={existing ? "编辑记忆" : "添加记忆"} onClose={closeDialog} fields={[{ name: "title", label: "标题", value: str(existing?.title), required: true }, { name: "content", label: "记忆内容", value: str(existing?.content), multiline: true, required: true }, { name: "scope", label: "可见范围", value: str(existing?.scope) || "bot", choices: [{ value: "bot", label: `仅 ${bot?.name}` }, { value: "workspace", label: "与所有 Agent 共享" }] }]} onSubmit={(data) => run(async () => { await api("memory", { ...data, botId: existing?.bot_id ?? botId, documentId: existing?.id, expectedVersion: existing?.version ?? 0 }); closeDialog(); })}/>);
   const viewRoutine = (routine: RecordRow) => setDialog(<RoutineDetail routine={routine} latest={state?.occurrences.find((o) => o.routine_id === routine.id)} close={closeDialog} showResult={(id) => openOccurrence(id)} disable={async () => { await api("routines/toggle", { id: routine.id, version: routine.version, enabled: false }); await reload(); closeDialog(); }} remove={async () => { await api("routines/delete", { id: routine.id, version: routine.version }); await reload(); closeDialog(); }}/>);
   const openOccurrence = (id: string) => setDialog(<RoutineOccurrenceDetail key={id} id={id} close={closeDialog} renderContent={(value, pending) => <RichText value={value} pending={pending}/>}/>);
@@ -1976,9 +2046,16 @@ export function AgentDesktop() {
     if (target === "todo" || target === "library") { setPage(target); setSidebarOpen(false); }
     else openSettings();
   };
+  /** Opens an Agent session from the inspector: a mounted workspace hears the event, a new one reads the stored key. */
+  const openCliSession = (key: string) => {
+    try { sessionStorage.setItem("nexbot.cliOpenPane", JSON.stringify({ key, at: Date.now() })); } catch { /* storage unavailable */ }
+    try { localStorage.setItem("nexbot.cliSelected", key); } catch { /* storage unavailable */ }
+    navigate("cli");
+    window.dispatchEvent(new CustomEvent("nex-cli-select", { detail: key }));
+  };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
   const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
-  const agentWaiting = state.cliAgents?.waiting ?? 0;
+  const agentWaiting = state.cliAgents?.needsYou ?? state.cliAgents?.waiting ?? 0;
   const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
     ? "me"
     : showingAgentWorkspace
@@ -2002,11 +2079,11 @@ export function AgentDesktop() {
     ? <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={railClosed} settingsSelected={page === "settings"}
         onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
     : null;
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={!wide && !showingAgentWorkspace ? bottomTabs : null} modeSwitch={modeSwitch} accountBar={accountBar} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={!wide && !showingAgentWorkspace ? bottomTabs : null} modeSwitch={modeSwitch} accountBar={accountBar} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onCreateMain={createMainAgent} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
-  const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
+  const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" || dialog === "create-main" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
-    {createHubMode ? <CreateHubDialog key={createHubMode} initialMode={createHubMode} bots={state.bots} onClose={closeDialog} onBotCreated={id => {
+    {createHubMode ? <CreateHubDialog key={String(dialog)} initialMode={createHubMode} main={dialog === "create-main"} bots={state.bots} onClose={closeDialog} onBotCreated={id => {
     pendingCreatedBotId.current = id;
     closeDialog();
     select(id);
@@ -2038,9 +2115,11 @@ export function AgentDesktop() {
 
   const cliWorkspace = (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
     key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)}
+    accountScope={state.sync.coreId}
     sidebar={renderSidebar} sidebarList={wide} directoryFooter={bottomTabs} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
+    onOpenBot={(id) => { mainAgentOpened.current = true; navigate("agent"); select(id); }}
     onOpenTopic={openForkedTopic} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
@@ -2092,9 +2171,8 @@ export function AgentDesktop() {
 
       {page === "agent" && !bot ? <div className="welcome">
         <BrandMark size={64}/>
-        <h1>创建你的第一个 Agent</h1>
-        <p>给它一个名字，身份与职责可以之后补充。消息、记忆和工作会持续保留。</p>
-        <button className="primary" onClick={() => editBot()}><Plus size={16}/>创建 Agent</button>
+        <h1>创建你的主 Bot</h1>
+        <button className="primary" onClick={createMainAgent}><Plus size={16}/>创建主 Bot</button>
       </div> : page === "agent" && jobView ? <JobChat key={jobView} id={jobView} botName={str(bot?.name) || "Agent"} avatar={<Avatar bot={bot} allBots={state.bots} size={26}/>} back={() => setJobView(undefined)} renderContent={(value, pending) => <RichText value={value} pending={pending} onPreviewFile={openFilePreview}/>}/>
       : page === "agent" ? <>
         {conversation ? <div className="topic-context"><button type="button" onClick={() => openTopic()}>‹ 返回聊天</button><strong>{topic?.title}</strong><small>{topic?.sourceContext?.channel === "wecom" ? topicSource(topic) : topic?.audience === "public" ? "回复到飞书话题" + (topic.sourceContext.chatName ? " · " + topic.sourceContext.chatName : "") : "私人话题"}</small></div> : null}
@@ -2201,6 +2279,13 @@ export function AgentDesktop() {
                       <button type="button" className="attachment-file-remove" aria-label={`取消上传 ${item.file.name}`} onClick={() => removePending(item)}><X size={12}/></button>
                     </div>)}
             </div>}
+            <PastedTextCards
+              cards={pasteCards}
+              disabled={busy}
+              onInspect={(card) => setPastePreview(card)}
+              onExpand={expandPasteCard}
+              onRemove={removePasteCard}
+            />
             <textarea ref={composerRef} aria-label="发送给 Agent 的消息" placeholder={editInput ? "编辑排队消息…" : replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "Agent"} 发消息…`} value={draft} onChange={(e) => changeDraft(e.target.value)} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={pasteImages} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtIndex((i) => (i + 1) % matchingPeers.length); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtIndex((i) => (i - 1 + matchingPeers.length) % matchingPeers.length); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtDismissed(true); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
             <ComposerControls onRoutine={bot ? async (draft) => { await api("routines", { botId, ...draft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draft}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
@@ -2210,9 +2295,9 @@ export function AgentDesktop() {
                 change={changeDraft} error={setError} disabled={busy || !connected || !bot || !chatInView} activeChange={setDictating}
                 canSend={Boolean(state.config && bot && !modelSelection.saving && !uploading)}/>
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
-              {tasks.length > 0 && !draft.trim() && !attachments.length && !pending.length
+              {tasks.length > 0 && !draft.trim() && !pasteCards.length && !attachments.length && !pending.length
                 ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={busy || !connected || tasks.every((task) => task.status === "cancelling")} onClick={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}><Square size={12} fill="currentColor" strokeWidth={0}/></button>
-                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !attachments.length) || !state.config || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
+                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !pasteCards.length && !attachments.length) || !state.config || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
             </ComposerControls>
           </form>
         </div>}
@@ -2221,6 +2306,7 @@ export function AgentDesktop() {
       </>}
     </main>
 
+    {pastePreview && page === "agent" && <PastedTextPreviewPane className="paste-drawer-side glass" card={pastePreview} onExpand={() => expandPasteCard(pastePreview)} onClose={() => setPastePreview(null)}/>}
     {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, state.sync.privacyEpoch])} botId={botId} {...preview} mobile={!wide} close={closeFilePreview} open={openFilePreview}
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
     {page === "agent" && bot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
@@ -2237,6 +2323,7 @@ export function AgentDesktop() {
       <div className="inspector-content">
         {tab === "profile" ? <>
           {panelOpen && summary && <InspectorTodos key={botId} owner={botId} today={summary.date} revise={reviseTodo} cache={todoCache} openTodo={openTodo}/>}
+          {panelOpen && <BotWorkLinks botId={botId} onChanged={reload} onOpenSession={agentSection ? openCliSession : undefined}/>}
           {openJobs.length > 0 ? <>
             <h2>后台任务</h2>
             <div className="job-list" aria-label="后台任务列表">
@@ -2277,6 +2364,8 @@ export function AgentDesktop() {
               <BotIdentity key={str(bot.id)} bot={bot} refresh={reload}/>
             </div>
           </div>
+
+          <MainAgentField key={`main:${str(bot.id)}`} botId={str(bot.id)} isMain={Number(bot.is_main) === 1} onChanged={reload}/>
 
           <div className="ds-field-group">
             <div className="ds-field-label">用量</div>

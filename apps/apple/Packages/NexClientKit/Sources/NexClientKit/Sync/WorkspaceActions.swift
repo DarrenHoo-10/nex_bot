@@ -24,6 +24,13 @@ extension WorkspaceStore {
         return try await act(refresh: false) { try await client.cachedImagePreview("/api/attachments/\(id)?preview=1&compact=1", workspaceID: scope) }
     }
 
+    /// Loads the full-resolution inline preview (`/api/attachments/<id>?preview=1`) for viewing original images.
+    public func attachmentFullImage(id: String) async throws -> Data {
+        guard id.wholeMatch(of: /[a-zA-Z0-9_-]+/) != nil else { throw CoreError(kind: .http, message: "图片不存在", status: 404) }
+        let scope = sync.map { "\($0.coreId)/\($0.privacyEpoch)" }
+        return try await act(refresh: false) { try await client.cachedImagePreview("/api/attachments/\(id)?preview=1", workspaceID: scope) }
+    }
+
     public func attachmentVideo(id: String, name: String = "视频.mp4") async throws -> (url: URL, contentType: String?) {
         guard id.wholeMatch(of: /[a-zA-Z0-9_-]+/) != nil else { throw CoreError(kind: .http, message: "视频不存在", status: 404) }
         let scope = sync.map { "\($0.coreId)/\($0.privacyEpoch)" }
@@ -776,10 +783,10 @@ extension WorkspaceStore {
     }
 
     @discardableResult
-    public func saveTodo(_ item: TodoItem) async throws -> TodoItem {
+    public func saveTodo(_ item: TodoItem, attachmentIds: [String]? = nil) async throws -> TodoItem {
         var draft = item
         if draft.date.isEmpty && !supportsTodoInbox { draft.date = todoToday }
-        return try await mutateTodos { try await client.saveTodo(draft) }
+        return try await mutateTodos { try await client.saveTodo(draft, attachmentIds: attachmentIds) }
     }
 
     public func actOnTodo(_ item: TodoItem, _ action: String, feedback: String? = nil) async throws {

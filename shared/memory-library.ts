@@ -31,6 +31,14 @@ export interface LibraryPosition {
   /** Fraction of the block above the visible area, independent of font size. */
   offset: number;
 }
+export interface LibraryWikiLink {
+  bookId: string;
+  bookSlug: string;
+  chapterId: string;
+  pageSlug: string;
+  title: string;
+  linkText: string;
+}
 export interface LibraryChapterSummary {
   id: string;
   title: string;
@@ -39,6 +47,11 @@ export interface LibraryChapterSummary {
   contributors: string[];
   saved: boolean;
   unread: boolean;
+  documentId?: string;
+  pageSlug?: string;
+  version?: number;
+  summary?: string;
+  isIndex?: boolean;
 }
 export interface LibraryBookSummary {
   id: string;
@@ -49,6 +62,9 @@ export interface LibraryBookSummary {
   updatedAt: number;
   chapters: LibraryChapterSummary[];
   position?: LibraryPosition;
+  bookSlug?: string;
+  wikiBook?: boolean;
+  editable?: boolean;
 }
 export interface MemoryShelf {
   enabled: boolean;
@@ -70,6 +86,9 @@ export interface LibraryBlock {
 export interface LibraryChapter extends LibraryChapterSummary {
   blocks: LibraryBlock[];
   changedBlockIds: string[];
+  rawContent?: string;
+  outLinks?: LibraryWikiLink[];
+  backLinks?: LibraryWikiLink[];
 }
 export interface LibraryBook extends LibraryBookSummary {
   chapters: LibraryChapter[];
@@ -117,4 +136,8 @@ export interface LibraryRequests {
   sources: { body: { bookId: string; revision: string }; response: { sources: LibrarySource[] } };
   "reading-state": { body: LibraryReadingUpdate | { initialize: string }; response: { ok: true } };
   options: { body: { composeEnabled: boolean }; response: { ok: true } };
+  "create-book": { body: { title: string; slug?: string; description?: string; cover?: LibraryCover; indexContent?: string }; response: { ok: true; bookId: string; slug: string; warnings: string[] } };
+  "create-page": { body: { book: string; targetKind?: "book" | "legacy_doc"; title: string; slug?: string; content: string; summary?: string; isIndex?: boolean; order?: number }; response: { ok: true; bookId: string; documentId: string; chapterId?: string; pageSlug: string; version: number; warnings: string[] } };
+  "update-page": { body: { book: string; targetKind?: "book" | "legacy_doc"; page?: string; title?: string; content?: string; summary?: string; order?: number; expectedVersion?: number }; response: { ok: true; documentId: string; version: number; warnings: string[] } };
+  delete: { body: { book: string; targetKind?: "book" | "legacy_doc"; page?: string; expectedVersion?: number }; response: { ok: true; kind: "book" | "page"; count: number; bookDeleted: boolean } };
 }

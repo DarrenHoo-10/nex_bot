@@ -802,8 +802,8 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .composer.ds-composer-card:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 6px 24px rgba(77, 107, 254, 0.11);
+  border-color: var(--border);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
 }
 .composer textarea {
   border: 0;
@@ -1832,3 +1832,70 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .job-chat-step-list li { display: flex; justify-content: space-between; gap: 12px; }
 .job-chat-step-status.failed { color: var(--danger, #c43c3c); }
 .job-chat-notice { margin: 6px auto 10px; padding: 4px 10px; border-radius: 999px; background: var(--wash, rgba(110, 128, 152, .09)); font-size: 11.5px; color: var(--muted-foreground, #647287); text-align: center; width: fit-content; max-width: 85%; }
+
+/* Agent inspector: 项目 and Agent 会话 (BotWorkLinks) */
+.rk-workspace .inspector-content h2 .bot-link-action {
+  padding: 2px 4px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--muted-foreground); font-size: 12px; font-weight: 500;
+}
+.rk-workspace .inspector-content h2 .bot-link-action:hover:not(:disabled),
+.rk-workspace .inspector-content h2 .bot-link-action[aria-expanded="true"] { color: var(--brand-ink); }
+.bot-link-block { display: grid; gap: 8px; min-width: 0; margin-bottom: 18px; }
+.bot-link-list { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.bot-link-list > li { min-width: 0; }
+.rk-workspace .bot-link-row {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  padding: 10px 6px 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--card); box-shadow: var(--surface-shadow);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.rk-workspace .bot-link-body { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 3px; }
+.rk-workspace button.bot-link-open {
+  width: auto; padding: 0; border: 0; border-radius: 6px; background: transparent;
+  color: inherit; text-align: left; justify-content: flex-start;
+}
+.rk-workspace .bot-link-row:has(.bot-link-open:hover) { border-color: var(--border-hover); background: var(--secondary); }
+.rk-workspace .bot-link-row:has(.bot-link-open:hover) .bot-link-title { color: var(--brand-ink); }
+.bot-link-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rk-workspace .bot-link-title {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 13px; font-weight: 600; line-height: 1.4; color: var(--foreground);
+}
+.rk-workspace .bot-link-sub {
+  display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; line-height: 1.4; color: var(--muted-foreground);
+}
+.rk-workspace .bot-link-question {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+  overflow: hidden; overflow-wrap: anywhere; font-size: 12px; line-height: 1.45; color: var(--muted-foreground);
+}
+.rk-workspace .bot-link-stage { flex: none; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 550; line-height: 1.4; white-space: nowrap; }
+.rk-workspace .bot-link-stage.is-running { background: var(--brand-soft); color: var(--brand-ink); }
+.rk-workspace .bot-link-stage.is-attention { background: color-mix(in srgb, var(--warning) 14%, transparent); color: var(--warning-ink); }
+.rk-workspace .bot-link-stage.is-muted { background: var(--secondary); color: var(--muted-foreground); }
+.rk-workspace .bot-link-remove { width: 26px; height: 26px; flex: 0 0 26px; }
+.rk-workspace .bot-link-empty { margin: 0 2px; font-size: 12px; color: var(--muted-foreground); }
+.rk-workspace .bot-link-error { margin: 0 2px; font-size: 12px; color: var(--destructive); overflow-wrap: anywhere; }
+.rk-workspace .bot-link-muted { font-size: 12.5px; color: var(--muted-foreground); }
+.rk-workspace .bot-link-form {
+  display: grid; gap: 8px; min-width: 0; padding: 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card);
+}
+.rk-workspace .bot-link-form :is(input, select) { width: 100%; min-width: 0; padding: 7px 10px; border-radius: var(--radius-sm); font-size: 12.5px; }
+.bot-link-form-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.rk-workspace .bot-link-form-actions button { padding: 6px 12px; border-radius: var(--radius-sm); font-size: 12px; }
+.rk-workspace button.bot-link-candidate {
+  display: flex; justify-content: flex-start; gap: 0; width: 100%; min-width: 0; padding: 8px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card);
+  color: var(--foreground); text-align: left; font-size: 12.5px;
+}
+.rk-workspace button.bot-link-candidate:hover:not(:disabled) { border-color: var(--border-hover); background: var(--secondary); }
+.bot-link-candidate-title { flex: 0 1 auto; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.bot-link-candidate-cwd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
+.bot-link-main-field { display: grid; justify-items: start; gap: 6px; }
+/* Contact list: the 主 mark sits right after the main Agent's name. */
+.rk-workspace .contact-item-heading strong:has(+ .bot-link-main-badge) { flex: 0 1 auto; }
+.rk-workspace .bot-link-main-badge {
+  flex: none; margin-inline-end: auto; padding: 0 6px; border-radius: 999px;
+  background: var(--brand-soft); color: var(--brand-ink); font-size: 11px; font-weight: 550; line-height: 18px;
+}

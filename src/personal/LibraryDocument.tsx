@@ -1,6 +1,6 @@
 import { type ReactNode } from "react";
-import { Check, Copy, FileText, Info, LockKeyhole } from "lucide-react";
-import type { LibraryBlock, LibraryBook, LibraryBookSummary } from "../../shared/memory-library";
+import { Check, Copy, FileText, Info, Link2, LockKeyhole } from "lucide-react";
+import type { LibraryBlock, LibraryBook, LibraryBookSummary, LibraryWikiLink } from "../../shared/memory-library";
 import { useCopyFeedback } from "../lib/copy-text";
 import { BrandMark } from "./components/BrandMark";
 import { ChapterStar, type ReadingTarget, type UpdateReading } from "./library-ui";
@@ -88,15 +88,20 @@ interface DocumentProps {
   query: string;
   sources(id?: string): void;
   related(next: ReadingTarget): void;
+  jump?(anchor: string): void;
   start(): void;
 }
 
-export function renderDocument({ book, summary, headings, update, query, sources, related, start }: DocumentProps) {
+export function renderDocument({ book, summary, headings, update, query, sources, related, jump, start }: DocumentProps) {
   const { text, total } = textRenderer(query);
   const titles = new Map(headings.map(heading => [heading.key, heading.title]));
   const states = new Map(summary.chapters.map(chapter => [chapter.id, chapter]));
   const numbering = new Map(book.sourceIds.map((id, index) => [id, index + 1]));
   const count = sourceCount(book);
+  const navigateWikiLink = (link: LibraryWikiLink) => {
+    if (link.bookId === book.id && jump) jump(anchorKey(link.chapterId));
+    else related({ bookId: link.bookId, chapterId: link.chapterId });
+  };
   function renderBlock(block: LibraryBlock, key: string) {
     const citations = block.sourceIds.map(id => {
       const number = numbering.get(id);
@@ -150,6 +155,18 @@ export function renderDocument({ book, summary, headings, update, query, sources
           return <div key={block.id} className="lib-block" data-anchor={anchor} data-chapter={chapter.id} data-block={block.id}
             data-heading={block.kind === "heading" || undefined} translate="no">{renderBlock(block, anchor)}</div>;
         })}
+        {((chapter.outLinks?.length ?? 0) > 0 || (chapter.backLinks?.length ?? 0) > 0) && <div className="lib-wiki-links">
+          {(chapter.outLinks?.length ?? 0) > 0 && <div className="lib-wiki-link-group">
+            <span>关联</span>
+            {chapter.outLinks!.map(link => <button type="button" className="lib-wiki-link" key={`out:${link.bookId}:${link.chapterId}`}
+              onClick={() => navigateWikiLink(link)}><Link2 size={13}/>{link.linkText || link.title}</button>)}
+          </div>}
+          {(chapter.backLinks?.length ?? 0) > 0 && <div className="lib-wiki-link-group">
+            <span>被引用</span>
+            {chapter.backLinks!.map(link => <button type="button" className="lib-wiki-link" key={`back:${link.bookId}:${link.chapterId}`}
+              onClick={() => navigateWikiLink(link)}><Link2 size={13}/>{link.title}</button>)}
+          </div>}
+        </div>}
       </section>;
     })}
     {book.related.length > 0 && <section className="lib-related">

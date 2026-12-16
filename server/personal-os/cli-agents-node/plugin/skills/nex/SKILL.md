@@ -25,3 +25,16 @@ When the user asks to collaborate with other agents, delegate implementation/rev
 
 - Read the user's NexBot todo list with `nex todo list [query] [--status open|all|todo|running|review|done] [--owner me|<bot>] [--date YYYY-MM-DD|today|overdue|undated] [--limit N] [--json]` (defaults to open/incomplete items; MCP tool: `nex_todo_list`).
 - Read full details, checklist steps, linked task result, and recent log entries of a single todo with `nex todo show <id> [--json]` (MCP tool: `nex_todo_show`).
+
+## Memory (`nex memory`)
+
+- Hybrid recall (BM25 + local vectors + rerank): `nex memory recall <query> [--project <repo>|auto|all] [--include-kb] [--limit N] [--json]` (MCP: `nex_memory_recall`).
+- Write and update (allowed by default; auto-deduplicated and queued for local embedding): `nex memory create --text "<content>" [--kind fact|decision|rule|lesson] [--project <repo>|auto|workspace]` and `nex memory update <id> --text "<content>" [--supersede] [--version N]`.
+- Delete requires explicit owner approval via NexBot card: `nex memory delete <id> [--version N]`.
+- Inspect health and embeddings: `nex memory list`, `nex memory show <id>`, `nex memory status`, `nex memory embed`.
+
+## Knowledge Base (`nex kb` · LLM Wiki)
+
+- Progressive disclosure: `nex kb list` → `nex kb toc <book>` → `nex kb read <book> [page]` or `nex kb search <query> [--book <book>]`.
+- Authoring (allowed by default): `nex kb create-book --title "<title>"`, `nex kb create --book <book> --title "<page>" --file <path> [--slug <slug>] [--index]`, `nex kb update <book> <page> --file <path>`. Prefer splitting large domains into focused 2,000–6,000 char pages linked with `[[page_slug]]` and checking link integrity with `nex kb links <book>`.
+- Delete requires explicit owner approval via NexBot card: `nex kb delete <book> [page] [--version N]`.
