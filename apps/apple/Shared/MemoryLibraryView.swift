@@ -115,12 +115,12 @@ private struct LibraryWorkspace: View {
 
     var body: some View {
         ZStack {
-            if showingDirectItem, let itemID = initialItemID {
-                LibraryDirectItemView(model: model, itemID: itemID, exit: exit, openShelf: { showingDirectItem = false })
-            } else if let error = model.failure {
+            if let error = model.failure {
                 LibraryShell(exit: exit) {
                     LibraryFailure(message: error) { path.removeAll(); retry += 1 }
                 }
+            } else if showingDirectItem, let itemID = initialItemID {
+                LibraryDirectItemView(model: model, itemID: itemID, exit: exit, openShelf: { showingDirectItem = false })
             } else if model.legacy {
                 LibraryShell(exit: exit) { LibraryBrowser(model: model, pendingOnly: false) }
             } else if let shelf = model.shelf {
@@ -625,14 +625,17 @@ private struct LibraryDirectItemView: View {
             loaded = false
             do {
                 let snapshot = try await model.workspace.memoryLibrary()
-                guard model.current, !Task.isCancelled else { return }
-                item = snapshot.items.first { $0.id == itemID }
+                guard !Task.isCancelled else { return }
+                // A library that changed hands meanwhile shows nothing from it: the item reads as gone, with 重试.
+                item = model.current ? snapshot.items.first(where: { $0.id == itemID }) : nil
                 loaded = true
             } catch {
                 guard !Task.isCancelled else { return }
+                // An access failure is shown by the library itself (above this view); anything else here.
                 if !model.handle(error) {
                     self.error = CoreError.wrap(error).message
                 }
+                loaded = true
             }
         }
     }

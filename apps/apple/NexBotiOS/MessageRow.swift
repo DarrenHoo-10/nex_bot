@@ -63,7 +63,7 @@ struct MessageRow: View {
     var onOpenScreen: ((Data, String) -> Void)? = nil
     var onOpenLibrary: ((String) -> Void)? = nil
     var onOpenAttachment: ((String, String) -> Void)? = nil
-    var onAnswerAsk: ((String) -> Void)? = nil
+    var onAnswerAsk: ((String) async -> Bool)? = nil
     var onConnectAsk: ((TaskAskConnectDestination) -> Void)? = nil
     var onQuote: (_ author: String, _ text: String) -> Void = { _, _ in }
     var onOpenStep: (ToolStep) -> Void = { _ in }

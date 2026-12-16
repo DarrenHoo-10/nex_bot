@@ -193,11 +193,11 @@ private struct ReferenceContextCard: View {
 
     private static func badge(for item: TaskReference) -> Badge {
         switch item.kind {
-        case .document: Badge(label: "知", fill: inkFill, ink: onInk)
-        case .memory: Badge(label: "忆", fill: Color(hex: 0xC98A12), ink: .white)
-        case .message: Badge(label: "聊", fill: Color(hex: 0x3569E8), ink: .white)
-        case .episode: Badge(label: "档", fill: Color(hex: 0x8A8880), ink: .white)
-        case .web: Badge(label: "网", fill: Color(hex: 0x13867F), ink: .white)
+        case .document: return Badge(label: "知", fill: inkFill, ink: onInk)
+        case .memory: return Badge(label: "忆", fill: Color(hex: 0xC98A12), ink: .white)
+        case .message: return Badge(label: "聊", fill: Color(hex: 0x3569E8), ink: .white)
+        case .episode: return Badge(label: "档", fill: Color(hex: 0x8A8880), ink: .white)
+        case .web: return Badge(label: "网", fill: Color(hex: 0x13867F), ink: .white)
         case .attachment:
             let ext = (item.source as NSString).pathExtension.lowercased()
             switch ext {

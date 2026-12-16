@@ -9,7 +9,8 @@ struct AskCardsView: View {
     let asks: [TaskAsk]
     let answer: String?
     let busy: Bool
-    let onAnswer: (String) -> Void
+    /// Sends the answer as the owner's next message; false when it was not sent.
+    let onAnswer: (String) async -> Bool
     let onConnect: (TaskAskConnectDestination) -> Void
 
     private var choices: [(id: String, title: String, options: [AskOption], note: String?)] {
@@ -83,7 +84,8 @@ private struct ChoiceAskCard: View {
     let note: String?
     let answer: String?
     let busy: Bool
-    let onAnswer: (String) -> Void
+    /// Sends the answer as the owner's next message; false when it was not sent.
+    let onAnswer: (String) async -> Bool
     @State private var picked: String?
 
     private var chosen: String? {
@@ -229,7 +231,10 @@ private struct ChoiceAskCard: View {
     private func pick(_ label: String) {
         guard !settled, !busy else { return }
         picked = label
-        onAnswer(TaskAsk.choiceAnswer(label))
+        Task {
+            let sent = await onAnswer(TaskAsk.choiceAnswer(label))
+            if !sent { picked = nil }
+        }
     }
 }
 
@@ -239,7 +244,8 @@ private struct ConnectAskStack: View {
     let connects: [(id: String, tool: String, note: String, sources: [String])]
     let answer: String?
     let busy: Bool
-    let onAnswer: (String) -> Void
+    /// Sends the answer as the owner's next message; false when it was not sent.
+    let onAnswer: (String) async -> Bool
     let onConnect: (TaskAskConnectDestination) -> Void
     @State private var expanded = false
 
@@ -306,7 +312,8 @@ private struct ConnectAskCard: View {
     let sources: [String]
     let answer: String?
     let busy: Bool
-    let onAnswer: (String) -> Void
+    /// Sends the answer as the owner's next message; false when it was not sent.
+    let onAnswer: (String) async -> Bool
     let onConnect: (TaskAskConnectDestination) -> Void
     @State private var visited = false
     @State private var replied = false
@@ -416,6 +423,9 @@ private struct ConnectAskCard: View {
     private func reply(_ text: String) {
         guard !settled, !busy else { return }
         replied = true
-        onAnswer(text)
+        Task {
+            let sent = await onAnswer(text)
+            if !sent { replied = false }
+        }
     }
 }

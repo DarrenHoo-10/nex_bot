@@ -1017,7 +1017,7 @@ private struct MessageRow: View {
                     asks: message.asks,
                     answer: askAnswer,
                     busy: workspace.conversation(for: botID).isSending,
-                    onAnswer: { text in Task { _ = await workspace.conversation(for: botID).send(text: text) } },
+                    onAnswer: { text in await workspace.conversation(for: botID).send(text: text, plain: true) },
                     onConnect: { ui.openSettings(for: $0) }
                 )
             }

@@ -418,7 +418,7 @@ struct ChatView: View {
                            },
                            onOpenLibrary: { nav.openLibrary(itemID: $0) },
                            onOpenAttachment: { id, name in nav.push(.file(bot: botID, target: .attachment(AttachmentLink(id: id, name: name)))) },
-                           onAnswerAsk: { text in Task { _ = await conv.send(text: text) } },
+                           onAnswerAsk: { text in await conv.send(text: text, plain: true) },
                            onConnectAsk: { nav.openSettings(for: $0) },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
                            onOpenStep: { step in Task { await openStep(step) } },
