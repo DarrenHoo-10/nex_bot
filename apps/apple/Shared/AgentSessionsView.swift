@@ -650,7 +650,7 @@ struct AgentSessionList: View {
                     Button(action: onCreate) {
                         Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
                             .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .center)
                             .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
                             .contentShape(Rectangle())

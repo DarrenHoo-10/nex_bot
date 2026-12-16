@@ -2835,7 +2835,7 @@
 
   /* NexAgent Sidebar & Session List */
   .na-stage .cli-app .na-new-session {
-    justify-content: flex-start;
+    justify-content: center;
     gap: 8px;
     min-height: var(--directory-action-height);
     margin: 0;
