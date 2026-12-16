@@ -75,5 +75,19 @@ final class CliPinnedSessionsTests: XCTestCase {
         // Saving empty clears key.
         CliPinnedSessions.save([], to: defaults)
         XCTAssertNil(defaults.object(forKey: CliPinnedSessions.storageKey))
+
+        // Account-scoped storage keeps accounts isolated and rekey replaces in place.
+        CliPinnedSessions.save(["d1:claude:a", "d1:claude:b"], to: defaults, scope: "acct-a")
+        CliPinnedSessions.save(["d2:claude:x"], to: defaults, scope: "acct-b")
+        XCTAssertEqual(CliPinnedSessions.load(from: defaults, scope: "acct-a"), ["d1:claude:a", "d1:claude:b"])
+        XCTAssertEqual(CliPinnedSessions.load(from: defaults, scope: "acct-b"), ["d2:claude:x"])
+        XCTAssertEqual(
+            CliPinnedSessions.rekey(["d1:claude:a", "d1:claude:b", "d1:claude:c"], from: "d1:claude:b", to: "d1:claude:b2"),
+            ["d1:claude:a", "d1:claude:b2", "d1:claude:c"]
+        )
+        XCTAssertEqual(
+            CliPinnedSessions.rekey(["d1:claude:a", "d1:claude:b"], from: "d1:claude:b", to: "d1:claude:a"),
+            ["d1:claude:a"]
+        )
     }
 }

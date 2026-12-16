@@ -120,6 +120,8 @@ public final class CliAgentsModel {
     public var notifier: (any CliNotifying)?
     /// Called when the WebSocket closes with 4401 (unauthorized/expired session).
     public var onUnauthorized: (@MainActor () -> Void)?
+    /// Called when a session continues or promotes to a new key so pinned tabs can follow it before pruning.
+    public var onSessionRekey: (@MainActor (_ oldKey: CliSessionKey, _ newKey: CliSessionKey) -> Void)?
     /// True while the app is in front; notifications are only for when it is not.
     public var isForeground: @MainActor () -> Bool = { true }
 
@@ -523,7 +525,7 @@ public final class CliAgentsModel {
             guard !Task.isCancelled, authorized, gen == boardGeneration, req == boardRequest else { return }
             let coreErr = CoreError.wrap(error)
             if coreErr.status == 404 {
-                boardError = "当前 Core 版本过旧，升级后可查看任务总览"
+                boardError = "Core 版本过旧"
             } else {
                 boardError = CliErrorText.text(for: error, fallback: "读取失败")
             }
@@ -618,6 +620,12 @@ public final class CliAgentsModel {
     /// Removes an explicit Bot link from `key` (`POST /api/bots/sessions/unlink`).
     public func unlinkOwner(key: CliSessionKey) async throws {
         try await clientProvider().unlinkBotSession(key: key)
+    }
+
+    /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes the board if visible.
+    public func cancelDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {
+        try await clientProvider().cancelBotDispatch(id: id, key: key)
+        if boardVisible { await refreshBoard() }
     }
 
     // MARK: Selection and subscriptions
@@ -1227,6 +1235,7 @@ public final class CliAgentsModel {
     @discardableResult
     public func continueSession(_ key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliSessionKey {
         let next = try await clientProvider().cliContinue(key: key, effort: effort, model: model, permissions: permissions)
+        if next != key { onSessionRekey?(key, next) }
         await refresh()
         if selectedKey == key { select(next) }
         return next
@@ -1361,7 +1370,10 @@ public final class CliAgentsModel {
         launches.removeAll { ids.contains($0.id) }
         for entry in done {
             echoes[entry.key] = nil
-            if let target = entry.target { launchedFrom[target] = entry.key }
+            if let target = entry.target {
+                launchedFrom[target] = entry.key
+                onSessionRekey?(entry.key, target)
+            }
         }
         if let moved = done.first(where: { $0.key == selectedKey }) { select(moved.target) }
     }
@@ -1931,11 +1943,30 @@ public final class CliAgentsModel {
         case .requestResolved(let key, let id, let by):
             requests.resolve(key, id, by: by)
         case .attention(let views, let needsYou, let unread):
+            let prevSig = Self.boardDispatchSignature(of: attention)
             let next = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
             if attention != next { attention = next }
-            scheduleBoardRefresh()
+            if Self.boardDispatchSignature(of: next) != prevSig {
+                scheduleBoardRefresh()
+            }
         case .summary, .pong, .termOpened, .termSize, .termClosed, .error:
             break
         }
+    }
+
+    private static func boardDispatchSignature(of snapshot: CliAttentionSnapshot?) -> String {
+        guard let snapshot else { return "" }
+        return snapshot.byKey.values
+            .compactMap { view -> String? in
+                if let d = view.dispatch {
+                    return "\(view.key)|\(view.phase.rawValue)|\(d.id)|\(d.status.rawValue)|\(d.reworkCount)|\(d.title)|\(d.question ?? "")"
+                }
+                if view.phase == .dispatched || view.phase == .reviewing || view.phase == .decide {
+                    return "\(view.key)|\(view.phase.rawValue)"
+                }
+                return nil
+            }
+            .sorted()
+            .joined(separator: "\n")
     }
 }

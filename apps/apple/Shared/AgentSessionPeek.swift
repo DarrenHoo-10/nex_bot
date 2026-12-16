@@ -303,19 +303,14 @@ struct AgentSessionPeekView: View {
             if (dispatch.status == .needsUser || phase == .decide),
                let question = dispatch.question?.trimmingCharacters(in: .whitespacesAndNewlines),
                !question.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("待决定问题")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Theme.approval)
-                    Text(question)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.nexAgentInk)
-                        .lineLimit(4)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text(question)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8).padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
@@ -575,6 +570,7 @@ private struct AgentHostWindowProbe: NSViewRepresentable {
 @MainActor
 private final class AgentListKeyMonitorBox {
     var active = false
+    var allowInPopover = false
     weak var hostWindow: NSWindow?
     var onSpace: @MainActor () -> Bool = { false }
     var onEscape: @MainActor () -> Bool = { false }
@@ -593,9 +589,10 @@ private final class AgentListKeyMonitorBox {
                 guard let window = event.window,
                       window === NSApp.keyWindow,
                       window.attachedSheet == nil else { return false }
-                if let host = self.hostWindow,
-                   window !== host && window.parent !== host {
-                    return false
+                if let host = self.hostWindow {
+                    let inHost = window === host
+                    let inPopover = self.allowInPopover && window.parent === host
+                    guard inHost || inPopover else { return false }
                 }
                 if let responder = window.firstResponder {
                     if responder is NSText || responder is NSTextInputClient || responder is NSControl {
@@ -619,6 +616,7 @@ private final class AgentListKeyMonitorBox {
 
 private struct AgentListKeyboardModifier: ViewModifier {
     let active: Bool
+    let allowInPopover: Bool
     let onSpace: @MainActor () -> Bool
     let onEscape: @MainActor () -> Bool
     @State private var box = AgentListKeyMonitorBox()
@@ -626,6 +624,7 @@ private struct AgentListKeyboardModifier: ViewModifier {
     func body(content: Content) -> some View {
         let _ = {
             box.active = active
+            box.allowInPopover = allowInPopover
             box.onSpace = onSpace
             box.onEscape = onEscape
         }()
@@ -639,6 +638,7 @@ private struct AgentListKeyboardModifier: ViewModifier {
             }
             .onAppear {
                 box.active = active
+                box.allowInPopover = allowInPopover
                 box.onSpace = onSpace
                 box.onEscape = onEscape
                 box.install()
@@ -646,22 +646,27 @@ private struct AgentListKeyboardModifier: ViewModifier {
             .onChange(of: active) { _, next in
                 box.active = next
             }
+            .onChange(of: allowInPopover) { _, next in
+                box.allowInPopover = next
+            }
             .onDisappear {
                 box.active = false
+                box.allowInPopover = false
                 box.uninstall()
             }
     }
 }
 
 extension View {
-    /// Installs a window-local monitor for Space (peek selected session) and Escape (clear active filter)
-    /// while safely ignoring keystrokes directed to text fields, editors, terminals, buttons or sheets.
+    /// Installs a local key monitor for Space (peek focused row) and Escape (dismiss peek or active filter),
+    /// active only while a row in the owning list/board holds focus (or its popover is open).
     func agentListKeyboard(
         active: Bool,
+        allowInPopover: Bool = false,
         onSpace: @escaping @MainActor () -> Bool,
         onEscape: @escaping @MainActor () -> Bool
     ) -> some View {
-        modifier(AgentListKeyboardModifier(active: active, onSpace: onSpace, onEscape: onEscape))
+        modifier(AgentListKeyboardModifier(active: active, allowInPopover: allowInPopover, onSpace: onSpace, onEscape: onEscape))
     }
 }
 #endif

@@ -831,7 +831,7 @@ struct TodosView: View {
             Image(systemName: "person.fill").font(.system(size: size * 0.48)).foregroundStyle(Theme.brand)
                 .frame(width: size, height: size).background(Theme.brandSoft, in: Circle())
         } else if let bot = workspace.bot(owner) {
-            AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: size)
+            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: size)
         } else {
             Image(systemName: "person.fill").font(.system(size: size * 0.48)).foregroundStyle(Theme.muted)
                 .frame(width: size, height: size).background(Theme.secondary, in: Circle())

@@ -156,7 +156,7 @@ struct NativeGroupPanel: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 if let bot = workspace.bots.first(where: { $0.id == message.senderId }) {
-                                    AgentAvatar(appearance: .of(bot, firstID: workspace.bots.first?.id), size: 22)
+                                    AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 22)
                                 }
                                 Text(message.author).font(.caption.weight(.bold))
                             }

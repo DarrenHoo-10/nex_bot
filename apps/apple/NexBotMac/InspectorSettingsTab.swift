@@ -252,7 +252,7 @@ private struct MainBotField: View {
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.muted)
             } else {
-                MBButton(title: pending ? "设置中…" : "设为主 Bot", busy: pending, enabled: !pending) {
+                MBButton(title: "设为主 Bot", busy: pending, enabled: !pending) {
                     promote()
                 }
             }

@@ -234,7 +234,7 @@ private struct MainBotField: View {
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
             } else {
-                Button(pending ? "设置中…" : "设为主 Bot") {
+                Button("设为主 Bot") {
                     Task { await promote() }
                 }
                 .buttonStyle(PillButtonStyle())

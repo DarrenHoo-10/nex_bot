@@ -36,7 +36,8 @@ struct ContactsList: View {
                     onTimeline: canViewTimeline ? { ui.agentComposing = nil; ui.agentBoard = false; ui.agentTimeline = true } : nil,
                     timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil,
                     onBoard: { ui.agentComposing = nil; ui.agentTimeline = false; ui.agentBoard = true },
-                    boardSelected: ui.agentBoard && ui.agentComposing == nil
+                    boardSelected: ui.agentBoard && ui.agentComposing == nil,
+                    shortcutsEnabled: ui.agentComposing == nil
                 )
             } else {
                 searchField

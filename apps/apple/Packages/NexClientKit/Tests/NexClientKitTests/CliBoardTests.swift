@@ -247,6 +247,8 @@ final class CliBoardTests: XCTestCase {
         XCTAssertEqual(board.section(for: .open), groups.open)
         XCTAssertEqual(board.section(for: .ended), groups.ended)
         XCTAssertTrue(CliBoard.empty.section(for: .open).isEmpty)
+        XCTAssertEqual(CliBoardDispatchStatus.running.label, "派活中")
+        XCTAssertEqual(CliBoardDispatchStatus.reviewing.label, "待验收")
     }
 
     func testTaskDependencyTitlesAndWaitingText() {
@@ -414,6 +416,15 @@ final class CliBoardTests: XCTestCase {
         model.boardVisible = true
         await eventually { model.board?.at == 1000 }
         await eventually { boardGate.activeCount(for: .seconds(15)) == 1 }
+        XCTAssertEqual(core.recorded("/api/cli-agents/board").count, 1)
+
+        // Unrelated `.attention` pushes (no dispatch changes) must not schedule a board refresh.
+        s1.push(["type": "attention", "needsYou": 0, "unread": 1, "sessions": [
+            ["key": "d1:claude:other", "phase": "done", "rank": 20, "counted": false, "since": 5],
+        ]])
+        await eventually { model.attention?.unread == 1 }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(boardGate.activeCount(for: .milliseconds(500)), 0)
         XCTAssertEqual(core.recorded("/api/cli-agents/board").count, 1)
 
         // Rapid burst of `.attention` and `.team` messages collapses into a single 0.5s debounced fetch.

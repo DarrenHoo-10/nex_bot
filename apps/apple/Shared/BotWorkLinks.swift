@@ -40,6 +40,7 @@ struct BotWorkLinksSection: View {
 
     // Candidate picker state
     @State private var pickingCandidate = false
+    @State private var confirmingUnlink: BotLinkedSession?
 
     // Lifecycle & stale-response guards
     @State private var mounted = true
@@ -69,6 +70,21 @@ struct BotWorkLinksSection: View {
         }
         .onAppear { mounted = true }
         .onDisappear { mounted = false }
+        .alert(
+            "取消关联",
+            isPresented: Binding(get: { confirmingUnlink != nil }, set: { if !$0 { confirmingUnlink = nil } }),
+            presenting: confirmingUnlink
+        ) { session in
+            Button("取消", role: .cancel) { confirmingUnlink = nil }
+            Button("确认", role: .destructive) {
+                confirmingUnlink = nil
+                performWrite(area: .sessions) {
+                    try await workspace.unlinkBotSession(key: session.key)
+                }
+            }
+        } message: { _ in
+            Text("当前派活会被取消，确认取消关联？")
+        }
         .task(id: botID) {
             await load()
             while !Task.isCancelled && !hidden {
@@ -329,7 +345,7 @@ struct BotWorkLinksSection: View {
                     .accessibilityLabel("Agent 会话列表")
                 }
 
-                // Bottom "关联会话" trigger & candidate picker
+                // Bottom "关联" trigger & candidate picker
                 VStack(alignment: .leading, spacing: 6) {
                     Button {
                         sessionsError = nil
@@ -338,7 +354,7 @@ struct BotWorkLinksSection: View {
                         HStack(spacing: 5) {
                             Image(systemName: pickingCandidate ? "chevron.up" : "plus")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text("关联会话")
+                            Text("关联")
                                 .font(.system(size: 12, weight: .medium))
                         }
                         .foregroundStyle(pickingCandidate ? Theme.brandInk : Theme.foreground)
@@ -423,8 +439,12 @@ struct BotWorkLinksSection: View {
 
             if canUnlink {
                 Button {
-                    performWrite(area: .sessions) {
-                        try await workspace.unlinkBotSession(key: session.key)
+                    if !session.gone && session.dispatch?.status.isOpen == true {
+                        confirmingUnlink = session
+                    } else {
+                        performWrite(area: .sessions) {
+                            try await workspace.unlinkBotSession(key: session.key)
+                        }
                     }
                 } label: {
                     Image(systemName: "xmark")

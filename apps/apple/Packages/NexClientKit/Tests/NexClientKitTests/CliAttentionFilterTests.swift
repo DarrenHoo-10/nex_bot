@@ -126,6 +126,27 @@ final class CliAttentionFilterTests: XCTestCase {
         )
         XCTAssertNil(folded.effectiveFilter)
         XCTAssertFalse(folded.collapsesDirectory)
+
+        // When the selected session in an active filter turns idle after seen, keep the filter and session anchored
+        // until selection switches away.
+        let idleSnap = CliAttentionSnapshot(sessions: [
+            view(sDone.key, phase: .idle),
+        ], needsYou: 0, unread: 0)
+        let pin = CliAttentionPin(key: sDone.key, index: 0, filter: .done, filterIndex: 0)
+        let held = CliAttentionFiltering.apply(
+            active: [sDone],
+            query: "",
+            matchesQuery: { _ in true },
+            selectedFilter: .done,
+            folded: false,
+            attention: idleSnap,
+            pin: pin,
+            selectedKey: sDone.key
+        )
+        XCTAssertEqual(held.effectiveFilter, .done)
+        XCTAssertTrue(held.collapsesDirectory)
+        XCTAssertEqual(held.displayedActive.map(\.key), [sDone.key])
+        XCTAssertEqual(held.chips, [CliAttentionFilterChip(filter: .done, count: 0)])
     }
 
     func testSearchRetainsMatchingAttentionSessionsAndUpdatesChips() {

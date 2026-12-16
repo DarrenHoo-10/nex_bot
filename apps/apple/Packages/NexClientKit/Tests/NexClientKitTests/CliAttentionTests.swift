@@ -201,6 +201,21 @@ final class CliAttentionTests: XCTestCase {
         let r6 = CliAttention.orderActive([b, e], attention: snap3, selectedKey: b.key, pin: r5.nextPin)
         XCTAssertEqual(r6.sessions.map(\.key), [e.key, b.key])
         XCTAssertEqual(r6.nextPin, CliAttentionPin(key: b.key, index: 4))
+
+        // Once selected "乙" is marked seen and turns idle (dropped from rawActive), it stays anchored at its pin
+        // index while still selected, then drops out once selection moves elsewhere.
+        let idleSnap = CliAttentionSnapshot(sessions: [
+            view(a.key, phase: .done, since: 200),
+            view(b.key, phase: .idle, since: 300),
+            view(c.key, phase: .done, since: 100),
+        ], needsYou: 0, unread: 2)
+        let allByKey = Dictionary([a, b, c].map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        let held = CliAttention.orderActive([a, c], attention: idleSnap, selectedKey: b.key, pin: CliAttentionPin(key: b.key, index: 1), allSessions: allByKey)
+        XCTAssertEqual(held.sessions.map(\.key), [a.key, b.key, c.key])
+        XCTAssertEqual(held.nextPin, CliAttentionPin(key: b.key, index: 1))
+        let released = CliAttention.orderActive([a, c], attention: idleSnap, selectedKey: c.key, pin: held.nextPin, allSessions: allByKey)
+        XCTAssertEqual(released.sessions.map(\.key), [a.key, c.key])
+        XCTAssertEqual(released.nextPin, CliAttentionPin(key: c.key, index: 1))
     }
 
     // MARK: Section count & folded indicator
@@ -243,7 +258,7 @@ final class CliAttentionTests: XCTestCase {
         XCTAssertEqual(CliAttention.badge(for: view("k", phase: .dispatched, dispatch: d1)), .tag(text: "返工 1/2", tone: .bot))
         XCTAssertEqual(CliAttention.badge(for: view("k", phase: .dispatched)), .tag(text: "派活中", tone: .bot))
 
-        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .reviewing)), .tag(text: "Bot 验收中", tone: .muted))
+        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .reviewing)), .tag(text: "待验收", tone: .muted))
         XCTAssertEqual(CliAttention.badge(for: view("k", phase: .done)), .doneDot)
         XCTAssertNil(CliAttention.badge(for: view("k", phase: .working)))
         XCTAssertNil(CliAttention.badge(for: view("k", phase: .idle)))

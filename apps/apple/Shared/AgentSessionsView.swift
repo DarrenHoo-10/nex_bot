@@ -270,6 +270,7 @@ struct AgentSessionsView: View {
             ) {
                 composing = nil
                 timelineOpen = false
+                boardOpen = false
                 autoFocusKey = nil
                 model.select(target.key)
                 pushed = target.key
@@ -326,16 +327,22 @@ struct AgentSessionList: View {
     @State private var ownerPickerSession: CliSession?
     @State private var queuedOwnerPick: (key: CliSessionKey, bot: Bot)?
     @State private var confirmingReassign: (key: CliSessionKey, bot: Bot)?
+    @State private var confirmingCancelDispatch: (key: CliSessionKey, title: String)?
     @State private var attentionFilter: CliAttentionFilter?
     #if os(macOS)
-    private struct PeekAnchor: Equatable {
+    private struct PeekAnchor: Hashable {
         let key: CliSessionKey
         let section: String
+    }
+    private enum ListFocusTarget: Hashable {
+        case row(PeekAnchor)
+        case filter(CliAttentionFilter)
     }
     @State private var hoveredSession: CliSessionKey?
     @State private var hoveredFolder: String?
     @State private var peekAnchor: PeekAnchor?
     @State private var fallbackPeek: AgentPeekTarget?
+    @FocusState private var focusedListTarget: ListFocusTarget?
     #else
     @State private var peekSheetTarget: AgentPeekTarget?
     #endif
@@ -716,7 +723,13 @@ struct AgentSessionList: View {
             }
             return false
         }
-        let orderedActive = CliAttention.orderActive(rawActive, attention: attention, selectedKey: selected, pin: selectionPin)
+        let orderedActive = CliAttention.orderActive(
+            rawActive,
+            attention: attention,
+            selectedKey: selected,
+            pin: selectionPin,
+            allSessions: showActive ? sessionsByKey : [:]
+        )
         let attentionResult = CliAttentionFiltering.apply(
             active: orderedActive.sessions,
             query: query,
@@ -731,13 +744,24 @@ struct AgentSessionList: View {
             },
             selectedFilter: attentionFilter,
             folded: activeFolded,
-            attention: attention
+            attention: attention,
+            pin: selectionPin,
+            selectedKey: selected
         )
         let matchedActive = attentionResult.matchedActive
         let activeChips = attentionResult.chips
         let effectiveFilter = attentionResult.effectiveFilter
         let displayedActive = attentionResult.displayedActive
         let collapsesDirectory = attentionResult.collapsesDirectory
+        let nextSelectionPin: CliAttentionPin? = {
+            guard var pin = orderedActive.nextPin else { return nil }
+            if selectionPin?.key != pin.key || pin.filter != effectiveFilter {
+                let fIdx = displayedActive.firstIndex(where: { $0.key == pin.key }) ?? pin.index
+                pin.filter = effectiveFilter
+                pin.filterIndex = fIdx
+            }
+            return pin
+        }()
 
         let single = groups.count == 1 && groups.first?.device.online == true
         let flat: [CliSession] = byTime
@@ -1015,7 +1039,7 @@ struct AgentSessionList: View {
         .onChange(of: projectSignature, initial: true) { _, _ in
             rememberVisibleProjects(groups)
         }
-        .onChange(of: orderedActive.nextPin, initial: true) { _, next in
+        .onChange(of: nextSelectionPin, initial: true) { _, next in
             if selectionPin != next { selectionPin = next }
         }
         .onChange(of: visibleOrder, initial: true) { _, next in
@@ -1035,19 +1059,24 @@ struct AgentSessionList: View {
         }
         #if os(macOS)
         .agentListKeyboard(
-            active: shortcutsEnabled && !hasModalOpen && !searchFocused,
+            active: shortcutsEnabled && !hasModalOpen && !searchFocused && (focusedListTarget != nil || peekAnchor != nil),
+            allowInPopover: peekAnchor != nil,
             onSpace: {
                 if peekAnchor != nil {
                     peekAnchor = nil
                     return true
                 }
-                guard let selected, !CliLaunches.isLaunchKey(selected) else { return false }
-                if let match = visibleAnchors.first(where: { $0.key == selected }) {
+                guard case .row(let anchor) = focusedListTarget, !CliLaunches.isLaunchKey(anchor.key) else { return false }
+                if visibleAnchors.contains(anchor) {
+                    peekAnchor = anchor
+                    return true
+                }
+                if let match = visibleAnchors.first(where: { $0.key == anchor.key }) {
                     peekAnchor = match
                     return true
                 }
-                if model.displaySessions.contains(where: { $0.key == selected && !model.isDeleted($0) }) {
-                    fallbackPeek = AgentPeekTarget(key: selected)
+                if model.displaySessions.contains(where: { $0.key == anchor.key && !model.isDeleted($0) }) {
+                    fallbackPeek = AgentPeekTarget(key: anchor.key)
                     return true
                 }
                 return false
@@ -1057,7 +1086,7 @@ struct AgentSessionList: View {
                     peekAnchor = nil
                     return true
                 }
-                if attentionFilter != nil {
+                if focusedListTarget != nil, attentionFilter != nil {
                     attentionFilter = nil
                     return true
                 }
@@ -1068,10 +1097,17 @@ struct AgentSessionList: View {
         .background {
             if shortcutsEnabled {
                 Group {
+                    #if os(macOS)
+                    Button("") { stepVisibleSession(1, visibleOrder: visibleOrder, visibleAnchors: visibleAnchors) }
+                        .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+                    Button("") { stepVisibleSession(-1, visibleOrder: visibleOrder, visibleAnchors: visibleAnchors) }
+                        .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+                    #else
                     Button("") { stepVisibleSession(1, visibleOrder: visibleOrder) }
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
                     Button("") { stepVisibleSession(-1, visibleOrder: visibleOrder) }
                         .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+                    #endif
                 }
                 .opacity(0)
                 .frame(width: 0, height: 0)
@@ -1180,7 +1216,7 @@ struct AgentSessionList: View {
             }
         }
         .alert(
-            "改由…负责",
+            "更换负责 Bot",
             isPresented: Binding(get: { confirmingReassign != nil }, set: { if !$0 { confirmingReassign = nil } }),
             presenting: confirmingReassign
         ) { target in
@@ -1191,6 +1227,20 @@ struct AgentSessionList: View {
             }
         } message: { target in
             Text("当前派活会被取消，改由 \(target.bot.name) 负责？")
+        }
+        .alert(
+            "取消派活",
+            isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
+            presenting: confirmingCancelDispatch
+        ) { target in
+            Button("取消", role: .cancel) { confirmingCancelDispatch = nil }
+            Button("确认", role: .destructive) {
+                confirmingCancelDispatch = nil
+                performCancelDispatch(key: target.key)
+            }
+        } message: { target in
+            let title = target.title.isEmpty ? "当前派活" : target.title
+            Text("取消派活「\(title)」？")
         }
         #if os(iOS)
         .sheet(item: $peekSheetTarget) { target in
@@ -1219,7 +1269,7 @@ struct AgentSessionList: View {
     private var hasModalOpen: Bool {
         let base = renaming != nil || confirmingArchive != nil || confirmingDelete != nil
             || showingID != nil || managingDevice != nil
-            || ownerPickerSession != nil || confirmingReassign != nil
+            || ownerPickerSession != nil || confirmingReassign != nil || confirmingCancelDispatch != nil
         #if os(macOS)
         return base || fallbackPeek != nil
         #else
@@ -1227,14 +1277,23 @@ struct AgentSessionList: View {
         #endif
     }
 
+    #if os(macOS)
+    private func stepVisibleSession(_ delta: Int, visibleOrder: [CliSessionKey], visibleAnchors: [PeekAnchor]) {
+        guard !hasModalOpen,
+              let next = CliAttention.stepSession(visibleKeys: visibleOrder, selectedKey: selected, delta: delta) else { return }
+        peekAnchor = nil
+        if focusedListTarget != nil, let anchor = visibleAnchors.first(where: { $0.key == next }) {
+            focusedListTarget = .row(anchor)
+        }
+        onSelect(next)
+    }
+    #else
     private func stepVisibleSession(_ delta: Int, visibleOrder: [CliSessionKey]) {
         guard !hasModalOpen,
               let next = CliAttention.stepSession(visibleKeys: visibleOrder, selectedKey: selected, delta: delta) else { return }
-        #if os(macOS)
-        peekAnchor = nil
-        #endif
         onSelect(next)
     }
+    #endif
 
     private func handleOwnerPick(key: CliSessionKey, bot: Bot) {
         if let dispatch = model.attention?.byKey[key]?.dispatch, dispatch.botId != bot.id {
@@ -1249,6 +1308,15 @@ struct AgentSessionList: View {
             actionBusy = true; defer { actionBusy = false }
             actionError = ""
             do { try await model.linkOwner(key: key, botId: bot.id) }
+            catch { actionError = CliErrorText.text(for: error) }
+        }
+    }
+
+    private func performCancelDispatch(key: CliSessionKey) {
+        Task {
+            actionBusy = true; defer { actionBusy = false }
+            actionError = ""
+            do { try await model.cancelDispatch(key: key) }
             catch { actionError = CliErrorText.text(for: error) }
         }
     }
@@ -1396,6 +1464,9 @@ struct AgentSessionList: View {
                     let isSelected = selected == chip.filter
                     let style = attentionFilterStyle(chip.filter, selected: isSelected)
                     Button {
+                        #if os(macOS)
+                        focusedListTarget = isSelected ? nil : .filter(chip.filter)
+                        #endif
                         attentionFilter = isSelected ? nil : chip.filter
                     } label: {
                         HStack(spacing: 3) {
@@ -1410,6 +1481,11 @@ struct AgentSessionList: View {
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    #if os(macOS)
+                    .focusable()
+                    .focusEffectDisabled()
+                    .focused($focusedListTarget, equals: .filter(chip.filter))
+                    #endif
                     .accessibilityLabel("\(chip.filter.label) \(chip.count)")
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
@@ -1679,6 +1755,15 @@ struct AgentSessionList: View {
                 }
                 .disabled(!hasChoices || actionBusy)
 
+                if let dispatch = view?.dispatch {
+                    Button(role: .destructive) {
+                        confirmingCancelDispatch = (session.key, dispatch.title)
+                    } label: {
+                        Label("取消派活", systemImage: "xmark.circle")
+                    }
+                    .disabled(actionBusy)
+                }
+
                 Divider()
             }
 
@@ -1780,6 +1865,7 @@ struct AgentSessionList: View {
         #if os(macOS)
         let isHovered = hoveredSession == session.key
         let showMenu = isHovered || isSelected
+        let rowAnchor = PeekAnchor(key: session.key, section: section)
         #endif
         let styled = VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
@@ -1796,7 +1882,14 @@ struct AgentSessionList: View {
                     Color.clear.frame(width: 16, height: 16)
                 }
 
-                Button { onSelect(session.key) } label: {
+                Button {
+                    #if os(macOS)
+                    if !CliLaunches.isLaunchKey(session.key) {
+                        focusedListTarget = .row(rowAnchor)
+                    }
+                    #endif
+                    onSelect(session.key)
+                } label: {
                     HStack(spacing: 6) {
                         AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 18, failed: failedWorker)
                         Text(title).font(.system(size: 13, weight: isSelected ? .semibold : .regular))
@@ -1829,6 +1922,11 @@ struct AgentSessionList: View {
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                #if os(macOS)
+                .focusable(!CliLaunches.isLaunchKey(session.key))
+                .focusEffectDisabled()
+                .focused($focusedListTarget, equals: .row(rowAnchor))
+                #endif
                 .accessibilityLabel(accessibilitySummary)
 
                 if !CliLaunches.isLaunchKey(session.key) {

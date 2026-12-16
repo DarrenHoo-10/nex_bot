@@ -195,7 +195,7 @@ struct FinanceTopicsView: View {
                                 if topics.isEmpty {
                                     VStack(spacing: 8) {
                                         if let bot {
-                                            AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 64)
+                                            AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 64)
                                         }
                                         Text("新建一段话题").font(.headline)
                                         Text("输入消息开始一个新的私人话题。").font(.caption).foregroundStyle(Theme.muted)
@@ -393,7 +393,7 @@ struct FinanceTopicsView: View {
             } else {
                 Text(bot?.name ?? "话题").font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                 }
             }
             Spacer(minLength: 8)
@@ -470,7 +470,7 @@ struct FinanceTopicsView: View {
         if !streaming.isEmpty {
             HStack(alignment: .bottom, spacing: 8) {
                 if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), state: .working, size: 26)
+                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), state: .working, size: 26)
                 }
                 MarkdownText(source: streaming, pending: true, hug: true)
                     .padding(.horizontal, 15).padding(.vertical, 10)
@@ -548,7 +548,7 @@ struct FinanceTopicsView: View {
             } else {
                 HStack(alignment: .bottom, spacing: 8) {
                     if let bot {
-                        AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                        AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                             .padding(.bottom, 16)
                     }
                     VStack(alignment: .leading, spacing: 4) {

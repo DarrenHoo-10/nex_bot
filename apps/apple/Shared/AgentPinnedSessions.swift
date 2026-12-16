@@ -58,18 +58,36 @@ extension View {
 
 #if os(macOS)
 /// Observable store for sessions pinned to the macOS Agent right-hand pane.
-/// Persists under `UserDefaults` key `nexbot.cliPinned` (`CliPinnedSessions.storageKey`).
+/// Persists per account under `nexbot.cliPinned:<scope>` (`CliPinnedSessions.storageKey(scope:)`).
 @MainActor @Observable
 final class AgentPinnedSessionsStore {
     @ObservationIgnored private let defaults: UserDefaults
+    public private(set) var scope: String?
     public private(set) var pinned: [CliSessionKey]
     var activeKey: CliSessionKey?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, scope: String? = nil) {
         self.defaults = defaults
-        let restored = CliPinnedSessions.load(from: defaults)
+        let normalized = Self.normalizedScope(scope)
+        self.scope = normalized
+        let restored = CliPinnedSessions.load(from: defaults, scope: normalized)
         self.pinned = restored
         self.activeKey = restored.last
+    }
+
+    private static func normalizedScope(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Switches persistence to another account scope without modifying the previous scope's saved pins.
+    func setScope(_ nextScope: String?) {
+        let normalized = Self.normalizedScope(nextScope)
+        guard normalized != scope else { return }
+        scope = normalized
+        let restored = CliPinnedSessions.load(from: defaults, scope: normalized)
+        pinned = restored
+        activeKey = restored.last
     }
 
     func contains(_ key: CliSessionKey) -> Bool {
@@ -80,7 +98,7 @@ final class AgentPinnedSessionsStore {
         let next = CliPinnedSessions.pin(key, in: pinned)
         if next != pinned {
             pinned = next
-            CliPinnedSessions.save(next, to: defaults)
+            CliPinnedSessions.save(next, to: defaults, scope: scope)
         }
         if next.contains(key) {
             activeKey = key
@@ -91,9 +109,21 @@ final class AgentPinnedSessionsStore {
         let next = CliPinnedSessions.unpin(key, from: pinned)
         guard next != pinned else { return }
         pinned = next
-        CliPinnedSessions.save(next, to: defaults)
+        CliPinnedSessions.save(next, to: defaults, scope: scope)
         if activeKey == key {
             activeKey = next.last
+        }
+    }
+
+    /// Replaces `oldKey` with `newKey` in place when a pinned session's key changes (continue / launch promotion).
+    func rekey(from oldKey: CliSessionKey, to newKey: CliSessionKey) {
+        let next = CliPinnedSessions.rekey(pinned, from: oldKey, to: newKey)
+        if next != pinned {
+            pinned = next
+            CliPinnedSessions.save(next, to: defaults, scope: scope)
+        }
+        if activeKey == oldKey {
+            activeKey = next.contains(newKey) ? newKey : next.last
         }
     }
 
@@ -102,7 +132,7 @@ final class AgentPinnedSessionsStore {
         let next = CliPinnedSessions.prune(pinned, existing: existing)
         if next != pinned {
             pinned = next
-            CliPinnedSessions.save(next, to: defaults)
+            CliPinnedSessions.save(next, to: defaults, scope: scope)
         }
         if let active = activeKey, !next.contains(active) {
             activeKey = next.last
@@ -210,6 +240,8 @@ struct AgentPinnedSessionsPane: View {
                 ) { nextKey in
                     if nextKey == mainSessionKey {
                         openInMain(nextKey)
+                    } else if store.contains(nextKey) {
+                        store.activeKey = nextKey
                     } else {
                         store.pin(nextKey)
                     }

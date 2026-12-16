@@ -206,8 +206,6 @@ struct NoAgentsWelcome: View {
         VStack(spacing: 14) {
             BrandMark(size: 64)
             Text("创建你的主 Bot").font(.system(size: 22, weight: .bold))
-            Text("主 Bot 是默认入口，负责把工作交给其他 Bot。")
-                .font(.system(size: 13)).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: 380)
             Button { AgentUI.shared.createMainBot() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 12, weight: .semibold))

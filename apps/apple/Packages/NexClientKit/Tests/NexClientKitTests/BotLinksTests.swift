@@ -65,13 +65,28 @@ final class BotLinksTests: XCTestCase {
         func label(_ status: String, _ rework: Int = 0) -> String? {
             BotDispatch(row: ["id": "x", "title": "t", "status": .string(status), "reworkCount": .number(Double(rework))])?.label
         }
-        XCTAssertEqual(label("running"), "进行中")
+        XCTAssertEqual(label("running"), "派活中")
         XCTAssertEqual(label("running", 1), "返工 1/2")
         XCTAssertEqual(label("reviewing"), "待验收")
         XCTAssertEqual(label("needs_user"), "待你决定")
         XCTAssertNil(label("accepted"))
         XCTAssertNil(label("cancelled"))
         XCTAssertNil(BotDispatch(row: ["id": "x", "status": "unknown"]))
+        XCTAssertTrue(BotDispatch.Status.running.isOpen)
+        XCTAssertTrue(BotDispatch.Status.reviewing.isOpen)
+        XCTAssertTrue(BotDispatch.Status.needsUser.isOpen)
+        XCTAssertFalse(BotDispatch.Status.accepted.isOpen)
+        XCTAssertFalse(BotDispatch.Status.cancelled.isOpen)
+    }
+
+    func testFirstCreatedBotIdIgnoresMainPromotionOrder() {
+        let newerMain = Bot(row: ["id": "b-main", "name": "总管", "is_main": .number(1), "created_at": .number(2000)])
+        let olderFirst = Bot(row: ["id": "b-old", "name": "初始", "is_main": .number(0), "created_at": .number(1000)])
+        XCTAssertEqual(Bot.firstCreatedID(in: [newerMain, olderFirst]), "b-old")
+        let legacyA = Bot(row: ["id": "legacy-1", "name": "一"])
+        let legacyB = Bot(row: ["id": "legacy-2", "name": "二"])
+        XCTAssertEqual(Bot.firstCreatedID(in: [legacyA, legacyB]), "legacy-1")
+        XCTAssertNil(Bot.firstCreatedID(in: []))
     }
 
     func testProjectFolderCheckMatchesTheWeb() {
@@ -113,6 +128,10 @@ final class BotLinksTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/bots/sessions/link").first?.json["key"] as? String, "d1:claude:s1")
         try await client.unlinkBotSession(key: "d1:claude:s1")
         XCTAssertEqual(core.recorded("/api/bots/sessions/unlink").first?.json["key"] as? String, "d1:claude:s1")
+        try await client.cancelBotDispatch(id: "disp-1")
+        XCTAssertEqual(core.recorded("/api/bots/dispatches/cancel").first?.json["id"] as? String, "disp-1")
+        try await client.cancelBotDispatch(key: "d1:claude:s1")
+        XCTAssertEqual(core.recorded("/api/bots/dispatches/cancel").last?.json["key"] as? String, "d1:claude:s1")
     }
 
     func testSessionBadgeTitleAndDeviceHelpersMatchWeb() throws {
@@ -149,7 +168,7 @@ final class BotLinksTests: XCTestCase {
         XCTAssertEqual(links.deviceName(for: links.projects[1]), "d2")
         XCTAssertEqual(links.suggestedCwds(deviceId: "d1"), ["/Users/me/app", "/Users/me/other"])
 
-        XCTAssertEqual(links.sessions[0].badge, BotSessionBadge(label: "进行中", tone: .running))
+        XCTAssertEqual(links.sessions[0].badge, BotSessionBadge(label: "派活中", tone: .running))
         XCTAssertEqual(links.sessions[1].badge, BotSessionBadge(label: "返工 1/2", tone: .running))
         XCTAssertEqual(links.sessions[2].badge, BotSessionBadge(label: "待验收", tone: .attention))
         XCTAssertEqual(links.sessions[3].badge, BotSessionBadge(label: "待你决定", tone: .attention))

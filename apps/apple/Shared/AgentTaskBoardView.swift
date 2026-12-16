@@ -18,10 +18,22 @@ struct AgentTaskBoardView: View {
     @State private var tab: CliBoardTab = .open
     @State private var supervisionOpen = false
     @State private var expandedDispatches: Set<String> = []
+    @State private var confirmingCancelDispatch: CliBoardDispatch?
+    @State private var cancelError: String?
+    #if os(macOS)
+    private enum BoardFocusRow: Hashable {
+        case dispatch(String, CliSessionKey)
+        case run(String, CliSessionKey)
+        case task(String, String, CliSessionKey)
 
-    private var openCount: Int {
-        model.board?.openCount ?? model.openTaskCount
+        var sessionKey: CliSessionKey {
+            switch self {
+            case .dispatch(_, let key), .run(_, let key), .task(_, _, let key): key
+            }
+        }
     }
+    @FocusState private var focusedRow: BoardFocusRow?
+    #endif
 
     private var nowMs: Int {
         if let at = model.board?.at, at > 0 { return at }
@@ -41,7 +53,7 @@ struct AgentTaskBoardView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider().overlay(Theme.nexAgentBorder)
-            if let error = model.boardError, !error.isEmpty {
+            if let error = cancelError ?? model.boardError, !error.isEmpty {
                 errorRow(error)
             }
             content
@@ -56,9 +68,37 @@ struct AgentTaskBoardView: View {
                 Button("自动处理") { supervisionOpen = true }
             }
         }
+        #else
+        .agentListKeyboard(
+            active: peekAction != nil && focusedRow != nil && confirmingCancelDispatch == nil && !supervisionOpen,
+            onSpace: {
+                guard let key = focusedRow?.sessionKey, let peekAction else { return false }
+                peekAction(key)
+                return true
+            },
+            onEscape: { false }
+        )
         #endif
         .sheet(isPresented: $supervisionOpen) {
             AgentSupervisionSheet(model: model)
+        }
+        .alert(
+            "取消派活",
+            isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
+            presenting: confirmingCancelDispatch
+        ) { target in
+            Button("取消", role: .cancel) { confirmingCancelDispatch = nil }
+            Button("确认", role: .destructive) {
+                confirmingCancelDispatch = nil
+                Task {
+                    cancelError = nil
+                    do { try await model.cancelDispatch(id: target.id) }
+                    catch { cancelError = CliErrorText.text(for: error, fallback: "取消派活失败") }
+                }
+            }
+        } message: { target in
+            let title = target.title.isEmpty ? (sessionTitle(for: target.sessionKey) ?? "当前派活") : target.title
+            Text("取消派活「\(title)」？")
         }
         .onAppear { model.boardVisible = true }
         .onDisappear { model.boardVisible = false }
@@ -97,13 +137,9 @@ struct AgentTaskBoardView: View {
         .workspaceHeaderRow()
         #else
         HStack(spacing: 10) {
-            Text("\(openCount) 项进行中")
-                .font(.system(size: 12.5))
-                .foregroundStyle(Theme.nexAgentMuted)
-                .monospacedDigit()
-            Spacer(minLength: 8)
             segmentedPicker
                 .frame(maxWidth: 180)
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -112,15 +148,9 @@ struct AgentTaskBoardView: View {
 
     #if os(macOS)
     private var titleCluster: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("任务")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Theme.nexAgentInk)
-            Text("\(openCount) 项进行中")
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.nexAgentMuted)
-                .monospacedDigit()
-        }
+        Text("任务")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(Theme.nexAgentInk)
     }
 
     private var supervisionButton: some View {
@@ -152,6 +182,7 @@ struct AgentTaskBoardView: View {
                 .lineLimit(2)
             Spacer(minLength: 4)
             Button("重试") {
+                cancelError = nil
                 Task { await model.refreshBoard() }
             }
             .font(.caption.weight(.medium))
@@ -264,6 +295,11 @@ struct AgentTaskBoardView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                #if os(macOS)
+                .focusable()
+                .focusEffectDisabled()
+                .focused($focusedRow, equals: .dispatch(dispatch.id, dispatch.sessionKey))
+                #endif
 
                 if !dispatch.doneWhen.isEmpty {
                     Button {
@@ -286,6 +322,21 @@ struct AgentTaskBoardView: View {
                     .buttonStyle(.plain)
                     .fixedSize()
                     .accessibilityAddTraits(expanded ? .isSelected : [])
+                }
+
+                if dispatch.isOpen {
+                    Button {
+                        confirmingCancelDispatch = dispatch
+                    } label: {
+                        Text("取消派活")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
                 }
             }
 
@@ -310,9 +361,10 @@ struct AgentTaskBoardView: View {
         .padding(.vertical, 11)
         .modifier(SessionContextMenu(
             sessionKey: dispatch.sessionKey,
-            enabled: hasSessionMenuActions,
+            enabled: hasSessionMenuActions || dispatch.isOpen,
             onPeekSession: peekAction,
-            onOpenSideSession: pinAction
+            onOpenSideSession: pinAction,
+            onCancelDispatch: dispatch.isOpen ? { confirmingCancelDispatch = dispatch } : nil
         ))
     }
 
@@ -395,11 +447,17 @@ struct AgentTaskBoardView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            #if os(macOS)
+            .focusable()
+            .focusEffectDisabled()
+            .focused($focusedRow, equals: .run(run.id, run.leadKey))
+            #endif
             .modifier(SessionContextMenu(
                 sessionKey: run.leadKey,
                 enabled: hasSessionMenuActions,
                 onPeekSession: peekAction,
-                onOpenSideSession: pinAction
+                onOpenSideSession: pinAction,
+                onCancelDispatch: nil
             ))
 
             if !run.tasks.isEmpty {
@@ -471,11 +529,17 @@ struct AgentTaskBoardView: View {
         if let key = task.sessionKey {
             Button { onOpenSession(key) } label: { rowBody }
                 .buttonStyle(.plain)
+                #if os(macOS)
+                .focusable()
+                .focusEffectDisabled()
+                .focused($focusedRow, equals: .task(run.id, task.id, key))
+                #endif
                 .modifier(SessionContextMenu(
                     sessionKey: key,
                     enabled: hasSessionMenuActions,
                     onPeekSession: peekAction,
-                    onOpenSideSession: pinAction
+                    onOpenSideSession: pinAction,
+                    onCancelDispatch: nil
                 ))
         } else {
             rowBody
@@ -562,6 +626,15 @@ private struct SessionContextMenu: ViewModifier {
     let enabled: Bool
     let onPeekSession: ((CliSessionKey) -> Void)?
     let onOpenSideSession: ((CliSessionKey) -> Void)?
+    var onCancelDispatch: (() -> Void)? = nil
+
+    private var hasSessionItems: Bool {
+        #if os(macOS)
+        return onPeekSession != nil || onOpenSideSession != nil
+        #else
+        return onPeekSession != nil
+        #endif
+    }
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -579,6 +652,14 @@ private struct SessionContextMenu: ViewModifier {
                     }
                 }
                 #endif
+                if let onCancelDispatch {
+                    if hasSessionItems {
+                        Divider()
+                    }
+                    Button(role: .destructive) { onCancelDispatch() } label: {
+                        Label("取消派活", systemImage: "xmark.circle")
+                    }
+                }
             }
         } else {
             content

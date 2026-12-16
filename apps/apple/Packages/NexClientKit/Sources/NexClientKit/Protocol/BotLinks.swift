@@ -56,7 +56,15 @@ public enum BotLinkOrigin: String, Sendable, Hashable {
 
 /// A Bot's latest dispatch (派活) on a session.
 public struct BotDispatch: Sendable, Hashable, Identifiable {
-    public enum Status: String, Sendable, Hashable { case running, reviewing, accepted, needsUser = "needs_user", cancelled }
+    public enum Status: String, Sendable, Hashable {
+        case running, reviewing, accepted, needsUser = "needs_user", cancelled
+        public var isOpen: Bool {
+            switch self {
+            case .running, .reviewing, .needsUser: true
+            case .accepted, .cancelled: false
+            }
+        }
+    }
     public let id: String
     public let title: String
     public let status: Status
@@ -73,7 +81,7 @@ public struct BotDispatch: Sendable, Hashable, Identifiable {
     /// The status label used in Bot profiles: nil once the work is accepted or cancelled.
     public var label: String? {
         switch status {
-        case .running: reworkCount > 0 ? "返工 \(reworkCount)/2" : "进行中"
+        case .running: reworkCount > 0 ? "返工 \(reworkCount)/2" : "派活中"
         case .reviewing: "待验收"
         case .needsUser: "待你决定"
         case .accepted, .cancelled: nil
@@ -251,6 +259,7 @@ struct BotProjectAddBody: Encodable { let botId: String; let deviceId: String; l
 struct BotProjectRemoveBody: Encodable { let id: String }
 struct BotSessionLinkBody: Encodable { let botId: String; let key: String }
 struct BotSessionUnlinkBody: Encodable { let key: String }
+struct BotDispatchCancelBody: Encodable { let id: String?; let key: String? }
 struct BotCreateMainBody: Encodable { let name: String; let instructions: String?; let appearance: AppearanceChoice?; let main: Bool }
 
 extension CoreClient {
@@ -282,6 +291,10 @@ extension CoreClient {
     /// `POST /api/bots/sessions/unlink`: removes an explicit link; a project folder may still give the session an owner.
     public func unlinkBotSession(key: CliSessionKey) async throws {
         try await post("/api/bots/sessions/unlink", body: BotSessionUnlinkBody(key: key))
+    }
+    /// `POST /api/bots/dispatches/cancel`: cancels an open dispatch by dispatch id or session key.
+    public func cancelBotDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {
+        try await post("/api/bots/dispatches/cancel", body: BotDispatchCancelBody(id: id, key: key))
     }
 }
 
@@ -336,6 +349,13 @@ extension WorkspaceStore {
     /// Removes an explicit CLI Agent session link (`POST /api/bots/sessions/unlink`) and refreshes state.
     public func unlinkBotSession(key: CliSessionKey) async throws {
         do { try await client.unlinkBotSession(key: key) }
+        catch { throw report(error) }
+        await refresh()
+    }
+
+    /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes state.
+    public func cancelBotDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {
+        do { try await client.cancelBotDispatch(id: id, key: key) }
         catch { throw report(error) }
         await refresh()
     }

@@ -188,10 +188,19 @@ public struct CliAttentionSnapshot: Sendable, Equatable {
 public struct CliAttentionPin: Sendable, Equatable {
     public var key: CliSessionKey
     public var index: Int
+    public var filter: CliAttentionFilter?
+    public var filterIndex: Int
 
-    public init(key: CliSessionKey, index: Int) {
+    public init(
+        key: CliSessionKey,
+        index: Int,
+        filter: CliAttentionFilter? = nil,
+        filterIndex: Int? = nil
+    ) {
         self.key = key
         self.index = index
+        self.filter = filter
+        self.filterIndex = filterIndex ?? index
     }
 }
 
@@ -264,12 +273,14 @@ public enum CliAttention {
     /// Orders the 「需要关注」/「进行中」 section:
     /// - Without snapshot: newest `lastActivityAt` first, pin cleared.
     /// - With snapshot: `rank` ascending, then `since` (or `lastActivityAt`) descending;
-    ///   the selected session keeps the index it had when first selected until selection changes.
+    ///   the selected session keeps the index it had when first selected (even after `seen` turns it idle)
+    ///   until selection changes.
     public static func orderActive(
         _ sessions: [CliSession],
         attention: CliAttentionSnapshot?,
         selectedKey: CliSessionKey?,
-        pin: CliAttentionPin?
+        pin: CliAttentionPin?,
+        allSessions: [CliSessionKey: CliSession] = [:]
     ) -> (sessions: [CliSession], nextPin: CliAttentionPin?) {
         guard let attention else {
             return (sessions.sorted { $0.lastActivityAt > $1.lastActivityAt }, nil)
@@ -287,17 +298,24 @@ public enum CliAttention {
         }
 
         let activePin: CliAttentionPin? = (pin?.key == selectedKey) ? pin : nil
-        guard let selectedKey, let selectedIndex = sorted.firstIndex(where: { $0.key == selectedKey }) else {
-            return (sorted, activePin)
+        guard let selectedKey else {
+            return (sorted, nil)
         }
-        if let anchor = activePin {
-            if anchor.index != selectedIndex {
-                let current = sorted.remove(at: selectedIndex)
-                sorted.insert(current, at: min(max(0, anchor.index), sorted.count))
+        if let selectedIndex = sorted.firstIndex(where: { $0.key == selectedKey }) {
+            if let anchor = activePin {
+                if anchor.index != selectedIndex {
+                    let current = sorted.remove(at: selectedIndex)
+                    sorted.insert(current, at: min(max(0, anchor.index), sorted.count))
+                }
+                return (sorted, anchor)
             }
+            return (sorted, CliAttentionPin(key: selectedKey, index: selectedIndex))
+        }
+        if let anchor = activePin, let held = allSessions[selectedKey] {
+            sorted.insert(held, at: min(max(0, anchor.index), sorted.count))
             return (sorted, anchor)
         }
-        return (sorted, CliAttentionPin(key: selectedKey, index: selectedIndex))
+        return (sorted, nil)
     }
 
     /// Number displayed on the 「需要关注」/「进行中」 section heading.
@@ -339,7 +357,7 @@ public enum CliAttention {
             let count = view.dispatch?.reworkCount ?? 0
             return .tag(text: count > 0 ? "返工 \(count)/2" : "派活中", tone: .bot)
         case .reviewing:
-            return .tag(text: "Bot 验收中", tone: .muted)
+            return .tag(text: "待验收", tone: .muted)
         case .done:
             return .doneDot
         case .working, .idle:

@@ -45,8 +45,23 @@ public struct Bot: RowBacked {
     public var initials: String { String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
     /// The user's designated main Bot (`is_main`). Core lists it first.
     public var isMain: Bool { row.bool("is_main") ?? false }
+    /// When the Bot was created (`created_at`), nil on older Cores.
+    public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     /// Folders this Bot looks after (`projects`). Only the workspace owner gets them; nil from older Cores or other accounts.
     public var projects: [BotProject]? { row["projects"]?.arrayValue.map { $0.compactMap(\.objectValue).map(BotProject.init) } }
+    /// Earliest-created Bot's id (stable default-avatar anchor unaffected by main-Bot pinning), falling back to `bots.first?.id`.
+    public static func firstCreatedID(in bots: [Bot]) -> String? {
+        var bestID: String?
+        var bestAt = Double.infinity
+        for bot in bots {
+            guard let at = bot.row.double("created_at"), at.isFinite else { continue }
+            if bestID == nil || at < bestAt {
+                bestAt = at
+                bestID = bot.id
+            }
+        }
+        return bestID ?? bots.first?.id
+    }
 }
 
 /// A pending approval (`approvals[]`). Decide with the committed ``argumentHash``.

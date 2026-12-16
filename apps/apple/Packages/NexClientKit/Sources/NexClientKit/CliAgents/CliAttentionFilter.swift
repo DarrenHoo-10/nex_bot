@@ -117,11 +117,27 @@ public enum CliAttentionFiltering {
         matchesQuery: (CliSession) -> Bool,
         selectedFilter: CliAttentionFilter?,
         folded: Bool,
-        attention: CliAttentionSnapshot?
+        attention: CliAttentionSnapshot?,
+        pin: CliAttentionPin? = nil,
+        selectedKey: CliSessionKey? = nil
     ) -> CliAttentionListResult {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matched = trimmed.isEmpty ? active : active.filter(matchesQuery)
-        let visibleChips = chips(for: matched, attention: attention)
+        let anchor: CliAttentionPin? = (pin?.key == selectedKey) ? pin : nil
+        let heldForFilter = attention != nil
+            && !folded
+            && selectedFilter != nil
+            && anchor != nil
+            && anchor?.filter == selectedFilter
+            && matched.contains(where: { $0.key == anchor?.key })
+        var visibleChips = chips(for: matched, attention: attention)
+        if heldForFilter, let selectedFilter, !visibleChips.contains(where: { $0.filter == selectedFilter }) {
+            let order = CliAttentionFilter.allCases
+            let insertAt = visibleChips.firstIndex {
+                (order.firstIndex(of: $0.filter) ?? 0) > (order.firstIndex(of: selectedFilter) ?? 0)
+            } ?? visibleChips.endIndex
+            visibleChips.insert(CliAttentionFilterChip(filter: selectedFilter, count: 0), at: insertAt)
+        }
         let effective: CliAttentionFilter?
         if folded || visibleChips.isEmpty {
             effective = nil
@@ -130,7 +146,17 @@ public enum CliAttentionFiltering {
         } else {
             effective = nil
         }
-        let displayed = filter(matched, by: effective, attention: attention)
+        var displayed = filter(matched, by: effective, attention: attention)
+        if heldForFilter, let anchor, effective != nil {
+            if let idx = displayed.firstIndex(where: { $0.key == anchor.key }) {
+                if idx != anchor.filterIndex {
+                    let current = displayed.remove(at: idx)
+                    displayed.insert(current, at: min(max(0, anchor.filterIndex), displayed.count))
+                }
+            } else if let held = matched.first(where: { $0.key == anchor.key }) {
+                displayed.insert(held, at: min(max(0, anchor.filterIndex), displayed.count))
+            }
+        }
         return CliAttentionListResult(
             matchedActive: matched,
             chips: visibleChips,

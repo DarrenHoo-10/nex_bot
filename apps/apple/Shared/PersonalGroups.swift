@@ -97,7 +97,7 @@ struct NativeGroupAvatar: View {
                 HStack(spacing: 1) {
                     ForEach(rows[index], id: \.self) { id in
                         if let id, let bot = workspace.bots.first(where: { $0.id == id }) {
-                            AgentAvatar(appearance: .of(bot, firstID: workspace.bots.first?.id), size: cell)
+                            AgentAvatar(appearance: .of(bot, in: workspace.bots), size: cell)
                         } else {
                             Text(id == nil ? workspace.account?.initial ?? "我" : "助")
                                 .font(.system(size: max(6, cell * 0.55), weight: .medium))
@@ -231,7 +231,7 @@ struct NativeGroupEditor: View {
                 ForEach(workspace.bots) { bot in
                     GroupMemberRosterRow(
                         bot: bot,
-                        appearance: .of(bot, firstID: workspace.bots.first?.id),
+                        appearance: .of(bot, in: workspace.bots),
                         selected: members.contains(bot.id),
                         isManager: members.contains(bot.id) && managers.contains(bot.id),
                         disabled: busy,

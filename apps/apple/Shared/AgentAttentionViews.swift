@@ -65,7 +65,7 @@ struct AgentOwnerAvatar: View {
     var body: some View {
         Group {
             if let bot {
-                AgentAvatar(appearance: .of(bot, firstID: bots.first?.id), size: 16)
+                AgentAvatar(appearance: .of(bot, in: bots), size: 16)
             } else {
                 Circle()
                     .fill(Theme.nexAgentSoft)
@@ -145,7 +145,7 @@ struct AgentOwnerPickerSheet: View {
                             dismiss()
                         } label: {
                             HStack(spacing: 10) {
-                                AgentAvatar(appearance: .of(bot, firstID: bots.first?.id), size: 22)
+                                AgentAvatar(appearance: .of(bot, in: bots), size: 22)
                                 Text(bot.name)
                                     .font(.system(size: 13.5))
                                     .foregroundStyle(Theme.nexAgentInk)
@@ -176,6 +176,7 @@ struct AgentSessionOwnerBar: View {
     let onOpenBot: (String) -> Void
     let onRequestChangeOwner: () -> Void
     let onUnlink: () -> Void
+    var onCancelDispatch: (() -> Void)? = nil
 
     @State private var criteriaExpanded = false
     #if os(iOS)
@@ -313,6 +314,15 @@ struct AgentSessionOwnerBar: View {
                     onUnlink()
                 } label: {
                     Label("取消关联", systemImage: "link.badge.minus")
+                }
+            }
+
+            if view.dispatch != nil, let onCancelDispatch {
+                Divider()
+                Button(role: .destructive) {
+                    onCancelDispatch()
+                } label: {
+                    Label("取消派活", systemImage: "xmark.circle")
                 }
             }
         } label: {

@@ -19,8 +19,8 @@ public enum CliBoardDispatchStatus: String, Codable, Sendable, Hashable, CaseIte
 
     public var label: String {
         switch self {
-        case .running: "进行中"
-        case .reviewing: "验收中"
+        case .running: "派活中"
+        case .reviewing: "待验收"
         case .needsUser: "待你决定"
         case .accepted: "已验收"
         case .cancelled: "已取消"

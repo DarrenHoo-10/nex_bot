@@ -11,6 +11,7 @@ import UIKit
 @MainActor
 enum AgentDrafts {
     static var texts: [CliSessionKey: String] = [:]
+    static var editedAt: [CliSessionKey: Date] = [:]
     static var images: [CliSessionKey: [CliImageUpload]] = [:]
     static var files: [CliSessionKey: [CliFileUpload]] = [:]
     static var goals: [CliSessionKey: String] = [:]
@@ -27,7 +28,7 @@ enum AgentDrafts {
         func move<Value>(_ drafts: inout [CliSessionKey: Value]) {
             if let value = drafts.removeValue(forKey: launch), drafts[key] == nil { drafts[key] = value }
         }
-        move(&texts); move(&images); move(&files)
+        move(&texts); move(&editedAt); move(&images); move(&files)
         move(&goals); move(&models); move(&efforts); move(&permissions)
     }
 }
@@ -274,6 +275,8 @@ struct AgentSessionDetail: View {
     @State private var ownerPickerOpen = false
     @State private var queuedOwnerBot: Bot?
     @State private var confirmingReassignBot: Bot?
+    @State private var confirmingUnlink = false
+    @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var ownerActionError = ""
 
     private struct SeenTrigger: Equatable {
@@ -368,6 +371,8 @@ struct AgentSessionDetail: View {
             ownerPickerOpen = false
             queuedOwnerBot = nil
             confirmingReassignBot = nil
+            confirmingUnlink = false
+            confirmingCancelDispatch = nil
             ownerActionError = ""
         }
         .sheet(isPresented: $ownerPickerOpen, onDismiss: {
@@ -387,7 +392,7 @@ struct AgentSessionDetail: View {
             .environment(workspace)
         }
         .alert(
-            "改由…负责",
+            "更换负责 Bot",
             isPresented: Binding(get: { confirmingReassignBot != nil }, set: { if !$0 { confirmingReassignBot = nil } }),
             presenting: confirmingReassignBot
         ) { bot in
@@ -399,9 +404,32 @@ struct AgentSessionDetail: View {
         } message: { bot in
             Text("当前派活会被取消，改由 \(bot.name) 负责？")
         }
+        .alert("取消关联", isPresented: $confirmingUnlink) {
+            Button("取消", role: .cancel) { confirmingUnlink = false }
+            Button("确认", role: .destructive) {
+                confirmingUnlink = false
+                performUnlinkOwner()
+            }
+        } message: {
+            Text("当前派活会被取消，确认取消关联？")
+        }
+        .alert(
+            "取消派活",
+            isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
+            presenting: confirmingCancelDispatch
+        ) { dispatch in
+            Button("取消", role: .cancel) { confirmingCancelDispatch = nil }
+            Button("确认", role: .destructive) {
+                confirmingCancelDispatch = nil
+                performCancelDispatch(dispatch.id)
+            }
+        } message: { dispatch in
+            let title = dispatch.title.isEmpty ? "当前派活" : dispatch.title
+            Text("取消派活「\(title)」？")
+        }
         #if os(iOS)
         .background {
-            if executionTarget == nil && !sidePaneOpen && !teamPanelOpen && !forking && !ownerPickerOpen && confirmingReassignBot == nil {
+            if executionTarget == nil && !sidePaneOpen && !teamPanelOpen && !forking && !ownerPickerOpen && confirmingReassignBot == nil && !confirmingUnlink && confirmingCancelDispatch == nil {
                 Group {
                     Button("") { stepDetailSession(1) }
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
@@ -472,6 +500,14 @@ struct AgentSessionDetail: View {
         Task {
             ownerActionError = ""
             do { try await model.unlinkOwner(key: targetKey) }
+            catch { ownerActionError = CliErrorText.text(for: error) }
+        }
+    }
+
+    private func performCancelDispatch(_ dispatchId: String) {
+        Task {
+            ownerActionError = ""
+            do { try await model.cancelDispatch(id: dispatchId) }
             catch { ownerActionError = CliErrorText.text(for: error) }
         }
     }
@@ -587,7 +623,14 @@ struct AgentSessionDetail: View {
                     bots: workspace.state?.bots ?? [],
                     onOpenBot: openAssistant,
                     onRequestChangeOwner: { ownerPickerOpen = true },
-                    onUnlink: { performUnlinkOwner() }
+                    onUnlink: {
+                        if view.dispatch != nil {
+                            confirmingUnlink = true
+                        } else {
+                            performUnlinkOwner()
+                        }
+                    },
+                    onCancelDispatch: view.dispatch.map { dispatch in { confirmingCancelDispatch = dispatch } }
                 )
             }
             if !ownerActionError.isEmpty {
@@ -4362,14 +4405,32 @@ private struct AgentComposer: View {
     @State private var clearingNotes = false
     @State private var catalog = CliModelCatalog(models: [])
     @State private var permission: (mode: CliPermissionMode, pending: Bool)?
+    @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
     @State private var reportedDraftKey: CliSessionKey?
     @State private var draftRenewTask: Task<Void, Never>?
+    @State private var draftEditNonce = 0
     @FocusState private var composerFocused: Bool
+
+    private static let draftActiveWindow: TimeInterval = 30
+    private static let draftRenewInterval: TimeInterval = 10
 
     private struct DraftPresenceState: Equatable {
         let key: CliSessionKey
         let nonempty: Bool
         let ready: Bool
+        let visible: Bool
+        let editNonce: Int
+    }
+
+    private var composerVisible: Bool {
+        #if os(macOS)
+        scenePhase == .active && controlActiveState == .key
+        #else
+        scenePhase == .active
+        #endif
     }
 
     private var features: [String] { model.device(session.deviceId)?.cliAgents?.features ?? [] }
@@ -4478,7 +4539,9 @@ private struct AgentComposer: View {
         let draftPresence = DraftPresenceState(
             key: session.key,
             nonempty: !draft.isEmpty,
-            ready: model.attention != nil && model.connected && !CliLaunches.isLaunchKey(session.key)
+            ready: model.attention != nil && model.connected && !CliLaunches.isLaunchKey(session.key),
+            visible: composerVisible,
+            editNonce: draftEditNonce
         )
         VStack(alignment: .leading, spacing: 6) {
             composerCard(running: canStop, stopped: session.state == .stopped)
@@ -4520,7 +4583,12 @@ private struct AgentComposer: View {
             if editing { composerFocused = false }
         }
         .onChange(of: draft) { previous, text in
+            let stored = AgentDrafts.texts[session.key] ?? ""
             AgentDrafts.texts[session.key] = text
+            if text != stored {
+                AgentDrafts.editedAt[session.key] = text.isEmpty ? nil : Date()
+                draftEditNonce &+= 1
+            }
             if (canListSkills || !session.commands.isEmpty) && previous.isEmpty && text.hasPrefix("/") &&
                 !text.contains(where: \.isWhitespace) && text.count <= 129 && !showingSkills && composerFocused {
                 slashSearch = true
@@ -4576,19 +4644,36 @@ private struct AgentComposer: View {
     }
 
     private func syncDraftPresence(_ state: DraftPresenceState) {
-        if let previous = reportedDraftKey, previous != state.key || !state.nonempty || !state.ready {
+        let remaining: TimeInterval = {
+            guard state.ready, state.nonempty, state.visible,
+                  let editedAt = AgentDrafts.editedAt[state.key] else { return 0 }
+            return Self.draftActiveWindow - Date().timeIntervalSince(editedAt)
+        }()
+        if let previous = reportedDraftKey, previous != state.key || remaining <= 0 {
             clearDraftPresence(sendFalse: model.attention != nil && model.connected)
         }
-        guard state.ready, state.nonempty else { return }
-        guard reportedDraftKey != state.key else { return }
+        guard remaining > 0 else { return }
+        if reportedDraftKey == state.key, draftRenewTask != nil { return }
         let targetKey = state.key
         reportedDraftKey = targetKey
         let client = self.client
         draftRenewTask?.cancel()
         draftRenewTask = Task {
             while !Task.isCancelled {
+                let left = Self.draftActiveWindow - Date().timeIntervalSince(AgentDrafts.editedAt[targetKey] ?? .distantPast)
+                if left <= 0 {
+                    if reportedDraftKey == targetKey {
+                        reportedDraftKey = nil
+                        draftRenewTask = nil
+                        if model.attention != nil && model.connected {
+                            _ = try? await client.reportDraft(key: targetKey, active: false)
+                        }
+                    }
+                    return
+                }
                 _ = try? await client.reportDraft(key: targetKey, active: true)
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                let waitSec = min(Self.draftRenewInterval, left)
+                do { try await Task.sleep(for: .seconds(waitSec)) } catch { return }
             }
         }
     }
@@ -5124,6 +5209,7 @@ private struct AgentComposer: View {
                 _ = try await model.send(targetKey, text: message)
                 draft = ""; images = []; files = []; notes = []
                 AgentDrafts.texts[session.key] = nil
+                AgentDrafts.editedAt[session.key] = nil
                 AgentDrafts.images[session.key] = nil
                 AgentDrafts.files[session.key] = nil
                 for note in submittedNotes {
@@ -5139,6 +5225,7 @@ private struct AgentComposer: View {
                     AgentDrafts.files[forkedKey] = submittedFiles.isEmpty ? nil : submittedFiles
                     draft = ""; images = []; files = []
                     AgentDrafts.texts[session.key] = nil
+                    AgentDrafts.editedAt[session.key] = nil
                 }
                 onKeyChange(forkedKey)
             } else {
@@ -5156,7 +5243,10 @@ private struct AgentComposer: View {
         do {
             try await model.compact(session, instructions: instructions ?? "")
             if let submitted {
-                if AgentDrafts.texts[session.key] == submitted { AgentDrafts.texts[session.key] = nil }
+                if AgentDrafts.texts[session.key] == submitted {
+                    AgentDrafts.texts[session.key] = nil
+                    AgentDrafts.editedAt[session.key] = nil
+                }
                 if draft == submitted { draft = "" }
             }
         } catch { self.error = CliErrorText.text(for: error, fallback: "没能压缩上下文") }

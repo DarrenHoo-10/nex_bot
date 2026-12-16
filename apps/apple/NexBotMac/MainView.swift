@@ -14,7 +14,7 @@ struct MainView: View {
     @State private var resizeCursorPushed = false
     @State private var selectedTodo: String?
     @State private var mainBotOpened = false
-    @State private var pinnedSessions = AgentPinnedSessionsStore()
+    @State private var pinnedSessions: AgentPinnedSessionsStore
     @State private var externalPeek: AgentPeekTarget?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let inspectorWidth: CGFloat = 296
@@ -22,6 +22,7 @@ struct MainView: View {
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
         _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.contentCacheScope }))
+        _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
     }
 
     private var panelOpen: Bool {
@@ -46,13 +47,18 @@ struct MainView: View {
         )
     }
 
+    private var pinnedScope: String? {
+        let raw = workspace.sync?.coreId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? nil : raw
+    }
+
     private var mainAgentSessionKey: CliSessionKey? {
         let canViewTimeline = workspace.state?.workspaceAdmin == true
-        return (ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline)) ? agents.selectedKey : nil
+        return (ui.agentComposing == nil && !ui.agentBoard && !(canViewTimeline && ui.agentTimeline)) ? agents.selectedKey : nil
     }
 
     private var visiblePinnedSessions: [CliSessionKey] {
-        guard ui.page == .agents, agents.loaded else { return [] }
+        guard ui.page == .agents, agents.loaded, let scope = pinnedScope, pinnedSessions.scope == scope else { return [] }
         return pinnedSessions.visible(excluding: mainAgentSessionKey, existing: existingAgentSessionKeys)
     }
 
@@ -218,6 +224,7 @@ struct MainView: View {
                     openInMain: { key in
                         ui.page = .agents
                         ui.agentTimeline = false
+                        ui.agentBoard = false
                         ui.agentComposing = nil
                         agents.select(key)
                     }
@@ -256,11 +263,20 @@ struct MainView: View {
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
+        .onChange(of: pinnedScope, initial: true) { _, scope in
+            guard let scope else { return }
+            pinnedSessions.setScope(scope)
+            if agents.loaded { pinnedSessions.prune(existing: existingAgentSessionKeys) }
+        }
         .onChange(of: agents.loaded, initial: true) { _, loaded in
-            if loaded { pinnedSessions.prune(existing: existingAgentSessionKeys) }
+            if loaded, let scope = pinnedScope, pinnedSessions.scope == scope {
+                pinnedSessions.prune(existing: existingAgentSessionKeys)
+            }
         }
         .onChange(of: existingAgentSessionKeys) { _, keys in
-            if agents.loaded { pinnedSessions.prune(existing: keys) }
+            if agents.loaded, let scope = pinnedScope, pinnedSessions.scope == scope {
+                pinnedSessions.prune(existing: keys)
+            }
         }
         .sheet(item: $externalPeek) { target in
             AgentSessionPeekSheet(
@@ -271,6 +287,7 @@ struct MainView: View {
                 onOpen: {
                     ui.page = .agents
                     ui.agentTimeline = false
+                    ui.agentBoard = false
                     ui.agentComposing = nil
                     agents.select(target.key)
                 },
@@ -298,6 +315,10 @@ struct MainView: View {
         #endif
         .onAppear {
             agents.installNotifier()
+            let store = pinnedSessions
+            agents.onSessionRekey = { [weak store] oldKey, newKey in
+                store?.rekey(from: oldKey, to: newKey)
+            }
             agents.onUnauthorized = {
                 Task {
                     await workspace.refresh()

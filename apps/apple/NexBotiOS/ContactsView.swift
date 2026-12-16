@@ -302,8 +302,6 @@ struct ContactsView: View {
             Spacer()
             BrandMark(size: 56)
             Text("创建你的主 Bot").font(.title3.weight(.bold))
-            Text("主 Bot 是默认入口，负责把工作交给其他 Bot。")
-                .font(.subheadline).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
             Button("创建主 Bot") { createHub = .mainBot }
                 .buttonStyle(PillButtonStyle(primary: true)).padding(.top, 6)
             Spacer()

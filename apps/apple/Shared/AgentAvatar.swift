@@ -5,6 +5,10 @@ import NexClientKit
 typealias AgentAppearance = AppearanceChoice
 
 extension AppearanceChoice {
+    static func of(_ bot: Bot, in bots: [Bot]) -> Self {
+        of(bot, firstID: Bot.firstCreatedID(in: bots))
+    }
+
     static func of(_ bot: Bot, firstID: String?) -> Self {
         if let raw = bot.appearanceJSON,
            let value = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
