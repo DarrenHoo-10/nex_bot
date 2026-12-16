@@ -13,7 +13,7 @@ import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
 import {HarnessMark} from "./tokendance/HarnessMark";
-import { Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, X } from "lucide-react";
+import { ArrowDown, Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, X } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
 import { useChineseReply } from "./use-chinese-reply";
 import { AnnotatedMessage } from "./AnnotatedMessage";
@@ -481,7 +481,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const [error, setError] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const scroll = useTranscriptScroll({ scrollRef, contentRef: listRef, observeKey: sessionKey });
+  const [showScrollPill, setShowScrollPill] = useState(false);
+  const scroll = useTranscriptScroll({
+    scrollRef,
+    contentRef: listRef,
+    observeKey: sessionKey,
+    pillShowDistance: compact ? 140 : 220,
+    pillHideDistance: compact ? 70 : 120,
+    onPillChange: setShowScrollPill,
+  });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
   const latestTranscript = useRef({ sessionKey, ...transcript, translationEnabled, translationVerdicts });
   latestTranscript.current = { sessionKey, ...transcript, translationEnabled, translationVerdicts };
@@ -1268,6 +1276,17 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>
+      {showScrollPill ? (
+        <button
+          type="button"
+          className={`na-scroll-pill${compact ? " is-compact" : ""}`}
+          aria-label="回到底部"
+          onClick={() => scroll.pinToBottom("smooth")}
+        >
+          <ArrowDown size={15} strokeWidth={2.2} aria-hidden="true"/>
+          <span>回到底部</span>
+        </button>
+      ) : null}
       {!compact ? <MessageTimeline sessionKey={sessionKey} turns={timelineTurns} activeTurnId={activeTurnId} onJump={jumpToTurn} /> : null}
       {imageGallery ? <ImageLightbox items={imageGallery.items} initialIndex={imageGallery.index} onClose={() => setImageGallery(null)}/> : null}
       </ImageGalleryContext.Provider>

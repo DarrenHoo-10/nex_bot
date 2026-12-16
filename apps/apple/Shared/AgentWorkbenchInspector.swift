@@ -991,43 +991,64 @@ private struct AgentSideChatBody: View {
 
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if isEmpty {
-                            Text("侧聊已就绪，在这里提问不会干扰主会话。")
-                                .font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 12)
-                        } else {
-                            ForEach(completedItems) { item in
-                                if item.kind == .notice {
-                                    Text(item.text)
-                                        .font(.caption)
-                                        .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentMuted)
-                                        .frame(maxWidth: .infinity, alignment: .center)
-                                } else if item.kind == .user {
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            if isEmpty {
+                                Text("侧聊已就绪，在这里提问不会干扰主会话。")
+                                    .font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 12)
+                            } else {
+                                ForEach(completedItems) { item in
+                                    if item.kind == .notice {
+                                        Text(item.text)
+                                            .font(.caption)
+                                            .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentMuted)
+                                            .frame(maxWidth: .infinity, alignment: .center)
+                                    } else if item.kind == .user {
+                                        sideUserBubble(item)
+                                    } else {
+                                        sideAssistantCard(item: item, pages: pages[item.id], pending: false)
+                                    }
+                                }
+
+                                ForEach(activeUsers) { item in
                                     sideUserBubble(item)
-                                } else {
-                                    sideAssistantCard(item: item, pages: pages[item.id], pending: false)
+                                }
+
+                                if isActiveTurn {
+                                    liveStreamingView(liveItem, activityLabel: liveActivityLabel)
                                 }
                             }
-
-                            ForEach(activeUsers) { item in
-                                sideUserBubble(item)
-                            }
-
-                            if isActiveTurn {
-                                liveStreamingView(liveItem, activityLabel: liveActivityLabel)
-                            }
+                            Color.clear.frame(height: 1).id("side-bottom")
+                                .onAppear { following = true }
+                                .onDisappear { following = false }
                         }
-                        Color.clear.frame(height: 1).id("side-bottom")
-                            .onAppear { following = true }
-                            .onDisappear { following = false }
+                        .padding(12)
                     }
-                    .padding(12)
-                }
-                .defaultScrollAnchor(.bottom)
-                .onAppear { following = true; proxy.scrollTo("side-bottom", anchor: .bottom) }
-                .onChange(of: scrollToken) { _, _ in
-                    if following { proxy.scrollTo("side-bottom", anchor: .bottom) }
+                    .defaultScrollAnchor(.bottom)
+                    .onAppear { following = true; proxy.scrollTo("side-bottom", anchor: .bottom) }
+                    .onChange(of: scrollToken) { _, _ in
+                        if following { proxy.scrollTo("side-bottom", anchor: .bottom) }
+                    }
+
+                    if !following && !isEmpty {
+                        Button {
+                            following = true
+                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("side-bottom", anchor: .bottom) }
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentInk)
+                                .frame(width: 30, height: 30)
+                                .background(Theme.nexAgentSurface, in: Circle())
+                                .overlay(Circle().strokeBorder(Theme.nexAgentBorderStrong))
+                                .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 10)
+                        .accessibilityLabel("滚动到底部")
+                    }
                 }
             }
 
