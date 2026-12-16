@@ -1,11 +1,11 @@
 ---
 name: computer
-description: 基于 cua-driver 在获准的 Windows / macOS / Linux 设备上观察、操控并验证桌面应用界面（Computer Use）。
+description: 在获准的设备上观察、操控并验证桌面应用界面（macOS 默认用 NexComputer，Windows / Linux 用 cua-driver）。
 ---
 
 # 电脑界面操控（Computer Use）
 
-优先直接调用一等 Pi 插件工具 `computer_use(deviceId, operation, parameters)`（同时兼容 `broker(action="device.computer", ...)`）。底层通过设备节点的同进程 `cua-driver` 原生驱动执行，支持后台无抢焦点输入、无障碍树 + 截图联合定位与批量步骤执行。
+优先直接调用一等 Pi 插件工具 `computer_use(deviceId, operation, parameters)`（同时兼容 `broker(action="device.computer", ...)`）。macOS 默认使用 NexComputer，Windows / Linux 使用 cua-driver。两者支持后台无抢焦点输入、无障碍树 + 截图联合定位与批量步骤执行。
 
 ## 1. 前置检查
 - 先调用 `device.inventory` 确认目标设备在线且 `granted.computer === true`（未指定设备时优先 `currentClient.deviceId`）。

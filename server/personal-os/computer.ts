@@ -1,13 +1,12 @@
 import { existsSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { secretRefsIn } from "../../shared/secrets.ts";
+import { NexComputerDriver, type NexComputerTarget } from "./computer-native.ts";
 import { phoneReads } from "./phone.ts";
 
-// A bounded in-process adapter to @trycua/cua-driver (MIT). No external daemon,
-// user-installed helper or third-party plugin is required by the shipped app.
-// On macOS, `{ embedded: true }` keeps the runtime in NexBot's own process chain
-// so Accessibility and Screen Recording TCC grants attribute directly to NexBot.
+// Both NexComputer and cua-driver use the same operation and permission boundary.
 export const computerReads: readonly string[] = [
   "tools",
   "check_permissions",
@@ -103,7 +102,7 @@ export function nativeSdkLibraryName(platform: NodeJS.Platform = process.platfor
   return undefined;
 }
 
-interface NativeResult {
+export interface NativeResult {
   text: string;
   images: { mimeType: string; dataBase64: string }[];
   structuredJson?: string;
@@ -113,11 +112,19 @@ interface NativeResult {
   action?: { completion: number };
 }
 
-interface Driver {
+export interface Driver {
   callTool(name: string, args: string, options: { signal: AbortSignal }): Promise<NativeResult>;
   listToolsJson(): Promise<string>;
   shutdown(): Promise<void>;
   uniffiDestroy?(): void;
+}
+
+type ComputerTarget = NexComputerTarget | { provider: "cua"; lib: string } | { provider: "none" };
+interface ComputerOptions {
+  platform?: NodeJS.Platform;
+  executorRoot?: string;
+  home?: string;
+  applications?: string;
 }
 
 interface ResolvedTarget {
@@ -174,7 +181,7 @@ function extractSnapshotId(structured: unknown): string | undefined {
 }
 
 export class ComputerExecutor {
-  private driver?: Driver;
+  private activeProvider?: ComputerTarget["provider"];
   private loading?: Promise<Driver>;
   private readonly observed = new Map<string, number>();
   private readonly listedWindows = new Map<string, number>();
@@ -182,31 +189,91 @@ export class ComputerExecutor {
   private readonly foregroundAllowed = new Set<string>();
   private desktopObservedAt = 0;
 
-  readonly resources = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "computer-runtime");
+  readonly resources: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly options: ComputerOptions;
+
+  // Explicit fields: the forked worker runs under --experimental-strip-types,
+  // which rejects TypeScript parameter properties.
+  constructor(options: ComputerOptions = {}) {
+    this.options = options;
+    this.platform = options.platform ?? process.platform;
+    const root = options.executorRoot ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    this.resources = path.join(root, "computer-runtime");
+  }
+
+  private cuaLibrary() {
+    const lib = nativeSdkLibraryName(this.platform);
+    if (lib && ["sdk.mjs", `native/${lib}`, "native/cua_driver_node_runtime.node"].every((file) =>
+      existsSync(path.join(this.resources, file)),
+    )) return lib;
+  }
+
+  private select(): ComputerTarget {
+    const forced = process.env.NEXBOT_COMPUTER_PROVIDER;
+    if (this.platform === "darwin" && forced !== "cua") {
+      const binary = path.resolve(this.resources, "..", "computer-native", "nex-computer");
+      if (existsSync(binary)) return { provider: "nex-computer:embedded", binary };
+      const home = this.options.home ?? os.homedir();
+      const socketPath = path.join(home, "Library/Caches/nex-computer/nex-computer.sock");
+      const appPath = [
+        process.env.NEX_COMPUTER_APP,
+        path.join(home, "Applications/NexComputer.app"),
+        path.join(this.options.applications ?? "/Applications", "NexComputer.app"),
+      ].find((app) => app && existsSync(app));
+      if (appPath || existsSync(socketPath)) return { provider: "nex-computer:standalone", socketPath, appPath };
+      if (forced === "native") return { provider: "none" };
+    }
+    const lib = this.cuaLibrary();
+    return lib ? { provider: "cua", lib } : { provider: "none" };
+  }
+
+  get provider(): ComputerTarget["provider"] {
+    return this.activeProvider ?? this.select().provider;
+  }
 
   available() {
-    const lib = nativeSdkLibraryName();
-    if (!lib) return false;
-    return ["sdk.mjs", `native/${lib}`, "native/cua_driver_node_runtime.node"].every((file) =>
-      existsSync(path.join(this.resources, file)),
-    );
+    return this.select().provider !== "none";
   }
 
   async load() {
-    const lib = nativeSdkLibraryName();
-    if (!lib || !this.available()) throw new Error("本机未安装支持的 computer use 运行时");
-    return this.loading ??= (async () => {
-      process.env.OPENMAUSBOT_CUA_SDK_LIBRARY = path.join(this.resources, "native", lib);
-      process.env.CUA_DRIVER_RS_TELEMETRY_ENABLED = "0";
-      if (process.platform === "darwin") {
-        // Stay inside NexBot.app's process responsibility chain so macOS TCC grants inherit cleanly.
-        process.env.CUA_DRIVER_EMBEDDED = "1";
-        if (!process.env.CUA_DRIVER_HOST_BUNDLE_ID) process.env.CUA_DRIVER_HOST_BUNDLE_ID = "cn.nexorai.nexbot.mac";
-      }
-      const sdk = await import(pathToFileURL(path.join(this.resources, "sdk.mjs")).href);
-      this.driver = sdk.CuaDriver.create({ embedded: true }) as Driver;
-      return this.driver;
-    })();
+    return this.loading ??= this.loadDriver().catch((error) => {
+      this.loading = undefined;
+      throw error;
+    });
+  }
+
+  private async loadDriver(): Promise<Driver> {
+    const target = this.select();
+    if (target.provider === "none") throw new Error("本机未安装支持的 computer use 运行时");
+    if (target.provider === "cua") return this.loadCua(target.lib);
+    const allowFallback = process.env.NEXBOT_COMPUTER_PROVIDER !== "native";
+    const driver = new NexComputerDriver(target);
+    try {
+      await driver.connect();
+      this.activeProvider = target.provider;
+      return driver;
+    } catch (error) {
+      await driver.shutdown();
+      const lib = allowFallback && this.cuaLibrary();
+      if (!lib) throw error;
+      console.warn(`${error instanceof Error ? error.message : "NexComputer connection failed"}, falling back to cua`);
+      return this.loadCua(lib);
+    }
+  }
+
+  private async loadCua(lib: string): Promise<Driver> {
+    process.env.OPENMAUSBOT_CUA_SDK_LIBRARY = path.join(this.resources, "native", lib);
+    process.env.CUA_DRIVER_RS_TELEMETRY_ENABLED = "0";
+    if (this.platform === "darwin") {
+      // Stay inside NexBot.app's process responsibility chain so macOS TCC grants inherit cleanly.
+      process.env.CUA_DRIVER_EMBEDDED = "1";
+      if (!process.env.CUA_DRIVER_HOST_BUNDLE_ID) process.env.CUA_DRIVER_HOST_BUNDLE_ID = "cn.nexorai.nexbot.mac";
+    }
+    const sdk = await import(pathToFileURL(path.join(this.resources, "sdk.mjs")).href);
+    const driver = sdk.CuaDriver.create({ embedded: true }) as Driver;
+    this.activeProvider = "cua";
+    return driver;
   }
 
   private rememberSnapshot(snapshotId: string, pid: number, windowId: number) {
@@ -414,6 +481,7 @@ export class ComputerExecutor {
       const tools = Array.isArray(listed) ? listed : listed.tools;
       if (!Array.isArray(tools)) throw new Error("computer use 工具目录格式错误");
       return {
+        provider: this.provider,
         tools: tools
           .filter((tool: { name: string }) => computerOperations.includes(tool.name))
           .map((tool: { name: string; description?: string; inputSchema: unknown }) => ({

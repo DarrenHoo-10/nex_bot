@@ -1,5 +1,44 @@
 # Computer use & browser use in OpenMausBot
 
+## NexBot desktop control (2026-12-15)
+
+macOS defaults to [NexComputer](../apps/mac-computer/), the Swift driver for
+NexBot. Windows and Linux continue to use `@trycua/cua-driver`. Both drivers
+share the same tool names, parameters and result contract. The `tools`
+operation reports the active `provider`.
+
+1. **Embedded** (`nex-computer:embedded`). The device executor starts
+   `client-executor/computer-native/nex-computer stdio` inside NexBot.app's
+   process tree. Accessibility and Screen Recording permissions belong to
+   NexBot.app. Closing stdin ends the helper.
+2. **Standalone** (`nex-computer:standalone`). Without the bundled binary,
+   the executor connects to `~/Library/Caches/nex-computer/nex-computer.sock`
+   if the socket or app is present. If the socket is unreachable, it looks
+   for the app at `NEX_COMPUTER_APP`, `~/Applications/NexComputer.app` and
+   `/Applications/NexComputer.app`, in order. It launches the first match
+   through LaunchServices (`/usr/bin/open -n -g -a <App> --args serve`) and
+   waits up to eight seconds. Grant the standalone NexComputer.app its own
+   Accessibility and Screen Recording permissions.
+3. **Fallback** (`cua`). In automatic mode, macOS uses the bundled
+   `computer-runtime` if NexComputer is absent or its initial connection
+   fails. If neither driver is installed, control is unavailable (`none`).
+   An interrupted input is never replayed on another connection.
+
+The same NexComputer.app also serves every other agent on the Mac: the
+`nex-computer` CLI (`call`, `list-tools`, `doctor`) and `nex-computer mcp` talk
+to the standalone daemon, and `apps/mac-computer/skill/SKILL.md` is the agent
+skill. See [the NexComputer README](../apps/mac-computer/README.md).
+
+Leave `NEXBOT_COMPUTER_PROVIDER` unset for automatic selection. To override it
+on macOS, set the variable in the Node executor's environment. The value
+`native` requires NexComputer and disables fallback. The value `cua` selects
+cua-driver directly.
+
+## Historical OpenMausBot design (2026-08-12)
+
+The 2026-12-15 NexBot decision above supersedes the CUA-only policy and
+macOS packaging instructions below. The original design follows for reference.
+
 Decision doc, 2026-08-12. How bots in OpenMausBot get local computer use and
 browser use. macOS and packaged Ubuntu x64 builds use an out-of-the-box,
 release-pinned provider; source/dev Ubuntu may use a separately installed provider. Based
@@ -36,7 +75,7 @@ Electron main process
   `webContents.debugger` CDP transport. No Chrome dependency, no 281MB
   Playwright download, and the user watches the bot browse inside the chat.
 
-## Local desktop use: CUA only — Electron owns the driver lifecycle
+## Local desktop use: CUA only — Electron owns the driver lifecycle (superseded 2026-12-15)
 
 **Decision (Milind, 2026-08-12): CUA is the ONLY local desktop-control provider.
 No cliclick, no robotjs/nut.js, no Python computer-server, no fallbacks.**

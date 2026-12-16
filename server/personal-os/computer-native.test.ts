@@ -1,0 +1,293 @@
+import { fork, type SpawnOptions } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NexComputerDriver } from "./computer-native.ts";
+import { ComputerExecutor, nativeSdkLibraryName } from "./computer.ts";
+
+// Keep the real pipes and Unix sockets. Only LaunchServices is simulated on Linux.
+const launch = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...original,
+    spawn(file: string, args: string[], options: SpawnOptions) {
+      if (file !== "/usr/bin/open") return original.spawn(file, args, options);
+      launch(file, args);
+      return original.spawn(process.execPath, ["-e", "process.exit(0)"], options);
+    },
+  };
+});
+
+const fake = String.raw`#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const net = require("node:net");
+function serve(input, output) {
+  let held;
+  output.on("error", () => {});
+  readline.createInterface({ input }).on("line", line => {
+    const { id, method, params } = JSON.parse(line);
+    const send = response => output.write(JSON.stringify({ id, ...response }) + "\n");
+    fs.appendFileSync(process.env.NEX_TEST_LOG, JSON.stringify({ id, method, name: params.name }) + "\n");
+    if (method === "ping") return send({ result: { mode: process.argv[2] } });
+    if (method === "tools/list") return send({ result: { tools: [
+      { name: "list_windows", description: "windows", inputSchema: { type: "object" } },
+      { name: "kill_app", inputSchema: {} }
+    ] } });
+    if (method !== "tools/call") throw Error("unexpected method");
+    const { name, arguments: args } = params;
+    if (name === "disconnect") return input === process.stdin ? process.exit(0) : output.destroy();
+    if (name === "protocol_error") return send({ error: { code: "invalid_request", message: "bad request" } });
+    const result = {
+      text: args.text ?? name, structured: args.structured ?? null,
+      images: args.image ? [{ mimeType: "image/jpeg", dataBase64: "cGl4ZWxz" }] : [],
+      isError: !!args.error, errorCode: args.error ?? null, completion: args.completion ?? 1
+    };
+    if (name === "hold") { held = () => send({ result }); return; }
+    if (name === "release") { held(); held = undefined; }
+    if (args.delay) return setTimeout(() => send({ result }), args.delay);
+    send({ result });
+  });
+}
+if (process.argv[2] === "stdio") serve(process.stdin, process.stdout);
+else if (process.argv[2] === "serve") {
+  net.createServer(socket => serve(socket, socket)).listen(process.argv[3], () => process.send("ready"));
+} else process.exit(1);
+`;
+
+const cleanup: Array<() => void | Promise<void>> = [];
+beforeEach(() => {
+  for (const key of ["NEXBOT_COMPUTER_PROVIDER", "NEX_COMPUTER_APP", "OPENMAUSBOT_CUA_SDK_LIBRARY",
+    "CUA_DRIVER_RS_TELEMETRY_ENABLED", "CUA_DRIVER_EMBEDDED", "CUA_DRIVER_HOST_BUNDLE_ID"]) {
+    vi.stubEnv(key, undefined);
+  }
+});
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  launch.mockReset();
+});
+
+function fixture(platform: NodeJS.Platform = "darwin") {
+  // Darwin's sockaddr_un path limit is short, especially under the default macOS TMPDIR.
+  const root = mkdtempSync(path.join(process.platform === "darwin" ? "/tmp" : os.tmpdir(), "nxc-"));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const applications = path.join(root, "system");
+  const executor = new ComputerExecutor({ platform, executorRoot: root, home: root, applications });
+  cleanup.push(() => executor.close());
+  const binary = path.join(root, "computer-native/nex-computer");
+  const socketPath = path.join(root, "Library/Caches/nex-computer/nex-computer.sock");
+  const log = path.join(root, "calls.jsonl");
+  vi.stubEnv("NEX_TEST_LOG", log);
+  mkdirSync(path.dirname(socketPath), { recursive: true });
+  function embedded(source = fake) {
+    mkdirSync(path.dirname(binary), { recursive: true });
+    writeFileSync(binary, source, { mode: 0o755 });
+  }
+  function cua() {
+    const native = path.join(executor.resources, "native");
+    mkdirSync(native, { recursive: true });
+    writeFileSync(path.join(native, nativeSdkLibraryName(platform)!), "");
+    writeFileSync(path.join(native, "cua_driver_node_runtime.node"), "");
+    writeFileSync(path.join(executor.resources, "sdk.mjs"), `export const CuaDriver = { create: () => ({
+      async listToolsJson() { return '{"tools":[]}'; }, async shutdown() {}
+    }) };`);
+  }
+  function serve() {
+    const script = path.join(root, "fake.cjs");
+    writeFileSync(script, fake);
+    const child = fork(script, ["serve", socketPath], { silent: true });
+    cleanup.push(async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const exited = once(child, "exit");
+      child.kill();
+      await exited;
+    });
+    return child;
+  }
+  function calls() {
+    return readFileSync(log, "utf8").trim().split("\n").map((line) =>
+      JSON.parse(line) as { id: number; method: string; name?: string });
+  }
+  return { executor, root, applications, binary, socketPath, embedded, cua, serve, calls };
+}
+
+async function driverFixture(mode: "stdio" | "socket") {
+  const f = fixture();
+  if (mode === "stdio") f.embedded();
+  else await once(f.serve(), "message", { signal: AbortSignal.timeout(5_000) });
+  const driver = new NexComputerDriver(mode === "stdio"
+    ? { provider: "nex-computer:embedded", binary: f.binary }
+    : { provider: "nex-computer:standalone", socketPath: f.socketPath });
+  cleanup.push(() => driver.shutdown());
+  const call = (name: string, args = {}, signal = AbortSignal.timeout(5_000)) =>
+    driver.callTool(name, JSON.stringify(args), { signal });
+  return { ...f, driver, call };
+}
+
+describe.skipIf(process.platform === "win32").each(["stdio", "socket"] as const)("NexComputer %s", (mode) => {
+  it("maps results, keeps screenshot bytes out of rawJson and distinguishes protocol errors", async () => {
+    const { call, driver } = await driverFixture(mode);
+    const structured = { snapshot_id: "s00000001", detail: "background_unavailable" };
+    const result = await call("get_window_state", { text: "窗口\n内容", image: true, structured });
+    expect(result).toMatchObject({
+      text: "窗口\n内容", structuredJson: JSON.stringify(structured), isError: false,
+      images: [{ mimeType: "image/jpeg", dataBase64: "cGl4ZWxz" }], action: { completion: 1 },
+    });
+    expect(result.errorCode).toBeUndefined();
+    expect(result.rawJson).not.toContain("cGl4ZWxz");
+    expect(JSON.parse(result.rawJson).structured).toEqual(structured);
+    const failed = await call("click", { error: "background_unavailable", completion: 2 });
+    expect(failed).toMatchObject({ isError: true, errorCode: "background_unavailable", action: { completion: 2 } });
+    expect(failed.structuredJson).toBeUndefined();
+    await expect(call("protocol_error")).rejects.toMatchObject({ code: "invalid_request", message: "bad request" });
+    expect(JSON.parse(await driver.listToolsJson()).tools[0].name).toBe("list_windows");
+  });
+
+  it("shares startup, matches out-of-order replies by id and discards late replies after abort", async () => {
+    const { call, calls } = await driverFixture(mode);
+    const slow = call("hold", { text: "first" });
+    expect((await call("second", { delay: 10 })).text).toBe("second");
+    await call("release");
+    expect((await slow).text).toBe("first");
+    const controller = new AbortController();
+    const aborted = call("hold", {}, controller.signal);
+    await call("barrier");
+    controller.abort("stop");
+    await expect(aborted).rejects.toThrow(/aborted/);
+    await expect(call("never_sent", {}, controller.signal)).rejects.toBeInstanceOf(Error);
+    expect((await call("release")).text).toBe("release");
+    expect(calls().map((entry) => entry.id)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(calls().filter((entry) => entry.method === "ping")).toHaveLength(1);
+  });
+
+  it("drops a canceled input while the shared connection is starting", async () => {
+    const { call, calls } = await driverFixture(mode);
+    const controller = new AbortController();
+    const input = call("click", {}, controller.signal);
+    const observation = call("list_windows");
+    controller.abort();
+    await expect(input).rejects.toBeInstanceOf(Error);
+    expect((await observation).text).toBe("list_windows");
+    expect(calls().map((entry) => entry.name ?? entry.method)).toEqual(["ping", "list_windows"]);
+  });
+
+  it("rejects all in-flight calls on disconnect and opens one new connection without replay", async () => {
+    const { call, calls, driver } = await driverFixture(mode);
+    await driver.connect();
+    const outcomes = await Promise.allSettled([call("hold"), call("disconnect")]);
+    expect(outcomes.map((item) => item.status)).toEqual(["rejected", "rejected"]);
+    const next = await Promise.all([call("fresh"), call("another")]);
+    expect(next.map((item) => item.text)).toEqual(["fresh", "another"]);
+    expect(calls().map((entry) => entry.name ?? entry.method))
+      .toEqual(["ping", "hold", "disconnect", "ping", "fresh", "another"]);
+  });
+
+  it("rejects pending calls on shutdown and never opens another channel", async () => {
+    const { driver, call } = await driverFixture(mode);
+    const pending = call("hold");
+    await call("barrier");
+    const rejected = expect(pending).rejects.toThrow(/closed/);
+    await driver.shutdown();
+    await rejected;
+    await expect(call("after_shutdown")).rejects.toThrow(/closed/);
+  });
+});
+
+describe("computer provider discovery", () => {
+  it("checks resources synchronously and honors both overrides", async () => {
+    const { executor, socketPath, binary, cua, embedded } = fixture();
+    expect(executor.available()).toBe(false);
+    expect(executor.provider).toBe("none");
+    await expect(executor.load()).rejects.toThrow("运行时");
+    embedded();
+    vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", "cua");
+    expect(executor.available()).toBe(false);
+    rmSync(binary);
+    vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", undefined);
+    cua();
+    expect(executor.provider).toBe("cua");
+    vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", "native");
+    expect(executor.available()).toBe(false);
+    vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", undefined);
+    writeFileSync(socketPath, "");
+    expect(executor.provider).toBe("nex-computer:standalone");
+    embedded();
+    expect(executor.available()).toBe(true);
+    expect(executor.provider).toBe("nex-computer:embedded");
+    vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", "cua");
+    expect(executor.provider).toBe("cua");
+    expect(await executor.execute("tools", {}, 1000)).toMatchObject({ provider: "cua", tools: [] });
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it.each(["win32", "linux"] as const)("keeps %s on cua even with bundled and standalone files", (platform) => {
+    const { executor, embedded, socketPath, cua } = fixture(platform);
+    embedded();
+    writeFileSync(socketPath, "");
+    expect(executor.available()).toBe(false);
+    cua();
+    expect(executor.provider).toBe("cua");
+    expect(executor.available()).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32")("launches the first installed app via LaunchServices only when needed", async () => {
+    const f = fixture();
+    mkdirSync(path.join(f.applications, "NexComputer.app"), { recursive: true });
+    expect(f.executor.provider).toBe("nex-computer:standalone");
+    const userApp = path.join(f.root, "Applications/NexComputer.app");
+    mkdirSync(userApp, { recursive: true });
+    const custom = path.join(f.root, "Custom App.app");
+    mkdirSync(custom);
+    vi.stubEnv("NEX_COMPUTER_APP", custom);
+    launch.mockImplementationOnce(() => f.serve());
+    expect(f.executor.available()).toBe(true);
+    expect(launch).not.toHaveBeenCalled();
+    expect(await f.executor.execute("tools", {}, 1000)).toMatchObject({ provider: "nex-computer:standalone" });
+    expect(launch).toHaveBeenCalledExactlyOnceWith("/usr/bin/open", ["-n", "-g", "-a", custom, "--args", "serve"]);
+    const second = new ComputerExecutor({ platform: "darwin", home: f.root, executorRoot: f.root, applications: f.applications });
+    cleanup.push(() => second.close());
+    await second.load();
+    expect(launch).toHaveBeenCalledTimes(1);
+  });
+
+  it.skipIf(process.platform === "win32")("reports the embedded provider, filters tools and preserves unknown input", async () => {
+    const f = fixture();
+    f.embedded();
+    f.cua();
+    const tools = await f.executor.execute("tools", {}, 1000);
+    expect(tools).toMatchObject({
+      provider: "nex-computer:embedded",
+      tools: [{ name: "list_windows", description: "windows", inputSchema: { type: "object" } }],
+    });
+    const target = { pid: 100111, window_id: 42 };
+    await f.executor.execute("get_window_state", target, 1000);
+    expect(await f.executor.execute("click", { ...target, completion: 2 }, 1000)).toMatchObject({ unknown: true });
+    await expect(f.executor.execute("click", target, 1000)).rejects.toThrow("重新观察");
+    expect(f.calls().filter((entry) => entry.name === "click")).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === "win32")("falls back once on failed startup without logging peer data", async () => {
+    const f = fixture();
+    f.cua();
+    f.embedded(`#!/usr/bin/env node
+process.stdin.once("data", () => {
+  console.error("private stderr");
+  console.log(JSON.stringify({ id: 1, error: { code: "private code", message: "private message" } }));
+});`);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", "native");
+    await expect(f.executor.load()).rejects.toThrow(/connection failed/);
+    expect(warn).not.toHaveBeenCalled();
+    vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", undefined);
+    const [a, b] = await Promise.all([f.executor.load(), f.executor.load()]);
+    expect(a).toBe(b);
+    expect(f.executor.provider).toBe("cua");
+    expect(await f.executor.execute("tools", {}, 1000)).toMatchObject({ provider: "cua" });
+    expect(warn).toHaveBeenCalledExactlyOnceWith("NexComputer connection failed, falling back to cua");
+  });
+});
