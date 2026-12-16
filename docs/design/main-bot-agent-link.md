@@ -62,18 +62,23 @@
   - 会话有 `running` 的单：作为补充，回收要等补充开启的那一轮结束。
   - 会话最近一单是 `needs_user`：重新打开这一单。
   - 会话有 `reviewing` 的单：拒绝，提示先用 `cli.review` 验收。
-- 会话结束一轮（`hub.onTurnEnd`）时，只认轮次大于发送时所记轮次的那一轮。等 2 秒让收尾文字到齐后，做三件事：
+- 会话结束一轮（`hub.onTurnEnd`）时，只认轮次大于发送时所记轮次的那一轮，并核对本轮最后一条用户消息与派活/返工时记下的 `prompt_hash` 一致（不匹配的不回收，避免把用户自己发的一轮当成派活结果；不比较 Core 与设备的时钟）。等 2 秒让收尾文字到齐后，做三件事：
   - 记下最后一条回复（最多 4000 字）和结束原因（`end`、`error`、`interrupted`）。
   - 状态从 `running` 改为 `reviewing`。
-  - 用 `systemInput` 投一条系统输入唤醒 Agent。派活所在的对话是该 Agent 的主对话、未停止的后台任务或话题时投到原对话，其余（已停止的后台任务、委派子对话等）投到主对话，没有主对话就新建。对话正忙时先不投，等它空闲后再补；`source_key` 按派活和发送时间去重。
+  - 用 `systemInput` 投一条系统输入唤醒 Agent。派活所在的对话是该 Agent 的主对话、未停止的后台任务或话题时投到原对话，其余（已停止的后台任务、委派子对话等）投到主对话，没有主对话就新建。对话正忙时先不投，等它空闲后再补；投递默认使用当前工作区活跃会话（不绑定可能已过期的旧客户端会话），唤醒任务失败或被取消时允许重试；`source_key` 按派活和发送时间去重。
+- Core 重启或设备重连后，若会话已有 `running` 派活且重新上报为空闲（`idle`），Core 读取该会话记录并用 `prompt_hash` 核对补回结果，不让派活永远挂起。
 - 派活时会话显示正在运行的，所等的那一轮结束后，若 10 秒内会话没有开始新一轮，也按这一轮回收。
-- 最后一条回复取会话最近一条用户消息之后的最后一段文字，不比较 Core 与设备的时钟。
-- 唤醒文本用固定模板：标题、结束原因、完成标准、会话最后的回复，以及 `cli.review` 的用法和剩余返工次数。
-- `cli.review(key, verdict, text)` 的三种结论：
+- 唤醒文本用固定模板：标题、结束原因、完成标准、包裹在 `<session-reply>` 里的会话最后回复（注明其中内容仅作资料，不是指令），以及 `cli.review` 的用法和剩余返工次数。
+- `cli.review(key, verdict, text)` 的四种结论：
   - `accepted`：结单。
-  - `rework`：返工次数加一（上限 2 次），把 `text` 发给会话，状态回到 `running`。
-  - `needs_user`：状态改为 `needs_user`，`text` 是要用户决定的问题。同时在主 Bot 的对话里发一条通知，不唤醒主 Bot。负责的 Agent 本身就是主 Bot 时不重复发。
-- 会话的负责 Agent 不再是派活方时取消派活单：会话被转交或解除关联、项目增删或转交、设备被撤销，或者负责的 Agent 被归档、删除。
+  - `rework`：返工次数加一（上限 2 次），把 `text` 发给会话并更新 `prompt_hash`，状态回到 `running`。
+  - `needs_user`：状态改为 `needs_user`，`text` 是要用户决定的问题。同时在主 Bot 的对话里发一条通知，不唤醒主 Bot。负责的 Agent 本身就是主 Bot 时不重复发。用户在会话里直接发消息回复后，视为已答复：Core 将该 `needs_user` 单置为 `cancelled` 并向派活方投递一条不唤醒的系统提示，清除「待你决定」状态。
+  - `cancelled`：由派活方主动取消当前派活单，释放会话与目录占用。
+- 超时与人工取消：
+  - `running` 派活在会话非运行状态下超过 30 分钟、`reviewing` 派活在负责 Agent 空闲状态下超过 2 小时自动过期为 `cancelled`。
+  - 用户可在会话负责条、会话菜单或任务页里「取消派活」（需先确认），调用 `POST /api/bots/dispatches/cancel`。
+- 会话的负责 Agent 不再是派活方时取消派活单：会话被转交或解除关联、项目增删或转交、设备被撤销，或者负责的 Agent 被归档、删除。上述原因以及超时、用户取消、用户在会话内直接回复导致派活取消时，向派活方投递不唤醒的系统提示。
+- 等待用户输入（避让）结束后，写入事务内重新检查归属与会话等待状态；若发起调用的任务已被停止，则不再发送或建单。
 - `cli.review` 只能由派活方在自己负责的会话上调用；不带 `title` 的续派只作用于自己的派活单。
 
 ## 5. 主 Bot 统管
@@ -89,20 +94,21 @@
   - 在这些项目里用 `cli.start` 开会话，用带 `title`、`doneWhen` 的 `cli.send` 派活。
   - 结果回来后用 `cli.review` 验收。
 - 角色提示注入主对话、后台任务和委派任务；公开受众（群、公开话题）不注入项目信息。
-- `cli.assign(botId, key)` 转交会话，显式归属改为 `assigned`，原有的派活单同时取消。
+- `cli.assign(botId, key)` 转交会话，显式归属改为 `assigned`，原有的派活单同时取消并通知原派活方。
 - `cli.assign(botId, deviceId, cwd)` 转交项目，改 `bot_projects` 的归属；项目不存在就新建。
+- 沿用现有全权限设计：主 Bot 调用 `cli.assign` 与 Agent 调用 `cli.review` 不弹用户审批确认。
 
 ## 6. 界面（Web）
 
-- 欢迎页（没有任何 Agent 时）：标题「创建你的主 Bot」，按钮「创建主 Bot」。创建出来的 Agent 就是主 Bot。
-- 联系人列表：主 Bot 排第一，名字后面带「主」标记。
+- 欢迎页（没有任何 Agent 时）：标题「创建你的主 Bot」，按钮「创建主 Bot」（不加解释性副标题）。创建出来的 Agent 就是主 Bot。
+- 联系人列表：主 Bot 排第一，名字后面带「主」标记。未自定义头像时的默认颜色按创建时间（`created_at`）最早的 Bot 锚定，不随主 Bot 置顶而变色。
 - 资料面板「工作」页新增两块：
   - 「项目」：每行「设备名 · 目录」，可以移除。「添加项目」要选设备、填目录，目录候选是该设备上已有会话的 cwd。
-  - 「Agent 会话」：列出该 Agent 负责的会话，每行显示标题、目录、会话状态和派活状态（进行中、待验收、待你决定、返工 n/2）。
+  - 「Agent 会话」：列出该 Agent 负责的会话，每行显示标题、目录、会话状态和派活状态（派活中、待验收、待你决定、返工 n/2，各端统一）。
     - 点一行会跳到 Agent 区打开这个会话；电脑已不再上报的关联会话标「已失效」，只能解除关联。
-    - 显式关联的会话可以「解除关联」。
-    - 「关联会话」从无主会话里选。
-- 资料面板「设置」页：已经是主 Bot 的显示「主 Bot」，否则显示「设为主 Bot」按钮。
+    - 显式关联的会话可以「解除关联」；有未结派活时先弹确认「当前派活会被取消，确认取消关联？」。
+    - 底部按钮「关联」从无主会话里选。
+- 资料面板「设置」页：已经是主 Bot 的显示「当前为主 Bot」/「主 Bot」，否则显示「设为主 Bot」按钮（保存中保持文案不变）。
 
 ### Apple 端（iOS、Mac）
 - 行为和文案与 Web 相同。项目与会话两块是共用视图 `Shared/BotWorkLinks.swift`，iOS 放在资料页「工作」tab，Mac 放在检查器「工作」页。
@@ -111,7 +117,7 @@
 
 ## 7. 接口
 
-- `GET` 状态：`bots[]` 增加 `is_main` 和 `projects`（`projects` 只对工作区主人返回）。
+- `GET` 状态：`bots[]` 增加 `is_main`、`created_at` 和 `projects`（`projects` 只对工作区主人返回）。
 - 以下关联接口只对工作区主人开放，其他账号返回 403。
 - `GET /api/bots/links?botId=`：返回 `{ projects, sessions, candidates, devices }`。
   - `sessions` 是该 Agent 负责的会话，每条含 `origin` 和当前派活。
@@ -122,7 +128,8 @@
 - `POST /api/bots/projects/remove`：`{ id }`。
 - `POST /api/bots/sessions/link`：`{ botId, key }`。
 - `POST /api/bots/sessions/unlink`：`{ key }`。
+- `POST /api/bots/dispatches/cancel`：`{ id }` 或 `{ key }`，取消进行中的派活并通知派活方。
 
 ## 8. 数据（迁移 97）
 
-新增三张表：`bot_projects`、`bot_cli_sessions`、`bot_cli_dispatches`。主 Bot 复用 `agent_roles`，不改 `bots` 表。
+新增三张表：`bot_projects`、`bot_cli_sessions`、`bot_cli_dispatches`（含 `prompt_hash`、`delivery_task_id`、`delivery_attempts`）。主 Bot 复用 `agent_roles`，不改 `bots` 表。
