@@ -48,6 +48,8 @@ interface Device {
   /** Full item list override, by ref, returned by a read op when set. */
   readItems: Record<string, CliItem[]>;
   send(message: unknown): void;
+  /** Drops the device's link to Core. */
+  close(): void;
   ops(op?: string): Array<Record<string, any>>;
   key(nativeId: string): string;
   /** The session ends a turn. */
@@ -81,6 +83,7 @@ async function fixture() {
     const device: Device = {
       id: String(pair.deviceId), msgs: [], replies: {}, readItems: {},
       send: (message) => ws.send(JSON.stringify(message)),
+      close: () => ws.terminate(),
       ops: (op) => device.msgs.filter((m) => m.type === "cli.op" && (!op || m.op === op)),
       key: (nativeId) => `${pair.deviceId}:claude:${nativeId}`,
       turn: (nativeId, turn, reason = "end", endedAt = Date.now()) => device.send({ type: "cli.turn", ref: "claude:" + nativeId, turn, endedAt, reason }),
@@ -1537,6 +1540,18 @@ describe("scheduling fixes and directory isolation", () => {
     expect(f.dispatch(String(live.dispatchId))?.status).toBe("running");
     expect(f.dispatch(String(next.dispatchId))?.status).toBe("running");
     expect(notices.some((n) => n.botId === a && n.content.includes("会超时") && n.content.includes("超时"))).toBe(true);
+
+    // 2a'. A dispatch whose computer went offline is kept far longer than one on an idle online session.
+    const d2 = await f.connect("机器二", [wire("s9", "/w/offline", "idle")]);
+    const k9 = d2.key("s9");
+    const offline = await custom.send(caller(a), k9, { text: "离线单", title: "离线等待" }, deliver);
+    d2.close();
+    await until(() => f.app.cliHub.session(k9)?.online === false || undefined, "device offline");
+    // Older than the online threshold (1 s here), far younger than the offline one.
+    f.app.store.run("UPDATE bot_cli_dispatches SET updated_at=? WHERE id=?", clock - 1_500, String(offline.dispatchId));
+    custom.expireStale();
+    expect(f.dispatch(String(offline.dispatchId))?.status).toBe("running");
+    expect(dispatchPromptHash("第一行\r\n\t第二行  ")).toBe(dispatchPromptHash("第一行 第二行"));
 
     // 2b. Bot self-cancel via cli.review(verdict="cancelled") works for running, reviewing, and needs_user.
     const selfRun = await custom.send(caller(a), k4, { text: "做四", title: "自取消一" }, deliver);

@@ -14,4 +14,6 @@ CREATE TABLE IF NOT EXISTS cli_session_attention (
   seen_at INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(workspace_id, owner_user_id);
+-- Who sent the turn that just ended is read from the latest send/steer op of the session.
+CREATE INDEX IF NOT EXISTS cli_agent_ops_session ON cli_agent_ops(session_key, created_at);
 `;

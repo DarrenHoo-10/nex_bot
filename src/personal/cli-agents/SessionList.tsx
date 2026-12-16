@@ -573,15 +573,16 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   useLayoutEffect(() => {
     if (!attention || !selectedKey) { pinned.current = null; return; }
     if (pinned.current?.key !== selectedKey) {
+      // A row is held only in the filter it was shown in: switching to a filter it doesn't match must not pull it in.
       pinned.current = selectedIndex >= 0
-        ? { key: selectedKey, index: selectedIndex, filter: activeFilter?.id ?? null, filterIndex: displayedSelectedIndex >= 0 ? displayedSelectedIndex : selectedIndex }
+        ? { key: selectedKey, index: selectedIndex, filter: displayedSelectedIndex >= 0 ? (activeFilter?.id ?? null) : null, filterIndex: displayedSelectedIndex >= 0 ? displayedSelectedIndex : selectedIndex }
         : null;
       return;
     }
     if (pinned.current.filter !== (activeFilter?.id ?? null)) {
       pinned.current = {
         ...pinned.current,
-        filter: activeFilter?.id ?? null,
+        filter: displayedSelectedIndex >= 0 ? (activeFilter?.id ?? null) : null,
         filterIndex: displayedSelectedIndex >= 0 ? displayedSelectedIndex : pinned.current.index,
       };
     }

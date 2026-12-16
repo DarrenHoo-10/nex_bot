@@ -34,8 +34,10 @@ export const DISPATCH_RESULT_MAX = 4000;
 export const REWORK_MAX = 2;
 /** Sessions offered for linking in the profile panel. */
 export const CANDIDATES_MAX = 40;
-/** A running dispatch whose session is neither running nor waiting expires after this much inactivity. */
+/** A running dispatch whose session is online but neither running nor waiting expires after this much inactivity. */
 export const DISPATCH_RUNNING_STALE_MS = 30 * 60_000;
+/** A running dispatch whose session is offline (a sleeping laptop) or gone expires only after this long. */
+export const DISPATCH_OFFLINE_STALE_MS = 24 * 60 * 60_000;
 /** A reviewing dispatch whose Bot has no active task expires after this long without a review verdict. */
 export const DISPATCH_REVIEWING_STALE_MS = 2 * 60 * 60_000;
 /** How long to wait before retrying a failed or cancelled review wakeup delivery. */
@@ -65,6 +67,7 @@ export interface BotLinkHooks {
 
 export interface BotLinksOptions {
   runningStaleMs?: number;
+  offlineStaleMs?: number;
   reviewingStaleMs?: number;
   deliveryRetryMs?: number;
   clock?: () => number;
@@ -129,7 +132,8 @@ export function dispatchPromptHash(raw: string): string {
     if (stripped === cleaned) break;
     cleaned = stripped;
   }
-  return createHash("sha256").update(cleaned.trim()).digest("hex").slice(0, 32);
+  // Whitespace is collapsed: a terminal paste or a transcript may re-wrap lines, tabs or trailing spaces.
+  return createHash("sha256").update(cleaned.replace(/\s+/g, " ").trim()).digest("hex").slice(0, 32);
 }
 
 function doneWhen(row: Row): string[] {
@@ -265,6 +269,7 @@ export class BotLinks {
   private readonly offSend: () => void;
   private readonly sweep: ReturnType<typeof setInterval>;
   private readonly runningStaleMs: number;
+  private readonly offlineStaleMs: number;
   private readonly reviewingStaleMs: number;
   private readonly deliveryRetryMs: number;
   private readonly clock: () => number;
@@ -279,6 +284,7 @@ export class BotLinks {
     options: BotLinksOptions = {},
   ) {
     this.runningStaleMs = options.runningStaleMs ?? DISPATCH_RUNNING_STALE_MS;
+    this.offlineStaleMs = Math.max(this.runningStaleMs, options.offlineStaleMs ?? DISPATCH_OFFLINE_STALE_MS);
     this.reviewingStaleMs = options.reviewingStaleMs ?? DISPATCH_REVIEWING_STALE_MS;
     this.deliveryRetryMs = options.deliveryRetryMs ?? DELIVERY_RETRY_MS;
     this.clock = options.clock ?? now;
@@ -822,16 +828,19 @@ export class BotLinks {
     this.store.transaction(() => {
       const runningCutoff = at - this.runningStaleMs;
       const runningRows = this.store.all(
-        `SELECT d.id,d.bot_id,d.session_key,d.title,d.sent_at
+        `SELECT d.id,d.bot_id,d.session_key,d.title,d.sent_at,d.updated_at
          FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
          WHERE b.workspace_id=? AND b.owner_user_id=? AND d.status='running' AND d.updated_at<=?`,
         this.store.workspace, this.store.owner, runningCutoff,
       );
       for (const row of runningRows) {
         const key = String(row.session_key);
-        if (this.hasActiveTeamRun(key)) continue;
+        // A result being collected right now (settle or recheck timer) is not stale.
+        if (this.timers.has(String(row.id)) || this.hasActiveTeamRun(key)) continue;
         const session = this.hub.session(key);
         if (session?.online && (session.state === "running" || session.state === "waiting")) continue;
+        // An offline computer may come back with the result; give it much longer than an idle online session.
+        if (!session?.online && Number(row.updated_at) > at - this.offlineStaleMs) continue;
         const changed = this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE id=? AND status='running'", at, row.id).changes;
         if (changed) expiredRunning.push({ id: String(row.id), botId: String(row.bot_id), title: String(row.title), sentAt: Number(row.sent_at ?? 0) });
       }

@@ -5,7 +5,6 @@ import {
   CLI_LIMITS,
   type CliAttentionPhase,
   type CliAttentionView,
-  type CliSessionKey,
 } from "../../../shared/cli-agents.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
@@ -59,10 +58,8 @@ export class CliAttention {
   private readonly idleOwnerWindowMs: number;
   private readonly clock: () => number;
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
-  private readonly lastSendActor = new Map<string, string>();
   private readonly idleSince = new Map<string, number>();
   private readonly offTurnEnd: () => void;
-  private readonly offSend: () => void;
   private readonly offList: () => void;
   private readonly offRequests: () => void;
   private readonly offSummary: () => void;
@@ -93,7 +90,6 @@ export class CliAttention {
       this.store.owner,
     );
     this.offTurnEnd = hub.onTurnEnd((event) => this.onTurnEnd(event));
-    this.offSend = hub.onSend((actor, key) => this.onSend(actor, key));
     this.offList = hub.onList((delta) => this.onList(delta));
     this.offRequests = hub.onRequests(() => this.schedule());
     this.offSummary = hub.onSummary(() => this.schedule());
@@ -110,13 +106,11 @@ export class CliAttention {
     }
     this.firstDirtyAt = null;
     this.offTurnEnd();
-    this.offSend();
     this.offList();
     this.offRequests();
     this.offSummary();
     this.offWatch();
     this.listeners.clear();
-    this.lastSendActor.clear();
     this.idleSince.clear();
   }
 
@@ -181,11 +175,6 @@ export class CliAttention {
     this.flush();
   }
 
-  private onSend(actor: string, key: CliSessionKey): void {
-    if (this.closed) return;
-    this.lastSendActor.set(key, actor);
-  }
-
   private onList(delta: ListDelta): void {
     if (this.closed) return;
     if (delta.removes.length) {
@@ -202,7 +191,6 @@ export class CliAttention {
         }
       });
       for (const key of delta.removes) {
-        this.lastSendActor.delete(key);
         this.idleSince.delete(key);
       }
     }
@@ -211,11 +199,8 @@ export class CliAttention {
 
   /** Determines whether a finished turn was started by an automated actor (Bot, team, supervisor, secret wakeup). */
   private isAutomatedTurn(key: string, prevTurnEndedAt: number | null): boolean {
-    const observed = this.lastSendActor.get(key);
-    if (observed !== undefined) {
-      this.lastSendActor.delete(key);
-      return !isHumanSendActor(observed);
-    }
+    // The ops table, not an in-memory note of the last send: a send the device rejected (status 'failed') must not
+    // claim the next turn, and the record survives a Core restart.
     const op = this.store.get(
       `SELECT created_by, created_at FROM cli_agent_ops
        WHERE session_key=? AND op IN ('send','steer') AND status!='failed'

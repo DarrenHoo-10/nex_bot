@@ -494,7 +494,10 @@ describe("TaskBoard", () => {
       pendingSignal = signal;
       return new Promise(() => {});
     });
-    fakeStream.emit({ type: "message", message: { type: "attention", sessions: [], needsYou: 1, unread: 0 } });
+    // A dispatch change compared with the previous attention message (not with the board) reloads.
+    fakeStream.emit({ type: "message", message: { type: "attention", needsYou: 0, unread: 0, sessions: [
+      { key: LEAD_KEY, phase: "dispatched", rank: 31, counted: false, since: 3, dispatch: { id: "d-new", botId: "bot-2", title: "新派活", status: "running", reworkCount: 0, doneWhen: [] } },
+    ] } });
     await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
     expect(pendingSignal?.aborted).toBe(false);
 

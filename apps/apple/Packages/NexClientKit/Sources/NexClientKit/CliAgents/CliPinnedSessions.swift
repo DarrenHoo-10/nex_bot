@@ -111,6 +111,12 @@ public enum CliPinnedSessions {
         limit: Int = maxCount
     ) -> [CliSessionKey] {
         let key = storageKey(scope: scope)
+        let legacy = storageKey(scope: nil)
+        // Pins saved before they were kept per account move to the first account that reads them.
+        if key != legacy, defaults.object(forKey: key) == nil, let old = defaults.object(forKey: legacy) {
+            defaults.set(old, forKey: key)
+            defaults.removeObject(forKey: legacy)
+        }
         let raw: [CliSessionKey]
         if let array = defaults.stringArray(forKey: key) {
             raw = array

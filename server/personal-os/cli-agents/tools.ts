@@ -167,7 +167,12 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         if (!taskId || !store.get) return false;
         const task = store.get("SELECT status, ended_at FROM tasks WHERE id=?", taskId);
         if (!task) return false;
-        return task.ended_at !== null || task.status === "cancelling" || task.status === "cancelled" || task.status === "failed";
+        // running / awaiting_approval (another call of the same turn waits) keep this call alive; anything else
+        // (cancelling, paused after a crash, queued for a re-run, needs_reconciliation, ended) gives it up.
+        if (task.ended_at !== null || (task.status !== "running" && task.status !== "awaiting_approval")) return true;
+        // A paused or re-run task gives this call up: only a call still executing may go on to send.
+        const own = typeof call.id === "string" ? store.get("SELECT status FROM tool_calls WHERE id=?", call.id) : undefined;
+        return own !== undefined && own.status !== "executing";
       };
       // Wait out the user's typing before a dispatch is opened or moved: its base turn is read when it is written,
       // so a turn the user finishes during the wait is never taken for the Bot's result.

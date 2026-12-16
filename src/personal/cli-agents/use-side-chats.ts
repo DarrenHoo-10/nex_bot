@@ -63,7 +63,12 @@ const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 
 function readPinned(storageKey:string):CliSessionKey[] {
   try {
-    const raw=localStorage.getItem(storageKey);
+    let raw=localStorage.getItem(storageKey);
+    // Pins saved before they were kept per account move to the first account that reads them.
+    if(!raw && storageKey!==PINNED_SESSIONS_KEY){
+      const legacy=localStorage.getItem(PINNED_SESSIONS_KEY);
+      if(legacy){localStorage.setItem(storageKey,legacy);localStorage.removeItem(PINNED_SESSIONS_KEY);raw=legacy;}
+    }
     if(!raw)return [];
     const parsed:unknown=JSON.parse(raw);
     if(!Array.isArray(parsed))return [];

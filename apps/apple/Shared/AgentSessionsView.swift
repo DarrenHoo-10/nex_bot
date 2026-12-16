@@ -756,9 +756,10 @@ struct AgentSessionList: View {
         let nextSelectionPin: CliAttentionPin? = {
             guard var pin = orderedActive.nextPin else { return nil }
             if selectionPin?.key != pin.key || pin.filter != effectiveFilter {
-                let fIdx = displayedActive.firstIndex(where: { $0.key == pin.key }) ?? pin.index
-                pin.filter = effectiveFilter
-                pin.filterIndex = fIdx
+                let shown = displayedActive.firstIndex(where: { $0.key == pin.key })
+                // Held only in the filter it was shown in: switching to a filter it doesn't match must not pull it in.
+                pin.filter = shown == nil ? nil : effectiveFilter
+                pin.filterIndex = shown ?? pin.index
             }
             return pin
         }()

@@ -869,7 +869,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
         onClose={() => setOwnerConfirm(null)} onConfirm={() => saveOwner(ownerConfirm.key, ownerConfirm.bot)}/>}
       {dispatchCancel && <ConfirmDialog open
         title="取消派活"
-        description={`取消派活「${dispatchCancel.title}」？`}
+        description={dispatchCancel.title ? `取消派活「${dispatchCancel.title}」？` : "取消当前派活？"}
         onClose={() => setDispatchCancel(null)} onConfirm={() => runCancelDispatch(dispatchCancel.key)}/>}
       {!showingSettings && peek && peekSession ? (() => {
         const peekRun = teams.index.activeRunByLead.get(peekSession.key);

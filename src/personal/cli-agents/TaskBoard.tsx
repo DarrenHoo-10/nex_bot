@@ -408,7 +408,9 @@ export function TaskBoard({
     try {
       const next = await fetchBoard(controller.signal);
       if (controller.signal.aborted) return;
-      lastAttentionSig.current = boardDispatchSignature(next);
+      // Only the first load sets the baseline. After that, attention is compared with the previous attention message:
+      // the board also lists sessions attention leaves out, so the two signatures may never match.
+      if (lastAttentionSig.current === null) lastAttentionSig.current = boardDispatchSignature(next);
       setBoard(next);
       setError("");
     } catch (cause) {
@@ -645,7 +647,7 @@ export function TaskBoard({
         <ConfirmDialog
           open
           title="取消派活"
-          description={`取消派活「${cancelling.title}」？`}
+          description={cancelling.title ? `取消派活「${cancelling.title}」？` : "取消当前派活？"}
           onClose={() => setCancelling(null)}
           onConfirm={async () => {
             const target = cancelling;
