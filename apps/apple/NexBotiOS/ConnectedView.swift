@@ -98,7 +98,8 @@ struct ConnectedView: View {
         syncAgentStream()
     }
 
-    private func handleNavPathChange(_: [Navigation.Route], _: [Navigation.Route]) {
+    private func handleNavPathChange(_: [Navigation.Route], _ next: [Navigation.Route]) {
+        if !next.contains(.library) { nav.libraryItemID = nil }
         syncAgentStream()
     }
 

@@ -43,6 +43,7 @@ struct ComposerView: View {
     @State private var exporting = false
     @State private var actionError: String?
     @State private var showSkills = false
+    @State private var showRoutine = false
     @State private var showModels = false
     @State private var showPolicy = false
     @State private var draftImage: ImagePreview?
@@ -227,6 +228,24 @@ struct ComposerView: View {
                 conversation.draft = $0.adding(to: conversation.draft)
             }
         }
+        .sheet(isPresented: $showRoutine) {
+            NavigationStack {
+                VStack(alignment: .leading, spacing: 0) {
+                    RoutineSentenceView(workspace: workspace, botID: botID) { showRoutine = false }
+                    Spacer(minLength: 0)
+                }
+                .background(Theme.background)
+                .navigationTitle("定时任务")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showRoutine = false }
+                    }
+                }
+            }
+            .presentationDetents([.height(280), .medium])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(item: $previewingPastedCard) { card in
             PastedTextPreviewPane(
                 card: card,
@@ -367,6 +386,7 @@ struct ComposerView: View {
             pasteRow
             heading("指令")
             menuRow("book", "技能", disabled: bot == nil) { menu = nil; showSkills = true }
+            menuRow("alarm", "定时任务", "routine", disabled: bot == nil) { menu = nil; showRoutine = true }
             menuRow("cpu", "模型", "model", disabled: bot == nil || conversation.isSending) { menu = nil; showModels = true }
             menuRow(mode == .full ? "exclamationmark.shield" : "checkmark.shield", "权限", "permission", value: mode.title, disabled: bot == nil) { menu = .permissions }
             menuRow("plus.bubble", "新话题", "topic", disabled: conversation.messages.isEmpty || bot == nil) { menu = nil; Task { await startNewTopic() } }

@@ -50,6 +50,11 @@ final class AgentUI {
         reader = (botID, .path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path)))
     }
 
+    func previewAttachment(id: String, name: String, botID: String) {
+        pastedTextPreview = nil
+        reader = (botID, .attachment(AttachmentLink(id: id, name: name)))
+    }
+
     func previewPastedText(_ cardID: UUID, botID: String) {
         reader = nil
         pastedTextPreview = (botID, cardID)

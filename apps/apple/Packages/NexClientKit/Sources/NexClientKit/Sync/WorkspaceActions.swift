@@ -202,6 +202,18 @@ extension WorkspaceStore {
         if let existing { draft.id = existing.id; draft.version = existing.version }
         return try await act { try await client.saveRoutine(draft) }
     }
+    /// Saves a prebuilt `RoutineDraft` (e.g. from one-sentence routine parsing).
+    @discardableResult
+    public func saveRoutine(_ draft: RoutineDraft) async throws -> String {
+        try await saveRoutine(
+            botID: draft.botID,
+            name: draft.name,
+            prompt: draft.prompt,
+            schedule: draft.schedule,
+            timeZone: draft.timeZone,
+            taskKind: draft.taskKind
+        )
+    }
     public func setRoutineEnabled(_ routine: Routine, enabled: Bool) async throws {
         let r = (try? currentRoutine(routine.id)) ?? routine
         try await act { try await client.toggleRoutine(id: r.id, version: r.version, enabled: enabled) }

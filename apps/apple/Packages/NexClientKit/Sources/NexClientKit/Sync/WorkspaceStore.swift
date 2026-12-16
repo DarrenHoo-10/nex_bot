@@ -868,7 +868,12 @@ public final class WorkspaceStore {
 
     /// Approve or deny. Only the first decision wins; later ones throw Core's error text.
     public func decide(_ approval: Approval, allow: Bool, remember: Bool = false) async throws {
-        do { try await client.decide(approval: approval.id, hash: approval.argumentHash, allow: allow, remember: remember) } catch { throw report(error) }
+        try await decideApproval(id: approval.id, hash: approval.argumentHash, allow: allow, remember: remember)
+    }
+
+    /// Approve or deny by explicit approval id and committed argument hash (e.g. a waiting `NexBotPlan`).
+    public func decideApproval(id: String, hash: String, allow: Bool, remember: Bool = false) async throws {
+        do { try await client.decide(approval: id, hash: hash, allow: allow, remember: remember) } catch { throw report(error) }
         await refresh()
     }
 
