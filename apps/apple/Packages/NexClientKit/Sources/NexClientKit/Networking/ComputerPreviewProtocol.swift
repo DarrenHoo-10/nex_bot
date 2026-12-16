@@ -6,6 +6,7 @@ public enum ComputerPreviewProtocol {
     public static let frameKind: UInt8 = 0x21
     public static let frameHeaderBytes = 17
     public static let maxJpegBytes = 1_500_000
+    public static let pointerMarkDuration: Double = 1.2
     public static let pingMessage = #"{"type":"ping"}"#
 }
 
@@ -60,19 +61,88 @@ public enum ComputerViewerStepStatus: String, Sendable, Equatable, Hashable, Cod
     case unknown
 }
 
-/// One tool step pushed over the viewer WebSocket (`{type:"step",callId,text,status,at}`).
+/// Normalized pointer coordinates (0...1) relative to the previewed frame's top-left corner.
+/// Matches `ComputerPointer` in `shared/computer-preview.ts`.
+public struct ComputerViewerPointer: Sendable, Equatable, Hashable, Codable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+
+    /// True when both `x` and `y` are finite numbers in `0...1`.
+    public var isValid: Bool {
+        Self.isValidFraction(x) && Self.isValidFraction(y)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case x, y
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let x = try c.decode(Double.self, forKey: .x)
+        let y = try c.decode(Double.self, forKey: .y)
+        guard Self.isValidFraction(x), Self.isValidFraction(y) else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: c.codingPath, debugDescription: "Pointer coordinates must be finite numbers in 0...1")
+            )
+        }
+        self.x = x
+        self.y = y
+    }
+
+    /// Decodes an optional `pointer` field leniently: malformed or out-of-range values yield nil without failing the parent step.
+    static func decodeOptional<K: CodingKey>(from container: KeyedDecodingContainer<K>, forKey key: K) -> ComputerViewerPointer? {
+        guard container.contains(key) else { return nil }
+        guard let pointer = try? container.decodeIfPresent(ComputerViewerPointer.self, forKey: key), pointer.isValid else {
+            return nil
+        }
+        return pointer
+    }
+
+    private static func isValidFraction(_ value: Double) -> Bool {
+        value.isFinite && value >= 0 && value <= 1
+    }
+}
+
+/// One tool step pushed over the viewer WebSocket (`{type:"step",callId,text,status,at,pointer?}`).
 public struct ComputerViewerStep: Sendable, Equatable, Hashable, Identifiable, Codable {
     public var id: String { callId }
     public var callId: String
     public var text: String
     public var status: ComputerViewerStepStatus
     public var at: Double
+    public var pointer: ComputerViewerPointer?
 
-    public init(callId: String, text: String, status: ComputerViewerStepStatus, at: Double) {
+    public init(
+        callId: String,
+        text: String,
+        status: ComputerViewerStepStatus,
+        at: Double,
+        pointer: ComputerViewerPointer? = nil
+    ) {
         self.callId = callId
         self.text = text
         self.status = status
         self.at = at
+        self.pointer = pointer
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case callId, text, status, at, pointer
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        callId = try c.decode(String.self, forKey: .callId)
+        text = try c.decode(String.self, forKey: .text)
+        let rawStatus = try c.decode(String.self, forKey: .status)
+        status = ComputerViewerStepStatus(rawValue: rawStatus) ?? .unknown
+        at = try c.decode(Double.self, forKey: .at)
+        pointer = ComputerViewerPointer.decodeOptional(from: c, forKey: .pointer)
     }
 }
 
@@ -122,7 +192,7 @@ public enum ComputerViewerMessage: Sendable, Equatable, Decodable {
 
     private enum Keys: String, CodingKey {
         case type, taskId, status, reason, deviceId, deviceName, app, title
-        case callId, text, at
+        case callId, text, at, pointer
         case capturedAt
     }
 
@@ -153,7 +223,8 @@ public enum ComputerViewerMessage: Sendable, Equatable, Decodable {
             let rawStatus = try c.decode(String.self, forKey: .status)
             let status = ComputerViewerStepStatus(rawValue: rawStatus) ?? .unknown
             let at = try c.decode(Double.self, forKey: .at)
-            self = .step(ComputerViewerStep(callId: callId, text: text, status: status, at: at))
+            let pointer = ComputerViewerPointer.decodeOptional(from: c, forKey: .pointer)
+            self = .step(ComputerViewerStep(callId: callId, text: text, status: status, at: at, pointer: pointer))
         case "tick":
             let capturedAt = try c.decode(Double.self, forKey: .capturedAt)
             self = .tick(capturedAt: capturedAt)

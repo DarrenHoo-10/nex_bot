@@ -148,6 +148,57 @@ final class ComputerPreviewRenderingTests: XCTestCase {
         )
     }
 
+    @MainActor func testViewerPointerPortraitAndLandscape() async throws {
+        // Verify coordinate math for aspect-fit image rect with 4pt horizontal padding in portrait & landscape
+        let imageSize = ComputerPreviewMockImage.imageSize
+        let pointer = ComputerPreviewMockImage.approveButtonPointer
+
+        let portraitContainer = CGSize(width: 393, height: 759)
+        let portraitRect = ComputerPreviewViewer.fittedImageRect(containerSize: portraitContainer, imageSize: imageSize)
+        XCTAssertEqual(portraitRect.minX, 4, accuracy: 0.01)
+        XCTAssertEqual(portraitRect.width, 385, accuracy: 0.01)
+        XCTAssertEqual(portraitRect.height, 385 * 420 / 640, accuracy: 0.01)
+        let portraitPoint = ComputerPreviewViewer.pointerPosition(x: pointer.x, y: pointer.y, in: portraitRect)
+        XCTAssertEqual(portraitPoint.x, 4 + CGFloat(pointer.x) * portraitRect.width, accuracy: 0.01)
+        XCTAssertEqual(portraitPoint.y, portraitRect.minY + CGFloat(pointer.y) * portraitRect.height, accuracy: 0.01)
+
+        let landscapeContainer = CGSize(width: 734, height: 372)
+        let landscapeRect = ComputerPreviewViewer.fittedImageRect(containerSize: landscapeContainer, imageSize: imageSize)
+        let expectedLandscapeWidth: CGFloat = 372 * 640 / 420
+        XCTAssertEqual(landscapeRect.height, 372, accuracy: 0.01)
+        XCTAssertEqual(landscapeRect.width, expectedLandscapeWidth, accuracy: 0.01)
+        XCTAssertEqual(landscapeRect.minX, 4 + (726 - expectedLandscapeWidth) / 2, accuracy: 0.01)
+        XCTAssertEqual(landscapeRect.minY, 0, accuracy: 0.01)
+
+        // Verify animation timeline sampling (ripple, reduce motion, dot fade-out)
+        let start = try XCTUnwrap(ComputerPointerMarkTimeline.sample(elapsed: 0, reduceMotion: false))
+        XCTAssertEqual(try XCTUnwrap(start.rippleDiameter), 12, accuracy: 0.01)
+        XCTAssertEqual(start.rippleOpacity, 0.9, accuracy: 0.01)
+        XCTAssertEqual(start.dotOpacity, 1.0, accuracy: 0.01)
+
+        let reduced = try XCTUnwrap(ComputerPointerMarkTimeline.sample(elapsed: 0.2, reduceMotion: true))
+        XCTAssertNil(reduced.rippleDiameter)
+        XCTAssertEqual(reduced.dotOpacity, 1.0, accuracy: 0.01)
+
+        let fadeMid = try XCTUnwrap(ComputerPointerMarkTimeline.sample(elapsed: 1.05, reduceMotion: false))
+        XCTAssertNil(fadeMid.rippleDiameter)
+        XCTAssertEqual(fadeMid.dotOpacity, 0.5, accuracy: 0.01)
+        XCTAssertNil(ComputerPointerMarkTimeline.sample(elapsed: 1.2, reduceMotion: false))
+
+        try await snapshot(
+            ComputerPreviewViewer(demo: .pointer),
+            name: "computer-viewer-pointer-16pro",
+            viewport: .iPhone16ProPortrait,
+            dark: true
+        )
+        try await snapshot(
+            ComputerPreviewViewer(demo: .pointer),
+            name: "computer-viewer-pointer-landscape-16pro",
+            viewport: .iPhone16ProLandscape,
+            dark: true
+        )
+    }
+
     // MARK: - Scene Helpers
 
     @MainActor private func entryBarScene(dark: Bool) -> some View {

@@ -193,6 +193,205 @@ final class ComputerPreviewTests: XCTestCase {
         XCTAssertEqual(authState.endReason, .sessionLost)
     }
 
+    // MARK: - Pointer decoding & state reducer
+
+    func testViewerStepPointerDecodesValidValuesAndSanitizesInvalidOnes() throws {
+        // Valid normalized values including 0/1 boundaries
+        let validCases: [(String, ComputerViewerPointer)] = [
+            (#"{"x":0.25,"y":0.75}"#, ComputerViewerPointer(x: 0.25, y: 0.75)),
+            (#"{"x":0,"y":0}"#, ComputerViewerPointer(x: 0, y: 0)),
+            (#"{"x":1,"y":1}"#, ComputerViewerPointer(x: 1, y: 1)),
+            (#"{"x":0.875,"y":0.257142857}"#, ComputerViewerPointer(x: 0.875, y: 0.257142857)),
+        ]
+        for (index, (pointerJSON, expected)) in validCases.enumerated() {
+            let json = #"{"type":"step","callId":"ok-\#(index)","text":"点击按钮","status":"done","at":1000,"pointer":\#(pointerJSON)}"#
+            let msg = try XCTUnwrap(ComputerViewerMessage.parse(Data(json.utf8)))
+            guard case .step(let step) = msg else {
+                return XCTFail("Expected step message for case \(index)")
+            }
+            XCTAssertEqual(step.callId, "ok-\(index)")
+            XCTAssertEqual(step.status, .done)
+            XCTAssertEqual(step.pointer, expected)
+        }
+
+        // Round-trip Codable on ComputerViewerPointer and ComputerViewerStep
+        let stepWithPointer = ComputerViewerStep(
+            callId: "rt-1",
+            text: "点击",
+            status: .done,
+            at: 2000,
+            pointer: ComputerViewerPointer(x: 0.4, y: 0.6)
+        )
+        let encoded = try JSONEncoder().encode(stepWithPointer)
+        let decoded = try JSONDecoder().decode(ComputerViewerStep.self, from: encoded)
+        XCTAssertEqual(decoded, stepWithPointer)
+
+        // Legacy 4-argument initializer keeps pointer == nil
+        let legacyStep = ComputerViewerStep(callId: "legacy", text: "旧步骤", status: .done, at: 3000)
+        XCTAssertNil(legacyStep.pointer)
+
+        // Invalid pointer payloads must nil out `pointer` while preserving the step itself
+        let invalidPointerPayloads: [(label: String, json: String)] = [
+            ("negative x", #"{"x":-0.01,"y":0.5}"#),
+            ("x > 1", #"{"x":1.01,"y":0.5}"#),
+            ("negative y", #"{"x":0.5,"y":-1}"#),
+            ("y > 1", #"{"x":0.5,"y":2.5}"#),
+            ("NaN string", #"{"x":"NaN","y":0.5}"#),
+            ("Infinity string", #"{"x":0.5,"y":"Infinity"}"#),
+            ("numeric string x", #"{"x":"0.5","y":0.5}"#),
+            ("numeric string y", #"{"x":0.5,"y":"0.25"}"#),
+            ("string pointer", #""0.5,0.5""#),
+            ("missing y", #"{"x":0.5}"#),
+            ("missing x", #"{"y":0.5}"#),
+            ("empty object", #"{}"#),
+            ("array", #"[0.5,0.5]"#),
+            ("bool", #"{"x":true,"y":0.5}"#),
+            ("null", #"null"#),
+        ]
+        for (index, item) in invalidPointerPayloads.enumerated() {
+            let json = #"{"type":"step","callId":"bad-\#(index)","text":"点击按钮","status":"done","at":1000,"pointer":\#(item.json)}"#
+            let msg = try XCTUnwrap(ComputerViewerMessage.parse(Data(json.utf8)), "Step must still decode for \(item.label)")
+            guard case .step(let step) = msg else {
+                return XCTFail("Expected step message for \(item.label)")
+            }
+            XCTAssertEqual(step.callId, "bad-\(index)", "callId mismatch for \(item.label)")
+            XCTAssertEqual(step.text, "点击按钮")
+            XCTAssertEqual(step.status, .done)
+            XCTAssertNil(step.pointer, "Expected nil pointer for \(item.label)")
+        }
+
+        // Non-finite doubles (NaN / +Inf / -Inf) decoded via nonConformingFloatDecodingStrategy must also become nil
+        let nonConformingDecoder = JSONDecoder()
+        nonConformingDecoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "Infinity",
+            negativeInfinity: "-Infinity",
+            nan: "NaN"
+        )
+        for token in ["NaN", "Infinity", "-Infinity"] {
+            let json = #"{"type":"step","callId":"nf-\#(token)","text":"点击","status":"done","at":1000,"pointer":{"x":"\#(token)","y":0.5}}"#
+            let msg = try nonConformingDecoder.decode(ComputerViewerMessage.self, from: Data(json.utf8))
+            guard case .step(let step) = msg else {
+                return XCTFail("Expected step message for non-finite \(token)")
+            }
+            XCTAssertNil(step.pointer, "Expected nil pointer for non-finite \(token)")
+        }
+    }
+
+    func testStatePointerMarkLifecycleVisibilityAndClearing() {
+        XCTAssertEqual(ComputerPreviewState.pointerMarkDuration, 1.2, accuracy: 0.0001)
+
+        var state = ComputerPreviewState(taskId: "t1", linkPhase: .open, viewerStatus: .live, hasFrame: true)
+        XCTAssertNil(state.pointerMark)
+        XCTAssertFalse(state.isPointerMarkVisible(now: 100))
+
+        // running and failed steps must NOT set pointerMark even if pointer is attached
+        state.apply(.step(ComputerViewerStep(
+            callId: "c-run",
+            text: "点击",
+            status: .running,
+            at: 100,
+            pointer: ComputerViewerPointer(x: 0.2, y: 0.3)
+        )), now: 100)
+        XCTAssertNil(state.pointerMark)
+
+        state.apply(.step(ComputerViewerStep(
+            callId: "c-fail",
+            text: "点击",
+            status: .failed,
+            at: 200,
+            pointer: ComputerViewerPointer(x: 0.2, y: 0.3)
+        )), now: 101)
+        XCTAssertNil(state.pointerMark)
+
+        // done step with valid pointer records pointerMark at local `now`
+        state.apply(.step(ComputerViewerStep(
+            callId: "c-done-1",
+            text: "点击按钮「通过审批」",
+            status: .done,
+            at: 300,
+            pointer: ComputerViewerPointer(x: 0.875, y: 0.25)
+        )), now: 200.0)
+        XCTAssertEqual(
+            state.pointerMark,
+            ComputerPointerMark(x: 0.875, y: 0.25, callId: "c-done-1", receivedAt: 200.0)
+        )
+
+        // Visibility window: [receivedAt, receivedAt + 1.2)
+        XCTAssertFalse(state.isPointerMarkVisible(now: 199.9))
+        XCTAssertTrue(state.isPointerMarkVisible(now: 200.0))
+        XCTAssertTrue(state.isPointerMarkVisible(now: 200.6))
+        XCTAssertTrue(state.isPointerMarkVisible(now: 201.19))
+        XCTAssertFalse(state.isPointerMarkVisible(now: 201.2))
+        XCTAssertFalse(state.isPointerMarkVisible(now: 202.0))
+
+        // Subsequent running/failed steps do not overwrite an existing mark
+        state.apply(.step(ComputerViewerStep(
+            callId: "c-run-2",
+            text: "滚动",
+            status: .running,
+            at: 350,
+            pointer: ComputerViewerPointer(x: 0.1, y: 0.1)
+        )), now: 200.2)
+        XCTAssertEqual(state.pointerMark?.callId, "c-done-1")
+
+        // New done step with pointer replaces pointerMark
+        state.apply(.step(ComputerViewerStep(
+            callId: "c-done-2",
+            text: "点击确定",
+            status: .done,
+            at: 400,
+            pointer: ComputerViewerPointer(x: 0.5, y: 0.5)
+        )), now: 200.5)
+        XCTAssertEqual(
+            state.pointerMark,
+            ComputerPointerMark(x: 0.5, y: 0.5, callId: "c-done-2", receivedAt: 200.5)
+        )
+
+        // Transitioning to paused clears pointerMark
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .paused, reason: "window_hidden")), now: 200.6)
+        XCTAssertNil(state.pointerMark)
+        XCTAssertFalse(state.isPointerMarkVisible(now: 200.6))
+
+        // Transitioning to unsupported clears pointerMark
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .live)), now: 210.0)
+        state.apply(.step(ComputerViewerStep(
+            callId: "c-done-3",
+            text: "点击",
+            status: .done,
+            at: 500,
+            pointer: ComputerViewerPointer(x: 0.3, y: 0.4)
+        )), now: 210.0)
+        XCTAssertNotNil(state.pointerMark)
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .unsupported)), now: 210.1)
+        XCTAssertNil(state.pointerMark)
+
+        // Transitioning to ended clears pointerMark
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .live)), now: 220.0)
+        state.apply(.step(ComputerViewerStep(
+            callId: "c-done-4",
+            text: "点击",
+            status: .done,
+            at: 600,
+            pointer: ComputerViewerPointer(x: 0.6, y: 0.7)
+        )), now: 220.0)
+        XCTAssertNotNil(state.pointerMark)
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .ended, reason: "finished")), now: 220.1)
+        XCTAssertNil(state.pointerMark)
+
+        // Unauthorized close code also transitions to ended and clears pointerMark
+        var authState = ComputerPreviewState(taskId: "t2", linkPhase: .open, viewerStatus: .live)
+        authState.apply(.step(ComputerViewerStep(
+            callId: "c-auth",
+            text: "点击",
+            status: .done,
+            at: 700,
+            pointer: ComputerViewerPointer(x: 0.5, y: 0.5)
+        )), now: 300.0)
+        XCTAssertNotNil(authState.pointerMark)
+        authState.apply(linkPhase: .closed(code: ComputerPreviewStream.unauthorizedCode), now: 300.2)
+        XCTAssertNil(authState.pointerMark)
+    }
+
     // MARK: - Stream WebSocket lifecycle (ping, backoff, no reconnect after ended)
 
     func testCoreClientComputerStreamRequestBuildsAuthorizedWebSocketURL() throws {

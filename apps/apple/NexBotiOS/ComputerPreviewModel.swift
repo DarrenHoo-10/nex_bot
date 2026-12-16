@@ -34,6 +34,7 @@ enum ComputerPreviewDemoPreset: String, CaseIterable, Equatable, Sendable {
     case stopping
     case landscape
     case delayed
+    case pointer
 
     static func fromCommandArgument(_ raw: String) -> ComputerPreviewDemoPreset {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -48,6 +49,7 @@ enum ComputerPreviewDemoPreset: String, CaseIterable, Equatable, Sendable {
         case "stopping": return .stopping
         case "landscape": return .landscape
         case "delayed": return .delayed
+        case "pointer": return .pointer
         default: return .live
         }
     }
@@ -122,6 +124,7 @@ final class ComputerPreviewModel {
     private(set) var stopError: String?
     let isDemo: Bool
     let forceCompactChrome: Bool
+    let freezePointerMark: Bool
 
     @ObservationIgnored private let workspace: WorkspaceStore?
     @ObservationIgnored private var stream: ComputerPreviewStream?
@@ -140,6 +143,7 @@ final class ComputerPreviewModel {
         self.workspace = workspace
         self.isDemo = false
         self.forceCompactChrome = false
+        self.freezePointerMark = false
         self.now = now
         self.state = ComputerPreviewState(
             taskId: taskID,
@@ -156,11 +160,16 @@ final class ComputerPreviewModel {
         self.workspace = nil
         self.isDemo = true
         self.forceCompactChrome = (preset == .landscape)
+        self.freezePointerMark = (preset == .pointer)
         self.now = now
         let built = Self.makeDemo(preset: preset, now: now())
         self.state = built.state
         self.frameImage = built.image
         self.isDelayed = built.delayed
+    }
+
+    func currentTime() -> Double {
+        now()
     }
 
     var displayDeviceName: String {
@@ -443,14 +452,51 @@ final class ComputerPreviewModel {
                 ComputerPreviewMockImage.windowImage(),
                 false
             )
+        case .pointer:
+            let pointer = ComputerPreviewMockImage.approveButtonPointer
+            let pointerSteps = [
+                ComputerViewerStep(callId: "c3", text: "点击按钮「通过审批」", status: .done, at: 300, pointer: pointer),
+                ComputerViewerStep(callId: "c2", text: "输入文本「已确认 PR 改动，可以合并」", status: .done, at: 200),
+                ComputerViewerStep(callId: "c1", text: "滚动页面至顶部检查项", status: .done, at: 100),
+            ]
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-pointer",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    app: "Safari",
+                    title: "Pull Request #418 · nexbot",
+                    linkPhase: .open,
+                    viewerStatus: .live,
+                    steps: pointerSteps,
+                    hasFrame: true,
+                    lastActivityAt: now,
+                    pointerMark: ComputerPointerMark(
+                        x: pointer.x,
+                        y: pointer.y,
+                        callId: "c3",
+                        receivedAt: now
+                    )
+                ),
+                ComputerPreviewMockImage.windowImage(),
+                false
+            )
         }
     }
 }
 
 /// Renders a 640×420 synthetic macOS window frame with `UIGraphicsImageRenderer` for DEBUG demos and snapshot tests.
 enum ComputerPreviewMockImage {
+    static let imageSize = CGSize(width: 640, height: 420)
+    /// Prominent action button in the main PR card, unobstructed in both portrait and landscape viewports.
+    static let approveButtonRect = CGRect(x: 516, y: 94, width: 88, height: 28)
+    static let approveButtonPointer = ComputerViewerPointer(
+        x: Double(approveButtonRect.midX / imageSize.width),
+        y: Double(approveButtonRect.midY / imageSize.height)
+    )
+
     static func windowImage() -> UIImage {
-        let size = CGSize(width: 640, height: 420)
+        let size = imageSize
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
         format.opaque = true
@@ -540,6 +586,23 @@ enum ComputerPreviewMockImage {
                 .foregroundColor: UIColor(red: 0.09, green: 0.55, blue: 0.24, alpha: 1),
             ]
             ("全部检查通过" as NSString).draw(at: CGPoint(x: 198, y: 102), withAttributes: badgeAttrs)
+
+            // Secondary action button in main PR card (target of the pointer demo preset)
+            UIColor(red: 0.09, green: 0.62, blue: 0.34, alpha: 1).setFill()
+            UIBezierPath(roundedRect: approveButtonRect, cornerRadius: 7).fill()
+            let approveAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: UIColor.white,
+            ]
+            let approveTitle = "通过审批" as NSString
+            let approveTitleSize = approveTitle.size(withAttributes: approveAttrs)
+            approveTitle.draw(
+                at: CGPoint(
+                    x: approveButtonRect.midX - approveTitleSize.width / 2,
+                    y: approveButtonRect.midY - approveTitleSize.height / 2
+                ),
+                withAttributes: approveAttrs
+            )
 
             // Code diff bars
             let lines: [(CGFloat, UIColor)] = [

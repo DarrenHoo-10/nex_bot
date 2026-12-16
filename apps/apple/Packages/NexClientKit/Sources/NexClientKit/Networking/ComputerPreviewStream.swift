@@ -9,10 +9,26 @@ public enum ComputerPreviewLinkPhase: Sendable, Equatable {
     case closed(code: Int)
 }
 
+/// Pointer marker recorded when a live `done` step carries valid normalized pointer coordinates.
+public struct ComputerPointerMark: Sendable, Equatable, Hashable {
+    public var x: Double
+    public var y: Double
+    public var callId: String
+    public var receivedAt: Double
+
+    public init(x: Double, y: Double, callId: String, receivedAt: Double) {
+        self.x = x
+        self.y = y
+        self.callId = callId
+        self.receivedAt = receivedAt
+    }
+}
+
 /// Pure, testable state reducer for the live computer-preview viewer.
 public struct ComputerPreviewState: Sendable, Equatable {
     public static let maxVisibleSteps = 3
     public static let stallThreshold: Double = 6.0
+    public static let pointerMarkDuration: Double = ComputerPreviewProtocol.pointerMarkDuration
 
     public var taskId: String
     public var deviceId: String?
@@ -33,6 +49,8 @@ public struct ComputerPreviewState: Sendable, Equatable {
     /// Last `capturedAt` reported by the device (ms or s as sent by Core).
     public var lastCapturedAt: Double?
     public var isStopping = false
+    /// Most recent click/pointer marker from a finished live step, timestamped in local seconds.
+    public var pointerMark: ComputerPointerMark?
 
     public init(
         taskId: String,
@@ -46,7 +64,8 @@ public struct ComputerPreviewState: Sendable, Equatable {
         steps: [ComputerViewerStep] = [],
         hasFrame: Bool = false,
         lastActivityAt: Double? = nil,
-        isStopping: Bool = false
+        isStopping: Bool = false,
+        pointerMark: ComputerPointerMark? = nil
     ) {
         self.taskId = taskId
         self.deviceId = deviceId
@@ -60,6 +79,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
         self.hasFrame = hasFrame
         self.lastActivityAt = lastActivityAt
         self.isStopping = isStopping
+        self.pointerMark = pointerMark
     }
 
     public var latestStep: ComputerViewerStep? { steps.first }
@@ -90,6 +110,12 @@ public struct ComputerPreviewState: Sendable, Equatable {
         return now - lastActivityAt >= Self.stallThreshold
     }
 
+    /// True while `pointerMark` is set and `now` lies within `[receivedAt, receivedAt + pointerMarkDuration)`.
+    public func isPointerMarkVisible(now: Double) -> Bool {
+        guard let mark = pointerMark else { return false }
+        return now >= mark.receivedAt && now < mark.receivedAt + Self.pointerMarkDuration
+    }
+
     public mutating func apply(linkPhase next: ComputerPreviewLinkPhase, now: Double) {
         if viewerStatus == .ended, next == .reconnecting { return }
         linkPhase = next
@@ -97,6 +123,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
             viewerStatus = .ended
             reason = ComputerViewerEndReason.sessionLost.rawValue
             isStopping = false
+            pointerMark = nil
         }
         if next == .open, viewerStatus == .live, lastActivityAt == nil {
             lastActivityAt = now
@@ -124,8 +151,22 @@ public struct ComputerPreviewState: Sendable, Equatable {
             if state.status == .ended {
                 isStopping = false
             }
+            switch state.status {
+            case .ended, .paused, .unsupported:
+                pointerMark = nil
+            case .live, .waiting:
+                break
+            }
         case .step(let step):
             upsertStep(step)
+            if step.status == .done, let pointer = step.pointer, pointer.isValid {
+                pointerMark = ComputerPointerMark(
+                    x: pointer.x,
+                    y: pointer.y,
+                    callId: step.callId,
+                    receivedAt: now
+                )
+            }
         case .tick(let capturedAt):
             lastActivityAt = now
             lastCapturedAt = capturedAt
