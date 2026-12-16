@@ -10,6 +10,13 @@ export interface ChapterInput {
   sources: LibrarySource[];
   paragraphs: Passage[];
   fingerprint: string;
+  documentId?: string;
+  pageSlug?: string;
+  pageOrder?: number;
+  isIndex?: boolean;
+  summary?: string;
+  version?: number;
+  rawContent?: string;
 }
 export interface BookInput {
   id: string;
@@ -18,6 +25,9 @@ export interface BookInput {
   boundary: string;
   cover: LibraryCover;
   chapters: ChapterInput[];
+  bookSlug?: string;
+  wikiBook?: boolean;
+  editable?: boolean;
 }
 
 export const anchor = (...parts: unknown[]) => hash(JSON.stringify(parts)).slice(0, 32);
@@ -158,17 +168,36 @@ function projectChapters(material: LibraryMaterial): ChapterInput[] {
 
 function chaptersFor(material: LibraryMaterial, title: string): ChapterInput[] {
   const { item } = material;
+  if (material.wiki) {
+    const id = anchor("wiki-page", material.wiki.bookId, material.wiki.documentId);
+    const ref = source(material, id, item.content, material.wiki.pageSlug);
+    return [{
+      ...chapter(material, item.title, id, [ref], documentBlocks(item.content, [ref.id])),
+      documentId: material.wiki.documentId,
+      pageSlug: material.wiki.pageSlug,
+      pageOrder: material.wiki.pageOrder,
+      isIndex: material.wiki.isIndex,
+      summary: material.wiki.summary,
+      version: material.version,
+      rawContent: item.content,
+    }];
+  }
   if (item.origin === "nexagent") {
     const grouped = projectChapters(material);
     if (grouped.length) return grouped;
   }
   if (item.kind === "document") {
     const occurrence = new Map<string, number>();
-    return documentSections(item).map(section => {
+    return documentSections(item).map((section, idx) => {
       const key = normalized(section.title), index = occurrence.get(key) ?? 0;
       occurrence.set(key, index + 1);
       const id = anchor(item.id, key, index), ref = source(material, id, section.text, id);
-      return chapter(material, section.title, id, [ref], documentBlocks(section.text, [ref.id]));
+      return {
+        ...chapter(material, section.title, id, [ref], documentBlocks(section.text, [ref.id])),
+        ...(material.documentId && idx === 0
+          ? { documentId: material.documentId, version: material.version, rawContent: item.content, summary: material.summary ?? "" }
+          : {}),
+      };
     });
   }
   const id = anchor("chapter", item.id);
@@ -204,8 +233,26 @@ export function arrangeLibrary(materials: LibraryMaterial[]) {
   // Recent updates reorder the index, not the manuscript or its footnotes.
   for (const m of materials.slice().sort((a, b) => a.createdAt - b.createdAt || a.item.id.localeCompare(b.item.id))) {
     const { item } = m;
-    if (item.kind === "document") {
+    if (m.wiki) {
+      const boundary = boundaryOf(m), id = m.wiki.bookId;
+      const book: BookInput = books.get(id) ?? {
+        id,
+        title: m.wiki.bookTitle,
+        boundary,
+        scope: item.scope,
+        cover: m.wiki.cover ?? coverFor(m.wiki.bookTitle, id),
+        chapters: [],
+        bookSlug: m.wiki.bookSlug,
+        wikiBook: true,
+        editable: true,
+      };
+      book.chapters.push(...chaptersFor(m, item.title));
+      books.set(id, book);
+    } else if (item.kind === "document") {
       place(m, item.id, projectTitle(m) || item.title, item.title);
+      const docBookId = anchor("book", boundaryOf(m), item.id);
+      const docBook = books.get(docBookId);
+      if (docBook && item.origin !== "nexagent") docBook.editable = true;
     } else if (m.profile) {
       place(m, "profile", item.title, "概况");
     } else if (item.kind === "topic") {
@@ -220,7 +267,13 @@ export function arrangeLibrary(materials: LibraryMaterial[]) {
       } else pending.add(item.id);
     } else pending.add(item.id);
   }
-  for (const book of books.values()) book.chapters.sort((a, b) => Number(!!b.material.profile) - Number(!!a.material.profile));
+  for (const book of books.values()) {
+    if (book.wikiBook) {
+      book.chapters.sort((a, b) => Number(!!b.isIndex) - Number(!!a.isIndex) || (a.pageOrder ?? 0) - (b.pageOrder ?? 0) || a.material.createdAt - b.material.createdAt);
+    } else {
+      book.chapters.sort((a, b) => Number(!!b.material.profile) - Number(!!a.material.profile));
+    }
+  }
   const ordered = [...books.values()].sort((a, b) => Number(b.title === "关于我") - Number(a.title === "关于我") || a.title.localeCompare(b.title, "zh-CN") || a.id.localeCompare(b.id));
   return { books: ordered, pending };
 }

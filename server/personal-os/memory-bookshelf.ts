@@ -1,6 +1,6 @@
 import type {
   LibraryBlock, LibraryBook, LibraryBookSummary, LibraryChapter, LibraryChapterSummary,
-  LibrarySearchHit, LibrarySource, MemoryLibrarySnapshot, MemoryShelf,
+  LibraryCover, LibrarySearchHit, LibrarySource, LibraryWikiLink, MemoryLibrarySnapshot, MemoryShelf,
 } from "../../shared/memory-library.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { libraryMaterials, libraryQuote, type LibraryMaterial } from "./memory-library.ts";
@@ -25,7 +25,13 @@ function identify(chapter: string, paragraphs: Passage[]): LibraryBlock[] {
   });
 }
 
-function renderChapter(store: CoreStore, input: ChapterInput, reading: Row | undefined, { initialized, composeEnabled }: ReturnType<typeof librarySettings>): LibraryChapter {
+function renderChapter(
+  store: CoreStore,
+  input: ChapterInput,
+  reading: Row | undefined,
+  { initialized, composeEnabled }: ReturnType<typeof librarySettings>,
+  linkLookup: Map<string, { bookId: string; bookSlug: string; chapterId: string; pageSlug: string; title: string }>,
+): LibraryChapter {
   const { id, title, material, sources } = input;
   const blocks = identify(id, composeEnabled ? libraryPassages(store, input) : input.paragraphs);
   // An editorial rewrite, a changed footnote or a different font must not light a new ribbon.
@@ -35,11 +41,69 @@ function renderChapter(store: CoreStore, input: ChapterInput, reading: Row | und
   const changed = unread ? blocks.filter(block => block.kind !== "heading" && !previous.has(block.id)) : [];
   if (unread && !changed.length && blocks.length) changed.push(blocks[0]);
   const contributors = [...new Set(sources.flatMap(s => s.contributor ? [s.contributor] : []))];
-  return { id, title, revision, updatedAt: material.item.updatedAt, contributors, saved: !!reading?.saved,
-    unread, blocks, changedBlockIds: changed.map(block => block.id) };
+
+  let outLinks: LibraryWikiLink[] | undefined;
+  let backLinks: LibraryWikiLink[] | undefined;
+  if (input.documentId && material.wiki) {
+    const outRows = store.all("SELECT to_document_id, link_text FROM kb_links WHERE from_document_id=?", input.documentId);
+    const resolvedOut = outRows.flatMap(r => {
+      const target = linkLookup.get(String(r.to_document_id));
+      return target ? [{ ...target, linkText: String(r.link_text || target.title) }] : [];
+    });
+    if (resolvedOut.length) outLinks = resolvedOut;
+    const backRows = store.all("SELECT from_document_id, link_text FROM kb_links WHERE to_document_id=?", input.documentId);
+    const resolvedBack = backRows.flatMap(r => {
+      const sourceMeta = linkLookup.get(String(r.from_document_id));
+      return sourceMeta ? [{ ...sourceMeta, linkText: String(r.link_text || sourceMeta.title) }] : [];
+    });
+    if (resolvedBack.length) backLinks = resolvedBack;
+  }
+
+  return {
+    id,
+    title,
+    revision,
+    updatedAt: material.item.updatedAt,
+    contributors,
+    saved: !!reading?.saved,
+    unread,
+    blocks,
+    changedBlockIds: changed.map(block => block.id),
+    ...(input.documentId ? { documentId: input.documentId } : {}),
+    ...(input.pageSlug ? { pageSlug: input.pageSlug } : {}),
+    ...(input.version !== undefined ? { version: input.version } : {}),
+    ...(input.summary ? { summary: input.summary } : {}),
+    ...(input.isIndex ? { isIndex: true } : {}),
+    ...(input.rawContent !== undefined ? { rawContent: input.rawContent } : {}),
+    ...(outLinks ? { outLinks } : {}),
+    ...(backLinks ? { backLinks } : {}),
+  };
 }
 
-function renderBook(store: CoreStore, input: BookInput, readings: Map<string, Row>, settings: ReturnType<typeof librarySettings>) {
+function buildLinkLookup(allBooks: BookInput[]) {
+  const map = new Map<string, { bookId: string; bookSlug: string; chapterId: string; pageSlug: string; title: string }>();
+  for (const book of allBooks) {
+    for (const ch of book.chapters) {
+      if (!ch.documentId) continue;
+      map.set(ch.documentId, {
+        bookId: book.id,
+        bookSlug: book.bookSlug ?? book.id,
+        chapterId: ch.id,
+        pageSlug: ch.pageSlug ?? ch.id,
+        title: ch.title,
+      });
+    }
+  }
+  return map;
+}
+
+function renderBook(
+  store: CoreStore,
+  input: BookInput,
+  readings: Map<string, Row>,
+  settings: ReturnType<typeof librarySettings>,
+  linkLookup: Map<string, { bookId: string; bookSlug: string; chapterId: string; pageSlug: string; title: string }>,
+) {
   const { id, title, cover, scope } = input;
   const sources = new Map<string, LibrarySource>();
   const docs = new Set<string>(), memories = new Set<string>();
@@ -50,7 +114,7 @@ function renderBook(store: CoreStore, input: BookInput, readings: Map<string, Ro
       if (c.material.item.kind === "document") docs.add(c.material.item.id); else memories.add(source.id);
     }
     const reading = readings.get(c.id);
-    const chapter = renderChapter(store, c, reading, settings);
+    const chapter = renderChapter(store, c, reading, settings, linkLookup);
     if (reading?.position_block && Number(reading.opened_at) > openedAt) {
       const block = chapter.blocks.find(b => b.id === reading.position_block);
       openedAt = Number(reading.opened_at);
@@ -60,18 +124,56 @@ function renderBook(store: CoreStore, input: BookInput, readings: Map<string, Ro
   });
   const revision = anchor(id, title, input.chapters.map(c => c.fingerprint), chapters.map(c => c.blocks.map(b => [b.id, b.sourceIds])), [...sources.values()]);
   const citations = new Set([...chapters.flatMap(ch => ch.blocks.flatMap(block => block.sourceIds)), ...sources.keys()]);
-  const book: LibraryBook = { id, title, cover, scope, revision, chapters, position,
-    updatedAt: chapters.reduce((last, ch) => Math.max(last, ch.updatedAt), 0), memoryCount: memories.size,
-    documentCount: docs.size, sourceIds: [...citations], related: [] };
+  const book: LibraryBook = {
+    id,
+    title,
+    cover,
+    scope,
+    revision,
+    chapters,
+    position,
+    updatedAt: chapters.reduce((last, ch) => Math.max(last, ch.updatedAt), 0),
+    memoryCount: memories.size,
+    documentCount: docs.size,
+    sourceIds: [...citations],
+    related: [],
+    ...(input.bookSlug ? { bookSlug: input.bookSlug } : {}),
+    ...(input.wikiBook ? { wikiBook: true } : {}),
+    ...(input.editable ? { editable: true } : {}),
+  };
   return { book, sources, input };
 }
 
 type Rendered = ReturnType<typeof renderBook>;
 function summary(book: LibraryBook): LibraryBookSummary {
-  const chapters: LibraryChapterSummary[] = book.chapters.map(({ id, title, updatedAt, revision, saved, unread, contributors }) =>
-    ({ id, title, updatedAt, revision, saved, unread, contributors }));
-  return { id: book.id, title: book.title, cover: book.cover, scope: book.scope, revision: book.revision,
-    updatedAt: book.updatedAt, position: book.position, chapters };
+  const chapters: LibraryChapterSummary[] = book.chapters.map(({ id, title, updatedAt, revision, saved, unread, contributors, documentId, pageSlug, version, summary: sum, isIndex }) =>
+    ({
+      id,
+      title,
+      updatedAt,
+      revision,
+      saved,
+      unread,
+      contributors,
+      ...(documentId ? { documentId } : {}),
+      ...(pageSlug ? { pageSlug } : {}),
+      ...(version !== undefined ? { version } : {}),
+      ...(sum ? { summary: sum } : {}),
+      ...(isIndex ? { isIndex: true } : {}),
+    }));
+  return {
+    id: book.id,
+    title: book.title,
+    cover: book.cover,
+    scope: book.scope,
+    revision: book.revision,
+    updatedAt: book.updatedAt,
+    position: book.position,
+    chapters,
+    ...(book.bookSlug ? { bookSlug: book.bookSlug } : {}),
+    ...(book.wikiBook ? { wikiBook: true } : {}),
+    ...(book.editable ? { editable: true } : {}),
+  };
 }
 
 function related(current: Rendered, all: BookInput[]) {
@@ -179,12 +281,90 @@ export class MemoryBookshelf {
     return data;
   }
 
+  async handleWrite(method: string, path: string, body: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+    if (method !== "POST") return undefined;
+    if (path === "create-book") {
+      const created = await this.memory.kb.createBook({
+        title: text(body.title, 200),
+        ...(typeof body.slug === "string" ? { slug: body.slug } : {}),
+        ...(typeof body.description === "string" ? { description: body.description } : {}),
+        ...(typeof body.cover === "string" ? { cover: body.cover as LibraryCover } : {}),
+        ...(typeof body.indexContent === "string" ? { indexContent: body.indexContent } : {}),
+        actor: "owner",
+      });
+      this.cached = undefined;
+      return { ok: true, bookId: created.book.id, slug: created.book.slug, warnings: created.warnings };
+    }
+    if (path === "create-page") {
+      const targetKind = body.targetKind === "book" || body.targetKind === "legacy_doc" ? body.targetKind : undefined;
+      const created = await this.memory.kb.createPage({
+        book: text(body.book, 200),
+        ...(targetKind ? { targetKind } : {}),
+        autoCreateBook: false,
+        title: text(body.title, 200),
+        content: text(body.content, 50_000),
+        ...(typeof body.slug === "string" ? { slug: body.slug } : {}),
+        ...(typeof body.summary === "string" ? { summary: body.summary } : {}),
+        ...(typeof body.isIndex === "boolean" ? { isIndex: body.isIndex } : {}),
+        ...(typeof body.order === "number" ? { order: body.order } : {}),
+        actor: "owner",
+      });
+      this.cached = undefined;
+      const shelfBook = this.inventory().books.find((b) => b.id === created.book.id);
+      const chapterId = shelfBook?.chapters.find((c) => c.documentId === created.page.id)?.id;
+      return {
+        ok: true,
+        bookId: created.book.id,
+        documentId: created.page.id,
+        ...(chapterId ? { chapterId } : {}),
+        pageSlug: created.page.slug,
+        version: created.page.version,
+        warnings: created.warnings,
+      };
+    }
+    if (path === "update-page") {
+      const targetKind = body.targetKind === "book" || body.targetKind === "legacy_doc" ? body.targetKind : undefined;
+      const updated = await this.memory.kb.updatePage({
+        book: text(body.book, 200),
+        ...(targetKind ? { targetKind } : {}),
+        ...(typeof body.page === "string" ? { page: body.page } : {}),
+        ...(typeof body.title === "string" ? { title: body.title } : {}),
+        ...(typeof body.content === "string" ? { content: body.content } : {}),
+        ...(typeof body.summary === "string" ? { summary: body.summary } : {}),
+        ...(typeof body.order === "number" ? { order: body.order } : {}),
+        ...(typeof body.expectedVersion === "number" ? { expectedVersion: body.expectedVersion } : {}),
+        actor: "owner",
+      });
+      this.cached = undefined;
+      return { ok: true, documentId: updated.page.id, version: updated.page.version, warnings: updated.warnings };
+    }
+    if (path === "delete") {
+      const targetKind = body.targetKind === "book" || body.targetKind === "legacy_doc" ? body.targetKind : undefined;
+      const deleted = this.memory.kb.deleteTarget(
+        text(body.book, 200),
+        typeof body.page === "string" ? body.page : undefined,
+        typeof body.expectedVersion === "number" ? body.expectedVersion : undefined,
+        "owner",
+        undefined,
+        targetKind,
+      );
+      this.cached = undefined;
+      return { ok: true, kind: deleted.kind, count: deleted.count, bookDeleted: deleted.bookDeleted };
+    }
+    return undefined;
+  }
+
   handle(method: string, path: string, params: URLSearchParams, body: Record<string, unknown>) {
     const { store, personal } = this.memory;
     if (method === "POST" && path === "options") {
       if (typeof body.composeEnabled !== "boolean") throw new IdentityError(400, "整理选项无效");
       this.composer.configure(body.composeEnabled);
       return { ok: true };
+    }
+    if (method === "GET" && path === "toc") {
+      const bookRef = params.get("book") ?? params.get("bookId") ?? "";
+      if (!bookRef.trim()) throw new IdentityError(400, "缺少知识库标识");
+      return this.memory.kb.toc(bookRef);
     }
     const read = path === "" || path === "shelf" || path === "book";
     if (!read && !["search", "sources", "reading-state"].includes(path)) throw new IdentityError(404, "知识库接口不存在");
@@ -197,11 +377,12 @@ export class MemoryBookshelf {
     }
     const settings = librarySettings(store);
     const readings = new Map(store.all("SELECT * FROM library_reading").map(row => [String(row.chapter_id), row]));
+    const linkLookup = buildLinkLookup(books);
     if (path === "book" || path === "sources" || (path === "reading-state" && body.initialize === undefined)) {
       const id = path === "book" ? params.get("bookId") : body.bookId;
       const input = books.find(b => b.id === id);
       if (!input) throw new IdentityError(404, "这本书已不在书架上");
-      const view = renderBook(store, input, readings, settings);
+      const view = renderBook(store, input, readings, settings, linkLookup);
       if (path === "book") return { ...view.book, related: related(view, books) };
       if (path === "reading-state") {
         store.transaction(() => recordReading(store, view.book, body));
@@ -210,7 +391,7 @@ export class MemoryBookshelf {
       if (body.revision !== view.book.revision) throw stale();
       return { sources: sourcesFor(this.memory, view) };
     }
-    const views = books.map(b => renderBook(store, b, readings, settings));
+    const views = books.map(b => renderBook(store, b, readings, settings, linkLookup));
     const loose = materials.filter(m => pending.has(m.item.id));
     if (path === "search") return search(text(body.query, 200), views, loose);
     const summaries = views.map(v => summary(v.book));

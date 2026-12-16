@@ -318,6 +318,7 @@ export class AssistantMemory {
     // Native group tasks cannot write personal knowledge. Their transcripts stay within the group.
     if (job.group_id || this.store.get("SELECT id FROM bots WHERE id=? AND status='deleted'",job.bot_id)) {
       this.store.run('UPDATE message_deletion_jobs SET completed_at=? WHERE id=?',now(),job.id);
+      vectorCache(this.store).invalidate();
       return;
     }
     // The turn can still produce a memory.write receipt after its chat bubble has disappeared.
@@ -339,6 +340,7 @@ export class AssistantMemory {
       if (!memory) {
         if (job.bot_id && await this.reviewDeletionSources?.(job, controller.signal)) return;
         this.store.run('UPDATE message_deletion_jobs SET completed_at=? WHERE id=?', now(), job.id);
+        vectorCache(this.store).invalidate();
         return;
       }
       if (!this.enabled(botId)) {
@@ -487,12 +489,14 @@ export class AssistantMemory {
   async embedPending(settings: Row, signal: AbortSignal) {
     const botId = String(settings.bot_id), embedding = this.retrieval.config.embedding();
     if (!embedding) return;
+    const startFingerprint = this.retrieval.config.embeddingFingerprint(embedding);
     const pending = this.retrieval.pending(botId, embedding, EMBED_BATCH * EMBED_BATCHES_PER_PASS);
     for (const request of embedRequests(pending)) {
       this.check(settings, signal);
+      if (this.retrieval.config.embeddingFingerprint() !== startFingerprint) break;
       if (this.retrieval.embeddedToday(botId) >= EMBED_DAILY_TOKENS) throw new Error(EMBED_BUDGET_EXHAUSTED);
       const controller = new AbortController();
-      const job = this.retrieval.embed(botId, embedding, request, AbortSignal.any([signal, controller.signal]));
+      const job = this.retrieval.embed(botId, embedding, request, AbortSignal.any([signal, controller.signal]), startFingerprint);
       this.requests.set(controller, { botId, job });
       try { await job; } finally { this.requests.delete(controller); }
       if (controller.signal.aborted) throw new Error('记忆请求已取消');

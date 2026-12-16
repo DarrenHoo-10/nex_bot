@@ -17,6 +17,7 @@ import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
 import { routineSchema } from "./routine-schema.ts";
 import { memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { memoryLibrarySchema } from "./memory-library-schema.ts";
+import { applyUnifiedMemorySchema, memoryVectorsV96Sql, unifiedMemorySchemaSql } from "./unified-memory-schema.ts";
 import { applyTreeSchema, treeMigrationSql } from "./topic-tree-schema.ts";
 import { accessMigrationSql, applyAccessSchema, applyResidentSchema, residentMigrationSql } from "./topic-access-schema.ts";
 import { clipTokens, tokens } from "./token-estimate.ts";
@@ -921,6 +922,18 @@ CREATE TABLE personal_connector_deliveries (
       this.run(backfill, connection, connection);
       this.insert("schema_migrations", { version: 95, checksum: hash(schema + backfill), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=96")) {
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          applyUnifiedMemorySchema(this.db);
+          if (this.get("PRAGMA foreign_key_check")) throw new Error("统一记忆与知识库迁移外键校验失败");
+          this.insert("schema_migrations", { version: 96, checksum: hash(unifiedMemorySchemaSql + memoryVectorsV96Sql), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }

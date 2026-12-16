@@ -112,7 +112,9 @@ private struct LibraryWorkspace: View {
                     MemoryBookshelf(model: model, shelf: shelf, visible: path.isEmpty, exit: exit, open: { path.append($0) })
                         .opacity(path.isEmpty ? 1 : 0).disabled(!path.isEmpty).accessibilityHidden(!path.isEmpty)
                     if let route = path.last {
-                        LibraryBookView(model: model, route: route, back: back, open: { path.append($0) })
+                        LibraryBookView(model: model, route: route, back: back, open: { path.append($0) }, replace: { next in
+                            if !path.isEmpty { path[path.count - 1] = next } else { path.append(next) }
+                        })
                             .id(route.id)
                     }
                 }
