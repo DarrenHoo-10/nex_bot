@@ -20,7 +20,7 @@ import type {
   CliSendVia,
   CliSessionRef,
   CliSessionWire,
-  SkillOption,
+  SkillCatalog,
 } from "../../../shared/cli-agents.ts";
 import { agyRecordItems } from "./agy-native.ts";
 import {
@@ -114,6 +114,11 @@ export interface HarnessSessionSource {
 export interface PageableChat {
   marker(id: string): Promise<string>;
   page(id: string, options?: { before?: string; limit?: number }): Promise<{ items: CliItem[]; more: boolean }>;
+  /** Optional subscription-scoped cursor/index for file-backed managed chats. */
+  openHistory?(id: string): {
+    page(options: { before?: string; limit: number }): Promise<{ items: CliItem[]; more: boolean }>;
+    close(): void;
+  };
   imageSource?(id: string, itemId: string, locator: string): Promise<TranscriptImage | undefined> | TranscriptImage | undefined;
 }
 
@@ -137,6 +142,18 @@ export interface HarnessDriver {
   start?(args: CliOpArgs["start"], cwd: string, budget: number): Promise<CliOpResult["start"]>;
   /** Custom session continue (returns null to fall through to default terminal resume). */
   continueSession?(args: CliOpArgs["continue"], row: CliSessionWire, budget: number): Promise<CliOpResult["continue"] | null>;
+  /** Interrupt and guide on the current transport. Return null only before
+   * any write to use the managed terminal. Never retry a missing receipt. */
+  regenerate?(request: {
+    ref: CliSessionRef;
+    row: CliSessionWire;
+    address: string | null;
+    prompt: Extract<CliItem, { kind: "user" }>;
+    guidance: string;
+    verifyOwner?(): Promise<void>;
+    current(): boolean;
+    interrupt(): Promise<void>;
+  }): Promise<CliOpResult["send"] | null>;
   /** Send to a session running outside nex_bot's managed terminals. */
   sendOutside?(args: CliOpArgs["send"], row: CliSessionWire, steer?: boolean): Promise<CliOpResult["send"] | null>;
   /** Engine-specific steering (before falling back to managed terminal send). */
@@ -146,7 +163,7 @@ export interface HarnessDriver {
   /** Custom model catalog provider (falls back to `cliModels(id, ...)`). */
   models?(): Promise<CliModelCatalog>;
   /** Skill catalog provider (returns null when unsupported). */
-  skills?(session: CliSessionWire | undefined, cwd: string): Promise<{ skills: SkillOption[] } | null>;
+  skills?(session: CliSessionWire | undefined, cwd: string): Promise<SkillCatalog | null>;
   /** Extra environment variables merged when spawning this harness in a terminal. */
   extraEnv?(): Promise<Record<string, string>>;
   /** Pending approval/question request routing owned by this driver. */

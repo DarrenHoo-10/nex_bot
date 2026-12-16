@@ -9,12 +9,14 @@ enum AgentWorkbenchTab: String, CaseIterable, Identifiable {
     case git = "信息"
     case notes = "笔记"
     case sideChats = "侧聊"
+    case execution = "执行详情"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .git: "arrow.triangle.branch"
         case .notes: "note.text"
         case .sideChats: "bubble.left.and.bubble.right"
+        case .execution: "clock.arrow.circlepath"
         }
     }
 }
@@ -32,13 +34,15 @@ struct AgentWorkbenchInspector: View {
     @Binding var tab: AgentWorkbenchTab
     @Binding var noteDraft: AgentNoteDraft?
     @Binding var notes: [CliNote]
+    var onNoteSaved: () -> Void = {}
+    var executionTarget: CliAgentsModel.ExecutionTarget? = nil
     var onOpenTerminal: (() -> Void)? = nil
     let onClose: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                ForEach(AgentWorkbenchTab.allCases) { item in
+                ForEach(AgentWorkbenchTab.allCases.filter { $0 != .execution || executionTarget != nil }) { item in
                     Button { tab = item } label: {
                         HStack(spacing: 4) {
                             Image(systemName: item.icon).font(.system(size: 11))
@@ -72,9 +76,14 @@ struct AgentWorkbenchInspector: View {
                 case .git:
                     AgentGitInfoPane(model: model, session: session, onOpenTerminal: onOpenTerminal)
                 case .notes:
-                    AgentNotesPane(model: model, session: session, draft: $noteDraft, notes: $notes)
+                    AgentNotesPane(model: model, session: session, draft: $noteDraft, notes: $notes, onSaved: onNoteSaved)
                 case .sideChats:
                     AgentSideChatsPane(model: model, session: session)
+                case .execution:
+                    if let executionTarget {
+                        AgentExecutionDetails(model: model, session: session, target: executionTarget)
+                            .id(executionTarget)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -99,8 +108,55 @@ private struct AgentGitInfoPane: View {
     @State private var filesExpanded = true
     @Environment(\.agentOpenFile) private var openFile
 
+    private struct ActivityScope: Equatable {
+        let key: CliSessionKey
+        let epoch: Int
+        let stream: Int
+    }
+    private struct ActivityQuery: Equatable {
+        let scope: ActivityScope
+        let turn: String?
+        let revision: String?
+        let state: CliSessionState
+    }
+    @State private var activityQuery: ActivityQuery?
+    @State private var activityTask: Task<Void, Never>?
+    @State private var remoteActivity = CliSessionActivity.empty
+
+    private var latestActivity: ActivityQuery? {
+        let t = model.transcript(session.key)
+        guard t.loaded, t.view == "conversation", session.online, session.state != .stopped else { return nil }
+        let last = t.items.last { $0.turnInfo != nil }
+        let scope = ActivityScope(key: session.key, epoch: t.epoch, stream: model.streamRevision)
+        return ActivityQuery(scope: scope, turn: last?.turnId, revision: last?.turnInfo?.revision, state: session.state)
+    }
+
     private var activity: CliSessionActivity {
-        CliSessionActivity.extract(items: model.transcript(session.key).items, state: session.state, online: session.online)
+        let t = model.transcript(session.key)
+        if t.view == nil { return CliSessionActivity.extract(items: t.items, state: session.state, online: session.online) }
+        guard let latest = latestActivity, latest.scope == activityQuery?.scope else { return .empty }
+        return remoteActivity
+    }
+
+    private func watchActivity(_ query: ActivityQuery?) {
+        let first = query?.scope != activityQuery?.scope
+        if first || query == nil {
+            activityTask?.cancel(); activityTask = nil
+            remoteActivity = .empty
+        }
+        activityQuery = query
+        guard query != nil, activityTask == nil else { return }
+        // Don't restart the throttle for each tool. Sample the latest revision once the
+        // interval has elapsed and allow at most one additional read after an in-flight one.
+        activityTask = Task { @MainActor in
+            if !first { try? await Task.sleep(for: .milliseconds(800)) }
+            guard !Task.isCancelled, let request = activityQuery else { return }
+            let value = await model.sessionActivity(request.scope.key, epoch: request.scope.epoch)
+            guard !Task.isCancelled, request.scope == activityQuery?.scope else { return }
+            if let value { remoteActivity = value }
+            activityTask = nil
+            if request != activityQuery { watchActivity(activityQuery) }
+        }
     }
 
     private var device: CliDevice? {
@@ -284,19 +340,22 @@ private struct AgentGitInfoPane: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.nexAgentBorder))
                 }
 
-                if !activity.todos.isEmpty {
-                    activityCard(title: "待办", symbol: "checklist", entries: activity.todos)
+                let visibleActivity = activity
+                if !visibleActivity.todos.isEmpty {
+                    activityCard(title: "待办", symbol: "checklist", entries: visibleActivity.todos)
                 }
-                if !activity.agents.isEmpty {
-                    activityCard(title: "子代理", symbol: "person.2", entries: activity.agents)
+                if !visibleActivity.agents.isEmpty {
+                    activityCard(title: "子代理", symbol: "person.2", entries: visibleActivity.agents)
                 }
-                if !activity.jobs.isEmpty {
-                    activityCard(title: "后台任务", symbol: "bolt.horizontal", entries: activity.jobs)
+                if !visibleActivity.jobs.isEmpty {
+                    activityCard(title: "后台任务", symbol: "bolt.horizontal", entries: visibleActivity.jobs)
                 }
             }
             .padding(12)
         }
         .task(id: session.key) { await load() }
+        .onChange(of: latestActivity, initial: true) { _, query in watchActivity(query) }
+        .onDisappear { watchActivity(nil) }
         .task(id: SummaryQuery(key:session.key, revision:model.summarySettingsRevision)) {
             var enabled = false
             while !Task.isCancelled {
@@ -381,6 +440,7 @@ private struct AgentNotesPane: View {
     let session: CliSession
     @Binding var draft: AgentNoteDraft?
     @Binding var notes: [CliNote]
+    let onSaved: () -> Void
 
     @State private var loading = false
     @State private var error = ""
@@ -451,6 +511,7 @@ private struct AgentNotesPane: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .lineLimit(2...5)
+                    .onSubmit { if canSaveNew { Task { await saveNew() } } }
                     .padding(8)
                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.nexAgentBorder))
@@ -556,7 +617,7 @@ private struct AgentNotesPane: View {
         let quote = rawQuote.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let msgId = effectiveMessageId
-        guard !quote.isEmpty, !body.isEmpty, !msgId.isEmpty else { return }
+        guard !saving, !quote.isEmpty, !body.isEmpty, !msgId.isEmpty else { return }
         saving = true; error = ""
         let noteId: String
         if let existing = pendingNote, existing.messageId == msgId, existing.quote == quote, existing.body == body {
@@ -572,8 +633,10 @@ private struct AgentNotesPane: View {
             if let idx = notes.firstIndex(where: { $0.id == saved.id }) { notes[idx] = saved } else { notes.append(saved) }
             pendingNote = nil
             if saved.quote == quote && saved.body == body {
+                let unchanged = newBody == rawBody && newQuote == rawQuote
                 if newBody == rawBody { newBody = "" }
                 if newQuote == rawQuote { newQuote = ""; newMessageId = "" }
+                if unchanged { onSaved() }
             }
         } catch {
             self.error = CliErrorText.text(for: error, fallback: "笔记保存失败")
@@ -692,6 +755,7 @@ private struct AgentSideChatsPane: View {
                     model: model,
                     side: side,
                     draft: draftBinding,
+                    error: $error,
                     sending: sendingKey == side.key,
                     onSend: { Task { await sendSide(side) } }
                 )
@@ -761,6 +825,15 @@ private struct AgentSideChatsPane: View {
         let raw = drafts[targetKey] ?? ""
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, sendingKey == nil else { return }
+        sendingKey = targetKey; error = ""
+        defer { sendingKey = nil }
+        if let instructions = CliCompact.instructions(in: text, engine: side.engine) {
+            do {
+                try await model.compact(side, instructions: instructions)
+                if drafts[targetKey] == raw { drafts[targetKey] = "" }
+            } catch { self.error = CliErrorText.text(for: error, fallback: "没能压缩上下文") }
+            return
+        }
         let ids: (text: String, clientMessageId: String, requestId: String)
         if let existing = pendingSendIds[targetKey], existing.text == text {
             ids = existing
@@ -769,8 +842,6 @@ private struct AgentSideChatsPane: View {
             pendingSendIds[targetKey] = ids
         }
         let wasStopped = side.state == .stopped
-        sendingKey = targetKey; error = ""
-        defer { sendingKey = nil }
         do {
             // Auto-continue a stopped side chat while keeping the side-chat pane open and pinned to the promoted key.
             if wasStopped {
@@ -788,7 +859,7 @@ private struct AgentSideChatsPane: View {
                 }
             }
             let result = try await model.sendIdempotent(targetKey, text: text, clientMessageId: ids.clientMessageId, requestId: ids.requestId)
-            if result.dispatched {
+            if result.dispatched || result.enqueued {
                 pendingSendIds[targetKey] = nil
                 if drafts[targetKey] == raw { drafts[targetKey] = "" }
                 selectedSideKey = targetKey
@@ -810,6 +881,7 @@ private struct AgentSideChatBody: View {
     let model: CliAgentsModel
     let side: CliSession
     @Binding var draft: String
+    @Binding var error: String
     let sending: Bool
     let onSend: () -> Void
     @State private var following = true
@@ -877,25 +949,45 @@ private struct AgentSideChatBody: View {
     }
 
     var body: some View {
-        let all = model.transcript(side.key).items
-        let activeStart = isActiveTurn ? Self.activeTurnStartIndex(in: all) : all.count
-        let completedItems = activeStart > 0 ? Array(all[..<activeStart]) : []
-        let activeTurnItems: ArraySlice<CliItem> = isActiveTurn && activeStart < all.count ? all[activeStart...] : []
-        let completedRows = CliTranscript.rows(completedItems, active: false)
-        let activeUsers = activeTurnItems.filter { $0.kind == .user }
-        let liveItem = isActiveTurn ? Self.latestStreamingItem(in: activeTurnItems) : nil
-        let completedBlocks = CliTranscript.group(completedItems)
-        let pages = AgentFileTools.pagesByReply(completedBlocks, tails: CliTranscript.replyTails(completedBlocks))
-        let cards = model.shownCards(side.key)
-        let hasVisibleHistory = completedRows.contains { row in
-            switch row {
-            case .block(.user), .block(.assistant): return true
-            case .block(.notice(_, _, let text)): return !text.isEmpty
-            case .progress, .block(.activity): return false
-            }
+        let issue = CliCompact.instructions(in: draft, engine: side.engine).flatMap { model.compactBlocker(side, instructions: $0) }
+        let canSend = !sending && issue == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let transcript = model.transcript(side.key)
+        let all = transcript.items
+        let turns = CliTranscript.conversation(all, active: isActiveTurn)
+        let activeTurn = isActiveTurn && turns.last?.showsProgress == true ? turns.last : nil
+        let completedTurns = activeTurn != nil ? Array(turns.dropLast()) : turns
+        let completedItems = completedTurns.flatMap(\.items).filter {
+            $0.kind == .user || $0.kind == .assistant || ($0.kind == .notice && !$0.text.isEmpty)
         }
-        let isEmpty = !hasVisibleHistory && activeUsers.isEmpty && liveItem == nil && !isActiveTurn
-        let scrollToken = "\(all.count)|\(all.last?.id ?? "")|\(all.last?.text.count ?? 0)|\(isActiveTurn)"
+        let activeUsers = activeTurn?.items.filter { $0.kind == .user } ?? []
+        let liveItem: CliItem? = {
+            guard isActiveTurn else { return nil }
+            if let activeTurn {
+                if let reply = activeTurn.items.last(where: { $0.kind == .assistant && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                    return reply
+                }
+                if let details = activeTurn.localDetails, let item = Self.latestStreamingItem(in: details[...]) {
+                    return item
+                }
+                if let preview = activeTurn.preview {
+                    return CliItem(id: "preview:" + activeTurn.id, ts: activeTurn.info.startedAt, kind: .assistant, text: preview, turnId: activeTurn.id)
+                }
+                return nil
+            }
+            let activeStart = Self.activeTurnStartIndex(in: all)
+            return activeStart < all.count ? Self.latestStreamingItem(in: all[activeStart...]) : nil
+        }()
+        let liveActivityLabel: String? = {
+            guard let activity = activeTurn?.info.activity, !activity.isEmpty else { return nil }
+            return activity
+        }()
+        let pages = Dictionary(uniqueKeysWithValues: completedTurns.compactMap { turn -> (String, [String])? in
+            guard transcript.loaded, let reply = turn.items.last(where: { $0.kind == .assistant }) else { return nil }
+            return (reply.id, AgentFileTools.pages(for: turn))
+        })
+        let cards = model.shownCards(side.key)
+        let isEmpty = completedItems.isEmpty && activeUsers.isEmpty && liveItem == nil && !isActiveTurn
+        let scrollToken = "\(all.count)|\(all.last?.id ?? "")|\(all.last?.text.count ?? 0)|\(activeTurn?.info.revision ?? "")|\(isActiveTurn)"
 
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
@@ -905,43 +997,25 @@ private struct AgentSideChatBody: View {
                             Text("侧聊已就绪，在这里提问不会干扰主会话。")
                                 .font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 12)
                         } else {
-                            ForEach(Array(completedRows.enumerated()), id: \.element.id) { index, row in
-                                switch row {
-                                case .block(.user(let item)):
-                                    sideUserBubble(item.text)
-                                case .block(.assistant(let item)):
-                                    sideAssistantCard(item: item, pages: pages[item.id], pending: false)
-                                case .block(.notice(_, let level, let text)) where !text.isEmpty:
-                                    Text(text)
+                            ForEach(completedItems) { item in
+                                if item.kind == .notice {
+                                    Text(item.text)
                                         .font(.caption)
-                                        .foregroundStyle(level == .error ? Theme.danger : Theme.nexAgentMuted)
+                                        .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentMuted)
                                         .frame(maxWidth: .infinity, alignment: .center)
-                                case .progress(_, let blocks, let durationMs, _):
-                                    // Show standalone progress only when the turn ended without a final assistant reply.
-                                    let followedByAssistant: Bool = {
-                                        guard index + 1 < completedRows.count else { return false }
-                                        if case .block(.assistant) = completedRows[index + 1] { return true }
-                                        return false
-                                    }()
-                                    if !followedByAssistant, let fallback = blocks.last(where: {
-                                        if case .assistant = $0 { return true }
-                                        return false
-                                    }), case .assistant(let item) = fallback {
-                                        MoreContent(durationMs: durationMs) {
-                                            sideAssistantCard(item: item, pages: nil, pending: false)
-                                        }
-                                    }
-                                default:
-                                    EmptyView()
+                                } else if item.kind == .user {
+                                    sideUserBubble(item)
+                                } else {
+                                    sideAssistantCard(item: item, pages: pages[item.id], pending: false)
                                 }
                             }
 
                             ForEach(activeUsers) { item in
-                                sideUserBubble(item.text)
+                                sideUserBubble(item)
                             }
 
                             if isActiveTurn {
-                                liveStreamingView(liveItem)
+                                liveStreamingView(liveItem, activityLabel: liveActivityLabel)
                             }
                         }
                         Color.clear.frame(height: 1).id("side-bottom")
@@ -979,6 +1053,10 @@ private struct AgentSideChatBody: View {
             }
 
             Divider().overlay(Theme.nexAgentBorder)
+            if let entry = model.queues[side.key]?.compactEntry {
+                AgentCompactStatus(model: model, session: side, entry: entry, error: $error).disabled(sending)
+            }
+            if let issue, !sending, !model.hasCompact(side.key) { Text(issue).font(.caption).foregroundStyle(Theme.danger) }
             HStack(spacing: 6) {
                 TextField(side.state == .stopped ? "输入消息以继续侧聊…" : "在侧聊中提问…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -987,14 +1065,14 @@ private struct AgentSideChatBody: View {
                     .padding(8)
                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9))
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.nexAgentBorder))
-                    .onSubmit { if !sending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { onSend() } }
+                    .onSubmit { if canSend { onSend() } }
                 Button(action: onSend) {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 22))
-                        .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending ? Theme.offline : Theme.nexAgentSolid)
+                        .foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
                 }
                 .buttonStyle(.plain)
-                .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSend)
             }
             .padding(10)
             .background(Theme.nexAgentSurface)
@@ -1004,10 +1082,10 @@ private struct AgentSideChatBody: View {
         .onDisappear { model.closeSession(side.key) }
     }
 
-    private func sideUserBubble(_ text: String) -> some View {
+    private func sideUserBubble(_ item: CliItem) -> some View {
         HStack {
             Spacer(minLength: 28)
-            Text(text)
+            Text(ChatLinks.sentFileText(item.text, enabled: !item.queued))
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
@@ -1035,7 +1113,7 @@ private struct AgentSideChatBody: View {
     }
 
     @ViewBuilder
-    private func liveStreamingView(_ item: CliItem?) -> some View {
+    private func liveStreamingView(_ item: CliItem?, activityLabel: String? = nil) -> some View {
         if let item {
             switch item.kind {
             case .assistant:
@@ -1083,7 +1161,7 @@ private struct AgentSideChatBody: View {
         } else {
             HStack(spacing: 7) {
                 ProgressView().controlSize(.mini)
-                Text(side.state == .waiting ? "等待处理…" : "执行中…")
+                Text(activityLabel ?? (side.state == .waiting ? "等待处理…" : "执行中…"))
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.nexAgentMuted)
             }

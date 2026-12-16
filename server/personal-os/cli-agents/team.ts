@@ -897,6 +897,17 @@ export class CliAgentTeamScheduler {
       "## 待办（`nex todo`）",
       "- 查看用户 NexBot 待办列表（默认返回未完成待办）：`nex todo list [关键词] [--status open|all|todo|running|review|done] [--owner me|<助手>] [--date YYYY-MM-DD|today|overdue|undated] [--limit N] [--json]`（MCP 工具：`nex_todo_list`）。",
       "- 查看单条待办完整详情、步骤、执行结果与操作记录：`nex todo show <id> [--json]`（MCP 工具：`nex_todo_show`）。",
+      "",
+      "## 记忆（`nex memory`）",
+      "- 混合召回（BM25 + 本地向量 + 重排）：`nex memory recall <查询词> [--project <仓库|auto|all>] [--include-kb] [--limit N]`（MCP：`nex_memory_recall`）。",
+      "- 写入与更新（默认放行，自动去重并入队向量化）：`nex memory create --text <内容> [--kind fact|decision|rule|lesson] [--project <仓库|auto|workspace>]`、`nex memory update <id> --text <新内容> [--supersede]`（MCP：`nex_memory_create` / `nex_memory_update`）。",
+      "- 列表、详情与向量健康度：`nex memory list` / `nex memory show <id>` / `nex memory status` / `nex memory embed`。",
+      "- 删除记忆：`nex memory delete <id> [--version <v>]`（**会向用户弹 NexBot 审批卡**，批准后才软删除）。",
+      "",
+      "## 知识库（`nex kb` · LLM Wiki 多页互链）",
+      "- 渐进阅读：先 `nex kb list` 找书，再 `nex kb toc <书名>` 查索引页与各专题页目录，最后按需 `nex kb read <书名> [页标识]` 或 `nex kb search <查询词>`。",
+      "- 写入与整理（默认放行）：`nex kb create-book --title <书名>`、`nex kb create --book <书名> --title <页标题> --file <md>`、`nex kb update <书名> <页标识> --file <md>`。大块知识请按 LLM Wiki 思路拆成多篇 2,000–6,000 字专题页，并用 `[[页标识]]` 互相索引，用 `nex kb links <书名>` 检查死链与孤立页。",
+      "- 删除知识库或页面：`nex kb delete <书名> [页标识]`（**会向用户弹 NexBot 审批卡**）。",
     ].join("\n");
     return { ok: true, text, data: { dispatchMode: current.dispatchMode, maxWorkers: current.maxWorkers } };
   }

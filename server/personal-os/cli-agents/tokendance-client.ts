@@ -224,7 +224,8 @@ export class TokenDanceClient {
     if (!this.config) {
       throw new Error("TokenDance 统计服务未配置");
     }
-    const cacheKey = `${identity.nexUserId}:${requestUri}`;
+    // Relative URLs such as ?range=today stay identical across Shanghai midnight.
+    const cacheKey = `${identity.nexUserId}:${beijingDateRangeDays(1).to}:${requestUri}`;
     if (useCache && method === "GET") {
       const hit = this.cache.get(cacheKey);
       if (hit && hit.expiresAt > Date.now()) {
@@ -421,6 +422,7 @@ export class TokenDanceClient {
         ranking: normalizeRanking(summaryRes.ranking),
         sync: normalizeSync(summaryRes.sync, summaryRes.dataWatermarkAt),
         trendGranularity: trendsRes?.granularity,
+        trendUnavailable: !trendsRes,
         trendPoints: (trendsRes?.points ?? []).map(normalizeTrendPoint),
         agents: (agentsRes?.items ?? []).map(normalizeBreakdownItem),
         models: (modelsRes?.items ?? []).map(normalizeBreakdownItem),

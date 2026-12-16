@@ -31,6 +31,7 @@ data class IdentityInfo(
     val loginMethods: List<String> = emptyList(),
 )
 
+/** `POST /api/auth/start` for a password (`password`) or a texted code (`sms_otp`). */
 @Serializable
 data class LoginTransaction(
     val transactionId: String = "",
@@ -38,7 +39,34 @@ data class LoginTransaction(
     val stepId: String = "",
     val challenge: String = "password",
     val expiresAt: Long = 0,
+    /** `sms_otp` only: seconds until another code may be requested (a new start). */
+    val resendAfterSeconds: Int = 0,
 )
+
+/**
+ * `POST /api/auth/start` for a browser login. The page at [authorizeUrl] never
+ * carries a credential back; the session is fetched with `POST /api/auth/poll`.
+ */
+@Serializable
+data class BrowserLoginTransaction(
+    val transactionId: String = "",
+    val bindingToken: String = "",
+    val authorizeUrl: String = "",
+    val expiresAt: Long = 0,
+    val pollIntervalSeconds: Int = 2,
+)
+
+/** A verified login either opens a session or needs an explicit account decision. */
+sealed interface LoginResult
+
+@Serializable
+class AccountChoice(
+    val provider: String,
+    val transactionId: String,
+    val bindingToken: String,
+    val stepId: String,
+    val expiresAt: Long,
+) : LoginResult
 
 @Serializable
 data class SessionInfo(
@@ -48,7 +76,7 @@ data class SessionInfo(
     val expiresAt: Long = 0,
     val protocol: String = "native-v1",
     val version: Int = 1,
-)
+) : LoginResult
 
 @Serializable
 data class ResumedSession(

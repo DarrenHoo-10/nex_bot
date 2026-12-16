@@ -3,7 +3,7 @@ import { mkdir, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-  CLI_LIMITS, CLI_MODEL_LIMITS, CLI_EFFORTS, SUMMARY_MAX,
+  CLI_LIMITS, CLI_MODEL_LIMITS, CLI_EFFORTS, SUMMARY_MAX, SKILL_LIMIT, skillCommandName, type SkillOption,
   cliRef, isCliEffort, parseDeviceCliMessage, truncateUtf8,
   type CliErrorCode, type CliItem, type CliLaunchOptions, type CliModelCatalog,
   type CliOpArgs, type CliRequestResolvedBy, type CliRequestWire, type CliTeamDeviceConfig, type CliTeamStartMeta, type CliTurnReason, type DeviceCliMessage,
@@ -21,9 +21,10 @@ import {
   agyArray, agyDesktopWriters, agyJson, agyLastStep, agyModelId, agyProxyEnvironment, agyRecord, agyString, agyTranscript, agyWriters, deleteAgyConversation, isAgyId, scanAgyHistory, setAgyArchived,
   type AgyNativeSession, type AgyRecord, type AgyWriters,
 } from "./agy-native.ts";
+import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
 import { appendItemText, buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, updateToolItem, type LocalSession } from "./items.ts";
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
-import { allocateOverlaySeq, reconcileOverlayTurns } from "./session-ledger.ts";
+import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
 
 const IDLE_MS = 5 * 60_000;
 /** Collaboration workers wait for the lead's next message (review fixes, rechecks); a cold resume costs a backend boot. */
@@ -33,7 +34,7 @@ export const AGY_WORKER_IDLE_MS = 60 * 60_000;
 export const AGY_SESSION_OPEN_MS = 120_000;
 const REQUEST_MS = 5 * 60_000;
 const CANCEL_GRACE_MS = 6000;
-const MAX_TAIL = 160;
+// Keep an unsaved turn intact for cursor paging; release it on native settlement.
 const MAX_RECENT_TURNS = 8;
 const MODEL_TTL = 60_000;
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
@@ -71,6 +72,7 @@ interface Session {
   title: string;
   model?: string;
   acp?: AgyAcp;
+  commands?: SkillOption[];
   closing?: Promise<void>;
   idle?: NodeJS.Timeout;
   active?: Turn;
@@ -88,6 +90,7 @@ interface Turn {
   waiting: number;
   stopping: boolean;
   cancelTimer?: NodeJS.Timeout;
+  cancelled?: boolean;
   completed: boolean;
   error?: string;
   version: number;
@@ -303,6 +306,8 @@ export class AgyRuntime {
 
   hasManagedSession(id: string): boolean { return this.sessions.has(id); }
 
+  commands(id: string): SkillOption[] { return this.sessions.get(id)?.commands ?? []; }
+
   relink(): void {
     for (const { wire } of this.requests.values()) this.options.emit({ type: "cli.request", ...wire });
   }
@@ -457,10 +462,16 @@ export class AgyRuntime {
       this.options.teamEnv ? this.options.teamEnv(pendingId).catch(() => ({})) : Promise.resolve({}),
     ]);
     if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
+    // The first command notification may share a read with the session/new reply.
+    let initialCommands: AgyRecord | undefined;
     let acp: AgyAcp;
     try {
       acp = new AgyAcp(executable, session.cwd, { ...this.options.env, ...proxy, ...teamEnv },
-        (method, params, request) => this.onRpc(session, acp, method, params, request),
+        (method, params, request) => {
+          if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
+            initialCommands = params;
+          } else this.onRpc(session, acp, method, params, request);
+        },
         () => this.disconnected(session, acp), this.profileArgs(session.dir));
     } catch (error) {
       throw operationError(error);
@@ -485,6 +496,8 @@ export class AgyRuntime {
       if (!resume) {
         if (!isAgyId(response.sessionId)) throw new AgyError("invalid", "Antigravity CLI 返回了无效会话");
         session.id = response.sessionId;
+        if (initialCommands) this.onRpc(session, acp, "session/update", initialCommands, undefined);
+        initialCommands = undefined;
         if (pendingId !== session.id) this.options.onTeamBound?.(pendingId, session.id);
       }
       await this.configure(session, acp, session.settings, response, !resume);
@@ -528,6 +541,7 @@ export class AgyRuntime {
   private disconnected(session: Session, acp: AgyAcp): void {
     if (session.acp !== acp) return;
     session.acp = undefined;
+    session.commands = undefined;
     clearTimeout(session.idle);
     for (const request of this.requests.values()) if (request.session === session) this.finishRequest(request, "gone");
     if (session.active) {
@@ -571,18 +585,27 @@ export class AgyRuntime {
     session.idle.unref();
   }
 
-  async send(id: string, text: string, steer = false): Promise<{ turn: number; started: boolean }> {
+  async send(id: string, text: string, steer = false, replacement?: ReplacementControl): Promise<{ turn: number; started: boolean }> {
     const session = this.sessions.get(id);
     if (!session) throw new AgyError("stopped", "请先继续此 Antigravity CLI 会话");
     let turn = session.active;
     if (steer && (!turn || turn.stopping)) throw new AgyError("turn_changed", "目标轮次已经结束");
-    if (!steer && turn) throw new AgyError("busy", "当前轮次还在运行");
+    if (replacement && (steer || !turn || turn.stopping || !session.acp)) throw new AgyError("turn_changed", "目标轮次已经结束");
+    if (!steer && !replacement && turn) throw new AgyError("busy", "当前轮次还在运行");
     const acp = await this.connect(session, true);
     const content = await promptContent(text, this.options.origin(), agyRecord(acp.capabilities.promptCapabilities).image === true);
     if (steer && session.active !== turn) throw new AgyError("turn_changed", "目标轮次已经结束");
+    const bound = () => this.sessions.get(id) === session && session.acp === acp && replacement?.current();
+    if (replacement) {
+      if (!bound() || !turn || session.active !== turn || turn.stopping) throw new AgyError("turn_changed", "目标轮次已经结束");
+      await replacement.interrupt();
+      if (!bound() || !turn.cancelled || turn.error || session.active) throw new AgyError("turn_changed", "目标轮次已经结束");
+      turn = undefined;
+    }
     clearTimeout(session.idle);
     if (!turn) {
       const baseUnit = (await agyLastStep(session.dir, id)) ?? -1;
+      if (replacement && !bound()) throw new AgyError("turn_changed", "目标轮次已经结束");
       if (session.active) throw new AgyError("busy", "当前轮次还在运行");
       turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), waiting: 0, stopping: false, completed: false, version: 0, items: [], calls: new Map() };
       session.active = turn;
@@ -593,7 +616,7 @@ export class AgyRuntime {
     const active = turn;
     const turnNumber = session.count;
     const ts = Date.now();
-    session.title ||= clipUnits(content.text.trim().split("\n", 1)[0], CLI_LIMITS.title);
+    session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0], CLI_LIMITS.title);
     session.at = ts;
     active.lastText = undefined;
     active.items.push({ ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) });
@@ -641,7 +664,10 @@ export class AgyRuntime {
     if (session.active !== turn) return;
     turn.waiting--;
     if (error) turn.error = safeError(error);
-    if (response.stopReason === "cancelled") turn.stopping = true;
+    if (response.stopReason === "cancelled") {
+      turn.stopping = true;
+      turn.cancelled = true;
+    }
     if (turn.waiting <= 0) this.endTurn(session, turn);
   }
 
@@ -666,7 +692,7 @@ export class AgyRuntime {
   }
 
   private onRpc(session: Session, acp: AgyAcp, method: string, params: AgyRecord, rpcId: string | number | undefined): void {
-    if (params.sessionId !== session.id || !session.id || this.disposed) {
+    if (session.acp !== acp || params.sessionId !== session.id || !session.id || this.disposed) {
       if (rpcId !== undefined) void acp.refuse(rpcId, -32602).catch(() => {});
       return;
     }
@@ -683,6 +709,18 @@ export class AgyRuntime {
   }
 
   private update(session: Session, update: AgyRecord): void {
+    if (update.sessionUpdate === "available_commands_update") {
+      const commands = new Map<string, SkillOption>();
+      for (const entry of agyArray(update.availableCommands)) {
+        const row = agyRecord(entry);
+        const name = agyString(row.name).replace(/^\//, "");
+        if (name.length > 128 || !skillCommandName.test(name) || commands.has(name)) continue;
+        commands.set(name, { name, description: clipUnits(agyString(row.description), 300) });
+        if (commands.size === SKILL_LIMIT) break;
+      }
+      session.commands = [...commands.values()];
+      return;
+    }
     if (update.sessionUpdate === "config_option_update" || update.sessionUpdate === "session_info_update") {
       session.model = nativeModel(update) ?? session.model;
       session.title = clipUnits(agyString(update.title), CLI_LIMITS.title) || session.title;
@@ -727,10 +765,6 @@ export class AgyRuntime {
         rawOutput: update.rawOutput,
       });
     } else return;
-    if (turn.items.length > MAX_TAIL) {
-      const removed = turn.items.splice(1, 1)[0];
-      for (const [id, item] of turn.calls) if (item === removed) turn.calls.delete(id);
-    }
     turn.version++;
   }
 
@@ -838,33 +872,38 @@ export class AgyRuntime {
     return `${file}:${info?.size ?? 0}:${info?.mtimeMs ?? 0}:${tail.map((turn) => `${turn.startedAt}:${turn.version}`).join(",")}`;
   }
 
+  /** Keep the line and native-id index only for the lifetime of the watch/read.
+   * An ACP text delta must not rescan the entire exported history. */
+  openHistory(id: string) {
+    let current: { path: string; ino: number; size: number; mtimeMs: number; reader: TranscriptReader } | undefined;
+    let closed = false;
+    return {
+      close: () => { closed = true; current?.reader.close(); current = undefined; },
+      page: async (options: { before?: string; limit: number }): Promise<ReaderPage> => {
+        const file = await agyTranscript(this.sessionDir(id), id);
+        const info = file ? await stat(file).catch(() => undefined) : undefined;
+        if (closed) return { items: [], more: false };
+        if (current && (!info || file !== current.path || info.ino !== current.ino || info.size < current.size ||
+          (info.size === current.size && info.mtimeMs !== current.mtimeMs))) {
+          current.reader.close();
+          current = undefined;
+        }
+        if (info) {
+          const reader = current?.reader ?? new TranscriptReader({ path: file, engine: "agy", watch: false });
+          current = { path: file, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, reader };
+        }
+        const reader = current?.reader;
+        return overlayPage(
+          async query => await reader?.page(query) ?? { items: [], more: false },
+          async () => await agyLastStep(this.sessionDir(id), id) ?? -1,
+          this.sessions.get(id), options,
+        );
+      },
+    };
+  }
+
   async page(id: string, options: { before?: string; limit?: number } = {}, limit = options.limit ?? 40): Promise<ReaderPage> {
-    const file = await agyTranscript(this.sessionDir(id), id);
-    const reader = file ? new TranscriptReader({ path: file, engine: "agy", watch: false }) : null;
-    try {
-      const session = this.sessions.get(id);
-      const tails = session?.tails;
-      if (!tails?.length) return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
-      if (options.before !== undefined && !tails.some((turn) => turn.items.some((item) => item.id === options.before))) {
-        return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
-      }
-      const page = await reader?.page({ limit }) ?? { items: [], more: false };
-      const lastStep = (await agyLastStep(this.sessionDir(id), id)) ?? -1;
-      const { items, settled } = reconcileOverlayTurns(page.items, tails, {
-        persistedWatermark: lastStep,
-        hasOlderPersisted: page.more,
-      });
-      if (session && settled.size) session.tails = session.tails.filter((turn) => !settled.has(turn));
-      const at = options.before === undefined ? items.length : items.findIndex((item) => item.id === options.before);
-      if (at < 0) return await reader?.page({ ...options, limit }) ?? { items: [], more: false };
-      const slice = items.slice(Math.max(0, at - limit), at);
-      if (slice.length < limit && page.more && reader && page.items.length) {
-        const prefix = await reader.page({ before: page.items[0].id, limit: limit - slice.length });
-        return { items: [...prefix.items, ...slice], more: prefix.more };
-      }
-      return { items: slice, more: at > limit || page.more };
-    } finally {
-      reader?.close();
-    }
+    const history = this.openHistory(id);
+    try { return await history.page({ ...options, limit }); } finally { history.close(); }
   }
 }

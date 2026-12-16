@@ -4,7 +4,7 @@ directories:
   output: release/personal-client
 extraMetadata:
   name: nexbot
-  version: 0.9.88
+  version: 0.9.94
   main: electron/nex-client-main.mjs
 npmRebuild: false
 electronVersion: 39.8.10
@@ -14,6 +14,9 @@ files:
   - electron/nex-client-main.mjs
   - electron/app-permissions.mjs
   - electron/nex-client-preload.cjs
+  - electron/nex-client-float.mjs
+  - electron/nex-client-float-layout.mjs
+  - electron/nex-client-float-preload.cjs
   - electron/nex-client-ui.mjs
   - electron/nex-client-device.mjs
   - electron/nex-client-clipboard.mjs

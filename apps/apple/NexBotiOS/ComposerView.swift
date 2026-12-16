@@ -128,11 +128,14 @@ struct ComposerView: View {
                     attachmentChips.padding(.horizontal, 4).padding(.top, 2)
                 }
                 DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
-                    VStack(spacing: 4) {
+                    VStack(spacing: 0) {
                         TextField(conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…", text: $conversation.draft, axis: .vertical)
                             .focused($composerFocused)
-                            .lineLimit(3...6)
-                            .padding(.horizontal, 7).padding(.top, 7)
+                            .lineLimit(2...6)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 14))
+                            .frame(minHeight: 34, alignment: .topLeading)
+                            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
                             .accessibilityLabel("发送给 Agent 的消息")
                             .onChange(of: conversation.draft) { oldText, newText in
                                 showMentionsDismissed = false
@@ -156,17 +159,20 @@ struct ComposerView: View {
                                 onSend: { Task { await send() } },
                                 onError: { actionError = $0 }
                             )
-                        HStack(spacing: 5) {
+                        HStack(spacing: 8) {
                             Button { toggle(.add) } label: {
-                                Image(systemName: "plus").font(.system(size: 17, weight: .medium))
+                                ComposerAddIcon()
                                     .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
-                                    .frame(width: 36, height: 36)
                                     .background(menu == .add ? Theme.wash : .clear, in: Circle())
                             }
                             .buttonStyle(.plain)
                             .disabled(conversation.isSending || conversation.isUploadingAttachments)
                             .accessibilityLabel("添加文件或指令")
-                            Spacer(minLength: 4)
+                            Spacer(minLength: 8)
+                            Button { menu = nil; showModels = true } label: {
+                                ComposerModelLabel(workspace: workspace, bot: bot)
+                            }
+                            .buttonStyle(.plain).disabled(bot == nil || conversation.isSending)
                             ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                             DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                             disabled: workspace.connection != .connected || conversation.isSending,
@@ -175,33 +181,31 @@ struct ComposerView: View {
                             // While the agent works and nothing is typed, the send key stops it (web composer).
                             if showStop {
                                 Button { Task { await stopAll() } } label: {
-                                    Image(systemName: "stop.fill").font(.system(size: 13, weight: .semibold))
+                                    Image(systemName: "stop.circle.fill").font(.system(size: 26))
                                         .frame(width: 36, height: 36)
-                                        .foregroundStyle(Theme.primaryForeground)
-                                        .background(Theme.primary, in: Circle())
+                                        .foregroundStyle(Theme.nexAgentInk)
                                 }
+                                .buttonStyle(.plain)
                                 .disabled(stopping || allCancelling || workspace.connection == .resyncing)
                                 .accessibilityLabel("停止任务")
                             } else {
                                 Button { Task { await send() } } label: {
                                     Group {
                                         if conversation.isSending { ProgressView() }
-                                        else { Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold)) }
+                                        else { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
                                     }
                                     .frame(width: 36, height: 36)
-                                    .foregroundStyle(canSend ? Theme.primaryForeground : Theme.muted)
-                                    .background(canSend ? Theme.primary : Theme.wash, in: Circle())
+                                    .foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
                                 }
-                                .disabled(!canSend)
+                                .buttonStyle(.plain).disabled(!canSend)
                                 .accessibilityLabel("发送消息")
                             }
                         }
+                        .padding(.horizontal, 10).padding(.bottom, 8)
                     }
                 }
             }
-            .padding(.leading, 6).padding(.trailing, 5).padding(.vertical, 5)
-            .glass(RoundedRectangle(cornerRadius: 25, style: .continuous), strong: true)
-            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 25)
+            .messageComposerSurface(focused: composerFocused, dictation: dictation)
             .onChange(of: [botID, conversation.replyJob?.id ?? ""]) { dictation.cancel() }
             .modifier(ChatComposerCompanions(state: workspace.companionState(of: botID)))
         }
@@ -486,7 +490,23 @@ struct ComposerView: View {
                     if file.canRetry {
                         Task { await conversation.retryAttachment(file) }
                     } else {
-                        draftImage = ImagePreview(image: image, animationData: preview) { conversation.removeAttachment(file) }
+                        let imageDrafts = conversation.attachments.filter { !$0.isVideo && $0.preview != nil }
+                        let items: [ImagePreviewItem] = imageDrafts.compactMap { draft in
+                            guard let bytes = draft.preview, let uiImage = UIImage(data: bytes) else { return nil }
+                            return ImagePreviewItem(
+                                id: draft.id,
+                                initialImage: uiImage,
+                                initialAnimationData: bytes,
+                                copyData: { bytes },
+                                onDelete: { conversation.removeAttachment(draft) }
+                            )
+                        }
+                        let idx = items.firstIndex { $0.id == file.id } ?? 0
+                        if !items.isEmpty {
+                            draftImage = ImagePreview(items: items, initialIndex: idx)
+                        } else {
+                            draftImage = ImagePreview(image: image, animationData: preview, onDelete: { conversation.removeAttachment(file) })
+                        }
                     }
                 } label: {
                     ChatAnimatedImage(still: Image(uiImage: image), data: preview, contentMode: .fit, maxPixels: 192)

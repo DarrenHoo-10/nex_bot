@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { CliItem } from "../../../shared/cli-agents.ts";
+import { ConversationIndex, type PageReader } from "./conversation-index.ts";
 import {
   OVERLAY_SEQ_STRIDE,
   SessionStreamDiff,
   allocateOverlaySeq,
   isOverlaySeq,
+  overlayPage,
   persistedUnitOf,
   reconcileOverlayTurns,
   type OverlayTurn,
@@ -123,6 +125,55 @@ describe("session-ledger watermark overlay reconciliation", () => {
   });
 });
 
+describe("managed conversation paging", () => {
+  it("crosses the actual overlay watermark, changes one revision, then replaces the full overlay in one delta", async () => {
+    const disk = Array.from({ length: 25 }, (_, i) => persisted(i, "user", `old-${i}`, `old ${i}`));
+    const live = makeTurn(24);
+    const session = { tails: [live] };
+    live.items.push({ kind: "user", id: "live-u", ts: 100, text: "task", seq: allocateOverlaySeq(live) });
+    for (let n = 0; n < 420; n++) {
+      live.items.push({ kind: "tool", id: `step-${n}`, ts: 101 + n, name: "Read", input: "x", status: "ok", seq: allocateOverlaySeq(live) });
+    }
+    live.items.push({ kind: "assistant", id: "live-a", ts: 600, text: "draft", seq: allocateOverlaySeq(live) });
+    disk.push(persisted(25, "user", "saved-u", "task"));
+    for (let i = 0; i < 1250; i++) disk.push(persisted(26 + i, "tool", `saved-${i}`, "Read"));
+    let diskReads = 0;
+    const read: PageReader = async ({ before, limit }) => {
+      diskReads++;
+      const end = before ? disk.findIndex(item => item.id === before) : disk.length;
+      return { items: end < 0 ? [] : disk.slice(Math.max(0, end - limit), end), more: end > limit };
+    };
+    const page: PageReader = options => overlayPage(read, () => disk.length - 1, session, options);
+    const index = new ConversationIndex({ page }, true);
+    await index.load();
+    const shown = index.snapshot();
+    expect(shown.items.filter(item => item.turnInfo)).toHaveLength(20);
+    expect(shown.items.slice(-3).map(item => item.id)).toEqual(["old-24", "live-u", "live-a"]);
+    expect(shown.items.some(item => item.id === "saved-u")).toBe(false);
+    const calls = diskReads;
+    const oldRevision = shown.items.at(-2)?.turnInfo?.revision;
+    Object.assign(live.items.at(-2)!, { output: "changed" });
+    const delta = await index.refresh(await page({ limit: 40 }));
+    expect(delta.items.map(item => item.id)).toEqual(["live-u"]);
+    expect(delta.items[0].turnInfo?.revision).not.toBe(oldRevision);
+    expect(delta.removeIds).toBeUndefined();
+    expect((await index.read({ view: "detail", turnId: "live-u", limit: 1 })).items[0]).toMatchObject({ id: "step-419", output: "changed" });
+    expect(diskReads).toBe(calls);
+    live.completed = true;
+    disk.push(persisted(1276, "assistant", "saved-a", "done"));
+    const settled = await index.refresh(await page({ limit: 40 }));
+    expect(settled.removeIds).toEqual(["live-u", "live-a"]);
+    expect(settled.items.map(item => item.id)).toEqual(["saved-u", "saved-a"]);
+    const log = await index.read({ view: "detail", turnId: "saved-u", before: "saved-1" });
+    expect(log.items.map(item => item.id)).toEqual(["saved-0"]);
+    expect(log.more).toBe(false);
+    expect(await index.read({ view: "detail", turnId: "saved-u", before: "step-419" })).toEqual({ items: [], more: false });
+    disk.push(persisted(1277, "user", "next", "another turn"));
+    expect((await index.refresh(await page({ limit: 40 }))).removeIds).toBeUndefined();
+    index.close();
+  });
+});
+
 describe("SessionStreamDiff", () => {
   it("converges live overlay items to persisted items via atomic { epoch, removeIds, items } without reset", () => {
     const diff = new SessionStreamDiff({ hasOverlays: true });
@@ -182,6 +233,15 @@ describe("SessionStreamDiff", () => {
     expect(slid?.reset).toBeUndefined();
     expect(slid?.removeIds).toBeUndefined();
     expect(slid?.items.map((item) => item.id)).toEqual(turnItems.slice(40, 50).map((item) => item.id));
+  });
+
+  it("keeps only the database watermark across reconnect and detects a rewind while closed", () => {
+    const original = new SessionStreamDiff({ initialEpoch: 5, hasOverlays: true });
+    const rows = [persisted(1, "user", "q", "prompt"), persisted(2, "assistant", "a", "answer")];
+    original.advance(rows, false);
+    const resume = () => new SessionStreamDiff({ initialEpoch: original.currentEpoch, checkpoint: original.checkpoint, hasOverlays: true });
+    expect(resume().advance(rows, false)).toMatchObject({ epoch: 5, reset: true });
+    expect(resume().advance(rows.slice(0, 1), false)).toMatchObject({ epoch: 6, reset: true });
   });
 
   it("increments epoch and emits reset: true only on genuine persisted truncation/rewind", () => {

@@ -264,6 +264,7 @@ export function Devices({
 }) {
   const { status } = useAccount();
   const [local, setLocal] = useState<LocalDeviceState>();
+  const [phone, setPhone] = useState<{ status: string; count: number; review: boolean }>();
   const [devices, setDevices] = useState<ManagedDeviceView[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
@@ -274,8 +275,10 @@ export function Devices({
     const results = await Promise.allSettled([
       api<ClientsResponse>("clients"),
       desktop?.deviceState?.() ?? Promise.resolve(undefined),
+      desktop?.phoneState?.() ?? Promise.resolve(undefined),
     ]);
-    const [clients, device] = results;
+    const [clients, device, phoneState] = results;
+    if (phoneState.status === "fulfilled") setPhone(phoneState.value);
     const nowMs = Date.now();
     const localState = device.status === "fulfilled" ? device.value : undefined;
     setLoaded(true);
@@ -385,6 +388,19 @@ export function Devices({
           <h2>设备</h2>
         </div>
       </div>
+
+      {desktop?.platform === "android" && desktop.phoneSettings && (
+        <div className="nb-dev-phone-access">
+          <Smartphone size={18} aria-hidden="true" />
+          <div>
+            <strong>手机控制</strong>
+            <small role="status">{phone?.status ?? "读取中…"}</small>
+          </div>
+          <button type="button" onClick={() => void run(() => desktop!.phoneSettings!())}>
+            {phone?.review ? "核对结果" : phone?.count ? "管理授权" : "选择应用"}
+          </button>
+        </div>
+      )}
 
       {loaded && !error && onlineCount > 0 && (
         <div className="nb-devices-summary">

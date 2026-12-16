@@ -11,15 +11,21 @@ struct ComposerModelLabel: View {
         let model = (choice?.model.isEmpty == false ? choice?.model : connection?.defaultModel) ?? workspace.state?.config?.defaultModel ?? ""
         let name = model.isEmpty ? "未连接模型" : (connection?.displayName(model) ?? model)
         let effort = ReasoningLevel.chatLevel(choice?.reasoning).label
-        HStack(spacing: 5) {
+        HStack(spacing: 3) {
             Text(name).lineLimit(1).truncationMode(.tail)
+            #if os(macOS)
             if !model.isEmpty { Text(effort).foregroundStyle(Theme.muted).fixedSize() }
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold))
+            #endif
         }
         .font(.system(size: 12))
-        .foregroundStyle(Theme.foreground)
-        .padding(.horizontal, 8).frame(height: 34)
-        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 9))
+        .foregroundStyle(Theme.nexAgentMuted)
+        #if os(iOS)
+        .frame(maxWidth: 110, alignment: .trailing).frame(height: 34)
+        #else
+        .padding(.horizontal, 6).frame(height: 28)
+        #endif
+        .contentShape(Rectangle())
         .accessibilityLabel("选择模型")
         .accessibilityValue(model.isEmpty ? name : "\(name) · \(effort)")
     }
@@ -123,22 +129,16 @@ struct ComposerContextControl: View {
                 version: workspace.state?.connection(forBot: bot)?.version, connected: workspace.connection == .connected, details: details)
     }
     private var current: ChatContextUsage? { refresh.connected && snapshotScope == scope ? snapshot : nil }
-    private var fraction: CGFloat {
-        guard let used = current?.usedTokens, let capacity = current?.contextWindow, capacity > 0 else { return 0 }
-        return min(1, CGFloat(used) / CGFloat(capacity))
+    private var fraction: Double? {
+        guard let used = current?.usedTokens, let capacity = current?.contextWindow, capacity > 0 else { return nil }
+        return min(1, max(0, Double(used) / Double(capacity)))
     }
-    private var tint: Color { fraction >= 0.85 ? Theme.danger : fraction >= 0.6 ? .orange : .green }
+    private var tint: Color { (fraction ?? 0) >= 0.85 ? Theme.danger : (fraction ?? 0) >= 0.6 ? .orange : Theme.nexAgentAccent }
 
     var body: some View {
         Button { details.toggle() } label: {
-            ZStack {
-                Circle().strokeBorder(Theme.border, lineWidth: 2)
-                Circle().trim(from: 0, to: fraction).stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .rotationEffect(.degrees(-90)).padding(1)
-            }
-            .frame(width: 16, height: 16)
-            .frame(width: 34, height: 34)
-            .background(Theme.wash, in: RoundedRectangle(cornerRadius: 9))
+            ComposerContextIndicator(fraction: fraction, tint: tint, open: details)
+                .frame(minWidth: 34, minHeight: 34).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("上下文窗口")
@@ -151,7 +151,7 @@ struct ComposerContextControl: View {
                     Text(" / \(current?.contextWindow?.formatted() ?? "—") tokens").foregroundStyle(Theme.muted)
                 }
                 .font(.footnote.monospacedDigit())
-                ProgressView(value: Double(fraction)).tint(tint).accessibilityHidden(true)
+                ProgressView(value: fraction ?? 0).tint(tint).accessibilityHidden(true)
             }
             .padding(13).frame(width: 220)
             #if os(iOS)

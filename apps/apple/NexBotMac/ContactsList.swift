@@ -12,6 +12,8 @@ struct ContactsList: View {
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
     @State private var groupTarget: NativeGroupTarget?
+    @State private var showCreateHub = false
+    @State private var pendingCreatedGroupID: String?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
 
     private var collapsed: Bool { !ui.railOpen }
@@ -37,15 +39,16 @@ struct ContactsList: View {
                 )
             } else {
                 searchField
-                WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
-                                    summary: workspace.state?.todoSummary) { ui.page = .todos }
-                    .disabled(workspace.state == nil)
-                if !ui.agentsVisible {
-                    WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
-                        ui.page = .library
+                VStack(spacing: collapsed ? 0 : 2) {
+                    WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
+                                        summary: workspace.state?.todoSummary) { ui.page = .todos }
+                    if !ui.agentsVisible {
+                        WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
+                            ui.page = .library
+                        }
                     }
-                    .disabled(workspace.state == nil)
                 }
+                .disabled(workspace.state == nil)
                 if !collapsed {
                     HStack {
                         Text("对话")
@@ -53,7 +56,9 @@ struct ContactsList: View {
                         Text("\(workspace.bots.count)")
                     }
                     .font(.system(size: 11)).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 6)
+                    .padding(.horizontal, WorkspaceDirectory.labelInset)
+                    .frame(minHeight: WorkspaceDirectory.labelHeight)
+                    .padding(.top, WorkspaceDirectory.gap)
                 }
 
                 if workspace.state == nil {
@@ -91,14 +96,29 @@ struct ContactsList: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, collapsed ? 11 : 10).padding(.bottom, 10)
+        .padding(.horizontal, collapsed ? 11 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(isPresented: $showCreateHub, onDismiss: {
+            if let id = pendingCreatedGroupID {
+                pendingCreatedGroupID = nil
+                groupTarget = NativeGroupTarget(id: id)
+            }
+        }) {
+            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+                ui.page = .conversation
+                preferences.selectedAgentID = id
+                workspace.select(id)
+            } onGroupCreated: { id in
+                pendingCreatedGroupID = id
+            }
+        }
         .task(id: ui.railOpen) {
             guard ui.railOpen, focusSearchOnOpen else { return }
             focusSearchOnOpen = false
             try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, !ui.agentsVisible else { return }
             searchFocused = true
         }
         #if DEBUG
@@ -121,8 +141,7 @@ struct ContactsList: View {
                 .accessibilityIdentifier("rail-toggle")
         }
         .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
-        .padding(.leading, collapsed ? 0 : 4).padding(.top, 44).padding(.bottom, 8)
-        .frame(height: 92)
+        .workspaceHeaderRow(leading: collapsed ? 0 : 4, trailing: 0)
     }
 
     private var brandTitle: some View {
@@ -143,7 +162,7 @@ struct ContactsList: View {
 
     @ViewBuilder private var searchField: some View {
         if collapsed {
-            Button { focusSearchOnOpen = true; ui.railOpen = true } label: {
+            Button { focusSearchOnOpen = !ui.agentsVisible; ui.railOpen = true } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(Theme.muted)
                     .frame(width: 40, height: 36).background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous)).contentShape(Rectangle())
             }
@@ -163,11 +182,11 @@ struct ContactsList: View {
                     .buttonStyle(.plain).help("清空搜索").accessibilityLabel("清空搜索")
                 }
             }
-            .padding(.horizontal, 12).frame(height: 36)
+            .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
             .background(searchFocused ? Theme.card : Theme.wash, in: shape)
             .overlay(shape.strokeBorder(searchFocused ? Theme.brand : .clear, lineWidth: 1))
             .overlay(shape.stroke(searchFocused ? Theme.brandSoft : .clear, lineWidth: 3))
-            .padding(.horizontal, 2).padding(.bottom, 6)
+            .padding(.bottom, WorkspaceDirectory.gap)
         }
     }
 
@@ -204,17 +223,14 @@ struct ContactsList: View {
     }
 
     private var addMenu: some View {
-        Menu {
-            Button("创建助手") { AgentUI.shared.createAgent() }
-            Button("新建群组") { groupTarget = .create }
-        } label: {
+        Button { showCreateHub = true } label: {
             Image(systemName: "plus").font(.system(size: 15)).foregroundStyle(Theme.foreground)
                 .frame(width: 40, height: 40)
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.muted.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
                 .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help("添加联系人").accessibilityLabel("添加联系人")
+        .buttonStyle(.plain)
+        .help("新建").accessibilityLabel("新建")
     }
 
     private var dockAdd: some View {
@@ -246,13 +262,14 @@ private struct WorkspaceRailButton: View {
                         }
                     }
                 if !collapsed {
-                    Text(title).font(.system(size: 13, weight: active ? .semibold : .medium))
-                    Spacer()
-                    if let summary { TodoCountBadge(count: summary.total, attention: summary.attention) }
+                    Text(title).font(.system(size: 13, weight: active ? .semibold : .medium)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let summary { TodoCountBadge(count: summary.total, attention: summary.attention).fixedSize() }
                 }
             }
             .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
-            .padding(.horizontal, collapsed ? 0 : 12).frame(maxWidth: .infinity).frame(height: 40)
+            .padding(.horizontal, collapsed ? 0 : WorkspaceDirectory.labelInset)
+            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight)
             .background {
                 if active {
                     if scheme == .dark {

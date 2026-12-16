@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatFileSize,
+  imageCopyUrl,
   imageDownloadName,
   imageMenuPosition,
   isImageFileName,
@@ -31,8 +32,10 @@ describe("parseMessageMedia", () => {
     expect(parseMessageMedia(text)).toEqual({ text, images: [] });
     expect(parseMessageMedia(text, true)).toEqual({
       text: `看看截图\n\n${code}`,
-      images: [{ id: path, url: "", previewUrl: path, name: "截图.png", alt: "截图.png" }],
+      images: [{ id: path, url: `${path}?download=1&name=${encodeURIComponent("截图.png")}`, previewUrl: path, name: "截图.png", alt: "截图.png" }],
     });
+    expect(imageCopyUrl({ url: `${path}?download=1&name=${encodeURIComponent("截图.png")}`, previewUrl: path })).toBe(path);
+    expect(imageCopyUrl({ url: "/api/attachments/img-1", previewUrl: "/api/attachments/img-1?preview=1&compact=1" })).toBe("/api/attachments/img-1");
     const invalid = "![假图](/api/cli-agents/images/not-a-uuid)";
     expect(parseMessageMedia(invalid, true)).toEqual({ text: invalid, images: [] });
   });

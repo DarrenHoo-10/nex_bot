@@ -242,12 +242,14 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     </div>
     <div className="composer-dock">
       <div className="composer-area">
-        <form className="composer conversation-input glass" onSubmit={(event) => void send(event)}>
+        <form className="composer conversation-input message-composer glass" onSubmit={(event) => void send(event)}>
           <textarea ref={field} aria-label="发送给子代理的消息" placeholder={job ? `给「${job.title}」发消息…` : ""} value={draft} disabled={!job || job.stage === "stopped"} rows={1}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }}/>
-          <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={sending || !job || job.stage === "stopped"} activeChange={setDictating}/>
-          <button className="send" aria-label="发送消息" disabled={dictating || sending || !draft.trim() || !job || job.stage === "stopped"} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>
+          <div className="composer-toolbar job-composer-actions">
+            <DictationButton key={id} field={field} change={setDraft} error={setError} disabled={sending || !job || job.stage === "stopped"} activeChange={setDictating}/>
+            <button className="send" aria-label="发送消息" disabled={dictating || sending || !draft.trim() || !job || job.stage === "stopped"} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>
+          </div>
         </form>
       </div>
     </div>

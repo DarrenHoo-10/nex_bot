@@ -6,13 +6,14 @@ import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { trustedMicrophoneAllowed } from "./app-permissions.mjs";
+import { remoteClipboardWriteAllowed, trustedMicrophoneAllowed } from "./app-permissions.mjs";
 import { ClientDevice } from "./nex-client-device.mjs";
 import { installLocalUi } from "./nex-client-ui.mjs";
 import { installClipboardImagePaste } from "./nex-client-clipboard.mjs";
-import { localFileTarget } from "./nex-client-files.mjs";
+import { localFileTarget, localMediaResponse, localMediaTarget } from "./nex-client-files.mjs";
 import { ClientUpdater, runInstallerAfterExit } from "./nex-client-update.mjs";
 import { createClientTray } from "./nex-client-tray.mjs";
+import { createClientFloat } from "./nex-client-float.mjs";
 import { activateExistingWindow } from "./single-instance.mjs";
 import { fetchModelCatalog } from "../shared/model-catalog.mjs";
 
@@ -24,6 +25,21 @@ if (process.platform === "win32") app.setAppUserModelId("com.nexbot.client");
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
 let device, updater, tray, quitting = false, shuttingDown = false, installing = false;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false;
+// The phone-code and browser sign-ins opened by client:login-start; their binding tokens never leave this process.
+let pendingSms, pendingBrowser, pendingChoice, choiceTimer;
+function clearChoice() {
+  clearTimeout(choiceTimer);
+  pendingChoice = undefined;
+}
+let floating, floatEpoch;
+const LOCAL_MEDIA_PREFIX = "/__nex-local-media/";
+const localMediaTokens = new Map();
+const floatOrigin = () => !quitting && saved && floatEpoch === loginEpoch ? origin : undefined;
+function resetFloat() {
+  floatEpoch = undefined;
+  floating?.close();
+  tray?.refresh();
+}
 let sensitiveClipboardTimer = null, sensitiveClipboardValue = "";
 function clearSensitiveClipboard() {
   if (sensitiveClipboardTimer) { clearTimeout(sensitiveClipboardTimer); sensitiveClipboardTimer = null; }
@@ -83,9 +99,73 @@ function clientInstanceId() {
   writeFileSync(clientInstanceFile, id, { mode: 0o600 });
   return id;
 }
+function webUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : undefined;
+  } catch { return undefined; }
+}
+/** What this client offers, in display order. Native `apple` belongs to the Apple apps only. */
+const CLIENT_LOGIN_METHODS = ["sms", "password", "browser:google", "browser:apple"];
+/** Core's `loginMethods` narrowed to the ones shown here; an old, unlinked or unreachable Core keeps email and password. */
+function shownLoginMethods(identity) {
+  const offered = identity?.version === 1 && identity.loginRequired === true && identity.initialized && Array.isArray(identity.loginMethods) ? identity.loginMethods : [];
+  const shown = CLIENT_LOGIN_METHODS.filter((method) => offered.includes(method));
+  return shown.length ? shown : ["password"];
+}
+/** The Core identity an account sign-in needs: protocol v1, HTTPS unless local, linked, and offering `method`. */
+async function accountIdentity(address, method, epoch) {
+  const identity = await request(address, "/api/client/identity");
+  if (epoch !== loginEpoch) throw cancelled;
+  if (identity.version !== 1 || !identity.coreId) throw new Error("Core 不支持客户端协议 v1");
+  const host = new URL(address).hostname;
+  const localFixture = ["127.0.0.1", "localhost", "[::1]"].includes(host) || (isIP(host) === 4 && /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host));
+  if (!address.startsWith("https:") && !localFixture) throw new Error("账号登录需要 HTTPS 后端地址，请为服务配置 HTTPS 连接");
+  if (identity.loginRequired !== true || !identity.loginMethods?.includes(method)) throw new Error(method === "password" ? "后端须启用 NexorAI 账号登录" : "该登录方式暂未开放");
+  if (!identity.initialized) throw new Error("后端尚未关联账号，请先在服务器运行 init 完成初始化");
+  return identity;
+}
+/**
+ * Polls a browser sign-in until the user center has returned to Core. A 4xx
+ * ends it (cancelled, expired or refused); a timeout, throttle, outage or
+ * network drop is retried until the transaction expires.
+ */
+async function awaitBrowserLogin(pending, epoch) {
+  const interval = Math.min(Math.max(Number(pending.pollIntervalSeconds) || 2, 1), 30) * 1000;
+  const deadline = Number(pending.expiresAt) || Date.now() + 10 * 60_000;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, interval));
+    if (epoch !== loginEpoch) throw cancelled;
+    if (Date.now() >= deadline) throw new Error("登录已超时，请重试");
+    let result;
+    try { result = await request(pending.address, "/api/auth/poll", { transactionId: pending.transactionId, bindingToken: pending.bindingToken }); }
+    catch (error) {
+      if (epoch !== loginEpoch) throw cancelled;
+      const status = error.status ?? 0;
+      if (status >= 400 && status < 500 && status !== 408 && status !== 429) throw error;
+      continue;
+    }
+    if (epoch !== loginEpoch) throw cancelled;
+    if (typeof result?.token === "string" || result?.status === "choose_account") return result;
+  }
+}
+// Core may issue fresh transaction credentials after verification. Only display data crosses IPC.
+function beginChoice(pending, result) {
+  const { provider, transactionId, bindingToken, stepId, expiresAt } = result;
+  if (provider !== pending.provider || ![transactionId, bindingToken, stepId].every((value) => typeof value === "string" && value.length) || !Number.isSafeInteger(expiresAt)) throw new Error("登录信息无效，请重新登录");
+  if (pending === pendingSms) pendingSms = undefined;
+  clearChoice();
+  const remaining = expiresAt - Date.now();
+  if (remaining <= 0) return { status: "expired" };
+  pendingChoice = { address: pending.address, coreId: pending.coreId, name: pending.name, account: pending.account, transactionId, bindingToken, stepId, expiresAt };
+  choiceTimer = setTimeout(clearChoice, remaining);
+  return { status: "choose_account", provider, expiresAt };
+}
 async function login(settings) {
+  const epoch = loginEpoch;
   await device?.stop();
-  const old = saved, epoch = loginEpoch;
+  if (epoch !== loginEpoch) throw cancelled;
+  const old = saved;
   const address = coreOrigin(settings.resume ? (saved?.origin || defaultOrigin) : (settings.origin || defaultOrigin));
   let session, identity;
   if (settings.resume) {
@@ -101,15 +181,47 @@ async function login(settings) {
     if (epoch !== loginEpoch) throw cancelled;
     if (session.coreId !== old.coreId || !session.authenticated) throw Object.assign(new Error("Core 身份或登录状态不匹配"), { status: 409 });
     saved = old;
-  } else {
-    identity = await request(address, "/api/client/identity");
+  } else if (["sms", "browser", "choice"].includes(settings.method)) {
+    const sms = settings.method === "sms", choosing = settings.method === "choice";
+    const pending = choosing ? pendingChoice : sms ? pendingSms : pendingBrowser;
+    if (choosing && (!pending || pending.expiresAt <= Date.now())) { clearChoice(); return { status: "expired" }; }
+    if (!pending || pending.address !== address || (sms && pending.account !== String(settings.phone ?? "").trim())) throw new Error(sms ? "请先获取验证码" : "登录已结束，请重试");
+    if (choosing) {
+      const { transactionId, bindingToken, stepId } = pending;
+      const { choice, email, password } = settings;
+      if (choice !== "link" && choice !== "register") throw new Error("请选择登录方式");
+      if (choice === "link" && (typeof email !== "string" || !email.trim() || typeof password !== "string" || !password)) throw new Error("请输入原账号邮箱和密码");
+      try {
+        session = await request(address, "/api/auth/respond", { transactionId, bindingToken, stepId, choice, ...(choice === "link" ? { email: email.trim(), password } : {}) });
+      } catch (error) {
+        if (epoch !== loginEpoch) throw cancelled;
+        // Wrong credentials also return 401. Keep this verified transaction for another attempt.
+        if (pending.expiresAt <= Date.now() || error.status === 410 || /登录事务.*(?:过期|失效)/.test(error.message)) {
+          clearChoice();
+          return { status: "expired" };
+        }
+        throw error;
+      }
+    } else if (sms) {
+      const code = String(settings.code ?? "");
+      if (!/^[0-9]{6}$/.test(code)) throw new Error("请输入 6 位验证码");
+      // A wrong code (401) may be retried on the same transaction; a new code means a new start.
+      session = await request(address, "/api/auth/respond", { transactionId: pending.transactionId, bindingToken: pending.bindingToken, stepId: pending.stepId, code });
+    } else {
+      try { session = await awaitBrowserLogin(pending, epoch); }
+      finally { if (pendingBrowser === pending) pendingBrowser = undefined; }
+    }
     if (epoch !== loginEpoch) throw cancelled;
-    if (identity.version !== 1 || !identity.coreId) throw new Error("Core 不支持客户端协议 v1");
-    const host = new URL(address).hostname;
-    const localFixture = ["127.0.0.1", "localhost", "[::1]"].includes(host) || (isIP(host) === 4 && /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host));
-    if (!address.startsWith("https:") && !localFixture) throw new Error("账号登录需要 HTTPS 后端地址，请为服务配置 HTTPS 连接");
-    if (identity.loginRequired !== true || !identity.loginMethods?.includes("password")) throw new Error("后端须启用 NexorAI 账号登录");
-    if (!identity.initialized) throw new Error("后端尚未关联账号，请先在服务器运行 init 完成初始化");
+    // The browser can finish with either a workspace or a choice in the desktop window.
+    if (settings.method === "browser") { if (tray?.isHidden()) tray.show(); else activateExistingWindow([window]); }
+    if (!choosing && session.status === "choose_account") return beginChoice(pending, session);
+    if (session.coreId !== pending.coreId) throw new Error("Core 身份在登录期间发生变化");
+    if (!session.token || !session.sessionId) throw new Error("登录信息无效，请重新登录");
+    clearChoice();
+    saved = { origin: address, account: pending.account, name: pending.name, token: session.token, coreId: session.coreId, sessionId: session.sessionId, expiresAt: session.expiresAt };
+    writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
+  } else {
+    identity = await accountIdentity(address, "password", epoch);
     const transaction = await request(address, "/api/auth/start", { account: settings.email, name: settings.name, clientInstanceId: clientInstanceId() });
     session = await request(address, "/api/auth/respond", { ...transaction, password: settings.password });
     if (epoch !== loginEpoch) throw cancelled;
@@ -123,10 +235,12 @@ async function login(settings) {
   origin = address;
   connectionError = "";
   resuming = false;
+  pendingSms = pendingBrowser = undefined;
   if (epoch !== loginEpoch) throw cancelled;
   await device?.start(saved);
-  tray?.refresh();
   if (epoch !== loginEpoch) throw cancelled;
+  floatEpoch = epoch;
+  tray?.refresh();
   await window.loadURL(origin + "/");
   void updater?.check(origin, { background: true });
 }
@@ -143,6 +257,7 @@ else {
   app.on("before-quit", (event) => {
     clearSensitiveClipboard();
     quitting = true;
+    resetFloat();
     tray?.destroy();
     tray = undefined;
     ensureProcessExits(installing ? 4000 : 5000);
@@ -182,16 +297,30 @@ else {
       saved = { ...saved, origin: targetOrigin }; repointed = true;
       writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
     }
+    const titleBarOverlay = { color: "#00000000", symbolColor: "#536174", height: 44 };
     window = new BrowserWindow({ width: 1240, height: 880, minWidth: 760, minHeight: 600, title: "NexBot", icon: path.join(root, "electron", "client", "nexbot-icon.png"), autoHideMenuBar: true,
-      ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay: { color: "#00000000", symbolColor: "#536174", height: 36 } } : {}),
+      ...(process.platform === "win32" ? { titleBarStyle: "hidden", titleBarOverlay } : {}),
       webPreferences: { preload: path.join(root, "electron", "nex-client-preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false, partition: `nex-client-${randomBytes(12).toString("hex")}` } });
     if (process.platform === "win32") {
+      floating = createClientFloat({
+        owner: window, getOrigin: floatOrigin, changed: () => tray?.refresh(),
+        showMain: () => tray?.show() || activateExistingWindow([window]),
+        expired: () => window.webContents.send("nex:session-expired"),
+      });
+      window.once("closed", resetFloat);
+      ipcMain.handle("client:open-float", (event, key) => {
+        validate(event);
+        if (!floatOrigin() || event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
+        floating.open(key);
+      });
       // Shell-owned chrome also works with older Core UI and the offline login page.
       const chromeCss = readFileSync(path.join(root, "electron", "client", "window-chrome.css"), "utf8");
       window.webContents.on("dom-ready", () => { void window.webContents.insertCSS(chromeCss).catch(() => {}); });
       ipcMain.on("client:chrome-theme", (event, dark) => {
         try { validate(event); } catch { return; }
-        if (typeof dark === "boolean") window.setTitleBarOverlay({ color: "#00000000", symbolColor: dark ? "#dce5f1" : "#536174" });
+        if (typeof dark !== "boolean") return;
+        window.setTitleBarOverlay({ ...titleBarOverlay, symbolColor: dark ? "#dce5f1" : titleBarOverlay.symbolColor });
+        floating.theme(dark);
       });
     }
     const resourceRoot = app.isPackaged ? process.resourcesPath : path.join(root, "dist-personal");
@@ -215,6 +344,10 @@ else {
         nativeImage,
         iconPath: path.join(root, "electron", "client", "nexbot-icon.png"),
         getWindow: () => window,
+        floatMenu: () => floating && floatOrigin() ? {
+          open: floating.isOpen(),
+          toggle: () => floating.isOpen() ? floating.close() : floating.open(),
+        } : undefined,
         onQuit: quitApp,
       });
     } catch {
@@ -242,7 +375,21 @@ else {
       powerMonitor.on("resume", () => checkBackground(true));
     }
     const bundledUi = path.join(resourceRoot, "client-ui");
-    installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin);
+    const handleLocalMedia = (req) => {
+      if ((req.method !== "GET" && req.method !== "HEAD") || !origin) return null;
+      let parsed;
+      try { parsed = new URL(req.url); } catch { return null; }
+      if (parsed.origin !== origin || !parsed.pathname.startsWith(LOCAL_MEDIA_PREFIX)) return null;
+      const entry = localMediaTokens.get(parsed.pathname.slice(LOCAL_MEDIA_PREFIX.length));
+      if (!entry) return new Response("Not found", { status: 404 });
+      return localMediaResponse(req, entry);
+    };
+    const installedLocalUi = installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin, handleLocalMedia);
+    if (!installedLocalUi) {
+      const protocolHandler = (req) => handleLocalMedia(req) ?? window.webContents.session.fetch(req, { bypassCustomProtocolHandlers: true });
+      window.webContents.session.protocol.handle("https", protocolHandler);
+      window.webContents.session.protocol.handle("http", protocolHandler);
+    }
     installClipboardImagePaste(window.webContents, clipboard, () => origin);
     window.webContents.on("context-menu", (_event, params) => {
       if (!params.isEditable && !params.linkURL && !params.selectionText) return;
@@ -272,13 +419,15 @@ else {
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-attach-webview", (event) => event.preventDefault());
     window.webContents.on("will-navigate", (event, url) => { if (url !== connectionPage && (!origin || new URL(url).origin !== origin)) event.preventDefault(); });
-    const microphoneAllowed = (contents, permission, requesting, details) => !!saved && contents === window.webContents
-      && trustedMicrophoneAllowed(permission, contents.getURL(), origin, details)
-      && trustedMicrophoneAllowed(permission, requesting, origin, details);
+    const permissionAllowed = (contents, permission, requesting, details) => !!saved && (contents === window.webContents || Boolean(floating?.owns(contents)))
+      && ((trustedMicrophoneAllowed(permission, contents.getURL(), origin, details)
+          && trustedMicrophoneAllowed(permission, requesting, origin, details))
+        || (remoteClipboardWriteAllowed(permission, contents.getURL(), origin, details)
+          && remoteClipboardWriteAllowed(permission, requesting, origin, details)));
     window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) =>
-      callback(microphoneAllowed(contents, permission, details.requestingUrl, details)));
+      callback(permissionAllowed(contents, permission, details.requestingUrl, details)));
     window.webContents.session.setPermissionCheckHandler((contents, permission, requesting, details) =>
-      microphoneAllowed(contents, permission, requesting, details));
+      permissionAllowed(contents, permission, requesting, details));
     ipcMain.handle("client:connection", (event) => { validate(event, true); return { origin: saved?.origin ?? targetOrigin ?? defaultOrigin, name: saved?.name || os.hostname() || "我的电脑", saved: !!saved, resuming, error: connectionError }; });
     ipcMain.handle("client:list-models", async (event, settings) => {
       validate(event);
@@ -315,16 +464,49 @@ else {
       if (epoch !== loginEpoch) throw new Error("登录已变化");
       return target.reconcile(String(id), Number(version));
     });
-    ipcMain.handle("client:device-stop", async (event) => { validate(event); await device?.stop({ revoke: true }); });
-    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resuming = false; void device?.stop(); });
+    ipcMain.handle("client:device-stop", async (event) => { validate(event); floating?.close(); await device?.stop({ revoke: true }); });
+    ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resetFloat(); resuming = false; void device?.stop(); });
     ipcMain.handle("client:connect", async (event, settings) => {
-      validate(event, true); loginEpoch++; resuming = !!settings.resume;
-      try { await login(settings); } catch (error) { resuming = false; if (!error.cancelled) connectionError = error.message; throw error; }
+      validate(event, true); loginEpoch++; resetFloat(); resuming = !!settings.resume;
+      if (settings.method !== "choice") clearChoice();
+      try { return await login(settings); } catch (error) { resuming = false; if (!error.cancelled) connectionError = error.message; throw error; }
     });
+    ipcMain.handle("client:login-methods", async (event, value) => {
+      validate(event, true);
+      try { return shownLoginMethods(await request(coreOrigin(value || defaultOrigin), "/api/client/identity")); } catch { return ["password"]; }
+    });
+    // Texts a login code or opens the system browser; client:connect then finishes the sign-in with the same method.
+    ipcMain.handle("client:login-start", async (event, settings) => {
+      validate(event, true);
+      const epoch = loginEpoch, method = settings?.method, provider = settings?.provider;
+      if (method !== "sms" && !(method === "browser" && (provider === "google" || provider === "apple"))) throw new Error("无效的登录方式");
+      const phone = method === "sms" ? String(settings.phone ?? "").trim() : undefined;
+      if (method === "sms" && (!phone || phone.length > 32)) throw new Error("请输入有效的手机号");
+      // A code already sent stays usable until a new one is sent, as on the web; a browser sign-in is replaced at once.
+      clearChoice();
+      if (method === "browser") pendingBrowser = undefined;
+      const address = coreOrigin(settings.origin || defaultOrigin);
+      const identity = await accountIdentity(address, method === "sms" ? "sms" : `browser:${provider}`, epoch);
+      const started = await request(address, "/api/auth/start", { method, ...(method === "sms" ? { account: phone } : { provider }), name: settings.name, clientInstanceId: clientInstanceId() });
+      if (epoch !== loginEpoch) throw cancelled;
+      const pending = { address, coreId: identity.coreId, name: String(settings.name), provider: method === "sms" ? "phone" : provider, transactionId: started.transactionId, bindingToken: started.bindingToken };
+      if (method === "sms") {
+        pendingSms = { ...pending, account: phone, stepId: started.stepId };
+        const resend = Number(started.resendAfterSeconds);
+        return { resendAfterSeconds: Number.isFinite(resend) && resend >= 0 ? Math.min(resend, 3600) : 60 };
+      }
+      const url = webUrl(started.authorizeUrl);
+      if (!url) throw new Error("登录地址无效，请重试");
+      pendingBrowser = { ...pending, expiresAt: started.expiresAt, pollIntervalSeconds: started.pollIntervalSeconds };
+      const opened = await shell.openExternal(url).then(() => true, () => false);
+      return { url, opened };
+    });
+    ipcMain.handle("client:cancel-login", (event) => { validate(event, true); loginEpoch++; pendingBrowser = undefined; clearChoice(); connectionError = ""; });
     ipcMain.handle("client:remember-login", async (event, loginSession) => {
       validate(event);
       if (!saved || !loginSession || loginSession.coreId !== saved.coreId || !/^[A-Za-z0-9_-]{43}$/.test(loginSession.token)) throw new Error("Invalid login session");
       const epoch = ++loginEpoch;
+      resetFloat();
       const verified = await request(origin, "/api/session", { token: loginSession.token });
       if (epoch !== loginEpoch || !saved) throw cancelled;
       if (!verified.authenticated || verified.coreId !== saved.coreId || verified.sessionId !== loginSession.sessionId) throw new Error("登录已失效，请重新连接");
@@ -333,22 +515,23 @@ else {
       saved = { ...saved, account: undefined, token: loginSession.token, sessionId: verified.sessionId, expiresAt: verified.expiresAt };
       writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
       await device?.start(saved);
+      if (epoch === loginEpoch) { floatEpoch = epoch; tray?.refresh(); }
     });
     ipcMain.handle("client:forget-login", async (event) => {
       // Returning to the login screen (e.g. session expiry) stops the local executor without
       // revoking the device record on Core; explicit logout already calls client:device-stop.
-      validate(event); loginEpoch++; await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
+      validate(event); loginEpoch++; resetFloat(); localMediaTokens.clear(); await device?.stop(); resuming = false; connectionError = ""; if (existsSync(credentials)) unlinkSync(credentials);
       saved = undefined; origin = undefined; tray?.refresh(); await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
     ipcMain.handle("client:disconnect", async (event) => {
       validate(event);
-      loginEpoch++; await device?.stop({ revoke: true });
+      loginEpoch++; resetFloat(); localMediaTokens.clear(); await device?.stop({ revoke: true });
       if (saved) await request(saved.origin, "/api/auth/logout", {}, saved.token).catch(() => {});
       saved = undefined; origin = undefined; tray?.refresh();
       if (existsSync(credentials)) unlinkSync(credentials);
       await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
-    ipcMain.handle("client:external", async (event, value) => { validate(event); const url = new URL(value); if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid URL"); await shell.openExternal(url.href); });
+    ipcMain.handle("client:external", async (event, value) => { validate(event); const url = webUrl(value); if (!url) throw new Error("Invalid URL"); await shell.openExternal(url); });
     ipcMain.handle("client:open-path", async (event, value) => {
       validate(event);
       const file = await localFileTarget(value);
@@ -363,8 +546,21 @@ else {
       shell.showItemInFolder(file.path);
       return { ok: true };
     });
-    ipcMain.handle("client:copy-sensitive", (event, value) => {
+    ipcMain.handle("client:local-media-url", async (event, value) => {
       validate(event);
+      if (!origin) return { ok: false, error: "请先连接服务" };
+      const file = await localMediaTarget(value);
+      if (file.error) return { ok: false, error: file.error };
+      const token = randomBytes(24).toString("base64url");
+      localMediaTokens.set(token, file);
+      while (localMediaTokens.size > 24) {
+        const oldest = localMediaTokens.keys().next().value;
+        if (oldest !== undefined) localMediaTokens.delete(oldest);
+      }
+      return { ok: true, url: `${origin}${LOCAL_MEDIA_PREFIX}${token}` };
+    });
+    ipcMain.handle("client:copy-sensitive", (event, value) => {
+      if (!floating?.accepts(event)) validate(event);
       if (typeof value !== "string" || value.length > 65_536) throw new Error("无效的复制内容");
       clipboard.writeText(value);
       sensitiveClipboardValue = value;
@@ -373,16 +569,28 @@ else {
       sensitiveClipboardTimer.unref?.();
     });
     ipcMain.handle("client:link-context-menu", (event, target) => {
-      validate(event);
+      if (!floating?.accepts(event)) validate(event);
       if (typeof target !== "string" || !target.trim() || target.length > 8192) return;
+      const targetWindow = BrowserWindow.fromWebContents(event.sender) ?? window;
       Menu.buildFromTemplate([
         { label: "复制链接", click: () => clipboard.writeText(target) },
-      ]).popup({ window, frame: event.senderFrame ?? undefined });
+      ]).popup({ window: targetWindow, frame: event.senderFrame ?? undefined });
+    });
+    ipcMain.handle("client:copy-image", (event, payload) => {
+      if (!floating?.accepts(event)) validate(event);
+      const base64 = typeof payload?.base64 === "string" ? payload.base64 : "";
+      if (!base64 || base64.length > 28 * 1024 * 1024) throw new Error("图片无效或过大");
+      const bytes = Buffer.from(base64, "base64");
+      if (!bytes.length || bytes.length > 20 * 1024 * 1024) throw new Error("图片无效或过大");
+      const image = nativeImage.createFromBuffer(bytes);
+      if (image.isEmpty()) throw new Error("无法解析图片内容");
+      clipboard.writeImage(image);
+      return true;
     });
     ipcMain.handle("client:content-protection", (event, on) => {
-      validate(event);
+      if (!floating?.accepts(event)) validate(event);
       if (typeof on !== "boolean") throw new Error("无效的保护状态");
-      window.setContentProtection(on);
+      BrowserWindow.fromWebContents(event.sender)?.setContentProtection(on);
     });
     ipcMain.handle("client:quit", (event) => { validate(event); setTimeout(() => quitApp(), 50); });
     const unsupportedUpdate = () => ({ status: "unsupported", current: app.isPackaged ? app.getVersion() : "开发版" });

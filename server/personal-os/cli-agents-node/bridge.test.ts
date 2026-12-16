@@ -101,7 +101,7 @@ function setup(extra: Partial<CliAgentBridgeOptions> = {}, options: { writer?: "
       return XID(9);
     },
     homedir: path.join(root, "home"),
-    env: {},
+    env: { CODEX_HOME: codexHome },
     rowWaitMs: 500,
     settleMs: 1000,
     readerPollMs: 40,
@@ -313,6 +313,157 @@ describe("read and watch", () => {
     appendFileSync(file, JSON.stringify({ type: "user", uuid: "u-2", timestamp: new Date().toISOString(), message: { role: "user", content: "third" } }) + "\n");
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(t.messages.filter((m) => m.type === "cli.items")).toEqual([]);
+  });
+
+  it("keeps a Codex v2 epoch through unwatch, cold read, rewatch and a late final answer", async () => {
+    const id = XID(1), ref = `codex:${id}` as const;
+    const file = codexRollout(id, "legacy", 0);
+    const t = setup();
+    const pushes = () => t.messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.items" }> => m.type === "cli.items" && m.ref === ref);
+    const append = (payload: object) => appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), type: "event_msg", payload }) + "\n");
+    await t.start();
+    expect(await t.call("watch", { ref })).toMatchObject({ ok: true });
+    expect(pushes()[0]).toMatchObject({ epoch: 1, reset: true });
+    append({ type: "item_completed", item: { type: "UserMessage", id: "question", content: [{ type: "text", text: "prompt" }] } });
+    await until(() => pushes().some(m => m.reset && m.epoch === 2));
+    await t.call("unwatch", { ref });
+    expect(await t.call("read", { ref })).toMatchObject({ ok: true, result: { epoch: 2 } });
+    t.messages.length = 0;
+    await t.call("watch", { ref });
+    expect(pushes()[0]).toMatchObject({ epoch: 2, reset: true });
+    append({ type: "item_completed", item: { type: "AgentMessage", id: "answer", text: "done", phase: "final_answer" } });
+    append({ type: "task_complete", turn_id: "t" });
+    await until(() => pushes().some(m => m.items.some(i => i.kind === "turn" && i.phase === "ended")));
+    expect(pushes().every(m => m.epoch === 2)).toBe(true);
+    expect(pushes().flatMap(m => m.items).map(i => i.id)).toEqual(["question", "answer", "t:ended"]);
+    expect(await t.call("read", { ref, before: "answer" })).toMatchObject({ result: { epoch: 2, items: [{ id: "question" }] } });
+    await t.call("unwatch", { ref });
+    expect(await t.call("read", { ref, epochFloor: 7 })).toMatchObject({ result: { epoch: 7 } });
+    await t.call("watch", { ref, epochFloor: 7 });
+    expect(pushes().at(-1)).toMatchObject({ reset: true, epoch: 7 });
+    writeFileSync(file, "");
+    await until(() => pushes().some(m => m.reset && m.epoch === 8 && !m.items.length));
+  });
+
+  it("routes compact and mixed watches independently, retracts a provisional answer and finalizes on idle alone", async () => {
+    const id = CID(1), ref = `claude:${id}` as const;
+    const file = claudeTranscript(id, "first question");
+    claudeLive(4242, id, "busy");
+    const t = setup();
+    const pushes = () => t.messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.items" }> => m.type === "cli.items" && m.ref === ref);
+    const assistant = (uuid: string, part: object) => appendFileSync(file, JSON.stringify({ type: "assistant", uuid, message: { content: [part] } }) + "\n");
+    await t.start();
+    await until(() => t.sessions().some(row => row.nativeId === id && row.state === "running"));
+    expect(await t.call("watch", { ref, view: "conversation", epochFloor: 6 })).toMatchObject({ ok: true });
+    expect(pushes()).toMatchObject([{ view: "conversation", reset: true, epoch: 6, items: [{ turnId: "u-0001", turnInfo: { state: "running" } }] }]);
+    assistant("draft", { type: "text", text: "tentative" });
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.provisionalId === "draft:0")));
+    assistant("tool", { type: "tool_use", id: "tool-id", name: "Read", input: { file_path: "private.txt" } });
+    await until(() => pushes().some(frame => frame.removeIds?.includes("draft:0")));
+    expect(pushes().at(-1)).toMatchObject({ items: [{ id: "u-0001", turnInfo: { hasDetails: true } }], removeIds: ["draft:0"] });
+    expect(pushes().every(frame => frame.view === "conversation" && frame.epoch === 6 && frame.items.every(item => item.kind !== "tool"))).toBe(true);
+    expect(await t.call("read", { ref, view: "detail", turnId: "u-0001", epochFloor: 6 })).toMatchObject({
+      ok: true, result: { view: "detail", epoch: 6, more: false, items: [{ id: "draft:0" }, { id: "tool:0" }] },
+    });
+    assistant("answer", { type: "text", text: "the answer" });
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.provisionalId === "answer:0")));
+    claudeLive(4242, id, "idle");
+    await until(() => pushes().some(frame => frame.items.some(item => item.turnInfo?.state === "ended")));
+    expect(pushes().at(-1)?.items).toMatchObject([{ id: "u-0001" }, { id: "answer:0", replyPhase: "final" }]);
+    t.messages.length = 0;
+    await t.call("watch", { ref, view: "both" });
+    expect(pushes().map(frame => [frame.view, frame.reset, frame.epoch])).toEqual([[undefined, true, 6], ["conversation", true, 6]]);
+    expect(pushes()[0].items.some(item => item.kind === "tool")).toBe(true);
+    expect(pushes()[1].items.some(item => item.kind === "tool")).toBe(false);
+    t.messages.length = 0;
+    assistant("comment", { type: "thinking", thinking: "not a primary item" });
+    await until(() => pushes().length >= 2);
+    expect(pushes().filter(frame => frame.view).flatMap(frame => frame.items.map(item => item.id))).toEqual(["u-0001"]);
+    expect(pushes().find(frame => !frame.view)?.items[0].kind).toBe("thinking");
+    t.messages.length = 0;
+    await t.call("watch", { ref });
+    expect(pushes()).toMatchObject([{ reset: true, epoch: 6 }]);
+    expect(pushes()[0].view).toBeUndefined();
+  });
+
+  it("does not leak a delayed database reset into a switched view or a closed subscription", async () => {
+    const ref = `claude:${CID(1)}` as const;
+    claudeTranscript(CID(1), "fixture");
+    let unblock: (() => void) | undefined;
+    const db = {
+      marker: async () => "one",
+      page: async () => {
+        await new Promise<void>(resolve => { unblock = resolve; });
+        return { items: [{ id: "q", kind: "user" as const, ts: 1, seq: 1, text: "question" }], more: false };
+      },
+    };
+    const t = setup({ drivers: [{ id: "claude", watchSource: () => ({ db, chat: { threadId: "one" } }), read: () => db.page() }] });
+    await t.start();
+    const pushes = () => t.messages.filter(m => m.type === "cli.items");
+    const raw = t.call("watch", { ref });
+    await until(() => !!unblock);
+    const compact = t.call("watch", { ref, view: "conversation" });
+    unblock!();
+    await Promise.all([raw, compact]);
+    expect(pushes()).toMatchObject([{ reset: true, epoch: 1, view: "conversation", items: [{ turnId: "q" }] }]);
+    await t.call("unwatch", { ref });
+    t.messages.length = 0;
+    unblock = undefined;
+    const pending = t.call("watch", { ref, view: "both" });
+    await until(() => !!unblock);
+    await t.call("unwatch", { ref });
+    (unblock as (() => void) | undefined)?.();
+    await pending;
+    expect(pushes()).toEqual([]);
+  });
+
+  it("summarizes activity beyond the latest raw page only for an inspector read, without sending the trace", async () => {
+    const id = CID(1), ref = `claude:${id}` as const;
+    const file = claudeTranscript(id, "question");
+    claudeLive(4242, id, "busy");
+    const entries: object[] = [{ type: "tool_use", id: "plan", name: "TodoWrite", input: { todos: [{ content: "next task", status: "in_progress" }] } }];
+    for (let n = 0; n < 65; n++) entries.push({ type: "thinking", thinking: "private progress" });
+    appendFileSync(file, entries.map((part, i) => JSON.stringify({ type: "assistant", uuid: `a-${i}`, message: { content: [part] } })).join("\n") + "\n");
+    const t = setup();
+    await t.start();
+    await until(() => t.sessions().some(row => row.nativeId === id && row.state === "running"));
+    await t.call("watch", { ref, view: "conversation", epochFloor: 3 });
+    t.messages.length = 0;
+    const reply = await t.call("read", { ref, activity: true, epochFloor: 3 });
+    expect(reply).toMatchObject({ ok: true, result: { epoch: 3, items: [], more: false, activity: { todos: [{ title: "next task", state: "进行中" }], agents: [], jobs: [] } } });
+    expect(JSON.stringify(reply)).not.toContain("private progress");
+    expect(t.messages.some(message => message.type === "cli.items")).toBe(false);
+  });
+
+  it("fragments an intact marked Codex turn, then resets compact only at the rewind epoch", async () => {
+    const id = XID(1), ref = `codex:${id}` as const;
+    const file = codexRollout(id, "legacy", 0);
+    const events: object[] = [{ type: "task_started", turn_id: "t" }];
+    for (let n = 0; n < 205; n++) {
+      events.push({ type: "item_completed", item: { type: "UserMessage", id: `u${n}`, content: [{ type: "text", text: `user ${n}` }] } });
+      events.push({ type: "item_completed", item: { type: "Reasoning", id: `p${n}`, summary: ["internal"] } });
+    }
+    events.push({ type: "task_complete", turn_id: "t" });
+    appendFileSync(file, events.map(payload => JSON.stringify({ type: "event_msg", payload })).join("\n") + "\n");
+    const t = setup();
+    const pushes = () => t.messages.filter((m): m is Extract<DeviceCliMessage, { type: "cli.items" }> => m.type === "cli.items" && m.ref === ref);
+    await t.start();
+    await t.call("watch", { ref, view: "conversation" });
+    expect(pushes()).toHaveLength(2);
+    expect(pushes()[0]).toMatchObject({ reset: true, continues: true, view: "conversation", epoch: 1 });
+    expect(pushes()[1].continues).toBeUndefined();
+    expect(pushes().every(frame => frame.view === "conversation")).toBe(true);
+    const primary = pushes().flatMap(frame => frame.items);
+    expect(primary).toHaveLength(205);
+    expect(primary.every(item => item.kind === "user" && item.turnId === "t:started")).toBe(true);
+    expect(await t.call("read", { ref, view: "conversation" })).toMatchObject({ ok: false, error: { code: "too_large" } });
+    expect(await t.call("read", { ref, view: "detail", turnId: "t:started", limit: 1 })).toMatchObject({ result: { items: [{ id: "p204" }], more: true } });
+    writeFileSync(file, "");
+    await until(() => pushes().some(frame => frame.epoch === 2));
+    expect(pushes().at(-1)).toMatchObject({ view: "conversation", reset: true, epoch: 2, items: [] });
+    await t.call("unwatch", { ref });
+    await t.call("watch", { ref, view: "conversation" });
+    expect(pushes().at(-1)).toMatchObject({ view: "conversation", reset: true, epoch: 2, items: [] });
   });
 
   it("answers not_found for an unknown session and invalid for a garbled message", async () => {
@@ -527,7 +678,7 @@ describe("Codex session mapping", () => {
       "/fake/bin/codex", "resume", XID(9), "-m", "gpt-6.2", "-c", "model_reasoning_effort=high", "-c", "sandbox_mode=workspace-write", "-c", "approval_policy=on-request", "-c", "check_for_update_on_startup=false", "--no-daemon",
     ]);
     expect(hc.terminals.get(result.terminal)).toMatchObject({
-      labels: { "nexbot.native": XID(9) },
+      labels: { "nexbot.native": XID(9), "nexbot.codex-home": codexHome },
     });
     expect(t.sessions()).toContainEqual(expect.objectContaining({ nativeId: XID(9), terminal: result.terminal }));
     const terminal = hc.terminals.get(result.terminal)!;
@@ -683,6 +834,20 @@ describe("Codex session mapping", () => {
       appendFileSync(file, JSON.stringify({ type: "event_msg", payload: { type: "item_completed", item: { type: "UserMessage", content: [{ type: "text", text: "same text" }] } } }) + "\n");
       expect(await receipt!.confirmed("same text", Date.now() + 1000)).toBe(true);
     } finally { await receipt?.close(); }
+  });
+
+  it("rejects an empty Codex terminal bound to a different home than its rollout", async () => {
+    const t = setup({ codexInputReadyMs: 500 });
+    await t.start();
+    const launch = await t.call("start", { engine: "codex", cwd: workDir });
+    const { ref, terminal: address } = launch.result as { ref: `codex:${string}`; terminal: string };
+    const terminal = hc.terminals.get(address)!;
+    terminal.status = { state: "idle", app: "codex" };
+    terminal.screen = "› Ask Codex to do anything\n  GPT-6.2-Astra · worktree\n  ? for shortcuts";
+    terminal.labels["nexbot.codex-home"] = path.join(root, "another-home");
+    expect(await t.call("send", { ref, text: "hello" })).toMatchObject({ ok: false, error: { code: "stopped" } });
+    expect(terminal.sent).toHaveLength(0);
+    expect(terminal.pressed).toHaveLength(0);
   });
 
   it("does not type through a startup menu or submit a pre-existing draft", async () => {
@@ -899,6 +1064,21 @@ describe("send and interrupt", () => {
     expect(await t.call("send", { ref, text: "x".repeat(70_000) })).toMatchObject({ ok: false, error: { code: "invalid" } });
   });
 
+  it("interrupts and resubmits only for the device's current live prompt", async () => {
+    const { t, address, ref } = await running();
+    const terminal = hc.terminals.get(address)!;
+    claudeLive(terminal.pid!, CID(1), "busy");
+    await until(() => t.sessions().some(row => row.nativeId === CID(1) && row.state === "running"));
+    const args = { ref, text: "replacement", regenerateFrom: "u-0001" };
+    const stale = await t.call("send", { ...args, regenerateFrom: "stale-id" }, "stale", 70_000);
+    expect(stale).toMatchObject({ ok: false, error: { code: "turn_changed" } });
+    expect(terminal.interrupts).toBe(0);
+    expect(terminal.sent).toEqual([]);
+    expect(await t.call("send", args, "replace", 70_000)).toMatchObject({ ok: true, result: { started: true } });
+    expect(terminal.interrupts).toBe(1);
+    expect(terminal.sent).toMatchObject([{ text: expect.stringMatching(/^\[NexAgent revision v1\].*\n---\nreplacement$/) }]);
+  });
+
   it("interrupts the terminal", async () => {
     const { t, address, ref } = await running();
     expect(await t.call("interrupt", { ref })).toMatchObject({ ok: true, result: { outcome: "interrupted" } });
@@ -910,6 +1090,115 @@ describe("send and interrupt", () => {
     hc.exit(address, 0);
     await until(() => t.sessions().find((row) => `claude:${row.nativeId}` === ref)?.liveIn !== "nexbot", 8000);
     expect(await t.call("send", { ref, text: "hello?" })).toMatchObject({ ok: false, error: { code: "stopped" } });
+  });
+});
+
+describe("native context compaction", () => {
+  async function idle(engine: "claude" | "codex") {
+    const file = engine === "claude" ? claudeTranscript(CID(1), "history") : codexRollout(XID(1), "history");
+    const ref: CliSessionRef = engine === "claude" ? `claude:${CID(1)}` : `codex:${XID(1)}`;
+    const t = setup({ screenPromptMs: 0 });
+    await t.start();
+    expect((await t.call("continue", { ref })).ok).toBe(true);
+    const term = hc.last();
+    term.status = { state: "idle" };
+    term.screen = engine === "codex" ? "› Ask a follow-up question\n  ? for shortcuts" : "❯ \n────────\n  ? for shortcuts";
+    const append = (row: object) => appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), ...row }) + "\n");
+    return { ...t, term, append, args: { ref, requestedAt: Date.now() } };
+  }
+
+  it("discovers Claude commands without sending the Markdown body or typing into the terminal", async () => {
+    const { call, term, args: { ref } } = await idle("claude");
+    const dir = path.join(workDir, ".claude", "commands", "project");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "compare.md"), "---\ndescription: Compare changes\n---\nprivate command body");
+    writeFileSync(path.join(dir, "internal.md"), "---\nuser-invocable: false\n---\nprivate");
+    const result = await call("skills", { engine: "claude", cwd: workDir, ref });
+    expect(result).toMatchObject({ ok: true, result: { commands: [{ name: "compare", description: "Compare changes" }] } });
+    expect(term.pressed).toEqual([]);
+  });
+
+  it("uses Claude's native command once, waits for its boundary and skips an already satisfied request", async () => {
+    const { call, term, args, append } = await idle("claude");
+    append({ type: "system", subtype: "compact_boundary", timestamp: new Date(args.requestedAt - 5000).toISOString() });
+    const pending = call("compact", { ...args, instructions: " keep tests " }, "once", 300_000);
+    await until(() => term.sent.length === 1);
+    expect(term.sent).toEqual([{ terminal: term.address, text: "/compact keep tests", if: "idle" }]);
+    append({ type: "system", subtype: "compact_boundary", sessionId: CID(1) });
+    expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(await call("compact", args)).toMatchObject({ ok: true, result: { skipped: true } });
+    expect(term.sent).toHaveLength(1);
+  });
+
+  it("checks the Codex composer again and never uses a queue or a message receipt", async () => {
+    const { call, term, args, append } = await idle("codex");
+    const empty = term.screen;
+    term.screen = "› local draft\n  ? for shortcuts";
+    expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "read_only" } });
+    term.screen = empty;
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    expect(term.sent).toEqual([{ terminal: term.address, text: "/compact", if: "idle" }]);
+    append({ type: "event_msg", payload: { type: "item_completed", item: { type: "ContextCompaction" } } });
+    expect(await pending).toMatchObject({ ok: true, result: { skipped: false } });
+    expect(term.pressed).toEqual([]);
+  });
+
+  it("does not paste after a change of terminal or an automatic compact during preflight", async () => {
+    const { call, args, append, term } = await idle("claude");
+    const read = hc.read.bind(hc);
+    let frames = 0;
+    hc.read = async address => {
+      if (++frames === 2) append({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "auto" } });
+      return read(address);
+    };
+    expect(await call("compact", args)).toMatchObject({ ok: true, result: { skipped: true } });
+    term.labels["nexbot.native"] = CID(2);
+    expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "stopped" } });
+    expect(term.sent).toHaveLength(0);
+  });
+
+  it("does not confirm an echo, another session's marker or an ambiguous timeout, and never replays it", async () => {
+    const { call, args, append, term } = await idle("claude");
+    const pending = call("compact", args, "ambiguous", 1500);
+    await until(() => term.sent.length === 1);
+    append({ type: "assistant", message: { content: "上下文已压缩" } });
+    append({ type: "system", sessionId: CID(2), subtype: "compact_boundary" });
+    expect(await pending).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(await call("compact", args, "ambiguous")).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(term.sent).toHaveLength(1);
+  });
+
+  it("never writes through a late beforeSend callback after a disconnect", async () => {
+    const { call, args, bridge, link, term } = await idle("claude");
+    const send = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = (params, options) => {
+      bridge.unlink();
+      bridge.link(link);
+      return send(params, options);
+    };
+    expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(term.sent).toHaveLength(0);
+  });
+
+  it("reports a native rejection as definite without returning its contents", async () => {
+    const { call, args, append, term } = await idle("claude");
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    append({ type: "user", message: { content: "<local-command-stderr>Error during compaction: private details</local-command-stderr>" } });
+    const reply = await pending;
+    expect(reply).toMatchObject({ ok: false, error: { code: "invalid" } });
+    expect(reply.error?.message).not.toContain("private details");
+  });
+
+  it("keeps Stop available during the receipt wait, but not another dispatch", async () => {
+    const { call, term, args } = await idle("codex");
+    const pending = call("compact", args);
+    await until(() => term.sent.length === 1);
+    expect(await call("compact", args)).toMatchObject({ ok: false, error: { code: "busy" } });
+    expect(await call("interrupt", { ref: args.ref })).toMatchObject({ ok: true });
+    expect(await pending).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(term.interrupts).toBe(1);
   });
 });
 
@@ -925,6 +1214,14 @@ describe("terminal streams", () => {
     t.bridge.handle({ type: "cli.term.open", sid, ref, cols: 100, rows: 30, observe });
     return until(() => t.messages.some((m) => (m.type === "cli.term.opened" || m.type === "cli.term.error") && m.sid === sid));
   };
+
+  it("refuses to interrupt a terminal with an interactive writer", async () => {
+    const { t, address, ref } = await running();
+    await open(t, ref, 1, false);
+    const result = await t.call("send", { ref, text: "changed", regenerateFrom: "u-0001" }, "replacement", 70_000);
+    expect(result).toMatchObject({ ok: false, error: { code: "busy" } });
+    expect(hc.terminals.get(address)?.interrupts).toBe(0);
+  });
 
   it("opens a stream, relays output and input and credit", async () => {
     const { t, address, ref } = await running();
@@ -1284,7 +1581,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {
@@ -1642,6 +1939,42 @@ describe("media localization and startup prompts", () => {
     await t.start();
     const started = await t.call("start", { engine: "claude", cwd: workDir });
     expect(started).toMatchObject({ ok: false, error: { code: "stopped" } });
+  });
+
+  it.each(["idle", "done", "guarded input"])("surfaces Codex hooks before the first turn and submits the original input only once (%s)", async scenario => {
+    let queued = 0;
+    const guarded = scenario === "guarded input";
+    const t = setup({
+      screenPromptMs: 20, screenPromptGraceMs: 0, codexInputReadyMs: 3000, codexReceiptMs: 100,
+      cliVersion: async () => guarded ? "codex-cli 0.171.0" : "codex-cli 0.172.0",
+      managedCodexQueue: async (_input, check) => { await check(); queued++; return true; },
+    });
+    await t.start();
+    const started = await t.call("start", { engine: "codex", cwd: workDir });
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+    const fake = hc.terminals.get(terminal)!;
+    fake.status = { state: guarded ? "idle" : scenario, app: "codex" };
+    fake.screen = [
+      "  Hooks need review", "  5 hooks are new or changed.", "  Hooks can run outside the sandbox after you trust them.", "",
+      "› 1. Review hooks", "  2. Trust all and continue", "  3. Continue without trusting (hooks won't run)", "",
+      "  enter confirm · esc skip",
+    ].join("\n");
+    const send = t.call("send", { ref, text: "first message" });
+    if (!guarded) expect(await send).toMatchObject({ ok: true, result: { nativeQueued: true } });
+    const request = () => t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref);
+    await until(() => !!request());
+    const card = request()!;
+    expect(card).toMatchObject({ kind: "question", tool: "TerminalPrompt" });
+    expect(fake.pressed).toEqual([]);
+    expect(fake.sent).toEqual([]);
+    hc.onKeys = term => { term.screen = guarded ? "› Ask Codex to do anything\n  ? for shortcuts" : "Working · esc to interrupt"; };
+    const question = card.questions![0]!;
+    const reply = await t.call("answer", { id: card.id, decision: "allow", answers: { [question.question]: question.options[2]!.label } });
+    expect(reply).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    expect(fake.pressed).toEqual(["down", "down", "enter"]);
+    expect((await send).ok).toBe(true);
+    expect(fake.sent.map(message => message.text)).toEqual(guarded ? ["first message"] : []);
+    expect(queued).toBe(guarded ? 0 : 1);
   });
 
   it("surfaces a Claude workspace-trust startup prompt even before discovery finds a transcript", async () => {

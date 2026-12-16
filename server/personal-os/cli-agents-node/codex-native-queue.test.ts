@@ -18,6 +18,22 @@ describe("Codex native queue for an owned terminal", () => {
     expect(run.mock.calls.at(-1)).toEqual([target.file, ["queue", "--thread", threadId, "--message=" + target.text], expect.objectContaining({ cwd: target.cwd, env: { CODEX_HOME: target.home }, shell: false, timeout: 5500 })]);
   });
 
+  it.each([
+    "Usage: codex.exe queue [OPTIONS]\r\n    --thread <THREAD>\r\n    --message <TEXT>",
+    "Usage: codex queue [OPTIONS] --message <MESSAGE> --thread <THREAD_ID>",
+  ])("recognizes both queue flags independently of help layout: %s", async usage => {
+    const run = commands(() => ack, "codex-cli 0.177.3", usage);
+    expect(await tryManagedCodexQueue({ ...target, version: "0.177.3" }, async () => 3000, run)).toBe(true);
+    expect(run.mock.calls.filter(([, args]) => args.includes("--thread"))).toHaveLength(1);
+  });
+
+  it.each(["Usage: codex queue [OPTIONS] --thread <THREAD>", "Usage: codex queue-list --thread <THREAD> --message <TEXT>", "Usage: codex queue --thread <THREAD> --message-file <TEXT>"])("does not infer queue support from %s", async usage => {
+    const run = commands(() => ack, undefined, usage), onFallback = vi.fn();
+    expect(await tryManagedCodexQueue({ ...target, onFallback }, async () => 3000, run)).toBe(false);
+    expect(onFallback).toHaveBeenCalledWith("unsupported");
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["old consumer", "different version", "no queue", "cmd shim", "not a native id"])('does not write with %s', async (condition) => {
     const run = commands(() => { throw Error("unexpected write"); }, condition === "different version" ? "codex-cli 0.162.1" : undefined, condition === "no queue" ? "Unknown subcommand" : undefined);
     const input = { ...target, ...(condition === "old consumer" && { version: "0.162.1" }), ...(condition === "cmd shim" && { file: "C:\\bin\\codex.cmd" }), ...(condition === "not a native id" && { threadId: "a session name" }) };

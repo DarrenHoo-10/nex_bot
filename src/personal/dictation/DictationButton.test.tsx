@@ -27,13 +27,13 @@ let nowMs = 1000;
 const changed = vi.fn(), sent = vi.fn(), error = vi.fn();
 const backdrop = () => document.body.querySelector<HTMLElement>(".dictation-backdrop");
 
-function Composer({ initial = "前文后文", canSend = true }: { initial?: string; canSend?: boolean }) {
+function Composer({ initial = "前文后文", canSend = true, disabled = false, floating = false }: { initial?: string; canSend?: boolean; disabled?: boolean; floating?: boolean }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const [draft, setDraft] = useState(initial);
   const [dictating, setDictating] = useState(false);
   return <form onSubmit={event => { event.preventDefault(); if (!dictating) sent(draft); }}>
     <textarea ref={field} value={draft} onChange={event => setDraft(event.currentTarget.value)}/>
-    <DictationButton field={field} change={next => { setDraft(next); changed(next); }} error={error} activeChange={setDictating} canSend={canSend}/>
+    <DictationButton field={field} change={next => { setDraft(next); changed(next); }} error={error} activeChange={setDictating} canSend={canSend} disabled={disabled} floating={floating} holdField={!floating}/>
     <button type="submit">发送</button>
   </form>;
 }
@@ -65,18 +65,62 @@ async function pointer(type: string, y: number, x = 100, targetOverride?: EventT
   const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
   Object.defineProperties(event, { pointerId: { value: 5 }, isPrimary: { value: true }, pointerType: { value: "touch" } });
   await act(async () => { target.dispatchEvent(event); });
+  if (type === "pointerdown" && backdrop()) {
+    const left = backdrop()!.querySelector<HTMLElement>(".dictation-zone-pill.is-cancel")!;
+    const right = backdrop()!.querySelector<HTMLElement>(".dictation-zone-pill.is-send")!;
+    vi.spyOn(left, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 200, 70, 54));
+    vi.spyOn(right, "getBoundingClientRect").mockReturnValue(new DOMRect(130, 200, 70, 54));
+  }
   return event;
 }
 
-it("renders the live recognition bubble immediately on hold, streams text in the center, and sends directly on release", async () => {
+const editBox = () => backdrop()!.querySelector<HTMLTextAreaElement>(".dictation-editor")!;
+const clickAction = (action: "confirm" | "send" | "cancel") => act(async () => {
+  backdrop()!.querySelector<HTMLButtonElement>(`.dictation-edit-btn.is-${action}`)!.click();
+});
+const typeEdit = (value: string) => act(async () => {
+  const input = editBox();
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
+
+it("inserts a floating hold into the draft without opening the full editor or sending", async () => {
+  await act(async () => root.render(<Composer floating/>));
+  await pointer("pointerdown", 300);
+  nowMs += 300;
+  await pointer("pointerup", 300);
+  expect(capture.stop).toHaveBeenCalledOnce();
+  expect(backdrop()).toBeNull();
+  await act(async () => capture.current!.done("你好"));
+  expect(editor.value).toBe("前文你好后文");
+  expect(sent).not.toHaveBeenCalled();
+  expect(container.querySelector(".float-recording")).toBeNull();
+});
+
+it("keeps listening after a short floating tap and sends only on explicit request", async () => {
+  await act(async () => root.render(<Composer floating/>));
+  await pointer("pointerdown", 300);
+  nowMs += 299;
+  await pointer("pointerup", 300);
+  expect(capture.stop).not.toHaveBeenCalled();
+  await act(async () => capture.current!.preview?.("你好"));
+  expect(container.querySelector(".float-voice-text")?.textContent).toBe("你好");
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="发送听写"]')!.click());
+  expect(capture.stop).toHaveBeenCalledOnce();
+  expect(sent).not.toHaveBeenCalled();
+  await act(async () => capture.current!.done("你好。"));
+  expect(sent.mock.calls).toEqual([["前文你好。后文"]]);
+});
+
+it("opens the editor on release with the live preview and updates untouched text when recognition finishes", async () => {
   await pointer("pointerdown", 300, 100);
   expect(backdrop()).not.toBeNull();
-  expect(backdrop()?.dataset.zone).toBe("send");
+  expect(backdrop()?.dataset.zone).toBe("edit");
   expect(backdrop()?.querySelector(".dictation-bubble")).not.toBeNull();
   expect(backdrop()?.querySelector(".dictation-bubble-placeholder")?.textContent).toBe("请开始说话…");
-  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 发送");
+  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 编辑");
   const pills = Array.from(backdrop()!.querySelectorAll(".dictation-zone-pill")).map(el => el.textContent);
-  expect(pills).toEqual(["取消", "编辑"]);
+  expect(pills).toEqual(["取消", "发送"]);
 
   await act(async () => {
     capture.current!.listening?.();
@@ -99,81 +143,100 @@ it("renders the live recognition bubble immediately on hold, streams text in the
 
   nowMs += 400;
   await pointer("pointerup", 300, 100);
-  expect(backdrop()?.dataset.phase).toBe("finishing");
-  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("整理中…");
+  expect(backdrop()?.dataset.phase).toBe("editing");
+  expect(backdrop()?.textContent).not.toContain("整理中");
   expect(capture.stop).toHaveBeenCalledOnce();
-
-  await act(async () => { capture.current!.done("你好"); capture.current!.done("你好"); });
-  expect(backdrop()).toBeNull();
-  expect(editor.value).toBe("前文你好后文");
-  expect(changed.mock.calls).toEqual([["前文你好后文"]]);
-  expect(sent.mock.calls).toEqual([["前文你好后文"]]);
+  expect(editBox().value).toBe("你好");
+  expect(document.activeElement).toBe(editBox());
+  expect(Array.from(backdrop()!.querySelectorAll(".dictation-edit-btn")).map(el => el.textContent)).toEqual(["取消", "确认", "发送"]);
+  await act(async () => capture.current!.done("你好，世界。"));
+  expect(editBox().value).toBe("你好，世界。");
+  expect(changed).not.toHaveBeenCalled();
+  await clickAction("confirm");
+  expect(editor.value).toBe("前文你好，世界。后文");
+  expect(sent).not.toHaveBeenCalled();
 });
 
-it("slides right into Edit zone to edit in place in the center bubble with Cancel, Confirm, and Send actions", async () => {
-  // 1) Edit -> Confirm echoes edited text into the composer input without sending.
+it("only sends on a deliberate slide to the right and waits for the final words", async () => {
   await pointer("pointerdown", 300, 100);
-  await act(async () => { capture.current!.ready?.(); capture.current!.preview?.("编辑草稿"); });
-
+  await act(async () => capture.current!.preview?.("你好"));
   await pointer("pointermove", 230, 160);
-  expect(backdrop()?.dataset.zone).toBe("edit");
-  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 编辑");
-  expect(backdrop()?.querySelector(".dictation-zone-pill.is-edit")?.getAttribute("data-active")).toBe("true");
-
+  expect(backdrop()?.dataset.zone).toBe("send");
+  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 发送");
+  expect(backdrop()?.querySelector(".dictation-zone-pill.is-send")?.getAttribute("data-active")).toBe("true");
   nowMs += 400;
   await pointer("pointerup", 230, 160);
-  expect(capture.stop).toHaveBeenCalledOnce();
-  await act(async () => { capture.current!.done("编辑草稿"); });
-
-  expect(backdrop()?.dataset.phase).toBe("editing");
-  const editBox = backdrop()?.querySelector<HTMLTextAreaElement>(".dictation-editor");
-  expect(editBox).not.toBeNull();
-  expect(editBox?.value).toBe("编辑草稿");
-  const actionLabels = Array.from(backdrop()!.querySelectorAll(".dictation-edit-btn")).map(el => el.textContent);
-  expect(actionLabels).toEqual(["取消", "确认", "发送"]);
-
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editBox!, "修改后的草稿");
-    editBox!.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await act(async () => {
-    backdrop()!.querySelector<HTMLButtonElement>(".dictation-edit-btn.is-confirm")!.click();
-  });
-  expect(backdrop()).toBeNull();
-  expect(editor.value).toBe("前文修改后的草稿后文");
+  expect(backdrop()?.dataset.phase).toBe("finishing");
   expect(sent).not.toHaveBeenCalled();
+  await act(async () => { capture.current!.done("你好，世界。"); capture.current!.done("重复"); });
+  expect(backdrop()).toBeNull();
+  expect(sent.mock.calls).toEqual([["前文你好，世界。后文"]]);
+});
 
-  // 2) Edit -> Send sends the edited text directly.
-  await pointer("pointerdown", 300, 100);
-  await pointer("pointermove", 230, 160);
+it("never replaces manual edits, including deleting the entire preview", async () => {
+  await pointer("pointerdown", 300);
+  await act(async () => capture.current!.preview?.("编辑草稿"));
+  nowMs += 400;
+  await pointer("pointerup", 300);
+  await typeEdit("");
+  await act(async () => { capture.current!.preview?.("迟到的预览"); capture.current!.done("迟到的定稿"); });
+  expect(editBox().value).toBe("");
+  await typeEdit("改完再发");
+  await clickAction("send");
+  expect(sent.mock.calls).toEqual([["前文改完再发后文"]]);
+});
+
+it.each(["cancel", "confirm", "send"] as const)("accepts %s before recognition finishes and ignores its late result", async action => {
+  await pointer("pointerdown", 300);
+  nowMs += 400;
+  await pointer("pointerup", 300);
+  expect(editBox().value).toBe("");
+  await typeEdit("手动输入");
+  await clickAction(action);
+  expect(capture.cancel).toHaveBeenCalledOnce();
+  await act(async () => capture.current!.done("迟到的转写"));
+  expect(backdrop()).toBeNull();
+  expect(editor.value).toBe(action === "cancel" ? "前文后文" : "前文手动输入后文");
+  expect(sent).toHaveBeenCalledTimes(action === "send" ? 1 : 0);
+});
+
+it("explains an empty transcript without closing the editor or sending an existing draft", async () => {
+  await pointer("pointerdown", 300);
+  nowMs += 500;
+  await pointer("pointerup", 300);
+  await act(async () => capture.current!.done(""));
+  expect(backdrop()?.querySelector('[role="alert"]')?.textContent).toBe("未识别到语音，请重试");
+  await typeEdit("手动输入");
+  expect(backdrop()?.querySelector('[role="alert"]')).toBeNull();
+  await clickAction("cancel");
+  expect(editor.value).toBe("前文后文");
+  expect(sent).not.toHaveBeenCalled();
+});
+
+it("keeps the preview editable on a recognition timeout", async () => {
+  await pointer("pointerdown", 300);
+  await act(async () => capture.current!.preview?.("保留这句话"));
+  nowMs += 400;
+  await pointer("pointerup", 300);
+  await act(async () => capture.current!.done("", "语音识别超时"));
+  expect(editBox().value).toBe("保留这句话");
+  expect(backdrop()?.querySelector('[role="alert"]')?.textContent).toBe("语音识别超时");
+  await clickAction("confirm");
+  expect(editor.value).toBe("前文保留这句话后文");
+  expect(sent).not.toHaveBeenCalled();
+});
+
+it("does not send when the new Send target overlaps the original press or the finger returns to center", async () => {
+  await pointer("pointerdown", 230, 160);
+  await pointer("pointermove", 230, 180);
+  expect(backdrop()?.dataset.zone).toBe("send");
+  await pointer("pointermove", 230, 100);
+  expect(backdrop()?.dataset.zone).toBe("edit");
+  await act(async () => capture.current!.done("提前完成"));
   nowMs += 400;
   await pointer("pointerup", 230, 160);
-  await act(async () => { capture.current!.done("直接发"); });
-  const editBox2 = backdrop()!.querySelector<HTMLTextAreaElement>(".dictation-editor")!;
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editBox2, "改完直接发");
-    editBox2.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await act(async () => {
-    backdrop()!.querySelector<HTMLButtonElement>(".dictation-edit-btn.is-send")!.click();
-  });
-  expect(backdrop()).toBeNull();
-  expect(sent).toHaveBeenCalledTimes(1);
-  expect(sent.mock.calls[0][0]).toContain("改完直接发");
-
-  // 3) Edit -> Cancel discards edits and leaves composer draft intact.
-  const beforeCancel = editor.value;
-  await pointer("pointerdown", 300, 100);
-  await pointer("pointermove", 230, 160);
-  nowMs += 400;
-  await pointer("pointerup", 230, 160);
-  await act(async () => { capture.current!.done("不要了"); });
-  await act(async () => {
-    backdrop()!.querySelector<HTMLButtonElement>(".dictation-edit-btn.is-cancel")!.click();
-  });
-  expect(backdrop()).toBeNull();
-  expect(editor.value).toBe(beforeCancel);
-  expect(sent).toHaveBeenCalledTimes(1);
+  expect(editBox().value).toBe("提前完成");
+  expect(sent).not.toHaveBeenCalled();
 });
 
 it("slides left into Cancel zone and discards even an early final transcript", async () => {
@@ -201,28 +264,27 @@ it("cancels an accidental short tap instead of entering hands-free mode", async 
   expect(capture.cancel).toHaveBeenCalledOnce();
   expect(capture.stop).not.toHaveBeenCalled();
   expect(backdrop()).toBeNull();
+  expect(error).not.toHaveBeenCalled();
 });
 
-it("falls back to inserting into the draft when direct send is unavailable", async () => {
+it("falls back to editing when direct send is unavailable, even on a right slide", async () => {
   await act(async () => root.render(<Composer canSend={false}/>));
-  mic = container.querySelector<HTMLButtonElement>(".dictation-key")!;
-  editor = container.querySelector("textarea")!;
-  editor.setSelectionRange(2, 2);
-
   await pointer("pointerdown", 300, 100);
-  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 填入");
+  await pointer("pointermove", 230, 160);
+  expect(backdrop()?.querySelector(".dictation-cue")?.textContent).toBe("松手 编辑");
   nowMs += 400;
-  await pointer("pointerup", 300, 100);
+  await pointer("pointerup", 230, 160);
   await act(async () => { capture.current!.done("草稿词"); });
+  expect(backdrop()?.querySelector<HTMLButtonElement>(".dictation-edit-btn.is-send")?.disabled).toBe(true);
+  await clickAction("confirm");
   expect(editor.value).toBe("前文草稿词后文");
   expect(sent).not.toHaveBeenCalled();
 });
 
 it("preserves draft edits made while finishing and ignores late results after switching conversations", async () => {
   await pointer("pointerdown", 300, 100);
-  await pointer("pointermove", 230, 160);
   nowMs += 400;
-  await pointer("pointerup", 230, 160);
+  await pointer("pointerup", 300, 100);
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(editor, "刚改的草稿");
     editor.dispatchEvent(new Event("input", { bubbles: true }));
@@ -244,6 +306,30 @@ it("preserves draft edits made while finishing and ignores late results after sw
   await act(async () => previous.done("旧会话"));
   expect(capture.cancel).toHaveBeenCalledOnce();
   expect(container.querySelector("textarea")!.value).toBe("另一个草稿");
+});
+
+it("explains why a disabled microphone cannot record and does not start capture", async () => {
+  await act(async () => root.render(<Composer disabled/>));
+  await pointer("pointerdown", 300);
+  expect(error).toHaveBeenCalledExactlyOnceWith("当前无法听写，请稍后重试");
+  expect(backdrop()).toBeNull();
+  expect(capture.current).toBeNull();
+});
+
+it.each(["blur", "pointercancel"])("reports a startup interruption on %s and lets the next hold start", async event => {
+  capture.awaitingPermission = true;
+  await pointer("pointerdown", 300);
+  const interrupted = capture.current!;
+  if (event === "blur") await act(async () => { window.dispatchEvent(new Event("blur")); });
+  else await pointer("pointercancel", 300);
+  expect(backdrop()).toBeNull();
+  expect(capture.cancel).toHaveBeenCalledOnce();
+  expect(error).toHaveBeenCalledExactlyOnceWith("录音已中断，请重新按住说话");
+  capture.awaitingPermission = false;
+  await pointer("pointerdown", 300);
+  await act(async () => interrupted.done("旧结果"));
+  expect(backdrop()?.dataset.phase).toBe("recording");
+  expect(sent).not.toHaveBeenCalled();
 });
 
 it("saves spoken text to draft on unexpected pointercancel and cancels on Escape or page hide", async () => {
@@ -278,7 +364,8 @@ it("saves spoken text to draft on unexpected pointercancel and cancels on Escape
 });
 
 it("keeps touch taps on the native editor and starts dictation only on hold", async () => {
-  vi.useFakeTimers();
+  // Preserve the performance.now() spy that measures the hold after the timer fires.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     (window as unknown as { nex?: { platform: string } }).nex = { platform: "android" };
     await act(async () => root.render(<Composer key="touch-composer" initial=""/>));
@@ -331,8 +418,10 @@ it("keeps touch taps on the native editor and starts dictation only on hold", as
     await act(async () => { editor.dispatchEvent(afterHold); });
     expect(afterHoldUp.defaultPrevented).toBe(true);
     expect(afterHold.defaultPrevented).toBe(true);
+    expect(backdrop()?.dataset.phase).toBe("editing");
     await act(async () => { capture.current!.done("按住说"); });
-    expect(sent.mock.calls).toEqual([["按住说"]]);
+    expect(editBox().value).toBe("按住说");
+    expect(sent).not.toHaveBeenCalled();
   } finally {
     delete (window as unknown as { nex?: unknown }).nex;
     vi.useRealTimers();

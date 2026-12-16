@@ -122,35 +122,27 @@ private struct CodexStepBlossom: View {
 
     private func evalStep(_ p: Double) -> (angle: Double, scale: Double, opacity: Double) {
         if staticMode { return (0, 1, 0.9) }
-        if p < 0.18 {
-            let t = smoothstep(0, 0.18, p)
-            return (-6 * t, 1.0 - 0.09 * t, 0.90 - 0.14 * t)
-        } else if p < 0.46 {
-            let t = smoothstep(0.18, 0.46, p)
-            return (-6 + 68 * t, 0.91 + 0.13 * t, 0.76 + 0.24 * t)
-        } else if p < 0.58 {
-            let t = smoothstep(0.46, 0.58, p)
-            return (62 - 2 * t, 1.04 - 0.04 * t, 1.0 - 0.10 * t)
+        if p < 0.55 {
+            let t = smoothstep(0, 0.55, p)
+            return (60.0 * t, 0.95 + 0.10 * t, 0.90 + 0.10 * t)
         }
-        return (60, 1.0, 0.90)
+        let t = smoothstep(0.55, 1.0, p)
+        return (60.0, 1.05 - 0.10 * t, 1.0 - 0.10 * t)
     }
 
     private func evalHalo(_ p: Double) -> (scale: Double, opacity: Double) {
         if staticMode { return (1.0, 0.35) }
-        if p < 0.38 {
-            let t = smoothstep(0, 0.38, p)
-            return (0.78 + 0.40 * t, 0.25 + 0.55 * t)
-        } else if p < 0.65 {
-            let t = smoothstep(0.38, 0.65, p)
-            return (1.18 - 0.32 * t, 0.80 - 0.45 * t)
+        if p < 0.55 {
+            let t = smoothstep(0, 0.55, p)
+            return (0.78 + 0.40 * t, 0.26 + 0.56 * t)
         }
-        let t = smoothstep(0.65, 1.0, p)
-        return (0.86 - 0.08 * t, 0.35 - 0.10 * t)
+        let t = smoothstep(0.55, 1.0, p)
+        return (1.18 - 0.40 * t, 0.82 - 0.56 * t)
     }
 
     var body: some View {
-        let p = (time / 2.6).truncatingRemainder(dividingBy: 1.0)
-        let pInner = ((time - 0.16) / 2.6 + 10.0).truncatingRemainder(dividingBy: 1.0)
+        let p = (time / 2.2).truncatingRemainder(dividingBy: 1.0)
+        let pInner = ((time - 0.16) / 2.2 + 10.0).truncatingRemainder(dividingBy: 1.0)
         let step = evalStep(p)
         let halo = evalHalo(p)
         let inner = evalHalo(pInner)
@@ -432,9 +424,8 @@ private struct LiveWorkingCommandText: View {
             }
         }
         .onChange(of: text) { _, next in
-            guard next != displayedText else { return }
             swapTask?.cancel()
-            if reduceMotion {
+            if reduceMotion || next.hasPrefix(displayedText) {
                 displayedText = next
                 swapOpacity = 1.0
                 swapOffsetY = 0
@@ -466,59 +457,70 @@ private struct LiveWorkingCommandText: View {
 struct AgentWorkingRow: View {
     let engine: CliEngine
     let label: String
-    var command: String? = nil
     var byline = false
+    var preview: String? = nil
+    var openDetails: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var displayCommand: String {
-        let trimmed = command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? label : trimmed
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if byline { AgentByline(engine: engine) }
-            HStack(spacing: 9) {
-                if engine == .claude {
-                    if reduceMotion {
-                        ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            ClaudeEmberStarburst(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                        }
-                    }
-                } else if engine == .codex {
-                    if reduceMotion {
-                        CodexStepBlossom(size: 21, staticMode: true, time: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            CodexStepBlossom(size: 21, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                        }
-                    }
-                } else if engine == .agy {
-                    if reduceMotion {
-                        GeminiStepSparkle(size: 22, staticMode: true, time: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            GeminiStepSparkle(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                        }
-                    }
+            if let preview {
+                MarkdownText(source: preview, fontSize: 14, pending: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // Keep the animation in the same view when details become available.
+            Button { openDetails?() } label: { indicator }
+                .buttonStyle(.plain)
+                .allowsHitTesting(openDetails != nil)
+                .accessibilityRemoveTraits(openDetails == nil ? .isButton : [])
+                .accessibilityLabel(openDetails == nil ? label : label + "，执行详情")
+                .help(openDetails == nil ? label : "执行详情")
+        }
+    }
+
+    private var indicator: some View {
+        HStack(spacing: 9) {
+            if engine == .claude {
+                if reduceMotion {
+                    ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
                 } else {
-                    if reduceMotion {
-                        NexAgentCompanionThinking(size: 23, staticMode: true, time: 0)
-                    } else {
-                        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                            NexAgentCompanionThinking(size: 23, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                        }
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        ClaudeEmberStarburst(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
-                LiveWorkingCommandText(text: displayCommand)
+            } else if engine == .codex {
+                if reduceMotion {
+                    CodexStepBlossom(size: 21, staticMode: true, time: 0)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        CodexStepBlossom(size: 21, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                    }
+                }
+            } else if engine == .agy {
+                if reduceMotion {
+                    GeminiStepSparkle(size: 22, staticMode: true, time: 0)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        GeminiStepSparkle(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                    }
+                }
+            } else {
+                if reduceMotion {
+                    NexAgentCompanionThinking(size: 23, staticMode: true, time: 0)
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                        NexAgentCompanionThinking(size: 23, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
+                    }
+                }
             }
-            .padding(.vertical, 5)
-            .padding(.horizontal, 2)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(displayCommand)
+            LiveWorkingCommandText(text: label)
         }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 2)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
     }
 }
 
@@ -627,6 +629,7 @@ struct NexBotThinkingRow: View {
 /// The user's message, as the transcript shows one.
 struct AgentEchoBubble: View {
     let text: String
+    var messageID: String? = nil
     var localImages: [CliImageUpload] = []
     let loadImage: (String) async throws -> Data
     var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
@@ -635,7 +638,7 @@ struct AgentEchoBubble: View {
     var body: some View {
         HStack {
             Spacer(minLength: 40)
-            AgentImageMessage(text: text, localImages: localImages, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
+            AgentImageMessage(text: text, messageID: messageID, localImages: localImages, load: loadImage, loadOriginal: loadOriginalImage, loadVideo: loadVideo)
         }
     }
 }

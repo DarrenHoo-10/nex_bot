@@ -6,7 +6,7 @@ struct AvatarPickerSheet: View {
     let botID: String
     @Environment(\.dismiss) private var dismiss
     @Environment(ContactPreferences.self) private var preferences
-    @State private var choice = AgentAppearance.companion(shape: "soft", color: "teal")
+    @State private var choice = AgentAppearance.plush(.blue)
     @State private var previewState = CompanionState.idle
     @State private var saving = false
     @State private var uploading = false
@@ -21,7 +21,7 @@ struct AvatarPickerSheet: View {
                 VStack(alignment: .leading, spacing: 20) {
                     Text("属于 \(bot?.name ?? "") 的形象").font(.title3.weight(.bold))
                     previewPanel
-                    RoleAvatarOptions(choice: $choice, columns: 4, onUploadingChange: { uploading = $0 })
+                    RoleAvatarOptions(choice: $choice, onUploadingChange: { uploading = $0 })
                     SheetError(text: error)
                 }
                 .padding(16).frame(maxWidth: 620).frame(maxWidth: .infinity).disabled(saving)
@@ -42,9 +42,8 @@ struct AvatarPickerSheet: View {
             .debugCommand { command, arg in
                 guard command == "avatar", !busy else { return }
                 if arg.hasPrefix("state:"), let state = CompanionState(rawValue: String(arg.dropFirst(6))) { previewState = state }
-                else if arg.hasPrefix("graphic:"), let item = AvatarCatalog.graphic(String(arg.dropFirst(8))) { choice = .graphic(item.id) }
-                else if arg.hasPrefix("pick:"), let n = Int(arg.dropFirst(5)), AvatarCatalog.graphics.indices.contains(n) { choice = .graphic(AvatarCatalog.graphics[n].id) }
-                else if arg == "companion" { choice = .companion(shape: "soft", color: "teal") }
+                else if arg.hasPrefix("plush:"), let avatar = PlushAvatar(rawValue: String(arg.dropFirst(6))) { choice = .plush(avatar) }
+                else if arg.hasPrefix("pick:"), let n = Int(arg.dropFirst(5)), PlushAvatar.allCases.indices.contains(n) { choice = .plush(PlushAvatar.allCases[n]) }
                 else if arg == "apply" { Task { await apply() } }
                 else if arg == "cancel" { dismiss() }
             }
@@ -57,30 +56,13 @@ struct AvatarPickerSheet: View {
     private func apply() async {
         guard !busy else { return }
         saving = true; error = nil
-        let value = choice.request
+        let value = choice
         defer { saving = false }
         do { try await workspace.updateAppearance(botID: botID, value); dismiss() }
         catch { self.error = message(of: error) }
     }
 
     private var previewPanel: some View {
-        VStack(spacing: 12) {
-            AgentAvatar(appearance: choice, state: previewState, size: choice.isQ ? 180 : 104, animated: preferences.motionEnabled)
-                .accessibilityHidden(false).accessibilityLabel("头像预览")
-            Text(bot?.name ?? "").font(.subheadline.weight(.semibold))
-            Text(previewState.label).font(.caption).foregroundStyle(Theme.muted)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(AvatarCatalog.previewStates) { item in
-                        Chip(title: item.name, selected: previewState.rawValue == item.id) {
-                            previewState = CompanionState(rawValue: item.id) ?? .idle
-                        }
-                    }
-                }
-            }.accessibilityLabel("预览状态")
-        }
-        .padding(18).frame(maxWidth: .infinity)
-        .background { WorkspaceSurface(kind: .sidebar) }
-        .clipShape(RoundedRectangle(cornerRadius: 20))
+        RoleAvatarPreview(choice: choice, name: bot?.name ?? "", state: $previewState, animated: preferences.motionEnabled)
     }
 }

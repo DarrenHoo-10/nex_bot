@@ -8,6 +8,7 @@ import type { JobModule } from "./jobs.ts";
 import { actions, policyTools } from "./policy.ts";
 import { universalActions } from '../../shared/personal-capabilities.ts';
 import { parseAppearance } from "../../shared/personal-appearance.ts";
+import { phoneOperationLabel } from "../../shared/phone-control.ts";
 import { secretRefsIn } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
 
@@ -754,6 +755,7 @@ export class AgentModule {
                 else if (c.tool_name === "device.read" || c.tool_name === "device.list") summary = String(a.path || ".").slice(0, 120);
                 else if (c.tool_name === "device.exec") summary = String(a.command || "").slice(0, 80);
                 else if (c.tool_name === "device.computer") summary = summarizeComputerCall(a);
+                else if (c.tool_name === "device.phone") summary = phoneOperationLabel(a.operation);
                 else if (String(c.tool_name).startsWith("secret.")) summary = String(a.scene || a.query || a.secretId || "").slice(0, 80);
                 else if (String(c.tool_name).startsWith("pi.")) {
                   const firstVal = Object.values(a).find((v) => typeof v === "string" && v.trim());
@@ -778,7 +780,8 @@ export class AgentModule {
                 }
               } catch { /* ignore */ }
               let preview = "";
-              if (c.result_json) {
+              // Phone screens are available on explicit detail requests, not in the message feed.
+              if (c.result_json && c.tool_name !== "device.phone") {
                 try {
                   const parsed = JSON.parse(String(c.result_json));
                   const { images: _images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;

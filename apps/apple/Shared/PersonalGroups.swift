@@ -56,7 +56,6 @@ struct NativeGroupTarget: Identifiable {
 }
 
 struct NativeGroupAck: Decodable, Sendable { let id: String }
-private struct NativeGroupDefaults: Decodable, Sendable { let rules: NativeGroupRules; let version: Int }
 private struct GroupListing: Decodable, Sendable { let groups: [NativeGroup] }
 private struct GroupHit: Decodable, Identifiable, Sendable { let id, groupId, name, content: String; let seq: Int }
 
@@ -189,9 +188,6 @@ struct NativeGroupEditor: View {
     @State private var name: String
     @State private var members: [String]
     @State private var managers: [String]
-    @State private var rules: NativeGroupRules
-    @State private var inherit: Bool
-    @State private var defaults: NativeGroupDefaults?
     @State private var mutation = NativeGroupMutation()
     @State private var busy = false
     @State private var confirming = false
@@ -204,85 +200,83 @@ struct NativeGroupEditor: View {
         _name = State(initialValue: group?.name ?? "")
         _members = State(initialValue: group?.memberIds ?? [])
         _managers = State(initialValue: group?.managerIds ?? [])
-        _inherit = State(initialValue: group?.inheritsRules ?? true)
-        _rules = State(initialValue: group?.rules ?? NativeGroupRules())
     }
 
-    private func selection(_ id: String, on list: Binding<[String]>) -> Binding<Bool> {
-        Binding(get: { list.wrappedValue.contains(id) }, set: { selected in
-            list.wrappedValue.removeAll { $0 == id }
-            if selected { list.wrappedValue.append(id) }
-        })
+    private func toggleMember(_ id: String) {
+        if let idx = members.firstIndex(of: id) {
+            members.remove(at: idx)
+            managers.removeAll { $0 == id }
+        } else {
+            members.append(id)
+        }
+    }
+
+    private func toggleManager(_ id: String) {
+        if let idx = managers.firstIndex(of: id) {
+            managers.remove(at: idx)
+        } else {
+            managers.append(id)
+        }
     }
 
     var body: some View {
         Form {
             Section("群资料") {
-                HStack { NativeGroupAvatar(workspace: workspace, members: members); TextField("群名", text: $name) }
+                HStack {
+                    NativeGroupAvatar(workspace: workspace, members: members)
+                    TextField("群名", text: $name)
+                }
             }
             Section("群成员") {
-                ForEach(workspace.bots) { bot in Toggle(bot.name, isOn: selection(bot.id, on: $members)) }
-            }
-            if !members.isEmpty {
-                Section("可管理群的助手") {
-                    ForEach(workspace.bots.filter { members.contains($0.id) }) { bot in
-                        Toggle(bot.name, isOn: selection(bot.id, on: $managers))
-                    }
+                ForEach(workspace.bots) { bot in
+                    GroupMemberRosterRow(
+                        bot: bot,
+                        appearance: .of(bot, firstID: workspace.bots.first?.id),
+                        selected: members.contains(bot.id),
+                        isManager: members.contains(bot.id) && managers.contains(bot.id),
+                        disabled: busy,
+                        onToggleMember: { toggleMember(bot.id) },
+                        onToggleManager: { toggleManager(bot.id) }
+                    )
+                    .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
                 }
-            }
-            Section("Jev 路由规则") {
-                Toggle("使用工作区规则", isOn: $inherit).onChange(of: inherit) { _, enabled in
-                    if !enabled, let defaults { rules = defaults.rules }
-                }
-                if inherit {
-                    if let instructions = defaults?.rules.instructions, !instructions.isEmpty { Text(instructions).font(.caption) }
-                } else { ruleFields }
             }
             if !error.isEmpty { Text(error).foregroundStyle(.red) }
             Button(group == nil ? "创建群组" : "保存") {
-                change(group == nil ? "create" : "update",
-                       ["name": .string(name), "memberIds": .array(members.map(JSONValue.string)),
-                        "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)), "rules": inherit ? .null : rules.json])
+                var fields: GroupFields = [
+                    "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
+                    "memberIds": .array(members.map(JSONValue.string)),
+                    "managerIds": .array(managers.filter(members.contains).map(JSONValue.string)),
+                ]
+                if group == nil { fields["rules"] = .null }
+                change(group == nil ? "create" : "update", fields)
             }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             groupActions
         }
         .formStyle(.grouped).disabled(busy)
-        .task { do { defaults = try await groupRequest(workspace, "defaults", [:], as: NativeGroupDefaults.self) } catch { self.error = error.localizedDescription } }
-    }
-
-    @ViewBuilder private var ruleFields: some View {
-        TextField("成员分工和应答条件", text: $rules.instructions, axis: .vertical)
-        Stepper("最低概率 \(rules.minimum.formatted(.percent))", value: $rules.minimum, in: 0.5...1, step: 0.05)
-        Stepper("候选分差 \(rules.margin.formatted(.percent))", value: $rules.margin, in: 0...1, step: 0.05)
-        Stepper("近期消息 \(rules.history) 条", value: $rules.history, in: 1...30)
-        if let defaults {
-            Button("设为工作区默认规则") { change("update-defaults", ["version": .number(Double(defaults.version)), "rules": rules.json]) }
-        }
     }
 
     @ViewBuilder private var groupActions: some View {
-            if let group {
-                Button(group.archived ? "恢复群" : "归档群") { change("update", ["archived": .bool(!group.archived)]) }
-                Button("解散群", role: .destructive) { confirming = true }
-                    .confirmationDialog("解散并删除群记录？", isPresented: $confirming) {
-                        Button("解散群", role: .destructive) { change("delete", [:]) }
-                    }
-            }
+        if let group {
+            Button(group.archived ? "恢复群" : "归档群") { change("update", ["archived": .bool(!group.archived)]) }
+            Button("解散群", role: .destructive) { confirming = true }
+                .confirmationDialog("解散并删除群记录？", isPresented: $confirming) {
+                    Button("解散群", role: .destructive) { change("delete", [:]) }
+                }
+        }
     }
 
     private func change(_ op: String, _ fields: GroupFields) {
         guard !busy else { return }
         busy = true
         var body = fields
-        if op != "update-defaults", let group { body["groupId"] = .string(group.id); body["version"] = .number(Double(group.version)) }
+        if let group { body["groupId"] = .string(group.id); body["version"] = .number(Double(group.version)) }
         let request = mutation.body(op, body)
         Task {
             defer { busy = false }
             do {
-                if op == "update-defaults" {
-                    defaults = try await groupRequest(workspace, op, request, as: NativeGroupDefaults.self)
-                    return
-                }
                 let ack = try await groupRequest(workspace, op, request, as: NativeGroupAck.self)
                 done(op == "delete" ? nil : ack.id)
             } catch { self.error = error.localizedDescription }

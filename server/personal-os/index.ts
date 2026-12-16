@@ -6,10 +6,11 @@ import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-sh
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
 import os from "node:os";
-import { readFileSync, existsSync, statSync } from "node:fs";
+import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
-import { changeFileAnnotation, filePreview } from "./file-preview.ts";
+import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
+import { fileKind, fileMime } from "../../shared/cli-files.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
 import { TaskRuntime } from "./runtime.ts";
 import { DeviceGateway, normalizeMachineId } from "./devices.ts";
@@ -18,6 +19,8 @@ import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
 import { CliSecretService } from "./cli-agents/secrets.ts";
 import { CliTodoService } from "./cli-agents/todos.ts";
+import { CliMemoryKbService } from "./cli-agents/memory-kb.ts";
+import { normalizeProjectKey } from "./unified-memory.ts";
 import { cliErrorResult, CliAgentRoutes, readCliAttachment } from "./cli-agents/routes.ts";
 import { SITE_PREFIX, fileSessionKey, type FileBytes } from "./cli-agents/files.ts";
 import {
@@ -85,7 +88,7 @@ import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./st
 export interface AppOptions {
   /** Omit to use the Core configuration. An injected provider is caller-owned; null explicitly disables dictation. */
   dictationProvider?: DictationProvider | null;
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -95,7 +98,7 @@ export async function createPersonalApp(options: AppOptions) {
   const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
   const finance = new StockFinance(store, clients, options.stock ?? stockConnectionFromEnv());
   const downloads = new ClientDownloadsSource(options.clientDownloads), updates = new ClientUpdateSource(options.releaseMirror);
-  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin);
+  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin, { userServiceSecret: options.userServiceSecret });
   const localSession = (token: string) => token.startsWith("stock_") ? finance.locallyAllowed(token)
     : identity ? identity.locallyAllowed(token) : clients.authenticate(token);
   const authenticate = async (token: string) => {
@@ -177,7 +180,7 @@ export async function createPersonalApp(options: AppOptions) {
     identity.onSessionLost = (sessionId, temporary) => {
       connectors.oauth.cancelSession(sessionId);
       cliStream.closeSession(sessionId, temporary);
-      if (!temporary) { dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); }
+      if (!temporary) { gateway.closePhoneSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); }
       for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
         for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
@@ -229,13 +232,36 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.memory.personal.health = health;
   // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
   const nexagentMemory = new NexAgentMemory(store, runtime.memory);
-  runtime.memory.personal.external = () => nexagentMemory.process();
+  runtime.memory.personal.external = async () => await nexagentMemory.tick();
   const bookshelf = new MemoryBookshelf(runtime.memory);
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
-  // What the coding agents remember about a repository, read-only, for memory.search with `project` (docs/plans/memory-v2.md section 8).
+  // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
+  // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
   const bridge = bridgeFromEnvironment();
+  runtime.projectMemory = async (project, query) => {
+    const localProjectKey = normalizeProjectKey(project, { fromPath: true });
+    if (localProjectKey) {
+      const native = await runtime.memory.unified.recall(query, {
+        projectKey: localProjectKey,
+        projectOnly: true,
+        includeKb: false,
+        limit: 8,
+      });
+      if (native.hits.length) {
+        return native.hits.map((h) => {
+          const raw = h.title ? `${h.title}：${h.content}` : h.content;
+          return {
+            text: raw.length > 500 ? `${raw.slice(0, 499)}…` : raw,
+            type: h.kind,
+            when: h.updatedAt ? new Date(h.updatedAt).toISOString().slice(0, 10) : undefined,
+          };
+        });
+      }
+    }
+    if (bridge) return await projectKnowledge(bridge, project, query);
+    return [];
+  };
   if (bridge) {
-    runtime.projectMemory = (project, query) => projectKnowledge(bridge, project, query);
     // The banks of the projects the user worked on in NexAgent this week are watched too: a bank that stopped taking
     // memories becomes a todo, as Core's own conditions do (memory-health.ts).
     health.external = async () => {
@@ -284,6 +310,11 @@ export async function createPersonalApp(options: AppOptions) {
     json(response, error instanceof IdentityError || error instanceof TodoConflict ? error.status : 400, { error: error instanceof Error ? error.message : "请求失败", ...(error instanceof IdentityError && error.status === 503 ? { code: "identity_unavailable" } : {}) });
   }); });
   const gateway = new DeviceGateway(store, () => { if (closing) return; runtime.completeDelegations(); runtime.startRecovered(); changed(); });
+  const revokeClient = async (sessionId: string) => {
+    if (identity) return identity.revoke(sessionId); // onSessionLost also unbinds the phone.
+    clients.revoke(sessionId);
+    gateway.closePhoneSession(sessionId);
+  };
   gateway.leases = leases;
   gateway.vault = vault;
   gateway.externalChannel = runtime.externalChannel;
@@ -299,6 +330,10 @@ export async function createPersonalApp(options: AppOptions) {
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
+  const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
+  cliHub.setAutoContextProvider((cwd, prompt, signal) =>
+    nexagentMemory.autoContext(cwd, prompt, prompt.trim() ? "recall" : "index", signal),
+  );
   const inFlightWakeups = new Set<string>();
   let wakeupScheduled = false;
   const wakeupPage = 50;
@@ -402,7 +437,7 @@ export async function createPersonalApp(options: AppOptions) {
     onReveal: (requestId) => cliSecrets.onReveal(requestId),
   };
   const tokendance = new TokenDanceClient(options.tokendance ?? tokendanceConfigFromEnv());
-  const coreDevices = (): CoreDeviceEntry[] => gateway.inventory().map((device) => {
+  const coreDevices = (): CoreDeviceEntry[] => gateway.inventory().filter((device) => device.platform !== "android").map((device) => {
     const ident = device.identity && typeof device.identity === "object" ? device.identity as Record<string, unknown> : null;
     const rawOwner = ident?.collectorOwner;
     return {
@@ -420,7 +455,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (!ownerIdentity) return null;
     return tokendance.bootstrapCollector(ownerIdentity, deviceName);
   };
-  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices });
+  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId });
   // The Host a browser may address, and the Origin its pages then carry. Shared by the HTTP routes and the stream socket.
   const hostAllowed = (host: string | undefined) => {
     if (!host) return false;
@@ -452,6 +487,17 @@ export async function createPersonalApp(options: AppOptions) {
   }
   const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, dictation: dictation.handleUpgrade });
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
+  runtime.phoneAllowed = task => {
+    if (runtime.taskOrigin(task) !== "owner" || runtime.isExternalTask(task) || groups.isExecution(task) || runtime.isTopicTask(task)?.audience === "public") return false;
+    // A system notification can enter an existing owner chat. Require an actual client input.
+    const input = store.get(`SELECT t.authorized_session_id,i.sender_session_id,json_extract(i.content_json,'$.role') role
+      FROM tasks t JOIN conversation_inputs i ON i.task_id=t.id WHERE t.id=? AND i.status='accepted' ORDER BY i.input_seq DESC LIMIT 1`, task);
+    if (!input || input.role === "system") return false;
+    const sessions = new Set([String(input.authorized_session_id), String(input.sender_session_id)]);
+    for (const id of sessions) if (finance.hasSession(id) || !clients.authenticateTokenSession(id)?.client_name) return false;
+    return true;
+  };
+  gateway.phoneAllowed = runtime.phoneAllowed;
   runtime.deviceExecutor = (call, args) => gateway.execute(call, args);
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
   runtime.onCancel = (taskId) => { gateway.cancelTask(taskId); jobs.releaseLeases(taskId); connectors.cancelTask(taskId); finance.cancelTask(taskId); feishu?.cancelTask(taskId); runtime.memory.ledger.client?.cancelTask(taskId); };
@@ -634,6 +680,29 @@ export async function createPersonalApp(options: AppOptions) {
       response.writeHead(200, { ...headers, "Content-Length": bytes.length });
       response.end(request.method === "HEAD" ? undefined : bytes);
     }
+    function streamLocalMediaFile(filePath: string, total: number, headers: Record<string, string | number>) {
+      const parsed = parseByteRange(typeof request.headers.range === "string" ? request.headers.range : undefined, total);
+      if (parsed.kind === "invalid") {
+        response.writeHead(416, { "Content-Range": `bytes */${total}`, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+        response.end();
+        return;
+      }
+      const start = parsed.kind === "range" ? parsed.start : 0;
+      const end = parsed.kind === "range" ? parsed.end : Math.max(0, total - 1);
+      const length = total === 0 ? 0 : end - start + 1;
+      const status = parsed.kind === "range" ? 206 : 200;
+      response.writeHead(status, {
+        ...headers,
+        "Accept-Ranges": "bytes",
+        "Content-Length": length,
+        ...(parsed.kind === "range" ? { "Content-Range": `bytes ${start}-${end}/${total}` } : {}),
+      });
+      if (request.method === "HEAD" || length === 0) { response.end(); return; }
+      const stream = createReadStream(filePath, { start, end });
+      stream.on("error", () => { if (!response.destroyed) response.destroy(); });
+      response.on("close", () => stream.destroy());
+      stream.pipe(response);
+    }
     async function serveCliImage(fileId: string, authorized: () => Promise<boolean>, ownerSession?: string) {
       response.setHeader("Cache-Control", "private, no-store");
       if (!await authorized()) { json(response, 401, { error: "Unauthorized" }); return; }
@@ -742,7 +811,7 @@ export async function createPersonalApp(options: AppOptions) {
       Readable.fromWeb(found.response.body as import("node:stream/web").ReadableStream).on("error", () => response.destroy()).pipe(response);
       return;
     }
-    if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: ["password"] } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
+    if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: await identity.loginMethods() } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
     if (identity && url.pathname === "/api/auth/status" && request.method === "GET") { json(response, 200, await identity.status(token, bootstrap)); return; }
     if (identity && ["/api/auth/logout", "/api/client/logout"].includes(url.pathname) && request.method === "POST") {
       const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); }
@@ -761,9 +830,49 @@ export async function createPersonalApp(options: AppOptions) {
       if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
       throttleLogin(remoteAddress);
       const data = await body(request);
-      if (url.pathname.endsWith("/start")) { json(response, 200, identity.start(data, bootstrap)); return; }
-      const login = await identity.respond(data, bootstrap);
+      // The user center rate-limits logins per client; Core signs the address it saw.
+      if (url.pathname.endsWith("/start")) {
+        const client = { ip: remoteAddress };
+        json(response, 200, data.method === "sms" ? await identity.startSms(data, client) : data.method === "browser" ? await identity.startBrowser(data, requestOrigin) : data.method === "apple" ? await identity.startApple(data) : identity.start(data, bootstrap));
+        return;
+      }
+      const login = await identity.respondLogin(data, bootstrap, { ip: remoteAddress });
+      if ("status" in login) { json(response, 200, login); return; }
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
+    }
+    if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {
+      // Polling only reads a transaction this client holds the binding token for; it does not spend the login budget.
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
+      const result = await identity.pollBrowser(await body(request));
+      if ("pending" in result) { json(response, 202, { status: "pending" }); return; }
+      if ("status" in result.login) { json(response, 200, result.login); return; }
+      setCookie(response, result.login.token, requestOrigin, result.login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, result.login); return;
+    }
+    if (identity && url.pathname === "/api/auth/callback" && request.method === "GET") {
+      // Settings use a wake-up page only. The authenticated client must poll the
+      // user center and explicitly confirm; a browser URL cannot bind anything.
+      const binding = url.searchParams.has("binding");
+      const { ok, appReturn } = binding ? { ok: false, appReturn: url.searchParams.get("app") === "1" } : await identity.browserCallback(url.searchParams, { ip: remoteAddress });
+      const title = binding ? "返回 NexBot" : ok ? "授权完成" : "登录未完成";
+      const note = binding ? "请回到账号设置查看授权结果。" : ok ? "请返回 NexBot 继续。" : "请回到 NexBot 重新登录。";
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" });
+      response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${appReturn ? '<meta http-equiv="refresh" content="0;url=nexbot://auth/complete">' : ""}<title>${title} · NexBot</title><body style="font:16px system-ui;margin:80px auto;padding:24px;max-width:420px"><h1>${title}</h1><p>${note}</p>${appReturn ? '<p><a href="nexbot://auth/complete">返回 NexBot</a></p>' : ""}</body></html>`);
+      return;
+    }
+    if (identity && url.pathname.startsWith("/api/account/") && request.method === "POST" && url.pathname !== "/api/account/delete") {
+      const action = url.pathname.slice("/api/account/".length);
+      if (action !== "methods" && action !== "link/start" && action !== "link/poll" && action !== "link/confirm") throw new IdentityError(404, "未知账号操作");
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号绑定须使用 HTTPS Core 地址");
+      if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") throw new IdentityError(403, "无效的账号请求");
+      if (action === "link/start" || action === "link/confirm") throttleLogin(remoteAddress);
+      const result = await identity.accountAction(action, token, await body(request), requestOrigin, { ip: remoteAddress });
+      json(response, 200, result); return;
+    }
+    if (identity && url.pathname === "/api/account/delete" && request.method === "POST") {
+      if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
+      if ((await body(request)).confirm !== "DELETE") { json(response, 400, { error: "请确认注销" }); return; }
+      await identity.deleteAccount(token, { ip: remoteAddress });
+      response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 202, { status: "deleting" }); return;
     }
     if (url.pathname === "/api/client/login" && request.method === "POST") {
       if (identity) throw new IdentityError(410, "请使用 NexorAI 账号登录");
@@ -919,7 +1028,101 @@ export async function createPersonalApp(options: AppOptions) {
         const data = request.method === "POST" ? await body(request) : {};
         if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
         const path = url.pathname.slice("/api/memory/library/".length);
+        const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
+        if (written !== undefined) { changed(); json(response, 200, written); return; }
         json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
+      }
+      if (url.pathname === "/api/memory/items" || url.pathname.startsWith("/api/memory/items/") || url.pathname === "/api/memory/auto-context") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有管理记忆的权限");
+        if (mutating && (request.headers["sec-fetch-site"] === "cross-site" || !request.headers["content-type"]?.startsWith("application/json"))) throw new IdentityError(403, "请求来源无效");
+        const data = request.method === "POST" ? await body(request) : {};
+        if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
+        if (url.pathname === "/api/memory/auto-context" && request.method === "POST") {
+          const mode = data.mode === "recall" || data.mode === "none" ? data.mode : "index";
+          const contextText = await nexagentMemory.autoContext(data.cwd, typeof data.prompt === "string" ? data.prompt : undefined, mode);
+          json(response, 200, { text: contextText }); return;
+        }
+        const sub = url.pathname === "/api/memory/items" ? "" : url.pathname.slice("/api/memory/items/".length);
+        if (request.method === "GET" && sub === "") {
+          const rawProject = url.searchParams.get("project");
+          json(response, 200, {
+            items: runtime.memory.unified.list({
+              projectKey: rawProject === "all" ? null : rawProject,
+              allScopes: url.searchParams.get("all") === "1" || rawProject === "all",
+              projectOnly: url.searchParams.get("projectOnly") === "1",
+              limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 50,
+            }),
+          }); return;
+        }
+        if (request.method === "GET" && sub === "status") {
+          json(response, 200, runtime.memory.unified.status()); return;
+        }
+        if (request.method === "POST" && sub === "recall") {
+          const rawProject = typeof data.project === "string" ? data.project.trim() : undefined;
+          json(response, 200, await runtime.memory.unified.recall(text(data.query, 1000), {
+            projectKey: rawProject === "all" ? null : rawProject,
+            allScopes: data.all === true || rawProject === "all",
+            projectOnly: data.projectOnly === true,
+            includeKb: data.includeKb === true,
+            limit: typeof data.limit === "number" ? data.limit : 10,
+          })); return;
+        }
+        if (request.method === "POST" && sub === "create") {
+          const sourceKind = typeof data.sourceKind === "string" && data.sourceKind.trim() ? data.sourceKind.trim().slice(0, 48) : "ui";
+          if (sourceKind === "session_auto" && !store.get("SELECT enabled FROM workspace_memory_settings WHERE id=1")?.enabled) {
+            json(response, 200, { created: false, skipped: "memory_disabled" }); return;
+          }
+          const rawExplicitProject = typeof data.project === "string" ? data.project.trim() : "";
+          if (rawExplicitProject.toLowerCase() === "all") {
+            json(response, 400, { error: "不能使用 project=all 创建记忆" }); return;
+          }
+          const normalizedProject = rawExplicitProject
+            ? normalizeProjectKey(rawExplicitProject)
+            : typeof data.cwd === "string" && data.cwd.trim()
+              ? (() => {
+                  const p = projectOf(data.cwd);
+                  return p === "未知项目" ? null : normalizeProjectKey(p, { fromPath: true });
+                })()
+              : null;
+          if (sourceKind === "session_auto" && data.scope !== "workspace" && !normalizedProject) {
+            json(response, 200, { created: false, skipped: "no_project" }); return;
+          }
+          const created = await runtime.memory.unified.create({
+            content: text(data.content, 10_000),
+            ...(typeof data.title === "string" ? { title: data.title } : {}),
+            ...(normalizedProject ? { projectKey: normalizedProject } : rawExplicitProject ? { projectKey: rawExplicitProject } : {}),
+            ...(typeof data.scope === "string" ? { scope: data.scope as "workspace" | "project" | "bot" } : {}),
+            ...(typeof data.botId === "string" ? { botId: data.botId } : {}),
+            ...(typeof data.kind === "string" ? { kind: data.kind as "fact" | "decision" | "rule" | "lesson" | "observation" } : {}),
+            ...(Array.isArray(data.tags) ? { tags: data.tags.filter((v): v is string => typeof v === "string") } : {}),
+            sourceKind,
+            actor: "owner",
+          });
+          changed(); json(response, 200, created); return;
+        }
+        if (request.method === "POST" && sub === "update") {
+          const updated = await runtime.memory.unified.update({
+            id: text(data.id, 100),
+            ...(typeof data.title === "string" ? { title: data.title } : {}),
+            ...(typeof data.content === "string" ? { content: data.content } : {}),
+            ...(typeof data.expectedVersion === "number" ? { expectedVersion: data.expectedVersion } : {}),
+            supersede: data.supersede === true,
+            actor: "owner",
+          });
+          changed(); json(response, 200, updated); return;
+        }
+        if (request.method === "POST" && sub === "delete") {
+          const deleted = runtime.memory.unified.delete(
+            text(data.id, 100),
+            typeof data.expectedVersion === "number" ? data.expectedVersion : undefined,
+            "owner",
+          );
+          changed(); json(response, 200, deleted); return;
+        }
+        if (request.method === "POST" && sub === "embed") {
+          json(response, 200, await runtime.memory.unified.embedPending(typeof data.limit === "number" ? data.limit : 64)); return;
+        }
+        throw new IdentityError(404, "记忆接口不存在");
       }
       if (url.pathname === "/api/memory/core" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取核心记忆的权限" }); return; }
@@ -929,7 +1132,21 @@ export async function createPersonalApp(options: AppOptions) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有使用 Agent 会话的权限" }); return; }
         const key = fileSessionKey(url.searchParams.get("key")), path = url.searchParams.get("path") ?? "";
         if (!key || !path || path.length > 4096) { json(response, 400, { error: "参数不合法", code: "invalid" }); return; }
-        sendFileBytes(await cliRoutes.files.raw(String(session.id), key, path, url.searchParams.get("download") === "1")); return;
+        const download = url.searchParams.get("download") === "1";
+        if (!download) {
+          const localMedia = await cliRoutes.files.localMedia(String(session.id), key, path).catch(() => null);
+          if (localMedia) {
+            streamLocalMediaFile(localMedia.origin, localMedia.size, {
+              "Content-Type": localMedia.mime,
+              "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(localMedia.name)}`,
+              "Content-Security-Policy": "sandbox; default-src 'none'; media-src 'self'; style-src 'unsafe-inline'",
+              "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, no-store",
+            });
+            return;
+          }
+        }
+        sendFileBytes(await cliRoutes.files.raw(String(session.id), key, path, download)); return;
       }
       if (url.pathname.startsWith("/api/cli-agents") && !mutating) {
         const result = await cliRoutes.handle({ method: request.method ?? "GET", pathname: url.pathname, search: url.searchParams, sessionId: String(session.id), owner: session.user_id === store.owner });
@@ -1158,6 +1375,43 @@ export async function createPersonalApp(options: AppOptions) {
         if (!store.get("SELECT 1 FROM conversations WHERE id=? AND status!='deleted' AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')",conv) || store.get("SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id WHERE t.conversation_id=? AND o.execution=1",conv)) throw new IdentityError(404,"会话不存在");
         json(response, 200, { messages: store.all("SELECT * FROM transcript WHERE conversation_id=? ORDER BY created_at,rowid", conv), streaming: [...runtime.workers.values()].filter((w) => store.get("SELECT conversation_id FROM tasks WHERE id=?", w.taskId)?.conversation_id === conv).map((w) => ({ taskId: w.taskId, text: w.streaming })) }); return;
       }
+      const loadPreviewAttachment = async (bot: unknown, attachmentId: unknown, hasPath: boolean, raw: boolean) => {
+        if (hasPath) throw new IdentityError(400, "请指定一个文件");
+        const botId = text(bot, 100), id = text(attachmentId, 100);
+        const source = await previewAttachment(files, botId, id, raw);
+        if (!await authenticate(token)) throw new IdentityError(401, "登录已失效");
+        files.authorize(id, botId);
+        return source;
+      };
+      if (isReadMethod && url.pathname === "/api/preview/raw") {
+        if (!targetBot || !store.get("SELECT 1 FROM bots WHERE id=? AND status!='deleted'", targetBot)) throw new IdentityError(404, "助手不存在");
+        const download = url.searchParams.get("download") === "1";
+        if (!url.searchParams.has("attachmentId")) {
+          const media = sharedFileMedia(node.config?.root, text(url.searchParams.get("path"), 1024));
+          if (media.kind === "video" || media.kind === "audio") {
+            const inline = !download;
+            streamLocalMediaFile(media.origin, media.size, {
+              "Content-Type": inline ? fileMime(media.name) : "application/octet-stream",
+              "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(media.name)}`,
+              "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff",
+              "Cache-Control": "private, no-store",
+            });
+            return;
+          }
+        }
+        const { name, bytes } = url.searchParams.has("attachmentId")
+          ? await loadPreviewAttachment(targetBot, url.searchParams.get("attachmentId"), url.searchParams.has("path"), true)
+          : sharedFileBytes(node.config?.root, text(url.searchParams.get("path"), 1024));
+        const kind = fileKind(name);
+        const inline = !download && (kind === "image" || kind === "audio" || kind === "video");
+        writeMediaBytes(bytes, {
+          "Content-Type": inline ? fileMime(name) : "application/octet-stream",
+          "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+          "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'", "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, no-store",
+        }, inline && kind !== "image");
+        return;
+      }
       if (url.pathname === "/api/preview" && request.method === "GET") {
         if (url.searchParams.has("callId")) {
           const callId = text(url.searchParams.get("callId"), 100);
@@ -1169,7 +1423,7 @@ export async function createPersonalApp(options: AppOptions) {
             try {
               const parsed = JSON.parse(String(call.result_json));
               const { images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
-              if (call.tool_name === "device.computer" && Array.isArray(images)) {
+              if ((call.tool_name === "device.computer" || call.tool_name === "device.phone") && Array.isArray(images)) {
                 const imgs = images
                   .filter((img): img is { mimeType: string; data: string } => !!img && typeof img === "object" && typeof (img as { mimeType?: unknown }).mimeType === "string" && typeof (img as { data?: unknown }).data === "string" && (img as { data: string }).data.length <= 2_800_000)
                   .slice(0, 1)
@@ -1181,7 +1435,10 @@ export async function createPersonalApp(options: AppOptions) {
           }
           json(response, 200, { kind: "tool", id: call.id, title: call.tool_name, status: call.status, arguments: call.arguments_json, content: resultPreview.slice(0, 24_000), ...(previewImages ? { images: previewImages } : {}), createdAt: call.created_at }); return;
         }
-        json(response, 200, filePreview(store, node.config?.root, text(url.searchParams.get("path"), 1024), targetBot)); return;
+        const source = url.searchParams.has("attachmentId")
+          ? await loadPreviewAttachment(targetBot, url.searchParams.get("attachmentId"), url.searchParams.has("path"), false)
+          : text(url.searchParams.get("path"), 1024);
+        json(response, 200, filePreview(store, node.config?.root, source, targetBot)); return;
       }
       if ((url.pathname === "/api/cli-agents/attach" || url.pathname === "/api/cli-agents/images") && request.method === "POST") {
         // the file itself is the body, not JSON: read it here, bounded, before the JSON reader could
@@ -1198,9 +1455,15 @@ export async function createPersonalApp(options: AppOptions) {
       if (!await authenticate(token)) throw new IdentityError(401, "登录已失效，请重新登录");
       if(typeof data.botId==="string" && store.get("SELECT 1 FROM bots WHERE id=? AND status='deleted'",data.botId)) throw new IdentityError(404,"助手不存在");
       if (url.pathname === "/api/clients/invite") { if (identity) throw new IdentityError(410, "请在其他设备使用同一账号登录"); json(response, 200, clients.invite(data.name)); changed(); return; }
-      if (url.pathname === "/api/clients/revoke") { if (identity) await identity.revoke(text(data.sessionId, 100)); else clients.revoke(text(data.sessionId, 100)); cliStream.closeSession(text(data.sessionId, 100)); dictation.closeSession(text(data.sessionId, 100)); cliRoutes.files.closeSession(text(data.sessionId, 100)); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/clients/revoke") {
+        const sessionId = text(data.sessionId, 100);
+        await revokeClient(sessionId);
+        cliStream.closeSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId);
+        changed(); json(response, 200, { ok: true }); return;
+      }
       if (request.method === "POST" && (url.pathname === "/api/preview/annotations" || url.pathname === "/api/preview/annotations/delete")) {
-        json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"))); return;
+        const source = data.attachmentId !== undefined ? await loadPreviewAttachment(data.botId, data.attachmentId, data.path !== undefined, false) : undefined;
+        json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
       }
       if (url.pathname === "/api/plugins/memory" || url.pathname === "/api/plugins/memory/test") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有配置记忆插件的权限" }); return; }
@@ -1215,7 +1478,7 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, await groups.handle(url.pathname.slice("/api/groups/".length), data, { session: String(session.id) }));
         return;
       }
-      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); if (session.id !== store.session) clients.revoke(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); if (session.id !== store.session) await revokeClient(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/connectors/oauth/start") {
         if (data.provider !== "gmail" && data.provider !== "github") throw new Error("不支持此连接器");
         json(response, 200, await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); })); return;
@@ -1459,6 +1722,12 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, gateway.pair(text(data.name, 80), String(session.id), platform, machineKey));
         return;
       }
+      if (url.pathname === "/api/devices/phone") {
+        if (request.method !== "POST" || session.user_id !== store.owner || !request.headers.authorization?.startsWith("Bearer ") || finance.hasSession(String(session.id)) || !session.client_name) throw new IdentityError(403, "请在 Android 客户端登录后授权");
+        if (store.get("SELECT 1 FROM devices WHERE session_id=? AND platform='android' AND status='revoked'", session.id)) throw new IdentityError(403, "手机授权已撤销，请重新登录");
+        response.setHeader("Cache-Control", "no-store");
+        json(response, 200, gateway.phoneTicket(String(session.id))); return;
+      }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/devices/delete") {
         const deviceId = optionalText(data.deviceId, 100);
@@ -1476,8 +1745,7 @@ export async function createPersonalApp(options: AppOptions) {
         }
         if (sessionId && sessionId !== String(session.id)) {
           try {
-            if (identity) await identity.revoke(sessionId);
-            else clients.revoke(sessionId);
+            await revokeClient(sessionId);
           } catch { /* session may already be expired or revoked */ }
           cliStream.closeSession(sessionId);
           dictation.closeSession(sessionId);
@@ -1497,8 +1765,7 @@ export async function createPersonalApp(options: AppOptions) {
           }
           if (item.sessionId && item.sessionId !== String(session.id)) {
             try {
-              if (identity) await identity.revoke(item.sessionId);
-              else clients.revoke(item.sessionId);
+              await revokeClient(item.sessionId);
             } catch { /* ignore */ }
             cliStream.closeSession(item.sessionId);
             dictation.closeSession(item.sessionId);
@@ -1520,7 +1787,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (!options.uiDir) { response.writeHead(404); response.end(); return; }
     const root = path.resolve(options.uiDir), file = path.resolve(root, "." + decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname));
     if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile()) { response.writeHead(404); response.end(); return; }
-    const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
+    const types: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp" };
     // Vite names everything under /assets/ by content hash, so those files can be cached indefinitely; the HTML entry must always revalidate.
     const cacheControl = url.pathname.startsWith("/assets/") ? "public, max-age=31536000, immutable"
       : /^(?:\/companions\/|\/feishu-avatars\/|\/feishu-logo\.png$)/.test(url.pathname) ? "public, max-age=300" : "no-cache";
@@ -1580,7 +1847,7 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliSupervisor, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
@@ -1591,7 +1858,7 @@ export async function createPersonalApp(options: AppOptions) {
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
-    cliStream.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close();
+    cliStream.close(); cliMemoryKb.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
     try { archiveUploads.close(); } finally { store.close(); }

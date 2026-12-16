@@ -6,7 +6,10 @@ import { DaemonError } from "./codex-daemon.ts";
 const exec = promisify(execFile);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACK = /^Queued message (\S+) for thread ([\da-f-]+)\.$/i;
-export const CODEX_QUEUE_HELP = /\bcodex queue\b[^\n]*--thread <THREAD>[^\n]*--message <TEXT>/;
+// clap may wrap the usage, reorder options or list them only under Options.
+// Require the queue command itself and both value-taking flags, not a mention
+// of `queue` in another subcommand's help.
+export const CODEX_QUEUE_HELP = /^[ \t]*(?:Usage:\s*)?codex(?:\.exe)?\s+queue(?=\s|$)(?=[\s\S]*(?:\s|\[)--thread\s+<THREAD(?:_ID)?>)(?=[\s\S]*(?:\s|\[)--message\s+<(?:TEXT|MESSAGE)>)/im;
 
 export interface CodexQueueTarget {
   file: string;
@@ -47,17 +50,24 @@ export function canConsumeCodexQueue(version: string | undefined): boolean {
   return !!stable && (Number(stable[1]) > 0 || Number(stable[2]) >= 172);
 }
 
-export async function tryManagedCodexQueue(target: CodexQueueTarget & { version: string }, beforeWrite: () => Promise<number>, execute: Run = run): Promise<boolean> {
+type QueueFallback = "target" | "probe" | "version" | "unsupported";
+
+export async function tryManagedCodexQueue(target: CodexQueueTarget & { version: string; onFallback?: (reason: QueueFallback) => void }, beforeWrite: () => Promise<number>, execute: Run = run): Promise<boolean> {
+  const unavailable = (reason: QueueFallback) => {
+    target.onFallback?.(reason);
+    return false;
+  };
   const paths = target.platform === "win32" ? path.win32 : path.posix;
   if (!canConsumeCodexQueue(target.version) || !UUID.test(target.threadId) || !paths.isAbsolute(target.home) || !paths.isAbsolute(target.file) ||
-    (target.platform === "win32" && !target.file.toLowerCase().endsWith(".exe"))) return false;
+    (target.platform === "win32" && !target.file.toLowerCase().endsWith(".exe"))) return unavailable("target");
   const probe = queueOptions(target, 3_000);
   let version: string, help: string;
   try {
     const results = await Promise.all([execute(target.file, ["--version"], probe), execute(target.file, ["queue", "--help"], probe)]);
     [version, help] = results.map((result) => result.stdout);
-  } catch { return false; }
-  if (version.trim() !== `codex-cli ${target.version}` || !CODEX_QUEUE_HELP.test(help)) return false;
+  } catch { return unavailable("probe"); }
+  if (version.trim() !== `codex-cli ${target.version}`) return unavailable("version");
+  if (!CODEX_QUEUE_HELP.test(help)) return unavailable("unsupported");
   const timeout = await beforeWrite();
   const stdout = await enqueueCodexText(target, execute, timeout);
   if (ACK.exec(stdout.trim())?.[2] !== target.threadId) throw new DaemonError("unknown", "Codex 未确认目标会话的队列收件");

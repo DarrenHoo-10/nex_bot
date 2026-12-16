@@ -84,50 +84,51 @@ struct SettingsModelView: View {
     private var connections: [ModelConnection] { workspace.state?.connections ?? [] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            if let selected {
-                Button { self.selected = nil } label: { Label("供应商", systemImage: "chevron.left").font(.subheadline) }
-                    .buttonStyle(.plain).foregroundStyle(Theme.muted)
-                if selected == "new" {
-                    ProviderFormIOS(workspace: workspace, connection: nil, onDone: { self.selected = $0 }).padding(14).cardStyle()
-                } else if let connection = connections.first(where: { $0.id == selected }) {
-                    ProviderFormIOS(workspace: workspace, connection: connection, onDone: { _ in }).padding(14).cardStyle().id("\(connection.id)-\(connection.version)")
-                    if connection.configured { ProviderModelsIOS(workspace: workspace, connection: connection).padding(14).cardStyle().id("models-\(connection.id)") }
-                } else {
-                    Text("这个供应商已删除").foregroundStyle(Theme.muted)
-                }
-            } else {
-                PageHeading(title: "模型")
-                VStack(spacing: 0) {
-                    ForEach(Array(connections.enumerated()), id: \.element.id) { index, connection in
-                        if index > 0 { Divider() }
-                        Button { selected = connection.id } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "shippingbox").foregroundStyle(Theme.muted)
-                                Text(connection.name).foregroundStyle(Theme.foreground).lineLimit(1)
-                                if connection.isDefault { StatusChip(text: "默认", tone: .good) }
-                                Spacer()
-                                Circle().fill(connection.usable ? Theme.success : Theme.offline.opacity(0.5)).frame(width: 8, height: 8)
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
-                            }
-                            .padding(.horizontal, 14).frame(minHeight: 50).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain).accessibilityLabel(connection.name)
-                    }
-                    if !connections.isEmpty { Divider() }
-                    Button { selected = "new" } label: {
-                        Label("添加供应商", systemImage: "plus").font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 14).frame(minHeight: 50).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Theme.brand)
-                }
-                .cardStyle()
-                ImageModelSection(workspace: workspace)
-                    .id("\(workspace.state?.config?.providerID ?? "")|\(workspace.state?.config?.endpoint ?? "")")
-                TranslationModelSection(workspace: workspace)
-                SummaryModelSection(workspace: workspace)
-                RetrievalSection(workspace: workspace)
+        VStack(alignment: .leading, spacing: 16) {
+            PageHeading(title: "模型")
+            ModelSettingsSections(workspace: workspace) { _ in
+                VStack(alignment: .leading, spacing: 16) { providerSettings }
             }
+        }
+    }
+
+    @ViewBuilder private var providerSettings: some View {
+        if let selected {
+            Button { self.selected = nil } label: { Label("供应商", systemImage: "chevron.left").font(.subheadline) }
+                .buttonStyle(.plain).foregroundStyle(Theme.muted)
+            if selected == "new" {
+                ProviderFormIOS(workspace: workspace, connection: nil, onDone: { self.selected = $0 }).padding(14).cardStyle()
+            } else if let connection = connections.first(where: { $0.id == selected }) {
+                ProviderFormIOS(workspace: workspace, connection: connection, onDone: { _ in }).padding(14).cardStyle().id("\(connection.id)-\(connection.version)")
+                if connection.configured { ProviderModelsIOS(workspace: workspace, connection: connection).padding(14).cardStyle().id("models-\(connection.id)") }
+            } else {
+                Text("这个供应商已删除").foregroundStyle(Theme.muted)
+            }
+        } else {
+            VStack(spacing: 0) {
+                ForEach(Array(connections.enumerated()), id: \.element.id) { index, connection in
+                    if index > 0 { Divider() }
+                    Button { selected = connection.id } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "shippingbox").foregroundStyle(Theme.muted)
+                            Text(connection.name).foregroundStyle(Theme.foreground).lineLimit(1)
+                            if connection.isDefault { StatusChip(text: "默认", tone: .good) }
+                            Spacer()
+                            Circle().fill(connection.usable ? Theme.success : Theme.offline.opacity(0.5)).frame(width: 8, height: 8)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
+                        }
+                        .padding(.horizontal, 14).frame(minHeight: 50).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityLabel(connection.name)
+                }
+                if !connections.isEmpty { Divider() }
+                Button { selected = "new" } label: {
+                    Label("添加供应商", systemImage: "plus").font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14).frame(minHeight: 50).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(Theme.brand)
+            }
+            .cardStyle()
         }
     }
 }
@@ -158,11 +159,18 @@ private struct ProviderFormIOS: View {
                     Toggle("启用供应商", isOn: Binding(get: { connection.enabled }, set: { value in run { try await workspace.updateConnection(connection, enabled: value) } }))
                         .labelsHidden().disabled(saving || connection.isDefault)
                     Menu {
-                        Button(connection.isDefault ? "已是默认供应商" : "设为默认供应商") { run { try await workspace.setDefaultConnection(id: connection.id) } }.disabled(connection.isDefault)
                         Button("删除供应商", role: .destructive) { confirmRemove = true }.disabled(connection.isDefault)
                     } label: { Image(systemName: "ellipsis.circle").foregroundStyle(Theme.muted) }
                         .accessibilityLabel("更多操作")
                 }
+            }
+            if let connection, connection.configured {
+                ProviderDefaultModel(workspace: workspace, connection: connection, saving: saving, onDefault: {
+                    run { try await workspace.setDefaultConnection(id: connection.id, version: connection.version) }
+                }, onModel: { model in
+                    run { try await workspace.updateConnection(connection, defaultModel: model) }
+                })
+                Divider()
             }
             FormField(title: "名称") { TextField("例如：公司 API", text: edited($name)).autocorrectionDisabled() }
             FormField(title: "Base URL") {

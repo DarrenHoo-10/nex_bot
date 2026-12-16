@@ -1,12 +1,17 @@
 import SwiftUI
+import AVFoundation
 import AVKit
 import WebKit
 import ImageIO
+import PDFKit
+import UniformTypeIdentifiers
 import NexClientKit
 #if os(macOS)
 import AppKit
+import Quartz
 #else
 import UIKit
+import QuickLook
 #endif
 
 // The NexAgent file viewer (web: src/personal/cli-agents/FileTab.tsx). Files an agent names in a reply,
@@ -48,12 +53,14 @@ struct AgentFileLinks: ViewModifier {
 
     func body(content: Content) -> some View {
         let sessionKey = key
+        let sessionItems = model.transcript(sessionKey).items
         content
             .environment(\.chatLocalFileLinks, true)
             .environment(\.agentOpenFile, AgentOpenFileAction(model: model, key: sessionKey) { ref in target = AgentFileTarget(key: sessionKey, ref: ref) })
             .environment(\.openURL, OpenURLAction { url in
-                guard let ref = ChatLinks.fileRef(from: url) else { return .systemAction }
-                target = AgentFileTarget(key: sessionKey, ref: ref)
+                guard let ref = ChatLinks.fileRef(from: url) else { return Markdown.isOpenable(url) ? .systemAction : .discarded }
+                let resolved = CliFileRefs.resolvingBareName(ref, in: sessionItems)
+                target = AgentFileTarget(key: sessionKey, ref: resolved)
                 return .handled
             })
             .sheet(item: $target) { target in
@@ -90,32 +97,21 @@ enum AgentFileTools {
         return edit.contains { lower.hasPrefix($0) }
     }
 
-    /// The HTML pages each turn (the blocks since the last user message) wrote or changed, most recent
-    /// first, keyed by the turn's final reply: its page cards (web `htmlPagesByReply`).
-    static func pagesByReply(_ blocks: [CliBlock], tails: Set<String>) -> [String: [String]] {
-        var byReply: [String: [String]] = [:]
+    /// Delivered pages are part of the conversation, even if there is no textual final reply.
+    /// Never open the process log to discover them. Only classic Cores need local extraction.
+    static func pages(for turn: CliConversationTurn) -> [String] {
+        guard let details = turn.localDetails else { return turn.info.pages ?? [] }
         var pages: [String] = []
-        for block in blocks {
-            switch block {
-            case .user:
-                pages = []
-            case .activity(_, let items):
-                for item in items where item.kind == .tool && item.status != .error && isEdit(item.name) {
-                    for line in item.input.split(whereSeparator: \.isNewline) {
-                        guard let ref = CliFileRefs.parse(String(line), loose: true) else { continue }
-                        let lower = ref.path.lowercased()
-                        guard lower.hasSuffix(".html") || lower.hasSuffix(".htm") else { continue }
-                        pages.removeAll { $0.lowercased() == lower }
-                        pages.append(ref.path)
-                    }
-                }
-            case .assistant(let item):
-                if tails.contains(item.id), !pages.isEmpty { byReply[item.id] = Array(pages.reversed()) }
-            case .notice:
-                break
+        for item in details where item.kind == .tool && item.status == .ok && isEdit(item.name) {
+            for line in item.input.split(whereSeparator: \.isNewline) {
+                guard let ref = CliFileRefs.parse(String(line), loose: true) else { continue }
+                let lower = ref.path.lowercased()
+                guard lower.hasSuffix(".html") || lower.hasSuffix(".htm") else { continue }
+                pages.removeAll { $0.lowercased() == lower }
+                pages.append(ref.path)
             }
         }
-        return byReply
+        return Array(pages.reversed().prefix(20))
     }
 
     /// Every path of a multi-file edit (a Codex patch lists one per line), nil unless each line is one.
@@ -238,10 +234,7 @@ struct AgentFileViewer: View {
     @State private var mode: Mode = .preview
     @State private var page: URL?
     @State private var pageError = ""
-    @State private var image: CGImage?
-    @State private var player: AVPlayer?
-    @State private var mediaFile: URL?
-    @State private var mediaError = ""
+    @State private var original: FileOriginal?
     @State private var notice = ""
 
     private enum Mode: Hashable { case preview, source }
@@ -300,14 +293,13 @@ struct AgentFileViewer: View {
             }
         }
         .task(id: "\(ref.path)|\(reload)") { await load() }
-        .onChange(of: ref.path) { _, _ in mode = .preview }
+        .onChange(of: ref, initial: true) { _, next in mode = next.line == nil ? .preview : .source }
         .task(id: pageKey) { await loadPage() }
         .task(id: notice) {
             guard !notice.isEmpty else { return }
             try? await Task.sleep(for: .seconds(1.8))
             if !Task.isCancelled { notice = "" }
         }
-        .onDisappear { clearMedia() }
     }
 
     // MARK: Header
@@ -328,7 +320,7 @@ struct AgentFileViewer: View {
             }
             .help(absolutePath)
             Spacer(minLength: 8)
-            if view?.kind == .html || view?.kind == .markdown {
+            if view?.kind == .html || view?.kind == .markdown || (view?.kind == .image && lines != nil && original != nil) {
                 Picker("显示方式", selection: $mode) {
                     Text("预览").tag(Mode.preview)
                     Text("源码").tag(Mode.source)
@@ -337,11 +329,14 @@ struct AgentFileViewer: View {
                 .labelsHidden()
                 .fixedSize()
             }
+            if let original { FileSaveButton(original: original).id(original.id) }
             iconButton("arrow.clockwise", label: "重新读取") { reload += 1 }
             Menu {
                 #if os(macOS)
                 if local {
-                    Button(view?.kind == .html ? "在浏览器中打开" : "用默认应用打开") { openLocally(reveal: false) }
+                    if let view, view.kind != .binary, view.kind != .pdf {
+                        Button(view.kind == .html ? "在浏览器中打开" : "用默认应用打开") { openLocally(reveal: false) }
+                    }
                     Button("在访达中显示") { openLocally(reveal: true) }
                 }
                 #endif
@@ -404,32 +399,23 @@ struct AgentFileViewer: View {
                 // a link inside a Markdown file resolves against that file's folder
                 .environment(\.chatLocalFileLinks, true)
                 .environment(\.openURL, OpenURLAction { url in
-                    guard let next = ChatLinks.fileRef(from: url) else { return .systemAction }
+                    guard let next = ChatLinks.fileRef(from: url) else { return Markdown.isOpenable(url) ? .systemAction : .discarded }
                     follow(next, from: view.path)
                     return .handled
                 })
-            case .image:
-                if let image {
-                    Image(image, scale: 1, label: Text(view.name)).resizable().scaledToFit()
-                        .frame(maxWidth: CGFloat(image.width), maxHeight: CGFloat(image.height))
-                        .padding(16)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .image, .video, .audio, .pdf, .binary:
+                if let lines, mode == .source || original == nil {
+                    AgentFileSource(lines: lines, line: ref.line, endLine: ref.endLine)
+                } else if let localURL = localMediaURL(for: view) {
+                    NativeFilePreview(
+                        kind: view.kind,
+                        original: original ?? FileOriginal(name: view.name) { try Data(contentsOf: localURL) },
+                        localMediaURL: localURL
+                    ).id(localURL)
+                } else if let original {
+                    NativeFilePreview(kind: view.kind, original: original).id(original.id)
                 } else {
-                    mediaState
-                }
-            case .video, .audio:
-                if let player {
-                    VideoPlayer(player: player)
-                } else {
-                    mediaState
-                }
-            case .pdf, .binary:
-                state {
-                    Text("无法预览这种文件").fontWeight(.semibold).foregroundStyle(Theme.nexAgentInk)
-                    Text(Self.size(view.size)).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                    #if os(macOS)
-                    if local { Button("用默认应用打开") { openLocally(reveal: false) }.buttonStyle(.bordered) }
-                    #endif
+                    state { Text("文件超过 8 MB，请在电脑上打开").foregroundStyle(Theme.nexAgentMuted) }
                 }
             default:
                 if let lines {
@@ -443,14 +429,6 @@ struct AgentFileViewer: View {
         }
     }
 
-    @ViewBuilder private var mediaState: some View {
-        if mediaError.isEmpty {
-            state { ProgressView() }
-        } else {
-            state { Text(mediaError).foregroundStyle(Theme.danger).multilineTextAlignment(.center) }
-        }
-    }
-
     private func state<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(spacing: 10) { content() }
             .font(.callout)
@@ -460,19 +438,19 @@ struct AgentFileViewer: View {
 
     private func footer(_ view: CliFileView) -> String {
         let device = session.flatMap { session in model.devices.first { $0.id == session.deviceId }?.name }
-        let parts: [String?] = [device, view.updatedAt > 0 ? Self.ago(view.updatedAt) : nil, Self.size(view.size), view.truncated ? "只显示开头部分" : nil]
+        let partial = view.truncated && (view.kind != .image || mode == .source || original == nil)
+        let parts: [String?] = [device, view.updatedAt > 0 ? Self.ago(view.updatedAt) : nil, Self.size(view.size), partial ? "只显示开头部分" : nil]
         return parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     // MARK: Loading
 
     private func load() async {
-        view = nil; meta = nil; lines = nil; error = ""; page = nil; pageError = ""; image = nil; mediaError = ""
-        clearMedia()
+        view = nil; meta = nil; lines = nil; error = ""; page = nil; pageError = ""; original = nil
         do {
             let file = try await model.file(target.key, path: ref.path)
             try Task.checkCancellation()
-            if let content = file.content, file.kind == .text || file.kind == .markdown || file.kind == .html {
+            if let content = file.content, CliFileRefs.canHaveSource(file.kind, name: file.name) {
                 let spans = file.highlights
                 let laidOut = await Task.detached { agentSourceLines(content, highlights: spans) }.value
                 try Task.checkCancellation()
@@ -484,12 +462,12 @@ struct AgentFileViewer: View {
                     AgentPageMetas.remember(parsed, key: target.key, paths: [ref.path, file.path])
                 }
             }
-            view = file
-            switch file.kind {
-            case .image: await loadImage(file)
-            case .video, .audio: await loadMedia(file)
-            default: break
+            if file.size <= CliFileView.rawLimit {
+                original = FileOriginal(name: file.name) { [model, key = target.key, path = file.path] in
+                    try await model.fileBytes(key, path: path)
+                }
             }
+            view = file
         } catch {
             if !Task.isCancelled { self.error = CliErrorText.text(for: error, fallback: "读取文件失败") }
         }
@@ -504,40 +482,6 @@ struct AgentFileViewer: View {
         } catch {
             if !Task.isCancelled { pageError = CliErrorText.text(for: error, fallback: "无法预览这个页面") }
         }
-    }
-
-    private func loadImage(_ file: CliFileView) async {
-        do {
-            let data = try await model.fileBytes(target.key, path: file.path)
-            let decoded = await Task.detached { agentFileImage(data) }.value
-            guard !Task.isCancelled else { return }
-            if let decoded { image = decoded } else { mediaError = "无法显示这张图片" }
-        } catch {
-            if !Task.isCancelled { mediaError = CliErrorText.text(for: error, fallback: "读取文件失败") }
-        }
-    }
-
-    private func loadMedia(_ file: CliFileView) async {
-        do {
-            let data = try await model.fileBytes(target.key, path: file.path)
-            guard !Task.isCancelled else { return }
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("NexAgentFiles", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let ext = CliFileRefs.fileExtension(file.name)
-            let url = folder.appendingPathComponent(UUID().uuidString + (ext.isEmpty ? "" : "." + ext))
-            try data.write(to: url, options: .atomic)
-            mediaFile = url
-            player = AVPlayer(url: url)
-        } catch {
-            if !Task.isCancelled { mediaError = CliErrorText.text(for: error, fallback: "读取文件失败") }
-        }
-    }
-
-    private func clearMedia() {
-        player?.pause()
-        player = nil
-        if let mediaFile { try? FileManager.default.removeItem(at: mediaFile) }
-        mediaFile = nil
     }
 
     private func follow(_ next: CliFileRef, from file: String) {
@@ -557,6 +501,19 @@ struct AgentFileViewer: View {
         UIPasteboard.general.string = absolutePath
         #endif
         notice = "已复制路径"
+    }
+
+    private func localMediaURL(for view: CliFileView) -> URL? {
+        #if os(macOS)
+        guard local, view.kind == .video || view.kind == .audio else { return nil }
+        let expanded = (view.path as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue else { return nil }
+        return URL(fileURLWithPath: expanded)
+        #else
+        return nil
+        #endif
     }
 
     #if os(macOS)
@@ -598,6 +555,209 @@ struct AgentFileViewer: View {
         return "\(day.month ?? 0)/\(day.day ?? 0) 修改"
     }
 }
+
+// MARK: - Originals shared by the assistant reader and NexAgent
+
+/// Only lives as long as this preview. Save the original bytes, not a rendered or truncated copy.
+@MainActor final class FileOriginal: Identifiable {
+    let name: String
+    private let fetch: @MainActor () async throws -> Data
+    private var cached: Data?
+
+    init(name: String, fetch: @escaping @MainActor () async throws -> Data) {
+        let basename = CliFileRefs.fileName(name)
+        self.name = ["", ".", ".."].contains(basename) ? "附件" : basename
+        self.fetch = fetch
+    }
+
+    func read() async throws -> Data {
+        if let cached { return cached }
+        let bytes = try await fetch()
+        try Task.checkCancellation()
+        if bytes.count <= CliFileView.rawLimit { cached = bytes }
+        return bytes
+    }
+}
+
+struct FileSaveButton: View {
+    let original: FileOriginal
+    @State private var loading = false
+    @State private var exporting = false
+    @State private var data: Data?
+    @State private var failure: String?
+
+    var body: some View {
+        Button { loading = true } label: {
+            Group {
+                if loading { ProgressView().controlSize(.small) }
+                else { Image(systemName: "square.and.arrow.down") }
+            }.frame(width: 28, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(loading).help("下载原文件").accessibilityLabel("下载原文件")
+        .task(id: loading) {
+            guard loading else { return }
+            defer { loading = false }
+            do {
+                data = try await original.read()
+                exporting = true
+            } catch { if !Task.isCancelled { failure = message(of: error) } }
+        }
+        .fileExporter(isPresented: $exporting, item: data, contentTypes: [.data], defaultFilename: original.name, onCompletion: { result in
+            if case .failure(let error) = result { failure = message(of: error) }
+            data = nil
+        }, onCancellation: { data = nil })
+        .alert("下载失败", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+    }
+}
+
+/// Native, read-only renderers. Unknown binaries never reach Quick Look, a web view or another app.
+struct NativeFilePreview: View {
+    let kind: CliFileKind
+    let original: FileOriginal
+    var localMediaURL: URL? = nil
+    @State private var image: CGImage?
+    @State private var vector: Image?
+    @State private var player: AVPlayer?
+    @State private var pdf: PDFDocument?
+    @State private var temporary: URL?
+    @State private var office: URL?
+    @State private var error = ""
+
+    var body: some View {
+        ZStack {
+            if !error.isEmpty {
+                Text(error).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).padding()
+            } else if let image {
+                Image(image, scale: 1, label: Text(original.name)).resizable().scaledToFit()
+                    .frame(maxWidth: CGFloat(image.width), maxHeight: CGFloat(image.height)).padding(16)
+            } else if let vector {
+                vector.resizable().scaledToFit().padding(16).accessibilityLabel(original.name)
+            } else if let player {
+                VideoPlayer(player: player)
+            } else if let pdf {
+                NativePDF(document: pdf)
+            } else if let office {
+                OfficePreview(url: office)
+            } else { ProgressView() }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task { await load() }
+        .onDisappear {
+            player?.pause(); player = nil; office = nil
+            if let temporary { try? FileManager.default.removeItem(at: temporary) }
+            temporary = nil
+        }
+    }
+
+    private func load() async {
+        error = ""
+        guard kind != .binary || CliFileRefs.isOfficeFile(original.name) else { error = "无法预览这种文件"; return }
+        if (kind == .video || kind == .audio), let localMediaURL {
+            guard CliFileRefs.kindByName(original.name) == kind else { error = "无法播放此文件"; return }
+            let asset = AVURLAsset(url: localMediaURL, options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
+            let playable = (try? await asset.load(.isPlayable)) ?? false
+            guard !Task.isCancelled else { return }
+            guard playable else { error = "无法播放此文件"; return }
+            player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            return
+        }
+        do {
+            let data = try await original.read()
+            try Task.checkCancellation()
+            switch kind {
+            case .image:
+                let decoded = await Task.detached { agentFileImage(data) }.value
+                try Task.checkCancellation()
+                if let decoded { image = decoded; return }
+                // Some OS versions expose SVG through the platform image decoder but not ImageIO.
+                // Never load XML as a web page; the reader still offers the source if decoding fails.
+                if CliFileRefs.fileExtension(original.name) == "svg" {
+                    #if os(macOS)
+                    if let native = NSImage(data: data) { vector = Image(nsImage: native); return }
+                    #else
+                    if let native = UIImage(data: data) { vector = Image(uiImage: native); return }
+                    #endif
+                }
+                error = "无法显示这张图片"
+            case .pdf:
+                guard let document = PDFDocument(data: data), !document.isLocked, document.pageCount > 0 else {
+                    error = "无法预览此 PDF"; return
+                }
+                pdf = document
+            case .binary, .video, .audio:
+                let ext = CliFileRefs.fileExtension(original.name)
+                if kind == .binary {
+                    // Only genuine OOXML/OLE containers, never e.g. HTML renamed to .xls.
+                    let modern = ["docx", "xlsx", "pptx"].contains(ext)
+                    let signature: [UInt8] = modern ? [0x50, 0x4b, 0x03, 0x04] : [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
+                    guard data.starts(with: signature) else { error = "无法预览此文档"; return }
+                } else if CliFileRefs.kindByName(original.name) != kind || data.starts(with: "#EXTM3U".utf8) {
+                    error = "无法播放此文件"; return
+                }
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+                try data.write(to: url, options: .atomic)
+                temporary = url
+                if kind == .binary {
+                    #if os(iOS)
+                    guard QLPreviewController.canPreview(url as NSURL) else { error = "无法预览此文档"; return }
+                    #endif
+                    office = url
+                } else {
+                    // Even a local movie can contain references to other files or remote resources.
+                    let asset = AVURLAsset(url: url, options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
+                    let playable = (try? await asset.load(.isPlayable)) ?? false
+                    try Task.checkCancellation()
+                    guard playable else { error = "无法播放此文件"; return }
+                    player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                }
+            default: error = "无法预览这种文件"
+            }
+        } catch { if !Task.isCancelled { self.error = message(of: error) } }
+    }
+}
+
+@MainActor private struct NativePDF {
+    let document: PDFDocument
+    final class Coordinator: NSObject, PDFViewDelegate {
+        // PDFKit otherwise hands links in the document to the system.
+        func pdfViewWillClick(onLink sender: PDFView, with url: URL) {}
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeView(_ delegate: Coordinator) -> PDFView {
+        let view = PDFView()
+        view.delegate = delegate
+        view.document = document
+        view.autoScales = true
+        return view
+    }
+}
+
+#if os(macOS)
+extension NativePDF: NSViewRepresentable {
+    func makeNSView(context: Context) -> PDFView { makeView(context.coordinator) }
+    func updateNSView(_ view: PDFView, context: Context) {}
+}
+
+private struct OfficePreview: NSViewRepresentable {
+    let url: URL
+    func makeNSView(context: Context) -> NSView {
+        let view: QLPreviewView? = QLPreviewView(frame: .zero, style: .normal)
+        guard let view else { return NSTextField(labelWithString: "无法预览此文档") }
+        view.autostarts = false
+        view.previewItem = url as NSURL
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) {}
+    static func dismantleNSView(_ view: NSView, coordinator: ()) { (view as? QLPreviewView)?.close() }
+}
+#else
+extension NativePDF: UIViewRepresentable {
+    func makeUIView(context: Context) -> PDFView { makeView(context.coordinator) }
+    func updateUIView(_ view: PDFView, context: Context) {}
+}
+#endif
 
 // MARK: - Source
 

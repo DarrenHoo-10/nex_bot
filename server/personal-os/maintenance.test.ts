@@ -8,7 +8,7 @@ import { createPersonalApp } from './index.ts';
 import { startFakePersonalMemory } from './testing/fake-personal-memory.ts';
 import { CoreStore } from './store.ts';
 import { assistantCompletion, maintainUsage, MAINTAIN_DAILY_TOKENS } from './assistant-model.ts';
-import { MAINTAIN_IDLE_MS, branchOf, maintenanceWork, projectEntries, reductionLimits } from './context-tools.ts';
+import { MAINTAIN_IDLE_MS, branchOf, entryText, historySource, maintenanceWork, projectEntries, reductionLimits } from './context-tools.ts';
 import { ChatFiles } from './chat-files.ts';
 import { tokens } from './token-estimate.ts';
 
@@ -95,6 +95,22 @@ const big = '资料'.repeat(1500);
 
 describe('Background maintenance of the projection', () => {
   describe('decision', () => {
+    it('keeps replay signatures in the projection without inflating maintenance, history summaries or text retrieval', () => {
+      const signature = 'OPAQUE-REPLAY'.repeat(30000);
+      const { entries } = build([{ text: '第一轮' }, { text: '第二轮' }], manager => {
+        manager.appendMessage({ role: 'assistant', content: [{ type: 'thinking', thinking: '合成内容', thinkingSignature: signature }], stopReason: 'stop', timestamp: 5 } as never);
+      });
+      const items = projectEntries(entries);
+      const source = historySource(items.map(item => item.sourceEntry), new Map(items.map(item => [item.sourceEntry.id, item.messages])));
+      for (const text of [JSON.stringify(source), entryText(entries.at(-1)!)]) {
+        expect(text).toContain('合成内容');
+        expect(text).not.toContain('OPAQUE-REPLAY');
+      }
+      const verdict = maintenanceWork(entries, params);
+      expect(verdict.work).toBe(false);
+      expect(verdict.estimate).toBeLessThan(verdict.trigger);
+      expect(JSON.stringify(entries.at(-1))).toContain(signature);
+    });
     it('has no work without a stored projection, for small turns and for the latest completed turn however large', () => {
       expect(maintenanceWork(undefined, params)).toMatchObject({ work: false, reason: null });
       expect(maintenanceWork(build([{ text: '你好' }]).entries, params).work).toBe(false);

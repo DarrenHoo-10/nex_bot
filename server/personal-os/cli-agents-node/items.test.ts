@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ITEM_TEXT_MAX, SUMMARY_MAX, TOOL_OUTPUT_MAX, parseCliItem, utf8ByteLength, type CliItem } from "../../../shared/cli-agents.ts";
-import { REMOTE_STOP_TEXT, claudeRecordToItems, codexRecordToItems, summarizeInput, type ItemContext } from "./items.ts";
+import { REMOTE_STOP_TEXT, buildUserItem, claudeRecordToItems, codexRecordToItems, summarizeInput, type ItemContext } from "./items.ts";
+import { replacementGuidance, revisedUserText } from "./regeneration.ts";
 import { INBOX_STOP, inboxEnvelope, inboxMessageText } from "./inbox.ts";
 
 const TS = "2026-11-15T10:00:00.000Z";
@@ -25,6 +26,23 @@ function codex(record: unknown, c = ctx()) {
   expectValid(result.items);
   return result;
 }
+
+describe("replacement guidance", () => {
+  it("shows the revision alone in terminal, inbox, daemon and protocol history", () => {
+    const text = "修订内容\n\n![demo.png](/api/cli-agents/images/11111111-1111-4111-8111-111111111111)";
+    const wire = replacementGuidance(text);
+    expect(wire).toContain("避免重复执行");
+    for (const content of [wire, inboxMessageText(wire)]) {
+      expect(claude({ type: "user", uuid: "u1", timestamp: TS, message: { role: "user", content } }).items[0]).toMatchObject({ kind: "user", text });
+    }
+    const item = { type: "UserMessage", id: "u1", content: [{ type: "text", text: wire }] };
+    expect(codex(line("event_msg", { type: "item_completed", thread_id: "t", turn_id: "turn1", item }), ctx({ codexV2: true })).items[0]).toMatchObject({ text });
+    expect(buildUserItem({ id: "u1", ts: MS, text: wire }).text).toBe(text);
+    expect(revisedUserText(replacementGuidance(wire))).toBe(wire);
+    expect(revisedUserText("示例\n" + wire)).toBe("示例\n" + wire);
+    expect(revisedUserText("[NexAgent revision v1] 自定义内容")).toBe("[NexAgent revision v1] 自定义内容");
+  });
+});
 
 describe("claude: user records", () => {
   it("maps a string content to a user item", () => {
@@ -400,6 +418,7 @@ describe("codex: v2 item_completed", () => {
 
   it("maps ContextCompaction and SubAgentActivity to notices", () => {
     expect(codex(completed({ type: "ContextCompaction", id: "k1" }), v2()).items).toEqual([{ kind: "notice", id: "k1", ts: MS, level: "info", text: "上下文已压缩" }]);
+    expect(codex(completed({ type: "ContextCompaction", id: "kx", status: "failed" }), v2()).items).toEqual([]);
     const sub = codex(completed({ type: "SubAgentActivity", id: "k2", description: "reviewer" }), v2());
     expect(sub.items[0]).toMatchObject({ kind: "notice", id: "k2", level: "info" });
   });

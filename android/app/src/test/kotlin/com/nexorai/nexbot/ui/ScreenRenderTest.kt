@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import com.nexorai.nexbot.core.ApprovalRow
 import com.nexorai.nexbot.core.BotRow
 import com.nexorai.nexbot.core.MessageRow
@@ -140,5 +142,63 @@ class ScreenRenderTest {
             }
         }
         save("connect")
+    }
+
+    @Test
+    fun `renders the phone login with browser sign-in`() {
+        compose.setContent {
+            NexTheme {
+                ConnectScreen(
+                    Repository.UiState(
+                        phase = Repository.Phase.Login,
+                        loginMethods = listOf("password", "sms", "browser:google", "browser:apple", "apple"),
+                        loginMethodsFor = DefaultOrigin,
+                    ),
+                    onLogin = { _, _, _ -> },
+                )
+            }
+        }
+        compose.onNodeWithText("获取验证码").assertExists()
+        compose.onNodeWithText("使用 Google 账号登录").assertExists()
+        compose.onNodeWithText("通过 Apple 登录").assertExists()
+        save("connect-phone")
+    }
+
+    @Test
+    fun `registration warns about the empty workspace and requires a second click`() {
+        var registered = false
+        compose.setContent {
+            NexTheme {
+                ConnectScreen(
+                    Repository.UiState(phase = Repository.Phase.Login, choiceProvider = "google"),
+                    onLogin = { _, _, _ -> },
+                    onRegisterAccount = { registered = true },
+                )
+            }
+        }
+        compose.onNodeWithText("用原邮箱登录并绑定").performClick()
+        compose.onNodeWithText("原账号邮箱").assertExists()
+        compose.onNodeWithText("原账号密码").assertExists()
+        compose.onNodeWithText("返回选择").performClick()
+        compose.onNodeWithText("注册新账号").performClick()
+        compose.onNodeWithText("空白工作区", substring = true).assertExists()
+        compose.onNodeWithText("改为绑定原账号").assertExists()
+        compose.runOnIdle { assertTrue(!registered) }
+        compose.onNodeWithText("确认注册新账号").performClick()
+        compose.runOnIdle { assertTrue(registered) }
+    }
+
+    @Test
+    fun `renders the browser sign-in wait`() {
+        compose.setContent {
+            NexTheme {
+                ConnectScreen(
+                    Repository.UiState(phase = Repository.Phase.Login, browserLogin = "google"),
+                    onLogin = { _, _, _ -> },
+                )
+            }
+        }
+        compose.onNodeWithText("取消").assertExists()
+        save("connect-browser")
     }
 }

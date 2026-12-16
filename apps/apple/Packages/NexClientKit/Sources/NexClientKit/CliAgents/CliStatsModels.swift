@@ -174,6 +174,7 @@ public struct CliStatsOverviewResponse: Decodable, Sendable {
     public let ranking: CliStatsRanking?
     public let sync: CliStatsSyncInfo?
     public let trendGranularity: String?
+    public let trendUnavailable: Bool?
     public let trendPoints: [CliStatsTrendPoint]?
     public let agents: [CliStatsBreakdownItem]?
     public let models: [CliStatsBreakdownItem]?

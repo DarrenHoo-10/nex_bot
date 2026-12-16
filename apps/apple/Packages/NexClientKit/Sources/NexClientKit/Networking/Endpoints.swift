@@ -4,22 +4,15 @@ import Foundation
 
 /// Avatar choice for `bots/appearance`.
 public enum AppearanceChoice: Sendable, Hashable, Encodable {
-    case companion(shape: String, color: String)
-    case portrait(String)
-    case graphic(String)
-    case q(String)
+    case plush(PlushAvatar)
     case custom(String)
+
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
         switch self {
-        case .companion(let shape, let color):
-            try c.encode("companion", forKey: .init("kind")); try c.encode(shape, forKey: .init("shape")); try c.encode(color, forKey: .init("color"))
-        case .portrait(let id):
-            try c.encode("portrait", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
-        case .graphic(let id):
-            try c.encode("graphic", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
-        case .q(let id):
-            try c.encode("q", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
+        case .plush(let avatar):
+            try c.encode("plush", forKey: .init("kind"))
+            try c.encode(avatar.rawValue, forKey: .init("id"))
         case .custom(let id):
             try c.encode("custom", forKey: .init("kind")); try c.encode(id, forKey: .init("id"))
         }
@@ -253,13 +246,25 @@ public struct ForgetPreview: RowBacked {
     public var documents: [String] { list("documents") }
     public var messages: [String] { list("messages") }
     public var tasks: [String] { list("tasks") }
+    public var workspaceMemories: [String] { list("workspaceMemories") }
+    public var kbBooks: [String] { list("kbBooks") }
     /// Bot ids affected.
     public var bots: [String] { list("bots") }
     public var revision: String { row.string("revision") ?? "" }
     /// The confirmation detail of the web dialog; `botNames` maps ids to names (missing ones show 已归档 Agent).
     public func confirmationDetail(botNames: [String: String]) -> String {
         let names = bots.map { botNames[$0] ?? "已归档 Agent" }
-        return "将清理 \(documents.count) 条记忆、\(messages.count) 条消息，并停止及清理 \(tasks.count) 项相关工作。受影响的 Agent：\(names.isEmpty ? "无" : names.joined(separator: "、"))。混合多个来源的回复会整条清理。"
+        var parts: [String]
+        if workspaceMemories.isEmpty && kbBooks.isEmpty {
+            parts = ["\(documents.count) 条记忆"]
+        } else {
+            parts = []
+            if !documents.isEmpty { parts.append("\(documents.count) 份记忆文档") }
+            if !workspaceMemories.isEmpty { parts.append("\(workspaceMemories.count) 条项目/工作区记忆") }
+            if !kbBooks.isEmpty { parts.append("\(kbBooks.count) 本知识库") }
+        }
+        parts.append("\(messages.count) 条消息")
+        return "将清理 \(parts.joined(separator: "、"))，并停止及清理 \(tasks.count) 项相关工作。受影响的 Agent：\(names.isEmpty ? "无" : names.joined(separator: "、"))。混合多个来源的回复会整条清理。"
     }
 }
 
@@ -270,6 +275,8 @@ public struct ForgetResult: RowBacked {
     /// `completed` or `cleaning`.
     public var status: String { row.string("status") ?? "" }
     public var documents: Int { row.int("documents") ?? 0 }
+    public var workspaceMemories: Int { row.int("workspaceMemories") ?? 0 }
+    public var kbBooks: Int { row.int("kbBooks") ?? 0 }
     public var messages: Int { row.int("messages") ?? 0 }
     public var statusText: String { MemoryLabels.forgetStatus(status) }
 }
@@ -286,6 +293,19 @@ public struct PreviewImage: Identifiable, Hashable, Sendable {
     }
 }
 
+/// One identifier for the reader, original bytes and annotations. An attachment's label is never a path.
+public enum ChatFileTarget: Hashable, Sendable {
+    case path(CliFileRef)
+    case attachment(AttachmentLink)
+
+    public var parameter: (key: String, value: String) {
+        switch self {
+        case .path(let ref): ("path", ref.path)
+        case .attachment(let link): ("attachmentId", link.id)
+        }
+    }
+}
+
 /// `preview`: a file or a tool call shown in the 资料 tab.
 public struct PreviewItem: RowBacked {
     public let row: Row
@@ -293,6 +313,13 @@ public struct PreviewItem: RowBacked {
     /// `file` or `tool`.
     public var kind: String { row.string("kind") ?? "file" }
     public var isTool: Bool { kind == "tool" }
+    public var fileKind: CliFileKind {
+        if let kind = row.string("fileKind") { return CliFileKind(rawValue: kind) ?? .binary }
+        // Older preview endpoints only returned text, even for historical reads of binary files.
+        let inferred = CliFileRefs.kindByName(title)
+        return inferred == .markdown || inferred == .html ? inferred : .text
+    }
+    public var canDownload: Bool { row.bool("canDownload") == true }
     public var path: String? { row.string("path") }
     /// Tool-call id for tool previews, else the path.
     public var id: String { row.string("id") ?? path ?? "" }
@@ -323,6 +350,19 @@ public struct PreviewItem: RowBacked {
         }
         return [path, size.map { "\($0) B" }].compactMap { $0 }.joined(separator: " · ")
     }
+    /// An older Core can return attachment bytes but no preview metadata or annotation revision.
+    public static func legacyAttachment(name: String, bytes: Data) -> PreviewItem {
+        var kind = CliFileRefs.kindByName(name)
+        var content = ""
+        if CliFileRefs.canHaveSource(kind, name: name) {
+            if bytes.count <= 2 * 1024 * 1024, !bytes.contains(0), let text = String(data: bytes, encoding: .utf8) {
+                content = text
+            } else if kind != .image { kind = .binary }
+        }
+        return PreviewItem(row: ["title": .string(name), "fileKind": .string(kind.rawValue), "content": .string(content),
+                                 "canDownload": .bool(bytes.count <= CliFileView.rawLimit), "size": .number(Double(bytes.count))])
+    }
+
     /// Local fallback card when `preview?callId=` fails (web: `暂无输出内容`).
     public static func fallback(step: ToolStep) -> PreviewItem {
         PreviewItem(row: ["kind": .string("tool"), "id": .string(step.id), "title": .string(step.toolName), "status": .string(step.status), "content": .string(step.preview.isEmpty ? "暂无输出内容" : step.preview)])
@@ -715,6 +755,14 @@ extension CoreClient {
     // Preview
     /// `GET /api/preview?path=`.
     public func preview(path: String) async throws -> PreviewItem { try await get("/api/preview", query: [("path", path)]) }
+
+    public func preview(botID: String, target: ChatFileTarget) async throws -> PreviewItem {
+        try await get("/api/preview", query: [("bot", botID), target.parameter])
+    }
+
+    public func previewRaw(botID: String, target: ChatFileTarget) async throws -> Data {
+        try await getData("/api/preview/raw", query: [("bot", botID), target.parameter]).data
+    }
     /// `GET /api/preview?callId=`.
     public func preview(callID: String) async throws -> PreviewItem { try await get("/api/preview", query: [("callId", callID)]) }
 }

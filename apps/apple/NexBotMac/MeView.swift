@@ -215,10 +215,6 @@ struct MacMeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text("我的")
-                    .font(.system(size: 26, weight: .bold))
-                    .foregroundStyle(Theme.foreground)
-
                 MBCard(padding: 18) {
                     HStack(spacing: 14) {
                         PersonAvatar(

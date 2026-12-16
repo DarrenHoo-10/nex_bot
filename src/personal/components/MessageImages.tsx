@@ -1,58 +1,90 @@
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Download, Film, ImageOff, Loader2, Play } from "lucide-react";
-import { desktop } from "../api";
-import { usePersistentPreview } from "../use-persistent-preview";
-import { imageMenuPosition, type MessageImage } from "../message-media";
-import { ImageLightbox } from "./ImageLightbox";
+import { Copy, Download, Film, ImageOff, Loader2, Play } from "lucide-react";
+import { copyImageToClipboard, downloadMediaUrl } from "../image-clipboard";
+import { usePreviewSource } from "../use-persistent-preview";
+import { imageCopyUrl, imageMenuPosition, type MessageImage } from "../message-media";
+import { ImageLightbox, type LightboxImageItem } from "./ImageLightbox";
 
 const MENU_WIDTH = 176;
-const MENU_HEIGHT = 52;
+const SINGLE_MENU_HEIGHT = 52;
+const DOUBLE_MENU_HEIGHT = 96;
+
+export interface ImageGalleryTarget {
+  messageKey?: string;
+  image: MessageImage;
+  source?: string;
+}
+
+export interface ImageGalleryController {
+  openImage(target: ImageGalleryTarget): void;
+}
+
+export const ImageGalleryContext = createContext<ImageGalleryController | null>(null);
+
+export function toLightboxImageItem(
+  image: MessageImage,
+  options?: { key?: string; src?: string; onDelete?: () => void | Promise<void> },
+): LightboxImageItem {
+  return {
+    key: options?.key ?? image.id,
+    src: options?.src,
+    previewUrl: image.previewUrl,
+    url: image.url || undefined,
+    copyUrl: imageCopyUrl(image) || undefined,
+    localFile: image.localFile,
+    name: image.name,
+    alt: image.alt,
+    deleteLabel: "删除图片",
+    onDelete: options?.onDelete,
+  };
+}
 
 function portalRoot(): HTMLElement {
   return document.querySelector<HTMLElement>(".rk-workspace") ?? document.body;
 }
 
 async function downloadImage(image: MessageImage): Promise<void> {
-  if (desktop?.downloadAttachment) {
-    await desktop.downloadAttachment(image.url, image.name);
-    return;
-  }
-  const link = document.createElement("a");
-  link.href = image.url;
-  link.download = image.name;
-  link.rel = "noopener";
-  document.body.append(link);
-  link.click();
-  link.remove();
+  await downloadMediaUrl(image.url, image.name);
 }
 
 /** Android WebView intercepts authenticated attachment previews, so every
  * client can use the same same-origin `?preview=1` URL. */
 function useMessageImage(image: MessageImage, tile: RefObject<HTMLButtonElement | null>) {
-  const source = usePersistentPreview(image.previewUrl, tile);
+  const { source, local } = usePreviewSource(image.previewUrl, tile, image.localFile);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => { setFailed(false); }, [source]);
 
-  return { source, failed, setFailed };
+  return { source, local, failed, setFailed };
 }
 
-function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; fitImage: boolean; onDelete?: (image: MessageImage) => Promise<void> }) {
+function MessageImageTile({
+  image,
+  fitImage,
+  onOpen,
+}: {
+  image: MessageImage;
+  fitImage: boolean;
+  onOpen: (source: string) => void;
+}) {
   const tile = useRef<HTMLButtonElement>(null);
-  const { source, failed, setFailed } = useMessageImage(image, tile);
+  const { source, local, failed, setFailed } = useMessageImage(image, tile);
   const [dimensions, setDimensions] = useState<{ source: string; ratio: number }>();
   const ratio = !failed && dimensions?.source === source ? dimensions?.ratio : undefined;
-  const loading = !failed && (!source || (fitImage && ratio === undefined));
+  const loading = !local && !failed && (!source || (fitImage && ratio === undefined));
   const menuRef = useRef<HTMLDivElement>(null);
   const longPress = useRef<{ timer: number; x: number; y: number } | undefined>(undefined);
   const suppressClick = useRef(0);
   const menuGuard = useRef(0);
   const noticeTimer = useRef<number | undefined>(undefined);
   const [menu, setMenu] = useState<{ x: number; y: number }>();
-  const [viewer, setViewer] = useState(false);
   const [notice, setNotice] = useState("");
   const root = portalRoot();
+
+  const canCopy = !failed && !!(source || image.localFile || image.url || image.previewUrl);
+  const canDownload = !!image.url;
+  const hasMenu = canCopy || canDownload;
 
   useEffect(() => {
     const clear = () => {
@@ -101,16 +133,31 @@ function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; 
   }, [menu]);
 
   const openMenu = (x: number, y: number, guard = false) => {
-    if (!image.url) return;
+    if (!hasMenu) return;
     if (guard || menuGuard.current > Date.now()) menuGuard.current = Date.now() + 450;
     setMenu({ x, y });
   };
   const openViewer = () => {
     setMenu(undefined);
-    if (!failed && source) setViewer(true);
+    if (!failed && source) onOpen(source);
   };
-  const closeViewer = () => setViewer(false);
   const startNotice = (value: string) => setNotice(value);
+
+  const copy = async () => {
+    setMenu(undefined);
+    try {
+      await copyImageToClipboard({
+        src: source || undefined,
+        copyUrl: imageCopyUrl(image) || undefined,
+        url: image.url || undefined,
+        localFile: image.localFile,
+        name: image.name,
+      });
+      startNotice("已复制图片");
+    } catch {
+      startNotice("复制失败，请重试");
+    }
+  };
 
   const download = async () => {
     setMenu(undefined);
@@ -133,7 +180,7 @@ function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; 
     clearLongPress();
   };
   const pointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (!image.url || event.pointerType === "mouse") return;
+    if (!hasMenu || event.pointerType === "mouse") return;
     clearLongPress();
     longPress.current = {
       timer: window.setTimeout(() => {
@@ -150,13 +197,15 @@ function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; 
     if (!press || Math.hypot(event.clientX - press.x, event.clientY - press.y) <= 10) return;
     clearLongPress();
   };
-  const position = menu ? imageMenuPosition(menu.x, menu.y, MENU_WIDTH, MENU_HEIGHT, window.innerWidth, window.innerHeight) : undefined;
+  const menuHeight = canCopy && canDownload ? DOUBLE_MENU_HEIGHT : SINGLE_MENU_HEIGHT;
+  const position = menu ? imageMenuPosition(menu.x, menu.y, MENU_WIDTH, menuHeight, window.innerWidth, window.innerHeight) : undefined;
 
   return <>
     <button
       ref={tile}
       type="button"
       className={`message-image ${source ? "is-loaded" : ""} ${failed ? "is-failed" : ""} ${ratio !== undefined ? "is-fitted" : ""}`}
+      data-local={local || undefined}
       style={ratio !== undefined ? { "--message-image-ratio": ratio } as CSSProperties : undefined}
       aria-label={failed ? `图片无法显示：${image.name}` : loading ? `正在加载图片 ${image.name}` : `查看图片 ${image.name}`}
       aria-busy={loading || undefined}
@@ -184,9 +233,9 @@ function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; 
       onDragStart={(event) => event.preventDefault()}
     >
       {failed ? <span className="message-image-failed"><ImageOff size={20}/><span>{image.name}</span></span> : <>
-        {source && <img src={source} alt={image.alt} loading="lazy" decoding="async" draggable={false} onError={() => setFailed(true)}
-          onLoad={fitImage ? ({ currentTarget: image }) => {
-            if (image.naturalWidth && image.naturalHeight) setDimensions({ source, ratio: image.naturalWidth / image.naturalHeight });
+        {source && <img src={source} alt={image.alt} loading={local ? "eager" : "lazy"} decoding="async" draggable={false} onError={() => setFailed(true)}
+          onLoad={fitImage ? ({ currentTarget: img }) => {
+            if (img.naturalWidth && img.naturalHeight) setDimensions({ source, ratio: img.naturalWidth / img.naturalHeight });
           } : undefined}/>}
         {loading && <span className="message-image-loading" role="status" aria-label="正在加载图片"><Loader2 size={18}/></span>}
       </>}
@@ -194,10 +243,9 @@ function MessageImageTile({ image, fitImage, onDelete }: { image: MessageImage; 
 
     {menu && position ? createPortal(
       <div ref={menuRef} className="image-context-menu" role="menu" aria-label="图片操作" style={{ left: position.left, top: position.top }} onContextMenu={(event) => event.preventDefault()}>
-        <button type="button" role="menuitem" onClick={() => { if (Date.now() >= menuGuard.current) void download(); }}><Download size={15}/>下载图片</button>
+        {canCopy && <button type="button" role="menuitem" onClick={() => { if (Date.now() >= menuGuard.current) void copy(); }}><Copy size={15}/>复制图片</button>}
+        {canDownload && <button type="button" role="menuitem" onClick={() => { if (Date.now() >= menuGuard.current) void download(); }}><Download size={15}/>下载图片</button>}
       </div>, root) : null}
-
-    {viewer && source ? <ImageLightbox src={source} alt={image.alt} deleteLabel="删除图片" onClose={closeViewer} onDelete={onDelete ? () => onDelete(image) : undefined}/> : null}
 
     {notice ? createPortal(<div className="image-notice" role="status" aria-live="polite">{notice}</div>, root) : null}
   </>;
@@ -329,7 +377,7 @@ function MessageVideoTile({ image, fitImage, onDelete }: { image: MessageImage; 
     if (!press || Math.hypot(event.clientX - press.x, event.clientY - press.y) <= 10) return;
     clearLongPress();
   };
-  const position = menu ? imageMenuPosition(menu.x, menu.y, MENU_WIDTH, MENU_HEIGHT, window.innerWidth, window.innerHeight) : undefined;
+  const position = menu ? imageMenuPosition(menu.x, menu.y, MENU_WIDTH, SINGLE_MENU_HEIGHT, window.innerWidth, window.innerHeight) : undefined;
 
   return <>
     <button
@@ -394,9 +442,57 @@ function MessageVideoTile({ image, fitImage, onDelete }: { image: MessageImage; 
   </>;
 }
 
-export function MessageImages({ images, fitImage = true, onDelete }: { images: readonly MessageImage[]; fitImage?: boolean; onDelete?: (image: MessageImage) => Promise<void> }) {
+export function MessageImages({
+  images,
+  fitImage = true,
+  messageKey,
+  onDelete,
+}: {
+  images: readonly MessageImage[];
+  fitImage?: boolean;
+  messageKey?: string;
+  onDelete?: (image: MessageImage) => Promise<void>;
+}) {
+  const gallery = useContext(ImageGalleryContext);
+  const [localViewer, setLocalViewer] = useState<{ index: number; source: string; id: string } | null>(null);
+  const photoImages = useMemo(() => images.filter((item) => item.kind !== "video"), [images]);
+
+  const localItems = useMemo(() => {
+    if (!localViewer) return [];
+    return photoImages.map((item) => toLightboxImageItem(item, {
+      key: `${messageKey ?? ""}:${item.id}`,
+      src: item.id === localViewer.id ? localViewer.source : undefined,
+      onDelete: onDelete ? () => onDelete(item) : undefined,
+    }));
+  }, [localViewer, photoImages, messageKey, onDelete]);
+
   if (!images.length) return null;
-  return <div className="message-media">{images.map((image) => image.kind === "video"
-    ? <MessageVideoTile key={image.id} image={image} fitImage={fitImage} onDelete={onDelete}/>
-    : <MessageImageTile key={image.id} image={image} fitImage={fitImage} onDelete={onDelete}/>)}</div>;
+  return <>
+    <div className="message-media">
+      {images.map((image) => image.kind === "video"
+        ? <MessageVideoTile key={image.id} image={image} fitImage={fitImage} onDelete={onDelete}/>
+        : (
+          <MessageImageTile
+            key={image.id}
+            image={image}
+            fitImage={fitImage}
+            onOpen={(source) => {
+              if (gallery) {
+                gallery.openImage({ messageKey, image, source });
+              } else {
+                const idx = photoImages.findIndex((item) => item.id === image.id);
+                setLocalViewer({ index: Math.max(0, idx), source, id: image.id });
+              }
+            }}
+          />
+        ))}
+    </div>
+    {localViewer && localItems.length > 0 ? (
+      <ImageLightbox
+        items={localItems}
+        initialIndex={localViewer.index}
+        onClose={() => setLocalViewer(null)}
+      />
+    ) : null}
+  </>;
 }

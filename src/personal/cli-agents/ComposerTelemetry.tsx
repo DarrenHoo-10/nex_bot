@@ -1,17 +1,23 @@
 // Inline composer telemetry pills (quota, TPS with hover TTFT card, cache hit rate)
 // and the Context & Telemetry popover with the 3D liquid test tube.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, RefreshCw } from "lucide-react";
+import { HarnessMark } from "./tokendance/HarnessMark";
+import { formatQuotaTime, quotaAlias } from "./quota-display";
 import type { CliContextUsage } from "../../../shared/cli-agents";
 import { formatCompactTokens } from "../../lib/token-count";
 import {
   formatTpsNumber,
   formatTtft,
+  selectedQuota,
+  type QuotaAccountSummary,
   type ComposerTelemetryData,
   type QuotaWindowSummary,
 } from "./composer-telemetry";
 
 export interface ComposerTelemetryPillsProps {
   telemetry?: ComposerTelemetryData;
+  selectedQuotaId?: string;
   panelOpen: boolean;
   onTogglePanel(): void;
   onPulse?(): void;
@@ -24,19 +30,25 @@ function quotaTone(win?: QuotaWindowSummary): "ok" | "tight" | "exhaust" {
   return "ok";
 }
 
-export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, onPulse }: ComposerTelemetryPillsProps) {
+export function ComposerTelemetryPills({ telemetry, selectedQuotaId, panelOpen, onTogglePanel, onPulse }: ComposerTelemetryPillsProps) {
   const [tpsHover, setTpsHover] = useState(false);
   const [burstPill, setBurstPill] = useState<"quota" | "tps" | "cache" | null>(null);
 
   if (!telemetry) return null;
 
   const displayTps = telemetry.liveTps;
-  const quota = telemetry.fiveHour ?? telemetry.weekly;
-  const quotaLabel = telemetry.fiveHour ? "5h 剩余" : "周窗口剩余";
+  const account = selectedQuota(telemetry, selectedQuotaId);
+  const sameTool = telemetry.accounts.filter(item => item.harnessId === account?.harnessId);
+  const localMatch = account?.onDevice && account.id === telemetry.preferredAccountId && sameTool.filter(item => item.onDevice).length === 1;
+  const chosen = account && (account.id === selectedQuotaId || localMatch);
+  const quota = chosen ? previewWindow(account) : undefined;
+  const quotaLabel = chosen ? (sameTool.length > 1 ? quotaName(account, true) || account.sources || account.label : account.label)
+    : telemetry.accounts.length ? "额度" : "";
+  const quotaValue = chosen ? quotaPreview(account) : telemetry.accounts.length ? telemetry.accounts.length + " 个账号"
+    : telemetry.quotaMessage;
   const hasTps = displayTps !== null;
   const hasCache = telemetry.cacheHitRate !== null;
-
-  if (!quota && !hasTps && !hasCache) return null;
+  if (!quotaValue && !hasTps && !hasCache) return null;
 
   const triggerPill = (kind: "quota" | "tps" | "cache") => {
     setBurstPill(kind);
@@ -47,20 +59,15 @@ export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, on
 
   return (
     <span className="na-tel-pills">
-      {quota ? (
-        <button
-          type="button"
-          className={`na-tel-pill${burstPill === "quota" ? " is-burst" : ""}`}
-          data-panel-trigger="context"
-          data-tone={quotaTone(quota)}
-          aria-expanded={panelOpen}
-          title={`${quota.label} · 剩余 ${quota.remainingPercent}%${quota.resetsIn ? ` · ${quota.resetsIn} 后重置` : ""}`}
-          onClick={() => triggerPill("quota")}
-        >
-          <span className="na-tel-k">{quotaLabel}</span>
-          <strong>{quota.remainingPercent}%</strong>
-        </button>
-      ) : null}
+      {quotaValue && <button type="button" className={`na-tel-pill na-tel-quota${burstPill === "quota" ? " is-burst" : ""}`}
+        data-panel-trigger="context" data-tone={chosen ? account.statusTone : "idle"} aria-expanded={panelOpen}
+        title={chosen ? [quotaTitle(account), quotaDetails(account), quota?.resetsIn && quota.resetsIn + " 后重置"].filter(Boolean).join(" · ") : "查看账号额度"}
+        onClick={() => triggerPill("quota")}>
+        {chosen && sameTool.length > 1 && <HarnessMark agentId={account.harnessId} size="sm"/>}
+        {quotaLabel && <span className="na-tel-k">{quotaLabel}</span>}
+        <strong>{quotaValue}</strong>
+        <ChevronDown size={12} aria-hidden="true"/>
+      </button>}
 
       {hasTps && displayTps !== null ? (
         <span
@@ -114,8 +121,13 @@ export function ComposerTelemetryPills({ telemetry, panelOpen, onTogglePanel, on
 
 export interface ContextTelemetryPopoverProps {
   usage: CliContextUsage | undefined;
+  heading?: string;
+  selectedQuotaId?: string;
+  onSelectQuota?(id: string): void;
   modelName?: string;
   telemetry?: ComposerTelemetryData;
+  onCompact?(): void;
+  compactOutstanding?: boolean;
 }
 
 function formatTick(tokens: number): string {
@@ -128,29 +140,166 @@ function formatTick(tokens: number): string {
 
 function contextLevel(usage: CliContextUsage | undefined): "none" | "low" | "high" | "full" {
   if (!usage?.window) return "none";
-  const share = Math.min(1, usage.used / usage.window);
+  const share = usage.used / usage.window;
   return share >= 0.9 ? "full" : share >= 0.7 ? "high" : "low";
 }
 
-export function ContextTelemetryPopover({ usage, modelName, telemetry }: ContextTelemetryPopoverProps) {
-  const [providerId, setProviderId] = useState<string>(telemetry?.preferredProviderId ?? telemetry?.providers[0]?.id ?? "");
-  const [hoveredWindow, setHoveredWindow] = useState<string | null>(null);
+function quotaName(account: QuotaAccountSummary, compact = false) {
+  const id = account.accountId;
+  return id ? quotaAlias(id) || (compact ? "" : "账号 ") + id.slice(0, 8).toUpperCase() : "";
+}
 
+function quotaDetails(account: QuotaAccountSummary) {
+  const id = account.accountId;
+  const code = id && quotaAlias(id) ? id.slice(0, 8).toUpperCase() : "";
+  return [account.plan, account.sources, code, !id && account.windows.length ? "待识别账号" : ""].filter(Boolean).join(" · ");
+}
+
+function quotaTitle(account: QuotaAccountSummary) {
+  return [account.label, quotaName(account)].filter(Boolean).join(" · ");
+}
+
+function previewWindow(account: QuotaAccountSummary) {
+  return account.fiveHour ?? account.weekly ?? (account.windows.length === 1 ? account.windows[0] : undefined);
+}
+
+function quotaPreview(account: QuotaAccountSummary) {
+  const win = previewWindow(account);
+  if (!win) return account.windows.length ? account.windows.length + " 个窗口" : account.statusLabel;
+  const period = win.windowMinutes === 300 ? "5h " : win.windowMinutes === 10080 ? "周 " : win.windowMinutes === 1440 ? "日 " : "剩余 ";
+  return period + win.remainingPercent + "%";
+}
+
+function AccountLabel({ account }: { account: QuotaAccountSummary }) {
+  const name = quotaTitle(account);
+  const details = quotaDetails(account);
+  return <>
+    <HarnessMark agentId={account.harnessId} size="sm"/>
+    <span className="na-quota-caption">
+      <span title={name}>{name}</span>
+      {details && <span title={details}>{details}</span>}
+    </span>
+  </>;
+}
+
+function QuotaPicker({ accounts, account, choose }: {
+  accounts: QuotaAccountSummary[]; account: QuotaAccountSummary; choose(id: string): void;
+}) {
+  const listId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const [highlight, setHighlight] = useState<string>();
+  const expanded = highlight !== undefined;
+  const selected = accounts.indexOf(account);
+  const hovered = accounts.findIndex(a => a.id === highlight);
+  const index = hovered < 0 ? selected : hovered;
   useEffect(() => {
-    if (!telemetry?.providers.length) return;
-    if (!telemetry.providers.some((p) => p.id === providerId)) {
-      setProviderId(telemetry.preferredProviderId ?? telemetry.providers[0].id);
-    }
-  }, [telemetry?.providers, telemetry?.preferredProviderId, providerId]);
+    if (expanded) list.current?.children[index]?.scrollIntoView?.({ block: "nearest" });
+  }, [expanded, index]);
+  const close = () => setHighlight(undefined);
+  const pick = (id: string) => {
+    choose(id);
+    close();
+    trigger.current?.focus({ preventScroll: true });
+  };
+  return <div className="na-quota-picker" onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) close();
+  }}>
+    <button ref={trigger} type="button" role="combobox" className="na-quota-choice" aria-label={"选择额度账号，当前 " + quotaTitle(account)}
+      aria-haspopup="listbox" aria-expanded={expanded} aria-controls={expanded ? listId : undefined}
+      aria-activedescendant={expanded ? listId + "-" + index : undefined}
+      onClick={event => {
+        event.currentTarget.focus({ preventScroll: true });
+        setHighlight(expanded ? undefined : account.id);
+      }}
+      onKeyDown={event => {
+        if (event.key === "Tab") { close(); return; }
+        if (event.key === "Escape" && expanded) close();
+        else if (event.key === "Enter" || event.key === " ") {
+          if (expanded) pick(accounts[index]!.id);
+          else setHighlight(account.id);
+        } else if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+          const next = event.key === "Home" ? 0 : event.key === "End" ? accounts.length - 1 :
+            expanded ? (index + (event.key === "ArrowDown" ? 1 : -1) + accounts.length) % accounts.length : selected;
+          setHighlight(accounts[next]!.id);
+        } else return;
+        event.preventDefault();
+        event.stopPropagation();
+      }}>
+      <AccountLabel account={account}/>
+      <ChevronDown size={15} aria-hidden="true"/>
+    </button>
+    {expanded && <div className="na-quota-options" id={listId} role="listbox" aria-label="额度账号" ref={list}>
+      {accounts.map((item, i) => <button key={item.id} id={listId + "-" + i} type="button" role="option" tabIndex={-1}
+        aria-selected={item.id === account.id} data-active={i === index} className="na-quota-choice"
+        onMouseDown={event => event.preventDefault()} onClick={() => pick(item.id)}>
+        <AccountLabel account={item}/>
+        <span className="na-quota-option-value" data-tone={item.statusTone}>{quotaPreview(item)}</span>
+        {item.id === account.id && <Check size={15} aria-hidden="true"/>}
+      </button>)}
+    </div>}
+  </div>;
+}
 
-  const share = usage?.window ? Math.min(1, usage.used / usage.window) : null;
-  const pct = share !== null ? Math.round(share * 100) : 0;
+function QuotaWindowRow({ win }: { win: QuotaWindowSummary }) {
+  const [preview, setPreview] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const bar = <>
+    <span className="na-ctx-qbar-label">{win.label}</span>
+    <span className="na-ctx-qbar-val">剩余 {win.remainingPercent}%</span>
+    <span className="na-ctx-qbar-track">
+      <span className="na-ctx-qbar-fill" data-tone={quotaTone(win)}
+        style={{ width: `${Math.max(0, Math.min(100, win.remainingPercent))}%` }}/>
+    </span>
+  </>;
+  if (!win.resetsIn) return <div className="na-ctx-qbar-row">{bar}</div>;
+  return <button type="button" className="na-ctx-qbar-row has-reset" aria-expanded={expanded}
+    onMouseEnter={() => setPreview(true)} onMouseLeave={() => setPreview(false)}
+    onFocus={() => setPreview(true)} onBlur={() => setPreview(false)}
+    onClick={() => { setPreview(false); setExpanded(value => !value); }}>
+    {bar}
+    {expanded ? <span className="na-ctx-qbar-reset">{win.resetsIn} 后重置</span>
+      : preview && <span className="na-qbar-tip" role="tooltip">{win.resetsIn} 后重置</span>}
+  </button>;
+}
+
+function QuotaDetails({ account, telemetry, choose }: {
+  account?: QuotaAccountSummary; telemetry?: ComposerTelemetryData; choose(id: string): void;
+}) {
+  if (!account && !telemetry?.quotaMessage) return null;
+  const stamp = account && formatQuotaTime(account.sampledAt);
+  const refreshing = telemetry?.refreshing;
+  const refreshLabel = refreshing ? "正在刷新额度" : "刷新额度";
+  return <div className="na-ctx-quota-box">
+    <div className="na-ctx-quota-head">
+      <b>账号额度</b>
+      <span className="na-ctx-pace" role="status" data-tone={refreshing ? "idle" : telemetry?.quotaMessage ? "tight" : account?.statusTone}>
+        {refreshing ? "正在刷新" : telemetry?.quotaMessage ?? account?.statusLabel}
+      </span>
+      {account && stamp && <time className="na-ctx-quota-time" dateTime={new Date(account.sampledAt).toISOString()}
+        aria-label={"采样于 " + stamp}><span>采样于 </span>{stamp}</time>}
+      {telemetry?.refreshQuotas && <button type="button" aria-label={refreshLabel} title={refreshLabel}
+        className="na-quota-refresh" disabled={refreshing} onClick={telemetry.refreshQuotas}>
+        <RefreshCw size={14} className={refreshing ? "na-busy-icon" : undefined} aria-hidden="true"/>
+      </button>}
+    </div>
+    {account && telemetry && (telemetry.accounts.length > 1
+      ? <QuotaPicker accounts={telemetry.accounts} account={account} choose={choose}/>
+      : <div className="na-quota-choice"><AccountLabel account={account}/></div>)}
+    {!!account?.windows.length && <div key={account.id} className="na-ctx-quota-bars">
+      {account.windows.map(win => <QuotaWindowRow key={win.label} win={win}/>)}
+    </div>}
+  </div>;
+}
+
+export function ContextTelemetryPopover({ usage, heading = "上下文窗口", modelName, telemetry, selectedQuotaId, onSelectQuota, onCompact, compactOutstanding }: ContextTelemetryPopoverProps) {
+  const [selection, setSelection] = useState<string>();
+  const account = selectedQuota(telemetry, onSelectQuota ? selectedQuotaId : selection);
+  const share = usage?.window ? usage.used / usage.window : null;
+  const pct = (share ?? 0) * 100;
+  const fillPct = Math.min(100, pct);
+  const percentText = `${Math.round(pct)}%`;
   const level = contextLevel(usage);
-
-  const activeProvider = useMemo(() => {
-    if (!telemetry?.providers.length) return undefined;
-    return telemetry.providers.find((p) => p.id === providerId) ?? telemetry.providers[0];
-  }, [telemetry?.providers, providerId]);
 
   const ticks = useMemo(() => {
     if (usage?.window && usage.window >= 8000) {
@@ -170,7 +319,6 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
   const displayTps = telemetry?.liveTps ?? null;
   const hasTelemetryDetails = Boolean(
     modelName ||
-      telemetry?.fiveHour ||
       displayTps !== null ||
       (telemetry?.ttftMs !== null && telemetry?.ttftMs !== undefined) ||
       (telemetry?.cacheHitRate !== null && telemetry?.cacheHitRate !== undefined),
@@ -182,11 +330,11 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
       <div className="na-tube-col" aria-hidden="true">
         <div className="na-tube-head">
           <span className="na-tube-tag">CTX</span>
-          <span className="na-tube-pct">{share === null ? "--" : `${pct}%`}</span>
+          <span className="na-tube-pct">{share === null ? "--" : percentText}</span>
         </div>
         <div className="na-tube-stage">
           <div className="na-tube-glass">
-            <div className="na-tube-liquid" style={{ height: `${share === null ? 6 : Math.max(8, pct)}%` }}>
+            <div className="na-tube-liquid" style={{ height: `${share === null ? 6 : Math.max(8, fillPct)}%` }}>
               <span className="na-tube-meniscus" />
               <span className="na-tube-bubble na-tb-1" />
               <span className="na-tube-bubble na-tb-2" />
@@ -208,28 +356,25 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
 
       <div className="na-ctx-main">
         <div className="na-ctx-top">
-          <b>上下文窗口</b>
+          <b>{heading}</b>
           {usage ? (
-            <strong>{share !== null ? `${pct}%` : formatCompactTokens(usage.used)}</strong>
+            <strong>{share !== null ? percentText : formatCompactTokens(usage.used)}</strong>
           ) : null}
         </div>
 
-        {usage ? (
-          <>
-            {share !== null ? (
-              <div className="na-context-bar na-ctx-bar">
-                <span style={{ width: `${Math.max(2, share * 100)}%` }} />
-              </div>
-            ) : null}
+        {share !== null && <div className="na-context-bar na-ctx-bar">
+          <span style={{ width: `${Math.max(2, fillPct)}%` }} />
+        </div>}
+        <div className="na-ctx-usage">
+          {usage ? (
             <small className="na-ctx-sub">
               {share === null
                 ? `已用 ${formatCompactTokens(usage.used)} tokens`
                 : `已用 ${formatCompactTokens(usage.used)} / ${formatCompactTokens(usage.window!)} tokens`}
             </small>
-          </>
-        ) : (
-          <small role="status" className="na-ctx-empty">暂无记录</small>
-        )}
+          ) : <small role="status" className="na-ctx-empty">暂无记录</small>}
+          {onCompact && <button type="button" className="na-ctx-compact" aria-label="压缩上下文" disabled={compactOutstanding} onClick={onCompact}>压缩</button>}
+        </div>
 
         {hasTelemetryDetails ? (
           <div className="na-ctx-rows">
@@ -237,15 +382,6 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
               <div className="na-ctx-row">
                 <span>当前模型</span>
                 <span className="na-ctx-val">{modelName}</span>
-              </div>
-            ) : null}
-            {telemetry?.fiveHour ? (
-              <div className="na-ctx-row">
-                <span>5h 剩余{telemetry.fiveHour.scope && ` · ${telemetry.fiveHour.scope}`}</span>
-                <span className="na-ctx-val">
-                  {telemetry.fiveHour.remainingPercent}%
-                  {telemetry.fiveHour.resetsIn ? ` · ${telemetry.fiveHour.resetsIn}` : ""}
-                </span>
               </div>
             ) : null}
             {displayTps !== null ? (
@@ -269,67 +405,8 @@ export function ContextTelemetryPopover({ usage, modelName, telemetry }: Context
           </div>
         ) : null}
 
-        {activeProvider ? (
-          <div className="na-ctx-quota-box">
-            <div className="na-ctx-quota-head">
-              <span className="na-ctx-provider-title">
-                <b>{activeProvider.label}</b>
-                <span className="na-ctx-pace" data-tone={activeProvider.statusTone}>{activeProvider.statusLabel}</span>
-              </span>
-              {telemetry && telemetry.providers.length > 1 ? (
-                <div className="na-ctx-provider-tabs" role="tablist" aria-label="配额提供方">
-                  {telemetry.providers.map((provider) => (
-                    <button
-                      key={provider.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={provider.id === activeProvider.id}
-                      onClick={() => {
-                        setHoveredWindow(null);
-                        setProviderId(provider.id);
-                      }}
-                    >
-                      {provider.label}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-            <div className="na-ctx-quota-bars">
-              {activeProvider.windows.map((win) => {
-                const hasReset = Boolean(win.resetsIn);
-                const showReset = hasReset && hoveredWindow === win.label;
-                return (
-                  <div
-                    key={win.label}
-                    className={`na-ctx-qbar-row${hasReset ? " has-reset" : ""}`}
-                    tabIndex={hasReset ? 0 : undefined}
-                    onMouseEnter={hasReset ? () => setHoveredWindow(win.label) : undefined}
-                    onMouseLeave={hasReset ? () => setHoveredWindow((cur) => (cur === win.label ? null : cur)) : undefined}
-                    onFocus={hasReset ? () => setHoveredWindow(win.label) : undefined}
-                    onBlur={hasReset ? () => setHoveredWindow((cur) => (cur === win.label ? null : cur)) : undefined}
-                  >
-                    <span className="na-ctx-qbar-label">{win.label}</span>
-                    <span className="na-ctx-qbar-val">剩余 {win.remainingPercent}%</span>
-                    <div className="na-ctx-qbar-track">
-                      <span
-                        className="na-ctx-qbar-fill"
-                        data-tone={quotaTone(win)}
-                        style={{ width: `${Math.max(0, Math.min(100, win.remainingPercent))}%` }}
-                      />
-                    </div>
-                    {showReset ? (
-                      <div className="na-qbar-tip" role="tooltip">
-                        {win.resetsIn} 后重置
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
       </div>
+      <QuotaDetails account={account} telemetry={telemetry} choose={onSelectQuota ?? setSelection}/>
     </div>
   );
 }

@@ -26,6 +26,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -35,6 +36,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
@@ -74,6 +76,7 @@ import java.io.File
 import java.io.OutputStream
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
+import java.util.UUID
 
 @OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -134,6 +137,13 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     AndroidView(factory = { workspace.web }, modifier = Modifier.fillMaxSize().windowInsetsPadding(steadyInsets))
 }
 
+/** Keep the workspace at its layout scale. Content viewers handle their own zoom. */
+internal fun WebSettings.lockWorkspaceZoom() {
+    setSupportZoom(false)
+    builtInZoomControls = false
+    displayZoomControls = false
+}
+
 /** Only bundled assets are loaded in this WebView. Remote pages open in the browser. */
 @SuppressLint("SetJavaScriptEnabled")
 internal class AndroidWorkspace(private val context: Context, private val repository: Repository, private val origin: String, coreOrigin: String) {
@@ -174,11 +184,12 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     }
 
     val web = WebView(context).apply {
+        settings.lockWorkspaceZoom()
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = true // Android's user-selected document handles.
-        settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.mediaPlaybackRequiresUserGesture = false
         settings.setSupportMultipleWindows(false)
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) WebView.setWebContentsDebuggingEnabled(true)
@@ -311,7 +322,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 }
                 // NexAgent file viewer bytes and sandboxed page previews keep Core's headers (CSP sandbox, CORS).
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" == origin &&
-                    (WorkspaceTransport.isCliSite(uri.encodedPath.orEmpty()) || WorkspaceTransport.isCliFileRaw(path))) {
+                    (WorkspaceTransport.isCliSite(uri.encodedPath.orEmpty()) || WorkspaceTransport.isFileRaw(path))) {
                     return try {
                         val file = transport.streamFile(uri.encodedPath.orEmpty() + uri.encodedQuery?.let { "?$it" }.orEmpty())
                         val mime = file.contentType.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
@@ -323,13 +334,13 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 // other hosts in their CSP, so only a page preview (which allows https) loads these.
                 if (request.method == "GET" && uri.scheme == "https" && "https://${uri.encodedAuthority}" != origin && !request.isForMainFrame) return null
                 if (uri.scheme != "https" || "https://${uri.host}" != origin || request.method != "GET" ||
-                    path.contains("..") || path.contains('\\') || !(path == "/" || path == "/index.html" || path == "/html-preview.html" || path == "/feishu-logo.png" || path.startsWith("/assets/") || (path.startsWith("/companions/") && path.endsWith(".png")))) {
+                    path.contains("..") || path.contains('\\') || !(path == "/" || path == "/index.html" || path == "/html-preview.html" || path == "/feishu-logo.png" || path.startsWith("/assets/") || (path.startsWith("/companions/plush/") && path.endsWith(".webp")))) {
                     return response(403, "text/plain", ByteArrayInputStream(ByteArray(0)))
                 }
                 return try {
                     val asset = if (path == "/") "index.html" else path.removePrefix("/")
                     val mime = when (asset.substringAfterLast('.')) {
-                        "html" -> "text/html"; "js" -> "application/javascript"; "css" -> "text/css"
+                        "html" -> "text/html"; "js", "mjs" -> "application/javascript"; "css" -> "text/css"
                         "svg" -> "image/svg+xml"; "png" -> "image/png"; "webp" -> "image/webp"; else -> "application/octet-stream"
                     }
                     response(200, mime, context.assets.open("workspace/$asset"), path == "/html-preview.html")
@@ -418,7 +429,11 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     val response = if (compact) cachedImage(route) else transport.request(path, method, body)
                     val preview = compact || (method == "GET" && WorkspaceTransport.isAttachmentPreview(route, query))
                     val mime = response.contentType.substringBefore(';').trim()
-                    if (preview && response.status == 200 && mime in setOf("image/png", "image/jpeg", "image/webp")) {
+                    if (method == "GET" && WorkspaceTransport.isFileRaw(route) && response.status == 200) {
+                        if (response.body.size <= 8 * 1024 * 1024) JSONObject().put("status", 200).put("mime", "application/octet-stream")
+                            .put("binary", Base64.encodeToString(response.body, Base64.NO_WRAP))
+                        else JSONObject().put("status", 413)
+                    } else if (preview && response.status == 200 && mime in setOf("image/png", "image/jpeg", "image/webp")) {
                         if (response.body.size <= 2 * 1024 * 1024) JSONObject().put("status", 200).put("mime", mime)
                             .put("binary", Base64.encodeToString(response.body, Base64.NO_WRAP))
                         else JSONObject().put("status", 413)
@@ -441,6 +456,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                     "contentProtection" -> setContentProtection(value == "1")
                     "external" -> external(value)
                     "background" -> (context as? ComponentActivity)?.moveTaskToBack(true)
+                    "phoneState" -> {
+                        val access = (context.applicationContext as com.nexorai.nexbot.NexBotApp).phoneAccess
+                        reply(id, JSONObject().put("value", access.state()))
+                        return@launch
+                    }
+                    "phoneSettings" -> {
+                        val activity = context as? ComponentActivity ?: error("请在手机上设置")
+                        (activity.application as com.nexorai.nexbot.NexBotApp).phoneAccess.configure(activity)
+                    }
                     "ready" -> repository.state.value.selectedBotId?.let { selectBot(it) }
                     "ensureMicrophone" -> { ensureMicrophone(id); return@launch }
                     "updateState" -> { reply(id, JSONObject().put("value", updater.state)); return@launch }
@@ -461,11 +485,20 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         val data = JSONObject(value)
                         val url = data.getString("url")
                         val route = url.substringBefore('?')
-                        require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route)) { "附件地址无效" }
+                        require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route) || WorkspaceTransport.isFileRaw(route)) { "附件地址无效" }
                         preparingDownload = true
                         try { prepareAttachmentSave(id, url, data.optString("name").ifBlank { "附件" }) }
                         finally { preparingDownload = false }
                         return@launch
+                    }
+                    "copyImage" -> {
+                        val data = JSONObject(value)
+                        copyImageToClipboard(
+                            url = data.optString("url"),
+                            base64 = data.optString("base64"),
+                            mime = data.optString("mime"),
+                            name = data.optString("name").ifBlank { "图片" },
+                        )
                     }
                     else -> error("不支持的操作")
                 }
@@ -516,6 +549,60 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
             } catch (_: Exception) { reply(current.id, JSONObject().put("error", "文件保存失败")) }
         }.invokeOnCompletion { current.discard() }
     }
+    private suspend fun copyImageToClipboard(url: String, base64: String, mime: String, name: String) {
+        val (bytes, resolvedMime) = withContext(Dispatchers.IO) {
+            if (url.isNotBlank()) {
+                val route = url.substringBefore('?')
+                require(route.startsWith("/api/attachments/") || WorkspaceTransport.isCliImage(route) || WorkspaceTransport.isFileRaw(route)) { "图片地址无效" }
+                val response = transport.streamMedia(url)
+                response.stream.use { input ->
+                    check(response.status == 200) { "读取图片失败" }
+                    val buffer = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val count = input.read(chunk)
+                        if (count < 0) break
+                        total += count
+                        check(total <= 25 * 1024 * 1024) { "图片超过 25 MB" }
+                        buffer.write(chunk, 0, count)
+                    }
+                    val raw = buffer.toByteArray()
+                    check(raw.isNotEmpty()) { "图片内容为空" }
+                    raw to response.contentType.substringBefore(';').trim()
+                }
+            } else {
+                require(base64.isNotBlank() && base64.length <= 36 * 1024 * 1024) { "图片内容无效" }
+                val raw = Base64.decode(base64, Base64.DEFAULT)
+                check(raw.isNotEmpty() && raw.size <= 25 * 1024 * 1024) { "图片超过 25 MB" }
+                raw to mime.substringBefore(';').trim()
+            }
+        }
+        val ext = when (resolvedMime.lowercase()) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/png" -> "png"
+            else -> when (name.substringAfterLast('.', "").lowercase()) {
+                "jpg", "jpeg" -> "jpg"
+                "webp" -> "webp"
+                "gif" -> "gif"
+                else -> "png"
+            }
+        }
+        val target = withContext(Dispatchers.IO) {
+            val dir = File(context.cacheDir, "clipboard")
+            dir.mkdirs()
+            dir.listFiles()?.forEach { runCatching { it.delete() } }
+            val file = File(dir, "nexbot-${UUID.randomUUID()}.$ext")
+            file.writeBytes(bytes)
+            file
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", target)
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        manager.setPrimaryClip(ClipData.newUri(context.contentResolver, "NexBot", uri))
+    }
+
     private fun copySensitive(value: String) {
         SensitiveClipboardCleaner.copyAndScheduleClear(context.applicationContext, value)
     }

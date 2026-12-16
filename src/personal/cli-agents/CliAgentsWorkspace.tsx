@@ -2,14 +2,15 @@
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { PanelLeftOpen, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
+import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
+import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
-import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
 import type { CliAnswerDecision, CliDeviceView, CliLaunchOptions, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
+import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cliErrorText, hideSession, hideSessions } from "./api";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
@@ -24,7 +25,9 @@ import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameW
 import { TimelinePane } from "./timeline/TimelinePane";
 import type { RowName } from "./timeline/timeline-model";
 import { SessionList } from "./SessionList";
-import { Composer, transferComposerDraft } from "./Composer";
+import { Composer, transferComposerDraft, type ComposerProps } from "./Composer";
+import type { AttachmentPreview } from "./composer-additions";
+import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
 import { TerminalView } from "./TerminalView";
 import { SessionPane } from "./SessionPane";
@@ -93,26 +96,29 @@ export interface CliAgentsWorkspaceProps {
   stream?: CliStream;
 }
 
+function SideDraftComposer(props: ComposerProps) {
+  const [preview, setPreview] = useState<AttachmentPreview | null>(null);
+  return <section className="na-side-blank">
+    {preview && <div className="cli-transcript"><EchoMessage {...preview}/></div>}
+    <Composer {...props} onUploadPreview={setPreview}/>
+  </section>;
+}
+
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
 function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
-  const [railWidth,setRailWidth]=useState(()=>{try{return Number(localStorage.getItem("nexagent.railWidth"))||272}catch{return 272}});
-  const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
-  const handleSkinChange = useCallback((next: NexAgentSkinId) => {
-    setSkin(next);
-    writeNexAgentSkin(next);
-  }, []);
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
     setCompanionsEnabled(next);
     writeCompanionsEnabled(next);
   }, []);
-  const workspaceTelemetry = useWorkspaceTelemetry(active && !review);
+  const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams } = useWorkbench(stream, active);
+  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams,
+    pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
   /** What SessionList reads: display title, tree parent and the mutation handles. */
   const listMeta = useMemo(() => {
     const byId = new Map(tree.map((row) => [row.id, row]));
@@ -137,7 +143,11 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
   })), [sessions, listMeta, teams.index]);
   const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
-  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: Pick<CliSessionView, "key" | "deviceId" | "engine" | "cwd">, value?: { title?: string; row?: { id?: string; version?: number }; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
+  const [selection, setSelectedKey] = useState<Selection>(() => {
+    const initial = readSelected();
+    return initial === "timeline" && !canViewTimeline ? null : initial;
+  });
+  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: CliSessionView, value?: { title?: string; row?: WorkbenchMeta; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
     if (isLaunchKey(session.key)) throw new Error("会话还在启动");
     if (action === "fork") {
       // the branch row exists first; the device session binds to it on start
@@ -160,21 +170,20 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     // enough, Core creates the row with this first change
     const id = value?.row?.id, version = value?.row?.version;
     const ref: WorkbenchRef = id && version !== undefined ? { id, expectedVersion: version } : { key: session.key };
+    if (action === "archive" || action === "delete") {
+      const completed = await removeFromDirectory(action, session.key, ref, listTitle(session, value?.row?.title));
+      if (completed) setSelectedKey(current => current === session.key ? null : current);
+      return {};
+    }
     if (action === "rename") await renameWorkbenchSession(ref, value?.title ?? "");
-    else if (action === "archive") await archiveWorkbenchSession(ref, true);
-    else if (action === "restore") await archiveWorkbenchSession(ref, false);
-    else if (action === "delete") await deleteWorkbenchSession(ref);
+    else await archiveWorkbenchSession(ref, false);
     void reload();
     return {};
-  }, [reload]);
-  const [selection, setSelectedKey] = useState<Selection>(() => {
-    const initial = readSelected();
-    return initial === "timeline" && !canViewTimeline ? null : initial;
-  });
+  }, [reload, removeFromDirectory]);
   useEffect(() => {
     if (!canViewTimeline && selection === "timeline") setSelectedKey(null);
   }, [canViewTimeline, selection]);
-  const selectedKey = selection === "timeline" ? null : selection;
+  const selectedKey = selection === "timeline" || (selection && pendingRemoval.has(selection)) ? null : selection;
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
   const launcher = useLaunches(
@@ -230,8 +239,8 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   // sessions still starting show first; a started one keeps its placeholder until its first message is out
   const listed = useMemo(() => {
     const starting = new Set(launcher.launches.map((launch) => launch.target).filter(Boolean));
-    return [...launcher.launches.map(launchRow), ...sessions.filter((session) => !starting.has(session.key))];
-  }, [launcher.launches, sessions]);
+    return [...launcher.launches.map(launchRow), ...sessions.filter(session => !starting.has(session.key) && !pendingRemoval.has(session.key))];
+  }, [launcher.launches, sessions, pendingRemoval]);
   const groups = useMemo(() => groupSessions(devices, listed, true), [devices, listed]);
   const launching = launcher.launches.find((launch) => launch.key === selectedKey) ?? null;
   const devicesRef = useRef(devices);
@@ -262,6 +271,21 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   };
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: reload }, [review, listMeta, reload]);
   const sideChats=useSideChats(selectedKey,sessions,sideHost);
+  const windowsChrome = desktop?.platform === "win32";
+  const openFloat = windowsChrome && !review ? desktop?.openFloat : undefined;
+  const [collapsedTabId, setCollapsedTabId] = useState<string>();
+  const collapsedTab = !sideChats.selected && collapsedTabId
+    ? sideChats.tabs.find(tab => tab.id === collapsedTabId) : undefined;
+  const [executionHost, setExecutionHost] = useState<HTMLDivElement | null>(null);
+  const mobileExecution = !!sideChats.execution && !sidebarList;
+  function collapseSide() {
+    if (windowsChrome || (sideChats.execution && !mobileExecution)) setCollapsedTabId(sideChats.selected?.id);
+    sideChats.select(mobileExecution ? sideChats.execution?.source ?? null : null);
+  }
+  const activeTab = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (windowsChrome || sideChats.execution) activeTab.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [windowsChrome, sideChats.selected?.id, sideChats.execution]);
   /** Side chats start a new session on the session's computer, so it must run there (the preview fixture only has Claude). */
   const canSide = (entry: CliSessionView) => review ? entry.engine==="claude"
     : (entry.engine==="claude" || entry.engine==="codex" || entry.engine==="zcode" || entry.engine==="agy") && entry.online && !!devices.find(d => d.id===entry.deviceId)?.cliAgents?.engines.includes(entry.engine);
@@ -298,10 +322,6 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     const target=selected || sessions.find(s=>s.key===review.initial);
     if(target){didSelect.current=true;select(target.key)}
   },[review,loaded,selected,sessions,select]);
-  function resize(value:number){
-    const width=Math.round(Math.max(220,Math.min(value,Math.min(520,innerWidth*.47))));
-    setRailWidth(width);try{localStorage.setItem("nexagent.railWidth",String(width))}catch{}
-  }
 
   const pending = useMemo(() => {
     const counts = pendingCounts(requests.store, requests.now);
@@ -393,7 +413,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
       if (closeTopLayer()) return;
       if (forking) { setForking(null); return; }
       if (pastePreview) { setPastePreview(null); return; }
-      if (sideChats.selected) { sideChats.select(null); return; }
+      if (sideChats.selected) { collapseSide(); return; }
       if (paneBack.current?.()) return;
       if (!sidebarList && mobileView === "pane") { setMobileView("list"); return; }
       if (listBack.current?.()) return;
@@ -405,13 +425,12 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
 
   if (!active) return null;
 
+  const reading = !loaded && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
-    <>
-      {!loaded ? <div className="cli-empty" role="status">正在读取…</div> : null}
-      {loaded && !groups.length ? <div className="cli-empty">还没有电脑接入</div> : null}
       <SessionList
         back={listBack}
         groups={groups}
+        emptyMessage={reading ?? (!groups.length && !error ? "还没有电脑接入" : undefined)}
         selectedKey={showingSettings || creating ? null : selectedKey}
         timeline={review || !canViewTimeline ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
           waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
@@ -420,70 +439,48 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
         teams={teams.index}
         onWorkbenchAction={review ? undefined : {
           fork: (session, title) => runWorkbenchAction("fork", session, { title }),
-          rename: async (session, row, title) => { await runWorkbenchAction("rename", session, { title, row: { id: row?.id, version: row?.version } }); },
+          rename: async (session, row, title) => { await runWorkbenchAction("rename", session, { title, row }); },
           archive: async (session, row, archived) => {
             if (archived || session.archived || row?.archived) {
-              await runWorkbenchAction(archived ? "archive" : "restore", session, { row: { id: row?.id, version: row?.version } });
-              if (!archived && session.hidden) await hide(session, false).catch(() => undefined);
-            } else if (!archived && session.hidden) {
-              await hide(session, false);
+              await runWorkbenchAction(archived ? "archive" : "restore", session, { row });
             }
-            const workers = teams.index.workerKeysByLead.get(session.key) ?? [];
-            for (const workerKey of workers) {
-              const workerSession = sessions.find((entry) => entry.key === workerKey);
-              if (!workerSession) continue;
-              const workerRow = listMeta.get(workerKey);
-              await runWorkbenchAction(archived ? "archive" : "restore", workerSession, { row: { id: workerRow?.id, version: workerRow?.version } }).catch(() => undefined);
-            }
+            if (!archived && session.hidden) await hide(session, false);
           },
-          remove: async (session, row) => {
-            await runWorkbenchAction("delete", session, { row: { id: row?.id, version: row?.version } });
-            if (selectedKey === session.key) setSelectedKey(null);
-          },
+          remove: async (session, row) => { await runWorkbenchAction("delete", session, { row }); },
         }}
         onSelect={select}
         reloadSessions={reload}
         onNew={(deviceId, cwd) => create({ deviceId, cwd })}
         onHideProjectSessions={async (_device, projectSessions, hidden) => { await hideMany(projectSessions, hidden); }}
         onCreate={openComposer}
-        skin={skin}
-        onSkinChange={handleSkinChange}
         companionsEnabled={companionsEnabled}
         onCompanionsChange={handleCompanionsChange}
       />
-    </>
   );
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
   const slotted = typeof sidebar === "function" && sidebarList;
   const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
-  const linkText = status === "closed" ? "连接已断开" : status === "connecting" && !loaded ? "正在连接" : "";
   const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
   const showSideWorkspace = Boolean(sideChats.selected && selected && !creating);
   const showPastePreview = Boolean(pastePreview);
   const sideOpen = showSideWorkspace || showPastePreview;
   return (
-    <div className="workspace-stage na-stage" data-na-skin={skin} data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
-      <div className="app rk-workspace cli-app" data-dark={dark ? "1" : "0"} data-theme="studio" data-left={collapsed ? "closed" : "open"} data-right="closed" data-page={showingSettings ? "settings" : "cli"} data-mobile={mobileView} style={{"--na-width":railWidth+"px"} as import("react").CSSProperties} data-list={slotted ? "sidebar" : undefined}>
-        {sidebarNode}
-        {!collapsed&&slotted?<div className="na-resize" role="separator" aria-label="调整会话栏宽度" aria-orientation="vertical" aria-valuenow={railWidth} tabIndex={0} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault()}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){const left=e.currentTarget.parentElement?.getBoundingClientRect().left??0;resize(e.clientX-left)}}} onKeyDown={e=>{if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();resize(railWidth+(e.key==="ArrowRight"?12:-12))}}}/>:null}
+    <div className="workspace-stage na-stage" data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
+      <WorkspaceFrame className="cli-app" data-dark={dark ? "1" : "0"} data-theme="studio"
+        sidebar={sidebarNode} collapsed={collapsed} resizable={slotted} data-right="closed" data-page={showingSettings ? "settings" : "cli"}
+        data-mobile={mobileView} data-list={slotted ? "sidebar" : undefined}>
         <main className="cli-main">
           {showingSettings ? settingsView : <>
-          {(showDirectoryHeader || linkText) && <header className="na-workspace-status">
-            {showDirectoryHeader && <div className="na-directory-brand"><BrandMark agent size={23}/><strong>NexAgent</strong></div>}
-            {linkText && <span className="cli-link-state" role="status">{linkText}</span>}
+          {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
+            <div className="na-directory-brand"><BrandMark agent size={23}/><strong>NexAgent</strong></div>
           </header>}
-          {error ? (
-            <div role="alert" className="cli-banner">
-              {error}
-              <button type="button" className="text-button" onClick={() => { setError(""); void reload(); }}>重新加载</button>
-            </div>
-          ) : null}
           <CliFileOpenContext.Provider value={openFile}>
+          <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
           <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
             data-side-sized={sideOpen && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
             {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded}>{list}</aside>}
-            <div className="cli-content glass">
+            <div className="cli-content glass" inert={mobileExecution}>
               {creating ? (
                 <NewSessionComposer
                   key={`${creating.deviceId ?? ""}\n${creating.cwd ?? ""}`}
@@ -520,9 +517,12 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   onTerminalOpen={sideChats.openTerminal}
                   onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
-                  sideCount={sideChats.selected?0:sideChats.tabs.filter(t=>t.id!==sideChats.terminalId).length}
+                  onSideRestore={collapsedTab ? () => sideChats.select(collapsedTab.id) : undefined}
+                  sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.terminalId && t.id!==sideChats.executionId).length}
                   stream={stream}
                   onKeyChange={(next) => replaceSelection(paneSession.key, next)}
+                  onOpenFloat={openFloat && !launching && !isLaunchKey(paneSession.key) && !paneSession.hidden && !paneSession.archived && !listMeta.get(paneSession.key)?.archived
+                    ? () => { void openFloat(paneSession.key).catch(() => setActionError("无法打开悬浮窗，请重新登录后再试")); } : undefined}
                   onBack={() => setMobileView("list")}
                   back={paneBack}
                   requests={requests.store.get(launching?.target ?? paneSession.key)}
@@ -559,10 +559,10 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                 />
                 );
               })() : (
-                <div className="cli-placeholder">选择一个会话</div>
+                <div className="cli-placeholder" role="status">{reading && !collapsed ? null : reading ?? "选择一个会话"}</div>
               )}
             </div>
-            {sideOpen && <aside className="na-side" aria-label="右侧工作区">
+            {sideOpen && <aside className="na-side" data-execution={!showPastePreview && mobileExecution ? "page" : !showPastePreview && sideChats.execution ? "tab" : undefined} aria-label={showPastePreview ? "粘贴文本全文" : mobileExecution ? "执行详情" : "右侧工作区"}>
               <div className="na-side-resize" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度" title="拖动调整宽度，双击恢复" tabIndex={0}
                 onPointerDown={e=>{if(e.button!==0)return;e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault();setResizing(true)}}
                 onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeSide(e.clientX)}}
@@ -583,7 +583,10 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                   onClose={() => setPastePreview(null)}
                 />
               ) : showSideWorkspace && selected ? <>
-              <header className="na-side-tabs"><div className="na-tab-strip" role="tablist" aria-label="右侧工作区" onKeyDown={e=>{
+              {mobileExecution ? <header className="na-execution-head">
+                <button className="icon-button" type="button" aria-label="返回对话" onClick={collapseSide}><ArrowLeft size={18}/></button>
+                <strong>执行详情</strong>
+              </header> : <header className="na-side-tabs"><div className="na-tab-strip" role="tablist" aria-label="右侧工作区" onKeyDown={e=>{
                 if(!(e.target instanceof HTMLButtonElement) || e.target.getAttribute("role")!=="tab")return;
                 if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;
                 const tabs=Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
@@ -591,30 +594,51 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                 const next=e.key==="Home"?0:e.key==="End"?tabs.length-1:(index+(e.key==="ArrowRight"?1:-1)+tabs.length)%tabs.length;
                 e.preventDefault();tabs[next].click();tabs[next].focus();
               }}>
-                {sideChats.tabs.map(t=><div key={t.id} className="na-chat-tab" data-active={t.id===sideChats.selected?.id}>
-                  <button role="tab" tabIndex={t.id===sideChats.selected?.id?0:-1} aria-selected={t.id===sideChats.selected?.id} onClick={()=>sideChats.select(t.id)} title={t.title}>{t.id===sideChats.terminalId?<SquareTerminal size={14}/>:"page" in t&&t.page?<CodeXml size={13}/>:"file" in t?<FileText size={13}/>:<MessageSquare size={13}/>}<span>{t.title}</span></button>
-                  <button aria-label={t.id===sideChats.terminalId?"关闭远程终端":"关闭标签："+t.title} disabled={t.id===sideDraft?.id && sideDraft.busy} onClick={()=>sideChats.close(t.id)}><X size={12}/></button>
-                </div>)}
+                {sideChats.tabs.map(t => {
+                  const active = t.id === sideChats.selected?.id;
+                  const terminal = t.id === sideChats.terminalId;
+                  return <div key={t.id} ref={active ? activeTab : undefined} className="na-chat-tab" data-active={active}>
+                    <button role="tab" tabIndex={active ? 0 : -1} aria-selected={active} onClick={() => sideChats.select(t.id)} title={t.title}>
+                      {terminal ? <SquareTerminal size={14}/> : t.id === sideChats.executionId ? <ListTree size={14}/> : "page" in t && t.page ? <CodeXml size={13}/> : "file" in t ? <FileText size={13}/> : <MessageSquare size={13}/>}
+                      <span>{t.title}</span>
+                    </button>
+                    <button aria-label={terminal ? "关闭远程终端" : "关闭标签：" + t.title} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
+                  </div>;
+                })}
               </div>{canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
-              <button className="na-side-hide" aria-label={terminalActive?"收起侧边栏":"关闭侧边会话"} title="收起侧边栏" onClick={()=>sideChats.select(null)}><PanelLeftOpen size={15}/></button></header>
+              <button type="button" className="na-side-hide" aria-label={windowsChrome || terminalActive || sideChats.execution ? "收起侧边栏" : "关闭侧边会话"}
+                title="收起侧边栏" aria-expanded={windowsChrome || undefined} onClick={collapseSide}>
+                {windowsChrome ? <PanelRightClose size={17}/> : <PanelLeftOpen size={15}/>}
+              </button></header>}
+              {sideChats.execution && <div className="na-execution-host" ref={setExecutionHost} />}
               {terminalMounted ? <TerminalView key={selected.key} sessionKey={selected.key} stream={stream} connected={status==="open"} dark={dark} hidden={!terminalActive}/> : null}
               {!terminalActive && (sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
                   deviceName={devices.find(d=>d.id===sessions.find(s=>s.key===sideFile.key)?.deviceId)?.name}
                   local={!!localDeviceId && sessions.find(s=>s.key===sideFile.key)?.deviceId===localDeviceId}
                   onOpenFile={(key,ref,external,base)=>external?openFile(key,base?{...ref,path:resolveFileRef(base,ref.path)}:ref,true):sideChats.openFile(key,ref,base)}
                   onTitle={title=>sideChats.titleFile(sideFile.id,title)}/>
-                : side ? <SessionPane key={side.key} session={side} stream={stream} compact onBranchReply={canForkCliSession(side, devices.find(d => d.id===side.deviceId)) ? () => forkCliSession(side) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)} onInspectPaste={inspectPaste}/>
-                : sideDraft && <section className="na-side-blank"><Composer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
+                : side ? <SessionPane key={side.key} session={side} stream={stream} compact workspaceTelemetry={workspaceTelemetry} onBranchReply={canForkCliSession(side, devices.find(d => d.id===side.deviceId)) ? () => forkCliSession(side) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)} onInspectPaste={inspectPaste}/>
+                : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
-                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}} onInspectPaste={inspectPaste}/></section>)}
+                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}} onInspectPaste={inspectPaste}/>)}
               </> : null}
             </aside>}
           </div>
+          </ExecutionDock.Provider>
           </CliFileOpenContext.Provider>
+          {status === "closed" && <span className="cli-link-state" role="status">连接已断开</span>}
+          {actionError && <div role="alert" className="cli-banner">
+            {actionError}
+            <button type="button" className="text-button" onClick={() => setActionError("")}>关闭</button>
+          </div>}
+          {error && <div role="alert" className="cli-banner">
+            {error}
+            <button type="button" className="text-button" onClick={() => { setError(""); void reload(); }}>重新加载</button>
+          </div>}
           {showDirectoryHeader && directoryFooter && <div className="na-directory-footer">{directoryFooter}</div>}
           </>}
         </main>
-      </div>
+      </WorkspaceFrame>
       {!showingSettings && forking && bots && onOpenTopic ? (
         <ForkDialog
           session={forking.session}

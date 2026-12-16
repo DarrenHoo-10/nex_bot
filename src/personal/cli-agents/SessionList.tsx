@@ -2,8 +2,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt } from "lucide-react";
-import { SkinPicker } from "./SkinPicker";
-import type { NexAgentSkinId } from "./skins";
+import { CompanionsMenu } from "./CompanionsMenu";
 import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isRunLive, isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
@@ -37,6 +36,8 @@ export interface WorkbenchActions {
 
 export interface SessionListProps {
   groups: readonly DeviceGroup[];
+  /** Directory feedback belongs below the navigation and search controls. */
+  emptyMessage?: string;
   selectedKey: CliSessionKey | null;
   /** pending requests per session */
   pending?: ReadonlyMap<string, number>;
@@ -53,9 +54,6 @@ export interface SessionListProps {
   onHideProjectSessions?(device: string, sessions: readonly CliSessionView[], hidden: boolean): Promise<void>;
   /** the list's own 新建会话 button: a new session on the computer and folder in view */
   onCreate?(): void;
-  /** NexAgent visual skin */
-  skin?: NexAgentSkinId;
-  onSkinChange?(skin: NexAgentSkinId): void;
   companionsEnabled?: boolean;
   onCompanionsChange?(enabled: boolean): void;
   reloadSessions(): Promise<void>;
@@ -89,7 +87,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,selectedKey,pending,timeline,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,skin,onSkinChange,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
+export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,workbench,teams,onWorkbenchAction,onSelect,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -122,7 +120,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
   const [forking,setForking]=useState<PendingFork|null>(null);
   const forkPending=useRef(false);
   const saving=useRef(false);
-  const [error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
   const menuRef=useRef<HTMLDivElement>(null);
   const trigger=useRef<HTMLElement|null>(null);
   function dismissDialog(){setDialog(null);trigger.current?.focus()}
@@ -130,10 +128,10 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
   useEffect(()=>{if(projectMenu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[projectMenu]);
   useEffect(()=>{
     const outside=(e:PointerEvent)=>{if(!menuRef.current?.contains(e.target as Node) && !trigger.current?.contains(e.target as Node)){setMenu(null);setProjectMenu(null)}};
-    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape" && !busy && (menu||projectMenu||dialog)){setMenu(null);setProjectMenu(null);dismissDialog()}};
+    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape" && (menu||projectMenu||dialog)){setMenu(null);setProjectMenu(null);dismissDialog()}};
     document.addEventListener("pointerdown",outside);document.addEventListener("keydown",escape);
     return ()=>{document.removeEventListener("pointerdown",outside);document.removeEventListener("keydown",escape)};
-  },[menu,projectMenu,dialog,busy]);
+  },[menu,projectMenu,dialog]);
   useEffect(() => {
     const list = listRef.current;
     if (!list) return;
@@ -246,15 +244,14 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
     } catch(cause){setError(userErrorText(cause))}
     finally{saving.current=false}
   }
-  async function submit(){
-    if(!dialog||busy||(!review && !wbActions))return;
-    const {row,action}=dialog;setBusy(true);setError("");
-    try {
-      if(review)await review.run(action,row.key);
-      else if(action==="archive")await wbActions!.archive(row,ownRow(row.key),true);
-      else if(action==="delete")await wbActions!.remove(row,ownRow(row.key));
-      dismissDialog();
-    } catch(e){setError(userErrorText(e))}finally{setBusy(false)}
+  function submit(){
+    if(!dialog || dialog.action==="id" || (!review && !wbActions))return;
+    const {row,action}=dialog;
+    setError("");
+    dismissDialog();
+    const operation = review ? review.run(action,row.key)
+      : action==="archive" ? wbActions!.archive(row,ownRow(row.key),true) : wbActions!.remove(row,ownRow(row.key));
+    void operation.catch(cause=>setError(userErrorText(cause)));
   }
   /** A row's tree parent: the workbench parent, else collaboration lead, else fork source (`forkOf`). */
   const parentOf=(s:CliSessionView)=>meta(s.key)?.parent||workerBinding(s.key)?.run.leadKey||forkParentKey(s);
@@ -452,7 +449,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
     </button>}
     <div className="na-nav-tools"><strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>
       <span className="na-nav-icons">
-        {skin&&onSkinChange?<SkinPicker skin={skin} onChange={onSkinChange} companionsEnabled={companionsEnabled} onCompanionsChange={onCompanionsChange}/>:null}
+        {onCompanionsChange?<CompanionsMenu companionsEnabled={companionsEnabled} onCompanionsChange={onCompanionsChange}/>:null}
         {/* single device: the list has no device header, so the manager lives in the toolbar */}
         {single?<button type="button" className="icon-button na-nav-icon" aria-label="管理项目" title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(groups[0].device.id)}><AlignJustify size={16}/></button>:null}
         <button type="button" className="icon-button na-nav-icon" aria-pressed={byTime} aria-label="按时间排序" title={byTime?"恢复项目目录":"按时间排序"} onClick={toggleTime}><Clock3 size={16}/></button>
@@ -482,7 +479,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
         </div>;
       })}
     </section>:null}
-    {byTime?<div className="na-flat">{flat.map(s=>{
+    {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat">{flat.map(s=>{
       const binding=workerBinding(s.key);
       const ctx=binding?(binding.worker.role?`协作 · ${binding.worker.role}`:"协作"):undefined;
       return <div key={s.key} className="na-node">{row(s,false,ctx)}</div>;
@@ -526,7 +523,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
         </div>:null}</div>
       })}</section>
     })}
-    {archived && !groups.some(({agents})=>agents.some(a=>a.sessions.some(s=>isArchived(s)&&!meta(s.key)?.deleted&&meta(s.key)?.kind!=="side"&&!s.sideOf))) ? <p className="cli-empty">没有已归档的会话</p> : null}
+    {archived && !emptyMessage && !groups.some(({agents})=>agents.some(a=>a.sessions.some(s=>isArchived(s)&&!meta(s.key)?.deleted&&meta(s.key)?.kind!=="side"&&!s.sideOf))) ? <p className="cli-empty">没有已归档的会话</p> : null}
     {review && !archived && !filter && <details className="na-harness-samples" open>
       <summary><ChevronRight size={13}/>Harness 图标示例<small>{Object.keys(HARNESS_SAMPLES).length}</small></summary>
       <ul>{Object.entries(HARNESS_SAMPLES).map(([id,label])=><li key={id}><HarnessMark agentId={id} size="sm"/><span>{label}</span></li>)}</ul>
@@ -626,7 +623,7 @@ export function SessionList({groups,selectedKey,pending,timeline,workbench,teams
       {dialog.action==="id"?<code>{dialog.row.nativeId}</code>:null}
       {dialog.action==="delete"||dialog.action==="archive"?<small>{review?"本次操作作用于隔离评审会话。子会话单独保留。":dialog.action==="archive"?(teams?.workerKeysByLead.get(dialog.row.key)?.length?"归档后会同步归档其协作工人会话，可在「已归档」中一起恢复。":"归档后会同步隐藏电脑上的原生会话，可在「已归档」中恢复。"):"将永久删除电脑上的原生会话记录，无法恢复；子会话移到上一级。"}</small>:null}
       {error?<p role="alert">{error}</p>:null}
-      <footer><button type="button" autoFocus disabled={busy} onClick={dismissDialog}>关闭</button>{dialog.action==="id"?<button type="button" onClick={()=>void copyText(dialog.row.nativeId).then(result=>result==="copied"?dismissDialog():setError("请选中 ID 复制"))}>复制 ID</button>:<button className={dialog.action==="delete"?"na-confirm-delete":"primary"} disabled={busy}>{busy?"处理中…":actions[dialog.action]}</button>}</footer>
+      <footer><button type="button" autoFocus onClick={dismissDialog}>关闭</button>{dialog.action==="id"?<button type="button" onClick={()=>void copyText(dialog.row.nativeId).then(result=>result==="copied"?dismissDialog():setError("请选中 ID 复制"))}>复制 ID</button>:<button className={dialog.action==="delete"?"na-confirm-delete":"primary"}>{actions[dialog.action]}</button>}</footer>
     </form></div>,document.body)}
     {!dialog&&error?<small role="alert">{error}</small>:null}
   </nav>;

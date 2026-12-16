@@ -87,9 +87,7 @@ struct AgentComposerAdd: View {
                 .pickerStyle(.menu)
             }
         } label: {
-            Image(systemName: "plus").font(.system(size: 15, weight: .medium))
-                .foregroundStyle(Theme.nexAgentMuted).frame(width: 28, height: 28)
-                .contentShape(Rectangle())
+            ComposerAddIcon().foregroundStyle(Theme.nexAgentMuted)
         }
         #if os(macOS)
         .menuStyle(.borderlessButton)
@@ -339,28 +337,52 @@ extension View {
 /// Images about to be sent: only their thumbnails, which open the picture, each with a remove button on its corner.
 struct AgentImageDrafts: View {
     @Binding var images: [CliImageUpload]
+    @State private var gallery: AgentImageGallerySelection?
 
     var body: some View {
         if !images.isEmpty {
             ScrollView(.horizontal) {
                 HStack(spacing: 10) {
                     ForEach(images) { image in
-                        AgentImageDraft(image: image) { images.removeAll { $0.id == image.id } }
+                        AgentImageDraft(image: image, onOpenImage: { thumb in
+                            openDraftGallery(clicked: image, thumbnail: thumb)
+                        }) { images.removeAll { $0.id == image.id } }
                     }
                 }
                 // room for the corner buttons, which sit half outside each thumbnail
                 .padding(.top, 8).padding(.trailing, 8)
             }
             .scrollIndicators(.hidden)
+            .sheet(item: $gallery) { selection in
+                AgentImageViewer(items: selection.items, initialIndex: selection.initialIndex)
+            }
         }
+    }
+
+    private func openDraftGallery(clicked: CliImageUpload, thumbnail: CGImage) {
+        let photoDrafts = images.filter { !$0.isVideo }
+        let items = photoDrafts.map { item in
+            let isClicked = item.id == clicked.id
+            let bytes = item.data
+            return AgentGalleryImage(
+                id: item.id.uuidString,
+                name: item.name,
+                path: item.id.uuidString,
+                initialData: bytes,
+                initialThumbnail: isClicked ? thumbnail : nil,
+                load: { _ in bytes }
+            )
+        }
+        let idx = photoDrafts.firstIndex { $0.id == clicked.id } ?? 0
+        gallery = AgentImageGallerySelection(items: items, initialIndex: idx)
     }
 }
 
 private struct AgentImageDraft: View {
     let image: CliImageUpload
+    let onOpenImage: (CGImage) -> Void
     let remove: @MainActor () -> Void
     @State private var thumbnail: CGImage?
-    @State private var open = false
     @State private var videoPreview: ChatVideoPreview?
 
     var body: some View {
@@ -369,8 +391,8 @@ private struct AgentImageDraft: View {
                 if let url = try? VideoPreviewInfo.writeTempVideo(data: image.data, name: image.name) {
                     videoPreview = ChatVideoPreview(url: url, name: image.name, cleanupURL: true, delete: { remove() })
                 }
-            } else {
-                open = true
+            } else if let thumbnail {
+                onOpenImage(thumbnail)
             }
         } label: {
             ZStack {
@@ -393,6 +415,11 @@ private struct AgentImageDraft: View {
         .buttonStyle(.plain)
         .disabled(!image.isVideo && thumbnail == nil)
         .accessibilityLabel((image.isVideo ? "预览视频 " : "查看图片 ") + image.name)
+        .contextMenu {
+            if !image.isVideo {
+                Button { _ = ImageClipboard.copy(data: image.data) } label: { Label("复制图片", systemImage: "doc.on.doc") }
+            }
+        }
         .overlay(alignment: .topTrailing) {
             Button(action: remove) {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white)
@@ -415,35 +442,119 @@ private struct AgentImageDraft: View {
                 if !Task.isCancelled { thumbnail = preview }
             }
         }
-        .sheet(isPresented: $open) {
-            if let thumbnail { AgentImageViewer(data: image.data, thumbnail: thumbnail, name: image.name) }
-        }
         .sheet(item: $videoPreview) { preview in
             ChatVideoViewer(preview: preview) { videoPreview = nil }
         }
     }
 }
 
+struct AgentGalleryImage: Identifiable {
+    let id: String
+    let name: String
+    let path: String
+    var initialData: Data? = nil
+    var initialThumbnail: CGImage? = nil
+    let load: (String) async throws -> Data
+    var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
+}
+
+struct AgentImageGallerySelection: Identifiable {
+    let id = UUID()
+    let items: [AgentGalleryImage]
+    let initialIndex: Int
+}
+
+struct AgentOpenImageGalleryAction {
+    let open: @MainActor (_ messageID: String?, _ path: String, _ data: Data, _ thumbnail: CGImage) -> Void
+}
+
+private struct OpenAgentImageGalleryKey: EnvironmentKey {
+    static var defaultValue: AgentOpenImageGalleryAction? { nil }
+}
+
+extension EnvironmentValues {
+    var openAgentImageGallery: AgentOpenImageGalleryAction? {
+        get { self[OpenAgentImageGalleryKey.self] }
+        set { self[OpenAgentImageGalleryKey.self] = newValue }
+    }
+}
+
 struct AgentImageMessage: View {
     let text: String
     var markdown = false
+    var linkSentFiles = false
+    var messageID: String? = nil
     var localImages: [CliImageUpload] = []
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
     var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
+    @Environment(\.openAgentImageGallery) private var openSessionGallery
+    @State private var localGallery: AgentImageGallerySelection?
     private static let pattern = /!\[([^\]\n]*)\]\((?:https?:\/\/[^\/\s()]+)?(\/api\/cli-agents\/images\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\?ticket=[^)\s]+)?\)/
     private static let standalone = /(?m)^[ \t]*(?:https?:\/\/[^\/\s()]+)?(\/api\/cli-agents\/images\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\?ticket=[^\s)]+)?[ \t]*$/
 
+    private func openGallery(clickedPath: String, data: Data, thumbnail: CGImage, images: [(name: String, path: String)]) {
+        if let openSessionGallery {
+            openSessionGallery.open(messageID, clickedPath, data, thumbnail)
+            return
+        }
+        var galleryItems: [AgentGalleryImage] = []
+        var matchIndex = -1
+        for local in localImages where !local.isVideo {
+            let localPath = local.id.uuidString
+            let isClicked = localPath == clickedPath
+            if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
+            let bytes = local.data
+            galleryItems.append(AgentGalleryImage(
+                id: "local:\(localPath)",
+                name: local.name,
+                path: localPath,
+                initialData: bytes,
+                initialThumbnail: isClicked ? thumbnail : nil,
+                load: { _ in bytes }
+            ))
+        }
+        for item in images where !ChatAttachment.isVideoFileName(item.name) {
+            let isClicked = item.path == clickedPath
+            if isClicked && matchIndex < 0 { matchIndex = galleryItems.count }
+            galleryItems.append(AgentGalleryImage(
+                id: item.path,
+                name: item.name,
+                path: item.path,
+                initialData: isClicked ? data : nil,
+                initialThumbnail: isClicked ? thumbnail : nil,
+                load: load,
+                loadOriginal: loadOriginal
+            ))
+        }
+        if galleryItems.isEmpty {
+            galleryItems.append(AgentGalleryImage(
+                id: clickedPath,
+                name: "图片",
+                path: clickedPath,
+                initialData: data,
+                initialThumbnail: thumbnail,
+                load: load,
+                loadOriginal: loadOriginal
+            ))
+            matchIndex = 0
+        }
+        localGallery = AgentImageGallerySelection(items: galleryItems, initialIndex: max(0, matchIndex))
+    }
+
     @ViewBuilder
-    private func mediaTile(name: String, path: String) -> some View {
+    private func mediaTile(name: String, path: String, allImages: [(name: String, path: String)]) -> some View {
         if ChatAttachment.isVideoFileName(name), let loadVideo {
             AgentVideoPreview(name: name, path: path, loadVideo: loadVideo)
         } else {
-            AgentImagePreview(name: name, path: path, load: load, loadOriginal: loadOriginal)
+            AgentImagePreview(name: name, path: path, load: load, loadOriginal: loadOriginal) { data, thumbnail in
+                openGallery(clickedPath: path, data: data, thumbnail: thumbnail, images: allImages)
+            }
         }
     }
 
-    var body: some View {
+    /// The inline editor reuses the displayed media paths, never expiring delivery tickets.
+    static func contents(of text: String) -> (caption: String, images: [(name: String, path: String)]) {
         let withoutMarkdown = text.replacing(Self.pattern, with: "")
         let matches = text.matches(of: Self.pattern).map {
             (name: String($0.output.1), path: String($0.output.2), start: $0.range.lowerBound)
@@ -453,36 +564,48 @@ struct AgentImageMessage: View {
         var seen = Set<String>()
         let images = matches.sorted { $0.start < $1.start }.filter { seen.insert($0.path).inserted }
         let caption = withoutMarkdown.replacing(Self.standalone, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (caption, images.map { ($0.name, $0.path) })
+    }
+
+    var body: some View {
+        let (caption, images) = Self.contents(of: text)
         // with words, the media sits above the bubble, outside it, so it never inflates the bubble; without, it stands on its own
-        if markdown {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(images, id: \.path) { item in mediaTile(name: item.name, path: item.path) }
-                if !caption.isEmpty { MarkdownText(source: caption, fontSize: 14.5) }
-            }
-        } else {
-            let parsedAnn = CliTranscript.parseSentAnnotations(caption)
-            let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
-            VStack(alignment: .trailing, spacing: 6) {
-                if !images.isEmpty || !localImages.isEmpty {
-                    OutlineFlow(spacing: 6, trailing: true) {
-                        ForEach(localImages) { image in
-                            AgentImagePreview(name: image.name, path: image.id.uuidString, load: { _ in image.data })
-                        }
-                        ForEach(images, id: \.path) { item in
-                            mediaTile(name: item.name, path: item.path)
+        Group {
+            if markdown {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(images, id: \.path) { item in mediaTile(name: item.name, path: item.path, allImages: images) }
+                    if !caption.isEmpty { MarkdownText(source: caption, fontSize: 14.5) }
+                }
+            } else {
+                let parsedAnn = CliTranscript.parseSentAnnotations(caption)
+                let bodyText = parsedAnn.annotations.isEmpty ? caption : parsedAnn.text
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !images.isEmpty || !localImages.isEmpty {
+                        OutlineFlow(spacing: 6, trailing: true) {
+                            ForEach(localImages) { image in
+                                AgentImagePreview(name: image.name, path: image.id.uuidString, load: { _ in image.data }, local: true) { data, thumbnail in
+                                    openGallery(clickedPath: image.id.uuidString, data: data, thumbnail: thumbnail, images: images)
+                                }
+                            }
+                            ForEach(images, id: \.path) { item in
+                                mediaTile(name: item.name, path: item.path, allImages: images)
+                            }
                         }
                     }
-                }
-                if !bodyText.isEmpty {
-                    AgentUserCaptionView(caption: bodyText)
-                        .padding(.horizontal, 15).padding(.vertical, 10)
-                        .background(Theme.nexAgentUserBubble, in: Bubble.user)
-                        .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
-                }
-                if !parsedAnn.annotations.isEmpty {
-                    AgentSentAnnotationsPill(annotations: parsedAnn.annotations)
+                    if !bodyText.isEmpty {
+                        AgentUserCaptionView(caption: bodyText, linkSentFiles: linkSentFiles)
+                            .padding(.horizontal, 15).padding(.vertical, 10)
+                            .background(Theme.nexAgentUserBubble, in: Bubble.user)
+                            .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder, lineWidth: 1))
+                    }
+                    if !parsedAnn.annotations.isEmpty {
+                        AgentSentAnnotationsPill(annotations: parsedAnn.annotations)
+                    }
                 }
             }
+        }
+        .sheet(item: $localGallery) { selection in
+            AgentImageViewer(items: selection.items, initialIndex: selection.initialIndex)
         }
     }
 }
@@ -559,11 +682,12 @@ private struct AgentSentAnnotationsPill: View {
 
 private struct AgentUserCaptionView: View {
     let caption: String
+    let linkSentFiles: Bool
 
     var body: some View {
         let parts = CliTranscript.parseUserMessageParts(caption)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
-            Text(caption)
+            Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
                 .font(.system(size: 15))
                 .lineSpacing(4)
                 .foregroundStyle(Theme.nexAgentInk)
@@ -576,7 +700,7 @@ private struct AgentUserCaptionView: View {
                         AgentUserQuoteCard(text: text)
                             .padding(.top, Self.quoteTopPadding(at: index, in: parts))
                     case .text(let segments):
-                        AgentUserInlineText(segments: segments)
+                        AgentUserInlineText(segments: segments, linkSentFiles: linkSentFiles)
                     }
                 }
             }
@@ -643,37 +767,22 @@ private struct AgentUserQuoteCard: View {
 
 private struct AgentUserInlineText: View {
     let segments: [CliUserInlineSegment]
+    let linkSentFiles: Bool
 
     var body: some View {
-        let hasChip = segments.contains { segment in
-            if case .quoteChip = segment { return true }
-            return false
-        }
-        if !hasChip {
-            let plain = segments.compactMap { segment -> String? in
-                if case .text(let s) = segment { return s }
-                return nil
-            }.joined()
-            Text(plain)
-                .font(.system(size: 15))
-                .lineSpacing(4)
-                .foregroundStyle(Theme.nexAgentInk)
-                .textSelection(.enabled)
-        } else {
-            Text(Self.attributed(segments))
-                .lineSpacing(4)
-                .textSelection(.enabled)
-        }
+        Text(attributed())
+            .lineSpacing(4)
+            .foregroundStyle(Theme.nexAgentInk)
+            .textSelection(.enabled)
     }
 
-    private static func attributed(_ segments: [CliUserInlineSegment]) -> AttributedString {
+    private func attributed() -> AttributedString {
         var result = AttributedString()
         for (index, segment) in segments.enumerated() {
             switch segment {
             case .text(let text):
-                var run = AttributedString(text)
+                var run = ChatLinks.sentFileText(text, enabled: linkSentFiles)
                 run.font = .system(size: 15)
-                run.foregroundColor = Theme.nexAgentInk
                 result.append(run)
             case .quoteChip:
                 let needsLeadSpace: Bool
@@ -824,6 +933,8 @@ private struct AgentImagePreview: View {
     let path: String
     let load: (String) async throws -> Data
     var loadOriginal: ((String) async throws -> (data: Data, contentType: String?))? = nil
+    var local = false
+    var onOpen: ((Data, CGImage) -> Void)? = nil
     @State private var thumbnail: CGImage?
     @State private var data: Data?
     @State private var failed = false
@@ -841,7 +952,12 @@ private struct AgentImagePreview: View {
     private var cornerRadius: CGFloat { bounds.width <= 36 ? 5 : 12 }
 
     var body: some View {
-        Button { open = true } label: {
+        Button {
+            if let data, let thumbnail {
+                if let onOpen { onOpen(data, thumbnail) }
+                else { open = true }
+            }
+        } label: {
             Group {
                 if let thumbnail {
                     let width = CGFloat(thumbnail.width)
@@ -853,7 +969,7 @@ private struct AgentImagePreview: View {
                     RoundedRectangle(cornerRadius: cornerRadius).fill(Theme.card)
                         .overlay {
                             if failed { Image(systemName: "photo").foregroundStyle(Theme.muted) }
-                            else { ProgressView().controlSize(.small) }
+                            else if !local { ProgressView().controlSize(.small) }
                         }
                         .frame(width: bounds.width, height: bounds.height)
                 }
@@ -866,9 +982,14 @@ private struct AgentImagePreview: View {
         .contextMenu {
             if data != nil {
                 Button {
+                    Task { await copyFromContextMenu() }
+                } label: {
+                    Label("复制图片", systemImage: "doc.on.doc")
+                }
+                Button {
                     Task { await saveFromContextMenu() }
                 } label: {
-                    Label("保存图片", systemImage: "square.and.arrow.down")
+                    Label("下载图片", systemImage: "square.and.arrow.down")
                 }
             }
         }
@@ -902,6 +1023,14 @@ private struct AgentImagePreview: View {
     }
 
     @MainActor
+    private func copyFromContextMenu() async {
+        if let loadOriginal, let (raw, _) = try? await loadOriginal(path), ImageClipboard.copy(data: raw) {
+            return
+        }
+        if let data { _ = ImageClipboard.copy(data: data) }
+    }
+
+    @MainActor
     private func saveFromContextMenu() async {
         do {
             let (raw, contentType): (Data, String?)
@@ -919,52 +1048,153 @@ private struct AgentImagePreview: View {
     }
 }
 
-private struct AgentImageViewer: View {
-    let data: Data
-    let thumbnail: CGImage
-    let name: String
-    var loadOriginal: (() async throws -> (data: Data, contentType: String?))? = nil
-    @State private var large: CGImage?
+struct AgentImageViewer: View {
+    let items: [AgentGalleryImage]
+    let initialIndex: Int
+    @State private var currentIndex: Int
+    @State private var loadedData: [String: Data] = [:]
+    @State private var loadedImages: [String: CGImage] = [:]
+    @State private var failedIDs: Set<String> = []
+    @State private var copying = false
     @State private var saving = false
-    @State private var savedNotice = false
+    @State private var noticeText = ""
     @State private var saveError = ""
     @Environment(\.dismiss) private var dismiss
 
+    init(items: [AgentGalleryImage], initialIndex: Int = 0) {
+        self.items = items
+        let clamped = items.isEmpty ? 0 : max(0, min(initialIndex, items.count - 1))
+        self.initialIndex = clamped
+        _currentIndex = State(initialValue: clamped)
+    }
+
+    init(
+        data: Data,
+        thumbnail: CGImage,
+        name: String,
+        loadOriginal: (() async throws -> (data: Data, contentType: String?))? = nil
+    ) {
+        let path = UUID().uuidString
+        let item = AgentGalleryImage(
+            id: path,
+            name: name,
+            path: path,
+            initialData: data,
+            initialThumbnail: thumbnail,
+            load: { _ in data },
+            loadOriginal: loadOriginal.map { fetch in { _ in try await fetch() } }
+        )
+        self.init(items: [item], initialIndex: 0)
+    }
+
+    private var safeIndex: Int { items.isEmpty ? 0 : max(0, min(currentIndex, items.count - 1)) }
+    private var current: AgentGalleryImage? { items.isEmpty ? nil : items[safeIndex] }
+    private var hasMultiple: Bool { items.count > 1 }
+    private var hasPrev: Bool { hasMultiple && safeIndex > 0 }
+    private var hasNext: Bool { hasMultiple && safeIndex < items.count - 1 }
+
+    private var statusText: String {
+        if saving { return "正在保存…" }
+        if copying { return "正在复制…" }
+        return noticeText
+    }
+
+    private func renderedImage(for item: AgentGalleryImage) -> CGImage? {
+        loadedImages[item.id] ?? item.initialThumbnail
+    }
+
+    private func rawData(for item: AgentGalleryImage) -> Data? {
+        loadedData[item.id] ?? item.initialData
+    }
+
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack {
             Color.black.ignoresSafeArea()
-            Image(large ?? thumbnail, scale: 1, label: Text(name)).resizable().scaledToFit()
-                .frame(maxWidth: .infinity, maxHeight: .infinity).padding(12)
-            HStack(spacing: 8) {
-                Button {
-                    Task { await save() }
-                } label: {
-                    Group {
-                        if saving {
-                            ProgressView().tint(.white).controlSize(.small)
-                        } else {
-                            Image(systemName: savedNotice ? "checkmark" : "square.and.arrow.down")
-                                .font(.system(size: 14, weight: .semibold))
-                        }
+                .onTapGesture { dismiss() }
+            #if os(iOS)
+            if hasMultiple {
+                TabView(selection: $currentIndex) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        pageView(item).tag(idx)
                     }
-                    .frame(width: 38, height: 38)
-                    .foregroundStyle(.white)
-                    .background(.black.opacity(0.65), in: Circle())
                 }
-                .buttonStyle(.plain)
-                .disabled(saving)
-                .accessibilityLabel("保存图片")
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
-                        .frame(width: 38, height: 38)
-                        .foregroundStyle(.white)
-                        .background(.black.opacity(0.65), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭图片预览")
-                .keyboardShortcut(.cancelAction)
+                .tabViewStyle(.page(indexDisplayMode: .never))
+            } else if let current {
+                pageView(current)
             }
-            .padding(12)
+            #else
+            if let current {
+                pageView(current)
+            }
+            #endif
+
+            VStack {
+                HStack {
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
+                            .frame(width: 38, height: 38)
+                            .foregroundStyle(.white)
+                            .background(.black.opacity(0.65), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭图片预览")
+                    .keyboardShortcut(.cancelAction)
+                    .padding(12)
+                }
+                Spacer()
+            }
+
+            #if os(macOS)
+            if current != nil {
+                Button("") {
+                    Task { await copyCurrent() }
+                }
+                .keyboardShortcut("c", modifiers: .command)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
+            }
+            #endif
+
+            if hasMultiple {
+                HStack(spacing: 4) {
+                    Button { step(-1) } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white.opacity(hasPrev ? 1 : 0.32))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasPrev)
+                    #if os(macOS)
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+                    .help("上一张")
+                    #endif
+                    .accessibilityLabel("上一张")
+
+                    Text("\(safeIndex + 1) / \(items.count)")
+                        .font(.footnote.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 46)
+
+                    Button { step(1) } label: {
+                        Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(.white.opacity(hasNext ? 1 : 0.32))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasNext)
+                    #if os(macOS)
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+                    .help("下一张")
+                    #endif
+                    .accessibilityLabel("下一张")
+                }
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .background(.black.opacity(0.62), in: Capsule())
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, 16)
+            }
         }
         .overlay(alignment: .bottom) {
             if !saveError.isEmpty {
@@ -973,36 +1203,147 @@ private struct AgentImageViewer: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Theme.danger.opacity(0.92), in: Capsule())
-                    .padding(.horizontal, 16).padding(.bottom, 20)
+                    .padding(.horizontal, 16).padding(.bottom, hasMultiple ? 68 : 20)
+            } else if !statusText.isEmpty {
+                Text(statusText)
+                    .font(.footnote)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.black.opacity(0.8), in: Capsule())
+                    .padding(.horizontal, 16).padding(.bottom, hasMultiple ? 68 : 20)
             }
         }
         #if os(macOS)
         .frame(minWidth: 640, minHeight: 420)
         #endif
-        .task {
-            let bytes = data
+        .onChange(of: currentIndex) { _, _ in
+            saveError = ""
+        }
+    }
+
+    @ViewBuilder
+    private func pageView(_ item: AgentGalleryImage) -> some View {
+        Group {
+            if let cg = renderedImage(for: item) {
+                Image(cg, scale: 1, label: Text(item.name)).resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 56)
+                    .contextMenu {
+                        Button {
+                            Task { await copyItem(item) }
+                        } label: {
+                            Label("复制图片", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            Task { await saveItem(item) }
+                        } label: {
+                            Label("下载图片", systemImage: "square.and.arrow.down")
+                        }
+                    }
+            } else if failedIDs.contains(item.id) {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo").font(.title2).foregroundStyle(.white.opacity(0.7))
+                    Text("无法加载图片").font(.footnote).foregroundStyle(.white.opacity(0.7))
+                }
+            } else {
+                ProgressView().tint(.white)
+            }
+        }
+        .task(id: item.id) {
+            await loadHighRes(item)
+        }
+    }
+
+    private func step(_ delta: Int) {
+        guard !items.isEmpty else { return }
+        let next = max(0, min(safeIndex + delta, items.count - 1))
+        guard next != safeIndex else { return }
+        #if os(iOS)
+        withAnimation(.easeInOut(duration: 0.2)) { currentIndex = next }
+        #else
+        currentIndex = next
+        #endif
+    }
+
+    @MainActor
+    private func loadHighRes(_ item: AgentGalleryImage) async {
+        guard loadedImages[item.id] == nil else { return }
+        do {
+            let bytes: Data
+            if let existing = rawData(for: item) {
+                bytes = existing
+            } else {
+                bytes = try await item.load(item.path)
+                guard !Task.isCancelled else { return }
+                loadedData[item.id] = bytes
+            }
             let preview = await Task.detached { agentPreview(bytes, pixels: 3200) }.value
-            if !Task.isCancelled { large = preview }
+            guard !Task.isCancelled else { return }
+            if let preview {
+                loadedImages[item.id] = preview
+                failedIDs.remove(item.id)
+            } else if item.initialThumbnail == nil {
+                failedIDs.insert(item.id)
+            }
+        } catch {
+            if !Task.isCancelled && item.initialThumbnail == nil {
+                failedIDs.insert(item.id)
+            }
+        }
+    }
+
+    #if os(macOS)
+    @MainActor
+    private func copyCurrent() async {
+        guard let current else { return }
+        await copyItem(current)
+    }
+    #endif
+
+    @MainActor
+    private func copyItem(_ item: AgentGalleryImage) async {
+        guard !copying else { return }
+        copying = true
+        saveError = ""
+        defer { copying = false }
+        var raw: Data?
+        if let loadOriginal = item.loadOriginal, let fetched = try? await loadOriginal(item.path) {
+            raw = fetched.data
+        } else if let existing = rawData(for: item) {
+            raw = existing
+        } else {
+            raw = try? await item.load(item.path)
+        }
+        if let raw, ImageClipboard.copy(data: raw) {
+            noticeText = "已复制图片"
+            try? await Task.sleep(for: .seconds(1.8))
+            if noticeText == "已复制图片" { noticeText = "" }
+        } else {
+            saveError = "复制图片失败"
         }
     }
 
     @MainActor
-    private func save() async {
+    private func saveItem(_ item: AgentGalleryImage) async {
         guard !saving else { return }
         saving = true
-        savedNotice = false
         saveError = ""
         defer { saving = false }
         do {
             let (raw, contentType): (Data, String?)
-            if let loadOriginal {
-                (raw, contentType) = try await loadOriginal()
+            if let loadOriginal = item.loadOriginal {
+                (raw, contentType) = try await loadOriginal(item.path)
+            } else if let existing = rawData(for: item) {
+                (raw, contentType) = (existing, nil)
             } else {
-                (raw, contentType) = (data, nil)
+                (raw, contentType) = (try await item.load(item.path), nil)
             }
-            let saved = try await saveAgentImage(data: raw, name: name, contentType: contentType)
+            let saved = try await saveAgentImage(data: raw, name: item.name, contentType: contentType)
             if saved {
-                savedNotice = true
+                noticeText = "已保存图片"
+                try? await Task.sleep(for: .seconds(1.8))
+                if noticeText == "已保存图片" { noticeText = "" }
             }
         } catch {
             saveError = saveImageErrorMessage(error)

@@ -49,6 +49,8 @@ export class DeviceGateway {
   readonly wss = new WebSocketServer({ noServer: true, maxPayload: 36 * 1024 * 1024 });
   hostDeviceId?: string;
   leases?: DeviceLeases;
+  /** Recheck the sending conversation when a phone call leaves the per-device queue. */
+  phoneAllowed?: (taskId: string) => boolean;
   /** Agent mode: gets the `cli.*` traffic of devices that declared `cliAgents` in their hello. */
   cli?: CliAgentHub;
   /** Personal secret vault for transient secretMaterial delivery and double-masking. */
@@ -81,7 +83,11 @@ export class DeviceGateway {
   }
   heartbeat() {
     this.pruneExpiredCallMasks();
-    for (const ws of this.sockets.values()) {
+    for (const [deviceId, ws] of this.sockets) {
+      if (this.connectionSupported.get(ws)?.has("device.phone") && !this.phoneSessionActive(deviceId)) {
+        this.revoke(deviceId);
+        continue;
+      }
       if (!this.alive.delete(ws)) { ws.terminate(); continue; }
       if (ws.readyState === WebSocket.OPEN) ws.ping();
     }
@@ -125,14 +131,18 @@ export class DeviceGateway {
       const deviceId = String(row.id);
       const linkedSessionId = typeof row.session_id === "string" && row.session_id ? row.session_id : undefined;
       const linkedSession = linkedSessionId ? sessionById.get(linkedSessionId) : undefined;
-      if (linkedSessionId && linkedSession) claimedSessions.add(linkedSessionId);
       let scope: { identity?: Record<string, unknown> } = {};
       if (typeof row.scope_json === "string" && row.scope_json) {
         try { scope = JSON.parse(row.scope_json) as { identity?: Record<string, unknown> }; } catch { /* ignore */ }
       }
       const platformRaw = String(row.platform);
-      const platform: ManagedDevicePlatform = platformRaw === "macos" || platformRaw === "linux" || platformRaw === "windows" ? platformRaw : "windows";
-      const online = this.sockets.get(deviceId)?.readyState === WebSocket.OPEN;
+      const phone = platformRaw === "android";
+      const platform: ManagedDevicePlatform = phone ? "mobile" : platformRaw === "macos" || platformRaw === "linux" ? platformRaw : "windows";
+      const socket = this.sockets.get(deviceId);
+      const online = socket?.readyState === WebSocket.OPEN && (!phone || this.connectionSupported.get(socket)?.has("device.phone") === true);
+      // A signed-in phone still counts as a client when access has been withdrawn locally.
+      if (phone && (!online || !linkedSession)) continue;
+      if (linkedSessionId && linkedSession) claimedSessions.add(linkedSessionId);
       const metrics = this.telemetry.get(deviceId);
       const workload = workloads.get(deviceId);
       const createdAt = typeof row.created_at === "number" ? row.created_at : 0;
@@ -148,12 +158,12 @@ export class DeviceGateway {
         createdAt,
         item: {
           id: deviceId,
-          kind: "computer",
+          kind: phone ? "client" : "computer",
           deviceId,
           ...(linkedSessionId ? { sessionId: linkedSessionId } : {}),
           name: displayName,
           platform,
-          osLabel: formatOsLabel(platform, scope.identity),
+          osLabel: phone ? "Android" : formatOsLabel(platform, scope.identity),
           ...(hostname ? { hostname } : {}),
           online,
           isCurrent: Boolean(linkedSessionId && linkedSessionId === currentSessionId),
@@ -203,9 +213,16 @@ export class DeviceGateway {
     return entries.map((entry) => entry.item);
   }
   inventory() {
-    return this.store.all("SELECT d.id,d.name,d.platform,d.status,g.scope_json FROM devices d LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared' WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked' ORDER BY d.created_at,d.id", this.store.workspace, this.store.owner).map((device) => {
+    return this.store.all(`SELECT d.id,d.name,d.platform,d.status,g.scope_json FROM devices d
+      LEFT JOIN device_local_grants g ON g.device_id=d.id AND g.local_grant_id='shared'
+      WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status!='revoked'
+      AND (d.platform!='android' OR EXISTS (SELECT 1 FROM user_sessions s WHERE s.id=d.session_id AND s.revoked_at IS NULL AND s.expires_at>?))
+      ORDER BY d.created_at,d.id`, this.store.workspace, this.store.owner, now()).map((device) => {
       const scope = device.scope_json ? JSON.parse(String(device.scope_json)) : {};
-      return { id: device.id, name: device.name, platform: device.platform, role: device.id === this.hostDeviceId ? "core" : "node", online: this.sockets.get(String(device.id))?.readyState === WebSocket.OPEN, identity: scope.identity ?? null, supported: scope.identity?.supported ?? [], granted: { info: scope.info === true, read: scope.read === true, exec: scope.exec === true, computer: scope.computer === true } };
+      const ws = this.sockets.get(String(device.id));
+      const phone = device.platform === "android";
+      const online = ws?.readyState === WebSocket.OPEN && (!phone || this.connectionSupported.get(ws)?.has("device.phone") === true);
+      return { id: device.id, name: device.name, platform: device.platform, role: device.id === this.hostDeviceId ? "core" : "node", online, identity: scope.identity ?? null, supported: scope.identity?.supported ?? [], granted: { info: scope.info === true, read: scope.read === true, exec: scope.exec === true, computer: scope.computer === true, ...(phone ? { phone: online && scope.phone === true } : {}) } };
     });
   }
   /** The owner registers `handleUpgrade` on the HTTP server (upgrade.ts), because /dcp/v1/connect and the Agent mode stream share the event. */
@@ -218,8 +235,13 @@ export class DeviceGateway {
     if (request.url !== "/dcp/v1/connect") { socket.destroy(); return; }
     const token = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
     const credential = this.store.get("SELECT * FROM device_credentials WHERE access_hash=? AND status='active' AND access_expires_at>?", hash(token), now());
-    const device = credential && this.store.get("SELECT id FROM devices WHERE id=? AND status='bound'", credential.device_id);
+    const device = credential && this.store.get("SELECT id,platform FROM devices WHERE id=? AND status='bound'", credential.device_id);
     if (!device || !credential) { socket.destroy(); return; }
+    if (device.platform === "android") {
+      if (!this.phoneSessionActive(String(device.id))) { socket.destroy(); return; }
+      // A phone exchanges its login for a single-use socket ticket, never a persistent node token.
+      this.store.run("UPDATE device_credentials SET status='rotated' WHERE id=?", credential.id);
+    }
     this.wss.handleUpgrade(request, socket, head, (ws) => this.connect(String(credential.device_id), ws));
   };
   /** A one-time code a Linux machine exchanges for its own device credential (`claimPairingCode`). */
@@ -265,7 +287,7 @@ export class DeviceGateway {
           ) ?? this.store.get(
             `SELECT d.id FROM devices d
              JOIN client_sessions c ON c.session_id = d.session_id
-             WHERE d.workspace_id=? AND d.owner_user_id=? AND d.machine_id IS NULL AND c.client_instance_hash=?
+             WHERE d.workspace_id=? AND d.owner_user_id=? AND d.platform!='android' AND d.machine_id IS NULL AND c.client_instance_hash=?
              ORDER BY (d.status='bound') DESC, COALESCE(d.last_seen_at, d.created_at) DESC, d.created_at DESC
              LIMIT 1`,
             this.store.workspace,
@@ -305,7 +327,42 @@ export class DeviceGateway {
     if (reused) this.sockets.get(deviceId)?.close();
     this.changed(); return { deviceId, token };
   }
+  private phoneSessionActive(deviceId: string) {
+    return !!this.store.get(`SELECT 1 FROM devices d JOIN user_sessions s ON s.id=d.session_id
+      JOIN client_sessions c ON c.session_id=s.id JOIN memberships m ON m.workspace_id=s.workspace_id AND m.user_id=s.user_id
+      JOIN users u ON u.id=s.user_id JOIN workspaces w ON w.id=s.workspace_id
+      WHERE d.id=? AND d.platform='android' AND d.status='bound' AND s.user_id=d.owner_user_id
+      AND s.workspace_id=d.workspace_id AND s.revoked_at IS NULL AND s.expires_at>?
+      AND m.status='active' AND u.status='active' AND w.status='active'`, deviceId, now());
+  }
+  closePhoneSession(sessionId: string) {
+    const phone = this.store.get("SELECT id FROM devices WHERE platform='android' AND session_id=? AND status='bound'", sessionId);
+    if (phone) this.revoke(String(phone.id));
+  }
+  phoneTicket(sessionId: string) {
+    const session = this.store.get(`SELECT c.name FROM client_sessions c JOIN user_sessions s ON c.session_id=s.id
+      WHERE s.id=? AND s.user_id=? AND s.workspace_id=? AND s.revoked_at IS NULL AND s.expires_at>?`, sessionId, this.store.owner, this.store.workspace, now());
+    if (!session) throw new Error("手机登录已失效");
+    const existing = this.store.get("SELECT id,status FROM devices WHERE session_id=? AND platform='android'", sessionId);
+    if (existing && existing.status !== "bound") throw new Error("手机授权已撤销，请重新登录");
+    const deviceId = existing ? String(existing.id) : id(), token = randomBytes(32).toString("base64url");
+    const issued = now(), expires = issued + 60_000;
+    this.store.transaction(() => {
+      if (!existing) {
+        this.store.insert("devices", { id: deviceId, ...this.store.scope(), name: session.name, platform: "android", protocol_version: "dcp/1", status: "bound", capabilities_json: "[]", session_id: sessionId, created_at: issued });
+        this.store.audit("device.pair", "device", deviceId, { platform: "android" });
+      }
+      // Rotate the same ticket row on network changes. There is no refresh credential on the phone.
+      const refreshHash = hash(randomBytes(32).toString("hex"));
+      const rotated = this.store.run(`UPDATE device_credentials SET generation=generation+1, access_hash=?, refresh_hash=?,
+        status='active', issued_at=?, access_expires_at=?, refresh_idle_expires_at=?, family_expires_at=? WHERE device_id=?`,
+        hash(token), refreshHash, issued, expires, expires, expires, deviceId);
+      if (!rotated.changes) this.store.insert("device_credentials", { id: id(), device_id: deviceId, family_id: id(), generation: 1, access_hash: hash(token), refresh_hash: refreshHash, status: "active", issued_at: issued, access_expires_at: expires, refresh_idle_expires_at: expires, family_expires_at: expires });
+    });
+    return { deviceId, token, coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id };
+  }
   connect(deviceId: string, ws: WebSocket) {
+    const phone = this.store.get("SELECT platform FROM devices WHERE id=?", deviceId)?.platform === "android";
     const old = this.sockets.get(deviceId);
     if (old) {
       this.connectionSupported.delete(old);
@@ -334,6 +391,10 @@ export class DeviceGateway {
           return;
         }
         const event = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (phone) {
+          const bound = this.connectionSupported.has(ws);
+          if (!this.phoneSessionActive(deviceId) || (bound ? event.type !== "result" && event.type !== "unknown" : event.type !== "hello")) throw new Error("Invalid phone message");
+        }
         if (typeof event.type === "string" && event.type.startsWith("cli.")) {
           if (!this.cliCaps.has(deviceId) || !this.cli) throw new Error("Agent mode was not declared");
           this.cli.fromDevice(deviceId, event);
@@ -373,18 +434,23 @@ export class DeviceGateway {
         if (event.type === "hello") {
           const version = Number(event.policyVersion);
           if (!Number.isSafeInteger(version) || version < 1) throw new Error("Invalid local policy");
+          if (phone !== (event.platform === "android") || (phone && (event.phone !== true || !this.phoneSessionActive(deviceId)))) throw new Error("Invalid device platform");
           const supplied = event.identity && typeof event.identity === "object" ? event.identity as Record<string, unknown> : {};
           const rawInstId = typeof supplied.tokendanceInstallationId === "string" ? supplied.tokendanceInstallationId.trim() : "";
-          const tokendanceInstallationId = /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
-          const rawOwner = supplied.collectorOwner;
+          const tokendanceInstallationId = !phone && /^ins_[A-Za-z0-9_-]{8,128}$/.test(rawInstId) ? rawInstId : undefined;
+          const rawOwner = phone ? undefined : supplied.collectorOwner;
           const collectorOwner = rawOwner === "tokendance" || rawOwner === "nexbot" || rawOwner === "none" ? rawOwner : undefined;
           const identity = { hostname: typeof supplied.hostname === "string" ? supplied.hostname.slice(0, 255) : "", os: typeof supplied.os === "string" ? supplied.os.slice(0, 80) : "", release: typeof supplied.release === "string" ? supplied.release.slice(0, 100) : "", architecture: typeof supplied.architecture === "string" ? supplied.architecture.slice(0, 30) : "", supported: Array.isArray(supplied.supported) ? supplied.supported.filter((action) => ["device.info", "device.read", "device.list", "device.exec", "device.computer", "cli.agents", "secret-material"].includes(String(action))) : ["device.read", "device.list", "device.exec"], ...(tokendanceInstallationId ? { tokendanceInstallationId } : {}), ...(collectorOwner ? { collectorOwner } : {}) };
-          const cliAgents = event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
-          const scope = { root: "shared", info: identity.supported.includes("device.info"), read: true, exec: event.exec !== false, computer: event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity };
-          this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify([...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])]), now(), ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
-          // Backfill machine_id onto pre-migration bound devices from their active client_instance_hash
-          // so the next logout/re-login reuses the same device_id without creating a duplicate.
-          if (deviceId !== this.hostDeviceId) {
+          const cliAgents = phone || event.cliAgents === undefined ? null : parseCliAgentsCapability(event.cliAgents);
+          // The pairing fixes the device class. An Android hello can never opt in
+          // to filesystem, shell, CLI agents, collectors or vault material.
+          if (phone) identity.supported = ["device.info", "device.phone"];
+          const scope = { root: "shared", info: identity.supported.includes("device.info"), read: !phone, exec: !phone && event.exec !== false, computer: !phone && event.computer === true && identity.supported.includes("device.computer"), cliAgents: cliAgents !== null, identity, ...(phone ? { phone: true } : {}) };
+          const capabilities = phone ? identity.supported : [...(scope.info ? ["device.info"] : []), ...(scope.read ? ["device.read", "device.list"] : []), ...(scope.exec ? ["device.exec"] : []), ...(scope.computer ? ["device.computer"] : []), ...(cliAgents ? ["cli.agents"] : [])];
+          this.store.run("UPDATE devices SET capabilities_json=?,last_seen_at=?,platform=? WHERE id=?", JSON.stringify(capabilities), now(), phone ? "android" : ["windows", "macos", "linux"].includes(String(event.platform)) ? String(event.platform) : "windows", deviceId);
+          // Backfill machine_id onto pre-migration bound computers from their active client_instance_hash.
+          // Phone grants expire with the login and must never be reused across sessions.
+          if (!phone && deviceId !== this.hostDeviceId) {
             const linked = this.store.get(
               `SELECT c.client_instance_hash FROM devices d
                JOIN client_sessions c ON c.session_id = d.session_id
@@ -410,9 +476,10 @@ export class DeviceGateway {
           this.store.run("INSERT INTO device_local_grants(device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at) VALUES(?,'shared',?,?,?,?, 'active',?) ON CONFLICT(device_id,local_grant_id) DO UPDATE SET policy_version=excluded.policy_version,scope_json=excluded.scope_json,status='active',reported_at=excluded.reported_at", deviceId, this.store.workspace, this.store.owner, version, JSON.stringify(scope), now());
           this.store.run("UPDATE device_grants SET status='stale' WHERE device_id=? AND local_policy_version!=?", deviceId, version);
           this.connectionSupported.set(ws, new Set(identity.supported.map(String)));
-          ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner }));
-          const unresolved = this.store.all("SELECT d.id,t.argument_hash,k.status task_status FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'", deviceId);
-          for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
+          ws.send(JSON.stringify({ type: "bound", coreId: this.store.get("SELECT core_id FROM workspaces")!.core_id, deviceId, ownerId: this.store.owner, ...(phone ? { serverTime: now() } : {}) }));
+          const unresolved = this.store.all(`SELECT d.id,t.argument_hash,k.status task_status${phone ? ", CASE WHEN t.tool_name='device.info' THEN 'info' ELSE json_extract(t.arguments_json,'$.operation') END operation" : ""}
+            FROM device_calls d JOIN tool_calls t ON t.id=d.id JOIN tasks k ON k.id=t.task_id WHERE d.device_id=? AND d.status='unknown'`, deviceId);
+          if (!phone) for (const call of unresolved) if (["cancelling", "cancelled"].includes(String(call.task_status))) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
           if (unresolved.length) ws.send(JSON.stringify({ type: "reconcile", calls: unresolved }));
           if (cliAgents) this.cliCaps.set(deviceId, cliAgents); else this.cliCaps.delete(deviceId);
           this.cli?.deviceOnline(deviceId, cliAgents);
@@ -532,7 +599,13 @@ export class DeviceGateway {
     const deviceId = String(call.target_id), ws = this.sockets.get(deviceId), local = this.store.get("SELECT * FROM device_local_grants WHERE device_id=? AND local_grant_id='shared' AND status='active'", deviceId);
     if (!ws || ws.readyState !== WebSocket.OPEN || !local) throw new Error(!ws || ws.readyState !== WebSocket.OPEN ? "设备离线，请确认设备上的 NexBot 已登录并在线" : "设备没有本地授权，请在设备上开启本机控制");
     if (local.policy_version !== JSON.parse(String(call.authorization_snapshot_json)).localPolicyVersion) throw new Error("设备本地权限版本已变化，旧批准无效");
-    const scope = JSON.parse(String(local.scope_json)) as { computer?: boolean; identity?: { supported?: unknown } };
+    const scope = JSON.parse(String(local.scope_json)) as { computer?: boolean; phone?: boolean; identity?: { supported?: unknown } };
+    if (scope.phone || call.tool_name === "device.phone") {
+      if (!scope.phone || !this.connectionSupported.get(ws)?.has("device.phone") || !this.phoneSessionActive(deviceId)) throw new Error("手机未授权或登录已失效");
+      if (call.tool_name !== "device.phone" && call.tool_name !== "device.info") throw new Error("手机不支持电脑操作");
+      if (call.tool_name === "device.phone" && !this.phoneAllowed?.(String(call.task_id))) throw new Error("仅允许从本人登录的 NexBot 私聊操作手机");
+      if (!this.store.get("SELECT 1 FROM tool_calls t JOIN tasks k ON k.id=t.task_id WHERE t.id=? AND t.status='executing' AND k.ended_at IS NULL AND k.status='running'", call.id)) throw new Error("手机任务已停止");
+    }
     if (call.tool_name === "device.computer" && !scope.computer) throw new Error("设备未启用屏幕控制");
     const old = this.store.get("SELECT * FROM device_call_receipts WHERE id=?", call.id);
     if (old?.result_json) return JSON.parse(String(old.result_json));
@@ -608,7 +681,7 @@ export class DeviceGateway {
         this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
         this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
         reject(new Error("设备未返回确认，结果未知；不会自动再次执行"));
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "reconcile", calls: [{ id: call.id, argument_hash: call.argument_hash }] }));
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "reconcile", calls: [{ id: call.id, argument_hash: call.argument_hash, ...(scope.phone ? { operation: call.tool_name === "device.info" ? "info" : args.operation } : {}) }] }));
       }, DEVICE_DEADLINE_MS + 5_000);
       this.pending.set(String(call.id), { resolve, reject, timer, deviceId });
       ws.send(JSON.stringify({ type: "call", callId: call.id, canonicalEnvelope: call.canonical_envelope, argumentHash: call.argument_hash, localPolicyVersion: local.policy_version, leaseSeq: 1, leaseMs: DEVICE_LEASE_MS, leaseExpiresAt: leaseExpires, deadlineAt: deadline, args, ...(secretMaterial ? { secretMaterial } : {}) }));

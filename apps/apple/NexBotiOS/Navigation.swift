@@ -18,7 +18,7 @@ enum AgentDetailTab: String, CaseIterable { case work = "工作", settings = "�
 @MainActor @Observable
 final class Navigation {
     enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
-    enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, path: String), todos, library, agentSessions }
+    enum Route: Hashable { case chat(String), approvals, settings, settingsCategory(SettingsCategory), agentDetail(String), file(bot: String, target: ChatFileTarget), todos, library, agentSessions }
     var selectedTodo: String?
     var path: [Route] = []
     /// Top-level three-tab root navigation (`Bot` / `Agent` / `我的`), aligned with Web/Android and Mac.
@@ -128,11 +128,13 @@ final class Navigation {
             .toolbar(.hidden, for: .navigationBar)
         case .agentSessions:
             AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { self.openSettings(.model) }) { id in workspace.select(id); self.openChat(id) }
+                .navigationTitle("NexAgent")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar(.visible, for: .navigationBar)
         case .settings: SettingsView(model: model, workspace: workspace)
         case .settingsCategory(let category): SettingsDetailView(model: model, workspace: workspace, category: category)
         case .agentDetail(let id): AgentDetailView(workspace: workspace, botID: id)
-        case .file(let bot, let path): ChatFileReader(workspace: workspace, botID: bot, path: path).navigationTitle("文件预览").navigationBarTitleDisplayMode(.inline)
+        case .file(let bot, let target): ChatFileReader(workspace: workspace, botID: bot, target: target).navigationTitle("文件预览").navigationBarTitleDisplayMode(.inline)
         }
     }
 }

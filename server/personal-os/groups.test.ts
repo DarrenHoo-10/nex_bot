@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreStore } from "./store.ts";
+import { flushDeciderLog } from "../decider/log.ts";
 import { GroupChats } from "./groups.ts";
-import { readGroupVerdict, type GroupJudge, type GroupVerdict } from "./group-routing.ts";
+import { judgeGroup, type GroupJudge, type GroupVerdict } from "./group-routing.ts";
 import { defaultGroupRules, type GroupHistory, type PersonalGroup } from "../../shared/personal-groups.ts";
 
-const cleanups: Array<() => void> = [];
-afterEach(() => {
-  for (const close of cleanups.splice(0)) close();
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const close of cleanups.splice(0)) await close();
 });
 
 function fixture(judge: GroupJudge = async () => ({ route: "quiet" })) {
@@ -192,20 +193,27 @@ describe("native group routing", () => {
     expect(f.history().deliveries.filter((d) => d.stage === "summary")).toHaveLength(1);
   });
 
-  it("distinguishes quiet, ambiguous, selected and invalid Jev results", () => {
+  it("distinguishes quiet, ambiguous, selected and invalid Jev results", async () => {
     const members = ["a", "b"].map((id) => ({ id, name: id, duties: "" }));
-    const verdict = (noul: number, probabilities: Record<string, number>) =>
-      readGroupVerdict(
-        {
-          answers: { addressed: { type: "noul", noul }, recipient: { type: "choice", choice: "a", probabilities } },
-        },
-        members,
-        defaultGroupRules,
-      );
-    expect(verdict(0.1, { a: 0.8, b: 0.2 }).route).toBe("quiet");
-    expect(verdict(0.9, { a: 0.55, b: 0.45 }).route).toBe("choose");
-    expect(verdict(0.9, { a: 0.81, b: 0.19 })).toEqual({ route: "selected", botId: "a" });
-    expect(() => verdict(1, { a: 1, outsider: 0 })).toThrow();
-    expect(() => verdict(1, { a: 0.9, b: 0.9 })).toThrow();
+    const { store } = fixture();
+    const request = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", request);
+    vi.stubEnv("TYPESAFE_API_KEY", "group-fixture");
+    vi.stubEnv("TYPESAFE_JEV_PROXY", "");
+    vi.stubEnv("NEX_TRANSLATION_JEV_PROXY", "");
+    cleanups.unshift(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); }, () => flushDeciderLog(store.dir));
+    const verdict = (noul: number, probabilities: Record<string, number>) => {
+      request.mockResolvedValueOnce(Response.json({ answers: {
+        addressed: { type: "noul", noul }, recipient: { type: "choice", choice: "a", probabilities },
+      } }));
+      return judgeGroup(store, { version: 1, defaultsVersion: 1, rules: defaultGroupRules, members,
+        groupName: "mock", recent: [], quote: null, message: "example" }, new AbortController().signal);
+    };
+    expect((await verdict(0.1, { a: 0.8, b: 0.2 })).route).toBe("quiet");
+    expect((await verdict(0.9, { a: 0.55, b: 0.45 })).route).toBe("choose");
+    expect(await verdict(0.9, { a: 0.81, b: 0.19 })).toEqual({ route: "selected", botId: "a" });
+    await expect(verdict(1, { a: 1, outsider: 0 })).rejects.toThrow("malformed");
+    vi.stubEnv("TYPESAFE_API_KEY", "rotated-fixture");
+    await expect(verdict(1, { a: 0.9, b: 0.9 })).rejects.toThrow("malformed");
   });
 });

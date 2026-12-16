@@ -1,0 +1,24 @@
+.document-preview {
+  --doc-rule: var(--na-line, var(--border));
+  --doc-inset: var(--na-inset, var(--secondary));
+  display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0;
+  color: var(--na-ink, var(--foreground)); background: var(--na-paper, var(--card));
+}
+.document-nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; padding: 5px; font-size: 12px; font-variant-numeric: tabular-nums; border-bottom: 1px solid var(--doc-rule); }
+.document-nav select { max-width: 50%; padding: 4px; background: var(--doc-inset); border: 1px solid var(--doc-rule); color: inherit; border-radius: 5px; }
+.document-preview .document-nav button { display: grid; place-items: center; background: transparent; border: 0; border-radius: 6px; padding: 6px; color: inherit; cursor: pointer; }
+.document-nav button:disabled { opacity: .35; cursor: default; }
+.document-nav button:hover:not(:disabled) { background: var(--doc-inset); }
+.document-page { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; user-select: text; padding: 18px; font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.document-page p, .document-page h3 { margin: 0 0 .75em; white-space: pre-wrap; }
+.document-page h3, .document-preview[data-kind="slides"] p:first-child { font-weight: 650; font-size: 1.25em; }
+.document-page img { display: block; max-width: 100%; margin: 12px auto; }
+.document-preview[data-kind="pdf"] .document-page { padding: 8px; background: var(--doc-inset); }
+.document-page canvas { max-width: none; margin: 0 auto; display: block; height: auto; background: #fff; }
+.document-preview[data-kind="sheets"] .document-page { padding: 0; }
+.document-page table { border-spacing: 0; font-size: 13px; line-height: 1.5; margin-bottom: 12px; }
+.document-page :is(th,td) { border-bottom: 1px solid var(--doc-rule); border-right: 1px solid var(--doc-rule); text-align: left; padding: 5px 9px; min-width: 5em; max-width: 25em; width: max-content; white-space: pre-wrap; }
+.document-page th { background: var(--doc-inset); min-width: 2.5em; font-weight: 500; text-align: center; position: sticky; left: 0; font-variant-numeric: tabular-nums; }
+.document-page tr:first-child th { top: 0; left: auto; z-index: 1; }
+.document-page tr:first-child th:first-child { left: 0; z-index: 2; }
+@media (pointer:coarse) { .document-preview .document-nav button { min-width: 38px; min-height: 38px; } }

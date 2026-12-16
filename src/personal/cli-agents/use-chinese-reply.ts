@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { hasTranslatableEnglishCandidate } from "../../../shared/cli-agents";
 
 // English assistant replies are shown in Chinese when the browser's local
 // Translator can do it without a download. The original text is never changed:
@@ -99,6 +100,7 @@ export function splitReply(text: string): ReplySegment[] {
 
 /** True for a reply that is mostly Latin prose with little CJK. */
 export function isEnglishReply(text: string) {
+  if (!hasTranslatableEnglishCandidate(text)) return false;
   let latin = 0, cjk = 0;
   for (const segment of splitReply(text)) if (segment.translate) { latin += count(segment.text, LATIN); cjk += count(segment.text, CJK); }
   return latin >= 6 && cjk * 20 <= latin + cjk;

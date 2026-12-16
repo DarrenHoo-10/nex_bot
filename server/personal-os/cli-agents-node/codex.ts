@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, type CliContextUsage, type CliLiveIn } from "../../../shared/cli-agents.ts";
 import { codexContext } from "./context-usage.ts";
+import { isCodexCompactRecord } from "./native-compact.ts";
 import { CodexAppDb } from "./codex-app-db.ts";
 import { codexPromptTitle, emptyCodexTitle, isNexAgentCodexTitle } from "./codex-title.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
@@ -220,7 +221,12 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
     const buf = await readRange(handle, from, size - from);
     const lines = buf.toString("utf8").split("\n");
     if (from > 0) lines.shift();
+    let compacted = false;
     for (const rec of jsonLines(lines)) {
+      if (isCodexCompactRecord(rec)) {
+        compacted = true;
+        info.context = undefined;
+      }
       if (typeof rec.timestamp === "string") {
         const ts = Date.parse(rec.timestamp);
         if (Number.isFinite(ts)) info.lastTimestamp = ts;
@@ -240,12 +246,12 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
       }
     }
     // Walk further back (up to 4 MiB) if a large trailing tool output pushed token_count / turn_context past 64 KB.
-    if (from > 0 && (!info.context || !info.model || info.open === undefined)) {
+    if (from > 0 && ((!compacted && !info.context) || !info.model || info.open === undefined)) {
       const firstNl = buf.indexOf(0x0a);
       let carry: Buffer = firstNl >= 0 ? buf.subarray(0, firstNl) : buf;
       let cursor = from;
       const stopAt = Math.max(0, size - MAX_CONTEXT_LOOKBACK);
-      while (cursor > stopAt && (!info.context || !info.model || info.open === undefined)) {
+      while (cursor > stopAt && ((!compacted && !info.context) || !info.model || info.open === undefined)) {
         const nextFrom = Math.max(stopAt, cursor - CONTEXT_SCAN_STEP);
         const chunk = await readRange(handle, nextFrom, cursor - nextFrom);
         const combined = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
@@ -260,6 +266,7 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
         const recs = jsonLines(parseSlice.toString("utf8").split("\n"));
         for (let i = recs.length - 1; i >= 0; i -= 1) {
           const rec = recs[i];
+          if (isCodexCompactRecord(rec)) compacted = true;
           const payload = asRec(rec.payload);
           if (rec.type === "event_msg") {
             const kind = payload?.type;
@@ -268,7 +275,7 @@ async function parseTail(file: string, size: number, mtimeMs: number): Promise<T
                 info.open = TURN_START.has(kind);
                 info.aborted = kind === "turn_aborted";
               }
-              if (!info.context && kind === "token_count") info.context = codexContext(payload);
+              if (!compacted && !info.context && kind === "token_count") info.context = codexContext(payload);
             }
           } else if (!info.model && rec.type === "turn_context") {
             const model = text(payload?.model);

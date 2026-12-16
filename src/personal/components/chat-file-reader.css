@@ -7,28 +7,35 @@
   background: var(--card);
   color: var(--foreground);
   border-inline-start: 1px solid var(--border);
+  --na-file-lh: 20px;
+  --na-ink: var(--foreground);
+  --na-accent: var(--link);
+  --na-muted: var(--muted-foreground);
+  --na-paper: var(--card);
+  --na-line: var(--border);
+  --na-inset: var(--secondary);
 }
+.rk-workspace .markdown .file-ref { display: inline; font: inherit; padding: 0; border: none; background: transparent; color: var(--link); text-align: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; overflow-wrap: anywhere; }
+.rk-workspace .markdown .file-ref code { color: inherit; }
 .chat-file-reader > header, .file-reader-notes-head, .file-reader-notes article {
   display: flex; align-items: center; gap: 10px;
 }
-.chat-file-reader > header { padding: 12px; border-bottom: 1px solid var(--border); }
+.chat-file-reader > header { padding: 9px; gap: 4px; border-bottom: 1px solid var(--border); }
+.chat-file-reader > header a { display: inline-grid; place-items: center; min-height: 32px; min-width: 32px; color: inherit; border-radius: 7px; }
+.chat-file-reader > header a:hover { background: var(--secondary); }
+.chat-file-reader .na-file-mode button { font-size: 12px; color: var(--muted-foreground); white-space: nowrap; padding: 4px 7px; }
+.chat-file-reader .na-file-mode button[aria-pressed="true"] { background: var(--card); color: var(--foreground); font-weight: 600; }
 .file-reader-heading { display: grid; min-width: 0; flex: 1; }
 .file-reader-heading strong, .file-reader-heading small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-file-reader small { color: var(--muted-foreground); }
 .chat-file-reader button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 6px 8px; border-radius: 7px; color: inherit; }
 .chat-file-reader button:hover { background: var(--secondary); }
 .file-reader-error { margin: 0; padding: 8px 14px; color: var(--destructive); }
-.file-reader-body { flex: 1; min-height: 0; overflow: auto; padding: 16px; }
-.file-reader-source { margin: 0; font: 13px/1.65 ui-monospace, monospace; tab-size: 4; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
-.file-reader-source { --code-keyword: #7134a6; --code-string: #14663c; --code-number: #875019; --code-type: #185c91; }
-.rk-workspace[data-dark="1"] .file-reader-source { --code-keyword: #d7aaff; --code-string: #88ddae; --code-number: #efbb83; --code-type: #91cafe; }
-.file-reader-source [data-syntax="comment"] { color: var(--muted-foreground); }
-.file-reader-source [data-syntax="keyword"] { color: var(--code-keyword); }
-.file-reader-source [data-syntax="string"], .file-reader-source [data-syntax="added"] { color: var(--code-string); }
-.file-reader-source [data-syntax="number"] { color: var(--code-number); }
-.file-reader-source [data-syntax="type"], .file-reader-source [data-syntax="property"] { color: var(--code-type); }
-.file-reader-source [data-syntax="heading"] { color: var(--link); font-weight: 600; }
-.file-reader-source [data-syntax="removed"] { color: var(--destructive); }
+.file-reader-body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+.file-reader-body > :is(p,small) { margin: 0; padding: 10px 14px; }
+.na-file-html { flex: 1; min-height: 0; overflow: auto; }
+.na-file-html .html-preview { margin: 0; }
+.na-file-html .html-preview > iframe { min-width: 0; }
 .file-reader-notes { border-top: 1px solid var(--border); max-height: 45%; overflow: auto; padding: 10px 14px; }
 .file-reader-notes-head, .file-reader-notes article { justify-content: space-between; }
 .file-reader-notes article { align-items: start; border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
@@ -40,7 +47,7 @@
 .file-reader-notes form > div { display: flex; justify-content: end; gap: 6px; }
 .file-reader-notes form button:last-child { color: var(--primary-foreground); background: var(--primary); }
 @media (min-width: 721px) {
-  .app.rk-workspace[data-file-open="1"] { grid-template-columns: var(--lw) minmax(0,1fr) clamp(260px,32vw,580px) var(--rw); }
+  .app.rk-workspace[data-file-open="1"] { grid-template-columns: var(--lw) minmax(0,1fr) clamp(320px,40vw,720px) var(--rw); }
 }
 @media (max-width: 1380px) {
   .app.rk-workspace[data-file-open="1"] { --rw: 0px; }

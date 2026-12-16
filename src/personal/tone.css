@@ -1,0 +1,362 @@
+/* ============================================================================
+   Tone component layer (2026-12-16)
+   Warm sand canvas, ink actions, NexBot blue only as the accent. Component
+   treatments follow beautifului.dev: hairline rings with layered soft shadows,
+   recessed fields, raised selection, quick press feedback, spring overlays.
+   Plan: docs/plans/2026-12-16-tone-ui-redesign.md
+   This file is imported as the `tone` layer, above `components`, so it refines
+   the existing rules without editing them one by one.
+   ============================================================================ */
+
+/* ---------- Type & selection ---------- */
+.rk-workspace,
+.workspace-stage {
+  font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1;
+  text-autospace: ideograph-alpha;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.rk-workspace ::selection { background: color-mix(in srgb, var(--brand) 22%, transparent); }
+.rk-workspace :is(input, textarea) { caret-color: var(--brand); }
+
+/* ---------- Stage: one flat canvas, no atmosphere, no grain ---------- */
+.workspace-stage { background: var(--background); }
+.workspace-stage > .app.rk-workspace { background: var(--background); }
+.workspace-stage > .app.rk-workspace::before,
+.workspace-stage > .app.rk-workspace::after { display: none; }
+
+/* Glass belongs to floating overlays; small chrome buttons and panels are opaque */
+.rk-workspace .glass {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--card);
+  border-color: transparent;
+  box-shadow: var(--shadow-raised);
+}
+
+/* ---------- Press feedback: quick in, damped out ---------- */
+.rk-workspace :is(.primary, .danger, .send, .icon-button, .bt-round, .contact-item, .composer-add, .composer-model-trigger, .workspace-tab, .cli-row, .na-new-session, .model-menu-row, .na-menu button) {
+  transition-property: background-color, color, border-color, box-shadow, opacity, scale;
+  transition-duration: 160ms, 160ms, 160ms, 160ms, 160ms, 200ms;
+  transition-timing-function: var(--ease-out), var(--ease-out), var(--ease-out), var(--ease-out), var(--ease-out), var(--ease-release);
+}
+.rk-workspace :is(.primary, .danger, .composer-model-trigger, .na-new-session):active:not(:disabled) { scale: 0.96; transition-duration: 90ms; }
+.rk-workspace :is(.send, .icon-button, .bt-round, .composer-add):active:not(:disabled) { scale: 0.94; transition-duration: 90ms; }
+.rk-workspace :is(.contact-item, .workspace-tab, .cli-row, .model-menu-row, .na-menu button):active:not(:disabled) { scale: 0.985; transition-duration: 90ms; }
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace :active { scale: none !important; }
+}
+
+/* ---------- Buttons: ink primary with a top bevel; quiet secondary ---------- */
+.rk-workspace .primary {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  border-color: transparent;
+  font-weight: 500;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+}
+.rk-workspace .primary:hover:not(:disabled) { background: color-mix(in srgb, var(--primary) 88%, var(--background)); }
+.rk-workspace .primary:active:not(:disabled) { background: var(--primary); box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.14); }
+.rk-workspace .danger { font-weight: 500; }
+.rk-workspace .icon-button:hover:not(:disabled) { background: var(--wash); }
+
+/* ---------- Focus: double ring in the accent ---------- */
+.rk-workspace :is(button, input, textarea, select, summary, [tabindex]):focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--brand), 0 0 0 6px color-mix(in srgb, var(--brand) 18%, transparent);
+}
+
+/* ---------- Sidebar: opaque sand, recessed search, raised selection ---------- */
+.rk-workspace .contact-sidebar {
+  background: var(--sidebar);
+  border-right-color: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.rk-workspace .workspace-brand strong { font-weight: 600; letter-spacing: -0.01em; }
+.rk-workspace .sidebar-search {
+  background: var(--trough);
+  border-color: transparent;
+  box-shadow: var(--recessed);
+}
+.rk-workspace .sidebar-search:hover { background: var(--trough); }
+.rk-workspace .sidebar-search:focus-within {
+  background: var(--card);
+  border-color: transparent;
+  box-shadow: 0 0 0 0.5px var(--border-hover), 0 0 0 4px var(--wash);
+}
+.rk-workspace .sidebar-search input { font-size: 13px; }
+.rk-workspace :is(.contact-list-label, .sidebar-section-title) { font-weight: 500; }
+.rk-workspace .contact-item { border-color: transparent; }
+.rk-workspace .contact-item:hover { background: color-mix(in srgb, var(--card) 55%, transparent); }
+.rk-workspace .contact-item.is-selected,
+.rk-workspace[data-dark="1"] .contact-item.is-selected {
+  background: var(--card);
+  border-color: transparent;
+  box-shadow: var(--shadow-raised);
+}
+.rk-workspace[data-dark="1"] .contact-item.is-selected { background: #222220; }
+.rk-workspace .contact-item.todo-entry.is-selected,
+.rk-workspace .contact-item.todo-entry.is-selected svg { color: var(--foreground); }
+.rk-workspace .contact-item-heading strong { font-size: 14px; font-weight: 500; }
+.rk-workspace .contact-item-heading time { font-size: 12px; }
+.rk-workspace .contact-item-preview { font-size: 13px; }
+.rk-workspace .contact-item-preview .is-working { color: var(--foreground); }
+.rk-workspace .contact-unread { font-size: 12px; box-shadow: none; }
+
+/* ---------- Main rail tabs: neutral selection, blue badge ---------- */
+.rk-workspace .workspace-tab.is-active,
+.rk-workspace .workspace-tab[aria-current="page"],
+.rk-workspace .workspace-tab[aria-selected="true"] {
+  color: var(--foreground);
+}
+
+/* ---------- Chat header: flat pills ---------- */
+.rk-workspace .contact-heading.who {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.rk-workspace .contact-heading.who:hover { background: var(--wash); }
+.rk-workspace .bt-round.glass {
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted-foreground);
+}
+.rk-workspace .bt-round.glass:hover { background: var(--wash); color: var(--foreground); }
+
+/* ---------- Messages: ink user bubble, quiet assistant bubble ---------- */
+.rk-workspace .message .bubble {
+  border: 0;
+  border-radius: 20px;
+  background: var(--chat-assistant);
+  color: var(--foreground);
+  box-shadow: none;
+  font-size: 15px;
+  line-height: 1.72;
+}
+.rk-workspace .message.assistant .bubble { border-top-left-radius: 7px; border-bottom-left-radius: 20px; }
+.rk-workspace .message.assistant.group-end .bubble,
+.rk-workspace .message.assistant.streaming .bubble,
+.rk-workspace .message.assistant.processing-message .bubble { border-bottom-left-radius: 20px; }
+.rk-workspace .message.user .bubble,
+.rk-workspace[data-dark="1"] .message.user .bubble {
+  border-radius: 20px 7px 20px 20px;
+  background: var(--chat-user);
+  color: var(--chat-user-foreground);
+  box-shadow: none;
+}
+.rk-workspace .message.user .markdown a:not(.file-chip) { color: inherit; }
+.rk-workspace .message.user .markdown code { background: color-mix(in srgb, var(--chat-user-foreground) 16%, transparent); }
+.rk-workspace .message.system .bubble { background: transparent; }
+.rk-workspace .message.assistant:has(.markdown > .html-preview:only-child) .bubble { background: transparent; }
+.rk-workspace .message-meta,
+.rk-workspace .message-meta time { font-size: 12px; }
+.rk-workspace .markdown :is(strong, b) { font-weight: 600; }
+.rk-workspace .markdown pre { border-radius: var(--radius-md); }
+
+/* Unread divider: a hairline and quiet words */
+.rk-workspace .unread-divider::before,
+.rk-workspace .unread-divider::after { background: var(--border); }
+.rk-workspace .unread-divider span {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+.rk-workspace [data-unread-target="true"] .topic-bubble { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--brand-ring); }
+
+/* ---------- Composer: opaque paper, quiet focus, ink send ---------- */
+.rk-workspace .composer {
+  background: var(--card);
+  border-color: transparent;
+  border-radius: 22px;
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+  transition: box-shadow 200ms var(--ease-out);
+}
+.rk-workspace .composer:focus-within {
+  border-color: transparent;
+  box-shadow: 0 0 0 0.5px var(--border-hover), 0 0 0 4px var(--wash), var(--shadow-card);
+}
+.rk-workspace .composer .send:not(:disabled):not(.stop) {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(26, 26, 23, 0.12);
+}
+.rk-workspace .composer .send:disabled {
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  box-shadow: none;
+}
+.rk-workspace .composer-model-trigger:hover { background: var(--wash); }
+
+/* ---------- Floating overlays: the only glass, spring in ---------- */
+.rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .model-menu, .na-menu, .connector-account-menu, .image-context-menu),
+.na-skin-popover {
+  background: color-mix(in srgb, var(--card) 88%, transparent);
+  border-color: transparent;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-float);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  backdrop-filter: blur(24px) saturate(165%);
+  animation: tone-pop 220ms var(--ease-spring) both;
+  transform-origin: var(--tone-origin, top left);
+}
+@keyframes tone-pop { from { opacity: 0; translate: 0 -4px; scale: 0.97; } }
+@keyframes tone-fade { from { opacity: 0; } }
+@keyframes tone-rise { from { opacity: 0; translate: 0 6px; scale: 0.98; } }
+
+.rk-workspace .modal-backdrop,
+.na-request-modal-overlay {
+  background: var(--overlay);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  animation: tone-fade 200ms var(--ease-out) both;
+}
+.rk-workspace .modal {
+  border-color: transparent;
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-float);
+  animation: tone-rise 260ms var(--ease-out) both;
+}
+
+/* ---------- Switches: ink when on, thumb springs; segmented troughs are recessed ---------- */
+.cli-app .cli-switch { background: var(--switch-track); transition: background-color 200ms var(--ease-out); }
+.cli-app .cli-switch::after { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); transition: translate 320ms var(--ease-tactile), transform 320ms var(--ease-tactile); }
+.cli-app .cli-switch[aria-checked="true"] { background: var(--primary); }
+.cli-app .cli-switch[aria-checked="true"]::after { background: var(--primary-foreground); }
+.rk-workspace .lib-switch { background: var(--trough); box-shadow: var(--recessed); border-radius: 999px; }
+.rk-workspace .lib-switch button { border-radius: 999px; }
+
+/* ---------- Scrollbars: quiet until hovered ---------- */
+.rk-workspace .transcript { scrollbar-color: transparent transparent; }
+.rk-workspace .transcript:hover { scrollbar-color: var(--scrollbar) transparent; }
+
+/* ---------- NexAgent ---------- */
+.na-stage .cli-app .contact-sidebar { background: var(--na-nav); }
+.na-stage .cli-app .na-new-session {
+  background: var(--na-paper);
+  border-color: transparent;
+  box-shadow: var(--shadow-raised);
+}
+.na-stage .cli-app .cli-row[aria-current="true"],
+.na-stage .cli-app .cli-row.is-selected,
+.na-stage .cli-app .cli-row[aria-selected="true"] {
+  background: var(--na-paper);
+  box-shadow: var(--shadow-raised);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .model-menu, .na-menu, .modal, .modal-backdrop),
+  .na-skin-popover, .na-request-modal-overlay { animation-duration: 1ms; }
+}
+
+/* ---------- Main rail (Bot / Agent / 我的): same sand as the sidebar, raised selection ---------- */
+.nex-app-shell,
+.nex-app-shell[data-dark="0"],
+.nex-app-shell[data-mode="agent"][data-dark="0"] {
+  --rail-bg: #f7f7f5;
+  --rail-border: transparent;
+  --rail-fg: #1a1a17;
+  --rail-muted: #6b6a63;
+  --rail-hover: rgba(26, 26, 23, 0.045);
+  --rail-active-bg: #ffffff;
+  --rail-active-fg: #1a1a17;
+  --rail-active-bar: transparent;
+}
+.nex-app-shell[data-dark="1"],
+.nex-app-shell[data-mode="agent"][data-dark="1"] {
+  --rail-bg: #111110;
+  --rail-border: transparent;
+  --rail-fg: #f0f0ec;
+  --rail-muted: #a19f97;
+  --rail-hover: rgba(240, 240, 236, 0.06);
+  --rail-active-bg: #222220;
+  --rail-active-fg: #f0f0ec;
+  --rail-active-bar: transparent;
+}
+.workspace-tabs-rail { font-family: var(--font-sans); }
+.workspace-tabs-rail .workspace-tab { border-radius: var(--radius-md); }
+.workspace-tabs-rail .workspace-tab.is-active { box-shadow: var(--shadow-raised); }
+.workspace-tabs-rail .workspace-tab.is-active::before { display: none; }
+.workspace-tab-label { font-size: 12px; }
+.workspace-tab.is-active .workspace-tab-label { font-weight: 600; }
+.workspace-tabs-bottom .workspace-tab.is-active,
+[data-dark="1"] .workspace-tabs-bottom .workspace-tab.is-active,
+.na-stage .workspace-tabs-bottom .workspace-tab.is-active {
+  color: var(--foreground);
+  background: var(--card);
+  box-shadow: var(--shadow-raised);
+}
+
+/* ---------- Main area: white sheet beside the sand sidebar ---------- */
+.rk-workspace > main { background: var(--card); }
+.rk-workspace .inspector.glass {
+  background: var(--card);
+  box-shadow: none;
+  border-left: 1px solid var(--border);
+}
+
+/* Panels sit flush: sidebar | sheet | inspector, separated by tone, not gutters */
+.app.rk-workspace:not(.cli-app) { --gap: 0px; }
+
+/* ---------- Segmented controls: recessed trough, raised paper thumb ---------- */
+.rk-workspace .inspector-tabs {
+  background: var(--trough);
+  box-shadow: var(--recessed);
+  border: 0;
+  border-radius: 999px;
+  padding: 3px;
+}
+.rk-workspace .inspector-tabs button { border-radius: 999px; color: var(--muted-foreground); font-weight: 500; }
+.rk-workspace .inspector-tabs button:hover { color: var(--foreground); }
+.rk-workspace .inspector-tabs button.selected {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: var(--shadow-raised);
+}
+.rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #2a2a27; }
+
+/* ---------- Settings: neutral selection, white raised groups, ink identity ---------- */
+.rk-workspace .preferences-nav button[aria-current="page"] {
+  background: var(--wash);
+  color: var(--foreground);
+  font-weight: 500;
+  box-shadow: none;
+}
+.rk-workspace .preferences-nav button[aria-current="page"] svg { color: var(--foreground); }
+.rk-workspace .preferences-account {
+  background: var(--card);
+  border-color: transparent;
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.rk-workspace .account-avatar {
+  background: var(--primary);
+  background-image: none;
+  color: var(--primary-foreground);
+  box-shadow: none;
+}
+.rk-workspace .ds-current-pill {
+  background: var(--secondary);
+  color: var(--secondary-foreground);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.rk-workspace :is(input[type="checkbox"], input[type="radio"], input[type="range"]) { accent-color: var(--primary); }
+
+/* ---------- NexAgent composer: ink send, quiet when there is nothing to send ---------- */
+.na-stage .cli-app .na-message-box {
+  border-color: transparent;
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.na-stage .cli-app .na-message-box:focus-within {
+  box-shadow: 0 0 0 0.5px var(--border-hover), 0 0 0 4px var(--wash), var(--shadow-card);
+}
+.na-stage .cli-app .na-message-box button.primary:disabled,
+.rk-workspace .composer .send:disabled {
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  box-shadow: none;
+  opacity: 1;
+}

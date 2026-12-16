@@ -1,3 +1,32 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"><title>NexBot</title><link rel="stylesheet" href="style.css"></head>
-<body class="login-host"><main class="login-screen"><section class="login-card"><img class="mark" src="nexbot-mark.svg" width="56" height="56" alt="NexBot"><h1>登录 NexBot</h1><form id="connection" class="login-form"><input id="origin" type="hidden" value="https://bot.nexorai.com.cn"><input id="name" type="hidden" value="我的电脑"><label class="field">邮箱<input id="email" required type="email" maxlength="254" autocomplete="username" placeholder="输入你的邮箱"></label><label class="field">密码<input id="password" required type="password" maxlength="4096" autocomplete="current-password" placeholder="输入密码"></label><button id="connect" class="primary">登录</button></form><div id="resuming" role="status"><span class="spin"></span><p>正在恢复登录…</p><button id="other" type="button">改用其他账号登录</button></div><p role="alert" id="error" class="login-error"></p><button id="retry" hidden>重新连接</button><div class="login-signup">没有账号？<button id="register" type="button">去注册</button></div></section></main><script src="connection.js"></script></body></html>
+<body class="login-host"><main class="login-screen"><section class="login-card"><img class="mark" src="nexbot-mark.svg" width="56" height="56" alt="NexBot"><h1>登录 NexBot</h1>
+<div id="account-choice" hidden>
+  <div id="choose-account" class="choice-actions">
+    <p>如果你以前用邮箱登录，绑定原账号就能继续使用原来的聊天和记忆。</p>
+    <strong id="verified-phone" hidden></strong>
+    <button type="button" class="primary" id="choose-link">用原邮箱登录并绑定</button>
+    <button type="button" class="login-provider" id="choose-register">注册新账号</button>
+  </div>
+  <form id="link-account" hidden>
+    <label class="field">原账号邮箱<input id="link-email" type="email" required maxlength="254" autocomplete="username" placeholder="输入原账号邮箱"></label>
+    <label class="field">原账号密码<input id="link-password" type="password" required maxlength="4096" autocomplete="current-password" placeholder="输入原账号密码"></label>
+    <button class="primary" id="confirm-link">登录并绑定</button>
+  </form>
+  <div id="new-account" class="choice-actions" hidden>
+    <p>新账号会创建一个空白工作区，不包含原账号的聊天、记忆和文件。</p>
+    <button type="button" class="primary" id="switch-link">改为绑定原账号</button>
+    <button type="button" class="login-provider" id="confirm-register">确认注册新账号</button>
+  </div>
+  <div class="login-signup"><button type="button" id="back-choice" hidden>返回选择</button><button type="button" id="cancel-choice">取消</button></div>
+</div>
+<p id="checking" class="login-checking" role="status">正在检查登录状态…</p>
+<div id="tabs" class="login-tabs" role="group" aria-label="登录方式" hidden><button type="button" data-method="sms" aria-pressed="true">手机号</button><button type="button" data-method="password" aria-pressed="false">邮箱</button></div>
+<form id="sms" class="sms-form" hidden><label class="field">手机号<input id="phone" type="tel" inputmode="tel" required maxlength="20" autocomplete="tel" placeholder="输入手机号"></label><div class="field"><label for="code">验证码</label><div class="login-code"><input id="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="输入验证码"><button id="send-code" type="button">获取验证码</button></div></div><button id="sms-login" class="primary">登录</button></form>
+<form id="connection" class="login-form" hidden><input id="origin" type="hidden" value="https://bot.nexorai.com.cn"><input id="name" type="hidden" value="我的电脑"><label class="field">邮箱<input id="email" required type="email" maxlength="254" autocomplete="username" placeholder="输入你的邮箱"></label><label class="field">密码<input id="password" required type="password" maxlength="4096" autocomplete="current-password" placeholder="输入密码"></label><button id="connect" class="primary">登录</button></form>
+<div id="others" class="login-others" hidden><div id="divider" class="login-divider">或</div><div class="login-providers">
+<button type="button" class="login-provider" data-provider="google" hidden><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><path fill="#FBBC05" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/><path fill="#EA4335" d="M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"/><path fill="#34A853" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238C29.211 35.091 26.715 36 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"/><path fill="#4285F4" d="M43.611 20.083H42V20H24v8h11.303c-.792 2.237-2.231 4.166-4.087 5.571l.003-.002 6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"/></svg>使用 Google 账号登录</button>
+<button type="button" class="login-provider" data-provider="apple" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>通过 Apple 登录</button>
+</div></div>
+<div id="waiting" class="login-waiting" hidden><span class="spin" aria-hidden="true"></span><p id="waiting-text" role="status"></p><button id="reopen" type="button" hidden>打开登录页</button><button id="cancel-browser" type="button">取消</button></div>
+<div id="resuming" role="status"><span class="spin"></span><p>正在恢复登录…</p><button id="other" type="button">改用其他账号登录</button></div><p role="alert" id="error" class="login-error"></p><button id="retry" hidden>重新连接</button><div id="signup" class="login-signup">没有账号？<button id="register" type="button">去注册</button></div><div id="sms-note" class="login-signup" hidden>手机号验证后可绑定原账号或注册新账号</div></section></main><script src="connection.js"></script></body></html>

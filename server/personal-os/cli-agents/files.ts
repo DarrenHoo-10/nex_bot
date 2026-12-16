@@ -9,6 +9,7 @@
 // so the token alone authorizes them; it is bound to the login session, the
 // Agent session and one folder, and expires.
 import { randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
 import { CLI_FILE_MAX_BYTES, parseCliKey } from "../../../shared/cli-agents.ts";
 import { chatFileFormat } from "../../../shared/chat-file-formats.ts";
 import {
@@ -18,6 +19,7 @@ import {
   fileKind,
   fileMime,
   fileName,
+  hasRenderedSource,
   relativeInside,
   type CliFileView,
 } from "../../../shared/cli-files.ts";
@@ -77,20 +79,31 @@ function errorBody(error: unknown): FileBytes {
 export class CliFiles {
   private readonly sites = new Map<string, Site>();
 
-  constructor(private readonly hub: CliAgentHub, private readonly store: CoreStore, private readonly clock: () => number = Date.now) {}
+  constructor(
+    private readonly hub: CliAgentHub,
+    private readonly store: CoreStore,
+    private readonly clock: () => number = Date.now,
+    private readonly hostDeviceId?: () => string | undefined,
+  ) {}
+
+  private isLocalHost(key: string): boolean {
+    const hostId = this.hostDeviceId?.();
+    return !!hostId && parseCliKey(key)?.deviceId === hostId;
+  }
 
   /** `GET /api/cli-agents/file`: the file for the viewer. Text up to CLI_FILE_VIEW_BYTES. */
   async view(owner: string, key: string, path: string): Promise<CliFileView> {
     const kind = fileKind(path);
-    const textual = kind === "text" || kind === "markdown" || kind === "html";
+    const textual = kind === "text" || hasRenderedSource(kind, path);
     this.store.audit("cli.file", "cli_session", key, { sessionId: owner });
     const read = await this.hub.file(owner, key, path, { maxBytes: textual ? CLI_FILE_VIEW_BYTES : 1 });
     const name = fileName(read.path);
-    const view: CliFileView = { path: read.path, name, kind, size: read.size, updatedAt: read.mtime, truncated: textual && read.truncated };
+    const streamable = (kind === "video" || kind === "audio") && this.isLocalHost(key);
+    const view: CliFileView = { path: read.path, name, kind, size: read.size, updatedAt: read.mtime, truncated: textual && read.truncated, ...(streamable ? { streamable: true } : {}) };
     if (!textual) return view;
     const bytes = Buffer.from(read.data, "base64");
-    if (bytes.subarray(0, 8000).includes(0)) return { ...view, kind: "binary", truncated: false };
     const content = decodeText(bytes, read.truncated);
+    if (content.includes("\0")) return { ...view, kind: "binary", truncated: false };
     const format = chatFileFormat(name);
     return {
       ...view,
@@ -98,6 +111,20 @@ export class CliFiles {
       ...(format ? { format: format.label } : {}),
       ...(format && content.length <= CLI_FILE_HIGHLIGHT_CHARS ? { highlights: highlightFileSource(format.syntax, content) } : {}),
     };
+  }
+
+  /** Resolves a local video/audio file on Core's own host for Range streaming without the 8 MB RPC cap. */
+  async localMedia(owner: string, key: string, path: string): Promise<{ name: string; origin: string; size: number; mime: string } | null> {
+    if (!this.isLocalHost(key)) return null;
+    const kind = fileKind(path);
+    if (kind !== "video" && kind !== "audio") return null;
+    const read = await this.hub.file(owner, key, path, { maxBytes: 1 });
+    const stat = statSync(read.path);
+    if (!stat.isFile()) return null;
+    const name = fileName(read.path);
+    const actualKind = fileKind(name);
+    if (actualKind !== "video" && actualKind !== "audio") return null;
+    return { name, origin: read.path, size: stat.size, mime: fileMime(name) };
   }
 
   /** `GET /api/cli-agents/file/raw`: the bytes, for images, video and downloads. */

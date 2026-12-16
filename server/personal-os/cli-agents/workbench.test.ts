@@ -128,6 +128,132 @@ async function sessionOn(f: Awaited<ReturnType<typeof fixture>>, device: Device,
   return key;
 }
 
+describe("regenerate a live prompt", () => {
+  it("binds one device operation to the original item and deduplicates a lost HTTP reply", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "regenerate");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "更新后的问题", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    const reply = await f.call("cli-agents/regenerate", input);
+    expect(reply.data).toMatchObject({ status: "sent", queued: false });
+    expect((await f.call("cli-agents/regenerate", input)).data.messageId).toBe(reply.data.messageId);
+    const otherClient = { ...input, clientMessageId: ids.client(), requestId: ids.request() };
+    expect((await f.call("cli-agents/regenerate", otherClient)).data.code).toBe("turn_changed");
+    expect(device.ops("send").map(m => m.args)).toEqual([{ ref: "claude:live", text: input.text, regenerateFrom: "u1" }]);
+    expect(device.ops("interrupt")).toHaveLength(0);
+  });
+
+  it.each([true, false])("replays an unconfirmed receipt without another interruption (held=%s)", async held => {
+    const f = await fixture();
+    const device = await connectDevice(f, "held-revision");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "改写", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    const receipt = { delivery: "unconfirmed", ...(held ? { held: true } : {}) };
+    device.onOp = () => ({ ok: true, result: { turn: 0, started: false, ...receipt } });
+    for (let i = 0; i < 2; i++) {
+      expect((await f.call("cli-agents/regenerate", input)).data).toMatchObject({ status: "sent", ...receipt });
+    }
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("withdraws a late rejection instead of offering an ordinary queue retry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "late-revision");
+    const key = await sessionOn(f, device, "live");
+    const input = { key, delivery: "send", text: "改写", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "u1" };
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const { data } = await f.call("cli-agents/regenerate", input);
+    expect(data.status).toBe("uncertain");
+    f.app.cliHub.fromDevice(device.id, { type: "cli.reply", opId: data.operationId, ok: false, error: { code: "turn_changed" } });
+    expect((await f.call("cli-agents/regenerate", input)).data.status).toBe("withdrawn");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.some(entry => entry.id === data.messageId)).toBe(false);
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("does not enqueue a stale prompt even when the device is busy", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "expired");
+    const key = await sessionOn(f, device, "other");
+    const input = { key, delivery: "send", text: "不要排队", clientMessageId: ids.client(), requestId: ids.request(), revisesMessageId: "old" };
+    const handle = device.onOp;
+    device.onOp = message => message.op === "send" ? { ok: false, error: { code: "busy" } } : handle(message);
+    expect((await f.call("cli-agents/regenerate", input)).data.code).toBe("busy");
+    expect((await f.call("cli-agents/regenerate", input)).data.status).toBe("withdrawn");
+    expect(device.ops("send")).toHaveLength(1);
+    expect((await f.call("cli-agents/regenerate", { ...input, delivery: "queue" })).status).toBe(400);
+  });
+});
+
+describe("native context compaction", () => {
+  it("orders one compact before queued text, waits for a native receipt and never steers it", async () => {
+    const f = await fixture({ graceMs: 0, opTimeoutMs: 4000 });
+    const device = await connectDevice(f, "compact");
+    const key = await sessionOn(f, device, "compact1");
+    const handle = device.onOp;
+    device.onOp = message => message.op === "compact" ? undefined : handle(message);
+    await f.call("cli-agents/send", { key, text: "next", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    const input = { key, requestId: ids.request(), instructions: "保留\n设计决定" };
+    const queued = await f.call("cli-agents/compact", input);
+    expect(queued.status).toBe(200);
+    const [entry, next] = queued.data.queue.entries;
+    expect(entry).toMatchObject({ status: "pending", command: "compact", text: "/compact 保留 设计决定" });
+    expect(next.text).toBe("next");
+    expect((await f.call("cli-agents/compact", input)).data.queue).toEqual(queued.data.queue);
+    expect((await f.call("cli-agents/compact", { ...input, requestId: ids.request() })).data.code).toBe("busy");
+    const action = { entryId: entry.id, expectedVersion: entry.version };
+    expect((await f.call("cli-agents/queue/steer", action)).data.code).toBe("invalid");
+    expect((await f.call("cli-agents/queue/edit", { ...action, text: "not a command" })).data.code).toBe("invalid");
+    expect(device.ops("compact")).toHaveLength(0);
+    device.sessions([runningWire("compact1", { state: "idle" })]);
+    device.turn("compact1", 1);
+    const op = await until(() => device.ops("compact")[0]);
+    expect(op.args).toEqual({ ref: "claude:compact1", instructions: "保留 设计决定", requestedAt: entry.createdAt });
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries[0].status).toBe("claimed");
+    expect(device.ops("send")).toHaveLength(0);
+    device.send({ type: "cli.reply", opId: op.opId, ok: true, result: { skipped: false } });
+    await until(() => device.ops("send").length);
+    expect(device.ops("send").map(m => m.args.text)).toEqual(["next"]);
+    expect((await f.call("cli-agents/compact", input)).data.queue.entries.some((e: { command?: string }) => e.command)).toBe(false);
+    expect(device.ops("compact")).toHaveLength(1);
+  });
+
+  it("lets either client cancel or retry, never retrying an uncertain delivery", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "manual");
+    const key = await sessionOn(f, device, "compact2", "waiting");
+    const request = () => f.call("cli-agents/compact", { key, requestId: ids.request() });
+    const entry = (await request()).data.queue.entries[0];
+    expect((await f.call("cli-agents/queue/withdraw", { entryId: entry.id, expectedVersion: entry.version })).status).toBe(200);
+    await request();
+    const queue = () => f.app.cliWorkbench.queueForSessionKey(key);
+    const handle = device.onOp;
+    device.onOp = m => m.op === "compact" ? { ok: false, error: { code: "read_only" } } : handle(m);
+    device.sessions([runningWire("compact2", { state: "idle" })]);
+    const failed = await until(() => queue()?.entries.find(e => e.status === "failed"));
+    expect(device.ops("compact")).toHaveLength(1);
+    device.onOp = m => m.op === "compact" ? { ok: false, error: { code: "unknown" } } : handle(m);
+    const retry = { key, requestId: ids.request(), retryEntryId: failed.id, expectedVersion: failed.version };
+    expect((await f.call("cli-agents/compact", retry)).status).toBe(200);
+    const uncertain = await until(() => queue()?.entries.find(e => e.status === "uncertain"));
+    expect((await f.call("cli-agents/compact", { ...retry, requestId: ids.request(), retryEntryId: uncertain.id, expectedVersion: uncertain.version })).data.code).toBe("conflict");
+    expect((await f.call("cli-agents/queue/withdraw", { entryId: uncertain.id, expectedVersion: uncertain.version })).status).toBe(200);
+    expect(queue()).toMatchObject({ entries: [], paused: false });
+    expect(device.ops("compact")).toHaveLength(2);
+  });
+
+  it("refuses external channels and unsupported engines rather than sending literal text", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "outside");
+    device.sessions([runningWire("external", { liveIn: "background", terminal: undefined, sendVia: "inbox" }), runningWire("other", { engine: "agy" })], { full: true });
+    await until(() => f.app.cliHub.list().sessions.length === 2);
+    for (const session of f.app.cliHub.list().sessions) {
+      expect((await f.call("cli-agents/compact", { key: session.key, requestId: ids.request() })).status).not.toBe(200);
+    }
+    expect(device.ops("compact")).toHaveLength(0);
+    expect(device.ops("send")).toHaveLength(0);
+  });
+});
+
 describe("queue delivery", () => {
   it("queues while a turn runs and dispatches in order after each turn ends", async () => {
     const f = await fixture();
@@ -135,7 +261,8 @@ describe("queue delivery", () => {
     const key = await sessionOn(f, device, "q1", "running");
     const updates: CliQueueView[] = [];
     cleanups.push(f.app.cliHub.onQueue((message) => { if (message.type === "queue" && message.queue.sessionKey === key) updates.push(message.queue); }));
-    const b = await f.call("cli-agents/send", { key, text: "B", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    const clientMessageId = ids.client();
+    const b = await f.call("cli-agents/send", { key, text: "B", delivery: "queue", clientMessageId, requestId: ids.request() });
     expect(b.status).toBe(200);
     expect(b.data).toMatchObject({ queued: true, status: "pending" });
     const c = await f.call("cli-agents/send", { key, text: "C", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
@@ -152,6 +279,9 @@ describe("queue delivery", () => {
     await until(() => device.ops("send").length >= 1, "first dispatch");
     expect(device.ops("send")[0].args.text).toBe("B");
     expect(device.ops("send")[0].args.ref).toBe("claude:q1");
+    expect(updates.flatMap(queue => queue.entries)).toContainEqual(expect.objectContaining({
+      id: b.data.messageId, clientMessageId, delivery: "queue", status: "claimed",
+    }));
 
     // B started turn 2: the device reports running, so C keeps waiting
     device.sessions([runningWire("q1")]);
@@ -285,6 +415,31 @@ describe("queue delivery", () => {
     expect((await f.call("cli-agents/send", submit)).data).toMatchObject({ ...result, status: "sent", queued: false });
     expect((await f.call("cli-agents/send", submit)).data).toMatchObject({ status: "sent", nativeQueued: true, queued: false, delivery: "unconfirmed" });
     expect(device.ops("send")).toHaveLength(2);
+  });
+
+  it("persists only fixed Codex blockers, drops them on edit, and never revives a withdrawn entry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-blocked");
+    const key = keyOf(device, "blocked", "codex");
+    device.sessions([runningWire("blocked", { engine: "codex", state: "idle" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    let message = "Codex 输入框可能有草稿";
+    device.onOp = () => ({ ok: false, error: { code: "read_only", message } });
+    const request = { key, text: "keep this", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() };
+    await f.call("cli-agents/send", request);
+    const queue = () => f.app.cliWorkbench.queueForSessionKey(key);
+    await until(() => queue()?.pauseReason === "failed");
+    const failed = queue()!.entries[0];
+    expect(failed).toMatchObject({ text: request.text, status: "failed", errorCode: "read_only", errorMessage: message });
+    const edited = f.app.cliWorkbench.editEntry({ entryId: failed.id, expectedVersion: failed.version }, "new draft");
+    expect(edited.errorMessage).toBeUndefined();
+    f.app.cliWorkbench.withdrawEntry({ entryId: failed.id, expectedVersion: edited.version });
+    message = "private screen text";
+    await f.call("cli-agents/send", { key, text: "second", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(queue()?.entries).toHaveLength(1);
+    expect(queue()?.entries[0].errorMessage).toBeUndefined();
+    expect((await f.call("cli-agents/send", request)).data.status).toBe("withdrawn");
+    expect(device.ops("send").map(op => op.args.text)).toEqual(["keep this", "second"]);
   });
 
   it("steers a running turn and sends normally after that turn ends", async () => {
@@ -492,6 +647,48 @@ describe("idempotency and races", () => {
 });
 
 describe("uncertain outcomes", () => {
+  it("keeps an ambiguous Codex paste paused through retries and malformed late replies; a late queue ACK is not a turn", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-receipt");
+    const key = keyOf(device, "target", "codex");
+    device.sessions([runningWire("target", { engine: "codex", state: "idle", sendVia: "terminal" })], { full: true });
+    await until(() => f.app.cliHub.session(key), "managed Codex");
+    const unconfirmed = { turn: 0, started: false, delivery: "unconfirmed" };
+    device.onOp = () => ({ ok: true, result: unconfirmed });
+    const request = { key, text: "once", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() };
+    const { data } = await f.call("cli-agents/send", request);
+    expect(data.status).toBe("uncertain");
+    const entry = () => f.app.cliWorkbench.queueForSessionKey(key)?.entries[0];
+    const reply = (fields: object) => f.app.cliHub.fromDevice(device.id, { type: "cli.reply", opId: data.operationId, ...fields });
+    for (const fields of [{ ok: false, error: { code: "unknown" } }, { ok: true, result: {} }, { ok: true, result: unconfirmed }]) {
+      reply(fields);
+      f.app.cliWorkbench.reconcileUncertainForSession(key);
+      expect(entry()?.status).toBe("uncertain");
+      expect((await f.call("cli-agents/send", request)).data.status).toBe("uncertain");
+    }
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    reply({ ok: true, result: { ...unconfirmed, nativeQueued: true } });
+    expect(entry()?.status).toBe("sent");
+    expect((await f.call("cli-agents/send", request)).data).toMatchObject({ status: "sent", nativeQueued: true, delivery: "unconfirmed" });
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
+  it("never turns an older failed + unknown op into a retryable Codex entry", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "old-unknown");
+    const key = keyOf(device, "unknown", "codex");
+    device.sessions([runningWire("unknown", { engine: "codex", state: "idle" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    const request = { key, text: "ambiguous", delivery: "send", clientMessageId: ids.client(), requestId: ids.request() };
+    const { data } = await f.call("cli-agents/send", request);
+    expect(data.status).toBe("uncertain");
+    f.app.store.run("UPDATE cli_agent_ops SET status='failed',error_code='unknown' WHERE id=?", data.operationId);
+    expect(f.app.cliWorkbench.reconcileUncertainForSession(key)).toBe(false);
+    expect((await f.call("cli-agents/send", request)).data.status).toBe("uncertain");
+    expect(device.ops("send")).toHaveLength(1);
+  });
+
   it("marks a dispatch whose receipt never came uncertain and never re-sends it", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "receipt");
@@ -514,7 +711,7 @@ describe("uncertain outcomes", () => {
     // the device answers the op late; resume settles the head from the op row
     answered = true;
     const opId = queue.entries.find((e: any) => e.status === "uncertain").id;
-    device.send({ type: "cli.reply", opId: sent.data.operationId, ok: true, result: {} });
+    device.send({ type: "cli.reply", opId: sent.data.operationId, ok: true, result: { turn: 0, started: false } });
     await f.call("cli-agents/queue/resume", { key });
     await until(() => {
       const view = (f.app.cliWorkbench as any).queueForWorkbench(queue.workbenchId);
@@ -685,7 +882,8 @@ describe("notes", () => {
     // asking for notes does not create a logical row
     expect((await f.get("cli-agents")).data.workbench.find((s: any) => s.sessionKey === key)).toBeUndefined();
     const noteId = "note-" + ids.client();
-    const created = await f.call("cli-agents/notes", { key, id: noteId, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1 });
+    const context = { prefix: "存在并发", suffix: "的写入路径" };
+    const created = await f.call("cli-agents/notes", { key, id: noteId, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1, context });
     expect(created.status).toBe(200);
     expect(created.data.note).toMatchObject({ id: noteId, sessionKey: key, message: "m1", quote: "竞态条件", body: "这里要加锁", start: 4, end: 8, num: 1, version: 1 });
     // the same id again is the same note, not a second one
@@ -699,9 +897,12 @@ describe("notes", () => {
     const stored = f.app.store.all("SELECT content FROM cli_agent_notes").map((row) => String(row.content)).join("");
     expect(stored).not.toContain("竞态条件");
     expect(stored).not.toContain("这里要加锁");
+    expect(stored).not.toContain(context.prefix);
+    expect(stored).not.toContain(context.suffix);
+    expect(listed[0]?.context).toEqual(context);
 
     const edited = await f.call("cli-agents/notes/update", { id: noteId, expectedVersion: 1, body: "改成读写锁" });
-    expect(edited.data.note).toMatchObject({ body: "改成读写锁", version: 2, quote: "竞态条件" });
+    expect(edited.data.note).toMatchObject({ body: "改成读写锁", version: 2, quote: "竞态条件", context });
     const stale = await f.call("cli-agents/notes/update", { id: noteId, expectedVersion: 1, body: "旧版本的修改" });
     expect(stale.status).toBe(409);
     expect((await f.call("cli-agents/notes/delete", { id: noteId, expectedVersion: 1 })).status).toBe(409);
@@ -738,6 +939,8 @@ describe("notes", () => {
       { key: a, message: "m", quote: "q", body: "" },
       { key: a, message: "m", quote: "q", body: "x", start: 5, end: 5 },
       { key: a, message: "m", quote: "q", body: "x", start: 1 },
+      { key: a, message: "m", quote: "q", body: "x", context: { prefix: 0, suffix: "" } },
+      { key: a, message: "m", quote: "q", body: "x", context: { prefix: "", suffix: "s".repeat(33) } },
       { key: "not a key", message: "m", quote: "q", body: "x" },
     ]) expect((await f.call("cli-agents/notes", bad)).status).toBe(400);
     expect((await f.call("cli-agents/notes", { key: a, message: "m", quote: "q", body: "x".repeat(4001) })).status).toBe(413);

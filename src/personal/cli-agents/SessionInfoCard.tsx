@@ -1,13 +1,13 @@
-import {useContext,useEffect,useMemo,useState} from "react";
+import {useContext,useEffect,useMemo,useRef,useState} from "react";
 import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
 import type {CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,canAttach,folderLabel,samePath,worktreeName} from "./session-model";
-import {sessionActivity,type ActivityEntry} from "./session-activity";
+import { sessionActivity, type ActivityEntry } from "../../../shared/cli-session-activity";
 import {useReview} from "./WorkbenchReview";
 import type { SavedSessionSummary } from "../../../shared/cli-timeline";
 import { SummaryText } from "./SessionSummary";
 import type { CliStream } from "./stream";
-import { CliApiError, fetchSummarySettings, fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
+import { CliApiError, fetchSessionActivity, fetchSummarySettings, fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
 import { parseFileRef, resolveFileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext } from "./file-open";
 
@@ -66,7 +66,37 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
   },[open,session.key,settingsRevision]);
   const summary = open && saved?.key === session.key && saved.summary;
   const [reading,setReading]=useState(false);
-  const activity=useMemo(()=>open ? sessionActivity(items,session.state,session.online) : { todos: [], agents: [], jobs: [] },[open,items,session.state,session.online]);
+  const compact = !!items[0]?.turnId;
+  const activityVersion = useRef("");
+  const [remote, setRemote] = useState<{ key: string; activity: Awaited<ReturnType<typeof fetchSessionActivity>> }>();
+  useEffect(() => {
+    if (!open || !compact) return;
+    const id = items.at(-1)?.turnId;
+    const head = items.find(item => item.turnId === id);
+    activityVersion.current = `${id}:${head?.turnInfo?.revision}:${session.state}`;
+  }, [open, compact, items, session.state]);
+  useEffect(() => {
+    if (!open || !compact || !session.online || session.state === "stopped") { setRemote(undefined); return; }
+    const controller = new AbortController();
+    let last: string | undefined, timer: ReturnType<typeof setTimeout>;
+    const refreshActivity = async () => {
+      if (last !== activityVersion.current) {
+        last = activityVersion.current;
+        try {
+          const result = await fetchSessionActivity(session.key, controller.signal);
+          if (!controller.signal.aborted) setRemote({ key: session.key, activity: result });
+        } catch { /* A disconnected inspector keeps its last snapshot until the next update. */ }
+      }
+      if (!controller.signal.aborted) timer = setTimeout(refreshActivity, 1200);
+    };
+    void refreshActivity();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [open, compact, session.key, session.online, session.state, refresh]);
+  const activity = useMemo(() => {
+    if (open && !compact) return sessionActivity(items, session.state, session.online);
+    if (open && session.online && remote?.key === session.key) return remote.activity;
+    return { todos: [], agents: [], jobs: [] };
+  }, [open, compact, remote, items, session.key, session.state, session.online]);
   useEffect(()=>{
     if(!open)return;
     const controller=new AbortController();

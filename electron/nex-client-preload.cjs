@@ -1,5 +1,6 @@
 const { contextBridge, ipcRenderer } = require("electron");
 if (process.platform === "win32" && process.isMainFrame) {
+  ipcRenderer.on("nex:session-expired", () => window.dispatchEvent(new Event("nex-session-expired")));
   window.addEventListener("DOMContentLoaded", () => {
     let previous;
     const syncTheme = () => {
@@ -12,6 +13,8 @@ if (process.platform === "win32" && process.isMainFrame) {
 }
 contextBridge.exposeInMainWorld("nex", {
   mode: "client",
+  platform: process.platform === "win32" ? "win32" : undefined,
+  ...(process.platform === "win32" && process.isMainFrame ? { openFloat: key => ipcRenderer.invoke("client:open-float", key) } : {}),
   saveTranscriptPdf: () => ipcRenderer.invoke("client:save-transcript-pdf"),
   deviceState: () => ipcRenderer.invoke("client:device-state"),
   setCliAgentsEnabled: (enabled) => ipcRenderer.invoke("client:cli-agents-enabled", enabled),
@@ -22,12 +25,16 @@ contextBridge.exposeInMainWorld("nex", {
   rememberLogin: (session) => ipcRenderer.invoke("client:remember-login", session),
   forgetLogin: () => ipcRenderer.invoke("client:forget-login"),
   connect: (settings) => ipcRenderer.invoke("client:connect", settings),
+  loginMethods: (origin) => ipcRenderer.invoke("client:login-methods", origin),
+  startLogin: (settings) => ipcRenderer.invoke("client:login-start", settings),
+  cancelLogin: () => ipcRenderer.invoke("client:cancel-login"),
   connection: () => ipcRenderer.invoke("client:connection"),
   cancelResume: () => ipcRenderer.invoke("client:cancel-resume"),
   disconnect: () => ipcRenderer.invoke("client:disconnect"),
   openExternal: (url) => ipcRenderer.invoke("client:external", url),
   openPath: (target) => ipcRenderer.invoke("client:open-path", target),
   revealPath: (target) => ipcRenderer.invoke("client:reveal-path", target),
+  localMediaUrl: (target) => ipcRenderer.invoke("client:local-media-url", target),
   preferences: () => Promise.resolve({ openAtLogin: false, notifications: false }),
   quit: () => ipcRenderer.invoke("client:quit"),
   closeWindow: () => ipcRenderer.invoke("client:quit"),
@@ -36,6 +43,7 @@ contextBridge.exposeInMainWorld("nex", {
   installUpdate: () => ipcRenderer.invoke("client:update-install"),
   copySensitive: (text) => ipcRenderer.invoke("client:copy-sensitive", text),
   showLinkContextMenu: (target) => ipcRenderer.invoke("client:link-context-menu", target),
+  copyImage: (payload) => ipcRenderer.invoke("client:copy-image", payload),
   setContentProtection: (on) => ipcRenderer.invoke("client:content-protection", on),
   onUpdateState: (callback) => {
     if (typeof callback !== "function") return () => {};

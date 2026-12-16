@@ -1,0 +1,84 @@
+import type { CliItem, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import type { CliWorkbenchSession } from "./api";
+import { isLaunchKey } from "./launch-key";
+import { requestBody } from "./notifications";
+import { pendingOf, type RequestStore } from "./requests";
+import { askedSession, listTitle, sessionStatusLabel, sessionTone } from "./session-model";
+import { conversationTurns } from "./transcript";
+
+export type FloatTone = ReturnType<typeof sessionTone>;
+export interface FloatRow {
+  session: CliSessionView;
+  key: CliSessionKey;
+  title: string;
+  tone: FloatTone;
+  label: string;
+  request?: CliRequestView;
+}
+
+export function floatRows(sessions: readonly CliSessionView[], tree: readonly CliWorkbenchSession[], store: RequestStore,
+  now: number, workerName: (key: CliSessionKey) => string | undefined): FloatRow[] {
+  const metadata = new Map(tree.map(row => [row.sessionKey, row]));
+  const rows: FloatRow[] = [];
+  for (const session of sessions) {
+    const key = session.key, meta = metadata.get(key);
+    if (session.hidden || session.archived || meta?.archived || meta?.kind === "side" || session.sideOf || isLaunchKey(key)) continue;
+    const pending = pendingOf(store, key, now);
+    const shown = askedSession(session, pending.length);
+    const request = session.online ? pending[0]?.view : undefined;
+    const label = request?.kind === "question" ? "等你选择" : request?.kind === "permission" ? "等你批准" : sessionStatusLabel(shown);
+    rows.push({ session, key, title: listTitle(session, meta?.title, workerName(key)), tone: sessionTone(shown), label, request });
+  }
+  return rows.sort((a, b) => b.session.lastActivityAt - a.session.lastActivityAt);
+}
+
+export function requestPreview(request: CliRequestView) {
+  if (request.kind === "secret-fill" || request.kind === "secret-reveal") return "有一项密钥请求等你处理";
+  if (request.kind === "permission") return `${request.tool || "操作"} 等你批准`;
+  return requestBody(request);
+}
+
+export function replyPreview(items: readonly CliItem[], since: number) {
+  // Use the transcript's own final-reply classification, including on older Core versions.
+  const turn = conversationTurns(items, false).at(-1);
+  if (!turn || turn.info.state !== "ended" || !turn.conclusion || turn.conclusion === turn.info.provisionalId) return;
+  const reply = turn.blocks.find(block => block.id === turn.conclusion);
+  if (reply?.kind !== "assistant" || reply.item.ts <= since || reply.item.replyPhase === "artifact") return;
+  const text = reply.item.text.replace(/\s+/g, " ").trim();
+  if (text) return { id: reply.id, text: text.length > 80 ? text.slice(0, 79) + "…" : text };
+}
+
+type Observation = { tone: FloatTone; at: number; since: number; requestId?: string };
+export type FloatSignal = { key: CliSessionKey; kind: "waiting"; text: string }
+  | { key: CliSessionKey; kind: "ended" | "check"; since: number; text: string };
+
+/** The directory and pending requests have separate initial snapshots. Keep the
+ * last request ID through a replay, even while the request store is being reset. */
+export class FloatTracker {
+  private previous?: Map<CliSessionKey, Observation>;
+  constructor(private readonly openedAt: number) {}
+
+  observe(rows: readonly FloatRow[]): FloatSignal[] {
+    const next = new Map<CliSessionKey, Observation>();
+    const signals: FloatSignal[] = [];
+    for (const { key, session, tone, request, label } of rows) {
+      const old = this.previous?.get(key);
+      const at = session.lastActivityAt;
+      const since = old?.tone === "running" ? old.since : old?.at ?? at;
+      next.set(key, { tone, at, since, requestId: request?.id ?? old?.requestId });
+      if (!this.previous || tone === "offline") continue;
+      if (tone === "waiting") {
+        const fresh = request && request.id !== old?.requestId && request.createdAt >= this.openedAt;
+        const waiting = old && old.tone !== "waiting" && old.tone !== "offline" && session.state === "waiting";
+        if (fresh || (waiting && !request)) signals.push({ key, kind: "waiting", text: request ? requestPreview(request) : label });
+      } else if (old?.tone === "running" && (tone === "idle" || tone === "stopped")) {
+        signals.push({ key, kind: "ended", since, text: tone === "idle" ? "本轮已结束" : "会话已停止" });
+      } else if (old && (old.tone === "idle" || old.tone === "waiting") && tone === "idle" && at > old.at && at >= this.openedAt) {
+        // A short turn can start and finish between two directory updates.
+        signals.push({ key, kind: "check", since: old.at, text: "" });
+      }
+    }
+    this.previous = next;
+    return signals;
+  }
+}

@@ -20,10 +20,14 @@ import {
   CLI_OUTDATED_TEXT,
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
+  canCompactSession,
   CORE_ITEM_CACHE,
+  CONVERSATION_TURNS,
+  DETAIL_PAGE_SIZE,
   translatableCliReplies,
   CORE_STREAM_BUFFER_MAX,
   FRAME_PAYLOAD_MAX,
+  MAX_SEND_TEXT,
   PAGE_SIZE,
   cliKey,
   cliRef,
@@ -34,6 +38,7 @@ import {
   CLI_BASIC_PERMISSION_MODES,
   CLI_PERMISSION_MODES,
   parseCliOpResult,
+  parseCoreCliMessage,
   parseDeviceCliMessage,
   type CliAgentsCapability,
   type CliDeviceView,
@@ -73,6 +78,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
+import { ConversationCache } from "./conversation-cache.ts";
 
 /** What the hub needs from the device gateway. Both throw a CliOpError-like
  * error with `code = "device_offline"` when the device has no usable link. */
@@ -160,6 +166,7 @@ interface Pending {
   deviceId: string;
   op: CliOp;
   sessionKey: string | null;
+  lock?: Set<string>;
   permissions?: CliPermissionMode;
   resolve(value: unknown): void;
   reject(error: CliOpError): void;
@@ -222,8 +229,24 @@ export type TodoCallHandler = (
   command: string,
   args: Record<string, unknown>,
 ) => Promise<{ ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }>;
+/** Answers `nex memory` RPCs from live NexBot-launched CLI/MCP sessions. */
+export type MemoryCallHandler = (
+  deviceId: string,
+  ref: CliSessionRef,
+  command: string,
+  args: Record<string, unknown>,
+) => Promise<{ ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }>;
+/** Answers `nex kb` RPCs from live NexBot-launched CLI/MCP sessions. */
+export type KbCallHandler = (
+  deviceId: string,
+  ref: CliSessionRef,
+  command: string,
+  args: Record<string, unknown>,
+) => Promise<{ ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }>;
 type SecretCallMessage = Extract<DeviceCliMessage, { type: "cli.secret.call" }>;
 type TodoCallMessage = Extract<DeviceCliMessage, { type: "cli.todo.call" }>;
+type MemoryCallMessage = Extract<DeviceCliMessage, { type: "cli.memory.call" }>;
+type KbCallMessage = Extract<DeviceCliMessage, { type: "cli.kb.call" }>;
 
 /** The workbench module answers this for the hub: which outbox belongs to a
  * native session key, so a browser that just subscribed gets the queue too. */
@@ -232,7 +255,13 @@ export interface WorkbenchSink {
   list?(): CliWorkbenchSessionView[];
 }
 
+function isConversationBody(items: readonly CliItem[]): boolean {
+  return items.every(item => item.turnId && item.kind !== "tool" && item.kind !== "thinking" &&
+    !(item.kind === "assistant" && item.replyPhase === "commentary"));
+}
+
 function privateImageItem(item: CliItem): CliItem {
+  if (item.turnInfo?.preview) item = { ...item, turnInfo: { ...item.turnInfo, preview: privateCliImageLinks(item.turnInfo.preview) } };
   if ("text" in item) {
     const text = privateCliImageLinks(item.text);
     return text === item.text ? item : { ...item, text };
@@ -266,6 +295,9 @@ export class CliAgentHub {
   private readonly sessionPermissions = new Map<string, CliPermissionMode>();
   /** NexBot-launched sessions reported live on their device's connection, with that connection's generation; cleared on disconnect/stop/remove. */
   private readonly liveNexbotSessions = new Map<string, number>();
+  /** Monotonic per-session managed-live generation so stopping and restarting a session under the same ref invalidates prior delete cards. */
+  private readonly sessionLiveGens = new Map<string, number>();
+  private nextSessionLiveGen = 1;
   /** Bumped on every device (re)connect, so a `nex secret` answer never crosses to a newer connection. */
   private readonly linkGens = new Map<string, number>();
   private nextLinkGen = 1;
@@ -275,21 +307,33 @@ export class CliAgentHub {
   private readonly heldSecretCalls = new Map<string, Array<{ message: SecretCallMessage; timer: NodeJS.Timeout }>>();
   /** `cli.todo.call`s that came before that list: replayed once it lands, answered "not ready" on timeout. */
   private readonly heldTodoCalls = new Map<string, Array<{ message: TodoCallMessage; timer: NodeJS.Timeout }>>();
+  private readonly heldMemoryCalls = new Map<string, Array<{ message: MemoryCallMessage; timer: NodeJS.Timeout }>>();
+  private readonly heldKbCalls = new Map<string, Array<{ message: KbCallMessage; timer: NodeJS.Timeout }>>();
   private readonly pending = new Map<string, Pending>();
   private readonly busyKeys = new Set<string>();
+  /** A guarded Codex send can be waiting for the user to answer a startup menu. */
+  private readonly codexInputKeys = new Set<string>();
+  private readonly compactingKeys = new Set<string>();
   private readonly startRequests = new Map<string, {
     fingerprint: string;
     promise?: Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }>;
     result?: { key: CliSessionKey; terminal?: string; cwd?: string };
     expiresAt: number;
   }>();
-  private readonly watchers = new Map<string, Set<(message: ServerMessage) => void>>();
+  private readonly watchers = new Map<string, Map<(message: ServerMessage) => void, "conversation" | "raw">>();
+  private readonly conversation: ConversationCache;
   private readonly listListeners = new Set<(delta: ListDelta) => void>();
   private readonly summaryListeners = new Set<(summary: { waiting: number; running: number }) => void>();
   private lastSummary = { waiting: 0, running: 0 };
   private readonly requestListeners = new Set<(message: ServerMessage) => void>();
   private readonly turnListeners = new Set<(event: CliTurnEvent) => void>();
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
+  private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
+  private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
+  private autoContextProvider: ((cwd: string, prompt: string, signal: AbortSignal) => Promise<string>) | null = null;
+  private readonly freshAutoContextKeys = new Set<string>();
+  /** Per-session lock held while awaiting first-turn automatic memory recall, preventing concurrent sends from overtaking or double-injecting. */
+  private readonly firstTurnInFlight = new Set<string>();
   /** Set by the workbench module; queue snapshots ride on session subscribes. */
   workbench: WorkbenchSink | null = null;
   /** Set by the team scheduler; collaboration runs ride on list subscribes. */
@@ -300,12 +344,15 @@ export class CliAgentHub {
   private teamCallHandler: TeamCallHandler | null = null;
   private secretCallHandler: SecretCallHandler | null = null;
   private todoCallHandler: TodoCallHandler | null = null;
+  private memoryCallHandler: MemoryCallHandler | null = null;
+  private kbCallHandler: KbCallHandler | null = null;
   private readonly queueListeners = new Set<(message: ServerMessage) => void>();
   private readonly workbenchListeners = new Set<(message: ServerMessage) => void>();
   private readonly teamListeners = new Set<(message: ServerMessage) => void>();
   private readonly opSettledListeners = new Set<(event: CliOpSettledEvent) => void>();
   private readonly itemEpochs = new Map<string, number>();
   private readonly lastTurns = new Map<string, CliTurnEvent>();
+  private readonly tailRefreshAt = new Map<string, number>();
   private readonly sweepTimer: NodeJS.Timeout;
   private readonly byBrowser = new Map<number, StreamEntry>();
   private readonly byDevice = new Map<string, Map<number, StreamEntry>>();
@@ -325,6 +372,7 @@ export class CliAgentHub {
     readonly changed: () => void,
     tuning: Partial<CliHubTuning> = {},
   ) {
+    this.conversation = new ConversationCache(store);
     this.summaries = new SessionSummaries(store, settingsChanged => this.emitList({ upserts: [], removes: [], summarySettingsChanged: settingsChanged === true }));
     this.tuning = { graceMs: 1000, streamBufferMax: CORE_STREAM_BUFFER_MAX, streamOpenMs: 15_000, requestSweepMs: 30_000, ...tuning };
     // A restart loses every in-flight answer; the device may or may not have acted.
@@ -362,6 +410,8 @@ export class CliAgentHub {
       entry.sink.closed(entry.browserSid, "closed");
     }
     this.watchers.clear();
+    this.conversation.close();
+    this.tailRefreshAt.clear();
     this.listListeners.clear();
     this.summaryListeners.clear();
     this.requestListeners.clear();
@@ -373,10 +423,14 @@ export class CliAgentHub {
     this.sessionPermissions.clear();
     for (const deviceId of [...this.heldSecretCalls.keys()]) this.releaseHeldSecretCalls(deviceId, false);
     for (const deviceId of [...this.heldTodoCalls.keys()]) this.releaseHeldTodoCalls(deviceId, false);
+    for (const deviceId of [...this.heldMemoryCalls.keys()]) this.releaseHeldMemoryCalls(deviceId, false);
+    for (const deviceId of [...this.heldKbCalls.keys()]) this.releaseHeldKbCalls(deviceId, false);
     this.coreAnswerHandlers.clear();
     this.teamCallHandler = null;
     this.secretCallHandler = null;
     this.todoCallHandler = null;
+    this.memoryCallHandler = null;
+    this.kbCallHandler = null;
     this.secretRequestsProvider = null;
     this.teamSnapshot = null;
     return closing;
@@ -388,7 +442,10 @@ export class CliAgentHub {
   deviceOnline(deviceId: string, cap: CliAgentsCapability | null) {
     if (this.closed) return;
     if (!cap) { this.deviceOffline(deviceId); return; }
-    for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) this.liveNexbotSessions.delete(key);
+    for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) {
+      this.liveNexbotSessions.delete(key);
+      this.sessionLiveGens.delete(key);
+    }
     this.linkGens.set(deviceId, this.nextLinkGen++);
     this.sessionsSynced.delete(deviceId);
     this.caps.set(deviceId, cap);
@@ -416,13 +473,30 @@ export class CliAgentHub {
     this.store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,?) WHERE ended_at IS NULL AND
       session_key IN (SELECT key FROM cli_agent_sessions WHERE device_id=?)`, now(), deviceId);
     const wasOnline = this.caps.delete(deviceId);
+    for (const key of this.watchers.keys()) if (key.startsWith(deviceId + ":")) this.conversation.stop(key);
     this.seqs.delete(deviceId);
-    for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) this.liveNexbotSessions.delete(key);
+    for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) {
+      this.liveNexbotSessions.delete(key);
+      this.sessionLiveGens.delete(key);
+    }
     this.linkGens.delete(deviceId);
     this.sessionsSynced.delete(deviceId);
     // The device already failed these calls when its link dropped.
     this.releaseHeldSecretCalls(deviceId, false);
     this.releaseHeldTodoCalls(deviceId, false);
+    this.releaseHeldMemoryCalls(deviceId, false);
+    this.releaseHeldKbCalls(deviceId, false);
+    for (const key of [...this.freshAutoContextKeys]) if (key.startsWith(deviceId + ":")) this.freshAutoContextKeys.delete(key);
+    for (const row of this.store.all(
+      "SELECT id, session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending' AND (tool LIKE 'nexbot:memory:%' OR tool LIKE 'nexbot:kb:%')",
+      deviceId.length + 1,
+      deviceId + ":",
+    )) {
+      this.closeRequest(String(row.id), String(row.session_key), "resolved", "gone");
+    }
+    for (const listener of [...this.deviceOfflineListeners]) {
+      try { listener(deviceId); } catch { /* ignore */ }
+    }
     for (const key of [...this.writerUnknown]) if (key.startsWith(deviceId + ":")) this.writerUnknown.delete(key);
     for (const key of [...this.sendVia.keys()]) if (key.startsWith(deviceId + ":")) this.sendVia.delete(key);
     for (const key of [...this.placement.keys()]) if (key.startsWith(deviceId + ":")) this.placement.delete(key);
@@ -451,6 +525,11 @@ export class CliAgentHub {
     for (const key of [...this.archivedKeys]) if (key.startsWith(deviceId + ":")) this.archivedKeys.delete(key);
     for (const key of [...this.sessionPermissions.keys()]) if (key.startsWith(deviceId + ":")) this.sessionPermissions.delete(key);
     const removes = this.store.all("SELECT key FROM cli_agent_sessions WHERE device_id=?", deviceId).map((row) => asKey(String(row.key)));
+    for (const key of removes) {
+      this.conversation.forget(key);
+      this.itemEpochs.delete(key);
+      this.tailRefreshAt.delete(key);
+    }
     for (const key of [...this.lastTurns.keys()]) if (key.startsWith(deviceId + ":")) this.lastTurns.delete(key);
     for (const row of this.store.all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending'", deviceId.length + 1, deviceId + ":")) {
       this.resolveRequests(asKey(String(row.session_key)), "gone");
@@ -480,7 +559,11 @@ export class CliAgentHub {
       case "cli.turns":
         if (this.caps.get(deviceId)?.turnLedger) {
           const key = cliKey(deviceId, message.ref);
-          if (saveTurns(this.store, key, message.turns, message.deviceNow, now(), () => this.summaries.enqueue(key))) {
+          if (saveTurns(this.store, key, message.turns, message.deviceNow, now(), () => {
+            this.summaries.enqueue(key);
+            const endedAt = message.turns.reduce((end, turn) => Math.max(end, turn.endedAt ?? 0), 0);
+            this.refreshTurnTail(key, endedAt);
+          })) {
             const view = this.viewOf(key);
             if (view) this.emitList({ upserts: [view], removes: [] });
           }
@@ -529,6 +612,12 @@ export class CliAgentHub {
         break;
       case "cli.todo.call":
         this.onTodoCallMessage(deviceId, message);
+        break;
+      case "cli.memory.call":
+        this.onMemoryCallMessage(deviceId, message);
+        break;
+      case "cli.kb.call":
+        this.onKbCallMessage(deviceId, message);
         break;
     }
   }
@@ -732,6 +821,170 @@ export class CliAgentHub {
     }
   }
 
+  private sendMemoryResult(deviceId: string, reply: Extract<CoreCliMessage, { type: "cli.memory.result" }>): boolean {
+    const validated = parseCoreCliMessage(reply);
+    const payload: Extract<CoreCliMessage, { type: "cli.memory.result" }> =
+      validated && validated.type === "cli.memory.result"
+        ? validated
+        : { type: "cli.memory.result", callId: reply.callId, ok: false, error: "记忆返回数据超出协议限制，请缩小查询范围或分页查看" };
+    try {
+      this.link.sendCli(deviceId, payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private onMemoryCallMessage(deviceId: string, message: MemoryCallMessage) {
+    const handler = this.memoryCallHandler;
+    if (!handler) {
+      this.sendMemoryResult(deviceId, { type: "cli.memory.result", callId: message.callId, ok: false, error: "记忆服务未就绪" });
+      return;
+    }
+    if (!this.sessionsSynced.has(deviceId)) {
+      this.holdMemoryCall(deviceId, message);
+      return;
+    }
+    if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+      this.sendMemoryResult(deviceId, { type: "cli.memory.result", callId: message.callId, ok: false, error: "只能在 NexBot 启动的活跃会话里使用记忆命令" });
+      return;
+    }
+    const gen = this.linkGens.get(deviceId);
+    const sessionGen = this.sessionLiveGen(deviceId, message.ref);
+    if (gen === undefined || sessionGen === undefined) {
+      this.sendMemoryResult(deviceId, { type: "cli.memory.result", callId: message.callId, ok: false, error: "只能在 NexBot 启动的活跃会话里使用记忆命令" });
+      return;
+    }
+    void handler(deviceId, message.ref, message.command, message.args)
+      .catch((): Awaited<ReturnType<MemoryCallHandler>> => ({ ok: false, error: "记忆命令处理失败" }))
+      .then((result) => {
+        if (this.closed || !this.caps.has(deviceId) || this.linkGens.get(deviceId) !== gen) return;
+        if (!this.isCallContextLive(deviceId, message.ref, gen, sessionGen)) {
+          this.sendMemoryResult(deviceId, { type: "cli.memory.result", callId: message.callId, ok: false, error: "会话已结束，拒绝返回记忆结果" });
+          return;
+        }
+        this.sendMemoryResult(deviceId, {
+          type: "cli.memory.result",
+          callId: message.callId,
+          ok: result.ok,
+          ...(result.text !== undefined ? { text: result.text } : {}),
+          ...(result.data !== undefined ? { data: result.data } : {}),
+          ...(!result.ok ? { error: (result.error || "记忆命令失败").slice(0, CLI_LIMITS.message) } : {}),
+        });
+      });
+  }
+
+  private holdMemoryCall(deviceId: string, message: MemoryCallMessage) {
+    const held = this.heldMemoryCalls.get(deviceId) ?? [];
+    if (held.length >= SECRET_HELD_MAX) {
+      this.sendMemoryResult(deviceId, { type: "cli.memory.result", callId: message.callId, ok: false, error: "电脑刚连上 NexBot，会话列表还没同步，请稍后重试", data: { retryable: true } });
+      return;
+    }
+    const timer = setTimeout(() => {
+      const list = this.heldMemoryCalls.get(deviceId);
+      const index = list ? list.findIndex((entry) => entry.message === message) : -1;
+      if (!list || index < 0) return;
+      list.splice(index, 1);
+      if (!list.length) this.heldMemoryCalls.delete(deviceId);
+      this.sendMemoryResult(deviceId, { type: "cli.memory.result", callId: message.callId, ok: false, error: "电脑刚连上 NexBot，会话列表还没同步，请稍后重试", data: { retryable: true } });
+    }, this.tuning.secretSyncMs ?? SECRET_SYNC_MS);
+    timer.unref?.();
+    held.push({ message, timer });
+    this.heldMemoryCalls.set(deviceId, held);
+  }
+
+  private releaseHeldMemoryCalls(deviceId: string, replay: boolean) {
+    const held = this.heldMemoryCalls.get(deviceId);
+    if (!held) return;
+    this.heldMemoryCalls.delete(deviceId);
+    for (const { message, timer } of held) {
+      clearTimeout(timer);
+      if (replay) this.onMemoryCallMessage(deviceId, message);
+    }
+  }
+
+  private sendKbResult(deviceId: string, reply: Extract<CoreCliMessage, { type: "cli.kb.result" }>): boolean {
+    const validated = parseCoreCliMessage(reply);
+    const payload: Extract<CoreCliMessage, { type: "cli.kb.result" }> =
+      validated && validated.type === "cli.kb.result"
+        ? validated
+        : { type: "cli.kb.result", callId: reply.callId, ok: false, error: "知识库返回数据超出协议限制，请缩小查询范围或分页查看" };
+    try {
+      this.link.sendCli(deviceId, payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private onKbCallMessage(deviceId: string, message: KbCallMessage) {
+    const handler = this.kbCallHandler;
+    if (!handler) {
+      this.sendKbResult(deviceId, { type: "cli.kb.result", callId: message.callId, ok: false, error: "知识库服务未就绪" });
+      return;
+    }
+    if (!this.sessionsSynced.has(deviceId)) {
+      this.holdKbCall(deviceId, message);
+      return;
+    }
+    if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+      this.sendKbResult(deviceId, { type: "cli.kb.result", callId: message.callId, ok: false, error: "只能在 NexBot 启动的活跃会话里使用知识库命令" });
+      return;
+    }
+    const gen = this.linkGens.get(deviceId);
+    const sessionGen = this.sessionLiveGen(deviceId, message.ref);
+    if (gen === undefined || sessionGen === undefined) {
+      this.sendKbResult(deviceId, { type: "cli.kb.result", callId: message.callId, ok: false, error: "只能在 NexBot 启动的活跃会话里使用知识库命令" });
+      return;
+    }
+    void handler(deviceId, message.ref, message.command, message.args)
+      .catch((): Awaited<ReturnType<KbCallHandler>> => ({ ok: false, error: "知识库命令处理失败" }))
+      .then((result) => {
+        if (this.closed || !this.caps.has(deviceId) || this.linkGens.get(deviceId) !== gen) return;
+        if (!this.isCallContextLive(deviceId, message.ref, gen, sessionGen)) {
+          this.sendKbResult(deviceId, { type: "cli.kb.result", callId: message.callId, ok: false, error: "会话已结束，拒绝返回知识库结果" });
+          return;
+        }
+        this.sendKbResult(deviceId, {
+          type: "cli.kb.result",
+          callId: message.callId,
+          ok: result.ok,
+          ...(result.text !== undefined ? { text: result.text } : {}),
+          ...(result.data !== undefined ? { data: result.data } : {}),
+          ...(!result.ok ? { error: (result.error || "知识库命令失败").slice(0, CLI_LIMITS.message) } : {}),
+        });
+      });
+  }
+
+  private holdKbCall(deviceId: string, message: KbCallMessage) {
+    const held = this.heldKbCalls.get(deviceId) ?? [];
+    if (held.length >= SECRET_HELD_MAX) {
+      this.sendKbResult(deviceId, { type: "cli.kb.result", callId: message.callId, ok: false, error: "电脑刚连上 NexBot，会话列表还没同步，请稍后重试", data: { retryable: true } });
+      return;
+    }
+    const timer = setTimeout(() => {
+      const list = this.heldKbCalls.get(deviceId);
+      const index = list ? list.findIndex((entry) => entry.message === message) : -1;
+      if (!list || index < 0) return;
+      list.splice(index, 1);
+      if (!list.length) this.heldKbCalls.delete(deviceId);
+      this.sendKbResult(deviceId, { type: "cli.kb.result", callId: message.callId, ok: false, error: "电脑刚连上 NexBot，会话列表还没同步，请稍后重试", data: { retryable: true } });
+    }, this.tuning.secretSyncMs ?? SECRET_SYNC_MS);
+    timer.unref?.();
+    held.push({ message, timer });
+    this.heldKbCalls.set(deviceId, held);
+  }
+
+  private releaseHeldKbCalls(deviceId: string, replay: boolean) {
+    const held = this.heldKbCalls.get(deviceId);
+    if (!held) return;
+    this.heldKbCalls.delete(deviceId);
+    for (const { message, timer } of held) {
+      clearTimeout(timer);
+      if (replay) this.onKbCallMessage(deviceId, message);
+    }
+  }
+
   private onTeamCallMessage(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.team.call" }>) {
     const handler = this.teamCallHandler;
     if (!handler) {
@@ -793,6 +1046,7 @@ export class CliAgentHub {
     this.seqs.set(deviceId, message.seq);
     const upserts: CliSessionKey[] = [], removes: CliSessionKey[] = [];
     const telemetryUpdates: Array<{ key: CliSessionKey; telemetry?: CliSessionTelemetry }> = [];
+    const droppedManagedKeys = new Set<string>();
     this.store.transaction(() => {
       const existing = new Map<string, Row>();
       for (const row of this.store.all("SELECT * FROM cli_agent_sessions WHERE device_id=?", deviceId)) existing.set(String(row.key), row);
@@ -827,8 +1081,13 @@ export class CliAgentHub {
         const archived = wire.archived === true;
         const archivedChanged = archived !== this.archivedKeys.has(key);
         if (archived) this.archivedKeys.add(key); else this.archivedKeys.delete(key);
-        if (this.isNexbotManagedWire(wire)) this.liveNexbotSessions.set(key, this.linkGens.get(deviceId) ?? 0);
-        else this.liveNexbotSessions.delete(key);
+        if (this.isNexbotManagedWire(wire)) {
+          if (!this.liveNexbotSessions.has(key)) this.sessionLiveGens.set(key, this.nextSessionLiveGen++);
+          this.liveNexbotSessions.set(key, this.linkGens.get(deviceId) ?? 0);
+        } else if (this.liveNexbotSessions.delete(key)) {
+          this.sessionLiveGens.delete(key);
+          droppedManagedKeys.add(key);
+        }
         const values = this.columnsOf(deviceId, wire);
         const previous = existing.get(key);
         if (!previous) {
@@ -852,17 +1111,35 @@ export class CliAgentHub {
           "INSERT OR IGNORE INTO cli_agent_spans(session_key,state,started_at) VALUES(?,?,?)", key, values.state, at);
       }
       if (message.full) {
-        for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":") && !seen.has(key)) this.liveNexbotSessions.delete(key);
+        for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":") && !seen.has(key)) {
+          this.liveNexbotSessions.delete(key);
+          this.sessionLiveGens.delete(key);
+          droppedManagedKeys.add(key);
+        }
         for (const key of existing.keys()) if (!seen.has(key)) removes.push(asKey(key));
       }
       for (const ref of message.removes) {
         const key = cliKey(deviceId, ref);
-        this.liveNexbotSessions.delete(key);
+        if (this.liveNexbotSessions.delete(key)) {
+          this.sessionLiveGens.delete(key);
+          droppedManagedKeys.add(key);
+        }
         if (existing.has(key) && !removes.includes(asKey(key))) removes.push(asKey(key));
       }
-      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); }
+      for (const key of removes) { this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key); this.writerUnknown.delete(key); this.sendVia.delete(key); this.placement.delete(key); this.contexts.delete(key); this.telemetries.delete(key); this.archivedKeys.delete(key); this.liveNexbotSessions.delete(key); this.sessionLiveGens.delete(key); this.freshAutoContextKeys.delete(key); }
     });
-    for (const key of removes) { this.lastTurns.delete(key); this.resolveRequests(key, "gone"); }
+    for (const key of droppedManagedKeys) {
+      this.freshAutoContextKeys.delete(key);
+      this.closeCoreRequests(key, "gone", "nexbot:memory:");
+      this.closeCoreRequests(key, "gone", "nexbot:kb:");
+    }
+    for (const key of removes) {
+      this.lastTurns.delete(key);
+      this.conversation.forget(key);
+      this.itemEpochs.delete(key);
+      this.tailRefreshAt.delete(key);
+      this.resolveRequests(key, "gone");
+    }
     const views = upserts.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
     if (views.length || removes.length) this.emitList({ upserts: views, removes });
     for (const update of telemetryUpdates) {
@@ -873,6 +1150,8 @@ export class CliAgentHub {
       this.sessionsSynced.add(deviceId);
       this.releaseHeldSecretCalls(deviceId, true);
       this.releaseHeldTodoCalls(deviceId, true);
+      this.releaseHeldMemoryCalls(deviceId, true);
+      this.releaseHeldKbCalls(deviceId, true);
     }
   }
 
@@ -898,11 +1177,19 @@ export class CliAgentHub {
   private itemEpoch(key: string): number {
     const cached = this.itemEpochs.get(key);
     if (cached !== undefined) return cached;
-    const row = this.store.get("SELECT MAX(epoch) AS m FROM cli_agent_items WHERE session_key=?", key);
+    const row = this.store.get(`SELECT max(epoch) AS m FROM (
+      SELECT max(epoch) AS epoch FROM cli_agent_items WHERE session_key=? UNION ALL
+      SELECT max(epoch) AS epoch FROM cli_agent_conversation WHERE session_key=?)`, key, key);
     const val = Number(row?.m ?? 0);
     const epoch = Number.isSafeInteger(val) && val >= 1 ? val : 0;
     if (epoch > 0) this.itemEpochs.set(key, epoch);
     return epoch;
+  }
+
+  private clearTranscriptViews(key: string) {
+    this.store.run("DELETE FROM cli_agent_items WHERE session_key=?", key);
+    this.conversation.reset(key);
+    this.tailRefreshAt.delete(key);
   }
 
   private onItems(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.items" }>) {
@@ -911,17 +1198,32 @@ export class CliAgentHub {
     const incomingEpoch = message.epoch;
     const prevEpoch = this.itemEpoch(key);
     if (incomingEpoch !== undefined && prevEpoch > 0 && incomingEpoch < prevEpoch) return;
-    if (incomingEpoch !== undefined && incomingEpoch > prevEpoch) this.itemEpochs.set(key, incomingEpoch);
+    const compact = message.view === "conversation";
+    if (compact && (!this.hasFeature(deviceId, "conversation") || !isConversationBody(message.items))) {
+      this.invalidMessages++;
+      return;
+    }
     const epoch = incomingEpoch ?? (prevEpoch || 1);
     const items = message.items.map(item => this.transcriptItem(key, item));
     const removeIds = message.removeIds?.length ? message.removeIds : undefined;
-    const wipeCache = message.reset === true && (incomingEpoch === undefined || prevEpoch === 0 || incomingEpoch > prevEpoch);
-    const spanReset = message.reset === true && !wipeCache;
-    this.cacheItems(key, items, { reset: wipeCache, spanReset, removeIds, epoch });
+    this.store.transaction(() => {
+      if (epoch > prevEpoch && prevEpoch) this.clearTranscriptViews(key);
+      if (compact) {
+        this.conversation.push(key, items, epoch, message);
+      } else {
+        const wipeCache = message.reset === true && (incomingEpoch === undefined || prevEpoch === 0 || incomingEpoch > prevEpoch);
+        this.cacheItems(key, items, { reset: wipeCache, spanReset: message.reset === true && !wipeCache, removeIds, epoch });
+      }
+      for (const id of removeIds ?? []) {
+        this.store.run("DELETE FROM cli_agent_translation_verdicts WHERE session_key=? AND item_id=?", key, id);
+      }
+    });
+    if (epoch > prevEpoch) this.itemEpochs.set(key, epoch);
     this.notify(key, {
       type: "items",
       key: asKey(key),
       items,
+      ...(compact ? { view: "conversation" as const } : {}),
       ...(incomingEpoch !== undefined ? { epoch: incomingEpoch } : {}),
       ...(removeIds ? { removeIds } : {}),
       ...(message.reset ? { reset: true } : {}),
@@ -1037,6 +1339,23 @@ export class CliAgentHub {
   // -------------------------------------------------------------------------
   // Turn ends and pending requests
 
+  /** Turn end events and transcript pushes travel independently. Refresh at most
+   * once for a missing tail, without emitting a synthetic chat message. */
+  private refreshTurnTail(key: string, endedAt: number) {
+    if (!this.watchers.has(key) || endedAt <= (this.tailRefreshAt.get(key) ?? 0)) return;
+    const session = parseCliKey(key);
+    if (!session) return;
+    const view = this.watchView(session.deviceId, key);
+    if (!view && session.engine !== "codex") return;
+    this.tailRefreshAt.set(key, endedAt);
+    if (view && !this.conversation.hasEnd(key, endedAt)) {
+      this.watchOp("watch", key);
+    } else if (view !== "conversation") {
+      const last = this.store.get("SELECT ts FROM cli_agent_items WHERE session_key=? ORDER BY seq DESC,ts DESC,rowid DESC LIMIT 1", key);
+      if (Number(last?.ts ?? 0) < endedAt) this.watchOp("watch", key);
+    }
+  }
+
   private onTurn(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.turn" }>) {
     const key = asKey(cliKey(deviceId, message.ref));
     const event: CliTurnEvent = {
@@ -1050,6 +1369,7 @@ export class CliAgentHub {
     for (const listener of [...this.turnListeners]) {
       try { listener(event); } catch { /* a broken listener must not stop the others */ }
     }
+    this.refreshTurnTail(key, event.endedAt);
   }
 
   private onRequest(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.request" }>) {
@@ -1091,6 +1411,9 @@ export class CliAgentHub {
     if (!changes) return false;
     this.emitRequestResolved(asKey(key), requestId, by);
     this.refreshSummary();
+    for (const listener of [...this.requestClosedListeners]) {
+      try { listener(requestId, key, by); } catch { /* ignore */ }
+    }
     return true;
   }
 
@@ -1179,15 +1502,18 @@ export class CliAgentHub {
     try {
       const result = core
         ? await coreHandler!(view, decision, chosen, actor)
-        : await this.op(actor, parsed.deviceId, key, "answer", {
+        : await this.beginOp(actor, parsed.deviceId, key, "answer", {
           id: requestId, decision, ...(forSession ? { always: true } : {}), ...(chosen ? { answers: chosen } : {}), ...(message ? { message } : {}),
-        });
+        }, undefined, view).promise;
       this.emitRequestResolved(asKey(key), requestId, "nexbot");
       this.refreshSummary();
       return result;
     } catch (error) {
       if (error instanceof CliOpError && error.code !== "unknown") {
         this.store.run("UPDATE cli_agent_requests SET status='pending',decided_by=NULL,decision_json=NULL WHERE id=? AND status='answered'", requestId);
+        // A screen change can resolve the card while it is claimed above. Its
+        // old id cannot answer the replacement dialog, even after a retry.
+        if (view.tool === "TerminalPrompt" && error.code === "not_found") this.closeRequest(requestId, key, "resolved", "terminal");
       } else {
         this.emitRequestResolved(asKey(key), requestId, "nexbot");
         this.refreshSummary();
@@ -1252,6 +1578,35 @@ export class CliAgentHub {
     return () => { if (this.coreAnswerHandlers.get(toolPrefix) === handler) this.coreAnswerHandlers.delete(toolPrefix); };
   }
 
+  onDeviceOffline(listener: (deviceId: string) => void): () => void {
+    this.deviceOfflineListeners.add(listener);
+    return () => { this.deviceOfflineListeners.delete(listener); };
+  }
+
+  onRequestClosed(listener: (requestId: string, key: string, by: CliRequestResolvedBy) => void): () => void {
+    this.requestClosedListeners.add(listener);
+    return () => { this.requestClosedListeners.delete(listener); };
+  }
+
+  linkGen(deviceId: string): number | undefined {
+    return this.linkGens.get(deviceId);
+  }
+
+  sessionLiveGen(deviceId: string, ref: CliSessionRef): number | undefined {
+    return this.sessionLiveGens.get(cliKey(deviceId, ref));
+  }
+
+  isCallContextLive(deviceId: string, ref: CliSessionRef, expectedGen?: number, expectedSessionGen?: number): boolean {
+    if (this.closed || !this.caps.has(deviceId)) return false;
+    if (expectedGen !== undefined && this.linkGens.get(deviceId) !== expectedGen) return false;
+    if (expectedSessionGen !== undefined && this.sessionLiveGens.get(cliKey(deviceId, ref)) !== expectedSessionGen) return false;
+    return this.isLiveNexbotSession(deviceId, ref);
+  }
+
+  setAutoContextProvider(provider: ((cwd: string, prompt: string, signal: AbortSignal) => Promise<string>) | null): void {
+    this.autoContextProvider = provider;
+  }
+
   onTeamCall(handler: TeamCallHandler): () => void {
     this.teamCallHandler = handler;
     return () => { if (this.teamCallHandler === handler) this.teamCallHandler = null; };
@@ -1265,6 +1620,16 @@ export class CliAgentHub {
   onTodoCall(handler: TodoCallHandler): () => void {
     this.todoCallHandler = handler;
     return () => { if (this.todoCallHandler === handler) this.todoCallHandler = null; };
+  }
+
+  onMemoryCall(handler: MemoryCallHandler): () => void {
+    this.memoryCallHandler = handler;
+    return () => { if (this.memoryCallHandler === handler) this.memoryCallHandler = null; };
+  }
+
+  onKbCall(handler: KbCallHandler): () => void {
+    this.kbCallHandler = handler;
+    return () => { if (this.kbCallHandler === handler) this.kbCallHandler = null; };
   }
 
   notifyRequestsChanged(key: string): void {
@@ -1327,7 +1692,7 @@ export class CliAgentHub {
   /** Whether a mutating operation is in flight for the session; the queue
    * consumer waits for it instead of racing a dispatch the user just made. */
   busy(key: string): boolean {
-    return this.busyKeys.has(key);
+    return this.busyKeys.has(key) || this.codexInputKeys.has(key) || this.compactingKeys.has(key);
   }
 
   /** The workbench pushes one session's queue to its watchers and to listeners. */
@@ -1364,7 +1729,11 @@ export class CliAgentHub {
 
   /** Newest first. Reads the encrypted cache only; the device is not asked. */
   recentItems(key: string, limit = PAGE_SIZE): CliItem[] {
-    const rows = this.store.all("SELECT body FROM cli_agent_items WHERE session_key=? ORDER BY seq DESC,ts DESC,rowid DESC LIMIT ?", key, limit);
+    const rows = this.store.all(`SELECT body FROM (
+      SELECT body,seq,ts,rowid AS slot FROM cli_agent_conversation WHERE session_key=?
+      UNION ALL SELECT body,seq,ts,rowid AS slot FROM cli_agent_items AS raw WHERE session_key=? AND NOT EXISTS (
+        SELECT 1 FROM cli_agent_conversation AS c WHERE c.session_key=raw.session_key AND c.item_id=raw.item_id)
+    ) ORDER BY seq DESC,ts DESC,slot DESC LIMIT ?`, key, key, limit);
     return rows.map((row) => this.decodeCachedItem(row.body));
   }
 
@@ -1383,6 +1752,12 @@ export class CliAgentHub {
     }
   }
 
+  private unconfirmedCodexInput(op: CliOp, key: unknown, result: CliOpResult[CliOp]): boolean {
+    if ((op !== "send" && op !== "steer") || typeof key !== "string" || parseCliKey(key)?.engine !== "codex") return false;
+    if (!("delivery" in result) || result.delivery !== "unconfirmed" || ("nativeQueued" in result && result.nativeQueued)) return false;
+    return this.sendVia.get(key) === "terminal" || this.sessionRow(key)?.live_in === "nexbot";
+  }
+
   private onReply(deviceId: string, message: Extract<DeviceCliMessage, { type: "cli.reply" }>) {
     const pending = this.pending.get(message.opId);
     if (pending && pending.deviceId === deviceId) {
@@ -1393,6 +1768,9 @@ export class CliAgentHub {
         if (!result) {
           this.markOp(pending.opId, "unknown", "invalid_result");
           pending.reject(new CliOpError("unknown", "device answer was malformed"));
+        } else if (this.unconfirmedCodexInput(pending.op, pending.sessionKey, result)) {
+          this.markOp(pending.opId, "unknown", "unknown");
+          pending.reject(new CliOpError("unknown"));
         } else {
           const sessionKey = (pending.op === "start" || pending.op === "continue") && "ref" in result && typeof result.ref === "string"
             ? cliKey(deviceId, result.ref)
@@ -1408,7 +1786,8 @@ export class CliAgentHub {
         }
       } else {
         const code = message.error?.code ?? "unknown";
-        this.markOp(pending.opId, "failed", code);
+        const uncertain = code === "unknown" && (pending.op === "send" || pending.op === "steer" || pending.op === "compact");
+        this.markOp(pending.opId, uncertain ? "unknown" : "failed", code);
         pending.reject(new CliOpError(code, message.error?.message));
       }
       return;
@@ -1419,10 +1798,11 @@ export class CliAgentHub {
     const op = String(row.op) as CliOp;
     if (message.ok) {
       const parsed = parseCliOpResult(op, message.result ?? {}) ?? undefined;
-      if (!parsed && (op === "start" || op === "continue")) {
+      if (!parsed && (op === "start" || op === "continue" || op === "send" || op === "steer" || op === "compact")) {
         this.markOp(message.opId, "unknown", "invalid_result");
         return;
       }
+      if (parsed && this.unconfirmedCodexInput(op, row.session_key, parsed)) return;
       const sessionKey = (op === "start" || op === "continue") && parsed && "ref" in parsed && typeof parsed.ref === "string"
         ? cliKey(deviceId, parsed.ref)
         : null;
@@ -1436,6 +1816,7 @@ export class CliAgentHub {
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: true, ...(parsed ? { result: parsed } : {}), sessionKey });
     } else {
       const code = message.error?.code ?? "unknown";
+      if (code === "unknown" && (op === "send" || op === "steer" || op === "compact")) return;
       this.markOp(message.opId, "failed", code);
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: false, errorCode: code });
     }
@@ -1451,7 +1832,7 @@ export class CliAgentHub {
 
   private release(pending: Pending) {
     this.pending.delete(pending.opId);
-    if (pending.sessionKey && CLI_OP_MUTATING.has(pending.op)) this.busyKeys.delete(pending.sessionKey);
+    if (pending.sessionKey) pending.lock?.delete(pending.sessionKey);
   }
 
   private settleUnknown(pending: Pending, code: CliErrorCode, message?: string) {
@@ -1465,20 +1846,121 @@ export class CliAgentHub {
   // -------------------------------------------------------------------------
   // Operations (Core -> device)
 
+  /** Clip a UTF-8 string to fit strictly within `maxBytes` without splitting surrogate pairs. */
+  private clipUtf8(value: string, maxBytes: number): string {
+    if (maxBytes <= 0) return "";
+    if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+    let out = "";
+    let used = 0;
+    for (const ch of value) {
+      const len = Buffer.byteLength(ch, "utf8");
+      if (used + len > maxBytes) break;
+      out += ch;
+      used += len;
+    }
+    return out;
+  }
+
+  /** Injects once-per-new-session automatic memory context on the first plain user send (both hub.send and workbench.submit),
+   *  skipping slash commands and team envelopes, serializing per session, verifying connection/session generation across await,
+   *  and respecting the MAX_SEND_TEXT UTF-8 byte budget. */
+  private async prepareFirstTurnArgs<K extends CliOp>(
+    deviceId: string,
+    sessionKey: string | null,
+    op: K,
+    args: unknown,
+  ): Promise<{ args: unknown; consumedFreshKey?: string }> {
+    if (op !== "send" || !sessionKey || !this.autoContextProvider || !this.freshAutoContextKeys.has(sessionKey)) {
+      return { args };
+    }
+    if (!args || typeof args !== "object") return { args };
+    const rec = args as Record<string, unknown>;
+    if (rec.regenerateFrom !== undefined || typeof rec.text !== "string") return { args };
+    const origText = rec.text;
+    const trimmedStart = origText.trimStart();
+    // Skip device-routed control inputs (all `/...` slash commands including `/plugin:task`, `!` terminal shortcuts,
+    // control characters, and NexAgent team envelopes/pointers) while preserving first-turn eligibility.
+    if (
+      !trimmedStart ||
+      /^[!/]/.test(trimmedStart) ||
+      /^<!--\s*nexagent-team:/.test(trimmedStart) ||
+      /^\[NexAgent(?:\s+team)?\]/.test(trimmedStart) ||
+      /\p{Cc}/u.test(origText.replace(/\r\n|[\n\t]/g, ""))
+    ) {
+      return { args };
+    }
+    if (this.closed || !this.caps.has(deviceId)) throw new CliOpError("device_offline");
+    if (
+      this.busyKeys.has(sessionKey) ||
+      this.codexInputKeys.has(sessionKey) ||
+      this.compactingKeys.has(sessionKey) ||
+      this.firstTurnInFlight.has(sessionKey)
+    ) {
+      throw new CliOpError("busy");
+    }
+    const origBytes = Buffer.byteLength(origText, "utf8");
+    const envelopeOverhead = Buffer.byteLength("<nexbot-memory-context>\n\n</nexbot-memory-context>\n\n", "utf8");
+    const remainingBytes = MAX_SEND_TEXT - origBytes - envelopeOverhead;
+    if (remainingBytes < 120) {
+      return { args, consumedFreshKey: sessionKey };
+    }
+    const row = this.sessionRow(sessionKey);
+    const cwd = typeof row?.cwd === "string" ? row.cwd : "";
+    if (!cwd) return { args, consumedFreshKey: sessionKey };
+
+    const startLinkGen = this.linkGens.get(deviceId);
+    const startSessionGen = this.sessionLiveGens.get(sessionKey);
+    this.firstTurnInFlight.add(sessionKey);
+    let ctx = "";
+    try {
+      ctx = (await this.autoContextProvider(cwd, origText, AbortSignal.timeout(1500))).trim();
+    } catch {
+      ctx = "";
+    } finally {
+      this.firstTurnInFlight.delete(sessionKey);
+    }
+
+    if (this.closed || !this.caps.has(deviceId) || this.linkGens.get(deviceId) !== startLinkGen) {
+      throw new CliOpError("device_offline");
+    }
+    if (
+      !this.freshAutoContextKeys.has(sessionKey) ||
+      (startSessionGen !== undefined && this.sessionLiveGens.get(sessionKey) !== startSessionGen)
+    ) {
+      throw new CliOpError("stopped");
+    }
+
+    if (!ctx) return { args, consumedFreshKey: sessionKey };
+    const safeCtx = ctx.replace(/<\/nexbot-memory-context\b/gi, "<\\/nexbot-memory-context");
+    const clipped = this.clipUtf8(safeCtx, Math.min(remainingBytes, 1800)).trim();
+    if (!clipped) return { args, consumedFreshKey: sessionKey };
+    const combined = `<nexbot-memory-context>\n${clipped}\n</nexbot-memory-context>\n\n${origText}`;
+    if (Buffer.byteLength(combined, "utf8") > MAX_SEND_TEXT) {
+      return { args, consumedFreshKey: sessionKey };
+    }
+    return { args: { ...rec, text: combined }, consumedFreshKey: sessionKey };
+  }
+
   /** Sends one operation to a device and waits for its answer. A mutating
    * operation is sent once: a timeout or a dropped link ends as `unknown` and
    * is never retried, so a retry can only be the user's decision. */
-  op<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown): Promise<CliOpResult[K]> {
-    return this.beginOp(actor, deviceId, sessionKey, op, args).promise;
+  async op<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown): Promise<CliOpResult[K]> {
+    const prepared = await this.prepareFirstTurnArgs(deviceId, sessionKey, op, args);
+    const result = await this.beginOp(actor, deviceId, sessionKey, op, prepared.args).promise;
+    if (prepared.consumedFreshKey) this.freshAutoContextKeys.delete(prepared.consumedFreshKey);
+    return result;
   }
 
   /** Like `op`, but the operation id comes back with the answer, so a caller
    * that records dispatches (the outbox) can reconcile an uncertain outcome
    * against the op row. */
-  async opTracked<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown): Promise<{ opId: string; result: CliOpResult[K] }> {
-    const begun = this.beginOp(actor, deviceId, sessionKey, op, args);
+  async opTracked<K extends CliOp>(actor: string, deviceId: string, sessionKey: string | null, op: K, args: unknown, onOpId?: (opId: string) => void): Promise<{ opId: string; result: CliOpResult[K] }> {
+    const prepared = await this.prepareFirstTurnArgs(deviceId, sessionKey, op, args);
+    const begun = this.beginOp(actor, deviceId, sessionKey, op, prepared.args, onOpId);
     try {
-      return { opId: begun.opId, result: await begun.promise };
+      const result = await begun.promise;
+      if (prepared.consumedFreshKey) this.freshAutoContextKeys.delete(prepared.consumedFreshKey);
+      return { opId: begun.opId, result };
     } catch (error) {
       if (begun.opId && error instanceof CliOpError) throw new TrackedOpError(begun.opId, error);
       throw error;
@@ -1492,17 +1974,31 @@ export class CliAgentHub {
     op: K,
     args: unknown,
     onOpId?: (opId: string) => void,
+    answering?: CliRequestView,
   ): { opId: string; promise: Promise<CliOpResult[K]> } {
     const mutating = CLI_OP_MUTATING.has(op);
     if (this.closed || !this.caps.has(deviceId)) return { opId: "", promise: Promise.reject(new CliOpError("device_offline")) };
     const parsed = parseCliOpArgs(op, args) as CliOpArgs[K] | null;
     if (!parsed) return { opId: "", promise: Promise.reject(new CliOpError("invalid")) };
-    if (mutating && sessionKey && this.busyKeys.has(sessionKey)) return { opId: "", promise: Promise.reject(new CliOpError("busy")) };
+    let lock: Set<string> | undefined;
+    if (mutating && sessionKey) {
+      // Only a claimed terminal choice may unblock a guarded Codex input. Keep
+      // both locks until their own replies, regardless of which finishes first.
+      const terminalChoice = op === "answer" && answering?.kind === "question" && answering.tool === "TerminalPrompt";
+      if (this.busyKeys.has(sessionKey) || this.firstTurnInFlight.has(sessionKey) || (!terminalChoice && this.codexInputKeys.has(sessionKey)) ||
+          (op !== "interrupt" && this.compactingKeys.has(sessionKey))) {
+        return { opId: "", promise: Promise.reject(new CliOpError("busy")) };
+      }
+      const send = op === "send" ? parsed as CliOpArgs["send"] : undefined;
+      lock = op === "compact" ? this.compactingKeys
+        : send?.ref.startsWith("codex:") && !send.regenerateFrom ? this.codexInputKeys : this.busyKeys;
+    }
     const opId = id();
     const timeout = this.tuning.opTimeoutMs ?? CLI_OP_TIMEOUT_MS[op];
     if (mutating) {
       // Message text stays out of the record: the transcript is the place for it.
-      const recorded = op === "send" || op === "steer"
+      const recorded = op === "compact" ? { ref: (parsed as CliOpArgs["compact"]).ref }
+        : op === "send" || op === "steer"
         ? { ref: (parsed as CliOpArgs["send"]).ref, length: (parsed as CliOpArgs["send"]).text.length }
         : op === "answer"
           ? { id: (parsed as CliOpArgs["answer"]).id, decision: (parsed as CliOpArgs["answer"]).decision, ...((parsed as CliOpArgs["answer"]).always ? { always: true } : {}) }
@@ -1516,12 +2012,12 @@ export class CliAgentHub {
     const opPermissions = op === "start" || op === "continue" ? this.permissionFromArgs(parsed) : undefined;
     const promise = new Promise<CliOpResult[K]>((resolve, reject) => {
       const pending: Pending = {
-        opId, deviceId, op, sessionKey, ...(opPermissions ? { permissions: opPermissions } : {}), resolve: resolve as (value: unknown) => void, reject,
+        opId, deviceId, op, sessionKey, lock, ...(opPermissions ? { permissions: opPermissions } : {}), resolve: resolve as (value: unknown) => void, reject,
         timer: setTimeout(() => this.settleUnknown(pending, "unknown", "device did not answer"), timeout + this.tuning.graceMs),
       };
       pending.timer.unref?.();
       this.pending.set(opId, pending);
-      if (mutating && sessionKey) this.busyKeys.add(sessionKey);
+      if (sessionKey) lock?.add(sessionKey);
       try {
         this.link.sendCli(deviceId, { type: "cli.op", opId, op, args: parsed, deadlineMs: timeout } as CoreCliMessage);
       } catch {
@@ -1551,7 +2047,9 @@ export class CliAgentHub {
       : launch;
     const options = this.launchOptions(deviceId, effectiveLaunch);
     const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...options }, onOpId).promise;
-    return { key: cliKey(deviceId, result.ref), terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
+    const startedKey = cliKey(deviceId, result.ref);
+    if (!forkFrom && !team) this.freshAutoContextKeys.add(startedKey);
+    return { key: startedKey, terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
   }
 
   /** Starts a session inside a fresh worktree of the repository at `cwd`; Core
@@ -1581,6 +2079,7 @@ export class CliAgentHub {
     }, onOpId).promise
       .then((result) => {
         const started = { key: cliKey(deviceId, result.ref), terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
+        if (!team) this.freshAutoContextKeys.add(started.key);
         this.startRequests.set(dedupKey, { fingerprint, result: started, expiresAt: now() + START_DEDUP_MS });
         return started;
       })
@@ -1664,6 +2163,10 @@ export class CliAgentHub {
     if (caps && !hasCliFeature(caps, feature)) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
   }
 
+  canCompact(session: CliSessionView): boolean {
+    return canCompactSession(session, this.caps.get(session.deviceId)?.features);
+  }
+
   hasFeature(deviceId: string, feature: CliFeature): boolean {
     return hasCliFeature(this.caps.get(deviceId), feature);
   }
@@ -1701,6 +2204,8 @@ export class CliAgentHub {
     this.sessionPermissions.delete(key);
     this.liveNexbotSessions.delete(key);
     this.itemEpochs.delete(key);
+    this.conversation.forget(key);
+    this.tailRefreshAt.delete(key);
     this.lastTurns.delete(key);
     this.resolveRequests(key, "gone");
     if (existed) this.emitList({ upserts: [], removes: [asKey(key)] });
@@ -1781,26 +2286,74 @@ export class CliAgentHub {
     return parsed;
   }
 
-  /** Read-only transcript requests can shrink to fit the executor's reply limit. */
-  async items(actor: string, key: string, before?: string): Promise<{ items: CliItem[]; more: boolean; epoch?: number }> {
-    const parsed = this.requireKey(key);
-    for (let limit = PAGE_SIZE; ; limit = Math.floor(limit / 2)) {
+  async sessionActivity(actor: string, key: string) {
+    const { deviceId, ref } = this.requireKey(key);
+    this.requireFeature(deviceId, "conversation");
+    if (!this.sessionRow(key)) throw new CliOpError("not_found");
+    const result = await this.op(actor, deviceId, key, "read", { ref, activity: true, epochFloor: this.itemEpoch(key) || undefined });
+    if (!result.activity || !this.sessionRow(key) || (result.epoch ?? 0) < this.itemEpoch(key)) throw new CliOpError("unknown");
+    return result.activity;
+  }
+
+  /** A legacy executor ignores view arguments. It may serve the old chat feed,
+   * never a detail request (which would expose events from other turns). */
+  async items(actor: string, key: string, before?: string, options: {
+    view?: "conversation" | "detail"; turnId?: string; epoch?: number;
+  } = {}): Promise<CliOpResult["read"]> {
+    const { deviceId, ref } = this.requireKey(key);
+    const { turnId } = options;
+    if (options.view === "detail") {
+      if (!turnId || !this.sessionRow(key)) throw new CliOpError("not_found");
+      this.requireFeature(deviceId, "conversation");
+    }
+    const view = !this.caps.has(deviceId) || this.hasFeature(deviceId, "conversation") ? options.view : undefined;
+    const size = view === "conversation" ? CONVERSATION_TURNS : view === "detail" ? DETAIL_PAGE_SIZE : PAGE_SIZE;
+    for (let limit: number = size; ; limit = Math.floor(limit / 2)) {
+      const epochFloor = this.itemEpoch(key);
+      if (options.epoch && epochFloor && options.epoch !== epochFloor) throw new CliOpError("not_found");
+      const revision = this.conversation.revision(key);
       try {
-        const result = await this.op(actor, parsed.deviceId, key, "read", { ref: parsed.ref, ...(before ? { before } : {}), limit });
-        if (!this.sessionRow(key)) return { ...result, items: result.items.map(privateImageItem) };
-        const items = result.items.map(item => this.transcriptItem(key, item));
-        const epoch = result.epoch;
-        const prevEpoch = this.itemEpoch(key);
-        if (epoch !== undefined && epoch > prevEpoch) this.itemEpochs.set(key, epoch);
-        if (this.sessionRow(key) && (epoch === undefined || prevEpoch === 0 || epoch >= prevEpoch)) {
-          this.cacheItems(key, items, { epoch: epoch ?? (prevEpoch || 1) });
+        const result = await this.op(actor, deviceId, key, "read", { ref, before, limit, epochFloor: epochFloor || undefined, view, turnId });
+        if (result.view !== view || (view === "conversation" && !isConversationBody(result.items))) throw new CliOpError("invalid");
+        if (!this.sessionRow(key)) {
+          if (view === "detail") throw new CliOpError("not_found");
+          return { ...result, items: result.items.map(privateImageItem) };
         }
-        return { ...result, items, ...(epoch !== undefined ? { epoch } : prevEpoch > 0 ? { epoch: prevEpoch } : {}) };
+        const prevEpoch = this.itemEpoch(key);
+        const epoch = result.epoch ?? (epochFloor || 1);
+        if (options.epoch && epoch !== options.epoch) throw new CliOpError("not_found");
+        if (epoch < prevEpoch) throw new CliOpError("unknown", "stale transcript page");
+        const items = result.items.map(item => this.transcriptItem(key, item));
+        const page = { ...result, items, ...(result.epoch !== undefined || prevEpoch ? { epoch } : {}) };
+        if (view === "detail" && turnId) {
+          if (prevEpoch && epoch !== prevEpoch) throw new CliOpError("not_found");
+          this.conversation.rememberDetail(key, turnId, before, page);
+          return page;
+        }
+        // A read can win the race with its matching reset. Conversely a late read
+        // must not overwrite newer streamed text, even at the same epoch.
+        const advanced = epoch > prevEpoch;
+        this.store.transaction(() => {
+          if (advanced && prevEpoch) this.clearTranscriptViews(key);
+          if (view === "conversation") {
+            if (before || advanced || revision === this.conversation.revision(key)) {
+              this.conversation.write(key, items, epoch, true, !before && !result.more);
+            }
+          } else this.cacheItems(key, items, { epoch });
+        });
+        if (advanced) this.itemEpochs.set(key, epoch);
+        return page;
       } catch (error) {
         if (!(error instanceof CliOpError)) throw error;
         if (error.code === "too_large" && limit > 1) continue;
         if (error.code !== "device_offline" && error.code !== "unknown") throw error;
-        const cached = this.cachedPage(key, before);
+        const epoch = this.itemEpoch(key);
+        if (view === "detail" && turnId) {
+          const log = this.conversation.detail(key, turnId, epoch, before);
+          if (log && (!options.epoch || options.epoch === epoch)) return log;
+          throw new CliOpError(error.code, "暂时无法读取执行详情");
+        }
+        const cached = (view === "conversation" && this.conversation.page(key, epoch, before)) || this.cachedPage(key, before);
         if (!before || cached.items.length) return cached;
         const message = error.code === "device_offline" ? "会话所在电脑离线" : "会话所在电脑未响应";
         throw new CliOpError(error.code, message + "，暂时无法加载更早的记录");
@@ -1808,8 +2361,13 @@ export class CliAgentHub {
     }
   }
 
+  private cachedItem(key: string, itemId: string) {
+    return this.store.get(`SELECT body,seq,ts,rowid,1 AS compact FROM cli_agent_conversation WHERE session_key=? AND item_id=?
+      UNION ALL SELECT body,seq,ts,rowid,0 AS compact FROM cli_agent_items WHERE session_key=? AND item_id=? LIMIT 1`, key, itemId, key, itemId);
+  }
+
   cachedReply(key: string, itemId: string): Extract<CliItem, { kind: "assistant" }> | undefined {
-    const row = this.store.get("SELECT body FROM cli_agent_items WHERE session_key=? AND item_id=?", key, itemId);
+    const row = this.cachedItem(key, itemId);
     if (!row) return undefined;
     const item = JSON.parse(this.store.decrypt(String(row.body))) as CliItem;
     return item.kind === "assistant" ? item : undefined;
@@ -1824,7 +2382,7 @@ export class CliAgentHub {
     this.requireKey(key);
     const session = this.sessionRow(key);
     if (!session) return null;
-    const row = this.store.get("SELECT body,seq,ts,rowid FROM cli_agent_items WHERE session_key=? AND item_id=?", key, itemId);
+    const row = this.cachedItem(key, itemId);
     if (!row) return null;
     const item = this.decodeCachedItem(row.body);
     if (item.kind !== "assistant" || item.text !== source) return null;
@@ -1832,44 +2390,61 @@ export class CliAgentHub {
     const seq = Number(row.seq ?? 0);
     const ts = Number(row.ts);
     const rowid = Number(row.rowid);
+    const table = row.compact ? "cli_agent_conversation" : "cli_agent_items";
     const following = this.store.all(
-      "SELECT body FROM cli_agent_items WHERE session_key=? AND (seq>? OR (seq=? AND (ts>? OR (ts=? AND rowid>?)))) ORDER BY seq,ts,rowid",
+      `SELECT body FROM ${table} WHERE session_key=? AND (seq>? OR (seq=? AND (ts>? OR (ts=? AND rowid>?)))) ORDER BY seq,ts,rowid`,
       key, seq, seq, ts, ts, rowid,
     ).map(entry => this.decodeCachedItem(entry.body));
     const running = session.state === "running";
     return translatableCliReplies([item, ...following], running).has(item.id) ? item.text : null;
   }
 
-  /** The listener gets `items` messages for the session. The first listener
-   * starts a device watch, the last one stops it; a reconnect re-sends it. The
-   * session's outbox queue rides along on the first subscribe. */
-  subscribe(key: string, listener: (message: ServerMessage) => void): () => void {
+  /** Share one device watch. Only mixed-version viewers need both feeds. */
+  subscribe(key: string, listener: (message: ServerMessage) => void, view?: "conversation"): () => void {
     const parsed = parseCliKey(key);
     if (!parsed) throw new CliOpError("invalid");
-    let set = this.watchers.get(key);
-    if (!set) { set = new Set(); this.watchers.set(key, set); }
-    set.add(listener);
-    if (set.size === 1) this.watchOp("watch", key);
+    let listeners = this.watchers.get(key);
+    if (!listeners) { listeners = new Map(); this.watchers.set(key, listeners); }
+    const previous = this.watchView(parsed.deviceId, key);
+    listeners.set(listener, view ?? "raw");
+    if (listeners.size === 1 || previous !== this.watchView(parsed.deviceId, key)) this.watchOp("watch", key);
     const queue = this.workbench?.queueForSessionKey(key);
     if (queue) listener({ type: "queue", queue });
     const telemetry = this.telemetries.get(key);
     if (telemetry) listener({ type: "telemetry", key: asKey(key), telemetry });
     return () => {
       const current = this.watchers.get(key);
-      if (!current?.delete(listener) || current.size) return;
+      const mode = this.watchView(parsed.deviceId, key);
+      if (!current?.delete(listener)) return;
+      if (current.size) {
+        if (mode !== this.watchView(parsed.deviceId, key)) this.watchOp("watch", key);
+        return;
+      }
       this.watchers.delete(key);
+      this.tailRefreshAt.delete(key);
+      this.conversation.stop(key);
       this.watchOp("unwatch", key);
     };
+  }
+
+  private watchView(deviceId: string, key: string): CliOpArgs["watch"]["view"] {
+    if (!this.hasFeature(deviceId, "conversation")) return;
+    const modes = new Set(this.watchers.get(key)?.values());
+    if (modes.has("conversation")) return modes.has("raw") ? "both" : "conversation";
   }
 
   private watchOp(op: "watch" | "unwatch", key: string) {
     const parsed = parseCliKey(key);
     if (!parsed || !this.caps.has(parsed.deviceId)) return;
-    void this.op("system", parsed.deviceId, key, op, { ref: parsed.ref }).catch(() => undefined);
+    const epochFloor = op === "watch" ? this.itemEpoch(key) : 0;
+    const view = op === "watch" ? this.watchView(parsed.deviceId, key) : undefined;
+    void this.op("system", parsed.deviceId, key, op, { ref: parsed.ref, epochFloor: epochFloor || undefined, view }).catch(() => undefined);
   }
 
   private notify(key: string, message: ServerMessage) {
-    for (const listener of [...(this.watchers.get(key) ?? [])]) {
+    const split = message.type === "items" && this.hasFeature(parseCliKey(key)?.deviceId ?? "", "conversation");
+    for (const [listener, mode] of [...(this.watchers.get(key) ?? [])]) {
+      if (split && (message.view ?? "raw") !== mode) continue;
       try { listener(message); } catch { /* one broken listener must not starve the others */ }
     }
   }
@@ -1916,6 +2491,16 @@ export class CliAgentHub {
     if (telemetry) view.telemetry = { ...telemetry };
     const permissions = this.sessionPermissions.get(key);
     if (permissions) view.permissions = permissions;
+    // Advertise only operations this live transport implements. Directory skills and
+    // protocol-provided commands are fetched separately and may take several seconds.
+    if (view.online && !view.hidden && !view.archived && view.state !== "stopped" && view.liveIn === "nexbot" && view.terminal) {
+      const commands = [];
+      if (this.canCompact(view)) commands.push({ name: "compact", description: "压缩上下文" });
+      if (view.engine === "claude" && view.sendVia === "terminal" && this.hasFeature(deviceId, "models")) {
+        commands.push({ name: "model", description: "切换模型" }, { name: "effort", description: "调整推理强度" });
+      }
+      if (commands.length) view.commands = commands;
+    }
     return view;
   }
 
@@ -1953,7 +2538,7 @@ export class CliAgentHub {
     "SELECT device_id FROM cli_agent_sessions ORDER BY last_activity_at DESC,key LIMIT ?", CLI_LIMITS.listSessions,
   )): CliDeviceView[] {
     const ids = new Set([...this.caps.keys(), ...sessionRows.map((row) => String(row.device_id))]);
-    return this.store.all("SELECT id,name FROM devices WHERE status!='revoked' ORDER BY created_at,id")
+    return this.store.all("SELECT id,name FROM devices WHERE status!='revoked' AND platform!='android' ORDER BY created_at,id")
       .filter((row) => ids.has(String(row.id)))
       .map((row) => {
         const id = String(row.id), live = this.caps.get(id);

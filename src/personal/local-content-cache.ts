@@ -6,6 +6,8 @@ const maxEntry = 2 * 1024 * 1024;
 const maxTotal = 32 * 1024 * 1024;
 const maxRows = 160;
 const maxQueued = 16;
+// IndexedDB writes are deferred and can be unavailable during the handoff to the server echo.
+const sentPreviews = new Map<string, Blob>();
 let store: Promise<IDBDatabase | undefined> | undefined;
 let active: string | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -96,6 +98,7 @@ export function authorizeLocalCache(sync: State["sync"], sessionId: string | und
   if (scope === active) return;
   active = scope;
   queue = [];
+  sentPreviews.clear();
   cleanup = true;
   schedule();
 }
@@ -103,6 +106,7 @@ export function authorizeLocalCache(sync: State["sync"], sessionId: string | und
 export function clearLocalCache() {
   active = undefined;
   queue = [];
+  sentPreviews.clear();
   cleanup = true;
   schedule();
 }
@@ -115,6 +119,19 @@ export async function purgeLocalCache() {
 
 export function localCacheScope() { return active; }
 
+export function rememberSentPreview(scope: string | undefined, path: string, bytes: Blob) {
+  if (!scope || scope !== active || !bytes.size || bytes.size > maxEntry) return;
+  const key = "image:" + path + "?preview=1";
+  sentPreviews.delete(key);
+  sentPreviews.set(key, bytes);
+  if (sentPreviews.size > maxQueued) sentPreviews.delete(sentPreviews.keys().next().value!);
+  queueLocalCache(scope, key, bytes);
+}
+
+export function sentPreview(scope: string | undefined, url: string) {
+  return scope && scope === active ? sentPreviews.get("image:" + url) : undefined;
+}
+
 export function queueLocalCache(scope: string | undefined, key: string, value: unknown) {
   if (!scope || scope !== active) return;
   const fullKey = JSON.stringify([scope, key]);
@@ -125,6 +142,7 @@ export function queueLocalCache(scope: string | undefined, key: string, value: u
 export function removeLocalCache(scope: string | undefined, key: string) {
   if (!scope || scope !== active) return;
   const fullKey = JSON.stringify([scope, key]);
+  sentPreviews.delete(key);
   queue = queue.filter(entry => entry.key !== fullKey);
   void database().then(db => {
     if (!db) return;

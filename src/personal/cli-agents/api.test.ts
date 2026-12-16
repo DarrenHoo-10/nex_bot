@@ -2,8 +2,9 @@
 // some (a device's own refusal), else the standard text for the code.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as previewEncoder from "./image-preview";
-import { CLI_ERROR_TEXT } from "../../../shared/cli-agents";
-import { CliApiError, cliErrorText, continueSession, fetchBranches, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, uploadAttachment } from "./api";
+import { authorizeLocalCache, clearLocalCache, localCacheScope, readLocalCache, sentPreview } from "../local-content-cache";
+import { CLI_ERROR_TEXT, CLI_TRANSLATION_POLICY_VERSION } from "../../../shared/cli-agents";
+import { CliApiError, cliErrorText, continueSession, fetchBranches, fetchItems, fetchTurnDetails, fetchSupervision, saveSupervision, searchSessions, sendMessage, startSession, uploadAttachment } from "./api";
 
 const reply = (status: number, body: unknown) => vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
 
@@ -11,6 +12,12 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("send result", () => {
   const key = "dev:claude:abc";
+
+  it("never falls back to a plain send when Core does not support regeneration", async () => {
+    reply(404, { code: "not_found" });
+    await expect(sendMessage(key, "编辑后的消息", { delivery: "send", clientMessageId: "c", requestId: "r", revisesMessageId: "u" })).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/cli-agents/regenerate", expect.objectContaining({ method: "POST" }));
+  });
 
   it("carries delivery and waiting from a session outside nex_bot's terminals", async () => {
     reply(200, { turn: 0, started: false, delivery: "unconfirmed", waiting: true });
@@ -90,6 +97,40 @@ describe("search, launch options and attachments", () => {
     return fetchMock;
   };
 
+  it("requests the conversation projection but accepts a classic page from an older Core", async () => {
+    const user = { kind: "user", id: "u", ts: 1, text: "检查" };
+    const projected = { ...user, turnId: "start:1", turnInfo: { state: "running", startedAt: 1, hasDetails: true, revision: "r1" } };
+    const mock = capture({ view: "conversation", items: [projected], epoch: 3, more: true });
+    expect(await fetchItems(key, "raw/1")).toMatchObject({ view: "conversation", items: [projected], epoch: 3, more: true });
+    expect(mock.mock.calls[0][0]).toBe(`/api/cli-agents/items?key=${encodeURIComponent(key)}&view=conversation&before=raw%2F1`);
+    capture({ items: [user], more: false });
+    expect(await fetchItems(key)).toEqual({ items: [user], more: false });
+  });
+
+  it("preserves Core translation tags and rejects obsolete policies and malformed metadata", async () => {
+    const tag = { verdict: "chinese", offerManual: false, decidedBy: "jev", decision: "skip",
+      policyVersion: CLI_TRANSLATION_POLICY_VERSION, sourceHash: "a".repeat(64), confidence: 0.98 };
+    const temporary = { ...tag, decidedBy: "rule", retryAt: Date.now() + 30_000 };
+    capture({ items: [], more: false, translationVerdicts: {
+      valid: tag, temporary, old: { ...tag, policyVersion: 1 }, corrupt: { ...tag, sourceHash: "invalid" },
+      invalidRetry: { ...temporary, retryAt: "later" }, invalidScore: { ...tag, confidence: 1.9 },
+    } });
+    expect((await fetchItems(key)).translationVerdicts).toEqual({ valid: tag, temporary });
+  });
+
+  it("scopes detail reads by turn and epoch, rejecting classic, wrong-turn and rewound pages", async () => {
+    const signal = new AbortController().signal;
+    const mock = capture({ view: "detail", epoch: 7, items: [], more: false });
+    await fetchTurnDetails(key, "anchor:1", 7, "t/2", signal);
+    const [path, init] = mock.mock.calls[0];
+    expect(Object.fromEntries(new URL(path, "https://local").searchParams)).toEqual({ key, view: "detail", turnId: "anchor:1", epoch: "7", before: "t/2" });
+    expect(init?.signal).toBe(signal);
+    for (const other of [{}, { view: "detail", epoch: 6 }, { view: "detail", epoch: 7, turnId: "other" }]) {
+      capture({ items: [], ...other });
+      await expect(fetchTurnDetails(key, "anchor:1", 7, undefined, signal)).rejects.toBeInstanceOf(CliApiError);
+    }
+  });
+
   it("searches with the query encoded, passes the abort signal and keeps only well-formed hits", async () => {
     const fetchMock = capture({ hits: [{ key, snippet: "…部署 main…" }, { key: "not a key", snippet: "x" }, { key, snippet: 5 }, null] });
     const controller = new AbortController();
@@ -148,7 +189,18 @@ describe("search, launch options and attachments", () => {
     const file = new File([new Uint8Array([1, 2, 3])], "截图 1.png", { type: "image/png" });
     const preview = new Blob(["preview"], { type: "image/webp" });
     const encode = vi.spyOn(previewEncoder, "compressPickedImage").mockResolvedValue(preview);
-    expect(await uploadAttachment(key, file)).toEqual({ path: "/api/cli-agents/images/12345678-0000-4000-8000-000000000000" });
+    const sync = { cursor: 1, coreId: "core", bootId: "boot", privacyEpoch: 1 };
+    authorizeLocalCache(sync, "image-fixture");
+    try {
+      const { path } = await uploadAttachment(key, file);
+      expect(path).toBe("/api/cli-agents/images/12345678-0000-4000-8000-000000000000");
+      const scope = localCacheScope(), url = path + "?preview=1";
+      expect(sentPreview(scope, url)).toBe(preview);
+      expect(await readLocalCache(scope, "image:" + url, true)).toBe(preview);
+      authorizeLocalCache({ ...sync, privacyEpoch: 2 }, "image-fixture");
+      expect(sentPreview(scope, url)).toBeUndefined();
+      expect(sentPreview(localCacheScope(), url)).toBeUndefined();
+    } finally { clearLocalCache(); }
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe(`/api/cli-agents/images?key=${encodeURIComponent(key)}&name=${encodeURIComponent("截图 1.png")}`);
     expect(encode).toHaveBeenCalledWith(file);

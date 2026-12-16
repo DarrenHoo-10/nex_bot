@@ -35,14 +35,15 @@
 
 .na-file-code{flex:1;min-height:0;overflow:auto;outline:none}
 .na-file-lines{position:relative;display:flex;min-width:max-content;padding:10px 0}
-.na-stage .cli-app .na-file-code pre,.na-file-code pre{margin:0;border:0;border-radius:0;box-shadow:none;padding-top:0;padding-bottom:0;max-width:none;overflow:visible;font:12.5px/var(--na-file-lh) ui-monospace,"Cascadia Code",Consolas,monospace;white-space:pre;tab-size:4;background:transparent}
+.na-stage .cli-app .na-file-code pre,.na-file-code pre,.na-file-code .na-file-gutter{margin:0;border:0;border-radius:0;box-shadow:none;padding-top:0;padding-bottom:0;max-width:none;overflow:visible;font:12.5px/var(--na-file-lh) ui-monospace,"Cascadia Code",Consolas,monospace;white-space:pre;tab-size:4;background:transparent}
 .na-stage .cli-app .na-file-gutter,.na-file-gutter{flex:none;min-width:44px;padding:0 12px 0 10px;text-align:right;color:#9aaba0;user-select:none;position:relative;z-index:1}
 .na-stage .cli-app .na-file-source,.na-file-source{padding:0 18px 0 0;color:var(--na-ink,#20362b);position:relative;z-index:1}
-.na-file-source code{font:inherit;background:none;padding:0}
+.na-file-source code{font:inherit;background:none;padding:0;user-select:text}
+.na-file-media audio{max-width:100%}
 .na-file-hit{position:absolute;left:0;right:0;margin-top:10px;background:#fff4c7;box-shadow:inset 3px 0 #d9a514;pointer-events:none}
-.cli-app[data-dark="1"] .na-file-hit{background:#4a3f1680}
+:is(.cli-app,.rk-workspace)[data-dark="1"] .na-file-hit{background:#4a3f1680}
 .na-file-source{--code-keyword:#7134a6;--code-string:#14663c;--code-number:#875019;--code-type:#185c91}
-.cli-app[data-dark="1"] .na-file-source{--code-keyword:#d7aaff;--code-string:#88ddae;--code-number:#efbb83;--code-type:#91cafe}
+:is(.cli-app,.rk-workspace)[data-dark="1"] .na-file-source{--code-keyword:#d7aaff;--code-string:#88ddae;--code-number:#efbb83;--code-type:#91cafe}
 .na-file-source [data-syntax="comment"]{color:var(--na-muted,#52685a)}
 .na-file-source [data-syntax="keyword"]{color:var(--code-keyword)}
 .na-file-source [data-syntax="string"],.na-file-source [data-syntax="added"]{color:var(--code-string)}

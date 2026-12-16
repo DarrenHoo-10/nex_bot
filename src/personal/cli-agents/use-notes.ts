@@ -62,6 +62,7 @@ export function useNotes(key: CliSessionKey, persisted: boolean) {
         const saved = await createNote(key, {
           id: note.id, message: note.message, quote: note.quote, body: note.body, num: note.num,
           ...(note.end > note.start ? { start: note.start, end: note.end } : {}),
+          ...(note.context ? { context: note.context } : {}),
         });
         remember([saved]);
       }, () => show(current.current.filter((entry) => entry.id !== note.id)));

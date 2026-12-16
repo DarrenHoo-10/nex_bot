@@ -4,26 +4,20 @@ import {
   ArrowDownRight,
   ArrowLeft,
   ArrowUpRight,
+  Box,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
-  Clock,
-  Code2,
   Cpu,
-  Database,
-  DollarSign,
-  FileCode2,
-  Flame,
   Gauge,
-  Layers,
+  Monitor,
+  Pencil,
+  Check,
   SlidersHorizontal,
   RefreshCw,
-  ShieldCheck,
   Sparkles,
   Trophy,
-  Wrench,
   X,
-  Zap,
 } from "lucide-react";
 import type { CliDeviceView } from "../../../shared/cli-agents";
 import { isFreshQuotaSample, quotaHarnessAccounts } from "../../../shared/cli-stats";
@@ -33,25 +27,20 @@ import type {
   CliStatsEstimatedCost,
   CliStatsHourlyDistribution,
   CliStatsMetric,
-  CliStatsModelsResponse,
   CliStatsOverviewResponse,
   CliStatsQuotaAccount,
   CliStatsQuotasResponse,
   CliStatsSkillsResponse,
 } from "../../../shared/cli-stats";
-import {
-  cliErrorText,
-  fetchStatsModels,
-  fetchStatsOverview,
-  fetchStatsQuotas,
-  fetchStatsSkills,
-  type CliStatsQuery,
-} from "./api";
+import type { CliStatsQuery } from "./api";
+import { useStatsCache, useStatsRequest, type ModelsSnapshot } from "./stats-cache";
 import { HarnessMark } from "./tokendance/HarnessMark";
+import { formatQuotaTime, quotaAlias, quotaAliasKey, QUOTA_STATUS_LABELS } from "./quota-display";
 import { AGENT_LABEL } from "./session-model";
-import { TokenActivityCalendar } from "./TokenActivityCalendar";
+import { TokenActivityCalendar, useStatsToday } from "./TokenActivityCalendar";
+import { StatsFilterSelect, type StatsFilterOption } from "./StatsFilterSelect";
 import {
-  AgentDonutCard,
+  AgentShareCard,
   DeviceSyncCard,
   InteractiveModelsTrendChart,
   ModelShareCard,
@@ -86,14 +75,6 @@ function isYmd(value?: string | null): value is string {
   return Boolean(value && /^\d{4}-\d{2}-\d{2}$/.test(value));
 }
 
-function shanghaiTodayString(): string {
-  try {
-    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
-  } catch {
-    return new Date().toISOString().slice(0, 10);
-  }
-}
-
 function shiftYmd(date: string, deltaDays: number): string {
   const [y, m, d] = date.split("-").map(Number);
   const next = new Date(Date.UTC(y, m - 1, d + deltaDays));
@@ -125,26 +106,20 @@ function formatTokens(n: number): string {
 }
 
 function formatTpsNumber(v?: number | null): string {
-  if (v === undefined || v === null || !Number.isFinite(v) || v <= 0) return "--";
+  if (v === undefined || v === null || !Number.isFinite(v) || v < 0) return "--";
   return v >= 100 ? v.toFixed(0) : v.toFixed(1);
 }
 
-function primaryTpsValue(metric?: CliStatsMetric<number>): number | null {
-  if (!metric) return null;
-  const v = metric.p50 ?? metric.value;
-  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+function formatTps(metric: CliStatsMetric<number>): string {
+  return formatTpsNumber(metric.p50 ?? metric.value ?? metric.mean);
 }
 
-function formatTps(metric?: CliStatsMetric<number>): string {
-  return formatTpsNumber(primaryTpsValue(metric));
-}
-
-function hasTpsDistribution(metric?: CliStatsMetric<number>): boolean {
-  if (!metric) return false;
-  return (
-    (typeof metric.p50 === "number" && Number.isFinite(metric.p50) && metric.p50 > 0) ||
-    (typeof metric.p99 === "number" && Number.isFinite(metric.p99) && metric.p99 > 0)
-  );
+function tpsDetails(metric: CliStatsMetric<number>, includeMedian = false) {
+  return [
+    includeMedian && metric.p50 != null && `中位 ${formatTpsNumber(metric.p50)}`,
+    metric.mean != null && `均值 ${formatTpsNumber(metric.mean)}`,
+    metric.p99 != null && `P99 ${formatTpsNumber(metric.p99)}`,
+  ].filter(Boolean).join(" · ");
 }
 
 function formatTpsDistPair(metric?: CliStatsMetric<number>): string {
@@ -187,7 +162,11 @@ function formatDurationMs(ms: number): string {
   return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
 }
 
-function formatCost(costs?: readonly CliStatsEstimatedCost[]): string {
+function hasPartialPricing(costs?: readonly CliStatsEstimatedCost[]) {
+  return costs?.some((cost) => cost.coverage === "partial") ?? false;
+}
+
+function formatCost(costs?: readonly CliStatsEstimatedCost[], markPartial = true): string {
   if (!costs?.length) return "--";
   const parts = costs
     .map((c) => {
@@ -197,22 +176,8 @@ function formatCost(costs?: readonly CliStatsEstimatedCost[]): string {
       return `${sym}${amount >= 100 ? amount.toFixed(0) : amount.toFixed(2)}`;
     })
     .filter((item): item is string => item !== null);
-  return parts.length ? parts.join(" + ") : "--";
-}
-
-function formatQuotaTime(ts?: number | null): string {
-  if (ts === undefined || ts === null || !Number.isFinite(ts) || ts <= 0) return "";
-  const ms = ts > 1e12 ? ts : ts * 1000;
-  const date = new Date(ms);
-  const now = new Date();
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-  if (sameDay) return `${hh}:${mm}`;
-  return `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
+  if (!parts.length) return "--";
+  return parts.join(" + ") + (markPartial && hasPartialPricing(costs) ? "（部分计价）" : "");
 }
 
 function formatWatermarkDate(iso?: string | null): string {
@@ -221,10 +186,6 @@ function formatWatermarkDate(iso?: string | null): string {
   return match ? `${match[2]}.${match[3]}` : "";
 }
 
-const QUOTA_STATUS_LABELS: Record<string, string> = {
-  ready: "正常", ok: "正常", stale: "历史读数", expired: "快照已过期",
-  unavailable: "未读取到配额", network_error: "读取失败", auth_required: "需要登录", no_quota: "无配额", unlimited: "不限额度",
-};
 const QUOTA_HARNESS_NAMES: Record<string, string> = {
   antigravity: AGENT_LABEL.agy, "claude-code": AGENT_LABEL.claude, codex: AGENT_LABEL.codex, zcode: AGENT_LABEL.zcode,
 };
@@ -248,20 +209,20 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
   const id = useId();
   const rootRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const shanghaiToday = useMemo(shanghaiTodayString, []);
+  const shanghaiToday = useStatsToday();
   const [tab, setTab] = useState<StatsTab>("overview");
-  const [range, setRange] = useState<StatsRange>("30d");
+  const [range, setRange] = useState<StatsRange>("today");
   const [selectedDate, setSelectedDate] = useState<string | null>(() => (isYmd(focusDate) ? focusDate : null));
   const [deviceFilter, setDeviceFilter] = useState("");
   const [agentFilter, setAgentFilter] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [trendView, setTrendView] = useState<ModelsTrendView>("by_model");
-  const [refreshTick, setRefreshTick] = useState(0);
+  const cache = useStatsCache();
 
   const scrollToTop = useCallback(() => {
     scrollRef.current?.scrollTo({ top: 0 });
-    const hostScroll = rootRef.current?.closest(".preferences-content");
+    const hostScroll = rootRef.current?.closest(".preferences-page");
     if (hostScroll instanceof HTMLElement) hostScroll.scrollTo({ top: 0 });
   }, []);
 
@@ -279,15 +240,11 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
     scrollToTop();
   }, [scrollToTop]);
 
-  const [overview, setOverview] = useState<CliStatsOverviewResponse | null>(null);
-  const [models, setModels] = useState<CliStatsModelsResponse | null>(null);
-  const [quotas, setQuotas] = useState<CliStatsQuotasResponse | null>(null);
-  const [skills, setSkills] = useState<CliStatsSkillsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-
+  // The overview is also the shared filter catalogue. Let the first request
+  // finish even if the user goes straight to Models or Skills.
+  const [options, setOptions] = useState<Pick<CliStatsOverviewResponse, "devices" | "availableAgents" | "availableModels">>();
   const deviceOptions = useMemo<CliStatsDeviceOption[]>(() => {
-    if (overview?.devices?.length) return overview.devices;
+    if (options?.devices.length) return options.devices;
     return (coreDevices ?? []).map((d) => ({
       installationId: d.id,
       deviceId: d.id,
@@ -295,16 +252,9 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
       osType: "",
       online: d.online,
     }));
-  }, [overview?.devices, coreDevices]);
+  }, [options?.devices, coreDevices]);
 
-  const availableAgents = overview?.availableAgents ?? [];
-  const availableModels = overview?.availableModels ?? [];
   const usesModel = tab === "overview" || tab === "models";
-  const showDevice = deviceOptions.length > 0 || Boolean(deviceFilter);
-  const showAgent = availableAgents.length > 0 || Boolean(agentFilter);
-  const showModel = usesModel && (availableModels.length > 0 || Boolean(modelFilter));
-  const filterCount = Number(Boolean(deviceFilter)) + Number(Boolean(agentFilter)) + Number(usesModel && Boolean(modelFilter));
-
   const selectedDevice = deviceFilter ? deviceOptions.find((d) => d.deviceId === deviceFilter || d.installationId === deviceFilter) : undefined;
   const deviceId = selectedDevice?.deviceId || undefined;
   const installationId = deviceId ? undefined : selectedDevice?.installationId || deviceFilter || undefined;
@@ -316,24 +266,34 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
     agent: agentFilter || undefined,
     model: modelFilter || undefined,
     tzOffsetMinutes: -new Date().getTimezoneOffset(),
-  }), [selectedDate, range, deviceId, installationId, agentFilter, modelFilter]);
+  }), [selectedDate, range, deviceId, installationId, agentFilter, modelFilter, shanghaiToday]);
 
-  const modelsTrendMode: "by_model" | "by_harness" = trendView === "by_harness" ? "by_harness" : "by_model";
-
-  const refresh = useCallback(() => {
-    setRefreshTick((tick) => tick + 1);
-  }, []);
-
+  const modelsTrendMode = trendView === "by_harness" ? "by_harness" : "by_model";
+  const modelQuery = useMemo<CliStatsQuery>(() => ({ ...queryFilter, mode: modelsTrendMode }), [queryFilter, modelsTrendMode]);
+  const skillQuery = useMemo(() => ({ ...queryFilter, model: undefined, tzOffsetMinutes: undefined }), [queryFilter]);
+  const overview = useStatsRequest(cache.overview, active && (tab === "overview" || (!options && tab !== "quotas")), shanghaiToday, queryFilter);
+  const models = useStatsRequest(cache.models, active && tab === "models", shanghaiToday, modelQuery);
+  const quotas = useStatsRequest(cache.quotas, active && tab === "quotas", shanghaiToday);
+  const skills = useStatsRequest(cache.skills, active && tab === "skills", shanghaiToday, skillQuery);
+  const { data: response, loading, error, updatedAt, refresh } = { overview, models, quotas, skills }[tab];
   useEffect(() => {
-    if (!active || tab !== "quotas") return;
-    const refreshVisible = () => { if (!document.hidden) refresh(); };
-    const timer = window.setInterval(refreshVisible, 60_000);
-    document.addEventListener("visibilitychange", refreshVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refreshVisible);
-    };
-  }, [active, tab, refresh]);
+    const data = overview.data;
+    if (!data?.configured || data.error) {
+      if (data?.configured === false || overview.denied) setOptions(undefined);
+      return;
+    }
+    setOptions({
+      devices: data.devices,
+      availableAgents: data.availableAgents.length ? data.availableAgents : data.agents?.map((agent) => agent.key) ?? [],
+      availableModels: data.availableModels.length ? data.availableModels : data.models?.map((model) => model.key) ?? [],
+    });
+  }, [overview.data, overview.denied]);
+  const availableAgents = options?.availableAgents.length ? options.availableAgents : models.data?.agents.map((a) => a.key) ?? [];
+  const availableModels = options?.availableModels.length ? options.availableModels : models.data?.models.map((m) => m.key) ?? [];
+  const showDevice = deviceOptions.length > 0 || Boolean(deviceFilter);
+  const showAgent = availableAgents.length > 0 || Boolean(agentFilter);
+  const showModel = usesModel && (availableModels.length > 0 || Boolean(modelFilter));
+  const filterCount = Number(Boolean(deviceFilter)) + Number(Boolean(agentFilter)) + Number(usesModel && Boolean(modelFilter));
 
   const resetFilters = () => {
     setDeviceFilter("");
@@ -341,9 +301,15 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
     if (usesModel) setModelFilter("");
   };
 
+  const selectModel = (model: string) => {
+    setModelFilter(model);
+    scrollToTop();
+  };
+
   const selectTab = (next: StatsTab) => {
     setTab(next);
     setFiltersOpen(false);
+    scrollToTop();
   };
 
   const handleTabKey = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -357,52 +323,6 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
     selectTab(next);
     document.getElementById(`${id}-${next}`)?.focus();
   };
-
-  useEffect(() => {
-    if (!active) return;
-    const controller = new AbortController();
-    setLoading(true);
-    setError("");
-
-    const run = async () => {
-      try {
-        if (tab === "overview") {
-          const data = await fetchStatsOverview(queryFilter, controller.signal);
-          if (!controller.signal.aborted) setOverview(data);
-        } else if (tab === "models") {
-          const data = await fetchStatsModels({ ...queryFilter, mode: modelsTrendMode }, controller.signal);
-          if (!controller.signal.aborted) setModels(data);
-        } else if (tab === "quotas") {
-          const data = await fetchStatsQuotas(undefined, controller.signal);
-          if (!controller.signal.aborted) setQuotas(data);
-        } else {
-          const data = await fetchStatsSkills(
-            {
-              range: queryFilter.range,
-              from: queryFilter.from,
-              to: queryFilter.to,
-              deviceId: queryFilter.deviceId,
-              installationId: queryFilter.installationId,
-              agent: queryFilter.agent,
-            },
-            controller.signal,
-          );
-          if (!controller.signal.aborted) setSkills(data);
-        }
-      } catch (cause) {
-        if (controller.signal.aborted) return;
-        setError(cliErrorText(cause, "统计数据加载失败"));
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
-      }
-    };
-
-    void run();
-    return () => controller.abort();
-  }, [active, tab, range, queryFilter, modelsTrendMode, refreshTick]);
-
-  const response = { overview, models, quotas, skills }[tab];
-  const activeError = error || response?.error;
 
   return (
     <section ref={rootRef} className={`na-stats${embedded ? " is-embedded" : ""}`} aria-label="用量统计">
@@ -463,30 +383,60 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
               <SlidersHorizontal size={15} aria-hidden="true"/><span>筛选</span>{filterCount > 0 && <b>{filterCount}</b>}
             </button>
             <div id={`${id}-filters`} className="na-stats-filter-fields" data-open={filtersOpen} role="group" aria-label="筛选条件">
-              {showDevice && <label>
-                <span>设备</span>
-                <select className="na-stats-device-select" aria-label="按设备筛选" value={deviceFilter} onChange={(event) => setDeviceFilter(event.target.value)}>
-                  <option value="">全部设备</option>
-                  {deviceFilter && !deviceOptions.some((dev) => (dev.deviceId || dev.installationId) === deviceFilter) && <option value={deviceFilter}>{deviceFilter}</option>}
-                  {deviceOptions.map((dev) => <option key={dev.installationId} value={dev.deviceId || dev.installationId}>{deviceLabel(dev)}</option>)}
-                </select>
-              </label>}
-              {showAgent && <label>
-                <span>Agent</span>
-                <select className="na-stats-device-select" aria-label="按 Agent 筛选" value={agentFilter} onChange={(event) => setAgentFilter(event.target.value)}>
-                  <option value="">全部 Agent</option>
-                  {agentFilter && !availableAgents.includes(agentFilter) && <option value={agentFilter}>{agentFilter}</option>}
-                  {availableAgents.map((agent) => <option key={agent} value={agent}>{agent}</option>)}
-                </select>
-              </label>}
-              {showModel && <label>
-                <span>模型</span>
-                <select className="na-stats-device-select" aria-label="按模型筛选" value={modelFilter} onChange={(event) => setModelFilter(event.target.value)}>
-                  <option value="">全部模型</option>
-                  {modelFilter && !availableModels.includes(modelFilter) && <option value={modelFilter}>{modelFilter}</option>}
-                  {availableModels.map((model) => <option key={model} value={model}>{model}</option>)}
-                </select>
-              </label>}
+              {showDevice && <div className="na-stats-filter-field">
+                <span className="na-stats-filter-label">设备</span>
+                <StatsFilterSelect
+                  title="设备"
+                  ariaLabel="按设备筛选"
+                  value={deviceFilter}
+                  icon={<Monitor size={12} />}
+                  options={[
+                    { value: "", label: "全部设备" },
+                    ...(deviceFilter && !deviceOptions.some((dev) => (dev.deviceId || dev.installationId) === deviceFilter)
+                      ? [{ value: deviceFilter, label: deviceFilter }]
+                      : []),
+                    ...deviceOptions.map((dev): StatsFilterOption => ({
+                      value: dev.deviceId || dev.installationId,
+                      label: deviceLabel(dev),
+                    })),
+                  ]}
+                  onChange={setDeviceFilter}
+                />
+              </div>}
+              {showAgent && <div className="na-stats-filter-field">
+                <span className="na-stats-filter-label">Agent</span>
+                <StatsFilterSelect
+                  title="Agent"
+                  ariaLabel="按 Agent 筛选"
+                  value={agentFilter}
+                  icon={<Cpu size={12} />}
+                  options={[
+                    { value: "", label: "全部 Agent" },
+                    ...(agentFilter && !availableAgents.includes(agentFilter)
+                      ? [{ value: agentFilter, label: agentFilter }]
+                      : []),
+                    ...availableAgents.map((agent): StatsFilterOption => ({ value: agent, label: agent })),
+                  ]}
+                  onChange={setAgentFilter}
+                />
+              </div>}
+              {showModel && <div className="na-stats-filter-field">
+                <span className="na-stats-filter-label">模型</span>
+                <StatsFilterSelect
+                  title="模型"
+                  ariaLabel="按模型筛选"
+                  value={modelFilter}
+                  icon={<Box size={12} />}
+                  options={[
+                    { value: "", label: "全部模型" },
+                    ...(modelFilter && !availableModels.includes(modelFilter)
+                      ? [{ value: modelFilter, label: modelFilter }]
+                      : []),
+                    ...availableModels.map((model): StatsFilterOption => ({ value: model, label: model })),
+                  ]}
+                  onChange={setModelFilter}
+                />
+              </div>}
               {filterCount > 0 && <button type="button" className="na-stats-reset" onClick={resetFilters} aria-label="清除筛选"><X size={12}/>重置</button>}
             </div>
           </>}
@@ -495,43 +445,48 @@ export function StatsDashboard({ devices: coreDevices, embedded = false, active 
 
       <div ref={scrollRef} className="na-stats-scroll" id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-${tab}`} aria-busy={loading}>
         <div className="na-stats-inner">
+          {error && response && <div className="na-stats-stale" role="status">
+            <span>刷新失败 · 显示 {formatQuotaTime(updatedAt)} 的数据</span>
+            <button type="button" className="na-tcal-more" onClick={refresh}>重试</button>
+          </div>}
           {response?.configured === false ? (
             <div className="na-stats-empty">
               <strong>统计服务未连接</strong>
               <span>Core 尚未配置 TokenDance 统计通道</span>
             </div>
-          ) : activeError ? (
+          ) : error && !response ? (
             <div className="na-stats-empty" role="alert">
-              <strong>{activeError}</strong>
+              <strong>{error}</strong>
               <button type="button" className="na-tcal-more" onClick={refresh}>
                 重试
               </button>
             </div>
           ) : tab === "overview" ? (
             <OverviewTab
-              data={overview}
+              data={overview.data}
               loading={loading}
               selectedDate={selectedDate}
               selectedAgent={agentFilter}
+              onRefresh={refresh}
               selectedModel={modelFilter}
               onSelectDate={selectCalendarDate}
-              onSelectAgent={setAgentFilter}
-              onSelectModel={setModelFilter}
+              onSelectAgent={(agent) => { setAgentFilter(agent); scrollToTop(); }}
+              onSelectModel={selectModel}
               onOpenSkills={() => selectTab("skills")}
             />
           ) : tab === "models" ? (
             <ModelsTab
-              data={models}
+              data={models.data}
               loading={loading}
               trendView={trendView}
               selectedModel={modelFilter}
-              onSelectModel={setModelFilter}
+              onSelectModel={selectModel}
               onTrendViewChange={setTrendView}
             />
           ) : tab === "quotas" ? (
-            <QuotasTab data={quotas} loading={loading} />
+            <QuotasTab data={quotas.data} loading={loading} />
           ) : (
-            <SkillsTab data={skills} loading={loading} />
+            <SkillsTab data={skills.data} loading={loading} />
           )}
         </div>
       </div>
@@ -549,6 +504,7 @@ function OverviewTab({
   onSelectAgent,
   onSelectModel,
   onOpenSkills,
+  onRefresh,
 }: {
   data: CliStatsOverviewResponse | null;
   loading: boolean;
@@ -559,6 +515,7 @@ function OverviewTab({
   onSelectAgent(agent: string): void;
   onSelectModel(model: string): void;
   onOpenSkills(): void;
+  onRefresh(): void;
 }) {
   const summary = data?.summary;
   if (!summary) {
@@ -572,194 +529,75 @@ function OverviewTab({
   const cachePct = rateToPercent(summary.cacheHitRate);
   const tpsKnown = summary.outputTps.knownCount ?? 0;
   const savingsText = formatCost(summary.estimatedSavings);
+  const speedDetails = tpsDetails(summary.outputTps);
   const inputCtx = summary.inputContextTokens ?? summary.inputTokens;
   const genLines = summary.generatedCodeLines ?? summary.codeAddedLines;
   const rank = data.ranking?.rank ?? null;
   const rankDelta = data.ranking?.delta ?? null;
-  const watermark = formatWatermarkDate(data.sync?.watermarkAt ?? data.range?.to);
+  const watermark = formatWatermarkDate(data.sync?.watermarkAt);
 
   return (
     <>
       <div className="na-kpi-grid">
         <article className="na-kpi-card">
-          <div className="na-kpi-label">
-            <span>总 Tokens</span>
-            <Layers size={14} style={{ color: "#6366f1" }} />
-          </div>
+          <div className="na-kpi-label">总 Tokens</div>
           <div className="na-kpi-value">{formatTokens(summary.totalTokens)}</div>
-          <div className="na-kpi-sub">
-            输入上下文 {formatTokens(inputCtx)} · 输出 {formatTokens(summary.outputTokens)}
-          </div>
+          <div className="na-kpi-sub">输入上下文 {formatTokens(inputCtx)} · 输出 {formatTokens(summary.outputTokens)}</div>
         </article>
-
+        <article className="na-kpi-card">
+          <div className="na-kpi-label">估算费用{hasPartialPricing(summary.estimatedCosts) && " · 部分计价"}</div>
+          <div className="na-kpi-value">{formatCost(summary.estimatedCosts, false)}</div>
+          <div className="na-kpi-sub">{savingsText !== "--" ? `缓存省 ${savingsText}` : `推理 ${formatTokens(summary.reasoningTokens)}`}</div>
+        </article>
         <article className="na-kpi-card">
           <div className="na-kpi-label">
-            <span>会话与消息</span>
-            <Clock size={14} style={{ color: "#ec4899" }} />
+            {summary.outputTps.p50 != null ? "输出速度 · 中位数" : "输出速度"}
           </div>
-          <div className="na-kpi-value">
-            {summary.sessionCount > 0 ? summary.sessionCount.toLocaleString() : (summary.messageCount ?? 0).toLocaleString()}
-            <span className="na-kpi-unit">{summary.sessionCount > 0 ? "会话" : "消息"}</span>
-          </div>
+          <div className="na-kpi-value">{formatTps(summary.outputTps)}<span className="na-kpi-unit">tok/s</span></div>
           <div className="na-kpi-sub">
-            {summary.messageCount ? `${summary.messageCount.toLocaleString()} 消息` : `${summary.modelRequestCount.toLocaleString()} 请求`}
-            {summary.userMessageCount ? ` (${summary.userMessageCount.toLocaleString()} 用户)` : ""}
-            {` · ${formatDurationMs(summary.activeTimeMs)}`}
+            {speedDetails && <span>{speedDetails}</span>}
+            {tpsKnown > 0 && <span>采样 {tpsKnown.toLocaleString()} 次</span>}
           </div>
         </article>
-
-        <article className="na-kpi-card" data-highlight="tps">
-          <div className="na-kpi-label">
-            <span className="na-kpi-label-group">
-              <span>输出速度<span className="na-kpi-tps-abbr"> (TPS)</span></span>
-              {summary.outputTps.p50 !== null && summary.outputTps.p50 !== undefined ? (
-                <span className="na-kpi-tps-badge">中位数</span>
-              ) : null}
-            </span>
-            <Zap size={14} style={{ color: "var(--na-chart-tps, #8b5cf6)" }} />
-          </div>
-          <div className="na-kpi-value">
-            {formatTps(summary.outputTps)}
-            <span className="na-kpi-unit">tok/s</span>
-          </div>
-          {hasTpsDistribution(summary.outputTps) ? (
-            <div className="na-kpi-tps-dist">
-              <span>
-                <em>均值</em>
-                <b>{formatTpsNumber(summary.outputTps.mean ?? summary.outputTps.value)}</b>
-              </span>
-              <span data-primary="1">
-                <em>中位</em>
-                <b>{formatTpsNumber(summary.outputTps.p50 ?? summary.outputTps.value)}</b>
-              </span>
-              <span>
-                <em>P99</em>
-                <b>{formatTpsNumber(summary.outputTps.p99)}</b>
-              </span>
-            </div>
-          ) : null}
-          <div className="na-kpi-sub">
-            {tpsKnown > 0 ? `流式采样 ${tpsKnown.toLocaleString()} 次 · 输出 ${formatTokens(summary.outputTokens)}` : `输出 ${formatTokens(summary.outputTokens)}`}
-          </div>
-        </article>
-
-        <article className="na-kpi-card" data-highlight="cache">
-          <div className="na-kpi-label">
-            <span>缓存命中率</span>
-            <Database size={14} style={{ color: "var(--na-chart-cache, #0ea5e9)" }} />
-          </div>
+        <article className="na-kpi-card">
+          <div className="na-kpi-label">缓存命中率</div>
           <div className="na-kpi-value">{formatRatePercent(summary.cacheHitRate)}</div>
-          <div className="na-kpi-bar">
-            <span style={{ width: `${cachePct}%` }} />
-          </div>
-          <div className="na-kpi-sub">
-            读 {formatTokens(summary.cacheReadTokens)} · 写 {formatTokens(summary.cacheWriteTokens)}
-          </div>
-        </article>
-
-        <article className="na-kpi-card">
-          <div className="na-kpi-label">
-            <span>估算费用</span>
-            <DollarSign size={14} style={{ color: "#f59e0b" }} />
-          </div>
-          <div className="na-kpi-value">{formatCost(summary.estimatedCosts)}</div>
-          <div className="na-kpi-sub">
-            {savingsText !== "--" ? `缓存省 ${savingsText}` : `推理 ${formatTokens(summary.reasoningTokens)}`}
-          </div>
-        </article>
-
-        <article className="na-kpi-card">
-          <div className="na-kpi-label">
-            <span>代码产出</span>
-            <Code2 size={14} style={{ color: "#a855f7" }} />
-          </div>
-          <div className="na-kpi-value">
-            +{formatTokens(genLines)}
-            <span className="na-kpi-unit">行</span>
-          </div>
-          <div className="na-kpi-sub">
-            -{formatTokens(summary.codeRemovedLines)}
-            {summary.codeFileTouchCount > 0 ? ` · ${summary.codeFileTouchCount.toLocaleString()} 文件` : ""}
-          </div>
-        </article>
-
-        <article className="na-kpi-card">
-          <div className="na-kpi-label">
-            <span>单行代码 Token</span>
-            <FileCode2 size={14} style={{ color: "#f43f5e" }} />
-          </div>
-          <div className="na-kpi-value">{formatDecimal(summary.tokensPerCodeLine)}</div>
-          <div className="na-kpi-sub">
-            {genLines > 0 ? `基于 ${formatTokens(genLines)} 行生成代码` : "暂无代码行采样"}
-          </div>
-        </article>
-
-        <article className="na-kpi-card">
-          <div className="na-kpi-label">
-            <span>工具与 Skill</span>
-            <Wrench size={14} style={{ color: "#0ea5e9" }} />
-          </div>
-          <div className="na-kpi-value">
-            {(summary.toolCallCount + summary.skillUseCount).toLocaleString()}
-            <span className="na-kpi-unit">次</span>
-          </div>
-          <div className="na-kpi-sub">
-            {summary.toolCallCount.toLocaleString()} 工具 · {summary.skillUseCount.toLocaleString()} Skill
-          </div>
+          <div className="na-kpi-sub">读 {formatTokens(summary.cacheReadTokens)} · 写 {formatTokens(summary.cacheWriteTokens)}</div>
+          {summary.cacheHitRate.value != null && <div className="na-kpi-bar"><span style={{ width: `${cachePct}%` }} /></div>}
         </article>
       </div>
 
-      <div className="na-context-strip">
-        <span>
-          <Trophy size={13} />
-          社区排名 <b>{rank !== null ? `#${rank}` : "暂未上榜"}</b>
-          {rankDelta !== null && rankDelta !== 0 ? (
-            <em className={`na-delta-chip ${rankDelta > 0 ? "is-up" : "is-down"}`}>
-              {rankDelta > 0 ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
-              {Math.abs(rankDelta)}
-            </em>
-          ) : null}
-        </span>
-        <span>
-          <Flame size={13} />
-          连续活跃 <b>{summary.currentStreakDays} 天</b>
-          {summary.longestStreakDays > 0 ? <small>（最长 {summary.longestStreakDays} 天）</small> : null}
-        </span>
-        <span>
-          <ShieldCheck size={13} />
-          {data.sync?.lastCommittedAt ? "已同步至 TokenDance" : "等待首次同步"}
-        </span>
-        {watermark ? <span className="na-context-time">{watermark} · UTC+8</span> : null}
-      </div>
+      <TokenTrajectoryCard points={data.trendPoints ?? []} summary={summary}
+        granularity={data.trendGranularity} unavailable={data.trendUnavailable}
+        onRetry={onRefresh} loading={loading} />
 
-      <div className="na-stats-row na-stats-row-wide">
-        <TokenTrajectoryCard
-          points={data.trendPoints ?? []}
-          period={data.period}
-          range={data.range}
-          summary={summary}
-          granularity={data.trendGranularity}
-        />
-        <AgentDonutCard
-          agents={data.agents ?? []}
-          selectedAgent={selectedAgent}
-          onSelectAgent={onSelectAgent}
-        />
-      </div>
+      <dl className="na-stats-secondary">
+        <div><dt>会话与消息</dt>
+          <dd>{summary.sessionCount.toLocaleString()} 会话 · {(summary.messageCount ?? 0).toLocaleString()} 消息</dd>
+          <dd>{summary.userMessageCount ? `${summary.userMessageCount.toLocaleString()} 条用户消息` : `${summary.modelRequestCount.toLocaleString()} 请求`} · {formatDurationMs(summary.activeTimeMs)}</dd>
+        </div>
+        <div><dt>代码产出</dt><dd>+{formatTokens(genLines)} / −{formatTokens(summary.codeRemovedLines)} 行</dd>
+          <dd>{summary.codeFileTouchCount.toLocaleString()} 文件</dd>
+        </div>
+        <div><dt>单行代码 Token</dt><dd>{formatDecimal(summary.tokensPerCodeLine)}</dd>
+          <dd>{genLines > 0 ? `基于 ${formatTokens(genLines)} 行` : "暂无代码行采样"}</dd>
+        </div>
+        <div><dt>工具与 Skill</dt><dd>{(summary.toolCallCount + summary.skillUseCount).toLocaleString()} 次</dd>
+          <dd>{summary.toolCallCount.toLocaleString()} 工具 · {summary.skillUseCount.toLocaleString()} Skill</dd>
+        </div>
+      </dl>
 
       <div className="na-stats-row">
-        <ModelShareCard
-          models={data.models ?? []}
-          selectedModel={selectedModel}
-          onSelectModel={onSelectModel}
-        />
-        <HourlyCard distribution={data.hourlyDistribution} />
+        <AgentShareCard agents={data.agents ?? []} selectedAgent={selectedAgent} onSelectAgent={onSelectAgent} />
+        <ModelShareCard models={data.models ?? []} selectedModel={selectedModel} onSelectModel={onSelectModel} />
       </div>
+      <HourlyCard distribution={data.hourlyDistribution} />
 
       <div className="na-stats-row na-stats-row-cal">
         <TokenActivityCalendar
           days={data.calendar}
           streakDays={summary.currentStreakDays}
+          longestStreakDays={summary.longestStreakDays}
           activeDays={summary.activeDays}
           selectedDate={selectedDate}
           onSelectDate={onSelectDate}
@@ -769,39 +607,27 @@ function OverviewTab({
           <DeviceSyncCard sync={data.sync} devices={data.devices} />
         </div>
       </div>
+      <div className="na-context-strip">
+        <span><Trophy size={13} />社区排名 {rank !== null ? `#${rank}` : "暂未上榜"}
+          {rankDelta != null && rankDelta !== 0 && <em className={`na-delta-chip ${rankDelta > 0 ? "is-up" : "is-down"}`}>
+            {rankDelta > 0 ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}{Math.abs(rankDelta)}
+          </em>}
+        </span>
+        {watermark && <span>数据截至 {watermark} · UTC+8</span>}
+      </div>
     </>
   );
 }
 
-function hourSlot(hour: number): "night" | "morning" | "afternoon" | "evening" {
-  if (hour < 6) return "night";
-  if (hour < 12) return "morning";
-  if (hour < 18) return "afternoon";
-  return "evening";
-}
-
 function HourlyCard({ distribution }: { distribution?: CliStatsHourlyDistribution }) {
   const [hoveredHour, setHoveredHour] = useState<number | null>(null);
-  const buckets = useMemo(() => {
-    const byHour = new Map((distribution?.buckets ?? []).map((b) => [b.hour, b]));
-    return Array.from({ length: 24 }, (_, hour) => {
-      const existing = byHour.get(hour);
-      return (
-        existing ?? {
-          hour,
-          totalTokens: 0,
-          outputTokens: 0,
-          requestCount: 0,
-          outputTps: { value: null, coverage: "unavailable" as const },
-        }
-      );
-    });
-  }, [distribution]);
-
-  const maxTokens = Math.max(1, ...buckets.map((b) => b.totalTokens));
-  const totalTokens = buckets.reduce((sum, b) => sum + b.totalTokens, 0);
+  const samples = distribution?.buckets ?? [];
+  const byHour = new Map(samples.map((b) => [b.hour, b]));
+  const maxTokens = Math.max(1, ...samples.map((b) => b.totalTokens));
+  const totalTokens = samples.reduce((sum, b) => sum + b.totalTokens, 0);
   const peak = distribution?.peakHour;
-  const inspected = hoveredHour !== null ? buckets[hoveredHour] : peak !== null && peak !== undefined ? buckets[peak] : undefined;
+  const hour = hoveredHour ?? peak;
+  const inspected = hour != null ? byHour.get(hour) : undefined;
 
   return (
     <section className="na-stats-card na-hourly-card">
@@ -813,7 +639,7 @@ function HourlyCard({ distribution }: { distribution?: CliStatsHourlyDistributio
       </div>
 
       <div className="na-hourly-readout" aria-live="polite">
-        {inspected && inspected.totalTokens > 0 ? (
+        {inspected ? (
           <>
             <span className="na-hourly-readout-time">
               {String(inspected.hour).padStart(2, "0")}:00–{String((inspected.hour + 1) % 24).padStart(2, "0")}:00
@@ -823,7 +649,7 @@ function HourlyCard({ distribution }: { distribution?: CliStatsHourlyDistributio
             {formatTps(inspected.outputTps) !== "--" ? <span>· {formatTps(inspected.outputTps)} tok/s</span> : null}
           </>
         ) : (
-          <span>共 {formatTokens(totalTokens)} Token · 悬停柱条查看时段明细</span>
+          <span>{hour != null ? `${String(hour).padStart(2, "0")}:00 · 暂无记录` : samples.length ? `共 ${formatTokens(totalTokens)} Token` : "暂无记录"}</span>
         )}
       </div>
 
@@ -835,31 +661,33 @@ function HourlyCard({ distribution }: { distribution?: CliStatsHourlyDistributio
             <span />
           </div>
           <div className="na-hourly-bars">
-            {buckets.map((bucket) => {
-              const pct = bucket.totalTokens > 0 ? Math.max(5, Math.round((bucket.totalTokens / maxTokens) * 100)) : 0;
-              const isPeak = peak === bucket.hour && bucket.totalTokens > 0;
-              const isHovered = hoveredHour === bucket.hour;
-              const tps = formatTps(bucket.outputTps);
-              const tip = `${String(bucket.hour).padStart(2, "0")}:00 · ${formatTokens(bucket.totalTokens)} tokens${tps !== "--" ? ` · ${tps} tok/s` : ""}`;
+            {Array.from({ length: 24 }, (_, hour) => {
+              const bucket = byHour.get(hour);
+              const pct = bucket ? (bucket.totalTokens / maxTokens) * 100 : 0;
+              const isPeak = peak === hour && pct > 0;
+              const isHovered = hoveredHour === hour;
+              const tps = bucket ? formatTps(bucket.outputTps) : "--";
+              const value = bucket ? `${formatTokens(bucket.totalTokens)} Token` : "暂无记录";
+              const tip = `${String(hour).padStart(2, "0")}:00 · ${value}${tps !== "--" ? ` · ${tps} tok/s` : ""}`;
               return (
                 <button
-                  key={bucket.hour}
+                  key={hour}
                   type="button"
                   className="na-hour-col"
-                  data-slot={hourSlot(bucket.hour)}
+                  onClick={() => setHoveredHour(hour)}
                   data-peak={isPeak ? "1" : undefined}
                   data-active={isHovered ? "1" : undefined}
                   aria-label={tip}
                   title={tip}
-                  onMouseEnter={() => setHoveredHour(bucket.hour)}
-                  onMouseLeave={() => setHoveredHour((cur) => (cur === bucket.hour ? null : cur))}
-                  onFocus={() => setHoveredHour(bucket.hour)}
-                  onBlur={() => setHoveredHour((cur) => (cur === bucket.hour ? null : cur))}
+                  onPointerEnter={(e) => { if (e.pointerType === "mouse") setHoveredHour(hour); }}
+                  onPointerLeave={(e) => { if (e.pointerType === "mouse") setHoveredHour(null); }}
+                  onFocus={() => setHoveredHour(hour)}
+                  onBlur={() => setHoveredHour((cur) => (cur === hour ? null : cur))}
                 >
-                  <span
+                  {bucket && <span
                     className={`na-hour-bar${bucket.totalTokens === 0 ? " is-empty" : ""}`}
-                    style={{ height: bucket.totalTokens > 0 ? `${pct}%` : "3px" }}
-                  />
+                    style={{ height: bucket.totalTokens > 0 ? `${pct}%` : "2px" }}
+                  />}
                 </button>
               );
             })}
@@ -871,13 +699,6 @@ function HourlyCard({ distribution }: { distribution?: CliStatsHourlyDistributio
           <span>12:00</span>
           <span>18:00</span>
           <span>23:00</span>
-        </div>
-        <div className="na-hourly-legend" aria-hidden="true">
-          <span><i data-slot="night" />深夜</span>
-          <span><i data-slot="morning" />上午</span>
-          <span><i data-slot="afternoon" />下午</span>
-          <span><i data-slot="evening" />晚间</span>
-          <span><i data-peak="1" />高峰</span>
         </div>
       </div>
     </section>
@@ -892,7 +713,7 @@ function ModelsTab({
   onSelectModel,
   onTrendViewChange,
 }: {
-  data: CliStatsModelsResponse | null;
+  data: ModelsSnapshot | null;
   loading: boolean;
   trendView: ModelsTrendView;
   selectedModel: string;
@@ -907,17 +728,14 @@ function ModelsTab({
     );
   }
 
-  const maxModelTps = Math.max(
-    1,
-    ...data.models.map((item) => primaryTpsValue(item.outputTps) ?? 0),
-  );
+  const maxModelTps = Math.max(1, ...data.models.map((item) => item.outputTps.p50 ?? 0));
 
   return (
     <>
       <section className="na-stats-card">
         <div className="na-stats-card-head">
           <h3>趋势分析</h3>
-          <div className="na-stats-seg" role="tablist" aria-label="趋势维度">
+          <div className="na-stats-seg" role="group" aria-label="趋势维度">
             {(
               [
                 ["by_model", "按模型"],
@@ -929,8 +747,7 @@ function ModelsTab({
               <button
                 key={id}
                 type="button"
-                role="tab"
-                aria-selected={trendView === id}
+                aria-pressed={trendView === id}
                 onClick={() => onTrendViewChange(id)}
               >
                 {label}
@@ -938,7 +755,7 @@ function ModelsTab({
             ))}
           </div>
         </div>
-        <InteractiveModelsTrendChart points={data.trendPoints} seriesKeys={data.seriesKeys} view={trendView} />
+        <InteractiveModelsTrendChart key={trendView} points={data.trendPoints} breakdown={data.stack} view={trendView} />
       </section>
 
       <ModelShareCard models={data.models} selectedModel={selectedModel} onSelectModel={onSelectModel} />
@@ -950,11 +767,11 @@ function ModelsTab({
         </div>
         {data.models.length ? (
           <div className="na-table-wrap">
-            <table className="na-stats-table">
+            <table className="na-stats-table na-model-table">
               <thead>
                 <tr>
                   <th>模型</th>
-                  <th className="num">TPS (中位数)</th>
+                  <th className="num">输出速度 (tok/s)</th>
                   <th className="num">均值 / P99</th>
                   <th className="num">缓存命中率</th>
                   <th className="num">总 Tokens</th>
@@ -991,13 +808,7 @@ function ModelsTab({
                 </div>
                 <div className="na-harness-metrics">
                   <span>{formatTokens(agent.totalTokens)} tok</span>
-                  <span
-                    title={
-                      hasTpsDistribution(agent.outputTps)
-                        ? `中位 ${formatTps(agent.outputTps)} · 均值 ${formatTpsNumber(agent.outputTps.mean)} · P99 ${formatTpsNumber(agent.outputTps.p99)} tok/s`
-                        : undefined
-                    }
-                  >
+                  <span title={tpsDetails(agent.outputTps, true) || undefined}>
                     TPS {formatTps(agent.outputTps)}
                     {agent.outputTps.p99 !== null && agent.outputTps.p99 !== undefined
                       ? ` · P99 ${formatTpsNumber(agent.outputTps.p99)}`
@@ -1018,26 +829,26 @@ function ModelsTab({
 }
 
 function ModelRow({ item, maxTps }: { item: CliStatsBreakdownItem; maxTps: number }) {
-  const tpsVal = primaryTpsValue(item.outputTps) ?? 0;
-  const tpsWidth = tpsVal > 0 ? Math.max(6, Math.min(100, Math.round((tpsVal / maxTps) * 100))) : 0;
+  const tpsVal = item.outputTps.p50 ?? 0;
+  const tpsWidth = Math.max(0, (tpsVal / maxTps) * 100);
   const cachePct = rateToPercent(item.cacheHitRate);
   return (
     <tr>
-      <td>
+      <td className="na-model-identity">
         <span className="na-model-name" title={item.key}>
-          {item.name}
+          {item.key}
         </span>
       </td>
-      <td className="num">
+      <td data-label="输出速度 (tok/s)" className="num">
         <span className="na-mini-bar">
-          <span>{formatTps(item.outputTps)}</span>
-          <span className="na-mini-track">
-            <span style={{ width: `${tpsWidth}%`, background: "var(--na-chart-tps, #8b5cf6)" }} />
-          </span>
+          <span>{item.outputTps.p50 != null ? `中位 ${formatTpsNumber(item.outputTps.p50)}` : formatTps(item.outputTps)}</span>
+          {item.outputTps.p50 != null && <span className="na-mini-track">
+            <span style={{ width: `${tpsWidth}%`, background: "var(--na-chart-tps)" }} />
+          </span>}
         </span>
       </td>
-      <td className="num na-model-tps-dist">{formatTpsDistPair(item.outputTps)}</td>
-      <td className="num">
+      <td data-label="均值 / P99" className="num na-model-tps-dist">{formatTpsDistPair(item.outputTps)}</td>
+      <td data-label="缓存命中率" className="num">
         <span className="na-mini-bar">
           <span>{formatRatePercent(item.cacheHitRate)}</span>
           <span className="na-mini-track">
@@ -1045,11 +856,50 @@ function ModelRow({ item, maxTps }: { item: CliStatsBreakdownItem; maxTps: numbe
           </span>
         </span>
       </td>
-      <td className="num">{formatTokens(item.totalTokens)}</td>
-      <td className="num">{formatShare(item.share)}</td>
-      <td className="num">{item.requestCount.toLocaleString()}</td>
-      <td className="num">{formatCost(item.estimatedCosts)}</td>
+      <td data-label="总 Tokens" className="num">{formatTokens(item.totalTokens)}</td>
+      <td data-label="占比" className="num">{formatShare(item.share)}</td>
+      <td data-label="请求" className="num">{item.requestCount.toLocaleString()}</td>
+      <td data-label="费用" className="num">{formatCost(item.estimatedCosts)}</td>
     </tr>
+  );
+}
+
+function QuotaAccountName({ accountId }: { accountId: string }) {
+  // The id is an owner-scoped digest; never associate a note with an unidentified device.
+  const key = quotaAliasKey(accountId);
+  const [name, setName] = useState(() => quotaAlias(accountId));
+  const [editing, setEditing] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const shortId = accountId.slice(0, 8).toUpperCase();
+  const label = name || `账号 ${shortId}`;
+  if (!editing) return (
+    <button className="na-quota-name" type="button" title="编辑本机备注"
+      aria-label={`${label}${name ? ` ${shortId}` : ""}，编辑本机备注`} onClick={() => { setFailed(false); setEditing(true); }}>
+      <span className="na-quota-identity">
+        <strong>{label}</strong>
+        <Pencil size={14} aria-hidden="true" />
+      </span>
+      {name && <small>{shortId}</small>}
+    </button>
+  );
+  return (
+    <form className="na-quota-edit" onKeyDown={(e) => {
+      if (e.key === "Escape") { e.stopPropagation(); setEditing(false); }
+    }} onSubmit={(e) => {
+      e.preventDefault();
+      const value = String(new FormData(e.currentTarget).get("alias") ?? "").trim();
+      try {
+        if (value) localStorage.setItem(key, value);
+        else localStorage.removeItem(key);
+        setName(value);
+        setEditing(false);
+      } catch { setFailed(true); }
+    }}>
+      <input name="alias" autoFocus maxLength={32} defaultValue={name} placeholder="本机备注" aria-label={`账号 ${shortId} 的本机备注`} />
+      <button type="submit" aria-label="保存备注"><Check size={16} /></button>
+      <button type="button" aria-label="取消" onClick={() => setEditing(false)}><X size={16} /></button>
+      {failed && <small role="alert">无法保存本机备注</small>}
+    </form>
   );
 }
 
@@ -1063,34 +913,36 @@ function QuotaAccountCard({ account }: { account: CliStatsQuotaAccount }) {
   const sources = account.sources.map(s => s.deviceName || s.installationId.slice(0, 8));
   const showProvider = agent.harnessId === "antigravity" || new Set(agent.windows.map(w => w.provider)).size > 1;
   return (
-    <article className="na-quota-card">
-      <div className="na-harness-card-head">
-        <strong>{agent.accountId ? `账号 ${agent.accountId.slice(0, 8).toUpperCase()}` : "待识别账号"}</strong>
-        {agent.plan ? <span className="na-stats-badge">{agent.plan}</span> : null}
-        <span className="na-stats-badge">{QUOTA_STATUS_LABELS[status] ?? status}</span>
-      </div>
-      {(stamp || sources.length > 0) && (
-        <div className="na-quota-sample">
-          {stamp && <span>采样于 {stamp}</span>}
-          {sources.length > 0 && <span>来源 {sources.join("、")}</span>}
+    <article className="na-quota-card" data-fresh={fresh}>
+      <div className="na-quota-head">
+        {agent.accountId ? <QuotaAccountName accountId={agent.accountId} /> : <strong>待识别账号</strong>}
+        <div className="na-quota-status">
+          <span>{QUOTA_STATUS_LABELS[status] ?? status}</span>
+          {agent.plan && <span>{agent.plan}</span>}
         </div>
-      )}
+      </div>
       {agent.windows.map((win) => {
-        const pct = Math.max(0, Math.min(100, win.usedPercent));
-        const tone = !fresh ? "idle" : pct === 100 ? "exhaust" : pct >= 80 ? "tight" : "ok";
+        const used = Math.max(0, Math.min(100, win.usedPercent));
+        const remaining = 100 - used;
+        const percent = remaining > 0 && remaining < 0.01 ? "<0.01" : remaining.toLocaleString(undefined, { maximumFractionDigits: 2 });
+        const remainingText = `剩余 ${percent}%`;
+        const provider = showProvider && win.provider && win.provider !== "Google" ? ` · ${win.provider}` : "";
+        const label = quotaWindowLabel(win.label, win.windowMinutes) + provider;
+        const tone = !fresh ? "idle" : used === 100 ? "exhaust" : used >= 80 ? "tight" : "ok";
         const resetText = formatQuotaTime(win.resetsAt);
         return (
           <div key={`${win.provider ?? ""}:${win.label}:${win.windowMinutes}`} className="na-quota-window" data-pace={tone}>
-            <div className="na-quota-window-head">
-              <span>{quotaWindowLabel(win.label, win.windowMinutes)}{showProvider && win.provider && win.provider !== "Google" ? ` · ${win.provider}` : ""}</span>
-              <strong>已用 {pct.toLocaleString(undefined, { maximumFractionDigits: 2 })}%</strong>
+            <div className="na-quota-window-head" aria-hidden="true">
+              <span>{label}</span>
+              <span className="na-quota-remaining">剩余 <strong>{percent}%</strong></span>
             </div>
-            <div className="na-quota-track">
-              <span style={{ width: `${pct}%` }} />
+            <div className="na-quota-track" role="meter" aria-label={label} aria-valuetext={remainingText}
+              aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining} title={`${label} · ${remainingText}`}>
+              <span style={{ width: `${remaining}%` }} />
             </div>
             <div className="na-quota-meta">
               <span>
-                {fresh && (pct === 100 ? "已用尽" : win.cyclePace && CYCLE_PACE_LABELS[win.cyclePace])}
+                {fresh && (used === 100 ? "已用尽" : win.cyclePace && CYCLE_PACE_LABELS[win.cyclePace])}
               </span>
               <span>
                 {resetText && `${resetText} 重置`}
@@ -1099,6 +951,12 @@ function QuotaAccountCard({ account }: { account: CliStatsQuotaAccount }) {
           </div>
         );
       })}
+      {(stamp || sources.length > 0) && (
+        <div className="na-quota-sample">
+          {stamp && <span>采样于 {stamp}</span>}
+          {sources.length > 0 && <span>来源 {sources.join("、")}</span>}
+        </div>
+      )}
     </article>
   );
 }
@@ -1167,7 +1025,7 @@ function SkillsTab({ data, loading }: { data: CliStatsSkillsResponse | null; loa
       </div>
       <div className="na-skill-list">
         {data.items.map((item, idx) => {
-          const widthPct = Math.max(4, Math.round((item.useCount / maxCount) * 100));
+          const widthPct = (item.useCount / maxCount) * 100;
           const sr = formatRatePercent(item.successRate);
           const dur =
             item.avgDurationMs.value !== null && Number.isFinite(item.avgDurationMs.value)
@@ -1188,16 +1046,16 @@ function SkillsTab({ data, loading }: { data: CliStatsSkillsResponse | null; loa
               <div className="na-skill-bar">
                 <span style={{ width: `${widthPct}%` }} />
               </div>
+              <strong className="na-skill-count">{item.useCount.toLocaleString()} 次</strong>
               <span className="na-skill-meta">
-                {item.useCount.toLocaleString()} 次
                 {typeof delta === "number" && Number.isFinite(delta) && delta !== 0 ? (
                   <em className={`na-delta-chip ${delta > 0 ? "is-up" : "is-down"}`}>
                     {delta > 0 ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
                     {Math.abs(delta).toFixed(0)}%
                   </em>
                 ) : null}
-                {sr !== "--" ? ` · ${sr}` : ""}
-                {dur ? ` · ${dur}` : ""}
+                {sr !== "--" && <span>成功率 {sr}</span>}
+                {dur && <span>平均 {dur}</span>}
               </span>
             </div>
           );

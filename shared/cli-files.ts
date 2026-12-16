@@ -15,7 +15,7 @@ export interface FileRef {
 
 export type CliFileKind = "text" | "markdown" | "html" | "image" | "video" | "audio" | "pdf" | "binary";
 
-/** What `GET /api/cli-agents/file` answers. `content` is set for text, Markdown and HTML. */
+/** What `GET /api/cli-agents/file` answers. `content` is set for text, Markdown, HTML and SVG. */
 export interface CliFileView {
   /** the resolved absolute path on the computer */
   path: string;
@@ -27,6 +27,8 @@ export interface CliFileView {
   content?: string;
   format?: string;
   highlights?: FileSyntaxSpan[];
+  /** True when Core runs on the same computer and can stream media directly without the 8 MB RPC cap. */
+  streamable?: boolean;
 }
 
 /** The most of a text file the viewer shows. */
@@ -53,7 +55,21 @@ const AUDIO = new Set(["mp3", "wav", "ogg", "m4a"]);
 const MARKDOWN = new Set(["md", "markdown", "mdown", "mkd", "mdx"]);
 const HTML = new Set(["html", "htm", "xhtml"]);
 /** Files worth linking that the text catalog does not list. */
-const OTHER = new Set([...IMAGE, ...VIDEO, ...AUDIO, "pdf", "docx", "xlsx", "pptx", "doc", "xls", "ppt", "zip", "woff", "woff2", "ttf", "otf", "wasm"]);
+const OFFICE = new Set(["docx", "xlsx", "pptx", "doc", "xls", "ppt"]);
+const OTHER = new Set([...IMAGE, ...VIDEO, ...AUDIO, "pdf", ...OFFICE, "zip", "woff", "woff2", "ttf", "otf", "wasm"]);
+
+export function isOfficeFile(name: string): boolean {
+  return OFFICE.has(fileExtension(name));
+}
+
+export function hasRenderedSource(kind: CliFileKind, name: string): boolean {
+  return kind === "html" || kind === "markdown" || (kind === "image" && fileExtension(name) === "svg");
+}
+
+export function canPreviewFile(name: string): boolean {
+  const kind = fileKind(name);
+  return kind === "text" ? !!chatFileFormat(name) : kind !== "binary" || isOfficeFile(name);
+}
 
 export function fileExtension(name: string): string {
   const base = name.split(/[\\/]/).pop() ?? "";
@@ -110,8 +126,6 @@ export function parseFileRef(raw: string, options: { loose?: boolean } = {}): Fi
     // file:///C:/x → C:/x; file:///home/x → /home/x; file://host/share is a network path
     if (/^\/[a-z]:[\\/]/i.test(value)) value = value.slice(1);
     else if (!value.startsWith("/")) return undefined;
-  } else if (SCHEME.test(value) && !DRIVE.test(value)) {
-    return undefined;
   }
   if (/^[\\/]{2}/.test(value) || value.startsWith("#") || value.startsWith("?")) return undefined;
   let line: number | undefined, endLine: number | undefined, column: number | undefined;
@@ -132,6 +146,7 @@ export function parseFileRef(raw: string, options: { loose?: boolean } = {}): Fi
   value = value.replace(/[?#].*$/, "");
   if (options.loose && /%[0-9a-f]{2}/i.test(value)) value = decode(value);
   if (!value || /^\s|\s$/.test(value) || value.endsWith("/") || value.endsWith("\\")) return undefined;
+  if (SCHEME.test(value) && !DRIVE.test(value)) return undefined;
   // `git add src/a.ts` in inline code is a command, not a file; absolute paths may contain spaces
   if (!options.loose && /\s/.test(value) && !isAbsolute(value)) return undefined;
   const name = fileName(value);
@@ -175,10 +190,15 @@ export function resolveFileRef(base: string | undefined, path: string): string {
   const windows = DRIVE.test(base) || base.includes("\\");
   const separator = windows ? "\\" : "/";
   const parts = base.split(/[\\/]/);
+  const root = isAbsolute(base) || base === "~" || /^[A-Za-z]:$/.test(base) ? 1 : 0;
   if (parts.length > 1 && parts.at(-1) === "") parts.pop();
   for (const part of path.split(/[\\/]/)) {
     if (!part || part === ".") continue;
-    if (part === "..") { if (parts.length > 1) parts.pop(); continue; }
+    if (part === "..") {
+      if (parts.length > root && parts.at(-1) !== "..") parts.pop();
+      else if (!root) parts.push(part);
+      continue;
+    }
     parts.push(part);
   }
   return parts.join(separator) || separator;

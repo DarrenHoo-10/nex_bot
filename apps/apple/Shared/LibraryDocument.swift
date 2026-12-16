@@ -9,7 +9,7 @@ import UIKit
 /// Durable navigation uses Core's identifiers. Row numbers are only for layout of a
 /// single, immutable edition; they never cross the API or a reload boundary.
 enum LibraryLocation: Hashable {
-    case title, chapter(String), block(String, String), related
+    case title, chapter(String), block(String, String), chapterLinks(String), related
 }
 
 struct LibraryBookmark {
@@ -120,7 +120,8 @@ struct LibraryLine: Identifiable {
          citations: [Int] = [], changed: Bool = false) {
         self.id = id; self.location = location; self.chapter = chapter; kind = block?.kind
         self.citations = citations; self.changed = changed
-        heading = block == nil || block?.kind == .heading
+        let isLinks: Bool = { if case .chapterLinks = location { return true }; return false }()
+        heading = !isLinks && (block == nil || block?.kind == .heading)
         content = LibraryInline(title, verbatim: block == nil || block?.kind == .code || block?.kind == .template)
         cells = (block?.rows ?? []).map { $0.map { LibraryInline($0) } }
     }
@@ -159,6 +160,9 @@ struct LibraryDocument {
                 let citations = block.sourceIds.compactMap { numbers[$0] }
                 rows.append(LibraryLine(rows.count, .block(chapter.id, block.id), chapter: index, title: title, block: block,
                                         citations: citations, changed: chapter.unread && changed.contains(block.id)))
+            }
+            if !(chapter.outLinks?.isEmpty ?? true) || !(chapter.backLinks?.isEmpty ?? true) {
+                rows.append(LibraryLine(rows.count, .chapterLinks(chapter.id), chapter: index, title: ""))
             }
         }
         if !book.related.isEmpty { rows.append(LibraryLine(rows.count, .related, title: "相关文档")) }
@@ -244,6 +248,7 @@ struct LibraryLineView: View {
             switch line.location {
             case .title: title
             case .chapter: chapter
+            case .chapterLinks: chapterWikiLinks
             case .related: related
             case .block: blockBody
             }
@@ -292,6 +297,42 @@ struct LibraryLineView: View {
             .help(saved ? "取消收藏" : "收藏本章").accessibilityLabel(saved ? "取消收藏" : "收藏本章")
             Spacer(minLength: 0)
         }.contentShape(Rectangle()).onHover { hovering = $0 }
+    }
+
+    @ViewBuilder private var chapterWikiLinks: some View {
+        if let chapterIdx = line.chapter, book.chapters.indices.contains(chapterIdx) {
+            let current = book.chapters[chapterIdx]
+            let wikiOut = current.outLinks ?? []
+            let wikiBack = current.backLinks ?? []
+            VStack(alignment: .leading, spacing: 10) {
+                if !wikiOut.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("关联页面").font(.system(size: max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
+                        ForEach(wikiOut.indices, id: \.self) { index in
+                            let link = wikiOut[index]
+                            Button { open(LibraryRoute(bookID: link.bookId, chapterID: link.chapterId)) } label: {
+                                Label(link.linkText.isEmpty ? link.title : link.linkText, systemImage: "link")
+                                    .font(.system(size: max(13, size * 0.9)))
+                            }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
+                        }
+                    }
+                }
+                if !wikiBack.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("被引用").font(.system(size: max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
+                        ForEach(wikiBack.indices, id: \.self) { index in
+                            let link = wikiBack[index]
+                            Button { open(LibraryRoute(bookID: link.bookId, chapterID: link.chapterId)) } label: {
+                                Label(link.title, systemImage: "arrow.turn.up.left")
+                                    .font(.system(size: max(13, size * 0.9)))
+                            }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+        }
     }
 
     private var related: some View {

@@ -114,6 +114,8 @@ export interface CliStatsOverviewResponse {
   ranking?: CliStatsRanking;
   sync?: CliStatsSyncInfo;
   trendGranularity?: string;
+  /** A failed optional trend request is not a period of zero usage. */
+  trendUnavailable?: boolean;
   trendPoints?: CliStatsTrendPoint[];
   agents?: CliStatsBreakdownItem[];
   models?: CliStatsBreakdownItem[];

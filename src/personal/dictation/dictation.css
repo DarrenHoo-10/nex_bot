@@ -28,7 +28,12 @@
   transition: background-color 140ms ease, color 140ms ease;
 }
 
-.dictation-control .dictation-key:hover:not(:disabled),
+.dictation-control .dictation-key[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dictation-control .dictation-key:hover:not([aria-disabled="true"]),
 .dictation-control .dictation-key[aria-pressed="true"] {
   color: var(--na-accent, var(--brand, #3569e8));
   background: var(--na-soft, var(--brand-soft, rgba(53, 105, 232, 0.11)));
@@ -365,11 +370,11 @@
   color: #fca5a5;
 }
 
-.dictation-cue[data-zone="edit"] {
-  color: rgba(255, 255, 255, 0.92);
+.dictation-cue[data-zone="send"] {
+  color: var(--dic-send);
 }
 
-/* Bottom arc dock + angled Cancel / Edit pills (no center pill) */
+/* Bottom arc dock + angled Cancel / Send pills (no center pill) */
 .dictation-dock-wrap {
   position: relative;
   flex: none;
@@ -415,8 +420,12 @@
   transform: rotate(-10deg) translateY(10px);
 }
 
-.dictation-zone-pill.is-edit {
+.dictation-zone-pill.is-send {
   transform: rotate(10deg) translateY(10px);
+}
+
+.dictation-zone-pill.is-send[data-disabled] {
+  opacity: 0.42;
 }
 
 .dictation-zone-pill.is-cancel[data-active] {
@@ -426,11 +435,11 @@
   box-shadow: 0 8px 24px rgba(242, 85, 85, 0.36);
 }
 
-.dictation-zone-pill.is-edit[data-active] {
-  background: var(--dic-edit);
-  color: var(--dic-edit-ink);
+.dictation-zone-pill.is-send[data-active] {
+  background: var(--dic-send);
+  color: var(--dic-send-ink);
   transform: rotate(10deg) translateY(4px) scale(1.08);
-  box-shadow: 0 8px 24px rgba(255, 255, 255, 0.22);
+  box-shadow: 0 8px 24px rgba(149, 236, 105, 0.24);
 }
 
 .dictation-arc {

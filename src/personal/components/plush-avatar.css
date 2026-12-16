@@ -1,0 +1,62 @@
+.agent-glyph.plush-avatar { position: relative; isolation: isolate; overflow: visible; }
+.plush-avatar img { display: block; width: 100%; height: auto; pointer-events: none; user-select: none; }
+.plush-body { position: absolute; inset: 0; display: grid; align-items: center; transform-origin: 50% 93%; }
+.plush-eyes { position: absolute; transform: translate(-50%, -50%) rotate(var(--tilt)); }
+.plush-gaze { display: block; }
+.plush-avatar[data-podium="true"] .plush-body { inset: 4% 17% 26% 13%; }
+.plush-key { position: absolute; inset: auto 4% 4%; transform-origin: 50% 80%; filter: drop-shadow(0 9px 6px #18326824); }
+.plush-key::after { content: ""; position: absolute; inset: 24% 23% 44% 20%; border-radius: 50%; background: #0a163982; filter: blur(6px); transform: rotate(-8deg); }
+
+/* Still poses also convey state with reduced motion and when playback is disabled. */
+.plush-avatar[data-state="thinking"] .plush-gaze { transform: translate(10%, -16%); }
+.plush-avatar[data-state="working"] .plush-gaze { transform: translate(4%, 12%); }
+.plush-avatar[data-state="approval"] .plush-body { transform: rotate(-7deg); }
+.plush-avatar[data-state="failed"] .plush-gaze { transform: translateY(15%) scaleY(.64); }
+.plush-avatar[data-state="paused"] .plush-gaze { transform: scaleY(.54); }
+.plush-avatar[data-state="offline"] .plush-body { filter: grayscale(.82); opacity: .76; transform: scaleY(.91); }
+.plush-avatar[data-state="offline"] .plush-gaze { transform: scaleY(.105); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .plush-avatar[data-animate="on"][data-state="idle"] .plush-gaze img { animation: plush-blink 4.8s ease-in-out infinite; }
+  .plush-avatar[data-animate="on"][data-state="idle"][data-small="false"] .plush-body { animation: plush-breathe 4.6s ease-in-out infinite; }
+  .plush-avatar[data-animate="on"][data-state="thinking"] .plush-gaze { animation: plush-glance 3.7s ease-in-out infinite; }
+  .plush-avatar[data-animate="on"][data-state="thinking"][data-small="false"] .plush-body { animation: plush-ponder 3.7s ease-in-out infinite; }
+  .plush-avatar[data-animate="on"][data-state="working"] .plush-body { animation: plush-type 1.5s ease-in-out infinite; }
+  .plush-avatar[data-animate="on"][data-state="working"] .plush-key { animation: plush-tap 1.5s ease-in-out infinite; }
+  .plush-avatar[data-animate="on"][data-state="working"][data-small="true"] .plush-body { animation-name: plush-nod; }
+  .plush-avatar[data-animate="on"][data-state="approval"][data-small="false"] .plush-body { animation: plush-listen 3.8s ease-in-out infinite; }
+  .plush-avatar[data-animate="on"][data-state="done"] .plush-body { animation: plush-jump .92s both; }
+  .plush-avatar[data-animate="on"][data-state="done"][data-small="true"] .plush-body { animation-name: plush-hop; }
+  .plush-avatar[data-animate="on"][data-state="done"] .plush-gaze img { animation: plush-smile .92s both; }
+  .plush-avatar[data-animate="on"][data-state="done"] .plush-key { animation: plush-land .92s both; }
+  .plush-avatar[data-animate="on"][data-state="failed"] .plush-body { animation: plush-shake .63s ease-in-out; }
+  .rk-workspace:not([data-motion="off"]) .plush-preview [data-state="idle"] .plush-gaze { translate: var(--gaze, 0% 0%); transition: translate .22s ease-out; }
+  .plush-option .agent-glyph { transition: transform .22s ease-out; }
+  .plush-option:hover .agent-glyph { transform: translateY(-3%) rotate(-3deg); }
+}
+@keyframes plush-breathe { 0%,100% { transform: scale(1,.987); } 48% { transform: scale(.991,1.016); } }
+@keyframes plush-blink { 0%,46%,50%,100% { transform: scaleY(1); } 48% { transform: scaleY(.086); } }
+@keyframes plush-ponder { 0%,100% { transform: rotate(-3deg); } 48% { transform: rotate(5deg) translateY(-1.7%); } }
+@keyframes plush-glance { 0%,100% { transform: translate(-10%,-15%); } 44%,60% { transform: translate(14%,-19%); } }
+@keyframes plush-type {
+  0%,43%,100% { transform: scale(1,.99); }
+  17% { transform: translateY(1.5%) rotate(-2.4deg) scale(1.025,.93); }
+  62% { transform: translateY(1%) rotate(1.7deg) scale(1.02,.94); }
+  84% { transform: translateY(-1.2%); }
+}
+@keyframes plush-nod { 0%,43%,100% { transform: none; } 17%,62% { transform: scaleY(.96) rotate(-2deg); } }
+@keyframes plush-tap { 0%,43%,100% { transform: none; } 17%,62% { transform: translateY(3.1%) scaleY(.96); } }
+@keyframes plush-listen { 0%,100% { transform: rotate(-7deg) scaleY(1.02); } 50% { transform: rotate(-10deg) scaleY(1.045); } }
+@keyframes plush-jump {
+  0%,100% { transform: none; }
+  14% { transform: scale(1.055,.894); }
+  20% { transform: scale(.96,1.042); }
+  42% { transform: translateY(-21%) rotate(-8deg); animation-timing-function: ease-in; }
+  66% { transform: scale(1.065,.88) rotate(3deg); }
+  80% { transform: translateY(-3%) scale(.98,1.016); }
+  92% { transform: scale(1.01,.983); }
+}
+@keyframes plush-hop { 0%,100% { transform: none; } 14%,66% { transform: scaleY(.94); } 42% { transform: translateY(-8%) rotate(-4deg); } }
+@keyframes plush-land { 0%,27%,56%,85%,100% { transform: none; } 14%,66% { transform: translateY(3%) scaleY(.955); } }
+@keyframes plush-shake { 0%,100% { transform: rotate(0); } 20% { transform: rotate(-6deg); } 43% { transform: rotate(5deg); } 68% { transform: rotate(-3deg); } 85% { transform: rotate(1deg); } }
+@keyframes plush-smile { 0%,24%,70%,100% { transform: scaleY(1); } 37%,52% { transform: scaleY(.19); } }

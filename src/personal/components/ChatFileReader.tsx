@@ -1,26 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { FileSyntaxSpan } from "../../../shared/chat-file-formats";
-import { ChevronLeft, Copy, MessageSquarePlus, Trash2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronLeft, Copy, Download, MessageSquarePlus, Trash2, X } from "lucide-react";
+import { fileFolder, fileName, hasRenderedSource, resolveFileRef } from "../../../shared/cli-files";
 import { api, type FileAnnotation, type PreviewItem } from "../api";
 import { userErrorText } from "../../lib/http-errors";
+import { FileContent, FileDownload, FileModeSwitch, type ChatPreviewTarget, type FileMode } from "./FileContent";
 
-function highlightedSource(text: string, spans?: FileSyntaxSpan[]) {
-  if (!spans?.length) return text;
-  const parts: ReactNode[] = [];
-  let offset = 0;
-  for (const { start, end, kind } of spans) {
-    if (start < offset || end <= start || end > text.length) continue;
-    if (start > offset) parts.push(text.slice(offset, start));
-    parts.push(<span data-syntax={kind} key={start}>{text.slice(start, end)}</span>);
-    offset = end;
-  }
-  parts.push(text.slice(offset));
-  return parts;
-}
-
-export function ChatFileReader({ botId, path, mobile, close, copy, copied }: {
-  botId: string; path: string; mobile: boolean; close: () => void; copy: (value: string) => void; copied: boolean;
+export function ChatFileReader({ botId, path, attachmentId, line, endLine, mobile, close, copy, copied, open }: ChatPreviewTarget & {
+  botId: string; mobile: boolean; close: () => void; copy: (value: string) => void; copied: boolean;
+  open?: (target: ChatPreviewTarget) => void;
 }) {
+  const [mode, setMode] = useState<FileMode>(line ? "source" : "view");
+  const query = new URLSearchParams({ bot: botId });
+  if (attachmentId) query.set("attachmentId", attachmentId); else query.set("path", path);
+  const params = query.toString();
   const [file, setFile] = useState<PreviewItem>();
   const [error, setError] = useState("");
   const [draft, setDraft] = useState<FileAnnotation>();
@@ -30,11 +22,11 @@ export function ChatFileReader({ botId, path, mobile, close, copy, copied }: {
   const selection = useRef({ start: 0, end: 0 });
   useEffect(() => {
     const controller = new AbortController();
-    void api<PreviewItem>(`preview?${new URLSearchParams({ bot: botId, path })}`, undefined, controller.signal)
+    void api<PreviewItem>(`preview?${params}`, undefined, controller.signal)
       .then(value => { if (!controller.signal.aborted) setFile(value); })
       .catch(cause => { if (!controller.signal.aborted) setError(userErrorText(cause)); });
     return () => controller.abort();
-  }, [botId, path]);
+  }, [params]);
 
   useEffect(() => {
     const trigger = document.activeElement;
@@ -64,7 +56,7 @@ export function ChatFileReader({ botId, path, mobile, close, copy, copied }: {
     setError("");
     try {
       const next = await api<{annotations: FileAnnotation[]}>("preview/annotations" + (remove ? "/delete" : ""), {
-        botId, path, revision: file.revision, ...note, body: note.body.trim(),
+        botId, ...(attachmentId ? { attachmentId } : { path }), revision: file.revision, ...note, body: note.body.trim(),
       });
       setFile({ ...file, annotations: next.annotations });
       if (!remove) {
@@ -76,22 +68,34 @@ export function ChatFileReader({ botId, path, mobile, close, copy, copied }: {
   }
 
   const displayText = file?.formatted ?? file?.content ?? "";
-  const highlighted = useMemo(() => highlightedSource(displayText, file?.highlights), [displayText, file?.highlights]);
+  const name = file?.title || fileName(path);
+  const kind = file?.fileKind === "image" && file.revision && !file.canDownload ? "text" : file?.fileKind ?? "text";
+  const switchable = hasRenderedSource(kind, name);
+  const rawUrl = file?.canDownload ? `/api/preview/raw?${params}` : undefined;
+  const download = rawUrl ? `${rawUrl}&download=1`
+    : attachmentId && (file?.exists || error === "请输入有效内容（长度超出限制或为空）") ? `/api/attachments/${attachmentId}` : undefined;
+  const follow = open && !attachmentId ? (target: ChatPreviewTarget) => open(target.attachmentId ? target : { ...target, path: resolveFileRef(fileFolder(path), target.path) }) : undefined;
   return <section className="chat-file-reader" aria-label="文件阅读器" onKeyDown={event => {
     if (event.key === "Escape") { event.stopPropagation(); if (draft) setDraft(undefined); else close(); }
   }}>
     <header><button ref={back} type="button" onClick={close} aria-label={mobile ? "返回聊天" : "关闭文件预览"}>{mobile ? <><ChevronLeft size={18}/>返回</> : <X size={17}/>}</button>
-      <div className="file-reader-heading"><strong>{file?.title || path.split(/[\\/]/).pop()}</strong><small title={path}>{file?.format && `${file.format} · `}{path}</small></div>
-      {file?.exists && <button type="button" onClick={() => copy(file.content)} aria-label="复制文件内容">{copied ? "已复制" : <Copy size={16}/>}</button>}
+      <div className="file-reader-heading"><strong title={name}>{name}</strong>
+        <small>{[file?.format, !attachmentId && path !== name && path].filter(Boolean).join(" · ")}</small>
+      </div>
+      {switchable && <FileModeSwitch mode={mode} change={setMode}/>}
+      {file?.exists && file.revision && <button type="button" onClick={() => copy(file.content)} aria-label="复制文件内容">{copied ? "已复制" : <Copy size={16}/>}</button>}
+      {download && <FileDownload url={download} name={name}><Download size={16}/></FileDownload>}
     </header>
     {error && <p className="file-reader-error" role="alert">{error}</p>}
     <div className="file-reader-body">
       {!file && !error && <p role="status">正在读取文件…</p>}
-      {file && (file.exists ? <pre ref={source} className="file-reader-source" tabIndex={0}>{highlighted}</pre> : <p role="status">{file.content}</p>)}
-      {file?.exists && !file.content && <p>文件为空</p>}
+      {file && (!file.exists ? <p role="status">{file.content}</p> : file.revision && !displayText ? <p>文件为空</p> :
+        <FileContent file={{ name, kind, content: displayText, highlights: file.highlights, truncated: !!file.truncated }}
+          mode={mode} line={line} endLine={endLine} sourceRef={source} rawUrl={rawUrl} onPreviewFile={follow}
+          fallback={<div className="na-file-state" role="status">{!rawUrl && file.canDownload === false ? "文件过大，无法预览" : "无法预览此文件"}</div>}/>)}
       {file?.truncated && <small>仅显示部分文件内容</small>}
     </div>
-    {file?.exists && file.revision && <section className="file-reader-notes" aria-label="文件注释">
+    {file?.exists && file.revision && (!switchable || mode === "source") && <section className="file-reader-notes" aria-label="文件注释">
       <div className="file-reader-notes-head"><strong>注释{file.annotations?.length ? ` · ${file.annotations.length}` : ""}</strong>
         {!draft && <button type="button" disabled={saving} onPointerDown={e => { if (e.pointerType === "mouse") e.preventDefault(); }} onClick={() => {
           const { start, end } = selection.current;

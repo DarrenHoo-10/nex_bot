@@ -41,26 +41,31 @@ export class TruncatedOutput extends Error {
 export class BudgetSpent extends Error {}
 /** The backup memory model: where a memory or tidy-up call goes once more when its own model fails. */
 export interface FallbackModel { connectionId?: string; model: string }
-interface CompletionArgs { botId: string; taskId?: string; conversationId?: string; purpose: string; connectionId?: string; model?: string; fallback?: FallbackModel; instruction: string; content: string; maxOutput?: number; signal?: AbortSignal; dailyBudget?: number; maintainBudget?: number }
+interface CompletionArgs { botId: string; taskId?: string; conversationId?: string; purpose: string; connectionId?: string; model?: string; fallback?: FallbackModel; chatFallback?: FallbackModel; instruction: string; content: string; maxOutput?: number; signal?: AbortSignal; dailyBudget?: number; maintainBudget?: number }
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated: true }): Promise<{ text: string; truncated: boolean }>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: false }): Promise<string>;
 export async function assistantCompletion(store: CoreStore, args: CompletionArgs & { allowTruncated?: boolean }): Promise<string | { text: string; truncated: boolean }> {
-  const primary = { connectionId: args.connectionId, model: args.model };
-  try {
-    return await completeWith(store, args, primary);
-  } catch (error) {
-    // One more try on the backup model when the primary failed: not for a spent allowance, a cancellation or a cut-off
-    // answer (a paid, valid receipt the caller handles), and never twice on the same model. Each try has its own usage row.
-    const name = args.fallback?.model.trim();
-    const backup = name ? { connectionId: args.fallback?.connectionId ?? args.connectionId, model: name } : undefined;
-    if (!backup || error instanceof BudgetSpent || error instanceof TruncatedOutput || args.signal?.aborted || sameModel(store, args.botId, primary, backup)) throw error;
+  // Only context compression may use the conversation model as a last resort.
+  // Keep the configured backup first and account for each distinct attempt.
+  const choices = [{ connectionId: args.connectionId, model: args.model, label: '' }];
+  const compact = args.purpose === 'compact' || args.purpose === 'maintain';
+  for (const [label, option] of [['备用模型', args.fallback], ['对话模型', compact ? args.chatFallback : undefined]] as const) {
+    const model = option?.model.trim();
+    if (model) choices.push({ connectionId: option?.connectionId ?? args.connectionId, model, label });
+  }
+  let failure: unknown;
+  for (const [index, choice] of choices.entries()) {
+    if (choices.slice(0, index).some(previous => sameModel(store, args.botId, previous, choice))) continue;
+    args.signal?.throwIfAborted();
     try {
-      return await completeWith(store, args, backup);
-    } catch (second) {
-      if (second instanceof BudgetSpent || second instanceof TruncatedOutput || args.signal?.aborted) throw second;
-      throw new Error(`${errorText(error)}；备用模型 ${backup.model}：${errorText(second)}`, { cause: second });
+      return await completeWith(store, args, choice);
+    } catch (error) {
+      // A paid partial answer is handled by the caller's split/retry policy.
+      if (error instanceof BudgetSpent || error instanceof TruncatedOutput || args.signal?.aborted) throw error;
+      failure = index === 0 ? error : new Error(`${errorText(failure)}；${choice.label} ${choice.model}：${errorText(error)}`, { cause: error });
     }
   }
+  throw failure;
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 /** Whether two choices name the same connection and model (unresolvable ones count as different). */

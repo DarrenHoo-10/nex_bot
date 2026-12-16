@@ -11,19 +11,16 @@ struct MeView: View {
     @State private var confirmLogout = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            ScrollView {
-                VStack(spacing: 16) {
-                    profileCard
-                    actionCard
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
-                .frame(maxWidth: 520)
-                .frame(maxWidth: .infinity)
+        ScrollView {
+            VStack(spacing: 16) {
+                profileCard
+                actionCard
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 24)
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $confirmLogout) {
             LogoutConfirmationSheet(model: model, isPresented: $confirmLogout)
@@ -31,17 +28,6 @@ struct MeView: View {
         .onDebugUI { cmd, _ in
             if cmd == "menulogout" { confirmLogout = true }
         }
-    }
-
-    private var header: some View {
-        HStack {
-            Text("我的")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(Theme.foreground)
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
     }
 
     private var profileCard: some View {

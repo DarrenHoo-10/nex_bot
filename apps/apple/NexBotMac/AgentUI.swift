@@ -40,12 +40,12 @@ final class AgentUI {
     func editPolicy(_ botID: String) { policy = BotRef(id: botID) }
     func editMemory(botID: String, existing: Memory? = nil) { memory = MemoryRequest(botID: botID, existing: existing) }
 
-    var reader: (botID: String, path: String)?
+    var reader: (botID: String, target: ChatFileTarget)?
     var pastedTextPreview: (botID: String, cardID: UUID)?
 
     func previewFile(_ path: String, botID: String) {
         pastedTextPreview = nil
-        reader = (botID, path)
+        reader = (botID, .path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path)))
     }
 
     func previewPastedText(_ cardID: UUID, botID: String) {

@@ -208,6 +208,22 @@ describe("CodexAppDb.scan", () => {
 });
 
 describe("CodexAppDb.page", () => {
+  it("seeks within a long turn without renumbering items that share a rollout ordinal", async () => {
+    const rows = Array.from({ length: 512 }, (_, index) => ({
+      turn: "long", id: `step-${String(index).padStart(4, "0")}`, ordinal: Math.floor(index / 2),
+      json: { type: "Reasoning", summary: [`step ${index}`] },
+    }));
+    makeHistory(1, ID, [{ id: "long", startedAt: NOW, completedAt: NOW, status: "completed" }], rows);
+    const db = new CodexAppDb(home, { exclude });
+    const newest = await db.page(ID, { limit: 200 });
+    const previous = await db.page(ID, { limit: 200, before: newest.items[0].id });
+    const oldest = await db.page(ID, { limit: 200, before: previous.items[0].id });
+    expect(oldest.more).toBe(false);
+    const all = [...oldest.items, ...previous.items, ...newest.items];
+    expect(all.map(item => item.id)).toEqual(["long:started", ...rows.map(item => item.id), "long:ended"]);
+    expect(all.slice(1, -1).map(item => item.seq)).toEqual(rows.map((_, index) => 1_000_001 + index * 16));
+  });
+
   it("feeds a database-only completed turn and its raw shell result to the device ledger", async () => {
     const ts = Date.now(), dir = path.join(home,"ledger"), sent: TurnDigest[] = [];
     makeHistory(1,ID,[{id:"t",status:"completed",startedAt:ts-6000,completedAt:ts-1000}],[

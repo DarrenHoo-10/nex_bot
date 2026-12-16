@@ -1,0 +1,164 @@
+import ImageIO
+import SwiftUI
+import NexClientKit
+
+private extension PlushAvatar {
+    /// Eye layer coordinates in the square portrait, before body transforms.
+    var face: (x: CGFloat, y: CGFloat, width: CGFloat, tilt: Double) {
+        switch self {
+        case .blue: (0.414, 0.542, 0.42, -9.4)
+        case .green: (0.4553, 0.5027, 0.421, 8.6)
+        case .apricot: (0.53, 0.55, 0.41, -5.7)
+        case .iris: (0.46, 0.56, 0.41, 4.9)
+        case .petal: (0.52, 0.62, 0.38, 6.6)
+        case .slate: (0.54, 0.56, 0.41, -2)
+        }
+    }
+}
+
+/// Only the two eye layers, six coats and key can be loaded. Decode once per size tier.
+@MainActor enum PlushArtwork {
+    private static var images: [String: CGImage] = [:]
+
+    static func image(_ name: String, small: Bool) -> CGImage? {
+        let key = small ? name + "-small" : name
+        if let cached = images[key] { return cached }
+        guard let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "companions/plush"),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: small ? 144 : 512,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+        images[key] = image
+        return image
+    }
+}
+
+struct PlushMotion: Equatable {
+    var rotation = 0.0, lift = 0.0, stretch = 1.0, gazeX = 0.0, gazeY = 0.0, blink = 1.0, press = 0.0
+
+    static func sample(state: CompanionState, elapsed: Double, small: Bool) -> Self {
+        let t = max(0, elapsed)
+        func pulse(_ x: Double, center: Double, width: Double) -> Double {
+            let u = max(0, 1 - abs(x - center) / width)
+            return u * u * (3 - 2 * u)
+        }
+        let blink = 1 - 0.91 * pulse(t.truncatingRemainder(dividingBy: 4.8), center: 2.3, width: 0.11)
+        switch state {
+        case .idle:
+            return .init(stretch: small ? 1 : 1 + 0.015 * sin(t * 2 * .pi / 4.6), blink: blink)
+        case .thinking:
+            let turn = -cos(t * 2 * .pi / 3.7)
+            return .init(rotation: small ? 4 : 1 + 4 * turn, gazeX: 0.12 * turn, gazeY: -0.17, blink: blink)
+        case .working:
+            let phase = t.truncatingRemainder(dividingBy: 1.5) / 1.5
+            let first = pulse(phase, center: 0.17, width: 0.17)
+            let second = pulse(phase, center: 0.62, width: 0.19)
+            let press = first + second
+            return .init(rotation: -2.4 * first + 1.7 * second, stretch: 1 - (small ? 0.04 : 0.07) * press,
+                         gazeY: 0.12, blink: blink, press: press)
+        case .approval:
+            return .init(rotation: small ? -7 : -8 + 1.5 * cos(t * 2 * .pi / 3.8), blink: blink)
+        case .done:
+            guard t < 0.92 else { return .init() }
+            let phase = t / 0.92
+            let jump = pulse(phase, center: 0.42, width: 0.24)
+            let press = pulse(phase, center: 0.14, width: 0.12) + pulse(phase, center: 0.66, width: 0.12)
+            return .init(rotation: (small ? -4 : -8) * jump, lift: (small ? 0.08 : 0.21) * jump,
+                         stretch: 1 - (small ? 0.06 : 0.12) * press, blink: 1 - 0.81 * jump, press: press)
+        case .failed:
+            return .init(rotation: -6 * sin(6 * .pi * t) * max(0, 1 - t / 0.63), gazeY: 0.15, blink: 0.64)
+        case .paused: return .init(stretch: 0.97, blink: 0.54)
+        case .offline: return .init(stretch: 0.91, blink: 0.105)
+        }
+    }
+}
+
+struct PlushAvatarBody: View {
+    let avatar: PlushAvatar, state: CompanionState, size: CGFloat, animated: Bool
+    var onKey = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var started = Date()
+    @State private var playing = false
+    @State private var hover = CGSize.zero
+
+    private var small: Bool { size <= 48 }
+    private var moving: Bool { animated && !reduceMotion && scenePhase == .active }
+
+    var body: some View {
+        Group {
+            if moving && playing {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                    artwork(.sample(state: state, elapsed: context.date.timeIntervalSince(started), small: small))
+                }
+            } else {
+                artwork(.sample(state: state, elapsed: state == .done ? 1 : 0, small: small))
+            }
+        }
+        .frame(width: size, height: size)
+        .task(id: state) {
+            started = Date()
+            playing = state != .paused && state != .offline
+            if state == .done || state == .failed {
+                do {
+                    try await Task.sleep(for: .milliseconds(state == .done ? 920 : 630))
+                    playing = false
+                } catch { /* A new state replaced the one-shot motion. */ }
+            }
+        }
+        .onContinuousHover { phase in
+            guard onKey else { return }
+            switch phase {
+            case .active(let point):
+                let dx = point.x - size / 2, dy = point.y - size / 2
+                let distance = max(size * 0.35, hypot(dx, dy))
+                hover = CGSize(width: 0.12 * dx / distance, height: 0.14 * dy / distance)
+            case .ended: hover = .zero
+            }
+        }
+    }
+
+    private func artwork(_ pose: PlushMotion) -> some View {
+        let width = onKey ? size * 0.70 : size
+        let face = avatar.face
+        let eyes = face.width * width * (size <= 36 ? 1.11 : 1)
+        let pointer = moving && state == .idle ? hover : .zero
+        let press = onKey ? CGFloat(pose.press) * size * 0.015 : 0
+        let gazeX = width * (face.x - 0.5) + eyes * (CGFloat(pose.gazeX) + pointer.width)
+        let gazeY = width * (face.y - 0.5) + eyes * 0.61 * (CGFloat(pose.gazeY) + pointer.height)
+        return ZStack {
+            if onKey, let key = PlushArtwork.image("enter-light", small: false) {
+                Image(decorative: key, scale: 1).resizable().scaledToFit().frame(width: size * 0.92)
+                    .overlay {
+                        Ellipse().fill(.black.opacity(0.35)).blur(radius: size * 0.028)
+                            .frame(width: size * 0.47, height: size * 0.10)
+                            .rotationEffect(.degrees(-8)).offset(y: -size * 0.035)
+                    }
+                    .scaleEffect(x: 1, y: 1 - 0.04 * CGFloat(pose.press), anchor: .bottom)
+                    .offset(y: size * 0.23 + press)
+            }
+            ZStack {
+                if let coat = PlushArtwork.image(avatar.rawValue, small: small),
+                   let mask = PlushArtwork.image(avatar == .green ? "green-eyes" : "blue-eyes", small: small) {
+                    Image(decorative: coat, scale: 1).resizable().scaledToFit()
+                    Image(decorative: mask, scale: 1).resizable().scaledToFit().frame(width: eyes)
+                        .scaleEffect(x: 1, y: CGFloat(pose.blink))
+                        .rotationEffect(.degrees(face.tilt))
+                        .offset(x: gazeX, y: gazeY)
+                } else {
+                    Image("NexBotMark").resizable().scaledToFit()
+                }
+            }
+            .frame(width: width, height: width)
+            .scaleEffect(x: 1 + (1 - pose.stretch) * 0.5, y: pose.stretch, anchor: .bottom)
+            .rotationEffect(.degrees(pose.rotation), anchor: .bottom)
+            .offset(y: (onKey ? -size * 0.07 : 0) - CGFloat(pose.lift) * width + press)
+            .saturation(state == .offline ? 0.18 : 1)
+            .opacity(state == .offline ? 0.76 : 1)
+        }
+    }
+}

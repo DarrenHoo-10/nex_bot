@@ -39,9 +39,19 @@ key. Back up the **entire data directory and original vault key together**.
 Hosted account mode disables execution on the service host for all accounts.
 Accounts may pair their own independent execution nodes; client sessions and
 node credentials never select another account's workspace. Internal workspace
-servers do not open additional listening ports. This version supports up to
-100 additional workspaces and retains their background schedulers while the
-service runs. It is not OS-container isolation for untrusted server plugins;
+servers do not open additional listening ports. The number of additional
+workspaces is unlimited unless `NEX_CORE_MAX_WORKSPACES` sets an upper bound;
+every workspace is opened at startup and keeps its background schedulers while
+the service runs, so size the host accordingly.
+
+An additional account can delete itself from a client (Settings → 注销账号). The
+user center disables the account at once; Core revokes its sessions, turns off
+its shared-Feishu bindings and connector grants, closes the workspace and moves
+it to `deleted-workspaces/` in the data directory, then removes the directory
+and its stored attachment objects in the background (retried hourly; a restart
+finishes an interrupted deletion and never reopens that workspace). The owner's
+original workspace cannot be deleted this way. Release backups may still hold
+copies until they expire. It is not OS-container isolation for untrusted server plugins;
 Core only runs its reviewed built-in broker tools.
 
 Startup prints a ready JSON object containing the local address, PID, Core ID
@@ -76,6 +86,8 @@ Google verification requirements, development setup and isolated test evidence.
 | `NEX_CORE_PORT` | HTTP port, default `8799` |
 | `NEX_CORE_PUBLIC_ORIGIN` | Exact external HTTPS root origin behind a reverse proxy |
 | `NEX_CORE_VAULT_KEY` | Optional Base64 encoding of a 32-byte vault key |
+| `NEX_CORE_MAX_WORKSPACES` | Optional upper bound on additional account workspaces; unset means no limit. New accounts beyond it are refused with 503 |
+| `NEX_CORE_USER_SERVICE_SECRET` | Optional hex secret (32+ bytes) shared with the NexorAI user center as its `USER_SERVICE_NEXBOT_CORE_SECRET`. Enables phone login (`loginMethods` gains `sms`); Core signs the client address of every login with it so the user center rate-limits per client. Behind a reverse proxy, also set `NEX_CORE_TRUST_PROXY=1` so that address is the real client. With it, `loginMethods` also lists the browser (`browser:google`, `browser:apple`) and native Apple (`apple`) sign-ins the user center offers; the user center must allow `<public origin>/api/auth/callback` as a redirect URI |
 | `NEX_EMBEDDINGS_BASE_URL`, `NEX_EMBEDDINGS_MODEL` | Optional server default embedding service for memory retrieval (OpenAI-compatible `{base}/embeddings`); both are required for it to apply |
 | `NEX_EMBEDDINGS_DIMENSIONS`, `NEX_EMBEDDINGS_API_KEY` | Optional dimensions sent to that service, and its API key |
 | `NEX_RERANK_BASE_URL`, `NEX_RERANK_MODEL` | Optional server default reranker (`{base}/rerank`); the model is required for the `cohere` format and optional for `tei` |

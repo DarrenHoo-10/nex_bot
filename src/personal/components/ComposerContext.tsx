@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
+import { CircleDashed } from "lucide-react";
 import { api } from "../api";
 import { useAnchoredPopover } from "./anchored-popover";
 
@@ -30,14 +31,17 @@ export function ComposerContext({ botId, conversationId, modelKey, activityKey, 
   const context = connected && snapshot?.scope === scope ? snapshot.value : undefined;
   const used = context?.usedTokens, window = context?.contextWindow;
   const percent = used != null && window ? Math.min(100, used / window * 100) : 0;
-  const tone = used == null || !window ? "unknown" : percent >= 85 ? "critical" : percent >= 60 ? "warning" : "normal";
+  const tone = used == null || !window ? "unknown" : percent >= 90 ? "critical" : percent >= 70 ? "warning" : "normal";
   const count = (value: number | null | undefined) => value?.toLocaleString() ?? "—";
   return <>
-    <button ref={trigger} className="composer-context-trigger" type="button" aria-label="上下文窗口" aria-expanded={open}
+    <button ref={trigger} className="composer-context-trigger" type="button" aria-label={tone === "unknown" ? "上下文窗口" : `上下文窗口：已用 ${Math.round(percent)}%`} aria-expanded={open}
       aria-haspopup="dialog" aria-controls={open ? id : undefined} disabled={!botId}
       onClick={() => onOpenChange(!open)}
       onKeyDown={event => { if (open && event.key === "Escape") { event.stopPropagation(); onOpenChange(false); } }}>
-      <span className="composer-context-ring" aria-hidden="true" data-tone={tone} style={{ "--context-fill": `${percent}%` } as CSSProperties}/>
+      {tone === "unknown" ? <CircleDashed size={15} aria-hidden="true"/> : <>
+        <span className="composer-context-ring" aria-hidden="true" data-tone={tone} style={{ "--context-fill": `${percent}%` } as CSSProperties}/>
+        <span aria-hidden="true">{Math.round(percent)}%</span>
+      </>}
     </button>
     {open && <div ref={panel} id={id} className="model-menu composer-context-panel" popover="manual" role="dialog" aria-label="上下文窗口">
       <div className="composer-context-label">已使用 / 上下文窗口</div>

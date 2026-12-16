@@ -11,7 +11,8 @@ import java.io.IOException
 
 class WorkspaceTransportTest {
     @Test fun `bridge rejects remote urls traversal and credential endpoints`() {
-        for (path in listOf("https://elsewhere.test/api/state", "//elsewhere/api/state", "/api/../secret", "/api/%2e%2e/secret", "/api/a\\b", "/api/session", "/api/auth/respond", "/api/auth/refresh")) {
+        for (path in listOf("https://elsewhere.test/api/state", "//elsewhere/api/state", "/api/../secret", "/api/%2e%2e/secret", "/api/a\\b", "/api/session", "/api/auth/respond", "/api/auth/refresh",
+            "/api/devices/phone", "/api/devices/phone?x=1", "/api/./devices/phone", "/api/devices/phone ")) {
             assertFailsWith<IllegalArgumentException>(path) { WorkspaceTransport.validate(path, "POST") }
         }
         assertFailsWith<IllegalArgumentException> { WorkspaceTransport.validate("/api/state", "DELETE") }
@@ -89,7 +90,7 @@ class WorkspaceTransportTest {
         }
     }
     @Test fun `long-running cli-agents endpoints use the extended timeout`() {
-        for (route in listOf("/api/cli-agents/start", "/api/cli-agents/continue", "/api/cli-agents/send", "/api/cli-agents/steer-waiting", "/api/cli-agents/translate", "/api/cli-agents/git", "/api/cli-agents/items", "/api/cli-agents/images", "/api/bots/avatars")) {
+        for (route in listOf("/api/cli-agents/start", "/api/cli-agents/continue", "/api/cli-agents/send", "/api/cli-agents/regenerate", "/api/cli-agents/steer-waiting", "/api/cli-agents/translate", "/api/cli-agents/git", "/api/cli-agents/items", "/api/cli-agents/images", "/api/bots/avatars")) {
             assertTrue(WorkspaceTransport.usesLongTimeout(route, null, "POST"), route)
         }
         assertTrue(WorkspaceTransport.usesLongTimeout("/api/bots/avatars/12345678-0000-4000-8000-000000000000", null, "GET"))

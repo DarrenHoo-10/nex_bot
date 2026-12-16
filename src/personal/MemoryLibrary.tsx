@@ -150,8 +150,18 @@ export function MemoryLibrary({ backRef, userName, blocked, onExit, onSettings }
       return {
         id: book.id, title: book.title, revision: book.revision, scope: book.scope, updatedAt: book.updatedAt,
         cover: book.cover, position: book.position,
-        chapters: book.chapters.map(({ id, title, revision, updatedAt, contributors, saved, unread }) =>
-          ({ id, title, revision, updatedAt, contributors, saved, unread })),
+        ...(book.bookSlug ? { bookSlug: book.bookSlug } : {}),
+        ...(book.wikiBook ? { wikiBook: true } : {}),
+        ...(book.editable ? { editable: true } : {}),
+        chapters: book.chapters.map(({ id, title, revision, updatedAt, contributors, saved, unread, documentId, pageSlug, version, summary, isIndex }) =>
+          ({
+            id, title, revision, updatedAt, contributors, saved, unread,
+            ...(documentId ? { documentId } : {}),
+            ...(pageSlug ? { pageSlug } : {}),
+            ...(version !== undefined ? { version } : {}),
+            ...(summary ? { summary } : {}),
+            ...(isIndex ? { isIndex: true } : {}),
+          })),
       };
     }) }));
   }, []);

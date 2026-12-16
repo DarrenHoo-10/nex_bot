@@ -1,17 +1,13 @@
 ﻿import { DailyPanelToggle } from "./todo/TodoSurfaces";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { AccountControls, useAccount } from "./auth";
+import { AccountControls, AccountDeletion, useAccount } from "./auth";
+import { AccountMethods } from "./AccountMethods";
 import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, Smartphone, Sparkles, UserRound, X } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
 import { api, type State } from "./api";
 import { Devices } from "./DevicesPanel";
 import { ConnectorsPage } from "./ConnectorsPage";
-import { ProviderSettings } from "./ProviderSettings";
-import { MemoryDashboard } from './MemoryDashboard';
-import { ImageModelSettings } from './ImageModelSettings';
-import { SummarySettings } from './SummarySettings';
-import { TranslationSettings } from './TranslationSettings';
-import { RetrievalSettings } from './RetrievalSettings';
+import { ModelSettingsPanels } from "./ModelSettings";
 import { SecretsSettings } from './SecretsSettings';
 import { TeamSettings } from './cli-agents/TeamSettings';
 import { StatsDashboard } from './cli-agents/StatsDashboard';
@@ -74,22 +70,14 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
         <section id={`${sectionId}-account`} hidden={category !== "account"} aria-label="账号与登录设备" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>账号与登录设备</h2></div>
           <AccountControls/>
+          {category === "account" && <AccountMethods/>}
           {state.todoSummary && <section className="preferences-section"><div className="preferences-section-heading"><h3>今日待办</h3></div>
             <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh}/>
           </section>}
           <ClientSessions cursor={state.sync.cursor} run={run} setDialog={setDialog} closeDialog={closeDialog}/>
+          <AccountDeletion/>
         </section>
-        <section id={`${sectionId}-model`} hidden={category !== "model"} aria-label="模型" className="preferences-panel">
-          <div className="preferences-panel-heading"><h2>模型</h2></div>
-          <ProviderSettings state={state} refresh={refresh} active={category === "model"}/>
-          <ImageModelSettings state={state} refresh={refresh} active={category === "model"}/>
-          {category === "model" && <><TranslationSettings connections={state.connections ?? []}/><SummarySettings connections={state.connections ?? []}/></>}
-          <RetrievalSettings active={category === "model"}/>
-        </section>
-        <section id={`${sectionId}-memory`} hidden={category !== "memory"} aria-label="长期记忆" className="preferences-panel">
-          <div className="preferences-panel-heading"><h2>长期记忆</h2></div>
-          <MemoryDashboard state={state} active={category==='memory'}/>
-        </section>
+        <ModelSettingsPanels state={state} refresh={refresh} sectionId={sectionId} category={category} openModels={() => onCategory("model")}/>
         <section id={`${sectionId}-secrets`} hidden={category !== "secrets"} aria-label="密钥" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>密钥</h2></div>
           <SecretsSettings active={category === "secrets"} setDialog={setDialog} closeDialog={closeDialog}/>
@@ -104,7 +92,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
           <TeamSettings active={category === "team"}/>
         </section>
         <section id={`${sectionId}-stats`} hidden={category !== "stats"} aria-label="用量统计" className="preferences-panel preferences-panel-stats">
-          <StatsDashboard embedded active={category === "stats"} focusDate={statsFocusDate} focusNonce={statsFocusNonce}/>
+          {category === "stats" && mobileDetail && <StatsDashboard embedded focusDate={statsFocusDate} focusNonce={statsFocusNonce}/>}
         </section>
         <section id={`${sectionId}-about`} hidden={category !== "about"} aria-label="关于" className="preferences-panel">
           <AboutSettings/>

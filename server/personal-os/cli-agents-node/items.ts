@@ -3,6 +3,7 @@
 // ignored, every text field is cut with truncateUtf8, and a tool result
 // completes the matching running tool item through ctx.tools.
 import {
+  CLI_COMPACT_TEXT,
   CLI_LIMITS,
   ITEM_TEXT_MAX,
   SUMMARY_MAX,
@@ -25,7 +26,11 @@ import {
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { isVideoFileName, stripLocalCliMediaHints, videoExtension } from "../../../shared/cli-images.ts";
+import { formatCompactTokens } from "../../../shared/token-count.ts";
+import { claudeCompactUsage } from "./context-usage.ts";
+import { isCodexCompactRecord, isSuccessfulCodexCompactItem } from "./native-compact.ts";
 import { unwrapInboxWords } from "./inbox.ts";
+import { revisedUserText } from "./regeneration.ts";
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions } from "../../../shared/ask-question.ts";
 import { CODEX_ASYNC_QUESTION_TOOL, parseCodexAsyncQuestions, parseCodexQuestionReply } from "./codex-questions.ts";
 
@@ -97,6 +102,8 @@ export interface ItemContext {
   /** emit the registered tool object itself instead of a copy (paging: later
    * results complete items that are already in the page) */
   shareTools?: boolean;
+  /** Backward history scans encounter a result before its call when they are in different blocks. */
+  pendingResults?: Map<string, Pick<ToolItem, "status" | "output">>;
 }
 
 /** Rewrite local Markdown image/video destinations only. Keep literal examples inside code intact. */
@@ -138,7 +145,7 @@ export function itemHasImage(item: CliItem, itemId: string, locator: string): bo
     ((item.kind === "user" && !!item.images?.includes(locator)) || item.text.includes("(" + locator + ")"));
 }
 
-export const COMPACT_TEXT = "上下文已压缩";
+export const COMPACT_TEXT = CLI_COMPACT_TEXT;
 /** Stop pressed in NexBot, as the session's record shows it. */
 export const REMOTE_STOP_TEXT = "你在 NexBot 上按了停止";
 const TOOL_INDEX_MAX = 2000;
@@ -179,6 +186,10 @@ function fallbackId(ctx: ItemContext, suffix?: string | number): string {
   return clipId(suffix === undefined ? base : `${base}:${suffix}`);
 }
 
+function cleanUserText(text: string): string {
+  return stripLocalCliMediaHints(revisedUserText(text));
+}
+
 function itemText(text: string): string {
   return truncateUtf8(text, ITEM_TEXT_MAX);
 }
@@ -211,7 +222,10 @@ function registerTool(ctx: ItemContext, callId: string | undefined, item: ToolIt
 function completeTool(ctx: ItemContext, callId: string | undefined, status: "ok" | "error", text: string | undefined): ToolItem | null {
   if (!callId) return null;
   const tool = ctx.tools?.get(callId);
-  if (!tool) return null;
+  if (!tool) {
+    ctx.pendingResults?.set(callId, { status, ...(text ? { output: output(text) } : {}) });
+    return null;
+  }
   tool.status = status;
   if (text !== undefined && text !== "") tool.output = output(text);
   return ctx.shareTools ? tool : { ...tool };
@@ -289,7 +303,7 @@ export function buildUserItem(input: {
     kind: "user",
     id: clipId(input.id),
     ts: input.ts,
-    text: itemText(input.text),
+    text: itemText(revisedUserText(input.text)),
     ...(images?.length ? { images } : {}),
     ...(input.queued ? { queued: true } : {}),
     ...(input.queuedByUser ? { queuedByUser: true } : {}),
@@ -416,7 +430,7 @@ function extractImagePaths(text: string): { text: string; images: string[] } {
 function remoteInboxItem(remote: { text: string } | { stop: true }, baseId: string, ts: number): CliItem {
   return "stop" in remote
     ? notice(baseId, ts, "info", REMOTE_STOP_TEXT)
-    : { kind: "user", id: baseId, ts, text: itemText(stripLocalCliMediaHints(remote.text)) };
+    : { kind: "user", id: baseId, ts, text: itemText(cleanUserText(remote.text)) };
 }
 
 function claudePeerItem(origin: Rec, fallbackText: string, baseId: string, ts: number): CliItem | null {
@@ -521,7 +535,7 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
     const peer = parseCliAgentMessage(text);
     if (peer) return { items: [cliAgentMessageItem(baseId, ts, peer)] };
     if (attachment.isMeta === true) return none;
-    const cleaned = stripLocalCliMediaHints(text);
+    const cleaned = cleanUserText(text);
     if (!cleaned.trim()) return none;
     return { items: [{ kind: "user", id: baseId, ts, text: itemText(cleaned), queued: true, ...(attachment.commandMode === "prompt" ? { queuedByUser: true } : {}) }] };
   }
@@ -532,7 +546,9 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
     return { items: [notice(baseId, ts, "error", systemErrorText(record))] };
   }
   if (subtype === "compact_boundary") {
-    return { items: [notice(baseId, ts, "info", COMPACT_TEXT)] };
+    const { before, after } = claudeCompactUsage(record.compactMetadata);
+    const label = before && after ? `${COMPACT_TEXT} · ${formatCompactTokens(before)} → ${formatCompactTokens(after)}` : COMPACT_TEXT;
+    return { items: [notice(baseId, ts, "info", label)] };
   }
   if (subtype === "local_command") {
     const text = stripTags(asStr(record.content) ?? blocksText(record.content));
@@ -613,7 +629,7 @@ function claudeUser(record: Rec, message: Rec | undefined, ctx: ItemContext, bas
     return out;
   }
   if (remote) text = remote.text;
-  text = stripLocalCliMediaHints(text);
+  text = cleanUserText(text);
   const extracted = extractImagePaths(text);
   text = extracted.text;
   // Claude may include both the pasted bytes and a textual source marker for the same image.
@@ -729,8 +745,10 @@ export function codexRecordToItems(record: unknown, ctx: ItemContext): MappedRec
       return model ? { items: [], row: { model } } : none;
     }
     case "compacted":
-      return { items: [notice(fallbackId(ctx), ts, "info", COMPACT_TEXT)] };
     case "event_msg":
+      if (type === "compacted" || payload.type === "context_compacted") {
+        return isCodexCompactRecord(record) ? { items: [notice(fallbackId(ctx), ts, "info", COMPACT_TEXT)] } : none;
+      }
       return codexEvent(payload, ctx, ts);
     case "response_item":
       return ctx.codexV2 ? none : codexResponseItem(payload, ctx, ts);
@@ -750,8 +768,6 @@ function codexEvent(payload: Rec, ctx: ItemContext, ts: number): MappedRecord {
       const turnId = nonEmpty(payload.turn_id);
       return { items: [{ kind: "turn", id: clipId(turnId ? `${turnId}:${phase}` : fallbackId(ctx)), ts, phase }] };
     }
-    case "context_compacted":
-      return { items: [notice(fallbackId(ctx), ts, "info", COMPACT_TEXT)] };
     case "item_completed":
       return ctx.codexV2 && isRec(payload.item) ? codexThreadItem(payload.item, ctx, ts) : none;
     default:
@@ -849,7 +865,7 @@ function codexThreadItem(item: Rec, ctx: ItemContext, ts: number): MappedRecord 
       return generatedImage(item, ctx, id, ts);
     case "usermessage": {
       const { text: rawText, images } = codexUserText(item, ctx);
-      const text = stripLocalCliMediaHints(rawText);
+      const text = cleanUserText(rawText);
       if (text.trimStart().startsWith("<subagent_notification>")) {
         const task = codexSubagentNotification(text);
         return task ? { items: [cliTaskNotice(id, ts, task)] } : none;
@@ -896,6 +912,7 @@ function codexThreadItem(item: Rec, ctx: ItemContext, ts: number): MappedRecord 
       return { items: [codexTool(id, ts, name, summarizeInput(item.arguments ?? item.input ?? item.params), codexToolStatus(item), item.output === undefined ? undefined : jsonText(item.output))] };
     }
     case "contextcompaction":
+      if (!isSuccessfulCodexCompactItem(item)) return none;
       return { items: [notice(id, ts, "info", COMPACT_TEXT)] };
     case "subagentactivity": {
       const label = asStr(item.description) ?? asStr(item.name) ?? asStr(item.agent_name) ?? asStr(item.status) ?? "";
@@ -943,7 +960,7 @@ function codexResponseItem(payload: Rec, ctx: ItemContext, ts: number): MappedRe
       }
       const text = texts.join("\n\n");
       if (role === "user") {
-        const userBody = stripLocalCliMediaHints(text);
+        const userBody = cleanUserText(text);
         if (userBody.trimStart().startsWith("<subagent_notification>")) {
           const task = codexSubagentNotification(userBody);
           return task ? { items: [cliTaskNotice(id, ts, task)] } : none;

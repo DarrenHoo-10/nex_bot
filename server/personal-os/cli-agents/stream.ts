@@ -12,6 +12,7 @@ import type { Duplex } from "node:stream";
 import {
   WS_PING_MS,
   WS_PONG_TIMEOUT_MS,
+  MAX_ITEMS_PER_MESSAGE,
   parseClientMessage,
   type CliErrorCode,
   type CliItem,
@@ -39,6 +40,7 @@ const SOCKET_BUFFER_MAX = 16 * 1024 * 1024;
 interface Subscription {
   ready: boolean;
   syncV2: boolean;
+  view?: "conversation";
   queue: ServerMessage[];
   off: () => void;
 }
@@ -58,12 +60,12 @@ interface Connection {
 }
 
 /** Cuts a list into groups whose JSON stays under `MESSAGE_BYTES`; one oversized element still forms its own group. */
-function groups<T>(values: readonly T[]): T[][] {
+function groups<T>(values: readonly T[], maxItems = Infinity): T[][] {
   const out: T[][] = [];
   let current: T[] = [], size = 0;
   for (const value of values) {
-    const bytes = JSON.stringify(value).length + 1;
-    if (current.length && size + bytes > MESSAGE_BYTES) { out.push(current); current = []; size = 0; }
+    const bytes = Buffer.byteLength(JSON.stringify(value)) + 1;
+    if (current.length && (current.length >= maxItems || size + bytes > MESSAGE_BYTES)) { out.push(current); current = []; size = 0; }
     current.push(value);
     size += bytes;
   }
@@ -181,7 +183,7 @@ export class CliAgentStream {
     switch (message.type) {
       case "ping": this.send(connection, { type: "pong" }); break;
       case "sub.list": this.subscribeList(connection); break;
-      case "sub.session": void this.subscribeSession(connection, message.key, message.known, message.sync === 2); break;
+      case "sub.session": void this.subscribeSession(connection, message.key, message.known, message.sync === 2, message.view); break;
       case "unsub.session": {
         connection.subscriptions.get(message.key)?.off();
         connection.subscriptions.delete(message.key);
@@ -230,13 +232,13 @@ export class CliAgentStream {
     for (const [key, requests] of this.hub.requestsByKey()) this.send(connection, { type: "requests", key, requests });
   }
 
-  private sendItems(connection: Connection, key: string, items: CliItem[], more: boolean, epoch?: number) {
+  private sendItems(connection: Connection, key: string, items: CliItem[], more: boolean, epoch?: number, view?: "conversation") {
     let first = true;
-    const parts = groups(items);
+    const parts = groups(items, MAX_ITEMS_PER_MESSAGE);
     parts.forEach((part, index) => {
       const last = index === parts.length - 1;
       this.send(connection, {
-        type: "items", key: key as CliSessionKey, items: part,
+        type: "items", key: key as CliSessionKey, items: part, ...(view ? { view } : {}),
         ...(epoch !== undefined ? { epoch } : {}),
         ...(first ? { reset: true } : {}), ...(more ? { more: true } : {}), ...(!last ? { continues: true } : {}),
       });
@@ -245,7 +247,7 @@ export class CliAgentStream {
   }
 
   private forwardItems(connection: Connection, subscription: Subscription, key: string, message: ServerMessage) {
-    if (message.type === "items" && !subscription.syncV2 && message.removeIds?.length) {
+    if (message.type === "items" && !message.view && !subscription.syncV2 && message.removeIds?.length) {
       // Legacy client does not understand `removeIds`: send an authoritative reset page from Core's updated cache.
       const page = this.hub.cachedPage(key);
       this.sendItems(connection, key, page.items, page.more, page.epoch);
@@ -254,67 +256,75 @@ export class CliAgentStream {
     this.send(connection, message);
   }
 
-  private async subscribeSession(connection: Connection, key: string, known?: string[], syncV2 = false) {
+  private async subscribeSession(connection: Connection, key: string, known?: string[], syncV2 = false, view?: "conversation") {
     connection.subscriptions.get(key)?.off();
     connection.subscriptions.delete(key);
     if (connection.subscriptions.size >= MAX_SUBSCRIPTIONS) { this.sendError(connection, "busy", undefined, key); return; }
-    const subscription: Subscription = { ready: false, syncV2, queue: [], off: () => undefined };
+    const subscription: Subscription = { ready: false, syncV2, view, queue: [], off: () => undefined };
     let guardSig: string | null = null;
+    let guardEpoch: number | undefined;
+    let guardMore = false;
     const isDuplicateReset = (message: ServerMessage): boolean => {
       if (!guardSig || message.type !== "items") return false;
       const sigToMatch = guardSig;
       guardSig = null;
-      if (!message.reset || message.continues || message.items.length > 200) return false;
+      if (!message.reset || message.epoch !== guardEpoch || !!message.more !== guardMore || message.continues || message.removeIds?.length || message.items.length > 200) return false;
       const sig = message.items.map((item) => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`).join("|");
       return sig === sigToMatch;
     };
-    try {
-      // Live items that arrive while the first page is being fetched wait behind it, so they never overwrite it.
-      subscription.off = this.hub.subscribe(key, (message) => {
-        if (subscription.ready) {
-          if (isDuplicateReset(message)) return;
-          this.forwardItems(connection, subscription, key, message);
-        } else {
-          subscription.queue.push(message);
+    const sendPage = (page: { items: CliItem[]; epoch?: number; more?: boolean; view?: "conversation" | "detail" }) => {
+      const pageView = page.view === "conversation" ? page.view : undefined;
+      const snapshot = page.items.length <= 200
+        ? page.items.map(item => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`)
+        : null;
+      guardSig = snapshot ? snapshot.join("|") : null;
+      guardEpoch = page.epoch;
+      guardMore = !!page.more;
+      if (known && snapshot) {
+        const have = new Set(known);
+        const missing = page.items.filter((_, index) => !have.has(snapshot[index]));
+        const frame: ServerMessage = {
+          type: "items", key: key as CliSessionKey, items: missing, view: pageView,
+          epoch: page.epoch, reset: true, more: !!page.more, snapshot,
+        };
+        if (snapshot.every(mark => mark.length <= 512) && Buffer.byteLength(JSON.stringify(frame)) <= MESSAGE_BYTES) {
+          this.send(connection, frame);
+          return;
         }
-      });
+      }
+      this.sendItems(connection, key, page.items, !!page.more, page.epoch, pageView);
+    };
+    const ready = () => {
+      subscription.ready = true;
+      this.send(connection, { type: "requests", key: key as CliSessionKey, requests: this.hub.requests(key) });
+      for (const message of subscription.queue.splice(0)) {
+        if (!isDuplicateReset(message)) this.forwardItems(connection, subscription, key, message);
+      }
+    };
+    try {
+      subscription.off = this.hub.subscribe(key, message => {
+        if (subscription.ready) {
+          if (!isDuplicateReset(message)) this.forwardItems(connection, subscription, key, message);
+        } else if (message.type === "items" && message.view === "conversation" && message.reset) {
+          // A watch snapshot is authoritative. Never hold a finished answer behind
+          // a slower concurrent read, nor let that read replace it afterwards.
+          if (message.continues || message.removeIds?.length) subscription.queue.push(message);
+          else sendPage(message);
+          ready();
+        } else subscription.queue.push(message);
+      }, subscription.view);
     } catch (error) { this.sendError(connection, errorCodeOf(error), undefined, key); return; }
     connection.subscriptions.set(key, subscription);
+    if (subscription.ready) return;
     try {
-      const page = await this.hub.items(connection.sessionId, key);
-      if (connection.subscriptions.get(key) !== subscription) return;
-      if (!subscription.queue.some(message => message.type === "items" && message.reset)) {
-        const snapshot = page.items.length <= 200
-          ? page.items.map((item) => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`)
-          : null;
-        guardSig = snapshot ? snapshot.join("|") : null;
-        if (known && snapshot) {
-          const have = new Set(known);
-          const missing = page.items.filter((_, index) => !have.has(snapshot[index]));
-          const frame = {
-            type: "items" as const,
-            key: key as CliSessionKey,
-            items: missing,
-            ...(page.epoch !== undefined ? { epoch: page.epoch } : {}),
-            reset: true,
-            more: page.more,
-            snapshot,
-          };
-          if (snapshot.every(mark => mark.length <= 512) && Buffer.byteLength(JSON.stringify(frame)) <= MESSAGE_BYTES) {
-            this.send(connection, frame);
-          } else this.sendItems(connection, key, page.items, page.more, page.epoch);
-        } else this.sendItems(connection, key, page.items, page.more, page.epoch);
-      }
+      const page = await this.hub.items(connection.sessionId, key, undefined, { view: subscription.view });
+      if (connection.subscriptions.get(key) !== subscription || subscription.ready) return;
+      if (!subscription.queue.some(message => message.type === "items" && message.reset)) sendPage(page);
     } catch (error) {
-      if (connection.subscriptions.get(key) !== subscription) return;
+      if (connection.subscriptions.get(key) !== subscription || subscription.ready) return;
       this.sendError(connection, error instanceof CliOpError ? error.code : "unknown", undefined, key);
     }
-    subscription.ready = true;
-    this.send(connection, { type: "requests", key: key as CliSessionKey, requests: this.hub.requests(key) });
-    for (const message of subscription.queue.splice(0)) {
-      if (isDuplicateReset(message)) continue;
-      this.forwardItems(connection, subscription, key, message);
-    }
+    ready();
   }
 
   private tick() {

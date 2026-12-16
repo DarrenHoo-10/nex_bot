@@ -10,6 +10,8 @@ struct ContactsView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var query = ""
     @State private var showCreate = false
+    @State private var showCreateHub = false
+    @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
 
@@ -107,6 +109,20 @@ struct ContactsView: View {
             nav.isSplit = split
         }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
+        .sheet(isPresented: $showCreateHub, onDismiss: {
+            if let id = pendingCreatedGroupID {
+                pendingCreatedGroupID = nil
+                groupTarget = NativeGroupTarget(id: id)
+            }
+        }) {
+            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+                workspace.select(id)
+                preferences.selectedAgentID = id
+                if isSplit { nav.path = [] } else { nav.openChat(id) }
+            } onGroupCreated: { id in
+                pendingCreatedGroupID = id
+            }
+        }
         .sheet(isPresented: $showCreate) {
             AgentEditorSheet(workspace: workspace) { id in
                 workspace.select(id)
@@ -146,25 +162,34 @@ struct ContactsView: View {
         case .bot:
             VStack(spacing: 0) {
                 header
-                HStack(spacing: 0) {
+                searchField
+                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+                    .disabled(workspace.state == nil)
+                VStack(spacing: 0) {
                     Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
-                        HStack(spacing: 6) {
+                        HStack {
                             Label("待办", systemImage: "checklist")
+                            Spacer(minLength: 8)
                             if let summary = workspace.state?.todoSummary {
                                 TodoCountBadge(count: summary.total, attention: summary.attention)
                             }
                         }
-                        .frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    Divider().frame(height: 20)
+                    Divider().padding(.horizontal, 12)
                     Button { nav.push(.library) } label: {
                         Label("知识库", systemImage: "books.vertical")
-                            .frame(maxWidth: .infinity, minHeight: 48).contentShape(Rectangle())
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                 }
                 .buttonStyle(.plain).font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
                 .glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
-                .padding(.horizontal, 16).padding(.bottom, 8).disabled(workspace.state == nil)
+                .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+                .disabled(workspace.state == nil)
                 content
             }
         }
@@ -201,11 +226,8 @@ struct ContactsView: View {
 
     private var list: some View {
         let groups = groups
+        let labelInset = WorkspaceDirectory.inset + WorkspaceDirectory.labelInset
         return List {
-            searchField.listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 12, trailing: 16)).plainRow()
-            if workspace.pendingApprovalCount > 0 {
-                approvalBanner.listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 12, trailing: 16)).plainRow()
-            }
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -213,9 +235,11 @@ struct ContactsView: View {
                     Spacer()
                     Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
                 }
+                .frame(minHeight: WorkspaceDirectory.labelHeight)
+                if workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
                 NativeGroupRows(workspace: workspace, query: trimmedQuery) { groupTarget = $0 }.padding(.top, 2)
             }
-            .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 4, trailing: 22)).plainRow()
+            .listRowInsets(EdgeInsets(top: 0, leading: labelInset, bottom: 4, trailing: labelInset)).plainRow()
             if searching {
                 ConversationSearchRows(workspace: workspace, query: trimmedQuery) { match in
                     preferences.selectedAgentID = match.botID
@@ -302,18 +326,16 @@ struct ContactsView: View {
             .padding(.vertical, 3)
             Spacer(minLength: 4)
             if !isAgent {
-                Menu {
-                    Button("创建助手") { showCreate = true }
-                    Button("新建群组") { groupTarget = .create }
-                } label: {
+                Button { showCreateHub = true } label: {
                     Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
                         .frame(width: 36, height: 36).glass(Circle(), strong: true, lift: .card)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("添加联系人")
+                .accessibilityLabel("新建")
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .frame(minHeight: 44)
+        .padding(.horizontal, WorkspaceDirectory.inset).padding(.vertical, WorkspaceDirectory.gap)
     }
 
     private var agentWaitingCount: Int {
@@ -333,7 +355,7 @@ struct ContactsView: View {
             }
         }
         .font(.subheadline)
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
         .background(Theme.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 

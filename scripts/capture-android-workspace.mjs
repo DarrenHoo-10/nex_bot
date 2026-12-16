@@ -60,9 +60,10 @@ try {
   }
   await click(".mobile-menu"); await click(`[data-agent='${fixture.bot}']`); await wait("!!document.querySelector('.composer-add')"); await shot("chat");
   await click(".composer-add"); await shot("composer-menu");
-  await c.evaluate("[...document.querySelectorAll('.composer-command-menu button')].find(b=>b.querySelector('small')?.textContent==='model').click()");
-  await wait("[...document.querySelectorAll('.composer-model-menu button')].some(b=>b.textContent==='fixture-reasoning')"); await shot("model-selector");
-  await c.evaluate("window.dispatchEvent(new Event('nex-android-back'))"); await click(".permission-trigger"); await shot("permissions"); await click(".permission-trigger");
+  await click(".composer-model-trigger");
+  await wait("!!document.querySelector('.composer-toolbar .model-menu [role=option][title=fixture-reasoning]')"); await shot("model-selector");
+  await click(".composer-add"); await c.evaluate("[...document.querySelectorAll('.composer-command-menu button')].find(b=>b.querySelector('span')?.textContent==='权限').click()"); await shot("permissions");
+  await c.evaluate("document.querySelector('.permission-popover').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))");
   await click(".contact-heading.clickable"); await shot("assistant-work"); await button("设置", ".inspector-tabs"); await shot("assistant-settings");
   console.log("14 Android shared-renderer mobile references captured");
 } finally {

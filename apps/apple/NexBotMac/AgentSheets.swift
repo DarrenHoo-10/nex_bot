@@ -56,7 +56,7 @@ struct AgentEditorSheet: View {
                 if let bot = editing {
                     try await workspace.updateIdentity(botID: bot.id, name: name.trimmingCharacters(in: .whitespacesAndNewlines), instructions: instructions)
                 } else {
-                    let id = try await workspace.createAgent(name: name.trimmingCharacters(in: .whitespacesAndNewlines), instructions: instructions, appearance: appearance?.request)
+                    let id = try await workspace.createAgent(name: name.trimmingCharacters(in: .whitespacesAndNewlines), instructions: instructions, appearance: appearance)
                     ui.page = .conversation
                     workspace.select(id)
                 }

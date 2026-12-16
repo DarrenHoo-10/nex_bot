@@ -5,6 +5,7 @@ import { DictationRecording } from "./recording";
 const cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -133,6 +134,77 @@ it("releases a late microphone grant without opening a socket after cancellation
   expect(f.sockets).toHaveLength(0);
 });
 
+it("does not request audio after a timed-out Android permission check replies", async () => {
+  vi.useFakeTimers();
+  const permission = gate(), f = fixture();
+  Object.assign((window as unknown as { nex: object }).nex, { ensureMicrophone: async () => { await permission.promise; return "granted"; } });
+  const active = f.hold();
+  const started = active.recording.start();
+  await vi.advanceTimersByTimeAsync(8_000);
+  expect(active.done).toHaveBeenCalledExactlyOnceWith("", "麦克风启动超时，请重新按住说话");
+  permission.resolve();
+  await started;
+  expect(f.sockets).toHaveLength(0);
+  expect(f.stopTrack).not.toHaveBeenCalled();
+});
+
+it("stops a late device grant after a startup timeout and lets the next hold acquire the mic", async () => {
+  vi.useFakeTimers();
+  const device = gate(), f = fixture(device.promise);
+  const ensure = vi.fn().mockResolvedValue("granted");
+  Object.assign((window as unknown as { nex: object }).nex, { ensureMicrophone: ensure });
+  const first = f.hold();
+  const start = first.recording.start();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(first.recording.awaitingPermission).toBe(false);
+  await vi.advanceTimersByTimeAsync(8_000);
+  expect(first.done).toHaveBeenCalledExactlyOnceWith("", "麦克风启动超时，请重新按住说话");
+  expect(f.contexts[0].state).toBe("closed");
+  device.resolve();
+  await start;
+  expect(f.stopTrack).toHaveBeenCalledOnce();
+  expect(f.sockets).toHaveLength(0);
+  const next = f.hold();
+  await next.recording.start();
+  expect(next.listening).toHaveBeenCalledOnce();
+});
+
+it("disarms the startup timeout on the first audio frame even in silence", async () => {
+  vi.useFakeTimers();
+  const f = fixture(), active = f.hold();
+  await active.recording.start();
+  f.sockets[0].open();
+  f.sockets[0].emit({ type: "ready" });
+  f.nodes[0].emit(new Int16Array(320).buffer);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(active.done).not.toHaveBeenCalled();
+  expect(f.stopTrack).not.toHaveBeenCalled();
+});
+
+it("releases a stalled audio processor even when the speech socket is ready", async () => {
+  vi.useFakeTimers();
+  const f = fixture(), active = f.hold();
+  await active.recording.start();
+  f.sockets[0].open();
+  f.sockets[0].emit({ type: "ready" });
+  await vi.advanceTimersByTimeAsync(8_000);
+  expect(active.done).toHaveBeenCalledExactlyOnceWith("", "麦克风未返回音频，请重试");
+  expect(f.stopTrack).toHaveBeenCalledOnce();
+  expect(f.sockets[0].readyState).toBe(3);
+});
+
+it("reports release before the mic opens and never starts listening after release", async () => {
+  const device = gate(), f = fixture(device.promise), active = f.hold();
+  const started = active.recording.start();
+  active.recording.stop();
+  expect(active.done).toHaveBeenCalledExactlyOnceWith("", "麦克风尚未就绪，请重新按住说话");
+  device.resolve();
+  await started;
+  expect(active.listening).not.toHaveBeenCalled();
+  expect(f.stopTrack).toHaveBeenCalledOnce();
+  expect(f.sockets).toHaveLength(0);
+});
+
 it("requests Android native microphone permission before getUserMedia and surfaces settings redirect", async () => {
   const ensureMicrophone = vi.fn<() => Promise<string>>().mockResolvedValueOnce("settings").mockResolvedValueOnce("granted");
   const getUserMedia = vi.fn(async () => {
@@ -156,11 +228,11 @@ it("requests Android native microphone permission before getUserMedia and surfac
   expect(allowed.listening).toHaveBeenCalledOnce();
 });
 
-it("falls back to error.name when microphone startup rejects with an empty DOMException message", async () => {
+it("explains device errors without treating them as missing permission", async () => {
   const f = fixture();
   (navigator as unknown as { mediaDevices: { getUserMedia: () => Promise<never> } }).mediaDevices.getUserMedia =
     async () => { throw new DOMException("", "NotReadableError"); };
   const active = f.hold();
   await active.recording.start();
-  expect(active.done).toHaveBeenCalledWith("", "NotReadableError");
+  expect(active.done).toHaveBeenCalledWith("", "无法启动麦克风，请检查是否被其他应用占用");
 });

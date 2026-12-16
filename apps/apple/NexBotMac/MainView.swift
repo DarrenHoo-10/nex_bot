@@ -13,7 +13,8 @@ struct MainView: View {
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
     @State private var selectedTodo: String?
-    @State private var windowWidth: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let inspectorWidth: CGFloat = 296
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
@@ -32,11 +33,13 @@ struct MainView: View {
         max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
     }
 
-    @ViewBuilder private var contactRail: some View {
+    @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
         if ui.page != .library && ui.page != .me {
+            let expandedWidth = min(ui.railWidth, widthLimit)
             ZStack(alignment: .trailing) {
                 ContactsList(workspace: workspace, agents: agents)
-                    .frame(width: ui.railOpen ? (ui.agentsVisible ? ui.agentRailWidth : 252) : 74)
+                    .frame(width: ui.railOpen ? expandedWidth : 74)
+                    .padding(.top, topInset)
                     .background {
                         if ui.agentsVisible {
                             Theme.nexAgentNav
@@ -52,7 +55,7 @@ struct MainView: View {
                             .fill(ui.agentsVisible ? Theme.nexAgentBorder : Theme.border)
                             .frame(width: 1)
                     }
-                if ui.railOpen && ui.agentsVisible {
+                if ui.railOpen {
                     Color.clear
                         .frame(width: 8)
                         .contentShape(Rectangle())
@@ -66,17 +69,19 @@ struct MainView: View {
                             }
                         }
                         .onDisappear {
+                            dragStartRailWidth = nil
                             if resizeCursorPushed {
                                 NSCursor.pop()
                                 resizeCursorPushed = false
                             }
                         }
                         .gesture(
-                            DragGesture(minimumDistance: 2)
+                            DragGesture(minimumDistance: 2, coordinateSpace: .global)
                                 .onChanged { value in
-                                    let base = dragStartRailWidth ?? ui.agentRailWidth
+                                    let base = dragStartRailWidth ?? expandedWidth
                                     if dragStartRailWidth == nil { dragStartRailWidth = base }
-                                    ui.agentRailWidth = min(520, max(220, base + value.translation.width))
+                                    let width = min(widthLimit, max(UIState.railWidths.lowerBound, base + value.translation.width))
+                                    if width != expandedWidth { ui.railWidth = width }
                                 }
                                 .onEnded { _ in
                                     dragStartRailWidth = nil
@@ -88,8 +93,7 @@ struct MainView: View {
         }
     }
 
-    var body: some View {
-        let _ = nexAgentSkinRaw
+    private func columns(windowWidth: CGFloat, topInset: CGFloat) -> some View {
         let reader = AgentUI.shared.reader
         let reading = reader != nil && reader?.botID == workspace.selectedBotID && ui.page == .conversation && workspace.state != nil
         let pastedPreview = AgentUI.shared.pastedTextPreview
@@ -99,7 +103,15 @@ struct MainView: View {
             return AgentUI.shared.pastedTextCards[pastedPreview.botID]?.first { $0.id == pastedPreview.cardID }
         }()
         let hasRightDrawer = reading || previewingCard != nil
-        HStack(spacing: 0) {
+        let navRailWidth: CGFloat = ui.navRailOpen ? 64 : 0
+        let contentWidth = max(320, windowWidth - navRailWidth)
+        let readerWidth = min(560, max(248, contentWidth * 0.32))
+        let allowsInspector = !hasRightDrawer || contentWidth >= 1380
+        // Reserve space for the inspector even in NexAgent so switching modes keeps the divider fixed.
+        let reserved = ui.inspectorVisible ? inspectorWidth : 0
+        let required = hasRightDrawer ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
+        let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, contentWidth - required))
+        return HStack(spacing: 0) {
             if ui.navRailOpen {
                 WorkspaceNavRail(
                     active: ui.rootTab,
@@ -110,18 +122,17 @@ struct MainView: View {
                     onCollapse: { ui.navRailOpen = false },
                     onSelect: { ui.selectTab($0) }
                 )
+                .padding(.top, topInset)
             }
-            contactRail
+            contactRail(widthLimit: widthLimit, topInset: topInset)
             VStack(spacing: 0) {
-                UpdateBanner()
-                NoticeBanner(workspace: workspace)
                 Group {
                     switch ui.page {
                     case .todos:
                         TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.page = .conversation; workspace.select(id) }
                     case .library:
                         MemoryLibraryView(workspace: workspace) { ui.page = .conversation }
-                            .padding(.top, 28).background(Theme.card)
+                            .background(Theme.card)
                     case .agents:
                         AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
                     case .me:
@@ -129,23 +140,27 @@ struct MainView: View {
                     case .conversation:
                         if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                             if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                            else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !hasRightDrawer || windowWidth >= 1380).id(id) }
+                            else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
                         } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
                         else { EmptyChat(noAgents: false) }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                UpdateBanner()
+                NoticeBanner(workspace: workspace)
             }
-            .frame(minWidth: hasRightDrawer ? 200 : 340, maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.top, topInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 if ui.agentsVisible {
                     Theme.nexAgentCanvas.ignoresSafeArea()
                 }
             }
             if reading, let reader {
-                ChatFileReader(workspace: workspace, botID: reader.botID, path: reader.path) { AgentUI.shared.reader = nil }
-                    .id(reader.path)
-                    .frame(width: min(560, max(248, windowWidth * 0.32)))
-                    .padding(.top, 28)
+                ChatFileReader(workspace: workspace, botID: reader.botID, target: reader.target) { AgentUI.shared.reader = nil }
+                    .id(reader.target)
+                    .frame(width: readerWidth)
+                    .padding(.top, topInset)
                     .overlay(alignment: .leading) { Divider() }
             } else if let previewingCard, let botID = pastedPreview?.botID {
                 PastedTextPreviewPane(
@@ -161,13 +176,14 @@ struct MainView: View {
                     onClose: { AgentUI.shared.pastedTextPreview = nil }
                 )
                 .id(previewingCard.id)
-                .frame(width: min(520, max(280, windowWidth * 0.32)))
-                .padding(.top, 28)
+                .frame(width: readerWidth)
+                .padding(.top, topInset)
                 .overlay(alignment: .leading) { Divider() }
             }
-            if panelOpen, !hasRightDrawer || windowWidth >= 1380, let id = workspace.selectedBotID {
+            if panelOpen, allowsInspector, let id = workspace.selectedBotID {
                 InspectorView(workspace: workspace, botID: id)
-                    .frame(width: 296)
+                    .frame(width: inspectorWidth)
+                    .padding(.top, topInset)
                     .background {
                         ZStack {
                             Rectangle().fill(.ultraThinMaterial)
@@ -177,8 +193,17 @@ struct MainView: View {
                     .overlay(alignment: .leading) {
                         Rectangle().fill(Theme.border).frame(width: 1)
                     }
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .transition(.opacity)
             }
+        }
+    }
+
+    var body: some View {
+        let _ = nexAgentSkinRaw
+        let motion: Animation? = reduceMotion ? nil : .easeOut(duration: 0.15)
+        GeometryReader { proxy in
+            // A hidden title bar can still report a safe area. Only add the missing clearance.
+            columns(windowWidth: proxy.size.width, topInset: max(0, 36 - proxy.safeAreaInsets.top))
         }
         .background { WorkspaceSurface(kind: ui.agentsVisible ? .nexAgent : .stage) }
         .overlay(alignment: .leading) {
@@ -191,10 +216,9 @@ struct MainView: View {
                 )
             }
         }
-        .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.28), value: ui.navRailOpen)
-        .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: ui.railOpen)
-        .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: panelOpen)
-        .ignoresSafeArea(.container, edges: .top)
+        .animation(motion, value: ui.navRailOpen)
+        .animation(motion, value: ui.railOpen)
+        .animation(motion, value: ui.inspectorVisible)
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
             selectedTodo = id
             ui.page = .todos
@@ -237,7 +261,6 @@ struct MainView: View {
             }
             AppUpdater.shared.start { workspace.client }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
         .onDisappear {
             if model.workspace !== workspace {
                 agents.stop()

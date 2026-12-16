@@ -1,7 +1,9 @@
 import { canonical, hash, optionalText, text, type CoreStore, type Row } from "./store.ts";
+import { MEMORY_DOC_MAX_CHARS } from "./wiki-kb.ts";
 import { projectQuery } from "./hindsight-bridge.ts";
 import { checkSkillVersion } from "./skills.ts";
 import { computerOperations } from "./computer.ts";
+import { validatePhone } from "./phone.ts";
 import { dangerousEffect } from "./risk.ts";
 import { connectorAccess, type ConnectorTool } from "./connectors.ts";
 import { groupActions } from "../../shared/personal-groups.ts";
@@ -47,7 +49,7 @@ export function ownerMayCall(_action: string, _args: Record<string, unknown>) {
 export function evaluateTool(store: CoreStore, botId: string, args: Record<string, unknown>) {
   const action = text(args.action, 40);
   const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
-  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command")) throw new Error("该 Agent 无权调用此能力");
+  if (!policy || !(policyTools(policy).includes(action) || jobActions.includes(action) || action === "memory.core.update" || action === "memory.topic" || action === "device.linux_command" || action === "device.phone")) throw new Error("该 Agent 无权调用此能力");
   let local: Row | undefined;
   let connectorTool: ConnectorTool | undefined;
   let resourceVersion = 0;
@@ -58,7 +60,11 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     resourceVersion = Number(local.policy_version);
     const scope = JSON.parse(String(local.scope_json));
     if (action === "device.info" && !scope.info) throw new Error("此设备 Node 版本尚不支持系统信息，请更新客户端");
-    if (action === "device.computer") {
+    if (scope.phone && action !== "device.phone" && action !== "device.info") throw new Error("手机不支持电脑操作");
+    if (action === "device.phone") {
+      if (scope.phone !== true) throw new Error("请在 Android 客户端的设置 → 设备中授权手机控制");
+      validatePhone(args);
+    } else if (action === "device.computer") {
       if (!scope.computer) throw new Error("目标设备未提供可用的 computer use 执行器，请检查客户端运行状态");
       const operation = text(args.operation, 80);
       if (!computerOperations.includes(operation)) throw new Error("不支持的 computer use 操作");
@@ -95,7 +101,7 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     }
     if (action === "routine.save" && args.routineId !== undefined && !store.get("SELECT id FROM agent_routines WHERE id=? AND deleted_at IS NULL", text(args.routineId, 100))) throw new Error("例行任务不存在");
   } else if (action === "memory.write") {
-    text(args.title, 200); text(args.content, 20_000);
+    text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
     if (args.scope !== undefined && args.scope !== "bot" && args.scope !== "workspace" && args.scope !== "context") throw new Error("记忆范围无效");
     if(args.scope==='context')text(args.content,6000);
   } else if (action === "memory.topic") {

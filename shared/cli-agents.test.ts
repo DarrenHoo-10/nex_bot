@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   cliPermissionLabel,
+  cliRegenerationTarget,
   cliPermissionModes,
   isInterruptRecord,
   CLI_ATTACH_MAX_BYTES,
@@ -52,6 +53,7 @@ import {
   parseServerMessage,
   summarizeUserMessage,
   SUMMARY_MAX,
+  TURN_PREVIEW_MAX,
   TERM_DEFAULT,
   TERM_LIMITS,
   TOOL_OUTPUT_MAX,
@@ -279,7 +281,7 @@ describe("constants and tables", () => {
       archive: 20_000,
       delete: 20_000,
     });
-    expect([...CLI_OP_MUTATING].sort()).toEqual(["answer", "archive", "continue", "delete", "interrupt", "send", "start", "steer"]);
+    expect([...CLI_OP_MUTATING].sort()).toEqual(["answer", "archive", "compact", "continue", "delete", "interrupt", "send", "start", "steer"]);
   });
 });
 
@@ -367,6 +369,9 @@ describe("parseCliSessionWire", () => {
 describe("parseCliSessionView", () => {
   it("accepts a view whose key matches", () => {
     expect(parseCliSessionView(view())).toEqual(view());
+    const commands = [{ name: "compact", description: "压缩上下文" }];
+    expect(parseCliSessionView(view({ commands }))?.commands).toEqual(commands);
+    expect(parseCliSessionView(view({ commands: [{ name: "bad\nname", description: "" }] }))).toBeNull();
   });
   it("rejects a mismatched or missing key, bad device id and bad flags", () => {
     expect(parseCliSessionView(view({ key: `dev-2:claude:${UUID}` }))).toBeNull();
@@ -375,6 +380,27 @@ describe("parseCliSessionView", () => {
     expect(parseCliSessionView(view({ hidden: 0 }))).toBeNull();
     expect(parseCliSessionView(view({ online: "true" }))).toBeNull();
     expect(parseCliSessionView(wire())).toBeNull();
+  });
+});
+
+describe("conversation transport", () => {
+  it("keeps the projection and its turn identity across both hops", () => {
+    const ref = `claude:${UUID}`, key = `dev1:${ref}`;
+    const turnInfo = { state: "running", startedAt: 2, hasDetails: true, revision: "r2", preview: "checking", activity: "正在读取文件", pages: ["a.html"] };
+    const items = [{ id: "u", ts: 2, kind: "user", text: "hello", turnId: "q", turnInfo }];
+    const view = "conversation";
+    expect(parseCliOpArgs("watch", { ref, view: "both" })).toEqual({ ref, view: "both" });
+    expect(parseCliOpArgs("read", { ref, view: "detail", turnId: "q", before: "call" })).toEqual({ ref, view: "detail", turnId: "q", before: "call" });
+    expect(parseCliOpArgs("read", { ref, view: "detail" })).toBeNull();
+    expect(parseCliOpArgs("read", { ref, activity: true })).toEqual({ ref, activity: true });
+    expect(parseCliOpArgs("read", { ref, activity: true, view })).toBeNull();
+    const activity = { todos: [{ title: "check", state: "待处理" }], agents: [], jobs: [] };
+    expect(parseCliOpResult("read", { items: [], more: false, activity })).toMatchObject({ activity });
+    expect(parseCliOpResult("read", { view, items, more: false })).toEqual({ view, items, more: false });
+    expect(parseDeviceCliMessage({ type: "cli.items", ref, view, items })).toMatchObject({ view, items });
+    expect(parseServerMessage({ type: "items", key, view, items })).toMatchObject({ view, items });
+    expect(parseCliItem({ ...items[0], turnInfo: { ...turnInfo, preview: "x".repeat(TURN_PREVIEW_MAX) } })).not.toBeNull();
+    expect(parseCliItem({ ...items[0], turnInfo: { ...turnInfo, preview: "x".repeat(TURN_PREVIEW_MAX + 1) } })).toBeNull();
   });
 });
 
@@ -483,11 +509,39 @@ describe("parseCliAgentsCapability", () => {
 });
 
 describe("parseCliOpArgs", () => {
+  it("keeps commands optional and validates command metadata like skills", () => {
+    const row = { name: "plugin:review", description: "Review changes" };
+    expect(parseCliOpResult("skills", { skills: [row] })).toEqual({ skills: [row] });
+    expect(parseCliOpResult("skills", { skills: [], commands: [{ ...row, body: "private" }] })).toEqual({ skills: [], commands: [row] });
+    for (const name of ["/review", "bad\nname", "cmd arg", "x".repeat(129)]) {
+      expect(parseCliOpResult("skills", { skills: [], commands: [{ ...row, name }] })).toBeNull();
+    }
+  });
+
+  it("allows a single compact command, with bounded instructions only on Claude", () => {
+    const args = { ref: `claude:${UUID}`, requestedAt: 12345, instructions: "保留设计决定" };
+    expect(parseCliOpArgs("compact", args)).toEqual(args);
+    for (const instructions of ["a\n/exit", "a\r/exit", "\x1b", "a".repeat(4097)]) {
+      expect(parseCliOpArgs("compact", { ...args, instructions })).toBeNull();
+    }
+    expect(parseCliOpArgs("compact", { ...args, ref: `codex:${UUID}` })).toBeNull();
+    expect(parseCliOpArgs("compact", { ref: `agy:${UUID}`, requestedAt: 1 })).toBeNull();
+    const op = { type: "cli.op", op: "compact", opId: "op-compact", args, deadlineMs: CLI_OP_TIMEOUT_MS.compact };
+    expect(parseCoreCliMessage(op)).toEqual(op);
+    expect(parseCoreCliMessage({ ...op, deadlineMs: op.deadlineMs + 1 })).toBeNull();
+    expect(parseCliOpResult("compact", {})).toBeNull();
+    expect(parseCliOpResult("compact", { skipped: false })).toEqual({ skipped: false });
+  });
+
   it("accepts valid args for every op", () => {
     const ref = `claude:${UUID}`;
     expect(parseCliOpArgs("read", { ref })).toEqual({ ref });
     expect(parseCliOpArgs("read", { ref, before: "a1:2", limit: 40 })).toEqual({ ref, before: "a1:2", limit: 40 });
     expect(parseCliOpArgs("watch", { ref })).toEqual({ ref });
+    expect(parseCliOpArgs("watch", { ref, epochFloor: 2 })).toEqual({ ref, epochFloor: 2 });
+    expect(parseCliOpArgs("read", { ref, epochFloor: 2, before: "a1:2" })).toEqual({ ref, epochFloor: 2, before: "a1:2" });
+    expect(parseCliOpArgs("watch", { ref, epochFloor: 0 })).toBeNull();
+    expect(parseCliOpArgs("read", { ref, epochFloor: 1.5 })).toBeNull();
     expect(parseCliOpArgs("unwatch", { ref, junk: 1 })).toEqual({ ref });
     expect(parseCliOpArgs("start", { engine: "codex", cwd: "D:\\work" })).toEqual({ engine: "codex", cwd: "D:\\work" });
     expect(parseCliOpArgs("start", { engine: "claude", cwd: "/home/me", cols: 100, rows: 30 })).toEqual({
@@ -701,6 +755,7 @@ describe("parseCoreCliMessage", () => {
       start: { engine: "claude", cwd: "D:\\work", cols: 120, rows: 36 },
       continue: { ref },
       send: { ref, text: "go" },
+      compact: { ref, requestedAt: 12345 },
       steer: { ref, text: "补充一句，别改方向" },
       interrupt: { ref },
       answer: { id: "req-1", decision: "allow", answers: { "Which one?": "A" }, message: "ok" },
@@ -1179,5 +1234,23 @@ describe("parseSentAnnotations", () => {
       annotations: [{ quote: "第一行\n第二行", body: "改成简洁文案" }],
     });
     expect(summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar")).toBe("请按注释修改 · 1 条注释");
+  });
+});
+
+describe("regeneration target", () => {
+  const prompt = { kind: "user", id: "u", text: "问题", turnId: "t", ts: 1,
+    turnInfo: { state: "running", startedAt: 1, revision: "v1", hasDetails: true } } as const;
+  const reply = { kind: "assistant", id: "a", turnId: "t", ts: 2, text: "部分回复" } as const;
+  it("allows partial output, but never an idle session, a final answer or a superseded prompt", () => {
+    expect(cliRegenerationTarget([prompt, reply], true)).toBe(prompt);
+    expect(cliRegenerationTarget([prompt], false)).toBeUndefined();
+    expect(cliRegenerationTarget([prompt, { ...reply, replyPhase: "final" }], true)).toBeUndefined();
+    expect(cliRegenerationTarget([prompt, { ...reply, turnId: "next" }], true)).toBeUndefined();
+    expect(cliRegenerationTarget([prompt, { ...prompt, id: "new" }], true)?.id).toBe("new");
+    expect(cliRegenerationTarget([prompt, { ...prompt, id: "queued", queued: true }], true)).toBe(prompt);
+    expect(cliRegenerationTarget([prompt, { ...prompt, id: "stop", text: "[Request interrupted by user]" }], true)).toBeUndefined();
+  });
+  it.each(["ended", "aborted", "failed"] as const)("honors %s before the session status catches up", state => {
+    expect(cliRegenerationTarget([{ ...prompt, turnInfo: { ...prompt.turnInfo, state } }, reply], true)).toBeUndefined();
   });
 });

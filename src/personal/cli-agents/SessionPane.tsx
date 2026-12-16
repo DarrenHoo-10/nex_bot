@@ -3,16 +3,16 @@
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, List, MessageSquare, Network, RotateCcw, Share2, X } from "lucide-react";
+import { ArrowLeft, List, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, X } from "lucide-react";
 import { ConversationActionButton } from "../components/ConversationActionButton";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, modelFailureReason, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
-import { ModelFailureDialog } from "./ModelFailureDialog";
-import { CliApiError, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry } from "./api";
+import { canCompactSession, cliPermissionLabel, cliPermissionModes, cliQuestionToSteer, summarizeUserMessage, type CliDeviceView, type CliItem, type CliAnswerDecision, type CliLaunchOptions, type CliPermissionMode, type CliSessionKey, type CliSessionTelemetry, type CliSessionView } from "../../../shared/cli-agents";
+import { isLaunchKey } from "./launch-key";
+import { CliApiError, cliErrorText, compactSession, continueSession, editQueued, interruptSession, resumeQueue, sendMessage, steerQueued, stopSession, withdrawQueued, type CliQueue, type CliQueueEntry } from "./api";
 import { useReview } from "./WorkbenchReview";
 import { useNotes } from "./use-notes";
 import {getApplied,getLaunch,getPermission,saveApplied,saveLaunch,savePermission,transferGoal,type AttachmentPreview,type PermissionChoice} from "./composer-additions";
-import { Composer, type LaunchChoice } from "./Composer";
+import { Composer, deliveryNote, type LaunchChoice } from "./Composer";
 import { composeTelemetry, useSessionTurnMetrics, type WorkspaceTelemetryState } from "./composer-telemetry";
 import type { LaunchEcho } from "./use-launches";
 import { cardState, shownCards, type RequestRecord } from "./requests";
@@ -20,7 +20,7 @@ import { RequestCard } from "./RequestCard";
 import { AGENT_LABEL, askedSession, composerMode, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
-import { hasNewAgentItem, settlePending, type GuideMessage, type PendingSend } from "./transcript";
+import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type GuideMessage, type PendingSend } from "./transcript";
 import { TranscriptView } from "./TranscriptView";
 import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
 import { TeamPanel } from "./TeamPanel";
@@ -48,9 +48,12 @@ export interface SessionPaneProps {
   onBranchReply?(itemId: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   onTerminalOpen?():void;
+  onSideRestore?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
   sideCount?:number;
   compact?:boolean;
+  onOpenFloat?(): void;
+  onFloatSent?(): void;
   /** the display name Core keeps for the session (renames, "（fork）"), over the CLI's own title */
   title?:string;
   /** what the session's computer supports */
@@ -83,9 +86,12 @@ export interface SessionPaneProps {
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
+const queuePauseReasons: Record<string, string> = {
+  stopped: "（已停止）", uncertain: "（结果待确认）", failed: "（有失败条目）", device_offline: "（电脑离线）",
+};
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -117,6 +123,12 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   },[teamOpen]);
   // Core keeps the notes; the isolated review fixture keeps them in the tab
   const {notes,update:updateNotes,error:noteError,dismissError:dismissNoteError}=useNotes(session.key,!review);
+  const composerInput = useRef<HTMLTextAreaElement>(null);
+  // Only a local annotation action should move focus. Loading saved notes must not.
+  const changeTranscriptNotes = useCallback((next: typeof notes) => {
+    updateNotes(next);
+    composerInput.current?.focus({ preventScroll: true });
+  }, [updateNotes]);
   const [branching, setBranching] = useState(false);
   const [branchError, setBranchError] = useState("");
   useEffect(() => { setBranching(false); setBranchError(""); }, [session.key]);
@@ -157,11 +169,13 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     () => (effectiveTelemetry === session.telemetry ? session : { ...session, telemetry: effectiveTelemetry }),
     [session, effectiveTelemetry],
   );
+  // The request-card clock can stay fixed for hours. Quota samples refresh independently.
   const telemetry = useMemo(
-    () => (compact ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, telemetrySession, now)),
-    [compact, workspaceTelemetry, turnMetrics, telemetrySession, now],
+    () => (compact && !workspaceTelemetry ? undefined : composeTelemetry(workspaceTelemetry, turnMetrics, telemetrySession)),
+    [compact, workspaceTelemetry, turnMetrics, telemetrySession],
   );
-  const [uploadPreview, setUploadPreview] = useState<AttachmentPreview | null>(null);
+  const [uploadPreview, setUploadPreview] = useState<(AttachmentPreview & { id: string }) | null>(null);
+  const uploadId = useRef<string | undefined>(undefined);
   // handled cards show their outcome for a moment, then leave the space above the box;
   // pending requests are presented strictly one at a time in FIFO order
   const cards = shownCards(requests, now);
@@ -196,16 +210,34 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   useEffect(() => {
     if (replacementKey.current === session.key) replacementKey.current = null;
   }, [session.key]);
-  const { queue, refreshQueue } = useCliQueue(stream, session.key, false);
-  const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; createdAt: number }>>([]);
+  const { queue, refreshQueue, syncQueue } = useCliQueue(stream, session.key, false);
+  const canCompact = !review && !isLaunchKey(session.key) && canCompactSession(session, features);
+  const compactEntry = queue?.entries.find(entry => entry.command === "compact" &&
+    (entry.status === "pending" || entry.status === "claimed" || entry.status === "failed" || entry.status === "uncertain"));
+  const compactLock = useRef(false);
+  const [compactBusy, setCompactBusy] = useState(false);
+  const compactOutstanding = compactBusy || !!compactEntry;
+  const compactClaimed = compactEntry?.status === "claimed";
+  const compactPaused = (compactEntry?.status === "failed" || compactEntry?.status === "uncertain") && queue?.pauseReason === compactEntry.status;
+  const [optimisticQueue, setOptimisticQueue] = useState<Array<{ tempId: string; messageId?: string; text: string; createdAt: number; previousIds: ReadonlySet<string> }>>([]);
   const effectiveQueue = useMemo<CliQueue | null>(() => {
     if (!optimisticQueue.length) return queue;
     const realEntries = queue?.entries ?? [];
-    const realIds = new Set(realEntries.map((entry) => entry.id));
+    const realIds = new Set(realEntries.flatMap(entry => [entry.id, entry.clientMessageId]));
+    // Older Core snapshots have only the outbox ID, which arrives separately in the HTTP receipt.
+    const legacy = realEntries.filter(entry => !entry.clientMessageId && !optimisticQueue.some(local => local.messageId === entry.id));
     const pendingExtras: CliQueueEntry[] = optimisticQueue
-      .filter((entry) => !entry.messageId || !realIds.has(entry.messageId))
+      .filter(local => {
+        if (realIds.has(local.tempId) || (local.messageId && realIds.has(local.messageId))) return false;
+        const index = !local.messageId ? legacy.findIndex(entry => !local.previousIds.has(entry.id) && entry.text === local.text) : -1;
+        if (index < 0) return true;
+        legacy.splice(index, 1);
+        return false;
+      })
       .map((entry, idx) => ({
         id: entry.messageId ?? entry.tempId,
+        clientMessageId: entry.tempId,
+        delivery: "queue",
         seq: (realEntries.at(-1)?.seq ?? 0) + idx + 1,
         text: entry.text,
         status: "pending",
@@ -220,80 +252,78 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   }, [queue, optimisticQueue, session.key]);
   useEffect(() => {
     if (!optimisticQueue.length || !queue?.entries.length) return;
-    const realIds = new Set(queue.entries.map((entry) => entry.id));
+    const realIds = new Set(queue.entries.flatMap(entry => [entry.id, entry.clientMessageId]));
     setOptimisticQueue((current) => {
-      const next = current.filter((entry) => !entry.messageId || !realIds.has(entry.messageId));
+      const next = current.filter(entry => !realIds.has(entry.tempId) && !(entry.messageId && realIds.has(entry.messageId)));
       return next.length === current.length ? current : next;
     });
   }, [queue, optimisticQueue.length]);
   const [guides, setGuides] = useState<GuideMessage[]>([]);
-  async function guideEntry(id: string) {
+  const receiveItems = useCallback((next: CliItem[]) => {
+    setItems(next);
+    setGuides(current => trackGuideStream(current, next));
+  }, []);
+  const [queueError, setQueueError] = useState("");
+  async function changeCompact(action: "request" | "retry" | "withdraw", instructions?: string) {
+    if (compactLock.current || (action !== "withdraw" && !canCompact)) return false;
+    if (action === "request" ? compactEntry : !compactEntry || compactClaimed) return false;
+    compactLock.current = true;
+    setCompactBusy(true);
+    setQueueError("");
+    try {
+      if (action === "withdraw" && compactEntry) {
+        await withdrawQueued(compactEntry.id, compactEntry.version);
+        await refreshQueue();
+      } else {
+        const options = action === "retry" && compactEntry
+          ? { retryEntryId: compactEntry.id, expectedVersion: compactEntry.version } : { instructions };
+        await syncQueue(() => compactSession(session.key, options));
+      }
+      return true;
+    } catch (cause) {
+      setQueueError(cliErrorText(cause));
+      await refreshQueue();
+      return false;
+    } finally {
+      compactLock.current = false;
+      setCompactBusy(false);
+    }
+  }
+  async function guideEntry(id: string, version: number) {
+    setQueueError("");
     const entry = queue?.entries.find(row => row.id === id);
     if (!entry) return;
-    const tail = items.filter(item => item.kind === "assistant").at(-1);
-    const guide = { id, text: entry.text, at: Date.now(), after: items.at(-1)?.id, known: new Set(items.map(item => item.id)),
-      ...(tail?.kind === "assistant" ? { tail } : {}) };
+    const at = Date.now();
+    const guide = { id, text: entry.text, at, known: new Set(items.map(item => item.id)),
+      tail: guideTail(items, id, at, guides) };
     setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
     try {
-      const result = await steerQueued(id, entry.version, waitingSteer);
+      const result = await steerQueued(id, version, waitingSteer);
       // not taken into the turn (the session was waiting on the user): it stays the next message in the queue, which
       // sends it as soon as the session takes input, so this is no error
-      if (result.entry.status === "pending" && (waitingSteer.questionId || waitingSteer.interruptWaiting)) { setGuides(list => list.filter(row => row.id !== id)); return; }
-      if (result.entry.status === "uncertain") setGuides(list => list.map(row => row.id === id ? { ...row, uncertain: true } : row));
+      if (result.entry.status === "pending" || result.entry.status === "failed") {
+        setGuides(list => list.filter(row => row.id !== id));
+        await refreshQueue();
+        return;
+      }
+      setGuides(list => list.map(row => row.id === id ? { ...row, uncertain: result.entry.status === "uncertain",
+        accepted: result.entry.status === "sent" || result.entry.status === "confirmed" } : row));
     } catch (error) {
       const uncertain = error instanceof CliApiError && (!error.status || error.code === "unknown" || error.status >= 500);
       setGuides(previous => uncertain ? previous.map(row => row.id === id ? { ...row, uncertain: true } : row) : previous.filter(row => row.id !== id));
-      throw error;
+      setQueueError(cliErrorText(error));
     }
   }
-  const [revision, setRevision] = useState<{ messageId: string; text: string } | null>(null);
-  // A message being edited leaves the conversation; its resend takes its place.
-  const [hidden, setHidden] = useState<ReadonlySet<string>>(() => readHidden(session.key));
-  const hide = useCallback((id: string, on: boolean) => setHidden((current) => {
-    const next = new Set(current);
-    if (on) next.add(id); else next.delete(id);
-    saveHidden(session.key, next);
-    return next;
-  }), [session.key]);
-  const edit = useCallback((messageId: string, text: string) => {
-    if (revision && revision.messageId !== messageId) hide(revision.messageId, false);
-    hide(messageId, true);
-    setRevision({ messageId, text });
-    if (!review && (session.state === "running" || session.state === "waiting")) {
-      void interruptSession(replacementKey.current ?? session.key).catch(() => { /* best-effort immediate stop */ });
-    }
-  }, [hide, review, revision, session.key, session.state]);
-  const cancelEdit = useCallback(() => { if (revision) hide(revision.messageId, false); setRevision(null); }, [hide, revision]);
+  const dismissMessage = useRef<(() => boolean) | null>(null);
   useEffect(() => {
     if (!back) return;
     back.current = () => {
       if (teamOpen) { setTeamOpen(false); return true; }
       if (workspaceOpen) { setWorkspaceOpen(false); return true; }
-      if (revision) { cancelEdit(); return true; }
-      return false;
+      return dismissMessage.current?.() ?? false;
     };
     return () => { back.current = null; };
-  }, [back, teamOpen, workspaceOpen, revision, cancelEdit]);
-  // A model call that failed for good, as it arrives: a dialog, and the turn stays where it stopped.
-  const [failure, setFailure] = useState<string | null>(null);
-  const failuresSeen = useRef<Set<string> | null>(null);
-  const openedAt = useRef(Date.now());
-  useEffect(() => {
-    const failures = items.flatMap((item) => {
-      if (item.kind !== "notice" || item.level !== "error") return [];
-      const reason = modelFailureReason(item.text);
-      return reason ? [{ id: item.id, ts: item.ts, reason }] : [];
-    });
-    if (failuresSeen.current === null) {
-      if (!items.length) return;
-      // what the records already held when the page opened is history, not news
-      failuresSeen.current = new Set(failures.filter((entry) => entry.ts < openedAt.current - 5_000).map((entry) => entry.id));
-    }
-    const seen = failuresSeen.current;
-    const fresh = failures.filter((entry) => !seen.has(entry.id));
-    for (const entry of fresh) seen.add(entry.id);
-    if (fresh.length) setFailure(fresh[fresh.length - 1].reason);
-  }, [items]);
+  }, [back, teamOpen, workspaceOpen]);
   const [launch, setLaunch] = useState<LaunchChoice>(() => getLaunch(session.key));
   /** what the running CLI was started with or last told, so a send only switches when the choice changed.
    * Unknown (a session from before this was kept): the saved choice, which it was started with. */
@@ -335,35 +365,48 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const awaitingActive = Boolean(
     awaiting &&
     !startFailure &&
-    session.state !== "waiting" &&
-    session.online &&
-    !hasNewAgentItem(items, awaiting.known),
+    shown.state !== "waiting" &&
+    (shown.state !== "stopped" || awaiting.resuming) &&
+    shown.online &&
+    !hasNewAgentItem(items, awaiting.known, session.engine),
   );
   useEffect(() => {
     if (awaiting && !awaitingActive) setAwaiting(null);
-  }, [awaiting, awaitingActive]);
+    else if (awaiting?.resuming && shown.state !== "stopped") setAwaiting({ ...awaiting, resuming: false });
+  }, [awaiting, awaitingActive, shown.state]);
   const [scrollPinNonce, setScrollPinNonce] = useState(0);
   // Messages sent from this page show at once, before the session's records hold them.
   const [echoes, setEchoes] = useState<PendingSend[]>([]);
   useEffect(() => { setEchoes((list) => settlePending(list, items)); }, [items]);
-  const queuedIds = useMemo(() => new Set(queue?.entries.filter(isVisibleQueueEntry).map((entry) => entry.id)), [queue]);
-  const visibleEchoes = useMemo(
-    () => echoes.filter((entry) => !entry.queueId || !queuedIds.has(entry.queueId)),
-    [echoes, queuedIds],
-  );
+  const queuedIds = useMemo(() => new Set(queue?.entries.filter(isVisibleQueueEntry).flatMap(entry => [entry.id, entry.clientMessageId])), [queue]);
+  const belongsToOutbox = useCallback((entry: PendingSend) => queuedIds.has(entry.queueId ?? entry.id), [queuedIds]);
+  const visibleEchoes = useMemo(() => echoes.filter(entry => !belongsToOutbox(entry)), [echoes, belongsToOutbox]);
   useEffect(() => {
-    if (visibleEchoes.length < echoes.length) setEchoes((list) => list.filter((entry) => !entry.queueId || !queuedIds.has(entry.queueId)));
-  }, [queuedIds, visibleEchoes.length, echoes.length]);
+    if (visibleEchoes.length < echoes.length) setEchoes(list => list.filter(entry => !belongsToOutbox(entry)));
+  }, [belongsToOutbox, visibleEchoes.length, echoes.length]);
   const dropPending = (id: string) => setEchoes((list) => list.filter((entry) => entry.id !== id));
-  const deliveryLabel = uploadPreview ? "正在上传附件" : "";
-  const progress = startFailure || deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
+  const showUploadPreview = useCallback((preview: AttachmentPreview | null) => {
+    if (!preview) {
+      uploadId.current = undefined;
+      setUploadPreview(null);
+      return;
+    }
+    const id = crypto.randomUUID();
+    uploadId.current = id;
+    setUploadPreview({ id, ...preview });
+    setScrollPinNonce(n => n + 1);
+  }, []);
+  const tailTurn = items.at(-1)?.turnId;
+  const projectedRunning = shown.state === "idle" && tailTurn && items.find(item => item.turnId === tailTurn)?.turnInfo?.state === "running";
+  const progress = startFailure ? "" : shown.online && (shown.state === "running" || projectedRunning) ? "执行中" : !uploadPreview && awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
   const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
-  const working = useMemo(() => progressLabel ? { label: progressLabel } : undefined, [progressLabel]);
+  const waitingSince = awaitingActive ? awaiting?.known : undefined;
+  const working = useMemo(() => progressLabel ? { label: progressLabel, waitingSince } : undefined, [progressLabel, waitingSince]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
   const pendingForTranscript = useMemo(
     () => [
       ...visibleEchoes.filter((row) => !row.queueId || !guidedSet.has(row.queueId)),
-      ...(uploadPreview ? [{ id: "upload", ...uploadPreview }] : []),
+      ...(uploadPreview ? [uploadPreview] : []),
     ],
     [visibleEchoes, guidedSet, uploadPreview],
   );
@@ -392,11 +435,15 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
     const known = new Set(items.map((item) => item.id));
-    const echoId = crypto.randomUUID();
+    const localId = uploadId.current;
+    const echoId = localId ?? crypto.randomUUID();
+    if (localId) showUploadPreview(null);
+    else setScrollPinNonce(n => n + 1);
     if (delivery === "queue") {
-      // Queued sends go straight into the composer's queue strip instead of flashing in the transcript.
-      const tempId = "optimistic:" + echoId;
-      setOptimisticQueue((list) => [...list, { tempId, text, createdAt: Date.now() }]);
+      // The stream and HTTP receipt may arrive in either order.
+      const tempId = echoId;
+      const previousIds = new Set(queue?.entries.map(entry => entry.id));
+      setOptimisticQueue(list => [...list, { tempId, text, createdAt: Date.now(), previousIds }]);
       try { return await deliver(text, known, delivery, echoId, tempId); }
       catch (cause) {
         setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== tempId));
@@ -407,9 +454,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     // the message and the dots show before any request leaves
     setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
-    setScrollPinNonce((n) => n + 1);
     try { return await deliver(text, known, delivery, echoId); }
-    catch (cause) { dropPending(echoId); setAwaiting(null); throw cause; }
+    catch (cause) { dropPending(echoId); setAwaiting(current => current?.known === known ? null : current); throw cause; }
   }
 
   async function deliver(text:string, known:ReadonlySet<string>, delivery:"send"|"queue"|"steer"|undefined, echoId:string, optimisticQueueId?:string) {
@@ -441,24 +487,17 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       }
       markApplied(key, launch);
     }
-    // an edited message replaces the one the agent is still on: that turn stops first
-    if(revision && !direct && !review && session.state==="running"){
-      try { await interruptSession(key); } catch { /* the resend still goes */ }
-    }
     let result: unknown;
     if(review&&details?.quote&&!details.quoteSent){
       result=await review.run("quoted-send",key,{text});
     } else {
-      // the workbench contract: ids make a double click one message, a revision
-      // keeps the link to the original, and the delivery follows the selector
       result=await sendMessage(key, text, direct ? undefined : {
         delivery: delivery ?? "send",
-        clientMessageId: crypto.randomUUID(),
+        clientMessageId: echoId,
         requestId: crypto.randomUUID(),
         ...(delivery === "steer" ? waitingSteer : {}),
-        ...(revision ? { revisesMessageId: revision.messageId } : {}),
       });
-      // a queued entry is not delivered yet: the queue strip shows it instead
+      // Keep the local queue bubble until the outbox stream takes over.
       const outcome = result as Awaited<ReturnType<typeof sendMessage>>;
       if (outcome.queued) {
         const messageId = (result as { messageId?: string }).messageId;
@@ -469,21 +508,64 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           setEchoes((list) => list.map((entry) => entry.id === echoId ? { ...entry, queueId: messageId } : entry));
         }
         void refreshQueue();
-        if (!optimisticQueueId) setAwaiting(null);
-      }
-      else {
-        if (optimisticQueueId) setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
+        if (!optimisticQueueId) setAwaiting(current => current?.known === known ? null : current);
+      } else if (optimisticQueueId) {
+        // Only a send originally expected to queue needs to start waiting here.
+        // A late direct-send receipt must not restart an already finished wait.
+        setOptimisticQueue(list => list.filter(entry => entry.tempId !== optimisticQueueId));
+        setEchoes(list => settlePending([...list, { id: echoId, text, at: Date.now(), known }], items));
         setAwaiting({ known, resuming: false });
+      } else if (outcome.held) {
+        setAwaiting(current => current?.known === known ? null : current);
       }
     }
-    if(revision)setRevision(null);
     if(key!==session.key){transferGoal(session.key,key);onKeyChange(key)}
     return result;
   }
 
   /** Stopping pauses this session's queue in Core before the interrupt leaves. */
-  const stop = () => stopSession(session.key, crypto.randomUUID());
-  const resume = () => resumeQueue(session.key);
+  async function stop() {
+    const result = await stopSession(session.key, crypto.randomUUID());
+    setAwaiting(current => current === awaiting ? null : current);
+    return result;
+  }
+  const managedTerminal = shown.liveIn === "nexbot" && !!shown.terminal;
+  // The inline editor already owns a pending revision. Keep queue pause controls
+  // available, without showing a second bubble for the same uncertain send.
+  const chatEntries = useMemo(() => effectiveQueue?.entries.filter(entry =>
+    !entry.revisesMessageId || entry.status === "pending" || entry.status === "failed"), [effectiveQueue]);
+  const canRegenerate = !compact && !review && !compactOutstanding && !effectiveQueue?.paused && shown.online &&
+    features?.includes("regenerate") && (managedTerminal || managedProtocol || shown.sendVia === "daemon" ||
+      (shown.engine === "claude" && shown.sendVia === "inbox"));
+  async function regenerate(messageId: string, text: string, requestId: string) {
+    if (effectiveQueue?.entries.some(entry => entry.revisesMessageId === messageId &&
+      ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("发送结果待确认");
+    const known = new Set(items.map(item => item.id));
+    const result = await sendMessage(session.key, text, {
+      delivery: "send", clientMessageId: requestId, requestId, revisesMessageId: messageId,
+    });
+    if ((result.status !== "sent" && result.status !== "confirmed") || result.held || result.delivery === "unconfirmed") {
+      void refreshQueue();
+      if (result.status === "withdrawn") throw new CliApiError("本轮已结束", "turn_changed");
+      throw new CliApiError(deliveryNote(result) || "发送结果待确认");
+    }
+    noteTurnSend();
+    setScrollPinNonce(n => n + 1);
+    setAwaiting({ known, resuming: false });
+  }
+  const canSteer = shown.online && !compactOutstanding && !effectiveQueue?.paused && (
+    (managedTerminal && (steerQuestionId || interruptWaiting)) ||
+    (shown.state === "running" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox" && features?.includes("inboxSteer"))))
+  );
+  const steerLabel = !canSteer ? undefined : steerQuestionId ? "取消提问并引导" : interruptWaiting ? "中断并引导" : "引导";
+  const fixtureEntries = useMemo(() => details?.queue?.map((row, index): CliQueueEntry => ({
+    ...row, seq: index + 1, status: "pending", version: 1, createdAt: 0, updatedAt: 0,
+  })), [details?.queue]);
+  async function resume() {
+    setQueueError("");
+    try { await resumeQueue(session.key); await refreshQueue(); }
+    catch (cause) { setQueueError(cliErrorText(cause)); }
+  }
   const activeTeamRun = teamRuns?.find((run) => isRunLive(run.status));
   const visibleActiveWorkers = activeTeamRun ? visibleTeamWorkers(activeTeamRun.workers) : [];
   const hasVisibleHistoryRuns = Boolean(teamRuns?.some((run) => run.id !== activeTeamRun?.id && visibleTeamWorkers(run.workers).length > 0));
@@ -502,7 +584,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
 
   return (
     <section className="cli-pane" aria-label={heading}>
-      <header className="cli-pane-head">
+      {!onFloatSent && <header className="cli-pane-head">
         <button type="button" className="icon-button cli-back" aria-label="返回会话列表" onClick={onBack}><ArrowLeft size={18} /></button>
         <div className="cli-pane-title">
           <strong title={heading}>{heading}</strong>
@@ -529,12 +611,16 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         ) : null}
         {sideCount>0 && onSideOpen && !compact ? <button type="button" className="cli-open-local na-side-count" title="侧边会话" aria-label={"侧边会话 "+sideCount} onClick={()=>void onSideOpen()}><MessageSquare size={14}/>{sideCount}</button> : null}
         {onFork ? <button type="button" className="cli-open-local na-square" title="交给助手" aria-label="交给助手" onClick={onFork}><Share2 size={15} /></button> : null}
+        {onOpenFloat && <button type="button" className="na-workspace-toggle" title="在悬浮窗中打开" aria-label="在悬浮窗中打开" onClick={onOpenFloat}><PictureInPicture2 size={17}/></button>}
         {!compact && <button type="button" ref={workspaceToggle} className="na-workspace-toggle"
           aria-label="Git 工作区" aria-controls={workspaceId} aria-expanded={workspaceOpen}
           title={workspaceOpen?"收起 Git 工作区":"展开 Git 工作区"} onClick={()=>{setTeamOpen(false);setWorkspaceOpen(open=>!open)}}>
           <List size={18}/>
         </button>}
-      </header>
+        {onSideRestore && <button type="button" className="na-side-restore" title="展开侧边栏" aria-label="展开侧边栏" aria-expanded={false} onClick={onSideRestore}>
+          <PanelRightOpen size={17}/>
+        </button>}
+      </header>}
       {!compact && workerBinding ? (
         <div className="na-worker-banner" role="region" aria-label="协作工人信息">
           <button
@@ -570,7 +656,18 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       <div className="cli-pane-main">
       <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={effectiveQueue?.entries} pending={pendingForTranscript} deliveryLabel={deliveryLabel} working={working} scrollPinNonce={scrollPinNonce} onItems={setItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} onEdit={compact?undefined:edit} onSelectSession={onSelectSession} hidden={hidden} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={updateNotes} />
+        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={review ? fixtureEntries : chatEntries}
+          queueActions={{ steerLabel, onSteer: review ? undefined : guideEntry,
+            onEdit: review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } },
+            onWithdraw: review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } },
+          }}
+          queueNotice={<>
+            {!review && effectiveQueue?.paused && !compactPaused && (compactEntry || effectiveQueue.entries.some(isVisibleQueueEntry)) && <div className="na-queued-paused" role="status">
+              队列已暂停{queuePauseReasons[effectiveQueue.pauseReason ?? ""]}
+              <button type="button" disabled={!shown.online} onClick={() => void resume()}>继续队列</button>
+            </div>}
+            {queueError && <div className="cli-notice" role="alert">{queueError}<button type="button" onClick={() => setQueueError("")}>关闭</button></div>}
+          </>} pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -613,6 +710,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
             <RequestCard
               key={record.view.id}
               record={record}
+              keepDraft={!!onFloatSent}
               now={now}
               onAnswer={onAnswer}
               queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
@@ -640,28 +738,30 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
       </div>}
       </div>
+      {compactEntry && <div className="na-compact-status" role="status" aria-busy={compactBusy}>
+        <span title={compactEntry.errorMessage}>{compactClaimed ? "正在压缩上下文…" : compactEntry.status === "pending" ? "本轮结束后压缩"
+          : compactEntry.status === "failed" ? compactEntry.errorMessage || "压缩失败" : "压缩结果待确认"}</span>
+        {compactEntry.status === "failed" && <button type="button" disabled={compactBusy || !canCompact} onClick={() => void changeCompact("retry")}>重试</button>}
+        {!compactClaimed && <button type="button" disabled={compactBusy} onClick={() => void changeCompact("withdraw")}>
+          {compactEntry.status === "pending" ? "撤销" : compactEntry.status === "failed" ? "取消" : "关闭"}
+        </button>}
+      </div>}
       <Composer
-        session={shown} notes={notes} onNotes={updateNotes}
+        session={shown} inputRef={composerInput} notes={notes} onNotes={updateNotes}
+        onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
+        compactOutstanding={compactOutstanding}
         features={features} launch={launch} onLaunch={chooseLaunch}
         permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
-        onSend={send} onUploadPreview={setUploadPreview}
+        onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
         onTakeover={onForkTakeover ? takeover : undefined}
         onInterrupt={() => review ? interruptSession(session.key) : stop()}
-        queue={effectiveQueue}
-        revision={revision}
-        onCancelRevision={cancelEdit}
-        onQueueWithdraw={async (entryId, version) => { await withdrawQueued(entryId, version); }}
-        onQueueEdit={async (entryId, version, text) => { await editQueued(entryId, version, text); }}
         steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
-        onQueueSteer={guideEntry} guided={guidedSet}
-        onQueueResume={async () => { await resume(); }}
         telemetry={telemetry}
         companionsEnabled={companionsEnabled}
         autoFocus={autoFocusComposer}
         celebrateNonce={celebrateNonce}
         onInspectPaste={onInspectPaste}
       />
-      {failure && !compact ? <ModelFailureDialog reason={failure} onClose={() => setFailure(null)}/> : null}
     </section>
   );
 }
@@ -670,14 +770,4 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
 function narrowScreen(): boolean {
   try { return typeof window !== "undefined" && window.matchMedia("(max-width: 720px)").matches; }
   catch { return false; }
-}
-
-const hiddenKey = (key: string) => "nexagent.hidden." + key;
-function readHidden(key: string): ReadonlySet<string> {
-  try { const value = JSON.parse(sessionStorage.getItem(hiddenKey(key)) || "[]"); return new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []); }
-  catch { return new Set(); }
-}
-function saveHidden(key: string, ids: ReadonlySet<string>) {
-  try { if (ids.size) sessionStorage.setItem(hiddenKey(key), JSON.stringify([...ids].slice(-200))); else sessionStorage.removeItem(hiddenKey(key)); }
-  catch { /* lasts for the page */ }
 }

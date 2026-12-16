@@ -8,13 +8,14 @@ import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { CoreStore } from "../store.ts";
 import { CliAgentHub, type CliLink, type StreamSink } from "./hub.ts";
 import { CliTranslation } from "./translation.ts";
+import { flushDeciderLog } from "../../decider/log.ts";
 import { TERM_INPUT, TERM_OUTPUT, decodeTermFrame, encodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { CLI_ERROR_TEXT, CORE_ITEM_CACHE, type CoreCliMessage } from "../../../shared/cli-agents.ts";
 
@@ -449,15 +450,17 @@ describe("assistant translation", () => {
       }
       return originalFetch(input, init);
     });
+    cleanups.push(() => flushDeciderLog(f.app.store.dir));
     cleanups.push(() => { fetch.mockRestore(); });
 
-    const chinese = item(1, "全中文段落。\n\n```sh\necho sensitive fixture\n```");
+    const technical = item(0, "本机检查已结束。\n\n### Hook failed（P1）\n\n已检查 PowerShell 配置。");
+    const chinese = item(1, "全中文段落。\n\n```sh\necho sensitive fixture\n```\n\ngit push origin main");
     const paragraphs = [
       "修复完成。Tests pass. See `src/cache.ts`.", "已修复 React 页面。", "Perhaps a heading",
       "```sh\necho sensitive fixture\n```", "2026-11-25 10:00 private log line", "| internal header |\n| --- |\n| private row |",
     ];
     const mixed = item(2, paragraphs.join("\n\n"));
-    device.send({ type: "cli.items", ref: "claude:a", items: [chinese, mixed] });
+    device.send({ type: "cli.items", ref: "claude:a", items: [technical, chinese, mixed] });
     await until(() => f.app.store.get("SELECT 1 FROM cli_agent_items WHERE session_key=? AND item_id=?", key, mixed.id), "cached original");
     const translate = (reply: typeof mixed) => f.call("cli-agents/translate", { key, itemId: reply.id, source: reply.text });
     expect((await translate(mixed)).data.translation).toBeNull();
@@ -481,7 +484,7 @@ describe("assistant translation", () => {
     expect(Object.keys(judgeRequests[0]!.state.paragraphs)).toHaveLength(3);
     expect(prompts).toHaveLength(0);
     device.onOp = message => message.op === "read"
-      ? { ok: true, result: { items: [chinese, mixed, ended], more: false } }
+      ? { ok: true, result: { items: [technical, chinese, mixed, ended], more: false } }
       : defaultOp(message);
     const page = await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`);
     expect(page.data.items).toContainEqual(expect.objectContaining({ id: mixed.id, text: mixed.text }));
@@ -489,16 +492,54 @@ describe("assistant translation", () => {
     await until(() => f.app.cliHub.session(key)?.state === "idle", "ready for the next turn");
     expect((await f.call("cli-agents/send", { key, text: "Next prompt" })).status).toBe(200);
 
-    respondToJudge[0]!(Response.json({ answers: { p1: { type: "noul", noul: 0.7 }, p2: { type: "noul", noul: 0.1 } } }));
-    expect((await translation).data.translation).toBe([...paragraphs.slice(0, 2), "可能是个标题。", ...paragraphs.slice(3)].join("\n\n"));
+    const score = (noul: number) => ({ type: "noul", noul });
+    respondToJudge[0]!(Response.json({ answers: { message: score(0.94), p1: score(0.7), p2: score(0.1) } }));
+    const fallback = (await translation).data;
+    expect(fallback.translation).toBe([...paragraphs.slice(0, 2), "可能是个标题。", ...paragraphs.slice(3)].join("\n\n"));
+    expect(fallback).toMatchObject({ decidedBy: "rule", decision: "translate", retryAt: expect.any(Number) });
+    expect((await translate(mixed)).data).toEqual(fallback);
+    expect(judgeRequests).toHaveLength(1);
     expect(prompts).toEqual(["Perhaps a heading"]);
+    f.app.store.run("UPDATE cli_agent_translation_verdicts SET retry_at=1 WHERE session_key=? AND item_id=?", key, mixed.id);
     const retry = translate(mixed);
     await until(() => judgeRequests.length === 2, "Jev retry started");
-    respondToJudge[1]!(Response.json({ answers: {
-      p1: { type: "noul", noul: 0.7 }, p2: { type: "noul", noul: 0.1 }, p3: { type: "noul", noul: 0.69 },
-    } }));
-    expect((await retry).data.translation).toBe(["修复完成。测试通过。见 `src/cache.ts`。", ...paragraphs.slice(1)].join("\n\n"));
+    respondToJudge[1]!(Response.json({ answers: { message: score(0.92), p1: score(0.7), p2: score(0.1), p3: score(0.69) } }));
+    const judged = (await retry).data;
+    expect(judged.translation).toBe(["修复完成。测试通过。见 `src/cache.ts`。", ...paragraphs.slice(1)].join("\n\n"));
+    expect(judged).toMatchObject({ decidedBy: "jev", decision: "translate", confidence: 0.92, policyVersion: 2 });
+    expect(judged.retryAt).toBeUndefined();
     expect(prompts).toEqual(["Perhaps a heading", "修复完成。Tests pass. See [[NEX_0]]."]);
+
+    const hash = createHash("sha256").update(technical.text).digest("hex");
+    f.app.store.run(`INSERT INTO cli_agent_translation_verdicts(session_key,item_id,source_hash,verdict,offer_manual,decided_by,updated_at)
+      VALUES(?,?,?,'chinese',0,'rule',1)`, key, technical.id, hash);
+    const skipped = translate(technical);
+    await until(() => judgeRequests.length === 3, "technical message judgment");
+    expect(judgeRequests[2]!.state.paragraphs).toEqual({ p1: "Hook failed（P1）", p2: "已检查 PowerShell 配置。" });
+    respondToJudge[2]!(Response.json({ answers: { message: score(0.02), p1: score(0.95), p2: score(0.01) } }));
+    expect((await skipped).data).toMatchObject({ decision: "skip", decidedBy: "jev", translation: null, offerManual: false });
+    expect(prompts).toHaveLength(2);
+    const fresh = new CliTranslation(f.app.store);
+    expect(fresh.verdictsForItems(key, [{ ...technical, text: mixed.text }])).toEqual({});
+    expect(fresh.saveSettings({ version: 1, selection: { connectionId, model: "fixture-model" } }).version).toBe(2);
+    expect(await fresh.translate(technical.text, { sessionKey: key, itemId: technical.id })).toBeNull();
+    expect(await fresh.translate(mixed.text, { sessionKey: key, itemId: mixed.id })).toBe(judged.translation);
+    expect(prompts[2]).toBe("修复完成。Tests pass. See [[NEX_0]].");
+    expect(judgeRequests).toHaveLength(3);
+
+    let current = true;
+    const stale = fresh.translateDetailed("Please review the changed source.", {
+      sessionKey: key, itemId: technical.id, stillCurrent: () => current,
+    });
+    await until(() => judgeRequests.length === 4, "edited source judgment");
+    current = false;
+    respondToJudge[3]!(Response.json({ answers: { message: score(1), p1: score(1) } }));
+    expect(await stale).toEqual({ translation: null });
+    expect(fresh.verdictsForItems(key, [technical])[technical.id]).toMatchObject({ sourceHash: hash, decision: "skip", decidedBy: "jev" });
+    expect(prompts).toHaveLength(3);
+    device.send({ type: "cli.items", ref: "claude:a", items: [], removeIds: [technical.id] });
+    await until(() => !f.app.cliHub.cachedReply(key, technical.id), "explicitly removed reply");
+    expect(fresh.verdictsForItems(key, [technical])).toEqual({});
   });
 
   it("persists encrypted translations in SQLite and supports streaming settlement and manual trigger", async () => {
@@ -583,6 +624,12 @@ describe("assistant translation", () => {
     expect(waitingRes.data.translation).toBe(`中文译文：${waitingReply.text}`);
     expect(upstreamCalls).toBe(4);
 
+    const technical = "已检查。\n\nHook failed";
+    const translator = new CliTranslation(f.app.store);
+    expect(await translator.translate(technical, { manual: true })).toContain("中文译文");
+    expect(await translator.translate(technical)).toBeNull();
+    expect(upstreamCalls).toBe(5);
+
     // Clearing translation settings wipes persisted translations, while persisted verdicts remain for /items.
     expect((await f.call("cli-agents/translation-settings", { version: 1, selection: null })).status).toBe(200);
     expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_translations")?.n ?? 0)).toBe(0);
@@ -599,7 +646,10 @@ describe("assistant translation", () => {
       ? { ok: true, result: { items: [chineseReply], more: false } }
       : defaultOp(message);
     const itemsPage = await f.call(`cli-agents/items?key=${encodeURIComponent(key)}`);
-    expect(itemsPage.data.translationVerdicts?.[chineseReply.id]).toEqual({ verdict: "chinese", offerManual: false, decidedBy: "rule" });
+    expect(itemsPage.data.translationVerdicts?.[chineseReply.id]).toMatchObject({
+      decision: "skip", verdict: "chinese", offerManual: false, decidedBy: "rule", policyVersion: 2,
+      sourceHash: expect.stringMatching(/^[a-f0-9]{64}$/), retryAt: expect.any(Number),
+    });
   });
 });
 
@@ -625,6 +675,79 @@ describe("transcript cache", () => {
     device.send({ type: "cli.items", ref: "claude:ghost", items: [item(2)] });
     await until(() => Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_items WHERE session_key=?", key)?.n) === 1, "reset");
     expect(Number(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_items")?.n)).toBe(1);
+  });
+
+  it("requests full conversation turns and lazily reads only the chosen turn's execution log", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "feed", { cap: { ...CAP, features: ["conversation"] } });
+    device.sessions([wire("a")], { full: true });
+    const hub = f.app.cliHub, key = keyOf(device, "a"), url = `cli-agents/items?key=${encodeURIComponent(key)}`;
+    await until(() => hub.session(key)?.online);
+    const turnInfo = { state: "ended", startedAt: 1, endedAt: 60, hasDetails: true, revision: "r1" };
+    const prompt = { id: "question", kind: "user", text: "private question", ts: 1, seq: 1, turnId: "start", turnInfo };
+    const final = { ...item(7, "full result"), replyPhase: "final", ts: 59, seq: 56, turnId: "start" };
+    const tool = { id: "process", kind: "tool", name: "Read", input: "source.ts", status: "ok", output: "detail only", ts: 2, seq: 2 };
+    device.onOp = message => message.op === "read" ? { ok: true, result: {
+      view: message.args.view, epoch: 4, more: false, items: message.args.view === "detail" ? [tool] : [prompt, final],
+    } } : defaultOp(message);
+    expect((await f.call(url + "&view=conversation")).data).toMatchObject({ view: "conversation", epoch: 4, items: [prompt, final] });
+    expect(device.ops("read").map(m => m.args)).toEqual([{ ref: "claude:a", view: "conversation", limit: 20 }]);
+    expect(hub.cachedReply(key, final.id)?.text).toBe("full result");
+    expect(hub.translationSource(key, final.id, "full result")).toBe("full result");
+    expect((await f.call(url + "&view=detail")).status).toBe(400);
+    expect((await f.call(url + "&view=detail&turnId=start&epoch=3")).status).toBe(404);
+    expect(device.ops("read")).toHaveLength(1);
+    const detail = url + "&view=detail&turnId=start&epoch=4";
+    expect((await f.call(detail)).data).toMatchObject({ view: "detail", items: [tool] });
+    expect(device.ops("read")[1].args).toMatchObject({ turnId: "start", view: "detail", limit: 50, epochFloor: 4 });
+    expect(hub.cachedPage(key).items).toEqual([]);
+    const activity = { todos: [{ title: "check", state: "进行中" }], jobs: [], agents: [] };
+    device.onOp = () => ({ ok: true, result: { items: [], epoch: 4, more: false, activity } });
+    expect((await f.call(url + "&view=activity")).data).toEqual({ view: "activity", ...activity });
+    expect(device.ops("read").at(-1)?.args).toEqual({ ref: "claude:a", activity: true, epochFloor: 4 });
+    const bodies = f.app.store.all("SELECT body FROM cli_agent_conversation WHERE session_key=?", key);
+    expect(bodies).toHaveLength(2);
+    expect(JSON.stringify(bodies)).not.toMatch(/private question|full result|detail only/);
+    device.kill();
+    await until(() => !hub.session(key)?.online);
+    expect((await f.call(url + "&view=conversation")).data.items).toEqual([prompt, final]);
+    expect((await f.call(detail)).data.items).toEqual([tool]);
+    expect((await f.call(url + "&view=detail&turnId=other&epoch=4")).status).not.toBe(200);
+  });
+
+  it("caches complete snapshots, keeps prior turns across live updates and clears both views on rewind", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "checkpoint", { cap: { ...CAP, features: ["conversation"] } });
+    const hub = f.app.cliHub, key = keyOf(device, "a");
+    device.sessions([wire("a")], { full: true });
+    await until(() => hub.session(key)?.online);
+    const prompt = (id: string, seq: number) => ({ id, ts: seq, seq, kind: "user", text: "hello", turnId: id,
+      turnInfo: { state: "running", startedAt: seq, revision: id, hasDetails: true } });
+    const push = (data: Record<string, unknown>) => hub.fromDevice(device.id, { type: "cli.items", ref: "claude:a", epoch: 3, view: "conversation", ...data });
+    push({ reset: true, items: [prompt("old", 1)] });
+    push({ reset: true, continues: true, items: [prompt("a", 2)] });
+    expect(hub.recentItems(key).map(i => i.id)).toEqual(["old"]);
+    push({ items: [{ ...item(3), seq: 3, turnId: "a" }] });
+    expect(hub.recentItems(key).map(i => i.id)).toEqual([item(3).id, "a"]);
+    push({ items: [prompt("b", 4)] });
+    push({ items: [{ ...prompt("b", 4), text: "newer" }] });
+    expect(hub.recentItems(key).map(i => i.id)).toEqual(["b", item(3).id, "a"]);
+    hub.fromDevice(device.id, { type: "cli.items", ref: "claude:a", epoch: 4, reset: true, items: [item(9)] });
+    push({ reset: true, items: [prompt("old", 1)] });
+    expect(hub.cachedReply(key, item(3).id)).toBeUndefined();
+    expect(hub.recentItems(key)).toEqual([item(9)]);
+  });
+
+  it("never issues an unscoped log read to a legacy executor", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "legacy-feed");
+    device.sessions([wire("a")], { full: true });
+    const key = keyOf(device, "a");
+    await until(() => f.app.cliHub.session(key)?.online);
+    await expect(f.app.cliHub.items("t", key, undefined, { view: "detail", turnId: "u" })).rejects.toMatchObject({ code: "invalid" });
+    expect(device.ops("read")).toHaveLength(0);
+    await f.app.cliHub.items("t", key, undefined, { view: "conversation" });
+    expect(device.ops("read")[0].args).toEqual({ ref: "claude:a", limit: 40 });
   });
 
   it("retries an oversized older page with the same cursor and a smaller limit", async () => {
@@ -839,6 +962,37 @@ describe("operations", () => {
     expect(odd).toMatchObject({ status: 409, data: { code: "unknown" } });
   });
 
+  it("does not settle unconfirmed Codex input until a valid late receipt arrives", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-receipt");
+    device.sessions([wire("a", { engine: "codex", liveIn: "nexbot", sendVia: "terminal", terminal: "t" })], { full: true });
+    const hub = f.app.cliHub, key = keyOf(device, "a", "codex");
+    await until(() => hub.session(key)?.online);
+    const settled = vi.fn();
+    const off = hub.onOpSettled(settled);
+    const unconfirmed = { turn: 1, started: false, delivery: "unconfirmed" };
+    device.onOp = () => ({ ok: true, result: unconfirmed });
+    await expect(hub.send("t", key, "once")).rejects.toMatchObject({ code: "unknown" });
+    const opId = device.ops("send")[0].opId;
+    const status = () => f.app.store.get("SELECT status FROM cli_agent_ops WHERE id=?", opId)?.status;
+    expect(status()).toBe("unknown");
+    hub.fromDevice(device.id, { type: "cli.reply", opId, ok: false, error: { code: "unknown" } });
+    hub.fromDevice(device.id, { type: "cli.reply", opId, ok: true, result: {} });
+    hub.fromDevice(device.id, { type: "cli.reply", opId, ok: true, result: unconfirmed });
+    expect(status()).toBe("unknown");
+    expect(settled).not.toHaveBeenCalled();
+    hub.fromDevice(device.id, { type: "cli.reply", opId, ok: true, result: { ...unconfirmed, delivery: "confirmed" } });
+    expect(status()).toBe("succeeded");
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(device.ops("send")).toHaveLength(1);
+    device.onOp = () => ({ ok: true, result: { ...unconfirmed, nativeQueued: true } });
+    await expect(hub.send("t", key, "queued")).resolves.toMatchObject({ nativeQueued: true });
+    device.onOp = () => ({ ok: false, error: { code: "unknown" } });
+    await expect(hub.op("t", device.id, key, "steer", { ref: "codex:a", text: "guide" })).rejects.toMatchObject({ code: "unknown" });
+    expect(f.app.store.get("SELECT status FROM cli_agent_ops WHERE op='steer'")?.status).toBe("unknown");
+    off();
+  });
+
   it("rejects a second mutating op on a busy session", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "busy");
@@ -915,6 +1069,36 @@ describe("operations", () => {
     device.kill();
     await expect(read).rejects.toMatchObject({ code: "device_offline" });
     expect(f.app.store.get("SELECT COUNT(*) n FROM cli_agent_ops")?.n).toBe(0);
+  });
+
+  it("resumes Codex watch and read at the cached epoch and refreshes a missing final tail only for active viewers", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "resume");
+    const ref = "codex:a", key = keyOf(device, "a", "codex"), hub = f.app.cliHub;
+    device.sessions([wire("a", { engine: "codex" })], { full: true });
+    await until(() => hub.session(key)?.online);
+    hub.fromDevice(device.id, { type: "cli.items", ref, reset: true, epoch: 2, items: [{ ...item(1), seq: 1 }] });
+    const off = hub.subscribe(key, () => undefined);
+    await until(() => device.ops("watch").length === 1);
+    expect(device.ops("watch")[0].args).toMatchObject({ ref, epochFloor: 2 });
+    const end = { type: "cli.turn", ref, turn: 1, reason: "end", endedAt: 1500 };
+    hub.fromDevice(device.id, end);
+    hub.fromDevice(device.id, end);
+    await until(() => device.ops("watch").length === 2);
+    expect(device.ops("watch")[1].args).toMatchObject({ ref, epochFloor: 2 });
+    hub.fromDevice(device.id, { type: "cli.items", ref, epoch: 2, items: [{ ...item(2, "final"), seq: 2, ts: 1500 }] });
+    device.onOp = () => ({ ok: true, result: { items: [item(3, "stale")], more: false, epoch: 1 } });
+    expect(await hub.items("t", key)).toMatchObject({ epoch: 2, items: [{ text: "hello 1" }, { text: "final" }] });
+    expect(device.ops("read")[0].args).toMatchObject({ ref, epochFloor: 2 });
+    device.onOp = () => ({ ok: true, result: { items: [{ ...item(4), seq: 1 }], more: false, epoch: 3 } });
+    await hub.items("t", key);
+    hub.fromDevice(device.id, { type: "cli.items", ref, epoch: 2, items: [{ ...item(3), seq: 3 }] });
+    expect(hub.cachedPage(key)).toMatchObject({ epoch: 3, items: [{ id: item(4).id }] });
+    device.onOp = defaultOp;
+    off();
+    hub.fromDevice(device.id, { ...end, turn: 2, endedAt: 2000 });
+    await until(() => device.ops("unwatch").length === 1);
+    expect(device.ops("watch")).toHaveLength(2);
   });
 
   it("sends watch for the first subscriber, unwatch for the last, and watch again after a reconnect", async () => {
@@ -1379,6 +1563,21 @@ describe("search, launch options and attachments", () => {
     expect((await f.call("cli-agents/search?q=")).status).toBe(400);
     expect((await f.call("cli-agents/search?q=%20%20")).status).toBe(400);
     expect((await f.call(`cli-agents/search?q=${"x".repeat(201)}`)).status).toBe(400);
+  });
+
+  it("advertises supported session commands without opening a terminal or waiting for skill discovery", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "commands", { cap: { ...FULL, features: [...FULL.features, "compact", "models", "skills"] } });
+    const terminal = { liveIn: "nexbot", sendVia: "terminal" };
+    device.sessions([wire("managed", { ...terminal, terminal: "t1" }), wire("external", { liveIn: "terminal", sendVia: "inbox" }),
+      wire("stopped", { ...terminal, terminal: "t2", state: "stopped" })], { full: true });
+    await until(() => !!f.app.cliHub.session(keyOf(device, "managed")), "listed");
+    const managed = f.app.cliHub.session(keyOf(device, "managed"));
+    expect(managed?.commands?.map(row => row.name).sort()).toEqual(["compact", "effort", "model"]);
+    expect(f.app.cliHub.session(keyOf(device, "external"))?.commands).toBeUndefined();
+    expect(f.app.cliHub.session(keyOf(device, "stopped"))?.commands).toBeUndefined();
+    expect(device.ops("skills")).toHaveLength(0);
+    expect(device.ops("send")).toHaveLength(0);
   });
 
   it("lists a computer's CLI models, and refuses an executor that cannot", async () => {

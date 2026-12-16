@@ -2,11 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { CliItem } from "../../../shared/cli-agents";
 import { formatWorkDuration } from "../components/MoreContent";
 import { assistantItem, toolItem, userItem } from "./fixtures";
-import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guideTimeline, hasNewAgentItem, activityStats, groupItems, transcriptRows, replyTails, mergeItems, oldestId, prependItems, resetItems, settlePending, toolSummary, userTurns, type ActivityItem } from "./transcript";
+import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTail, guideTimeline, trackGuideStream, hasNewAgentItem, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, resetItems, settlePending, shouldLoadEarlierTurns, toolSummary, userTurns } from "./transcript";
 
 const ids = (items: readonly CliItem[]) => items.map((item) => item.id);
 const thinking = (id: string, ts: number): CliItem => ({ kind: "thinking", id, ts, text: "想一想" });
-const asActivity = (items: CliItem[]) => items as ActivityItem[];
 
 describe("mergeItems", () => {
   it("replaces an item with the same id in place", () => {
@@ -113,6 +112,80 @@ describe("pending send placement and settling", () => {
 });
 
 describe("guideTimeline", () => {
+  it("keeps the full provisional text through an echo, a tool preview and the final answer", () => {
+    const turnId = "t";
+    const info = { state: "running" as const, startedAt: 1, hasDetails: false, revision: "1", provisionalId: "a" };
+    const user = { ...userItem("u", 1), turnId, turnInfo: info };
+    const text = "正在查。\n第一行\n第二行\n第三行\n最后一行";
+    const reply = { ...assistantItem("a", 2, text), turnId };
+    const guide = { id: "1", text: "查日志", at: 10, known: new Set(["u", "a"]), tail: guideTail([user, reply], "1", 10, []) };
+    const echo = { ...userItem("echo", 11, guide.text), turnId };
+    const working = { ...user, turnInfo: { ...info, hasDetails: true, provisionalId: undefined, preview: text.slice(0, 6) } };
+    const live = conversationTurns(guideTimeline([working, echo], [guide]), true)[0];
+    expect(live.blocks.map(block => block.id)).toEqual(["u", "a", "echo"]);
+    expect(live.blocks[1]).toMatchObject({ item: { text } });
+    expect(live.conclusion).toBeUndefined();
+    expect(guidePreview(live, [guide])).toBeUndefined();
+    const growing = trackGuideStream([guide], [user, { kind: "assistant", id: "a", turnId, ts: 12, text: text + "继续查。" }]);
+    const continued = conversationTurns(guideTimeline([working, echo], growing), true)[0];
+    expect(continued.blocks.map(b => b.id)).toEqual(["u", "a", "echo", "after-guide:1"]);
+    expect(continued.blocks[3]).toMatchObject({ item: { text: "继续查。" } });
+    expect(continued.conclusion).toBeUndefined();
+    const ended = { ...user, turnInfo: { ...info, state: "ended" as const, provisionalId: undefined, hasDetails: true } };
+    const final = { kind: "assistant" as const, id: "final", ts: 30, text: "查完了", turnId, replyPhase: "final" as const };
+    const done = conversationTurns(guideTimeline([ended, echo, final], [guide]), false)[0];
+    expect(done.blocks.map(block => block.id)).toEqual(["u", "a", "echo", "final"]);
+    expect(done.conclusion).toBe("final");
+    expect(ids(guideTimeline([ended, echo, { ...final, text }], [guide]))).toEqual(["u", "echo", "final"]);
+  });
+
+  it("uses the click boundary across clock skew, normalized echoes and older pages", () => {
+    const text = "引用「原句」\n注释：检查";
+    const user = userItem("u", 7);
+    const reply = assistantItem("a", 8, "先检查");
+    const guide = { id: "q", text, at: 100, known: new Set(["u", "a"]), tail: guideTail([user, reply], "q", 100, []) };
+    const echo = userItem("echo", 6, `<pasted_content id="ab12">\r\n${text.replace("\n", "\r\n")}\r\n</pasted_content>`);
+    const older = userItem("old", 1, text);
+    const next = assistantItem("next", 9, "继续处理");
+    expect(ids(guideTimeline([older, user, echo, reply, next], [guide]))).toEqual(["old", "u", "a", "echo", "next"]);
+    const tracked = trackGuideStream([guide], [user, assistantItem("a", 8, "先检查再处理"), echo]);
+    expect(ids(guideTimeline([user, echo], tracked))).toEqual(["u", "a", "echo", "after-guide:q"]);
+  });
+
+  it("splits a removed reply at successive guides without repeating its prefix", () => {
+    const tail = { kind: "assistant" as const, id: "a", text: "第一段", ts: 2 };
+    const first = { id: "1", text: "先查日志", at: 10, known: new Set(["a"]), tail };
+    const second = { ...first, id: "2", text: "再看代码", at: 20, tail: { ...tail, text: "第一段第二段" } };
+    const final = { ...assistantItem("final", 30), replyPhase: "final" as const };
+    const rows = guideTimeline([toolItem("op", 25), final], [first, second]);
+    const turn = conversationTurns(rows, false)[0];
+    expect(turn.blocks.map(b => "item" in b && b.item.text)).toEqual(["第一段", first.text, "第二段", second.text, "好的"]);
+    expect(turn.legacyDetails?.map(item => item.id)).toEqual(["op"]);
+  });
+
+  it("captures a live projected preview but never a previous answer or raw commentary", () => {
+    const turnInfo = { state: "running" as const, startedAt: 3, hasDetails: true, revision: "1", preview: "正在查看文件" };
+    const items = [assistantItem("old", 1), { ...userItem("u", 3), turnId: "t", turnInfo }];
+    const tail = guideTail(items, "1", 4, []);
+    const guide = { id: "1", text: "换个文件", at: 4, known: new Set(ids(items)), tail };
+    expect(ids(guideTimeline(items, [guide]))).toEqual(["old", "u", "guide-preview:1", "guide:1"]);
+    expect(guideTail(items, "2", 5, [guide])).toBeUndefined();
+    const commentary: CliItem = { kind: "assistant", id: "a", ts: 4, text: "过程", replyPhase: "commentary" };
+    expect(guideTail([userItem("u", 3), commentary], "1", 5, [])).toBeUndefined();
+  });
+
+  it("preserves the earlier segment when a resumed stream replaces text under the same ID", () => {
+    const user = userItem("u", 1, "检查");
+    const tail = { kind: "assistant" as const, id: "a", ts: 2, text: "最初的回答" };
+    const guide = { id: "1", at: 30, known: new Set(["u", "a"]), text: "换个方向", tail };
+    const live = [user, { ...tail, text: "调整后的回答" }];
+    const tracked = trackGuideStream([guide], live);
+    for (const items of [live, [user]]) {
+      const rows = guideTimeline(items, tracked);
+      expect(rows.map(item => "text" in item && item.text)).toEqual(["检查", "最初的回答", "换个方向", "调整后的回答"]);
+    }
+  });
+
   it("keeps the text already shown above the click and subsequent streamed text below it", () => {
     const tail = { kind: "assistant" as const, id: "a", text: "正在查。", ts: 10 };
     const guide = { id: "1", text: "先查日志", at: 20, known: new Set(["a"]), tail };
@@ -125,6 +198,24 @@ describe("guideTimeline", () => {
 });
 
 describe("userTurns", () => {
+  it("only extends the bounded prefetch when there is no visible prompt", () => {
+    const tail = [
+      userItem("cmd", 1, "<command-name>/model</command-name>"),
+      userItem("result", 2, "<local-command-stdout>ok</local-command-stdout>"),
+      userItem("interrupt", 3, "[Request interrupted by user]"),
+      toolItem("t", 4),
+    ];
+    const prompt = userItem("u", 0);
+    expect(userTurns(tail)).toBe(0);
+    expect(shouldLoadEarlierTurns([prompt, ...tail], 5)).toBe(true);
+    expect(shouldLoadEarlierTurns([prompt, ...tail], 6)).toBe(false);
+    expect(shouldLoadEarlierTurns(tail, 6)).toBe(true);
+    expect(shouldLoadEarlierTurns([prompt, ...tail], 6, new Set(["u"]))).toBe(true);
+    expect(shouldLoadEarlierTurns(tail, 23)).toBe(true);
+    expect(shouldLoadEarlierTurns(tail, 24)).toBe(false);
+    expect(shouldLoadEarlierTurns([], 0)).toBe(false);
+  });
+
   it("counts user messages", () => {
     expect(userTurns([userItem("u1", 1), assistantItem("a1", 2), toolItem("t1", 3), userItem("u2", 4)])).toBe(2);
   });
@@ -141,7 +232,7 @@ describe("prependItems", () => {
 describe("groupItems", () => {
   it("shows one compaction notice across adjacent source records and preserves later compactions", () => {
     const compact = (id: string) => ({ kind: "notice" as const, id, ts: 1, level: "info" as const, text: "上下文已压缩" });
-    const rows = transcriptRows([compact("boundary"), { kind: "turn", id: "marker", ts: 1, phase: "started" }, compact("summary"), userItem("next", 2), compact("later")], false);
+    const rows = conversationTurns([compact("boundary"), { kind: "turn", id: "marker", ts: 1, phase: "started" }, compact("summary"), userItem("next", 2), compact("later")], false).flatMap(turn => turn.blocks);
     expect(rows.map(row => row.id)).toEqual(["boundary", "next", "later"]);
   });
   it("leaves out command bookkeeping and words a model failure plainly", () => {
@@ -188,22 +279,14 @@ describe("groupItems", () => {
       userItem("u2", 9000, "what is <agent-message> used for?"),
     ];
     expect(userTurns(items)).toBe(2);
-    const rows = transcriptRows(items, false);
-    expect(rows.map((row) => row.kind)).toEqual(["user", "progress", "assistant", "user"]);
-    const progress = rows[1];
-    expect(progress?.kind).toBe("progress");
-    if (progress?.kind === "progress") {
-      expect(progress.blocks).toHaveLength(1);
-      expect(progress.blocks[0]).toMatchObject({
-        kind: "activity",
-        items: [
-          { id: "t1" },
-          { id: "q-agent", kind: "tool", name: "AgentMessage", input: "子 Agent a857eeb3", status: "ok", output: "RELEASE GATE PASSED." },
-          { id: "t2" },
-          { id: "q-cross", kind: "tool", name: "AgentMessage", input: "会话 nex-bot-fa", status: "ok", output: "Coordination update" },
-        ],
-      });
-    }
+    const turns = conversationTurns(items, false);
+    expect(turns.flatMap(turn => turn.blocks.map(block => block.kind))).toEqual(["user", "assistant", "user"]);
+    expect(turns[0].legacyDetails).toMatchObject([
+      { id: "t1" },
+      { id: "q-agent", kind: "tool", name: "AgentMessage", input: "子 Agent a857eeb3", status: "ok", output: "RELEASE GATE PASSED." },
+      { id: "t2" },
+      { id: "q-cross", kind: "tool", name: "AgentMessage", input: "会话 nex-bot-fa", status: "ok", output: "Coordination update" },
+    ]);
   });
 
   it("merges adjacent tool and thinking items into one activity block", () => {
@@ -228,17 +311,64 @@ describe("groupItems", () => {
   });
 });
 
-describe("activityStats", () => {
-  it("counts steps, failures and running tools", () => {
-    const stats = activityStats(asActivity([toolItem("t1", 1, "ok"), toolItem("t2", 2, "error"), toolItem("t3", 3, "running"), thinking("k", 4)]));
-    expect(stats.stepCount).toBe(4);
-    expect(stats.live).toBe(true);
-    expect(stats.steps.filter((step) => step.status === "failed")).toHaveLength(1);
-    expect(stats.steps[3].tool_name).toBe("thinking");
+describe("conversation projection", () => {
+  const info = { state: "running" as const, startedAt: 100, hasDetails: true, revision: "r1" };
+  const turnId = "raw:1";
+  const user = { ...userItem("u1", 100), turnId, turnInfo: info, seq: 4 };
+  const provisional = { ...assistantItem("draft", 200), turnId, seq: 5 };
+
+  it("uses turn anchors for history and never prefetches raw pages for this view", () => {
+    expect(oldestId([user])).toBe(turnId);
+    expect(shouldLoadEarlierTurns([user], 0)).toBe(false);
+    const [turn] = conversationTurns([user, { ...userItem("steer", 150), turnId }, provisional], true);
+    expect(turn.blocks.map(block => block.id)).toEqual(["u1", "steer", "draft"]);
+    expect(turn.info).toBe(info);
+    expect(turn.legacyDetails).toBeUndefined();
   });
 
-  it("is not live without a running tool", () => {
-    expect(activityStats(asActivity([toolItem("t1", 1, "ok")])).live).toBe(false);
+  it("keeps one enriched compact notice after a projected final without a command bubble", () => {
+    const notice = { kind: "notice" as const, level: "info" as const, ts: 202, text: "上下文已压缩" };
+    const summary = "上下文已压缩 · 527K → 38K";
+    const turns = conversationTurns([
+      user,
+      { kind: "assistant", id: "reply", text: "完成", ts: 200, replyPhase: "final", turnId },
+      { ...notice, id: "boundary", turnId },
+      { ...userItem("command", 203, "/compact 保留接口"), turnId: "next", turnInfo: info },
+      { ...notice, id: "summary", turnId: "next", text: summary },
+      { ...notice, id: "repeat", turnId: "next" },
+    ], false);
+    expect(turns[0].conclusion).toBe("reply");
+    const blocks = turns.flatMap(turn => turn.blocks);
+    expect(blocks.map(block => block.id)).toEqual(["u1", "reply", "boundary"]);
+    expect(blocks.at(-1)).toMatchObject({ kind: "notice", text: summary });
+  });
+
+  it("updates metadata in place and retracts a provisional answer even on a shorter reset", () => {
+    const initial = { epoch: 1, view: "conversation" as const, items: [user, provisional], more: false };
+    const updated = { ...user, turnInfo: { ...info, preview: "发现问题", revision: "r2" } };
+    const delta = applyTranscriptDelta(initial, { items: [updated], removeIds: [provisional.id] });
+    expect(delta.items).toEqual([updated]);
+    expect(applyTranscriptSnapshot(initial, { ...initial, items: [updated] })).toEqual(delta);
+    const ended = { ...user, turnInfo: { ...info, state: "ended" as const, endedAt: 250 } };
+    expect(applyTranscriptDelta(initial, { items: [ended] }).items).toEqual([ended, provisional]);
+  });
+
+  it("reconciles whole turns while preserving previous pages and newer live prompts", () => {
+    const first = { ...user, turnId: "raw:0", id: "first", seq: 1 };
+    const latest = { ...user, turnId: "raw:2", id: "last", seq: 6 };
+    const current = { epoch: 1, view: "conversation" as const, items: [first, user, provisional, latest], more: false };
+    const replacement = { ...user, id: "changed-first-visible-id", seq: 3 };
+    const reset = { epoch: 1, view: "conversation" as const, items: [replacement], more: true };
+    expect(applyTranscriptSnapshot(current, reset)).toEqual({ ...current, items: [first, replacement, latest] });
+    expect(applyTranscriptSnapshot(current, { ...reset, epoch: 2 })).toEqual({ ...reset, epoch: 2 });
+  });
+
+  it("keeps each interruption visible once, even for a placeholder-only turn", () => {
+    const aborted = { ...info, state: "aborted" as const };
+    const [turn] = conversationTurns([{ ...user, turnInfo: aborted }, { id: "stop", ts: 200, kind: "notice", level: "info", text: "已中断", turnId }], false);
+    expect(turn.blocks.map(block => block.id)).toEqual(["u1", "stop"]);
+    const [empty] = conversationTurns([{ id: "stop", ts: 200, kind: "turn", phase: "aborted", turnId, turnInfo: aborted }], false);
+    expect(empty.blocks).toHaveLength(1);
   });
 });
 
@@ -268,17 +398,17 @@ describe("replyTails", () => {
   });
 });
 
-describe("progress duration", () => {
-  it("records elapsed turn duration on folded progress rows and formats it cleanly", () => {
+describe("turn duration", () => {
+  it("records elapsed time on a legacy turn without adding a progress row", () => {
     const start = 1_700_000_000_000;
-    const rows = transcriptRows([
+    const [turn] = conversationTurns([
       userItem("u1", start, "帮我排查"),
       toolItem("t1", start + 5_000, "ok"),
       assistantItem("a1", start + 4 * 60_000, "已定位原因"),
     ], false);
-    const progress = rows.find((row) => row.kind === "progress");
-    expect(progress).toMatchObject({ kind: "progress", durationMs: 4 * 60_000 });
-    expect(formatWorkDuration(progress?.kind === "progress" ? progress.durationMs : undefined)).toBe("用时 4分钟");
+    expect(turn.blocks.map(block => block.id)).toEqual(["u1", "a1"]);
+    expect(turn.conclusion).toBe("a1");
+    expect(formatWorkDuration(turn.info.endedAt! - turn.info.startedAt)).toBe("用时 4分钟");
     expect(formatWorkDuration(500)).toBeUndefined();
     expect(formatWorkDuration(12_000)).toBe("用时 12秒");
     expect(formatWorkDuration(90 * 60_000)).toBe("用时 1小时30分钟");

@@ -84,6 +84,93 @@ class CoreClient(
         bearer = null,
     )
 
+    /** Texts a login code to [phone]. Verification may lead to an account choice. */
+    suspend fun startSmsLogin(phone: String, name: String, clientInstanceId: String? = null): LoginTransaction = post(
+        "/api/auth/start",
+        jsonBody("method" to "sms", "account" to phone, "name" to name, "clientInstanceId" to clientInstanceId),
+        LoginTransaction.serializer(),
+        bearer = null,
+    )
+
+    /** A wrong code is a 401 and leaves the transaction open for another try. */
+    suspend fun respondSmsLogin(transaction: LoginTransaction, code: String): LoginResult {
+        val body = jsonBody(
+            "transactionId" to transaction.transactionId,
+            "bindingToken" to transaction.bindingToken,
+            "stepId" to transaction.stepId,
+            "code" to code,
+        )
+        return decodeLogin(execute("POST", "/api/auth/respond", body, null))
+    }
+
+    suspend fun linkAccount(step: AccountChoice, email: String, password: String): SessionInfo =
+        respondChoice(step, "link", "email" to email, "password" to password)
+
+    suspend fun registerAccount(step: AccountChoice): SessionInfo = respondChoice(step, "register")
+
+    private suspend fun respondChoice(step: AccountChoice, choice: String, vararg credentials: Pair<String, String>): SessionInfo = post(
+        "/api/auth/respond",
+        jsonBody(
+            "transactionId" to step.transactionId,
+            "bindingToken" to step.bindingToken,
+            "stepId" to step.stepId,
+            "choice" to choice,
+            *credentials,
+        ),
+        SessionInfo.serializer(),
+        bearer = null,
+    )
+
+    /**
+     * Opens a Google or Apple login in the system browser. `appReturn` makes
+     * Core's last page send the browser to `nexbot://auth/complete`, which only
+     * brings the app back; the session itself comes from [pollLogin].
+     */
+    suspend fun startBrowserLogin(provider: String, name: String, clientInstanceId: String? = null): BrowserLoginTransaction = post(
+        "/api/auth/start",
+        jsonBody(
+            "method" to "browser",
+            "provider" to provider,
+            "name" to name,
+            "clientInstanceId" to clientInstanceId,
+            "appReturn" to true,
+        ),
+        BrowserLoginTransaction.serializer(),
+        bearer = null,
+    )
+
+    /** Only HTTP 202 keeps polling. A session or an account decision ends the browser wait. */
+    suspend fun pollLogin(login: BrowserLoginTransaction): LoginResult? {
+        val response = execute(
+            "POST",
+            "/api/auth/poll",
+            jsonBody("transactionId" to login.transactionId, "bindingToken" to login.bindingToken),
+            null,
+        )
+        if (response.code == 202) {
+            response.close()
+            return null
+        }
+        return decodeLogin(response)
+    }
+
+    private suspend fun decodeLogin(response: Response): LoginResult {
+        val body = decode(response, JsonObject.serializer())
+        return try {
+            if (body["status"]?.jsonPrimitive?.contentOrNull == "choose_account") {
+                require(response.code == 200)
+                CoreJson.decodeFromJsonElement(AccountChoice.serializer(), body).also {
+                    require(it.provider in setOf("phone", "google", "apple"))
+                    require(it.transactionId.isNotBlank() && it.bindingToken.isNotBlank() && it.stepId.isNotBlank())
+                }
+            } else {
+                CoreJson.decodeFromJsonElement(SessionInfo.serializer(), body).also { require(it.token.isNotBlank()) }
+            }
+        } catch (_: Exception) {
+            throw CoreException(response.code, "服务器返回了无法解析的数据")
+        }
+    }
+
     /** Re-verify a saved token on a cold start. The caller compares `coreId` to the saved one. */
     suspend fun resume(savedToken: String): ResumedSession = post(
         "/api/session",
@@ -107,6 +194,9 @@ class CoreClient(
     }
 
     suspend fun clients(): ClientSessions = get("/api/clients", ClientSessions.serializer())
+
+    /** Single-use DCP ticket, kept separate from the UI transport and never persisted. */
+    suspend fun phoneTicket(): JsonObject = post("/api/devices/phone", EMPTY_BODY, JsonObject.serializer())
 
     suspend fun revokeSession(sessionId: String) {
         post("/api/clients/revoke", jsonBody("sessionId" to sessionId), OkReply.serializer())

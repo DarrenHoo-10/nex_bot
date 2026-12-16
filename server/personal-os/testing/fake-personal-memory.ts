@@ -1,5 +1,8 @@
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { tokens } from '../token-estimate.ts';
+
+const fixtureFetch = globalThis.fetch;
 
 /** What the stricter extraction (RETAIN_INSTRUCTION) leaves out: the assistant's narration and one-off process details. */
 export const NOISE = /^(我已|我正在|正在|已为你|好的，我)|进程号|\bPID\b|\bpid[ =:]*\d+|\/tmp\/|临时文件|截图/i;
@@ -10,7 +13,7 @@ export const NOISE = /^(我已|我正在|正在|已为你|好的，我)|进程�
 export const worthKeeping = (role: string, value: string) => role === 'episode' || value.includes('记住') || (!NOISE.test(value) && (role !== 'assistant' || /解决方法|约定|结论/.test(value)));
 
 // Synthetic responses exercise the complete provider boundary, not model quality.
-export async function startFakePersonalMemory() {
+export async function startFakePersonalMemory(probeFetch: typeof fetch = fixtureFetch) {
   const requests: Array<Record<string, unknown>>=[];
   const scripts:Array<{action:string;args:Record<string,unknown>}|string>=[];
   // Streamed answers report the input a provider would count: the offline estimate of the request times this scale.
@@ -20,7 +23,11 @@ export async function startFakePersonalMemory() {
     if(req.url==='/v1/models'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:[{id:'fixture-chat'},{id:'fixture-memory'}]}));return;}
     const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));
     const body=JSON.parse(Buffer.concat(chunks).toString());requests.push(body);
-    if(override){const result=await override(body);if(result!==undefined){res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));return;}}
+    if(override){
+      const result=await override(body);
+      if(result instanceof Response){res.statusCode=result.status;res.end(await result.text());return;}
+      if(result!==undefined){res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));return;}
+    }
     const messages=body.messages as Array<{role:string;content:string}>;
     const instruction=messages.find(message=>message.role==='system')?.content??'';
     const input=messages.at(-1)?.content??'';
@@ -69,7 +76,29 @@ export async function startFakePersonalMemory() {
     for(const frame of [{choices:[{index:0,delta,finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:script&&typeof script!=='string'?'tool_calls':'stop'}],usage:{prompt_tokens:Math.max(400,Math.ceil(tokens(body)*usageScale)),completion_tokens:20,prompt_tokens_details:{cached_tokens:100}}}])res.write(`data: ${JSON.stringify({id:'synthetic',object:'chat.completion.chunk',...frame})}\n\n`);
     res.end('data: [DONE]\n\n');
   });
-  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
-  const address=server.address();if(!address||typeof address==='string')throw new Error('Fixture failed');
-  return {origin:`http://127.0.0.1:${address.port}`,requests,scripts,setOverride(fn:typeof override){override=fn;},setUsageScale(value:number){usageScale=value;},async close(){server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}};
+  const close = () => new Promise<void>(resolve => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+  for (let attempt = 1; ; attempt++) {
+    await once(server.listen(0, '127.0.0.1'), 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing memory fixture address');
+      const origin = `http://127.0.0.1:${address.port}`;
+      // Windows can assign a port Fetch blocks. Probe the static model list before any chat request.
+      const response = await probeFetch(origin + '/v1/models', { signal: AbortSignal.timeout(5000) });
+      await response.arrayBuffer();
+      if (!response.ok) throw new Error(`Memory fixture probe returned HTTP ${response.status}`);
+      return {
+        origin, requests, scripts, close,
+        setOverride(fn: typeof override) { override = fn; },
+        setUsageScale(value: number) { usageScale = value; },
+      };
+    } catch (error) {
+      await close();
+      const badPort = error instanceof Error && error.cause instanceof Error && error.cause.message === 'bad port';
+      if (!badPort || attempt >= 8) throw error;
+    }
+  }
 }

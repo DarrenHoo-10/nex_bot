@@ -28,11 +28,16 @@ export interface RequestCardProps {
   onAnswer(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
   /** Total pending requests currently queued in this session (shows `待审 1 / N` when > 1). */
   queueCount?: number;
+  keepDraft?: boolean;
   /** When true, pending request collapses into a compact bar above the composer. */
   minimized?: boolean;
   onMinimize?(): void;
   onExpand?(): void;
 }
+
+// A floating conversation unmounts on collapse or switch. Key drafts by the
+// live request, so a resolved or replaced card cannot transfer answers to a new one.
+const drafts = new WeakMap<RequestRecord, { selection: Selection; other: OtherAnswers; index: number }>();
 
 const OPTION_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -178,19 +183,27 @@ export function RequestCard({
   now,
   onAnswer,
   queueCount = 1,
+  keepDraft,
   minimized = false,
   onMinimize,
   onExpand,
 }: RequestCardProps) {
   const { view } = record;
   const state = cardState(record, now);
-  const [selection, setSelection] = useState<Selection>({});
-  const [other, setOther] = useState<OtherAnswers>({});
-  const [stepState, setStepState] = useState<{ id: string; index: number }>({ id: view.id, index: 0 });
+  const pending = state === "pending";
+  const question = view.kind === "question";
+  const saved = keepDraft && pending && question ? drafts.get(record) : undefined;
+  const [selection, setSelection] = useState<Selection>(saved?.selection ?? {});
+  const [other, setOther] = useState<OtherAnswers>(saved?.other ?? {});
+  const [stepState, setStepState] = useState<{ id: string; index: number }>({ id: view.id, index: saved?.index ?? 0 });
   const [busy, setBusy] = useState<CliAnswerDecision | "always" | null>(null);
   const [error, setError] = useState("");
   const [detail, setDetail] = useState<DetailSheetState | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (keepDraft && pending && question) drafts.set(record, { selection, other, index: stepState.index });
+  }, [record, keepDraft, pending, question, selection, other, stepState.index]);
 
   useEffect(() => {
     setDetail(null);
@@ -203,8 +216,6 @@ export function RequestCard({
       </article>
     );
   }
-  const pending = state === "pending";
-  const question = view.kind === "question";
   const canAlways = !question && view.always === true;
 
   const run = async (decision: CliAnswerDecision, always = false) => {

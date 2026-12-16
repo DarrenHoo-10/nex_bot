@@ -108,6 +108,8 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var deviceId: String
     public var engine: CliEngine
     public var cwd: String
+    /// Main checkout for grouping the pending row, not the directory to launch in.
+    public var repoRoot: String?
     /// a new worktree on this branch; nil runs in `cwd` itself
     public var branch: String?
     /// base branch for a new worktree; nil uses the repository's current HEAD
@@ -129,9 +131,10 @@ public struct CliLaunchRequest: Sendable, Hashable {
     /// nil leaves the computer's default (full access); only sent to computers that list `permissions`
     public var permissions: CliPermissionMode?
     public var images: [CliImageUpload]
-    public init(deviceId: String, engine: CliEngine, cwd: String, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
+    public init(deviceId: String, engine: CliEngine, cwd: String, repoRoot: String? = nil, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
                 permissions: CliPermissionMode? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false) {
-        self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
+        self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.repoRoot = repoRoot
+        self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
         self.message = message; self.model = model; self.effort = effort; self.createDir = createDir
         self.permissions = permissions
         self.images = images
@@ -295,6 +298,6 @@ public enum CliLaunches {
         if case .failed = launch.phase { failed = true }
         return CliSession(key: launch.key, deviceId: launch.request.deviceId, engine: launch.request.engine, nativeId: String(launch.key.split(separator: ":").last ?? ""),
                           cwd: launch.request.cwd, title: first.isEmpty ? "新会话" : String(first.prefix(80)), gitBranch: launch.request.branch ?? launch.request.switchBranch,
-                          state: failed ? .stopped : .running, lastActivityAt: launch.createdAt, repoRoot: launch.request.cwd, permissions: launch.request.permissions)
+                          state: failed ? .stopped : .running, lastActivityAt: launch.createdAt, repoRoot: launch.request.repoRoot, permissions: launch.request.permissions)
     }
 }
