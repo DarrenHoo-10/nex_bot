@@ -11,7 +11,7 @@ export function installLocalUi(session, directory, getOrigin, onExtraRequest) {
     for (const item of readdirSync(folder, { withFileTypes: true })) {
       const relative = prefix + item.name;
       if (item.isDirectory() && ["assets", "companions", "companions/plush"].includes(relative)) collect(path.join(folder, item.name), relative + "/");
-      else if (item.isFile() && (relative.startsWith("assets/") || relative.startsWith("companions/plush/") || ["index.html", "personal.html", "app-icon.svg", "html-preview.html"].includes(relative))) {
+      else if (item.isFile() && (relative.startsWith("assets/") || relative.startsWith("companions/plush/") || ["index.html", "personal.html", "html-preview.html"].includes(relative))) {
         const type = types[path.extname(item.name)];
         if (!type) continue;
         let body = readFileSync(path.join(folder, item.name));

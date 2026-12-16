@@ -1,18 +1,17 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { Check, Palette } from "lucide-react";
-import { NEXAGENT_SKINS, type NexAgentSkinId } from "./skins";
+import { Check, PawPrint } from "lucide-react";
 
-export interface SkinPickerProps {
-  skin: NexAgentSkinId;
-  onChange(skin: NexAgentSkinId): void;
+// NexAgent used to offer five visual skins here (removed 2026-12-16: one look,
+// light/dark follows the system). The menu keeps the composer companions toggle.
+export interface CompanionsMenuProps {
   companionsEnabled?: boolean;
-  onCompanionsChange?(enabled: boolean): void;
+  onCompanionsChange(enabled: boolean): void;
 }
 
 const POPOVER_VARS = ["--na-paper", "--na-ink", "--na-line", "--na-hover", "--na-soft", "--na-accent"] as const;
 
-export function SkinPicker({ skin, onChange, companionsEnabled, onCompanionsChange }: SkinPickerProps) {
+export function CompanionsMenu({ companionsEnabled, onCompanionsChange }: CompanionsMenuProps) {
   const [open, setOpen] = useState(false);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -68,44 +67,18 @@ export function SkinPicker({ skin, onChange, companionsEnabled, onCompanionsChan
         ref={buttonRef}
         type="button"
         className="icon-button na-nav-icon"
-        aria-label="切换皮肤"
+        aria-label="桌宠"
         aria-haspopup="menu"
         aria-expanded={open}
-        title="切换皮肤"
+        title="桌宠"
         onClick={() => (open ? setOpen(false) : openMenu())}
       >
-        <Palette size={15} />
+        <PawPrint size={15} />
       </button>
       {open && popoverStyle
         ? createPortal(
-            <div ref={menuRef} className="na-skin-popover" role="menu" aria-label="NexAgent 皮肤" style={popoverStyle}>
-              {NEXAGENT_SKINS.map((item) => {
-                const selected = item.id === skin;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={selected}
-                    className="na-skin-option"
-                    onClick={() => {
-                      onChange(item.id);
-                      setOpen(false);
-                    }}
-                  >
-                    <span className="na-skin-swatches" aria-hidden="true">
-                      <i style={{ background: item.swatches[0] }} />
-                      <i style={{ background: item.swatches[1] }} />
-                      <i style={{ background: item.swatches[2] }} />
-                    </span>
-                    <span className="na-skin-label">{item.label}</span>
-                    {selected ? <Check size={14} /> : null}
-                  </button>
-                );
-              })}
-              {onCompanionsChange ? (
-                <>
-                  <div className="na-skin-divider" role="separator" />
+            <div ref={menuRef} className="na-skin-popover" role="menu" aria-label="桌宠" style={popoverStyle}>
+              {(
                   <button
                     type="button"
                     role="menuitemcheckbox"
@@ -117,8 +90,7 @@ export function SkinPicker({ skin, onChange, companionsEnabled, onCompanionsChan
                     <span className="na-skin-label">Claude 玩宠</span>
                     {companionsEnabled !== false ? <Check size={14} /> : null}
                   </button>
-                </>
-              ) : null}
+              )}
             </div>,
             document.body,
           )

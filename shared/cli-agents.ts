@@ -1461,7 +1461,9 @@ export type DeviceCliMessage =
   | { type: "cli.term.error"; sid: number; code: CliErrorCode }
   | { type: "cli.team.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.secret.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.todo.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> };
+  | { type: "cli.todo.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.memory.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.kb.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> };
 
 /** Core -> device. `deadlineMs` is how long the device has, counted from receipt. */
 export type CoreCliMessage =
@@ -1474,7 +1476,9 @@ export type CoreCliMessage =
   | { type: "cli.team.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
   | { type: "cli.team.config"; config: CliTeamDeviceConfig }
   | { type: "cli.secret.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
-  | { type: "cli.todo.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string };
+  | { type: "cli.todo.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
+  | { type: "cli.memory.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string }
+  | { type: "cli.kb.result"; callId: string; ok: boolean; text?: string; data?: Record<string, unknown>; error?: string };
 
 // ---------------------------------------------------------------------------
 // Browser <-> Core WebSocket (plan 5.5)
@@ -2694,6 +2698,22 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
         };
+      case "cli.memory.call":
+        return {
+          type: "cli.memory.call",
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ref: ref(o.ref),
+          command: str(o.command, 64, 1),
+          args: plainJson(rec(o.args), 0) as Record<string, unknown>,
+        };
+      case "cli.kb.call":
+        return {
+          type: "cli.kb.call",
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ref: ref(o.ref),
+          command: str(o.command, 64, 1),
+          args: plainJson(rec(o.args), 0) as Record<string, unknown>,
+        };
       default:
         return fail();
     }
@@ -2781,6 +2801,36 @@ export function parseCoreCliMessage(value: unknown): CoreCliMessage | null {
         if (!ok && !error) fail();
         return pick({
           type: "cli.todo.result" as const,
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ok,
+          text,
+          data,
+          error,
+        });
+      }
+      case "cli.memory.result": {
+        const ok = bool(o.ok);
+        const text = optStr(o, "text", ITEM_TEXT_MAX);
+        const data = present(o, "data") ? (plainJson(rec(o.data), 0) as Record<string, unknown>) : undefined;
+        const error = optStr(o, "error", CLI_LIMITS.message);
+        if (!ok && !error) fail();
+        return pick({
+          type: "cli.memory.result" as const,
+          callId: str(o.callId, CLI_LIMITS.opId, 1),
+          ok,
+          text,
+          data,
+          error,
+        });
+      }
+      case "cli.kb.result": {
+        const ok = bool(o.ok);
+        const text = optStr(o, "text", ITEM_TEXT_MAX);
+        const data = present(o, "data") ? (plainJson(rec(o.data), 0) as Record<string, unknown>) : undefined;
+        const error = optStr(o, "error", CLI_LIMITS.message);
+        if (!ok && !error) fail();
+        return pick({
+          type: "cli.kb.result" as const,
           callId: str(o.callId, CLI_LIMITS.opId, 1),
           ok,
           text,

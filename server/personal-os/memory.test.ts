@@ -145,7 +145,8 @@ it("keeps stable private banks, scopes recall and excludes credentials from the 
   f.memory.write(f.bot, { title: "私有", content: "我偏好中文" });
   f.memory.write(f.peer, { title: "同伴私有", content: "不应跨 bank 读取" });
   f.memory.write(f.bot, { title: "共享", scope: "workspace", content: "显式共享事实" });
-  f.memory.write(f.bot, { title: "配置", content: "api_key=synthetic-secret-value-123456" });
+  expect(() => f.memory.write(f.bot, { title: "配置", content: "api_key=synthetic-secret-value-123456" })).toThrow();
+  f.memory.ledger.capture(oldBank, "message", id(), 1, "api_key=synthetic-secret-value-123456", "user", "cred-capture", Date.now());
   expect(f.store.all("SELECT * FROM memory_source_registry")).toHaveLength(3);
   f.store.run("UPDATE bots SET name='新名字',instructions='新职责',version=version+1 WHERE id=?", f.bot);
   expect(f.store.get("SELECT id FROM memory_bank_bindings WHERE bot_id=?", f.bot)?.id).toBe(oldBank.id);

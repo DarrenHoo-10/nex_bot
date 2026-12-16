@@ -4,10 +4,13 @@ import { policyTools } from "./policy.ts";
 import { MemoryPrivacy, type ForgetPlan } from "./memory-privacy.ts";
 import { AssistantMemory } from './assistant-memory.ts';
 import { reviewDeletionSources } from './deleted-message-sources.ts';
-import { dropVectors, lexicalHits, sourceRow } from './retrieval-index.ts';
+import { documentVisibleSql, dropVectors, lexicalHits, sourceRow } from './retrieval-index.ts';
 import { CoreMemory } from './core-memory.ts';
 import type { Retrieval, RetrievalResult } from './retrieval.ts';
 import type { Audience } from './memory-scope.ts';
+import { looksSecret } from '../../shared/secrets.ts';
+import { UnifiedMemoryService, findDocMirrorMemoryIds, retractWorkspaceMemoriesTx } from './unified-memory.ts';
+import { MEMORY_DOC_MAX_CHARS, WikiKnowledgeService } from './wiki-kb.ts';
 
 export class MemoryModule {
   readonly personal: AssistantMemory;
@@ -15,32 +18,44 @@ export class MemoryModule {
   readonly core: CoreMemory;
   /** Hybrid retrieval over memories, episode archives and documents (and its embedding / rerank settings). */
   get retrieval(): Retrieval { return this.personal.retrieval; }
+  readonly unified: UnifiedMemoryService;
+  readonly kb: WikiKnowledgeService;
   readonly ledger: MemoryLedger;
   readonly privacy: MemoryPrivacy;
   constructor(readonly store: CoreStore, changed: () => void = () => {}, readonly fence: (plan: ForgetPlan) => void = () => {}) {
     this.personal=new AssistantMemory(store,changed);
     this.core=new CoreMemory(store);
+    this.unified = new UnifiedMemoryService(store, this.personal.retrieval.config);
     this.privacy = new MemoryPrivacy(store);
     // Replay before capture/backfill or opening history to the renderer.
     const replayed: ForgetPlan[] = [];
     this.privacy.replay((plan) => { fence(plan); replayed.push(plan); });
     this.ledger = new MemoryLedger(store, undefined, changed);
+    this.kb = new WikiKnowledgeService(store, this.personal.retrieval.config, this.ledger);
     this.personal.reviewDeletionSources = (job,signal) => reviewDeletionSources(this,job,signal);
     for (const plan of replayed) for (const bank of plan.banks) if (store.get("SELECT id FROM memory_bank_bindings WHERE id=?", bank)) this.ledger.invalidate(bank);
     for (const rule of store.all("SELECT plan_json FROM memory_forget_rules WHERE status='cleaning'")) for (const bank of (JSON.parse(String(rule.plan_json)) as ForgetPlan).banks) if (store.get("SELECT state FROM memory_bank_bindings WHERE id=?", bank)?.state === "ready") this.ledger.invalidate(bank);
   }
   list(_botId: string): Row[] {
-    return this.store.all("SELECT d.id,d.title,d.scope,d.bot_id,d.version,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active' ORDER BY d.updated_at DESC LIMIT 50", this.store.workspace, this.store.owner);
+    return this.store.all(`SELECT d.id,d.title,d.scope,d.bot_id,d.version,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.workspace_id=? AND d.owner_user_id=? AND d.status='active' AND ${documentVisibleSql('d')} ORDER BY d.updated_at DESC LIMIT 50`, this.store.workspace, this.store.owner);
   }
   read(_botId: string, documentId: string) {
-    const row = this.store.get("SELECT d.id,d.title,d.scope,d.bot_id,d.version,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status='active'", documentId, this.store.workspace, this.store.owner);
+    const row = this.store.get(`SELECT d.id,d.title,d.scope,d.bot_id,d.version,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status='active' AND ${documentVisibleSql('d')}`, documentId, this.store.workspace, this.store.owner);
     if (!row) throw new Error("记忆不存在");
     return row;
   }
   /** Documents matching a query, best first: those of a hybrid retrieval the caller already made, else BM25. */
   search(botId: string, query: string, found?: RetrievalResult): Row[] {
     const needle = text(query, 200);
-    const rows = found ? found.candidates.filter((item) => item.kind === 'document').map((item) => item.row) : lexicalHits(this.store, botId, needle, ['document']).map((hit) => hit.row);
+    const rows = found
+      ? found.candidates
+          .filter((item) => {
+            if (item.kind !== 'document') return false;
+            const live = sourceRow(this.store, 'document', botId, item.refId);
+            return Boolean(live && Number(live.version ?? 0) === Number(item.row.version ?? 0));
+          })
+          .map((item) => item.row)
+      : lexicalHits(this.store, botId, needle, ['document']).map((hit) => hit.row);
     return rows.slice(0, 10).map((row) => ({ id: row.id, title: row.title, scope: row.scope, bot_id: row.bot_id, version: row.version, content: row.content }));
   }
   prompt(botId: string, audience: Audience = 'private') {
@@ -62,7 +77,8 @@ export class MemoryModule {
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND status!='deleted'",botId)) throw new Error("助手不存在");
     const scope = data.scope === "workspace" ? "workspace" : "bot";
     const documentId = typeof data.documentId === "string" ? text(data.documentId, 100) : id();
-    const title = text(data.title, 200), content = text(data.content, 20_000);
+    const title = text(data.title, 200), content = text(data.content, MEMORY_DOC_MAX_CHARS);
+    if (looksSecret(title) || looksSecret(content)) throw new Error("记忆内容包含疑似密钥或凭据，已拒绝写入；请使用 nex secret 管理凭据");
     const expectedVersion = Number(data.expectedVersion ?? 0);
     if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) throw new Error("记忆版本无效");
     return this.store.transaction(() => {
@@ -74,7 +90,28 @@ export class MemoryModule {
       if (old && old.status !== "active") throw new Error("记忆已删除");
       if (Number(old?.version ?? 0) !== expectedVersion) throw new Error("记忆已被更新，请重新读取后提交");
       const contentHash = hash(content), storageKey = `memory/${documentId}`;
-      const source = JSON.stringify({ actor: callId ? "agent" : "owner", callId: callId ?? null, generatedBy });
+      let origin: "nexagent-decisions" | undefined = generatedBy;
+      if (!origin && old?.source_json) {
+        try {
+          const parsed = JSON.parse(String(old.source_json));
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            ((parsed as Record<string, unknown>).generatedBy === "nexagent-decisions" ||
+              (parsed as Record<string, unknown>).origin === "nexagent-decisions")
+          ) {
+            origin = "nexagent-decisions";
+          }
+        } catch { /* ignore */ }
+      }
+      // Keep `generatedBy` strictly for trusted generator writes (controls SQLite privacy_epoch exemption);
+      // preserve `origin` across manual edits so project-scoped provenance is never lost.
+      const source = JSON.stringify({
+        actor: callId ? "agent" : "owner",
+        callId: callId ?? null,
+        ...(generatedBy ? { generatedBy } : {}),
+        ...(origin ? { origin } : {}),
+      });
       if (!old) this.store.insert("memory_documents", { id: documentId, ...this.store.scope(), scope, bot_id: scope === "bot" ? botId : null, title, storage_key: storageKey, content_hash: contentHash, source_json: source, status: "active", created_at: now(), updated_at: now() });
       else this.store.run("UPDATE memory_documents SET title=?,content_hash=?,source_json=?,updated_at=?,version=version+1 WHERE id=? AND version=?", title, contentHash, source, now(), documentId, expectedVersion);
       this.store.run("INSERT INTO memory_content VALUES(?,?) ON CONFLICT(document_id) DO UPDATE SET content=excluded.content", documentId, content);
@@ -85,6 +122,7 @@ export class MemoryModule {
       this.store.insert("memory_document_versions", { document_id: documentId, version: result.version, title, content, content_hash: contentHash });
       if (old) this.ledger.retractDocument(documentId);
       this.ledger.document(this.store.get("SELECT d.*,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?", documentId)!);
+      if (old?.book_id) this.kb.syncBookAfterDocumentChange(String(old.book_id), documentId, false);
       if (callId) {
         this.store.insert("memory_write_receipts", { tool_call_id: callId, ...this.store.scope(), bot_id: botId, target_kind: "memory", memory_document_id: documentId, expected_version: expectedVersion, committed_version: expectedVersion + 1, content_hash: contentHash, storage_key: storageKey, result_hash: hash(JSON.stringify(result)), committed_at: now() });
         this.store.run("UPDATE tool_calls SET status='succeeded',result_json=?,result_hash=?,version=version+1 WHERE id=?", JSON.stringify(result), hash(JSON.stringify(result)), callId);
@@ -95,27 +133,45 @@ export class MemoryModule {
   }
   remove(documentId: string, expectedVersion: number) {
     this.store.transaction(() => {
+      const existing = this.store.get("SELECT book_id FROM memory_documents WHERE id=? AND status='active'", documentId);
       if (this.store.run("UPDATE memory_documents SET status='deleted',version=version+1,updated_at=? WHERE id=? AND version=? AND status='active'", now(), documentId, expectedVersion).changes !== 1) throw new Error("记忆版本已变化");
       this.store.run("DELETE FROM memory_search WHERE document_id=?", documentId);
       dropVectors(this.store, "document", documentId);
       this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", documentId);
       this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", documentId);
       this.ledger.retractDocument(documentId);
+      if (existing?.book_id) this.kb.syncBookAfterDocumentChange(String(existing.book_id), documentId, true);
+      // Retract any workspace_memories mirrored from this document (and their full supersede chains)
+      retractWorkspaceMemoriesTx(this.store, findDocMirrorMemoryIds(this.store, documentId), "delete");
       this.store.audit("memory.delete", "memory", documentId, { expectedVersion });
     });
   }
   forget(botId: string, selector: Record<string, unknown>, revision: string) {
-    const plan = this.privacy.preview(botId, selector);
-    if (revision !== plan.revision) throw new Error("清理范围已变化，请重新预览");
-    const record = this.privacy.persist(plan);
+    let plan!: ForgetPlan;
+    let record!: { id: string; plan: ForgetPlan };
     this.store.transaction(() => {
+      // Acquire SQLite IMMEDIATE write lock first, verify revision under lock, persist journal ONLY after acceptance
+      // (still before any SQLite mutation), then fence & redact under the same write lock so no concurrent mutation
+      // can race between preview, journal persistence, and redaction.
+      const livePlan = this.privacy.preview(botId, selector);
+      if (livePlan.revision !== revision) throw new Error("清理范围已变化，请重新预览");
+      plan = livePlan;
+      record = this.privacy.persist(plan);
       this.store.insert("memory_forget_rules", { id: record.id, selector_hash: plan.selectorHash, plan_json: JSON.stringify(plan), status: "pending", created_at: now() });
       for (const bank of plan.banks) this.store.run("UPDATE memory_bank_bindings SET state='quarantined' WHERE id=?", bank);
+      this.fence(plan);
+      this.privacy.redact(plan, record.id);
+      for (const bank of plan.banks) this.ledger.invalidate(bank);
     });
-    this.fence(plan);
-    this.store.transaction(() => { this.privacy.redact(plan, record.id); for (const bank of plan.banks) this.ledger.invalidate(bank); });
     this.ledger.changed(); void this.ledger.flush();
-    return { id: record.id, status: plan.banks.length ? "cleaning" : "completed", documents: plan.documents.length, messages: plan.messages.length };
+    return {
+      id: record.id,
+      status: plan.banks.length ? "cleaning" : "completed",
+      documents: plan.documents.length,
+      messages: plan.messages.length,
+      workspaceMemories: plan.workspaceMemories?.length ?? 0,
+      kbBooks: plan.kbBooks?.length ?? 0,
+    };
   }
   consume(taskId: string, references: string[] = [], documents: string[] = []) {
     const bot = this.store.get("SELECT bot_id FROM tasks WHERE id=?", taskId)?.bot_id;
@@ -139,6 +195,7 @@ export class MemoryModule {
     const source = this.store.get("SELECT s.* FROM memory_source_registry s JOIN memory_bank_bindings b ON b.id=s.bank_id WHERE s.id=? AND s.status='active'", ref);
     if (!source) throw new Error("来源已撤回或不可见");
     if (source.source_kind === 'message' && !this.store.get("SELECT id FROM visible_agent_messages WHERE id=?",source.original_id)) throw new Error("消息已删除");
+    if (source.source_kind === 'document' && !this.store.get(`SELECT d.id FROM memory_documents d WHERE d.id=? AND d.status='active' AND ${documentVisibleSql('d')}`, source.original_id)) throw new Error("来源已撤回或不可见");
     const payload = this.ledger.source(source); if (!payload) throw new Error("来源已变化");
     return { ref, sourceClass: source.source_class, content: payload.content, contentHash: source.content_hash };
   }

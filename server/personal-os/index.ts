@@ -19,6 +19,8 @@ import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
 import { CliSecretService } from "./cli-agents/secrets.ts";
 import { CliTodoService } from "./cli-agents/todos.ts";
+import { CliMemoryKbService } from "./cli-agents/memory-kb.ts";
+import { normalizeProjectKey } from "./unified-memory.ts";
 import { cliErrorResult, CliAgentRoutes, readCliAttachment } from "./cli-agents/routes.ts";
 import { SITE_PREFIX, fileSessionKey, type FileBytes } from "./cli-agents/files.ts";
 import {
@@ -232,13 +234,36 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.memory.personal.health = health;
   // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
   const nexagentMemory = new NexAgentMemory(store, runtime.memory);
-  runtime.memory.personal.external = () => nexagentMemory.process();
+  runtime.memory.personal.external = async () => await nexagentMemory.tick();
   const bookshelf = new MemoryBookshelf(runtime.memory);
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
-  // What the coding agents remember about a repository, read-only, for memory.search with `project` (docs/plans/memory-v2.md section 8).
+  // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
+  // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
   const bridge = bridgeFromEnvironment();
+  runtime.projectMemory = async (project, query) => {
+    const localProjectKey = normalizeProjectKey(project, { fromPath: true });
+    if (localProjectKey) {
+      const native = await runtime.memory.unified.recall(query, {
+        projectKey: localProjectKey,
+        projectOnly: true,
+        includeKb: false,
+        limit: 8,
+      });
+      if (native.hits.length) {
+        return native.hits.map((h) => {
+          const raw = h.title ? `${h.title}：${h.content}` : h.content;
+          return {
+            text: raw.length > 500 ? `${raw.slice(0, 499)}…` : raw,
+            type: h.kind,
+            when: h.updatedAt ? new Date(h.updatedAt).toISOString().slice(0, 10) : undefined,
+          };
+        });
+      }
+    }
+    if (bridge) return await projectKnowledge(bridge, project, query);
+    return [];
+  };
   if (bridge) {
-    runtime.projectMemory = (project, query) => projectKnowledge(bridge, project, query);
     // The banks of the projects the user worked on in NexAgent this week are watched too: a bank that stopped taking
     // memories becomes a todo, as Core's own conditions do (memory-health.ts).
     health.external = async () => {
@@ -321,6 +346,10 @@ export async function createPersonalApp(options: AppOptions) {
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
+  const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
+  cliHub.setAutoContextProvider((cwd, prompt, signal) =>
+    nexagentMemory.autoContext(cwd, prompt, prompt.trim() ? "recall" : "index", signal),
+  );
   const inFlightWakeups = new Set<string>();
   let wakeupScheduled = false;
   const wakeupPage = 50;
@@ -978,7 +1007,101 @@ export async function createPersonalApp(options: AppOptions) {
         const data = request.method === "POST" ? await body(request) : {};
         if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
         const path = url.pathname.slice("/api/memory/library/".length);
+        const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
+        if (written !== undefined) { changed(); json(response, 200, written); return; }
         json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
+      }
+      if (url.pathname === "/api/memory/items" || url.pathname.startsWith("/api/memory/items/") || url.pathname === "/api/memory/auto-context") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有管理记忆的权限");
+        if (mutating && (request.headers["sec-fetch-site"] === "cross-site" || !request.headers["content-type"]?.startsWith("application/json"))) throw new IdentityError(403, "请求来源无效");
+        const data = request.method === "POST" ? await body(request) : {};
+        if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
+        if (url.pathname === "/api/memory/auto-context" && request.method === "POST") {
+          const mode = data.mode === "recall" || data.mode === "none" ? data.mode : "index";
+          const contextText = await nexagentMemory.autoContext(data.cwd, typeof data.prompt === "string" ? data.prompt : undefined, mode);
+          json(response, 200, { text: contextText }); return;
+        }
+        const sub = url.pathname === "/api/memory/items" ? "" : url.pathname.slice("/api/memory/items/".length);
+        if (request.method === "GET" && sub === "") {
+          const rawProject = url.searchParams.get("project");
+          json(response, 200, {
+            items: runtime.memory.unified.list({
+              projectKey: rawProject === "all" ? null : rawProject,
+              allScopes: url.searchParams.get("all") === "1" || rawProject === "all",
+              projectOnly: url.searchParams.get("projectOnly") === "1",
+              limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 50,
+            }),
+          }); return;
+        }
+        if (request.method === "GET" && sub === "status") {
+          json(response, 200, runtime.memory.unified.status()); return;
+        }
+        if (request.method === "POST" && sub === "recall") {
+          const rawProject = typeof data.project === "string" ? data.project.trim() : undefined;
+          json(response, 200, await runtime.memory.unified.recall(text(data.query, 1000), {
+            projectKey: rawProject === "all" ? null : rawProject,
+            allScopes: data.all === true || rawProject === "all",
+            projectOnly: data.projectOnly === true,
+            includeKb: data.includeKb === true,
+            limit: typeof data.limit === "number" ? data.limit : 10,
+          })); return;
+        }
+        if (request.method === "POST" && sub === "create") {
+          const sourceKind = typeof data.sourceKind === "string" && data.sourceKind.trim() ? data.sourceKind.trim().slice(0, 48) : "ui";
+          if (sourceKind === "session_auto" && !store.get("SELECT enabled FROM workspace_memory_settings WHERE id=1")?.enabled) {
+            json(response, 200, { created: false, skipped: "memory_disabled" }); return;
+          }
+          const rawExplicitProject = typeof data.project === "string" ? data.project.trim() : "";
+          if (rawExplicitProject.toLowerCase() === "all") {
+            json(response, 400, { error: "不能使用 project=all 创建记忆" }); return;
+          }
+          const normalizedProject = rawExplicitProject
+            ? normalizeProjectKey(rawExplicitProject)
+            : typeof data.cwd === "string" && data.cwd.trim()
+              ? (() => {
+                  const p = projectOf(data.cwd);
+                  return p === "未知项目" ? null : normalizeProjectKey(p, { fromPath: true });
+                })()
+              : null;
+          if (sourceKind === "session_auto" && data.scope !== "workspace" && !normalizedProject) {
+            json(response, 200, { created: false, skipped: "no_project" }); return;
+          }
+          const created = await runtime.memory.unified.create({
+            content: text(data.content, 10_000),
+            ...(typeof data.title === "string" ? { title: data.title } : {}),
+            ...(normalizedProject ? { projectKey: normalizedProject } : rawExplicitProject ? { projectKey: rawExplicitProject } : {}),
+            ...(typeof data.scope === "string" ? { scope: data.scope as "workspace" | "project" | "bot" } : {}),
+            ...(typeof data.botId === "string" ? { botId: data.botId } : {}),
+            ...(typeof data.kind === "string" ? { kind: data.kind as "fact" | "decision" | "rule" | "lesson" | "observation" } : {}),
+            ...(Array.isArray(data.tags) ? { tags: data.tags.filter((v): v is string => typeof v === "string") } : {}),
+            sourceKind,
+            actor: "owner",
+          });
+          changed(); json(response, 200, created); return;
+        }
+        if (request.method === "POST" && sub === "update") {
+          const updated = await runtime.memory.unified.update({
+            id: text(data.id, 100),
+            ...(typeof data.title === "string" ? { title: data.title } : {}),
+            ...(typeof data.content === "string" ? { content: data.content } : {}),
+            ...(typeof data.expectedVersion === "number" ? { expectedVersion: data.expectedVersion } : {}),
+            supersede: data.supersede === true,
+            actor: "owner",
+          });
+          changed(); json(response, 200, updated); return;
+        }
+        if (request.method === "POST" && sub === "delete") {
+          const deleted = runtime.memory.unified.delete(
+            text(data.id, 100),
+            typeof data.expectedVersion === "number" ? data.expectedVersion : undefined,
+            "owner",
+          );
+          changed(); json(response, 200, deleted); return;
+        }
+        if (request.method === "POST" && sub === "embed") {
+          json(response, 200, await runtime.memory.unified.embedPending(typeof data.limit === "number" ? data.limit : 64)); return;
+        }
+        throw new IdentityError(404, "记忆接口不存在");
       }
       if (url.pathname === "/api/memory/core" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取核心记忆的权限" }); return; }
@@ -1734,7 +1857,7 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
@@ -1745,7 +1868,7 @@ export async function createPersonalApp(options: AppOptions) {
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode stream ends its own.
-    cliStream.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close();
+    cliStream.close(); cliMemoryKb.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
     try { archiveUploads.close(); } finally { store.close(); }

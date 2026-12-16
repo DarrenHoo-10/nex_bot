@@ -246,13 +246,25 @@ public struct ForgetPreview: RowBacked {
     public var documents: [String] { list("documents") }
     public var messages: [String] { list("messages") }
     public var tasks: [String] { list("tasks") }
+    public var workspaceMemories: [String] { list("workspaceMemories") }
+    public var kbBooks: [String] { list("kbBooks") }
     /// Bot ids affected.
     public var bots: [String] { list("bots") }
     public var revision: String { row.string("revision") ?? "" }
     /// The confirmation detail of the web dialog; `botNames` maps ids to names (missing ones show 已归档 Agent).
     public func confirmationDetail(botNames: [String: String]) -> String {
         let names = bots.map { botNames[$0] ?? "已归档 Agent" }
-        return "将清理 \(documents.count) 条记忆、\(messages.count) 条消息，并停止及清理 \(tasks.count) 项相关工作。受影响的 Agent：\(names.isEmpty ? "无" : names.joined(separator: "、"))。混合多个来源的回复会整条清理。"
+        var parts: [String]
+        if workspaceMemories.isEmpty && kbBooks.isEmpty {
+            parts = ["\(documents.count) 条记忆"]
+        } else {
+            parts = []
+            if !documents.isEmpty { parts.append("\(documents.count) 份记忆文档") }
+            if !workspaceMemories.isEmpty { parts.append("\(workspaceMemories.count) 条项目/工作区记忆") }
+            if !kbBooks.isEmpty { parts.append("\(kbBooks.count) 本知识库") }
+        }
+        parts.append("\(messages.count) 条消息")
+        return "将清理 \(parts.joined(separator: "、"))，并停止及清理 \(tasks.count) 项相关工作。受影响的 Agent：\(names.isEmpty ? "无" : names.joined(separator: "、"))。混合多个来源的回复会整条清理。"
     }
 }
 
@@ -263,6 +275,8 @@ public struct ForgetResult: RowBacked {
     /// `completed` or `cleaning`.
     public var status: String { row.string("status") ?? "" }
     public var documents: Int { row.int("documents") ?? 0 }
+    public var workspaceMemories: Int { row.int("workspaceMemories") ?? 0 }
+    public var kbBooks: Int { row.int("kbBooks") ?? 0 }
     public var messages: Int { row.int("messages") ?? 0 }
     public var statusText: String { MemoryLabels.forgetStatus(status) }
 }

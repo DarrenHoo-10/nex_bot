@@ -5,7 +5,6 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode
 import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
-import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
 import { isCliKey, type CliAnswerDecision, type CliDeviceView, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { api, desktop } from "../api";
@@ -180,11 +179,6 @@ export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAge
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
 function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
-  const [skin, setSkin] = useState<NexAgentSkinId>(readNexAgentSkin);
-  const handleSkinChange = useCallback((next: NexAgentSkinId) => {
-    setSkin(next);
-    writeNexAgentSkin(next);
-  }, []);
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
     setCompanionsEnabled(next);
@@ -626,8 +620,6 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
         onNew={(deviceId, cwd) => create({ deviceId, cwd })}
         onHideProjectSessions={async (_device, projectSessions, hidden) => { await hideMany(projectSessions, hidden); }}
         onCreate={openComposer}
-        skin={skin}
-        onSkinChange={handleSkinChange}
         companionsEnabled={companionsEnabled}
         onCompanionsChange={handleCompanionsChange}
       />
@@ -638,7 +630,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   const showSide = Boolean(sideChats.selected && !creating && (selected || sideChats.selected.pinned));
   return (
     <CliSessionActionsContext.Provider value={sessionActions}>
-    <div className="workspace-stage na-stage" data-na-skin={skin} data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
+    <div className="workspace-stage na-stage" data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
       <WorkspaceFrame className="cli-app" data-dark={dark ? "1" : "0"} data-theme="studio"
         sidebar={sidebarNode} collapsed={collapsed} resizable={slotted} data-right="closed" data-page={showingSettings ? "settings" : "cli"}
         data-mobile={mobileView} data-list={slotted ? "sidebar" : undefined}>

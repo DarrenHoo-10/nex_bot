@@ -123,6 +123,6 @@
 - `POST /api/bots/sessions/link`：`{ botId, key }`。
 - `POST /api/bots/sessions/unlink`：`{ key }`。
 
-## 8. 数据（迁移 96）
+## 8. 数据（迁移 97）
 
 新增三张表：`bot_projects`、`bot_cli_sessions`、`bot_cli_dispatches`。主 Bot 复用 `agent_roles`，不改 `bots` 表。

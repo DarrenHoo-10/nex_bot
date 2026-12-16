@@ -199,19 +199,19 @@ async function fixture(cliAgents: NonNullable<AppOptions["cliAgents"]> = { grace
   return { app, fake, http, connect, connectBrowser, bot, tool, say, call, result, chat };
 }
 
-describe("migration 97", () => {
+describe("migration 98", () => {
   it("creates cli_session_attention once, re-applies cleanly and enforces constraints", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "nex-attention-db-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const key = randomBytes(32);
     let store = new CoreStore(dir, key, "synthetic");
     cleanups.push(() => store.close());
-    const applied = () => store.all("SELECT version FROM schema_migrations WHERE version=97").length;
+    const applied = () => store.all("SELECT version FROM schema_migrations WHERE version=98").length;
     expect(applied()).toBe(1);
     store.close();
     store = new CoreStore(dir, key, "synthetic");
     expect(applied()).toBe(1);
-    store.run("DELETE FROM schema_migrations WHERE version=97");
+    store.run("DELETE FROM schema_migrations WHERE version=98");
     store.close();
     store = new CoreStore(dir, key, "synthetic");
     expect(applied()).toBe(1);

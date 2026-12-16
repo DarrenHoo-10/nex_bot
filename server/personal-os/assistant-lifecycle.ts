@@ -3,6 +3,7 @@ import { type Row, canonical, hash, id, now, text } from "./store.ts";
 import type { CoreStore } from "./store.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import { vectorCache } from "./vector-cache.ts";
+import { retractWorkspaceMemoriesTx } from "./unified-memory.ts";
 import { IdentityError } from "./identity-provider.ts";
 import type { ForgetPlan } from "./memory-privacy.ts";
 
@@ -43,7 +44,7 @@ export class AssistantLifecycle {
     const count=(table:string,filter="1")=>Number(this.store.get(`SELECT count(*) n FROM ${table} WHERE bot_id=? AND ${filter}`,bot)!.n);
     return {
       conversations:count("conversations","status!='deleted'"),messages:count("agent_messages"),
-      memories:count("memory_documents","scope='bot' AND status!='deleted'")+count("assistant_memories","id NOT IN (SELECT topic_id FROM assistant_topics WHERE owner='user')"),
+      memories:count("memory_documents","scope='bot' AND status!='deleted'")+count("assistant_memories","id NOT IN (SELECT topic_id FROM assistant_topics WHERE owner='user')")+count("workspace_memories","scope='bot' AND status!='deleted'"),
       routines:count("agent_routines","deleted_at IS NULL"),todos:count("todos"),
     };
   }
@@ -200,9 +201,16 @@ export class AssistantLifecycle {
       case "memories": {
         plan.memories=s.all("SELECT id FROM assistant_memories WHERE bot_id=? AND id NOT IN (SELECT topic_id FROM assistant_topics WHERE owner='user') LIMIT 64",bot).map(row=>String(row.id));
         plan.documents=s.all("SELECT id FROM memory_documents WHERE bot_id=? AND scope='bot' AND id>? ORDER BY id LIMIT 64",bot,job.page_cursor).map(row=>String(row.id));
+        const botWorkspaceMems=s.all("SELECT id FROM workspace_memories WHERE bot_id=? AND scope='bot' LIMIT 64",bot).map(row=>String(row.id));
         if(plan.memories.length||plan.documents.length)redact();
+        if(botWorkspaceMems.length){
+          s.transaction(()=>{ retractWorkspaceMemoriesTx(s,botWorkspaceMems,"purge"); });
+        }
         if(plan.documents.length)cursor(plan.documents.at(-1)!);
-        if(plan.memories.length<64 && plan.documents.length<64)next("archives");
+        if(plan.memories.length<64 && plan.documents.length<64 && botWorkspaceMems.length<64){
+          s.run("UPDATE kb_books SET status='deleted', title='[已遗忘]', description='', slug='redacted-' || substr(id,1,12), index_document_id=NULL, version=version+1, updated_at=? WHERE bot_id=? AND scope='bot'",now(),bot);
+          next("archives");
+        }
         break;
       }
       case "archives": {

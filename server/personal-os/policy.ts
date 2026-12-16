@@ -1,4 +1,5 @@
 import { canonical, hash, optionalText, text, type CoreStore, type Row } from "./store.ts";
+import { MEMORY_DOC_MAX_CHARS } from "./wiki-kb.ts";
 import { projectQuery } from "./hindsight-bridge.ts";
 import { checkSkillVersion } from "./skills.ts";
 import { computerOperations } from "./computer.ts";
@@ -100,7 +101,7 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     }
     if (action === "routine.save" && args.routineId !== undefined && !store.get("SELECT id FROM agent_routines WHERE id=? AND deleted_at IS NULL", text(args.routineId, 100))) throw new Error("例行任务不存在");
   } else if (action === "memory.write") {
-    text(args.title, 200); text(args.content, 20_000);
+    text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
     if (args.scope !== undefined && args.scope !== "bot" && args.scope !== "workspace" && args.scope !== "context") throw new Error("记忆范围无效");
     if(args.scope==='context')text(args.content,6000);
   } else if (action === "memory.topic") {

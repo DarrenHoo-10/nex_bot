@@ -3,6 +3,10 @@ import { AgentDesktop } from "./AgentDesktop";
 import { LoginGate } from "./auth";
 import { api, desktop } from "./api";
 import { ErrorBoundary } from "./ErrorBoundary";
+// Bundled UI fonts (Tone redesign, 2026-12-16): Inter for Latin, MiSans VF for CJK.
+// Both are served from the app itself in unicode-range slices; nothing is hotlinked.
+import "@fontsource-variable/inter";
+import "@luzixu/mi-sans";
 import "./theme.css";
 async function boot() {
  if (desktop?.platform === "win32" && desktop.floating) {

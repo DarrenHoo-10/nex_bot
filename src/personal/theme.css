@@ -1,9 +1,9 @@
 /* ============================================================================
-   NexBot Design System — Tailwind CSS v4 + Bright-Blue Token Architecture
+   NexBot Design System — Tailwind CSS v4 + Tone tokens (warm sand, ink, blue accent)
    Cascade order: theme < base (Preflight) < legacy < components < utilities
    ============================================================================ */
 
-@layer theme, base, legacy, components, utilities;
+@layer theme, base, legacy, components, tone, utilities;
 
 @import "tailwindcss" source(".");
 @import "./agent.css" layer(legacy);
@@ -44,11 +44,12 @@
 @import "./cli-agents/stats.css" layer(components);
 @import "./cli-agents/message-timeline.css" layer(legacy);
 @import "./cli-agents/tokendance/marks.css" layer(legacy);
+@import "./tone.css" layer(tone);
 
 @custom-variant dark (&:where([data-dark="1"], [data-dark="1"] *));
 
 @theme {
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  --font-sans: "Inter Variable", "Inter", "MiSans VF", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
   --radius-sm: 8px;
   --radius-md: 12px;
@@ -60,184 +61,194 @@
   --color-brand-ink: var(--brand-ink);
 }
 
-/* ---------- 1. Unified NexBot Bright-Blue Tokens (Light & Dark) ---------- */
+/* ---------- 1. Tone tokens: warm sand canvas, ink actions, NexBot blue as the 1% accent (Light & Dark) ---------- */
 @layer components {
   :root,
   :is(.workspace-stage, .rk-workspace)[data-dark="0"] {
     color-scheme: light;
 
-    /* Brand: NexBot Bright Blue (aligned with nexbot-mark.svg #5285FF -> #2859DC) */
+    /* Accent: NexBot blue, reserved for the logo, selection, links, focus and attention */
     --brand: #3569e8;
-    --brand-hover: #2656d1;
-    --brand-active: #1e47b5;
-    --brand-ink: #2352ca;
-    --brand-soft: rgba(53, 105, 232, 0.10);
-    --brand-ring: rgba(53, 105, 232, 0.42);
+    --brand-hover: #2859dc;
+    --brand-active: #1f4cc4;
+    --brand-ink: #2859dc;
+    --brand-soft: rgba(26, 26, 23, 0.06); /* selection tint stays neutral; blue is for text, badges and focus */
+    --brand-ring: rgba(53, 105, 232, 0.40);
     --identity-accent: var(--brand);
     --accent-blue: var(--brand);
 
-    /* Surfaces & Cool Sapphire Atmosphere */
-    --stage: #dce6f5;
-    --atmosphere-base: #edf3fc;
-    --atmosphere-blue: #c8defc;
-    --atmosphere-blush: #e2e9fb;
-    --atmosphere-light: #ffffff;
-    --swirl: rgba(255, 255, 255, 0.72);
+    /* Flat warm-sand stage: the atmosphere layers resolve to the canvas */
+    --stage: #eeeeea;
+    --atmosphere-base: #f7f7f5;
+    --atmosphere-blue: #f7f7f5;
+    --atmosphere-blush: #f7f7f5;
+    --atmosphere-light: #f7f7f5;
+    --swirl: transparent;
 
-    --background: #f7faff;
+    --background: #f7f7f5;
     --card: #ffffff;
-    --card-foreground: #151e2e;
-    --popover: rgba(255, 255, 255, 0.96);
-    --popover-foreground: #151e2e;
-    --sidebar: rgba(255, 255, 255, 0.74);
-    --sidebar-foreground: #151e2e;
-    --sidebar-border: rgba(24, 52, 108, 0.08);
-    --sidebar-accent: rgba(53, 105, 232, 0.08);
-    --sidebar-accent-foreground: #151e2e;
-    --drawer-surface: #f4f8fe;
+    --card-foreground: #1a1a17;
+    --popover: rgba(255, 255, 255, 0.94);
+    --popover-foreground: #1a1a17;
+    --sidebar: #f7f7f5;
+    --sidebar-foreground: #1a1a17;
+    --sidebar-border: rgba(26, 26, 23, 0.07);
+    --sidebar-accent: rgba(26, 26, 23, 0.06);
+    --sidebar-accent-foreground: #1a1a17;
+    --drawer-surface: #f7f7f5;
 
-    --glass: rgba(255, 255, 255, 0.72);
-    --glass-strong: rgba(255, 255, 255, 0.90);
-    --glass-edge: rgba(255, 255, 255, 0.88);
-    --surface-highlight: rgba(255, 255, 255, 0.92);
+    /* Glass is for floating overlays only; panels that used it become opaque */
+    --glass: #f7f7f5;
+    --glass-strong: #ffffff;
+    --glass-edge: rgba(26, 26, 23, 0.08);
+    --surface-highlight: #ffffff;
 
     /* Ink & Controls */
-    --foreground: #151e2e;
-    --secondary: #edf2f9;
-    --secondary-foreground: #3b4a62;
-    --muted: #eef3f9;
-    --muted-foreground: #627189;
-    --accent: #e5eefb;
-    --accent-foreground: #151e2e;
-    --primary: var(--brand);
-    --primary-foreground: #ffffff;
+    --foreground: #1a1a17;
+    --secondary: #f2f2ef;
+    --secondary-foreground: #383733;
+    --muted: #f2f2ef;
+    --muted-foreground: #6b6a63;
+    --accent: #ecebe6;
+    --accent-foreground: #1a1a17;
+    --primary: #1a1a17;
+    --primary-foreground: #fdfdfc;
     --link: var(--brand-ink);
     --ring: var(--brand);
 
-    /* Borders & Washes */
-    --border: rgba(24, 52, 108, 0.08);
-    --border-strong: rgba(24, 52, 108, 0.14);
-    --border-hover: rgba(24, 52, 108, 0.22);
-    --input: rgba(24, 52, 108, 0.15);
-    --hair: rgba(24, 52, 108, 0.07);
-    --wash: rgba(53, 86, 148, 0.065);
-    --switch-track: #cbd5e4;
-    --overlay: rgba(15, 23, 42, 0.36);
+    /* Hairlines & Washes */
+    --border: rgba(26, 26, 23, 0.08);
+    --border-strong: rgba(26, 26, 23, 0.14);
+    --border-hover: rgba(26, 26, 23, 0.22);
+    --input: rgba(26, 26, 23, 0.14);
+    --hair: rgba(26, 26, 23, 0.06);
+    --wash: rgba(26, 26, 23, 0.045);
+    --switch-track: #d2d1cb;
+    --overlay: rgba(26, 26, 23, 0.22);
 
-    /* Semantic Status Colors */
-    --success: #16a34a;
-    --success-ink: #15803d;
-    --warning: #d97706;
-    --warning-ink: #b45309;
-    --destructive: #dc2626;
+    /* Semantic status: exceptions only */
+    --success: #1a7e64;
+    --success-ink: #17785e;
+    --warning: #b77d0c;
+    --warning-ink: #9a6a0a;
+    --destructive: #ce2d32;
     --destructive-foreground: #ffffff;
-    --status-working: var(--brand);
+    --status-working: #504f4a;
 
-    /* Unified User Message Bubble (NexBot Bright Blue) */
-    --me-a: #4b81f8;
-    --me-b: #2d60e5;
-    --chat-user: #e8f0fe;
-    --chat-user-foreground: #1a3266;
+    /* User bubble: ink */
+    --me-a: #1a1a17;
+    --me-b: #1a1a17;
+    --chat-user: #1a1a17;
+    --chat-user-foreground: #f7f7f5;
+    --chat-assistant: #f2f2ef;
 
-    /* Refined Single-Layer Shadows */
-    --shadow-card: 0 1px 2px rgba(20, 42, 86, 0.04), 0 6px 20px rgba(20, 42, 86, 0.055);
-    --shadow-float: 0 12px 36px rgba(20, 42, 86, 0.12), 0 2px 6px rgba(20, 42, 86, 0.05);
-    --surface-shadow: 0 2px 10px rgba(20, 42, 86, 0.045);
-    --floating-shadow: 0 14px 36px rgba(20, 42, 86, 0.11), 0 2px 6px rgba(20, 42, 86, 0.05);
-    --scrollbar: rgba(100, 122, 158, 0.38);
-    --scrollbar-hover: rgba(82, 104, 142, 0.62);
+    /* Elevation: hairline ring plus layered soft shadow, tinted with ink */
+    --ring-hair: 0 0 0 0.5px rgba(26, 26, 23, 0.16);
+    --shadow-card: 0 1px 2px rgba(26, 26, 23, 0.04), 0 8px 24px -10px rgba(26, 26, 23, 0.10);
+    --shadow-float: 0 0 0 0.5px rgba(26, 26, 23, 0.14), 0 1px 2px rgba(26, 26, 23, 0.06), 0 12px 32px -10px rgba(26, 26, 23, 0.18), 0 14px 28px -12px rgba(26, 26, 23, 0.14);
+    --surface-shadow: 0 1px 2px rgba(26, 26, 23, 0.05);
+    --floating-shadow: var(--shadow-float);
+    --shadow-raised: 0 0 0 0.5px rgba(26, 26, 23, 0.16), 0 1px 2px rgba(26, 26, 23, 0.07), 0 2px 6px -2px rgba(26, 26, 23, 0.06);
+    --recessed: inset 0 1px 0 rgba(26, 26, 23, 0.08), inset 0 -1px 0 rgba(26, 26, 23, 0.02), inset 1px 0 0 rgba(26, 26, 23, 0.04), inset -1px 0 0 rgba(26, 26, 23, 0.04);
+    --trough: rgba(26, 26, 23, 0.035);
+    --scrollbar: rgba(26, 26, 23, 0.18);
+    --scrollbar-hover: rgba(26, 26, 23, 0.32);
 
     /* Radius Scale */
-    --radius-sm: 8px;
-    --radius-md: 12px;
-    --radius-lg: 16px;
-    --radius-xl: 22px;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --radius-xl: 20px;
+
+    /* Motion */
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-tactile: cubic-bezier(0.22, 1.08, 0.36, 1);
+    --ease-release: cubic-bezier(0.22, 1.04, 0.36, 1);
   }
 
   :root[data-dark="1"],
   :is(.workspace-stage, .rk-workspace)[data-dark="1"] {
     color-scheme: dark;
 
-    /* Brand: Luminous Cobalt Blue for Dark Surfaces */
     --brand: #5586ff;
     --brand-hover: #6c98ff;
     --brand-active: #4173f2;
     --brand-ink: #8fb6ff;
-    --brand-soft: rgba(85, 134, 255, 0.16);
+    --brand-soft: rgba(240, 240, 236, 0.08);
     --brand-ring: rgba(110, 156, 255, 0.50);
     --identity-accent: var(--brand);
     --accent-blue: var(--brand);
 
-    /* Surfaces & Deep Sapphire Atmosphere */
-    --stage: #060b14;
-    --atmosphere-base: #0b1220;
-    --atmosphere-blue: #162b4f;
-    --atmosphere-blush: #1a2442;
-    --atmosphere-light: #15233a;
-    --swirl: rgba(118, 168, 255, 0.07);
+    --stage: #0c0c0b;
+    --atmosphere-base: #111110;
+    --atmosphere-blue: #111110;
+    --atmosphere-blush: #111110;
+    --atmosphere-light: #111110;
+    --swirl: transparent;
 
-    --background: #0f1726;
-    --card: #172234;
-    --card-foreground: #ebf1fa;
-    --popover: rgba(22, 33, 50, 0.96);
-    --popover-foreground: #ebf1fa;
-    --sidebar: rgba(17, 25, 39, 0.80);
-    --sidebar-foreground: #ebf1fa;
-    --sidebar-border: rgba(176, 206, 255, 0.09);
-    --sidebar-accent: rgba(85, 134, 255, 0.14);
-    --sidebar-accent-foreground: #ebf1fa;
-    --drawer-surface: #141f30;
+    --background: #111110;
+    --card: #191918;
+    --card-foreground: #f0f0ec;
+    --popover: rgba(30, 30, 28, 0.94);
+    --popover-foreground: #f0f0ec;
+    --sidebar: #111110;
+    --sidebar-foreground: #f0f0ec;
+    --sidebar-border: rgba(240, 240, 236, 0.07);
+    --sidebar-accent: rgba(240, 240, 236, 0.08);
+    --sidebar-accent-foreground: #f0f0ec;
+    --drawer-surface: #141413;
 
-    --glass: rgba(17, 26, 40, 0.78);
-    --glass-strong: rgba(24, 36, 54, 0.92);
-    --glass-edge: rgba(176, 206, 255, 0.12);
-    --surface-highlight: rgba(186, 214, 255, 0.10);
+    --glass: #111110;
+    --glass-strong: #1e1e1c;
+    --glass-edge: rgba(240, 240, 236, 0.10);
+    --surface-highlight: rgba(255, 255, 255, 0.06);
 
-    /* Ink & Controls */
-    --foreground: #ebf1fa;
-    --secondary: #1e2c42;
-    --secondary-foreground: #c0cde0;
-    --muted: #1b283c;
-    --muted-foreground: #8a9bb5;
-    --accent: #243550;
-    --accent-foreground: #ebf1fa;
-    --primary: var(--brand);
-    --primary-foreground: #ffffff;
+    --foreground: #f0f0ec;
+    --secondary: #222220;
+    --secondary-foreground: #d2d0c9;
+    --muted: #1e1e1c;
+    --muted-foreground: #a19f97;
+    --accent: #262624;
+    --accent-foreground: #f0f0ec;
+    --primary: #f0f0ec;
+    --primary-foreground: #111110;
     --link: var(--brand-ink);
     --ring: var(--brand);
 
-    /* Borders & Washes */
-    --border: rgba(176, 206, 255, 0.10);
-    --border-strong: rgba(176, 206, 255, 0.16);
-    --border-hover: rgba(176, 206, 255, 0.26);
-    --input: rgba(176, 206, 255, 0.18);
-    --hair: rgba(176, 206, 255, 0.08);
-    --wash: rgba(148, 184, 240, 0.09);
-    --switch-track: #374863;
-    --overlay: rgba(2, 6, 16, 0.68);
+    --border: rgba(240, 240, 236, 0.08);
+    --border-strong: rgba(240, 240, 236, 0.14);
+    --border-hover: rgba(240, 240, 236, 0.24);
+    --input: rgba(240, 240, 236, 0.14);
+    --hair: rgba(240, 240, 236, 0.06);
+    --wash: rgba(240, 240, 236, 0.05);
+    --switch-track: #43423d;
+    --overlay: rgba(0, 0, 0, 0.5);
 
-    /* Semantic Status Colors */
-    --success: #4ade80;
-    --success-ink: #86efac;
-    --warning: #fbbf24;
+    --success: #3dd68c;
+    --success-ink: #4cc38a;
+    --warning: #ffc53d;
     --warning-ink: #fcd34d;
-    --destructive: #f87171;
+    --destructive: #e5484d;
     --destructive-foreground: #ffffff;
-    --status-working: #7ba4ff;
+    --status-working: #b3b1a9;
 
-    /* Unified User Message Bubble (Rich Saturated Cobalt) */
-    --me-a: #4678f2;
-    --me-b: #2b59d4;
-    --chat-user: #1e3357;
-    --chat-user-foreground: #ebf1fa;
+    --me-a: #e9e8e3;
+    --me-b: #e9e8e3;
+    --chat-user: #e9e8e3;
+    --chat-user-foreground: #111110;
+    --chat-assistant: #232321;
 
-    /* Shadows */
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.30), 0 8px 24px rgba(0, 0, 0, 0.28);
-    --shadow-float: 0 16px 44px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.30);
-    --surface-shadow: 0 3px 12px rgba(0, 0, 0, 0.22);
-    --floating-shadow: 0 14px 36px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.24);
-    --scrollbar: rgba(130, 158, 200, 0.32);
-    --scrollbar-hover: rgba(154, 180, 218, 0.54);
+    --ring-hair: 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.36), 0 8px 24px -10px rgba(0, 0, 0, 0.5);
+    --shadow-float: 0 0 0 0.5px rgba(255, 255, 255, 0.13), 0 16px 38px -10px rgba(0, 0, 0, 0.65), 0 2px 6px rgba(0, 0, 0, 0.3);
+    --surface-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --floating-shadow: var(--shadow-float);
+    --shadow-raised: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.5);
+    --recessed: inset 0 1px 0 rgba(0, 0, 0, 0.35), inset 0 -1px 0 rgba(255, 255, 255, 0.04), inset 1px 0 0 rgba(0, 0, 0, 0.2), inset -1px 0 0 rgba(0, 0, 0, 0.2);
+    --trough: rgba(0, 0, 0, 0.22);
+    --scrollbar: rgba(240, 240, 236, 0.16);
+    --scrollbar-hover: rgba(240, 240, 236, 0.30);
   }
 
   /* ---------- 2. Base Typography & Controls ---------- */
@@ -572,15 +583,12 @@
     color: var(--brand-ink);
   }
 
-  /* Override glass.css --me-a/--me-b so user bubbles are ALWAYS unified NexBot Bright Blue */
+  /* Override glass.css --me-a/--me-b (per-bot colour) so user bubbles are always ink */
   .app.rk-workspace,
-  .app.rk-workspace[data-dark="0"] {
-    --me-a: #4b81f8;
-    --me-b: #2d60e5;
-  }
+  .app.rk-workspace[data-dark="0"],
   .app.rk-workspace[data-dark="1"] {
-    --me-a: #4678f2;
-    --me-b: #2b59d4;
+    --me-a: var(--chat-user);
+    --me-b: var(--chat-user);
   }
 
   .rk-workspace .message .bubble {
@@ -2516,50 +2524,51 @@
   .na-stage .app.rk-workspace.cli-app,
   .na-stage .app.rk-workspace.cli-app[data-dark="0"] {
     --na-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-    --na-accent: #c96442;
-    --na-accent-hover: #b55434;
-    --na-accent-active: #9d4528;
-    --na-accent-solid: #1c1917;
-    --na-accent-solid-hover: #332e2a;
-    --na-accent-solid-active: #0f0d0c;
-    --na-accent-2: #d97757;
-    --na-tps: #15803d;
-    --na-cache: #0369a1;
-    --na-warn: #b45309;
-    --na-danger: #c4322b;
-    --na-soft: rgba(201, 100, 66, 0.10);
-    --na-ink: #1c1917;
-    --na-nav: #f3f1ec;
-    --na-canvas: #faf9f5;
+    --na-accent: #3569e8;
+    --na-accent-hover: #2859dc;
+    --na-accent-active: #1f4cc4;
+    --na-accent-solid: #1a1a17;
+    --na-accent-solid-hover: #2e2d2a;
+    --na-accent-solid-active: #000000;
+    --na-accent-2: #5586ff;
+    --na-tps: #17785e;
+    --na-cache: #2859dc;
+    --na-warn: #9a6a0a;
+    --na-danger: #ce2d32;
+    --na-soft: rgba(53, 105, 232, 0.10);
+    --na-ink: #1a1a17;
+    --na-nav: #f7f7f5;
+    --na-canvas: #ffffff;
     --na-paper: #ffffff;
-    --na-muted: #6e6a63;
-    --na-line: rgba(28, 25, 23, 0.08);
-    --na-line-strong: rgba(28, 25, 23, 0.14);
-    --na-inset: #f0ede6;
-    --na-selected: #e9e6de;
-    --na-hover: rgba(28, 25, 23, 0.045);
-    --na-control: #e5e1d8;
-    --na-user-bubble: #efece4;
-    --na-user-bubble-ink: #1c1917;
-    --na-user-bubble-border: rgba(28, 25, 23, 0.065);
-    --na-send-bg: #1c1917;
-    --na-send-fg: #faf9f5;
-    --na-send-hover: #c96442;
-    --na-bubble-a: #3b3530;
-    --na-bubble-b: #1c1917;
+    --na-muted: #6b6a63;
+    --na-line: rgba(26, 26, 23, 0.08);
+    --na-line-strong: rgba(26, 26, 23, 0.14);
+    --na-inset: #f2f2ef;
+    --na-selected: #ecebe6;
+    --na-hover: rgba(26, 26, 23, 0.045);
+    --na-control: #ecebe6;
+    --na-user-bubble: #f2f2ef;
+    --na-user-bubble-ink: #1a1a17;
+    --na-user-bubble-border: transparent;
+    --na-send-bg: #1a1a17;
+    --na-send-fg: #fdfdfc;
+    --na-send-hover: #2e2d2a;
+    --na-bubble-a: #1a1a17;
+    --na-bubble-b: #1a1a17;
     --na-sheen: none;
     --na-composer-aura: none;
-    --na-shadow-float: 0 12px 32px rgba(28, 25, 23, 0.10), 0 1px 3px rgba(28, 25, 23, 0.05);
-    --na-shadow-card: 0 1px 2px rgba(28, 25, 23, 0.04), 0 4px 14px rgba(28, 25, 23, 0.035);
-    --na-card-shadow: 0 1px 2px rgba(28, 25, 23, 0.04);
+    --na-shadow-float: 0 0 0 0.5px rgba(26, 26, 23, 0.14), 0 12px 32px -10px rgba(26, 26, 23, 0.18), 0 2px 6px rgba(26, 26, 23, 0.06);
+    --na-shadow-card: 0 1px 2px rgba(26, 26, 23, 0.04), 0 8px 24px -10px rgba(26, 26, 23, 0.10);
+    --na-card-shadow: 0 0 0 0.5px rgba(26, 26, 23, 0.14), 0 1px 2px rgba(26, 26, 23, 0.04);
 
-    /* Align shared tokens inside NexAgent with Warm-Neutral Atelier */
+    /* Shared tokens inside NexAgent follow the same Tone palette */
     --brand: var(--na-accent);
     --brand-hover: var(--na-accent-hover);
     --brand-active: var(--na-accent-active);
-    --brand-ink: #a84d2f;
+    --brand-ink: #2859dc;
     --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
+    --primary: var(--na-accent-solid);
+    --primary-foreground: var(--na-send-fg);
     --ring: var(--na-accent);
     --foreground: var(--na-ink);
     --muted-foreground: var(--na-muted);
@@ -2569,7 +2578,7 @@
     --border-strong: var(--na-line-strong);
     --input: var(--na-line-strong);
     --wash: var(--na-hover);
-    --link: #b55434;
+    --link: #2859dc;
   }
 
   :root[data-dark="1"] .workspace-stage.na-stage,
@@ -2577,49 +2586,50 @@
   :root[data-dark="1"] .na-stage .app.rk-workspace.cli-app,
   .na-stage .app.rk-workspace.cli-app[data-dark="1"] {
     --na-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-    --na-accent: #da7756;
-    --na-accent-hover: #e58868;
-    --na-accent-active: #c56546;
-    --na-accent-solid: #c96442;
-    --na-accent-solid-hover: #da7756;
-    --na-accent-solid-active: #b35536;
-    --na-accent-2: #e5936b;
-    --na-tps: #4ade80;
-    --na-cache: #38bdf8;
-    --na-warn: #fbbf24;
-    --na-danger: #f87171;
-    --na-soft: rgba(218, 119, 86, 0.14);
-    --na-ink: #ecebe6;
-    --na-nav: #141413;
-    --na-canvas: #1b1b19;
-    --na-paper: #232320;
-    --na-muted: #9c988f;
-    --na-line: rgba(250, 249, 245, 0.085);
-    --na-line-strong: rgba(250, 249, 245, 0.15);
-    --na-inset: #2a2926;
-    --na-selected: #2b2a27;
-    --na-hover: rgba(250, 249, 245, 0.055);
-    --na-control: #32312d;
-    --na-user-bubble: #2b2a27;
-    --na-user-bubble-ink: #ecebe6;
-    --na-user-bubble-border: rgba(250, 249, 245, 0.075);
-    --na-send-bg: #ecebe6;
-    --na-send-fg: #1b1b19;
-    --na-send-hover: #da7756;
-    --na-bubble-a: #3a3733;
-    --na-bubble-b: #282623;
+    --na-accent: #5586ff;
+    --na-accent-hover: #6c98ff;
+    --na-accent-active: #4173f2;
+    --na-accent-solid: #f0f0ec;
+    --na-accent-solid-hover: #ffffff;
+    --na-accent-solid-active: #d2d0c9;
+    --na-accent-2: #8fb6ff;
+    --na-tps: #4cc38a;
+    --na-cache: #8fb6ff;
+    --na-warn: #ffc53d;
+    --na-danger: #e5484d;
+    --na-soft: rgba(85, 134, 255, 0.16);
+    --na-ink: #f0f0ec;
+    --na-nav: #111110;
+    --na-canvas: #191918;
+    --na-paper: #1e1e1c;
+    --na-muted: #a19f97;
+    --na-line: rgba(240, 240, 236, 0.08);
+    --na-line-strong: rgba(240, 240, 236, 0.14);
+    --na-inset: #222220;
+    --na-selected: #2a2a27;
+    --na-hover: rgba(240, 240, 236, 0.06);
+    --na-control: #2a2a27;
+    --na-user-bubble: #232321;
+    --na-user-bubble-ink: #f0f0ec;
+    --na-user-bubble-border: transparent;
+    --na-send-bg: #f0f0ec;
+    --na-send-fg: #111110;
+    --na-send-hover: #ffffff;
+    --na-bubble-a: #2a2a27;
+    --na-bubble-b: #2a2a27;
     --na-sheen: none;
     --na-composer-aura: none;
-    --na-shadow-float: 0 18px 46px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.24);
-    --na-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.22), 0 4px 14px rgba(0, 0, 0, 0.18);
-    --na-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 2px 10px rgba(0, 0, 0, 0.22);
+    --na-shadow-float: 0 0 0 0.5px rgba(255, 255, 255, 0.13), 0 16px 38px -10px rgba(0, 0, 0, 0.65), 0 2px 6px rgba(0, 0, 0, 0.3);
+    --na-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.36), 0 8px 24px -10px rgba(0, 0, 0, 0.5);
+    --na-card-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.3);
 
     --brand: var(--na-accent);
     --brand-hover: var(--na-accent-hover);
     --brand-active: var(--na-accent-active);
-    --brand-ink: #ebb097;
+    --brand-ink: #8fb6ff;
     --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
+    --primary: var(--na-accent-solid);
+    --primary-foreground: var(--na-send-fg);
     --ring: var(--na-accent);
     --foreground: var(--na-ink);
     --muted-foreground: var(--na-muted);
@@ -2629,469 +2639,10 @@
     --border-strong: var(--na-line-strong);
     --input: var(--na-line-strong);
     --wash: var(--na-hover);
-    --link: #ebb097;
+    --link: #8fb6ff;
   }
 
-  /* ==========================================================================
-     10b. NexAgent Curated Skins ([data-na-skin="atelier"|"prism"|"studio"|"amber"|"cobalt"])
-     All skins share the same calm, zero-aura, hairline-border architecture.
-     ========================================================================== */
-
-  /* Prism (棱镜黑曜) — Light */
-  .workspace-stage.na-stage[data-na-skin="prism"],
-  .workspace-stage.na-stage[data-na-skin="prism"][data-dark="0"],
-  .na-stage[data-na-skin="prism"] .app.rk-workspace.cli-app,
-  .na-stage[data-na-skin="prism"] .app.rk-workspace.cli-app[data-dark="0"] {
-    --na-accent: #5b4ef0;
-    --na-accent-hover: #4c3fd8;
-    --na-accent-active: #3f32bf;
-    --na-accent-solid: #5346e5;
-    --na-accent-solid-hover: #4639d0;
-    --na-accent-solid-active: #392db8;
-    --na-accent-2: #0ea5e9;
-    --na-tps: #059669;
-    --na-cache: #0284c7;
-    --na-warn: #d97706;
-    --na-danger: #dc2626;
-    --na-soft: rgba(91, 78, 240, 0.10);
-    --na-ink: #161822;
-    --na-nav: #f1f2f7;
-    --na-canvas: #f8f9fc;
-    --na-paper: #ffffff;
-    --na-muted: #60667b;
-    --na-line: rgba(24, 30, 52, 0.08);
-    --na-line-strong: rgba(24, 30, 52, 0.14);
-    --na-inset: #eef0f6;
-    --na-selected: #e7eaf3;
-    --na-hover: rgba(24, 30, 52, 0.045);
-    --na-control: #e2e5ef;
-    --na-user-bubble: #eceef6;
-    --na-user-bubble-ink: #161822;
-    --na-user-bubble-border: rgba(24, 30, 52, 0.065);
-    --na-send-bg: #161822;
-    --na-send-fg: #ffffff;
-    --na-send-hover: #5346e5;
-    --na-bubble-a: #6759f5;
-    --na-bubble-b: #4c3fd8;
-    --na-sheen: none;
-    --na-composer-aura: none;
-    --na-card-shadow: 0 1px 2px rgba(15, 20, 45, 0.04);
-    --brand: var(--na-accent);
-    --brand-hover: var(--na-accent-hover);
-    --brand-active: var(--na-accent-active);
-    --brand-ink: #4739cf;
-    --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
-    --ring: var(--na-accent);
-    --foreground: var(--na-ink);
-    --muted-foreground: var(--na-muted);
-    --card: var(--na-paper);
-    --secondary: var(--na-inset);
-    --border: var(--na-line);
-    --border-strong: var(--na-line-strong);
-    --input: var(--na-line-strong);
-    --wash: var(--na-hover);
-    --link: #4c3fd8;
-  }
-
-  /* Prism (棱镜黑曜) — Dark */
-  :root[data-dark="1"] .workspace-stage.na-stage[data-na-skin="prism"],
-  .workspace-stage.na-stage[data-na-skin="prism"][data-dark="1"],
-  :root[data-dark="1"] .na-stage[data-na-skin="prism"] .app.rk-workspace.cli-app,
-  .na-stage[data-na-skin="prism"] .app.rk-workspace.cli-app[data-dark="1"] {
-    --na-accent: #8c7fff;
-    --na-accent-hover: #a094ff;
-    --na-accent-active: #7668f0;
-    --na-accent-solid: #6c5ce7;
-    --na-accent-solid-hover: #7c6df2;
-    --na-accent-solid-active: #5b4bd4;
-    --na-accent-2: #38bdf8;
-    --na-tps: #34d399;
-    --na-cache: #38bdf8;
-    --na-warn: #fbbf24;
-    --na-danger: #fb7185;
-    --na-soft: rgba(140, 127, 255, 0.14);
-    --na-ink: #eceef5;
-    --na-nav: #111218;
-    --na-canvas: #161820;
-    --na-paper: #1d202b;
-    --na-muted: #939ab0;
-    --na-line: rgba(210, 218, 248, 0.09);
-    --na-line-strong: rgba(210, 218, 248, 0.16);
-    --na-inset: #232735;
-    --na-selected: #252938;
-    --na-hover: rgba(210, 218, 248, 0.06);
-    --na-control: #2c3142;
-    --na-user-bubble: #242838;
-    --na-user-bubble-ink: #eceef5;
-    --na-user-bubble-border: rgba(210, 218, 248, 0.08);
-    --na-send-bg: #eceef5;
-    --na-send-fg: #141620;
-    --na-send-hover: #8c7fff;
-    --na-bubble-a: #7364f0;
-    --na-bubble-b: #5746d4;
-    --na-sheen: none;
-    --na-composer-aura: none;
-    --na-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 2px 10px rgba(0, 0, 0, 0.26);
-    --brand: var(--na-accent);
-    --brand-hover: var(--na-accent-hover);
-    --brand-active: var(--na-accent-active);
-    --brand-ink: #b2a8ff;
-    --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
-    --ring: var(--na-accent);
-    --foreground: var(--na-ink);
-    --muted-foreground: var(--na-muted);
-    --card: var(--na-paper);
-    --secondary: var(--na-inset);
-    --border: var(--na-line);
-    --border-strong: var(--na-line-strong);
-    --input: var(--na-line-strong);
-    --wash: var(--na-hover);
-    --link: #a99eff;
-  }
-
-  /* Studio (翡翠工作室) — Light */
-  .workspace-stage.na-stage[data-na-skin="studio"],
-  .workspace-stage.na-stage[data-na-skin="studio"][data-dark="0"],
-  .na-stage[data-na-skin="studio"] .app.rk-workspace.cli-app,
-  .na-stage[data-na-skin="studio"] .app.rk-workspace.cli-app[data-dark="0"] {
-    --na-accent: #0e7a5f;
-    --na-accent-hover: #0b664f;
-    --na-accent-active: #085440;
-    --na-accent-solid: #0e7a5f;
-    --na-accent-solid-hover: #0b664f;
-    --na-accent-solid-active: #085440;
-    --na-accent-2: #0d9488;
-    --na-tps: #15803d;
-    --na-cache: #0369a1;
-    --na-warn: #d97706;
-    --na-danger: #dc2626;
-    --na-soft: rgba(14, 122, 95, 0.10);
-    --na-ink: #14211c;
-    --na-nav: #f1f4f2;
-    --na-canvas: #f8faf9;
-    --na-paper: #ffffff;
-    --na-muted: #5c6e66;
-    --na-line: rgba(18, 40, 32, 0.08);
-    --na-line-strong: rgba(18, 40, 32, 0.14);
-    --na-inset: #edf2ef;
-    --na-selected: #e5ede9;
-    --na-hover: rgba(18, 40, 32, 0.045);
-    --na-control: #dee7e2;
-    --na-user-bubble: #eaf1ed;
-    --na-user-bubble-ink: #14211c;
-    --na-user-bubble-border: rgba(18, 40, 32, 0.065);
-    --na-send-bg: #14211c;
-    --na-send-fg: #ffffff;
-    --na-send-hover: #0e7a5f;
-    --na-bubble-a: #158c6d;
-    --na-bubble-b: #0d6f55;
-    --na-sheen: none;
-    --na-composer-aura: none;
-    --na-card-shadow: 0 1px 2px rgba(17, 26, 20, 0.04);
-    --brand: var(--na-accent);
-    --brand-hover: var(--na-accent-hover);
-    --brand-active: var(--na-accent-active);
-    --brand-ink: #0a6b52;
-    --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
-    --ring: var(--na-accent);
-    --foreground: var(--na-ink);
-    --muted-foreground: var(--na-muted);
-    --card: var(--na-paper);
-    --secondary: var(--na-inset);
-    --border: var(--na-line);
-    --border-strong: var(--na-line-strong);
-    --input: var(--na-line-strong);
-    --wash: var(--na-hover);
-    --link: #0b6e55;
-  }
-
-  /* Studio (翡翠工作室) — Dark */
-  :root[data-dark="1"] .workspace-stage.na-stage[data-na-skin="studio"],
-  .workspace-stage.na-stage[data-na-skin="studio"][data-dark="1"],
-  :root[data-dark="1"] .na-stage[data-na-skin="studio"] .app.rk-workspace.cli-app,
-  .na-stage[data-na-skin="studio"] .app.rk-workspace.cli-app[data-dark="1"] {
-    --na-accent: #2ab58a;
-    --na-accent-hover: #38c99c;
-    --na-accent-active: #209c76;
-    --na-accent-solid: #158765;
-    --na-accent-solid-hover: #1a9e77;
-    --na-accent-solid-active: #106f52;
-    --na-accent-2: #2dd4bf;
-    --na-tps: #4ade80;
-    --na-cache: #38bdf8;
-    --na-warn: #fbbf24;
-    --na-danger: #f87171;
-    --na-soft: rgba(42, 181, 138, 0.14);
-    --na-ink: #e8f0ec;
-    --na-nav: #111614;
-    --na-canvas: #161d1a;
-    --na-paper: #1d2622;
-    --na-muted: #8ea39a;
-    --na-line: rgba(200, 232, 218, 0.09);
-    --na-line-strong: rgba(200, 232, 218, 0.16);
-    --na-inset: #232e29;
-    --na-selected: #25312c;
-    --na-hover: rgba(200, 232, 218, 0.06);
-    --na-control: #2c3933;
-    --na-user-bubble: #24302b;
-    --na-user-bubble-ink: #e8f0ec;
-    --na-user-bubble-border: rgba(200, 232, 218, 0.08);
-    --na-send-bg: #e8f0ec;
-    --na-send-fg: #111614;
-    --na-send-hover: #2ab58a;
-    --na-bubble-a: #188567;
-    --na-bubble-b: #11664f;
-    --na-sheen: none;
-    --na-composer-aura: none;
-    --na-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 2px 10px rgba(0, 0, 0, 0.24);
-    --brand: var(--na-accent);
-    --brand-hover: var(--na-accent-hover);
-    --brand-active: var(--na-accent-active);
-    --brand-ink: #5ce0b5;
-    --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
-    --ring: var(--na-accent);
-    --foreground: var(--na-ink);
-    --muted-foreground: var(--na-muted);
-    --card: var(--na-paper);
-    --secondary: var(--na-inset);
-    --border: var(--na-line);
-    --border-strong: var(--na-line-strong);
-    --input: var(--na-line-strong);
-    --wash: var(--na-hover);
-    --link: #5ce0b5;
-  }
-
-  /* Amber (暖金工坊) — Light */
-  .workspace-stage.na-stage[data-na-skin="amber"],
-  .workspace-stage.na-stage[data-na-skin="amber"][data-dark="0"],
-  .na-stage[data-na-skin="amber"] .app.rk-workspace.cli-app,
-  .na-stage[data-na-skin="amber"] .app.rk-workspace.cli-app[data-dark="0"] {
-    --na-accent: #b45d14;
-    --na-accent-hover: #994d0e;
-    --na-accent-active: #7f3e09;
-    --na-accent-solid: #b45d14;
-    --na-accent-solid-hover: #994d0e;
-    --na-accent-solid-active: #7f3e09;
-    --na-accent-2: #d97706;
-    --na-tps: #15803d;
-    --na-cache: #0369a1;
-    --na-warn: #b45309;
-    --na-danger: #b91c1c;
-    --na-soft: rgba(180, 93, 20, 0.10);
-    --na-ink: #221b14;
-    --na-nav: #f1ece2;
-    --na-canvas: #faf6ef;
-    --na-paper: #fffdf9;
-    --na-muted: #6d6152;
-    --na-line: rgba(56, 42, 24, 0.085);
-    --na-line-strong: rgba(56, 42, 24, 0.15);
-    --na-inset: #f2ece0;
-    --na-selected: #ebe4d6;
-    --na-hover: rgba(56, 42, 24, 0.048);
-    --na-control: #e6dece;
-    --na-user-bubble: #efe8da;
-    --na-user-bubble-ink: #221b14;
-    --na-user-bubble-border: rgba(56, 42, 24, 0.07);
-    --na-send-bg: #221b14;
-    --na-send-fg: #fffdf9;
-    --na-send-hover: #b45d14;
-    --na-bubble-a: #c96f1d;
-    --na-bubble-b: #9f500f;
-    --na-sheen: none;
-    --na-composer-aura: none;
-    --na-card-shadow: 0 1px 2px rgba(34, 24, 12, 0.04);
-    --brand: var(--na-accent);
-    --brand-hover: var(--na-accent-hover);
-    --brand-active: var(--na-accent-active);
-    --brand-ink: #994d0e;
-    --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
-    --ring: var(--na-accent);
-    --foreground: var(--na-ink);
-    --muted-foreground: var(--na-muted);
-    --card: var(--na-paper);
-    --secondary: var(--na-inset);
-    --border: var(--na-line);
-    --border-strong: var(--na-line-strong);
-    --input: var(--na-line-strong);
-    --wash: var(--na-hover);
-    --link: #994d0e;
-  }
-
-  /* Amber (暖金工坊) — Dark */
-  :root[data-dark="1"] .workspace-stage.na-stage[data-na-skin="amber"],
-  .workspace-stage.na-stage[data-na-skin="amber"][data-dark="1"],
-  :root[data-dark="1"] .na-stage[data-na-skin="amber"] .app.rk-workspace.cli-app,
-  .na-stage[data-na-skin="amber"] .app.rk-workspace.cli-app[data-dark="1"] {
-    --na-accent: #e59d3c;
-    --na-accent-hover: #f0ae54;
-    --na-accent-active: #d18a2a;
-    --na-accent-solid: #c2781c;
-    --na-accent-solid-hover: #d48727;
-    --na-accent-solid-active: #a86414;
-    --na-accent-2: #f59e0b;
-    --na-tps: #4ade80;
-    --na-cache: #38bdf8;
-    --na-warn: #fbbf24;
-    --na-danger: #f87171;
-    --na-soft: rgba(229, 157, 60, 0.14);
-    --na-ink: #f3ede4;
-    --na-nav: #13100d;
-    --na-canvas: #1a1612;
-    --na-paper: #221d17;
-    --na-muted: #a69988;
-    --na-line: rgba(240, 214, 178, 0.09);
-    --na-line-strong: rgba(240, 214, 178, 0.16);
-    --na-inset: #2a241d;
-    --na-selected: #2d261e;
-    --na-hover: rgba(240, 214, 178, 0.06);
-    --na-control: #352d24;
-    --na-user-bubble: #2b251e;
-    --na-user-bubble-ink: #f3ede4;
-    --na-user-bubble-border: rgba(240, 214, 178, 0.08);
-    --na-send-bg: #f3ede4;
-    --na-send-fg: #1a1612;
-    --na-send-hover: #e59d3c;
-    --na-bubble-a: #cc8122;
-    --na-bubble-b: #a36214;
-    --na-sheen: none;
-    --na-composer-aura: none;
-    --na-card-shadow: inset 0 1px 0 rgba(255, 244, 224, 0.035), 0 2px 10px rgba(0, 0, 0, 0.26);
-    --brand: var(--na-accent);
-    --brand-hover: var(--na-accent-hover);
-    --brand-active: var(--na-accent-active);
-    --brand-ink: #f3bc6c;
-    --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
-    --ring: var(--na-accent);
-    --foreground: var(--na-ink);
-    --muted-foreground: var(--na-muted);
-    --card: var(--na-paper);
-    --secondary: var(--na-inset);
-    --border: var(--na-line);
-    --border-strong: var(--na-line-strong);
-    --input: var(--na-line-strong);
-    --wash: var(--na-hover);
-    --link: #f3bc6c;
-  }
-
-  /* Cobalt (深海钴蓝) — Light */
-  .workspace-stage.na-stage[data-na-skin="cobalt"],
-  .workspace-stage.na-stage[data-na-skin="cobalt"][data-dark="0"],
-  .na-stage[data-na-skin="cobalt"] .app.rk-workspace.cli-app,
-  .na-stage[data-na-skin="cobalt"] .app.rk-workspace.cli-app[data-dark="0"] {
-    --na-accent: #2563eb;
-    --na-accent-hover: #1d4ed8;
-    --na-accent-active: #1e40af;
-    --na-accent-solid: #2563eb;
-    --na-accent-solid-hover: #1d4ed8;
-    --na-accent-solid-active: #1e40af;
-    --na-accent-2: #0ea5e9;
-    --na-tps: #059669;
-    --na-cache: #0284c7;
-    --na-warn: #d97706;
-    --na-danger: #dc2626;
-    --na-soft: rgba(37, 99, 235, 0.10);
-    --na-ink: #131c2b;
-    --na-nav: #eff3f9;
-    --na-canvas: #f7f9fd;
-    --na-paper: #ffffff;
-    --na-muted: #58667d;
-    --na-line: rgba(24, 52, 108, 0.08);
-    --na-line-strong: rgba(24, 52, 108, 0.14);
-    --na-inset: #ecf1f8;
-    --na-selected: #e4ebf6;
-    --na-hover: rgba(24, 52, 108, 0.045);
-    --na-control: #dfe7f4;
-    --na-user-bubble: #e9eff8;
-    --na-user-bubble-ink: #131c2b;
-    --na-user-bubble-border: rgba(24, 52, 108, 0.065);
-    --na-send-bg: #131c2b;
-    --na-send-fg: #ffffff;
-    --na-send-hover: #2563eb;
-    --na-bubble-a: #3571f2;
-    --na-bubble-b: #1d4ed8;
-    --na-sheen: none;
-    --na-composer-aura: none;
-    --na-card-shadow: 0 1px 2px rgba(16, 36, 76, 0.04);
-    --brand: var(--na-accent);
-    --brand-hover: var(--na-accent-hover);
-    --brand-active: var(--na-accent-active);
-    --brand-ink: #1d4ed8;
-    --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
-    --ring: var(--na-accent);
-    --foreground: var(--na-ink);
-    --muted-foreground: var(--na-muted);
-    --card: var(--na-paper);
-    --secondary: var(--na-inset);
-    --border: var(--na-line);
-    --border-strong: var(--na-line-strong);
-    --input: var(--na-line-strong);
-    --wash: var(--na-hover);
-    --link: #1d4ed8;
-  }
-
-  /* Cobalt (深海钴蓝) — Dark */
-  :root[data-dark="1"] .workspace-stage.na-stage[data-na-skin="cobalt"],
-  .workspace-stage.na-stage[data-na-skin="cobalt"][data-dark="1"],
-  :root[data-dark="1"] .na-stage[data-na-skin="cobalt"] .app.rk-workspace.cli-app,
-  .na-stage[data-na-skin="cobalt"] .app.rk-workspace.cli-app[data-dark="1"] {
-    --na-accent: #568cff;
-    --na-accent-hover: #70a0ff;
-    --na-accent-active: #3d76f2;
-    --na-accent-solid: #3169e6;
-    --na-accent-solid-hover: #4278f0;
-    --na-accent-solid-active: #2457cc;
-    --na-accent-2: #38bdf8;
-    --na-tps: #34d399;
-    --na-cache: #38bdf8;
-    --na-warn: #fbbf24;
-    --na-danger: #fb7185;
-    --na-soft: rgba(86, 140, 255, 0.14);
-    --na-ink: #eaf0fa;
-    --na-nav: #0f141e;
-    --na-canvas: #141b27;
-    --na-paper: #1b2434;
-    --na-muted: #8c9db7;
-    --na-line: rgba(186, 210, 255, 0.09);
-    --na-line-strong: rgba(186, 210, 255, 0.16);
-    --na-inset: #222d40;
-    --na-selected: #243045;
-    --na-hover: rgba(186, 210, 255, 0.06);
-    --na-control: #2b384e;
-    --na-user-bubble: #222d40;
-    --na-user-bubble-ink: #eaf0fa;
-    --na-user-bubble-border: rgba(186, 210, 255, 0.08);
-    --na-send-bg: #eaf0fa;
-    --na-send-fg: #141b27;
-    --na-send-hover: #568cff;
-    --na-bubble-a: #3a73f0;
-    --na-bubble-b: #2555c7;
-    --na-sheen: none;
-    --na-composer-aura: none;
-    --na-card-shadow: inset 0 1px 0 rgba(190, 218, 255, 0.04), 0 2px 10px rgba(0, 0, 0, 0.28);
-    --brand: var(--na-accent);
-    --brand-hover: var(--na-accent-hover);
-    --brand-active: var(--na-accent-active);
-    --brand-ink: #8cb2ff;
-    --brand-soft: var(--na-soft);
-    --primary: var(--na-accent);
-    --ring: var(--na-accent);
-    --foreground: var(--na-ink);
-    --muted-foreground: var(--na-muted);
-    --card: var(--na-paper);
-    --secondary: var(--na-inset);
-    --border: var(--na-line);
-    --border-strong: var(--na-line-strong);
-    --input: var(--na-line-strong);
-    --wash: var(--na-hover);
-    --link: #8cb2ff;
-  }
+  /* 10b. NexAgent skins were removed on 2026-12-16: one look, light/dark follows the system. */
 
   .workspace-stage.na-stage {
     background: var(--na-nav);

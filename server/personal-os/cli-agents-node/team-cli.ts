@@ -9,6 +9,8 @@ import path from "node:path";
 import { parsePureNexCommand, type CliTeamDispatchMode } from "../../../shared/cli-team.ts";
 import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
 import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
+import { parseNexMemoryArgs } from "../../../shared/cli-memory-args.mjs";
+import { parseNexKbArgs } from "../../../shared/cli-kb-args.mjs";
 
 /** Returns true when `target` is equal to or lexically inside `root`. */
 export function isInsideDir(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -84,6 +86,22 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_todo_list",
   "nex_todo_show",
   "nex_linux_command",
+  "nex_memory_recall",
+  "nex_memory_create",
+  "nex_memory_update",
+  "nex_memory_delete",
+  "nex_memory_list",
+  "nex_memory_show",
+  "nex_memory_status",
+  "nex_kb_list",
+  "nex_kb_toc",
+  "nex_kb_read",
+  "nex_kb_search",
+  "nex_kb_create_book",
+  "nex_kb_create",
+  "nex_kb_update",
+  "nex_kb_delete",
+  "nex_kb_links",
 ] as const;
 
 /** Restrained, static lead-session trigger injected ONLY on new sessions
@@ -100,7 +118,9 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
 
 const NEX_TODO_INSTRUCTION =
   "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。" +
-  "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。";
+  "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。" +
+  "读写项目与工作区记忆用 `nex memory recall|create|update|delete|list|show|status`（或 `nex_memory_*`）；" +
+  "维护多页互链知识库用 `nex kb list|toc|read|search|create-book|create|update|delete|links`（或 `nex_kb_*`，大块知识请按 LLM Wiki 思路拆成多页并用 `[[页标识]]` 互链；删除操作会弹审批确认）。";
 
 /** Static session prompt injected ONLY on new AGY / Codex sessions (never
  * mutated on resume to preserve KV prefix cache): combines collaboration lead
@@ -344,8 +364,10 @@ function usage() {
     "工人命令:   task | ask | report | escalate | inbox | note",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
+    "记忆命令:   memory recall | create | update | delete | list | show | status | embed",
+    "知识库命令: kb list | toc | read | search | create-book | create | update | delete | links",
     "Linux 命令: linux command（接入 Linux 服务器的一次性安装命令）",
-    "运行 \`nex guide\` 查看完整协作、密钥与待办说明。",
+    "运行 \`nex guide\` 查看完整协作、密钥、记忆与知识库说明。",
   ].join("\\n");
 }
 
@@ -354,6 +376,34 @@ function todoUsage() {
     "用法: nex todo <子命令> [选项]",
     "  list [关键词] [--status <open|all|todo|running|review|done>] [--owner <me|botId|名称>] [--date <YYYY-MM-DD|today|overdue|undated>] [--limit <n>] [--json]",
     "  show <id> [--json]",
+  ].join("\\n");
+}
+
+function memoryUsage() {
+  return [
+    "用法: nex memory <子命令> [选项]",
+    "  recall <查询词> [--project <仓库|auto|all>] [--kind <fact|decision|rule|lesson|observation>] [--include-kb] [--limit <n>] [--json]",
+    "  create --text <内容> | --file <路径> [--title <标题>] [--project <仓库|auto|workspace>] [--kind <类型>] [--tags <a,b>] [--sync-embed] [--json]",
+    "  update <id> [--text <内容> | --file <路径>] [--title <标题>] [--supersede] [--version <v>] [--sync-embed] [--json]",
+    "  delete <id> [--version <v>] [--json]  (删除将弹 NexBot 审批卡)",
+    "  list [--project <仓库|auto|all>] [--kind <类型>] [--status <active|superseded|deleted|all>] [--limit <n>] [--json]",
+    "  show <id> [--json]",
+    "  status [--json] | embed [--limit <n>] [--json]",
+  ].join("\\n");
+}
+
+function kbUsage() {
+  return [
+    "用法: nex kb <子命令> [选项]",
+    "  list [关键词] [--scope <workspace|bot>] [--json]",
+    "  toc <知识库> [--json]",
+    "  read <知识库> [页标识] [--json]",
+    "  search <查询词> [--book <知识库>] [--limit <n>] [--json]",
+    "  create-book --title <书名> [--slug <标识>] [--description <简介>] [--file <索引页md>] [--sync-embed] [--json]",
+    "  create --book <知识库> --title <页标题> (--file <md路径> | --content <正文>) [--slug <页标识>] [--summary <摘要>] [--index] [--sync-embed] [--json]",
+    "  update <知识库> [页标识] (--file <md路径> | --content <正文>) [--title <新标题>] [--summary <摘要>] [--version <v>] [--sync-embed] [--json]",
+    "  delete <知识库> [页标识] [--version <v>] [--json]  (删除将弹 NexBot 审批卡)",
+    "  links <知识库> [--json]",
   ].join("\\n");
 }
 
@@ -371,11 +421,11 @@ function secretUsage() {
   ].join("\\n");
 }
 
-function readUtf8File(filePath, label) {
+function readUtf8File(filePath, label, maxBytes = MAX_FILE_BYTES) {
   try {
     const buf = readFileSync(filePath);
-    if (buf.length > MAX_FILE_BYTES) {
-      throw new Error(\`\${label} 文件超过 64 KB 上限: \${filePath}\`);
+    if (buf.length > maxBytes) {
+      throw new Error(\`\${label} 文件超过 \${Math.round(maxBytes / 1024)} KB 上限: \${filePath}\`);
     }
     return buf.toString("utf8");
   } catch (error) {
@@ -454,7 +504,8 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let sent = false;
-    let buffer = "";
+    const chunks = [];
+    let byteLen = 0;
     const socket = net.connect(pipe);
     const timer = setTimeout(() => {
       finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT"));
@@ -467,7 +518,6 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       if (err) reject(err);
       else resolve(value);
     };
-    socket.setEncoding("utf8");
     socket.on("error", (err) => finish(err));
     socket.on("close", () => finish(new Error(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED")));
     socket.on("connect", () => {
@@ -475,12 +525,16 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       socket.write(JSON.stringify(payload) + "\\n");
     });
     socket.on("data", (chunk) => {
-      buffer += chunk;
-      if (buffer.length > REPLY_LIMIT) return finish(new Error("REPLY_TOO_LARGE"));
-      const end = buffer.indexOf("\\n");
-      if (end < 0) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      byteLen += buf.length;
+      if (byteLen > REPLY_LIMIT) return finish(new Error("REPLY_TOO_LARGE"));
+      chunks.push(buf);
+      if (buf.indexOf(0x0a) < 0) return;
+      const merged = Buffer.concat(chunks);
+      const nl = merged.indexOf(0x0a);
+      if (nl < 0) return;
       try {
-        finish(null, JSON.parse(buffer.slice(0, end)));
+        finish(null, JSON.parse(merged.subarray(0, nl).toString("utf8")));
       } catch {
         finish(new Error("INVALID_REPLY"));
       }
@@ -509,11 +563,20 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
       (res) => {
         const chunks = [];
         let size = 0;
+        let overflow = false;
         res.on("data", (chunk) => {
           size += chunk.length;
-          if (size <= REPLY_LIMIT) chunks.push(chunk);
+          if (size > REPLY_LIMIT) {
+            overflow = true;
+            return;
+          }
+          chunks.push(chunk);
         });
         res.on("end", () => {
+          if (overflow) {
+            reject(new Error("REPLY_TOO_LARGE"));
+            return;
+          }
           try {
             resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
           } catch {
@@ -539,7 +602,7 @@ async function sendRequest(command, args, kind = "team", timeoutMs = TIMEOUT_MS)
     throw new Error("只能在 NexBot 启动的会话里使用 nex 命令。");
   }
   const payload = { v: 1, kind, token, command, args };
-  const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : "/team";
+  const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
   if (pipe) {
     try {
       return await callPipe(pipe, payload, timeoutMs);
@@ -600,6 +663,12 @@ ${parseNexSecretArgs.toString()}
 
 // --- Shared todo arg parser (embedded verbatim from shared/cli-todo-args.mjs) ---
 ${parseNexTodoArgs.toString()}
+
+// --- Shared memory arg parser (embedded verbatim from shared/cli-memory-args.mjs) ---
+${parseNexMemoryArgs.toString()}
+
+// --- Shared kb arg parser (embedded verbatim from shared/cli-kb-args.mjs) ---
+${parseNexKbArgs.toString()}
 
 // Core answers "retryable" only before it ran anything (the computer just reconnected), so sending again is safe.
 async function sendSecretRequest(command, args, timeoutMs = TIMEOUT_MS) {
@@ -908,6 +977,142 @@ async function runLinuxCli(rawArgv) {
   process.exit(ok ? 0 : 1);
 }
 
+async function sendMemoryRequest(command, args, timeoutMs = TIMEOUT_MS) {
+  for (let attempt = 0; ; attempt++) {
+    const reply = await sendRequest(command, args, "memory", timeoutMs);
+    if (attempt >= 2 || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) return reply;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+async function runMemoryCli(rawArgv) {
+  const sub = rawArgv[0];
+  if (!sub || sub === "--help" || sub === "-h") {
+    process.stdout.write(memoryUsage() + "\\n");
+    process.exitCode = 0;
+    return;
+  }
+  const parsed = parseNexMemoryArgs(rawArgv);
+  if (!parsed.ok) {
+    throw new Error(parsed.error + (parsed.error.startsWith("未知的记忆子命令") ? "\\n" + memoryUsage() : ""));
+  }
+  if (parsed.help) {
+    process.stdout.write(memoryUsage() + "\\n");
+    process.exitCode = 0;
+    return;
+  }
+  const { json, positional, flags } = parsed;
+  const args = {};
+  if (flags.project !== undefined) args.project = flags.project;
+  if (flags.kind !== undefined) args.kind = flags.kind;
+  if (flags.title !== undefined) args.title = flags.title;
+  if (flags.tags !== undefined) args.tags = flags.tags;
+  if (flags.status !== undefined) args.status = flags.status;
+  if (flags.scope !== undefined) args.scope = flags.scope;
+  if (flags.supersede) args.supersede = true;
+  if (flags["include-kb"]) args.includeKb = true;
+  if (flags["project-only"]) args.projectOnly = true;
+  if (flags.all) args.all = true;
+  if (flags.sync || flags["sync-embed"]) args.syncEmbed = true;
+  if (flags.wait) args.wait = true;
+  if (flags.limit !== undefined) args.limit = Number(flags.limit);
+  if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
+  if (flags.file !== undefined) args.content = readUtf8File(flags.file, "--file", 200 * 1024);
+  else if (flags.text !== undefined) args.content = flags.text;
+
+  if (parsed.sub === "recall") {
+    args.query = flags.query !== undefined ? flags.query : positional.join(" ");
+  } else if (parsed.sub === "show" || parsed.sub === "update" || parsed.sub === "delete") {
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    if (positional[0]) args.id = positional[0];
+  } else if (parsed.sub === "create" && !args.content && positional.length) {
+    args.content = positional.join(" ");
+  }
+
+  const reply = await sendMemoryRequest(parsed.sub, args, parsed.sub === "delete" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS);
+  const ok = Boolean(reply && reply.ok);
+  if (json) process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
+  else if (ok) {
+    if (typeof reply.text === "string" && reply.text) process.stdout.write(reply.text + "\\n");
+  } else process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "记忆命令失败") + "\\n");
+  process.exitCode = ok ? 0 : 1;
+}
+
+async function sendKbRequest(command, args, timeoutMs = TIMEOUT_MS) {
+  for (let attempt = 0; ; attempt++) {
+    const reply = await sendRequest(command, args, "kb", timeoutMs);
+    if (attempt >= 2 || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) return reply;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+async function runKbCli(rawArgv) {
+  const sub = rawArgv[0];
+  if (!sub || sub === "--help" || sub === "-h") {
+    process.stdout.write(kbUsage() + "\\n");
+    process.exitCode = 0;
+    return;
+  }
+  const parsed = parseNexKbArgs(rawArgv);
+  if (!parsed.ok) {
+    throw new Error(parsed.error + (parsed.error.startsWith("未知的知识库子命令") ? "\\n" + kbUsage() : ""));
+  }
+  if (parsed.help) {
+    process.stdout.write(kbUsage() + "\\n");
+    process.exitCode = 0;
+    return;
+  }
+  const { json, positional, flags } = parsed;
+  const args = {};
+  if (flags.book !== undefined) args.book = flags.book;
+  if (flags.page !== undefined) args.page = flags.page;
+  if (flags.slug !== undefined) args.slug = flags.slug;
+  if (flags.title !== undefined) args.title = flags.title;
+  if (flags.summary !== undefined) args.summary = flags.summary;
+  if (flags.description !== undefined) args.description = flags.description;
+  if (flags.scope !== undefined) args.scope = flags.scope;
+  if (flags.cover !== undefined) args.cover = flags.cover;
+  if (flags.order !== undefined) args.order = Number(flags.order);
+  if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
+  if (flags.limit !== undefined) args.limit = Number(flags.limit);
+  if (flags.index) args.index = true;
+  if (flags.sync || flags["sync-embed"]) args.syncEmbed = true;
+  if (flags.wait) args.wait = true;
+  if (flags.file !== undefined) args.content = readUtf8File(flags.file, "--file", 200 * 1024);
+  else if (flags.content !== undefined) args.content = flags.content;
+  else if (flags.text !== undefined) args.content = flags.text;
+
+  let posIdx = 0;
+  if (parsed.sub === "list") {
+    if (flags.query !== undefined) args.query = flags.query;
+    else if (positional.length) args.query = positional.join(" ");
+  } else if (parsed.sub === "search") {
+    args.query = flags.query !== undefined ? flags.query : positional.join(" ");
+  } else if (parsed.sub === "toc" || parsed.sub === "links") {
+    if (!args.book && posIdx < positional.length) args.book = positional[posIdx++];
+    if (posIdx < positional.length) throw new Error("多余的位置参数：" + positional.slice(posIdx).join(" "));
+  } else if (parsed.sub === "read" || parsed.sub === "update" || parsed.sub === "delete") {
+    if (!args.book && posIdx < positional.length) args.book = positional[posIdx++];
+    if (!args.page && posIdx < positional.length) args.page = positional[posIdx++];
+    if (posIdx < positional.length) throw new Error("多余的位置参数：" + positional.slice(posIdx).join(" "));
+  } else if (parsed.sub === "create-book") {
+    if (!args.title && posIdx < positional.length) args.title = positional[posIdx++];
+    if (posIdx < positional.length) throw new Error("多余的位置参数：" + positional.slice(posIdx).join(" "));
+  } else if (parsed.sub === "create") {
+    if (!args.book && posIdx < positional.length) args.book = positional[posIdx++];
+    if (!args.title && posIdx < positional.length) args.title = positional[posIdx++];
+    if (posIdx < positional.length) throw new Error("多余的位置参数：" + positional.slice(posIdx).join(" "));
+  }
+
+  const reply = await sendKbRequest(parsed.sub, args, parsed.sub === "delete" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS);
+  const ok = Boolean(reply && reply.ok);
+  if (json) process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
+  else if (ok) {
+    if (typeof reply.text === "string" && reply.text) process.stdout.write(reply.text + "\\n");
+  } else process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "知识库命令失败") + "\\n");
+  process.exitCode = ok ? 0 : 1;
+}
+
 async function main() {
   const rawArgv = process.argv.slice(2);
   if (rawArgv[0] === "linux") {
@@ -920,6 +1125,14 @@ async function main() {
   }
   if (rawArgv[0] === "todo") {
     await runTodoCli(rawArgv.slice(1));
+    return;
+  }
+  if (rawArgv[0] === "memory") {
+    await runMemoryCli(rawArgv.slice(1));
+    return;
+  }
+  if (rawArgv[0] === "kb") {
+    await runKbCli(rawArgv.slice(1));
     return;
   }
   const { json, positional, flags } = parseCliArgs(rawArgv);
@@ -1173,6 +1386,166 @@ const TOOLS = [
     name: "nex_linux_command", kind: "todo", command: "linux.command", description: "生成把一台 Linux 服务器接入 NexBot 的一次性安装命令（10 分钟内有效，只能用一次）；拿到后用 ssh <主机> '<命令>' 在服务器上执行。",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "nex_memory_recall", kind: "memory", command: "recall", description: "走 NexBot 混合召回（BM25 + 本地向量 + 重排）检索项目与工作区记忆，可附加检索知识库。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "自然语言问题或关键词" },
+        project: { type: "string", description: "仓库名，默认 auto（自动按当前目录识别），填 all 跨全部项目" },
+        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
+        includeKb: { type: "boolean", description: "是否同时召回知识库页面" },
+        limit: { type: "integer", description: "最多返回条数，默认 8" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "nex_memory_create", kind: "memory", command: "create", description: "向 NexBot 写入一条新的项目或工作区记忆，自动去重与向量化。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "记忆正文（简洁明确，含适用范围、精确数值或决定原因）" },
+        title: { type: "string", description: "可选简短标题" },
+        project: { type: "string", description: "仓库名，默认 auto；填 workspace 记为跨项目全局记忆" },
+        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"], description: "默认 fact" },
+        tags: { type: "array", items: { type: "string" } },
+        syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
+      },
+      required: ["content"],
+    },
+  },
+  {
+    name: "nex_memory_update", kind: "memory", command: "update", description: "更新已有记忆，或用 supersede=true 建新条取代旧记忆并保留历史。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "记忆 ID" },
+        content: { type: "string" },
+        title: { type: "string" },
+        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
+        tags: { type: "array", items: { type: "string" } },
+        expectedVersion: { type: "integer" },
+        supersede: { type: "boolean", description: "为 true 时保留旧记忆为 superseded 并建新条" },
+        syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
+      },
+      required: ["id"],
+    },
+  },
+  {
+    name: "nex_memory_delete", kind: "memory", command: "delete", description: "删除一条记忆（会向用户发送 NexBot 审批确认卡，批准后软删除并清理索引）。",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, expectedVersion: { type: "integer" } },
+      required: ["id"],
+    },
+  },
+  {
+    name: "nex_memory_list", kind: "memory", command: "list", description: "按项目、类型或状态列出 NexBot 记忆。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: { type: "string" },
+        kind: { type: "string", enum: ["fact", "decision", "rule", "lesson", "observation"] },
+        status: { type: "string", enum: ["active", "superseded", "deleted", "all"] },
+        limit: { type: "integer" },
+      },
+    },
+  },
+  {
+    name: "nex_memory_show", kind: "memory", command: "show", description: "查看单条记忆的完整正文、版本历史与取代链。",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  },
+  {
+    name: "nex_memory_status", kind: "memory", command: "status", description: "查看 NexBot 记忆数量、向量覆盖率及本地 Embedding/Rerank 服务状态。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "nex_kb_list", kind: "kb", command: "list", description: "列出 NexBot 知识库书架上的全部知识库。",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" }, scope: { type: "string", enum: ["workspace", "bot"] } },
+    },
+  },
+  {
+    name: "nex_kb_toc", kind: "kb", command: "toc", description: "查看某本知识库的索引页摘要、全部专题页目录、互链统计与死链检查。",
+    inputSchema: { type: "object", properties: { book: { type: "string", description: "知识库 ID、slug 或书名" } }, required: ["book"] },
+  },
+  {
+    name: "nex_kb_read", kind: "kb", command: "read", description: "读取知识库中的指定专题页（含出链与反向引用）；省略 page 时读索引页。",
+    inputSchema: {
+      type: "object",
+      properties: { book: { type: "string" }, page: { type: "string", description: "页 slug、ID 或标题" } },
+      required: ["book"],
+    },
+  },
+  {
+    name: "nex_kb_search", kind: "kb", command: "search", description: "在知识库中执行混合检索（BM25 + 向量 + 重排）。",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" }, book: { type: "string" }, limit: { type: "integer" } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "nex_kb_create_book", kind: "kb", command: "create-book", description: "创建一个新的多页 LLM Wiki 知识库（可选直接写入初始索引页）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        slug: { type: "string" },
+        description: { type: "string" },
+        content: { type: "string", description: "可选初始索引页 Markdown 正文" },
+        syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "nex_kb_create", kind: "kb", command: "create", description: "在知识库中创建专题页（推荐每页聚焦单主题 2000–6000 字并用 [[页标识]] 互链）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        book: { type: "string" },
+        title: { type: "string" },
+        slug: { type: "string" },
+        content: { type: "string" },
+        summary: { type: "string" },
+        index: { type: "boolean" },
+        order: { type: "integer" },
+        syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
+      },
+      required: ["book", "title", "content"],
+    },
+  },
+  {
+    name: "nex_kb_update", kind: "kb", command: "update", description: "更新知识库指定专题页，自动刷新双链、版本号与向量索引。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        book: { type: "string" },
+        page: { type: "string" },
+        title: { type: "string" },
+        content: { type: "string" },
+        summary: { type: "string" },
+        expectedVersion: { type: "integer" },
+        syncEmbed: { type: "boolean", description: "为 true 时同步等待本机向量化完成（默认后台异步补齐）" },
+      },
+      required: ["book"],
+    },
+  },
+  {
+    name: "nex_kb_delete", kind: "kb", command: "delete", description: "删除知识库单页或整本知识库（必须弹 NexBot 审批卡经用户批准后执行）。",
+    inputSchema: {
+      type: "object",
+      properties: { book: { type: "string" }, page: { type: "string" }, expectedVersion: { type: "integer" } },
+      required: ["book"],
+    },
+  },
+  {
+    name: "nex_kb_links", kind: "kb", command: "links", description: "检查知识库内的 [[双链]] 图谱、未解析死链与孤立页。",
+    inputSchema: { type: "object", properties: { book: { type: "string" } }, required: ["book"] },
+  },
 ];
 
 const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
@@ -1181,7 +1554,8 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let sent = false;
-    let buffer = "";
+    const chunks = [];
+    let byteLen = 0;
     const socket = net.connect(pipe);
     const timer = setTimeout(() => finish(new Error(sent ? "UNCERTAIN_TIMEOUT" : "CONNECT_TIMEOUT")), timeoutMs);
     const finish = (err, value) => {
@@ -1192,7 +1566,6 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       if (err) reject(err);
       else resolve(value);
     };
-    socket.setEncoding("utf8");
     socket.on("error", (err) => finish(err));
     socket.on("close", () => finish(new Error(sent ? "UNCERTAIN_CLOSED" : "CONNECT_CLOSED")));
     socket.on("connect", () => {
@@ -1200,12 +1573,16 @@ function callPipe(pipe, payload, timeoutMs = TIMEOUT_MS) {
       socket.write(JSON.stringify(payload) + "\\n");
     });
     socket.on("data", (chunk) => {
-      buffer += chunk;
-      if (buffer.length > REPLY_LIMIT) return finish(new Error("返回内容过大"));
-      const end = buffer.indexOf("\\n");
-      if (end < 0) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      byteLen += buf.length;
+      if (byteLen > REPLY_LIMIT) return finish(new Error("返回内容过大"));
+      chunks.push(buf);
+      if (buf.indexOf(0x0a) < 0) return;
+      const merged = Buffer.concat(chunks);
+      const nl = merged.indexOf(0x0a);
+      if (nl < 0) return;
       try {
-        finish(null, JSON.parse(buffer.slice(0, end)));
+        finish(null, JSON.parse(merged.subarray(0, nl).toString("utf8")));
       } catch {
         finish(new Error("返回格式无效"));
       }
@@ -1234,11 +1611,20 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
       (res) => {
         const chunks = [];
         let size = 0;
+        let overflow = false;
         res.on("data", (chunk) => {
           size += chunk.length;
-          if (size <= REPLY_LIMIT) chunks.push(chunk);
+          if (size > REPLY_LIMIT) {
+            overflow = true;
+            return;
+          }
+          chunks.push(chunk);
         });
         res.on("end", () => {
+          if (overflow) {
+            reject(new Error("返回内容过大"));
+            return;
+          }
           try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
           catch { reject(new Error("返回格式无效")); }
         });
@@ -1262,9 +1648,9 @@ async function invokeTool(tool, rawArgs) {
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
   }
-  const kind = tool.kind === "secret" ? "secret" : tool.kind === "todo" ? "todo" : "team";
-  const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : "/team";
-  const timeoutMs = kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true)) ? 560_000 : TIMEOUT_MS;
+  const kind = tool.kind === "secret" ? "secret" : tool.kind === "todo" ? "todo" : tool.kind === "memory" ? "memory" : tool.kind === "kb" ? "kb" : "team";
+  const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
+  const timeoutMs = (kind === "secret" && (tool.command === "delete" || (tool.command === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && tool.command === "delete") ? 560_000 : TIMEOUT_MS;
   const payload = { v: 1, kind, token, command: tool.command, args };
   const sendOnce = async () => {
     if (pipe) {
@@ -1297,7 +1683,7 @@ async function invokeTool(tool, rawArgs) {
   };
   for (let attempt = 0; ; attempt++) {
     const reply = await sendOnce();
-    if (attempt >= 2 || (kind !== "secret" && kind !== "todo") || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) {
+    if (attempt >= 2 || (kind !== "secret" && kind !== "todo" && kind !== "memory" && kind !== "kb") || !(reply && reply.ok === false && reply.data && reply.data.retryable === true)) {
       return reply;
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));

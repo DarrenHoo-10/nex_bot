@@ -1,4 +1,4 @@
-// Migration 97: per-session attention phase, last turn outcome and user seen timestamp (attention.ts).
+// Migration 98: per-session attention phase, last turn outcome and user seen timestamp (attention.ts).
 export const cliAttentionSchema = `
 CREATE TABLE IF NOT EXISTS cli_session_attention (
   session_key TEXT PRIMARY KEY,

@@ -119,7 +119,7 @@
 - 键盘：两端都是 ⌥⌘↓ / ⌥⌘↑。iOS 在列表页由列表响应，进入会话后由会话页响应。
 - Agent 角标依次取：实时推送的 `needsYou`、状态里的 `cliAgents.needsYou`、旧 Core 的等待数。
 
-## 5. 数据（迁移 97）
+## 5. 数据（迁移 98）
 
 新增表 `cli_session_attention`，字段如下：
 - `session_key`
