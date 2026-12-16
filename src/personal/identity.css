@@ -94,9 +94,6 @@
 .routine-row-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .rk-workspace .routine-row-actions button { border: 0; background: transparent; padding: 5px 0; font-size: 11px; color: var(--foreground); }
 .routine-row-actions > span { font-size: 11px; color: var(--muted-foreground); }
-.rk-workspace .routine-empty { display: grid; justify-items: start; gap: 16px; padding: 20px 16px; background: var(--secondary); border-radius: 12px; }
-.routine-empty > svg { color: var(--muted-foreground); }
-.routine-empty strong { font-size: 14px; font-weight: 500; }
 .rk-workspace .routine-summary { display: flex; flex: 1; flex-direction: column; gap: 5px; min-width: 0; padding: 3px 0; border: 0; border-radius: 4px; background: transparent; text-align: left; }
 .rk-workspace .routine-summary strong, .rk-workspace .routine-summary span { display: block; width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 400; line-height: 1.4; }
 .rk-workspace .routine-summary strong { font-size: 13px; color: var(--foreground); }
@@ -124,10 +121,10 @@
 .routine-disclosure > summary:hover { color: var(--identity-accent); }
 @media (max-width: 480px) { .routine-detail-date { flex-basis: 60%; } .routine-result { padding: 16px; } }
 /* Soft outlined controls, using the workspace's glass surface and teal accent. */
-.rk-workspace :is(.routine-detail-toolbar, .routine-row-actions, .routine-empty) button { min-height: 40px; padding: 9px 14px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--border); border-radius: 11px; background: color-mix(in srgb, var(--card) 70%, transparent); color: var(--foreground); box-shadow: inset 0 1px 0 var(--surface-highlight), 0 2px 3px -1px #233d530b; font-size: 12px; font-weight: 500; }
+.rk-workspace :is(.routine-detail-toolbar, .routine-row-actions) button { min-height: 40px; padding: 9px 14px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--border); border-radius: 11px; background: color-mix(in srgb, var(--card) 70%, transparent); color: var(--foreground); box-shadow: inset 0 1px 0 var(--surface-highlight), 0 2px 3px -1px #233d530b; font-size: 12px; font-weight: 500; }
 .rk-workspace .routine-row-actions button { padding: 7px 9px; min-height: 36px; font-size: 11px; }
-.rk-workspace :is(.routine-detail-toolbar, .routine-row-actions, .routine-empty) button:hover:not(:disabled) { border-color: var(--identity-accent); box-shadow: inset 0 1px 0 var(--surface-highlight), 0 3px 8px #233d5312; }
-.rk-workspace :is(.routine-detail-toolbar, .routine-row-actions, .routine-empty) button:focus-visible { outline: 2px solid var(--identity-accent); outline-offset: 3px; }
+.rk-workspace :is(.routine-detail-toolbar, .routine-row-actions) button:hover:not(:disabled) { border-color: var(--identity-accent); box-shadow: inset 0 1px 0 var(--surface-highlight), 0 3px 8px #233d5312; }
+.rk-workspace :is(.routine-detail-toolbar, .routine-row-actions) button:focus-visible { outline: 2px solid var(--identity-accent); outline-offset: 3px; }
 .rk-workspace :is(.routine-detail) .modal-heading > button { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; background: var(--secondary); }
 .rk-workspace :is(.routine-detail) .modal-heading > button:hover { background: var(--border); }
 .rk-workspace :is(.routine-detail, .routine-row-actions) button:disabled { opacity: .5; cursor: not-allowed; }

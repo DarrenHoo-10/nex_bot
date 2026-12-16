@@ -32,6 +32,7 @@ import { isCodexCompactRecord, isSuccessfulCodexCompactItem } from "./native-com
 import { unwrapInboxWords } from "./inbox.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions } from "../../../shared/ask-question.ts";
+import { toolEdits } from "../../../shared/cli-tool-edits.ts";
 import { CODEX_ASYNC_QUESTION_TOOL, parseCodexAsyncQuestions, parseCodexQuestionReply } from "./codex-questions.ts";
 
 /** Full device-local tool input/output requested only by the turn ledger. */
@@ -339,6 +340,7 @@ export function buildToolItem(input: {
   inputKeys?: readonly string[];
 }): ToolItem {
   const renderedOutput = input.output === undefined ? "" : output(jsonText(input.output));
+  const edits = input.input === undefined ? undefined : toolEdits(input.name, input.input);
   return {
     kind: "tool",
     id: clipId(input.id),
@@ -347,6 +349,7 @@ export function buildToolItem(input: {
     input: input.input === undefined ? "" : summarizeInput(input.input, input.inputKeys),
     status: input.status,
     ...(renderedOutput ? { output: renderedOutput } : {}),
+    ...(edits ? { edits } : {}),
   };
 }
 
@@ -680,6 +683,7 @@ function claudeAssistant(record: Rec, message: Rec | undefined, ctx: ItemContext
       case "tool_use": {
         const name = asStr(block.name) ?? "tool";
         const questions = name === ASK_USER_QUESTION_TOOL ? parseAskQuestions(block.input) : null;
+        const edits = questions ? undefined : toolEdits(name, block.input);
         const tool: ToolItem = {
           kind: "tool",
           id: idFor(index),
@@ -687,6 +691,7 @@ function claudeAssistant(record: Rec, message: Rec | undefined, ctx: ItemContext
           name: truncateUtf8(name, 200),
           input: questions ? summary(questions.map((entry) => entry.question).join("\n")) : summarizeInput(block.input),
           status: "running",
+          ...(edits ? { edits } : {}),
         };
         registerTool(ctx, asStr(block.id), tool);
         items.push(ctx.shareTools ? tool : { ...tool });
@@ -994,6 +999,7 @@ function codexResponseItem(payload: Rec, ctx: ItemContext, ts: number): MappedRe
       }
       const name = kind === "local_shell_call" ? "shell" : (asStr(payload.name) ?? "tool");
       const asked = name === CODEX_ASYNC_QUESTION_TOOL ? parseCodexAsyncQuestions(input) : null;
+      const edits = asked ? undefined : toolEdits(name, input);
       const tool: ToolItem = {
         kind: "tool",
         id: clipId(callId ?? fallbackId(ctx)),
@@ -1001,6 +1007,7 @@ function codexResponseItem(payload: Rec, ctx: ItemContext, ts: number): MappedRe
         name: truncateUtf8(name, 200),
         input: asked ? summary(asked.map((entry) => entry.title).join("\n")) : summarizeInput(input),
         status: "running",
+        ...(edits ? { edits } : {}),
       };
       registerTool(ctx, callId, tool);
       return { items: [ctx.shareTools ? tool : { ...tool }] };

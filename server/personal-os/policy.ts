@@ -24,11 +24,13 @@ import {
   type SecretRef,
 } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
+import { validatePlanProposal, validatePlanUpdate } from "./task-plans.ts";
+import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
 export const isSkillMutation = (action: string) => skillMutationActions.some(name => name === action);
-export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt"] as const;
+export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -124,6 +126,10 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     if (args.modelId !== undefined) text(args.modelId, 200);
   }
   else if (action === 'html.render') htmlRenderContent(args.content);
+  else if (action === "plan.propose") validatePlanProposal(args);
+  else if (action === "plan.update") validatePlanUpdate(args);
+  else if (action === "ask.choice") validateAskChoice(args);
+  else if (action === "ask.connect") validateAskConnect(args);
   else if (action.startsWith("skill.")) {
     if (args.botId !== undefined && args.botId !== botId) throw new Error("只能管理自己的技能");
     if (action === "skill.read") text(args.skillId, 80);
@@ -163,7 +169,8 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   dangerousEffect(args, connectorTool);
 
   const approvalMode = store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", botId)?.mode;
-  let approvalRequired = (action === "secret.delete" || action === "skill.delete") && approvalMode === "standard";
+  // A proposed plan is the user's go-ahead, so it waits for them whatever the mode.
+  let approvalRequired = action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete") && approvalMode === "standard");
   let secretOriginMismatch = false;
   const secretMismatchScenes: string[] = [];
   const secretRefs = validateSecretReferences(store, action, args);

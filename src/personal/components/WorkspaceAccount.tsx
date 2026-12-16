@@ -1,48 +1,112 @@
+// The account row at the bottom of the desktop sidebar, replacing the 我的 tab: the gear opens
+// Settings, the name opens the account menu with appearance and sign-out (plan §5).
 import { useEffect, useId, useRef, useState } from "react";
-import { ChevronUp, LogOut, Moon, Settings, Sun } from "lucide-react";
+import { createPortal } from "react-dom";
+import { LogOut, Moon, Settings } from "lucide-react";
+import { eventOrigin, SegmentedControl } from "../ui/motion";
+
+export type ThemePreference = "system" | "light" | "dark";
+const THEME_OPTIONS = [
+  { value: "system", label: "跟随系统" },
+  { value: "light", label: "浅色" },
+  { value: "dark", label: "深色" },
+] as const;
 
 interface WorkspaceAccountProps {
   userName: string;
   connected: boolean;
-  dark: boolean;
+  theme: ThemePreference;
+  compact?: boolean;
   settingsSelected: boolean;
   onSettings(): void;
-  onTheme(): void;
+  onTheme(next: ThemePreference, origin?: { x: number; y: number }): void;
   onLogout(): void;
 }
 
 export function WorkspaceAccount(props: WorkspaceAccountProps) {
-  const [accountOpen, setAccountOpen] = useState(false);
-  const accountRoot = useRef<HTMLElement>(null);
-  const accountButton = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [place, setPlace] = useState<{ left: number; bottom: number }>();
+  const root = useRef<HTMLElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null);
   const menuId = useId();
-  const dismissAccount = () => { setAccountOpen(false); accountButton.current?.focus(); };
-  const accountAction = (action: () => void) => { dismissAccount(); action(); };
+  const initial = Array.from(props.userName.trim())[0] || "?";
+  const close = (focus = true) => { setOpen(false); setConfirming(false); if (focus) trigger.current?.focus(); };
+  const toggle = () => {
+    if (open) { close(false); return; }
+    const rect = trigger.current!.getBoundingClientRect();
+    // Above the row; beside it when the sidebar is collapsed to a dock.
+    setPlace(props.compact
+      ? { left: rect.right + 8, bottom: window.innerHeight - rect.bottom }
+      : { left: Math.max(8, rect.left - 4), bottom: window.innerHeight - rect.top + 8 });
+    setOpen(true);
+  };
   useEffect(() => {
-    if (!accountOpen) return;
-    accountRoot.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
-    const outside = (event: PointerEvent) => { if (!accountRoot.current?.contains(event.target as Node)) setAccountOpen(false); };
+    if (!open) return;
+    menu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const outside = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!root.current?.contains(target) && !menu.current?.contains(target)) { setOpen(false); setConfirming(false); }
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    };
     document.addEventListener("pointerdown", outside);
-    return () => document.removeEventListener("pointerdown", outside);
-  }, [accountOpen]);
-  return (
-    <footer className="workspace-account" ref={accountRoot} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setAccountOpen(false); }} onKeyDown={(event) => {
-      if (event.key === "Escape" && accountOpen) { event.preventDefault(); event.stopPropagation(); dismissAccount(); }
-    }}>
-      {accountOpen && <div className="account-menu" id={menuId} role="menu" aria-label="账号菜单" onKeyDown={(event) => {
+    document.addEventListener("keydown", escape, true);
+    return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape, true); };
+  }, [open]);
+  const act = (action: () => void) => { close(false); action(); };
+  // The palette variables live on the workspace stage, not on the document root.
+  const host = trigger.current?.closest(".workspace-stage") ?? document.body;
+  const panel = open && place ? createPortal(
+    <div ref={menu} className="acct-menu" id={menuId} role="menu" aria-label="账号菜单" style={{ left: place.left, bottom: place.bottom }}
+      onKeyDown={event => {
         if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
-        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-        const current = items.indexOf(document.activeElement as HTMLButtonElement);
-        const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+        const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+        const index = items.indexOf(document.activeElement as HTMLElement);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
         items[next]?.focus();
       }}>
-        <button type="button" role="menuitem" className={props.settingsSelected ? "is-selected" : ""} onClick={() => accountAction(props.onSettings)}><Settings size={18}/><span>设置</span></button>
-        <button type="button" role="menuitem" onClick={() => accountAction(props.onTheme)}>{props.dark ? <Sun size={18}/> : <Moon size={18}/>}<span>{props.dark ? "切换浅色模式" : "切换深色模式"}</span></button>
-        <div className="account-menu-divider" role="separator"/>
-        <button type="button" role="menuitem" onClick={() => accountAction(props.onLogout)}><LogOut size={18}/><span>退出当前账号</span></button>
-      </div>}
-      <button type="button" ref={accountButton} className="workspace-account-name" aria-label={`${props.userName}，账号菜单`} aria-haspopup="menu" aria-expanded={accountOpen} aria-controls={accountOpen ? menuId : undefined} onClick={() => setAccountOpen((value) => !value)} onKeyDown={(event) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setAccountOpen(true); } }}><span className="account-avatar" aria-hidden="true">{Array.from(props.userName.trim())[0] || "?"}<i className={props.connected ? "online" : "offline"}/></span><span className="workspace-account-copy"><strong>{props.userName}</strong>{!props.connected && <small>正在重新连接…</small>}</span><ChevronUp className="account-menu-chevron" size={16}/></button>
+      <div className="acct-head">
+        <span className="account-avatar" aria-hidden="true">{initial}</span>
+        <div><strong>{props.userName}</strong><span>{props.connected ? "在线" : "正在重新连接…"}</span></div>
+      </div>
+      <hr/>
+      <button type="button" role="menuitem" onClick={() => act(props.onSettings)}><Settings size={16} aria-hidden="true"/><span>设置</span></button>
+      <div className="acct-mode">
+        <Moon size={16} aria-hidden="true"/>
+        <span className="grow">外观</span>
+        <SegmentedControl label="外观" options={THEME_OPTIONS} value={props.theme} onChange={(value, event) => props.onTheme(value, eventOrigin(event))}/>
+      </div>
+      <hr/>
+      {confirming ? (
+        <div className="acct-confirm">
+          <span>退出后需要重新登录</span>
+          <button type="button" className="text-button" onClick={() => setConfirming(false)}>取消</button>
+          <button type="button" role="menuitem" className="danger" autoFocus onClick={() => act(props.onLogout)}>退出登录</button>
+        </div>
+      ) : (
+        <button type="button" role="menuitem" className="is-danger" onClick={() => setConfirming(true)}><LogOut size={16} aria-hidden="true"/><span>退出登录</span></button>
+      )}
+    </div>, host) : null;
+  return (
+    <footer className="workspace-account" ref={root} data-compact={props.compact || undefined}>
+      <button type="button" ref={trigger} className="workspace-account-name" aria-label={`${props.userName}，账号菜单`} aria-haspopup="menu"
+        aria-expanded={open} aria-controls={open ? menuId : undefined} onClick={toggle}
+        onKeyDown={event => { if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !open) { event.preventDefault(); toggle(); } }}>
+        <span className="account-avatar" aria-hidden="true">{initial}<i className={props.connected ? "online" : "offline"}/></span>
+        {props.compact ? null : <span className="workspace-account-copy"><strong>{props.userName}</strong>{props.connected ? null : <small>正在重新连接…</small>}</span>}
+      </button>
+      {props.compact ? null : (
+        <button type="button" className="icon-button workspace-account-settings" aria-label="设置" title="设置"
+          aria-current={props.settingsSelected ? "page" : undefined} onClick={props.onSettings}>
+          <Settings size={17} aria-hidden="true"/>
+        </button>
+      )}
+      {panel}
     </footer>
   );
 }

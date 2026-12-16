@@ -53,7 +53,7 @@ export interface MemoryPluginState {
   provider: string; enabled: boolean; endpoint: string; hasToken: boolean;
   restartRequired: boolean; status: string; error: string | null;
 }
-export interface ToolStep { id: string; tool_name: string; status: string; summary: string; preview: string; created_at: number }
+export interface ToolStep { id: string; tool_name: string; status: string; summary: string; preview: string; created_at: number; /** device.computer / device.phone: the call returned a screen (fetched via preview). */ screen?: boolean }
 export interface RoutineOccurrenceDetail { occurrence: RecordRow; task: RecordRow | null; messages: RecordRow[]; steps: ToolStep[]; streaming: string }
 /** A background job as Core derives it; the stage is never computed on the client. */
 export interface Job {
@@ -100,6 +100,21 @@ export function resolveReasoning(choice: string | null | undefined, offered: rea
 }
 /** The models a provider lists, with its saved key unless one is typed. */
 export const listConnectionModels = (connectionId: string, apiKey = "") => api<{ models: string[]; hasMore: boolean; names?: Record<string, string> }>("models/list", { connectionId, ...(apiKey.trim() ? { apiKey } : {}) });
+/** A plan the assistant proposed for a task, as Core folds it from plan.propose and plan.update. */
+export interface NexBotPlanView {
+  taskId: string;
+  botId: string;
+  callId: string;
+  title: string;
+  note?: string;
+  status: "waiting" | "running" | "done" | "stopped" | "rejected" | "failed";
+  steps: { title: string; detail?: string; note?: string; state: "todo" | "running" | "done" | "failed" | "stopped" }[];
+  summary?: string;
+  approvalId?: string;
+  argumentHash?: string;
+  startedAt: number;
+  endedAt?: number;
+}
 export interface State {
   todoSummary?: TodoSummary;
   historySeq?: number;
@@ -118,6 +133,8 @@ export interface State {
   routines: RecordRow[]; occurrences: RecordRow[]; journal: RecordRow[]; usage?: RecordRow[];
   /** Absent from a Core that predates background jobs. */
   jobs?: Job[];
+  /** Task plans of the open assistant's recent tasks; absent before plans (2026-12-16). */
+  plans?: NexBotPlanView[];
   memoryEngine?: { provider: string; release: string; status: string; service: string; pending: number; failed: number; quarantined: number; forgetting: number; revision: string; error: string | null };
   memoryPlugin?: MemoryPluginState;
   hostDeviceId?: string;

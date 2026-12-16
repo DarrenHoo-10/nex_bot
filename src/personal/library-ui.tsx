@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
 import { BookOpen, Star } from "lucide-react";
 import type { LibraryChapterSummary, LibraryPosition, LibraryReadingUpdate, LibraryRequests } from "../../shared/memory-library";
 import { api } from "./api";
@@ -40,10 +40,11 @@ export const origins = {
   tool: "工具记录", conversation: "对话提取", nexagent: "NexAgent", manual: "手动添加",
 };
 
+/** Reading preferences, set in Settings → 长期记忆 → 知识库 (user, 12-17: no settings inside the library).
+ * Light and dark follow NexBot's appearance. */
 interface Preferences {
   size: 15 | 16 | 18;
   wide: boolean;
-  theme: "light" | "dark" | "system";
 }
 export interface LibrarySettings {
   prefs: Preferences;
@@ -57,33 +58,18 @@ function loadPreferences(): Preferences {
     return {
       size: value?.size === 15 || value?.size === 18 ? value.size : 16,
       wide: value?.wide === true,
-      theme: value?.theme === "light" || value?.theme === "dark" ? value.theme : "system",
     };
-  } catch { return { size: 16, wide: false, theme: "system" }; }
+  } catch { return { size: 16, wide: false }; }
 }
 
 export function useLibrarySettings() {
   const [prefs, setPrefs] = useState(loadPreferences);
-  const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const update = () => setSystemDark(media.matches);
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, []);
   const change = (patch: Partial<Preferences>) => {
     const next = { ...prefs, ...patch };
     setPrefs(next);
     try { localStorage.setItem(preferencesKey, JSON.stringify(next)); } catch { /* Session only. */ }
   };
-  return { prefs, change, dark: prefs.theme === "system" ? systemDark : prefs.theme === "dark" };
-}
-
-export function ThemeChoices({ prefs, change }: LibrarySettings) {
-  return <div className="lib-preference">外观<div className="lib-switch" role="group" aria-label="外观">
-    {(["system", "light", "dark"] as const).map(theme => <button key={theme} type="button" aria-pressed={prefs.theme === theme}
-      onClick={() => change({ theme })}>{({ system: "跟随系统", light: "浅色", dark: "深色" })[theme]}</button>)}
-  </div></div>;
+  return { prefs, change };
 }
 
 export function ChapterStar({ chapter, bookId, update }: { chapter: LibraryChapterSummary; bookId: string; update: UpdateReading }) {

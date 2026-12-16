@@ -5,9 +5,7 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-.workspace-tabs :is(button, .workspace-tab),
-.workspace-rail-collapse,
-.workspace-rail-expand {
+.workspace-tabs :is(button, .workspace-tab) {
   -webkit-tap-highlight-color: transparent;
   user-select: none;
   -webkit-user-select: none;

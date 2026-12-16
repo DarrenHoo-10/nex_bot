@@ -1,27 +1,25 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDownWideNarrow, ArrowLeft, BookOpen, Bot, Check, ChevronRight, History, Inbox, Layers, LayoutGrid,
-  List, LockKeyhole, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, Search, Settings, SquareTerminal, Star, X,
+  List, LockKeyhole, Menu, PanelLeftClose, PanelLeftOpen, Search, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { LibraryBookSummary, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { BrandMark } from "./components/BrandMark";
 import { libraryCovers } from "./library-covers";
 import {
-  ChapterStar, fullDate, Highlight, LibraryStatus, postLibrary, shortDate, ThemeChoices, useLibraryControls,
-  type LibraryControls, type LibrarySettings, type ReadingTarget, type UpdateReading,
+  ChapterStar, fullDate, Highlight, LibraryStatus, postLibrary, shortDate, useLibraryControls,
+  type LibraryControls, type ReadingTarget, type UpdateReading,
 } from "./library-ui";
 
 interface Props {
   active: boolean;
   shelf: MemoryShelf;
-  userName: string;
   controls: LibraryControls;
-  settings: LibrarySettings;
+  /** NexBot's own account row (name → account menu, gear → Settings); the library has no settings of its own. */
+  account(compact: boolean): ReactNode;
   onExit(): void;
   onSettings(): void;
-  refresh(): void;
-  compose(enabled: boolean): Promise<void>;
   update: UpdateReading;
   checkAccess(error: unknown): boolean;
   open(target: ReadingTarget): void;
@@ -79,13 +77,12 @@ function useSearch(query: string, revision: string, active: boolean, checkAccess
   return { results: current, retry: () => setAttempt(value => value + 1) };
 }
 
-export function LibraryShelf({ active, shelf, controls, userName, settings, onExit, onSettings, refresh, compose, update, checkAccess, open, browse }: Props) {
+export function LibraryShelf({ active, shelf, controls, account, onExit, onSettings, update, checkAccess, open, browse }: Props) {
   const [area, setArea] = useState<Area>("home");
   const [order, setOrder] = useState<Order>("default");
   const [list, setList] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [menu, setMenu] = useState<"nav" | "sort" | "settings">();
-  const [composing, setComposing] = useState(false);
+  const [menu, setMenu] = useState<"nav" | "sort">();
   const [query, setQuery] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
@@ -185,7 +182,7 @@ export function LibraryShelf({ active, shelf, controls, userName, settings, onEx
 
   return <div className="lib-shelf" hidden={!active} data-collapsed={collapsed} data-menu={menu}>
     {menu === "nav" && <button type="button" className="lib-veil" aria-label="关闭侧栏" onClick={dismiss}/>}
-    <aside className="lib-rail" aria-label="知识库导航" inert={menu === "settings" || menu === "sort"}>
+    <aside className="lib-rail" aria-label="知识库导航" inert={menu === "sort"}>
       <div className="lib-brand">
         <button type="button" title="返回 NexBot" aria-label="返回 NexBot" onClick={onExit}><ArrowLeft size={16}/><BrandMark size={34}/><strong>NexBot</strong></button>
         <button className="lib-icon lib-collapse" type="button" aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
@@ -200,13 +197,9 @@ export function LibraryShelf({ active, shelf, controls, userName, settings, onEx
       {contributors.length > 0 && <><h2>记忆来源</h2><nav className="lib-contributors" aria-label="按来源查看">
         {contributors.map(([name, amount]) => chooseArea({ contributor: name }, name, name === "NexAgent" ? SquareTerminal : Bot, String(amount)))}
       </nav></>}
-      <div className="lib-account">
-        <span className="lib-avatar" aria-hidden="true">{[...userName][0]}</span><strong translate="no">{userName}</strong>
-        <button type="button" className="lib-icon" aria-label="刷新知识库" title="刷新知识库" onClick={refresh}><RefreshCw size={16}/></button>
-        <button type="button" className="lib-icon" aria-label="知识库设置" title="知识库设置" onClick={() => setMenu("settings")}><Settings size={17}/></button>
-      </div>
+      <div className="lib-account">{account(collapsed)}</div>
     </aside>
-    <div className="lib-collection" inert={menu === "nav" || menu === "settings"}>
+    <div className="lib-collection" inert={menu === "nav"}>
       {menu === "sort" && <button type="button" className="lib-veil" aria-label="关闭排序" onClick={dismiss}/>}
       <header className="lib-topbar">
         <button type="button" className="lib-icon lib-mobile" ref={menuButton} aria-expanded={menu === "nav"} aria-label="打开侧栏" onClick={() => setMenu("nav")}><Menu size={19}/></button>
@@ -278,17 +271,5 @@ export function LibraryShelf({ active, shelf, controls, userName, settings, onEx
         </div>
       </div>
     </div>
-    {menu === "settings" && <>
-      <button type="button" className="lib-veil" aria-label="关闭知识库设置" onClick={dismiss}/>
-      <section className="lib-settings" aria-label="知识库设置" role="dialog" aria-modal="true">
-        <div className="lib-panel-heading"><h2>知识库设置</h2><button ref={closeMenu} type="button" className="lib-icon" aria-label="关闭" onClick={dismiss}><X size={18}/></button></div>
-        <ThemeChoices {...settings}/>
-        <label className="lib-preference">后台整理章节（额外调用记忆模型）
-          <input type="checkbox" checked={shelf.composeEnabled} disabled={composing || (!shelf.enabled && !shelf.composeEnabled)}
-            onChange={event => { setComposing(true); void compose(event.target.checked).finally(() => setComposing(false)); }}/>
-        </label>
-        <button type="button" className="lib-link" onClick={onSettings}>长期记忆设置<ChevronRight size={14}/></button>
-      </section>
-    </>}
   </div>;
 }

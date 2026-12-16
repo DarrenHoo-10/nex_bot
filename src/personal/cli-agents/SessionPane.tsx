@@ -175,7 +175,13 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const uploadId = useRef<string | undefined>(undefined);
   // handled cards show their outcome for a moment, then leave the space above the box;
   // pending requests are presented strictly one at a time in FIFO order
-  const cards = shownCards(requests, now);
+  // A lapsed request stays until it is retried, dismissed, or the next message makes it moot (§11).
+  const [dismissedRequests, setDismissedRequests] = useState<ReadonlySet<string>>(() => new Set());
+  const cards = shownCards(requests, now).filter((record) => !dismissedRequests.has(record.view.id));
+  const dismissLapsed = () => setDismissedRequests((current) => {
+    const lapsed = cards.filter((record) => cardState(record, now) === "expired").map((record) => record.view.id);
+    return lapsed.length ? new Set([...current, ...lapsed]) : current;
+  });
   const pendingCards = cards.filter((record) => cardState(record, now) === "pending");
   const visibleCards = pendingCards.length > 0
     ? [pendingCards[0]!, ...cards.filter((record) => cardState(record, now) !== "pending" && record.view.kind === "secret-reveal")]
@@ -431,6 +437,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   }
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
+    dismissLapsed();
     const known = new Set(items.map((item) => item.id));
     const localId = uploadId.current;
     const echoId = localId ?? crypto.randomUUID();
@@ -664,7 +671,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
               <button type="button" disabled={!shown.online} onClick={() => void resume()}>继续队列</button>
             </div>}
             {queueError && <div className="cli-notice" role="alert">{queueError}<button type="button" onClick={() => setQueueError("")}>关闭</button></div>}
-          </>} pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes} />
+          </>} pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
+          onStop={session.state === "running" ? () => review ? interruptSession(session.key) : stop() : undefined} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -711,6 +719,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
               now={now}
               onAnswer={onAnswer}
               queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
+              onRetry={() => void send("刚才的请求过期了，我没来得及处理。请重新发起。")}
+              onDismiss={() => setDismissedRequests((current) => new Set(current).add(record.view.id))}
             />
           ))}
         </div>

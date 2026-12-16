@@ -1,10 +1,14 @@
 import { userErrorText } from "../lib/http-errors";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { MoreHorizontal, Plus } from "lucide-react";
+import { ArrowUpRight, MoreHorizontal, Plus } from "lucide-react";
+import { feishuKind, feishuProblem, type FeishuField } from "./credential-shapes";
+import { FieldNote, type FieldNoteValue } from "./ui/fold";
 import { FeishuDeliverySettings } from "./FeishuDeliverySettings";
 import { FeishuStickersPanel } from "./FeishuStickersPanel";
 import { api, type FeishuAppView, type FeishuState, type State } from "./api";
+
+const NO_CREDS: Record<FeishuField, string> = { appId: "", appSecret: "" };
 
 export const feishuStatusText: Record<string, string> = { idle: "未连接", preparing: "正在生成二维码", qr: "等待扫码", connected: "已连接", busy: "已在其他位置连接", disabled: "已停用", error: "连接异常" };
 
@@ -91,6 +95,9 @@ export function FeishuCard({ state, refresh, onOpenApp }: { state: Pick<State, "
   const [manual, setManual] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [creds, setCreds] = useState(NO_CREDS), [brand, setBrand] = useState<"feishu" | "lark">("feishu");
+  const [notes, setNotes] = useState<Partial<Record<FeishuField, FieldNoteValue>>>({});
+  const credInputs = { appId: useRef<HTMLInputElement>(null), appSecret: useRef<HTMLInputElement>(null) };
   const scanning = job?.stage === "qr" || job?.stage === "preparing";
   const showAdd = !apps.length || adding || scanning || job?.stage === "error";
   const previousCount = useRef(apps.length);
@@ -103,9 +110,42 @@ export function FeishuCard({ state, refresh, onOpenApp }: { state: Pick<State, "
   };
   const saveManual = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!botId) return;
-    const values = Object.fromEntries(new FormData(event.currentTarget));
-    void action("save", () => api("feishu/save", { ...values, botId }));
+    if (!botId || busy) return;
+    const found = { appId: feishuProblem("appId", creds.appId), appSecret: feishuProblem("appSecret", creds.appSecret) };
+    setNotes({ appId: found.appId ? { text: found.appId, error: true } : undefined, appSecret: found.appSecret ? { text: found.appSecret, error: true } : undefined });
+    if (found.appId || found.appSecret) { credInputs[found.appId ? "appId" : "appSecret"].current?.focus({ preventScroll: true }); return; }
+    setBusy("save"); setError("");
+    void (async () => {
+      try { await api("feishu/save", { appId: creds.appId.trim(), appSecret: creds.appSecret.trim(), brand, botId }); setCreds(NO_CREDS); await refresh(); }
+      catch (failure) {
+        const text = userErrorText(failure, "保存失败");
+        // The server checks the App ID (shape, already added); anything else is about the whole form.
+        if (/App ID|已添加/.test(text)) { setNotes({ appId: { text, error: true } }); credInputs.appId.current?.focus({ preventScroll: true }); } else setError(text);
+        await refresh().catch(() => {});
+      } finally { setBusy(""); }
+    })();
+  };
+  // A value pasted into the other field goes where its shape says it belongs.
+  const pasteCred = (field: FeishuField) => (event: ClipboardEvent<HTMLInputElement>) => {
+    const text = event.clipboardData.getData("text"), kind = feishuKind(text);
+    if (!kind || kind === field) return;
+    event.preventDefault();
+    setCreds((current) => ({ ...current, [kind]: text.trim() }));
+    setNotes({ [kind]: { text: `这是 ${kind === "appId" ? "App ID" : "App Secret"}，已移到这里` } });
+    credInputs[kind].current?.focus({ preventScroll: true });
+  };
+  const credField = (field: FeishuField) => {
+    const id = `feishu-${field}`, note = notes[field];
+    return <div className="field">
+      <label htmlFor={id} className="field-head"><span>{field === "appId" ? "App ID" : "App Secret"}</span>{field === "appId" ? <small>凭证与基础信息</small> : null}</label>
+      <div className="field-control">
+        <input ref={credInputs[field]} id={id} name={field} value={creds[field]} required autoComplete={field === "appSecret" ? "new-password" : "off"} spellCheck={false}
+          type={field === "appSecret" ? "password" : "text"} placeholder={field === "appId" ? "cli_…" : "32 位字母和数字"}
+          aria-invalid={note?.error || undefined} aria-describedby={`${id}-note`} readOnly={busy === "save"}
+          onPaste={pasteCred(field)} onChange={(event) => { const value = event.target.value; setCreds((current) => ({ ...current, [field]: value })); if (notes[field]) setNotes((current) => ({ ...current, [field]: undefined })); }}/>
+        <FieldNote id={`${id}-note`} note={note}/>
+      </div>
+    </div>;
   };
   const addForm = job?.stage === "qr" && job.url && webScan ? <div className="actions feishu-qr">
     <QRCodeSVG value={webScan} title="飞书连接二维码" size={246} marginSize={4} level="M" bgColor="#ffffff" fgColor="#111111" style={{ maxWidth: "100%", height: "auto", flexShrink: 0 }} />
@@ -113,7 +153,14 @@ export function FeishuCard({ state, refresh, onOpenApp }: { state: Pick<State, "
   </div> : job?.stage === "preparing" ? <p className="muted">正在生成二维码…</p> : <>
     {job?.stage === "error" && <p className="connector-feedback is-error">{job.error}</p>}
     <label className="field">接收助手<select value={botId} disabled={!!busy || manual} onChange={(event) => setBotId(event.target.value)}><option value="">请选择助手</option>{state.bots.map((bot) => <option key={String(bot.id)} value={String(bot.id)}>{String(bot.name)}</option>)}</select></label>
-    {manual ? <form onSubmit={saveManual}><label className="field">App ID<input name="appId" required placeholder="cli_xxx"/></label><label className="field">App Secret<input name="appSecret" type="password" required autoComplete="new-password"/></label><label className="field">品牌<select name="brand" defaultValue="feishu"><option value="feishu">飞书</option><option value="lark">Lark</option></select></label><div className="actions"><button className="primary" disabled={!!busy || !botId}>保存并连接</button><button type="button" onClick={() => setManual(false)}>返回</button></div></form>
+    {manual ? <form className="feishu-credentials" onSubmit={saveManual} noValidate>
+      <label className="field">品牌<select name="brand" value={brand} disabled={busy === "save"} onChange={(event) => setBrand(event.target.value === "lark" ? "lark" : "feishu")}><option value="feishu">飞书</option><option value="lark">Lark</option></select></label>
+      {credField("appId")}{credField("appSecret")}
+      <div className="actions">
+        <a className="feishu-console" href={brand === "lark" ? "https://open.larksuite.com/app" : "https://open.feishu.cn/app"} target="_blank" rel="noreferrer">打开开发者后台<ArrowUpRight size={13} aria-hidden="true"/></a>
+        <button type="button" disabled={busy === "save"} onClick={() => { setManual(false); setNotes({}); }}>返回</button>
+        <button className="primary" disabled={!!busy || !botId}>{busy === "save" ? "连接中…" : "保存并连接"}</button>
+      </div></form>
       : <div className="actions"><button className="primary" disabled={!!busy || !botId} onClick={() => void action("register", () => api("feishu/register/start", { botId }))}>扫码创建应用</button><button disabled={!!busy || !botId} onClick={() => setManual(true)}>使用已有应用</button>{apps.length > 0 && !scanning && <button type="button" onClick={() => { setAdding(false); setManual(false); setBotId(""); }}>取消</button>}</div>}
   </>;
   return <section className="connector-detail connector-profile feishu-page" aria-label="飞书">

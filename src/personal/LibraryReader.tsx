@@ -8,9 +8,10 @@ import { api } from "./api";
 import { bookOutline, renderDocument, sourceCount } from "./LibraryDocument";
 import { useReading } from "./library-reading";
 import {
-  fullDate, Highlight, LibraryStatus, origins, postLibrary, statusOf, ThemeChoices, useLibraryControls,
+  fullDate, Highlight, LibraryStatus, origins, postLibrary, statusOf, useLibraryControls,
   type LibraryControls, type LibrarySettings, type ReadingTarget, type UpdateReading,
 } from "./library-ui";
+import { ContextCards, type ContextCardItem, type ContextTone } from "./ui/context-cards";
 
 interface ReaderProps {
   target: ReadingTarget;
@@ -66,11 +67,11 @@ export function LibraryReader(props: ReaderProps) {
   return <ReaderView {...props} book={book} target={request.target} reload={reload} stale={stale}/>;
 }
 
-type Panel = "sources" | "find" | "options" | "outline";
+type Panel = "sources" | "find" | "outline";
 function ReaderView({ book, target, controls, blocked, update, settings, backLabel, close, related, reload, summary, checkAccess, stale }: ReaderProps & {
   book: LibraryBook; reload(restore: ReadingTarget["restore"]): void; stale(): void;
 }) {
-  const { prefs, change } = settings;
+  const { prefs } = settings;
   const [panel, setPanel] = useState<Panel | undefined>(target.sourceId ? "sources" : undefined);
   const [sourceId, setSourceId] = useState(target.sourceId);
   const [focused, setFocused] = useState(target.restore?.focused ?? false);
@@ -173,7 +174,6 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
           {!useOutline && <button className="lib-icon" type="button" aria-label="展开大纲" title="展开大纲" onClick={() => narrow ? setPanel("outline") : setCollapsed(false)}><PanelLeft size={17}/></button>}
           <button className="lib-icon" type="button" aria-label="在文档中查找" title="在文档中查找" onClick={openFind}><Search size={17}/></button>
           <button className="lib-icon" type="button" aria-label="来源" title="来源" onClick={() => sources()}><Quote size={17}/><span>来源</span></button>
-          <button className="lib-icon lib-typography" type="button" aria-label="阅读设置" title="阅读设置" aria-expanded={panel === "options"} onClick={() => setPanel("options")}>Aa</button>
           <i/><button className="lib-icon" type="button" aria-label="专注阅读" title="专注阅读" onClick={() => setFocused(true)}><Expand size={16}/></button>
         </div>}
       </header> : <button type="button" className="lib-icon lib-exit-focus" onClick={exitFocus} aria-label="退出专注阅读" title="退出专注阅读"><Shrink size={17}/></button>}
@@ -192,20 +192,6 @@ function ReaderView({ book, target, controls, blocked, update, settings, backLab
         data-sub={heading.sub} aria-current={current === heading.key ? "true" : undefined} translate="no"
         onClick={() => { dismiss(); actions.current?.jump(heading.key); }}><span>{heading.title}</span></button>)}</div>
     </nav>}
-    {panel === "options" && <>
-      <button type="button" className="lib-veil" aria-label="关闭阅读设置" onClick={dismiss}/>
-      <section className="lib-options" aria-label="阅读设置" role="dialog">
-        <div className="lib-preference">字号<div className="lib-switch" role="group" aria-label="字号">
-          {([15, 16, 18] as const).map(size => <button type="button" key={size} ref={size === prefs.size ? panelFocus : undefined}
-            aria-pressed={size === prefs.size} onClick={() => change({ size })}>{size}</button>)}
-        </div></div>
-        {!narrow && <div className="lib-preference">正文宽度<div className="lib-switch" role="group" aria-label="正文宽度">
-          <button type="button" aria-pressed={!prefs.wide} onClick={() => change({ wide: false })}>标准</button>
-          <button type="button" aria-pressed={prefs.wide} onClick={() => change({ wide: true })}>宽版</button>
-        </div></div>}
-        <ThemeChoices {...settings}/>
-      </section>
-    </>}
     {sourcePanel && <>
       <button type="button" className="lib-veil lib-shaded" aria-label="关闭来源" onClick={dismiss}/>
       <section className="lib-sources" role="dialog" aria-modal="true" aria-label="文档来源">
@@ -243,25 +229,39 @@ function Sources({ book, id, query, checkAccess, stale }: {
     picked.current?.scrollIntoView?.({ block: "center" });
   }, [entries]);
   const chapters = new Map(book.chapters.map(chapter => [chapter.id, chapter.title]));
+  // One group of context cards per chapter, numbered as the document cites them (§9.6).
+  const groups: { chapterId: string; cards: ContextCardItem[] }[] = [];
+  entries?.forEach((source, index) => {
+    const kind = sourceKind(source), chapter = chapters.get(source.chapterId);
+    const card: ContextCardItem = {
+      key: source.id, className: "lib-reference", number: index + 1,
+      title: <span translate="no">{source.title && source.title !== chapter ? source.title : kind.label}</span>,
+      chars: (source.quote ?? source.content).length,
+      body: source.quote ? <>
+        <blockquote translate="no"><Highlight text={source.quote} query={query}/></blockquote>
+        <details open={!!query && id === source.id}><summary>提取的记忆</summary><p translate="no"><Highlight text={source.content} query={query}/></p></details>
+      </> : <p translate="no"><Highlight text={source.content} query={query}/></p>,
+      badge: kind.badge, tone: kind.tone,
+      source: source.contributor ? `${kind.label} · ${source.contributor}` : kind.label,
+      meta: `更新于 ${fullDate.format(source.updatedAt)}`,
+      picked: id === source.id, ref: id === source.id ? picked : undefined,
+    };
+    const last = groups.at(-1);
+    if (last?.chapterId === source.chapterId) last.cards.push(card);
+    else groups.push({ chapterId: source.chapterId, cards: [card] });
+  });
   return <div className="lib-source-list">
     <h3 translate="no">{book.title}</h3><span>{sourceCount(book)}</span>
     {id && !book.sourceIds.includes(id) && <p role="status">这条来源已失效</p>}
     {!entries?.length ? <LibraryStatus error={error} empty={entries ? "没有可用来源" : undefined} retry={() => setAttempt(value => value + 1)}/> :
-      entries.map((source, index) => <div key={source.id}>
-        {entries[index - 1]?.chapterId !== source.chapterId && <h3 translate="no">{chapters.get(source.chapterId)}</h3>}
-        <section className="lib-reference" data-picked={id === source.id} ref={id === source.id ? picked : undefined}>
-          <div><b>[{index + 1}]</b>
-            {source.contributor && <span translate="no">{source.contributor}</span>}
-            <span>{source.quote ? "原话" : source.origin === "nexagent" || source.origin === "manual" ? "文档摘录" :
-              source.origin === "user" || source.origin === "conversation" ? "提取的记忆" : origins[source.origin]}</span>
-            <time>更新于 {fullDate.format(source.updatedAt)}</time>
-          </div>
-          {!!source.title && source.title !== chapters.get(source.chapterId) && <strong translate="no">{source.title}</strong>}
-          {source.quote ? <>
-            <blockquote translate="no"><Highlight text={source.quote} query={query}/></blockquote>
-            <details open={!!query && id === source.id}><summary>提取的记忆</summary><p translate="no"><Highlight text={source.content} query={query}/></p></details>
-          </> : <p translate="no"><Highlight text={source.content} query={query}/></p>}
-        </section>
-      </div>)}
+      groups.map(group => <ContextCards key={group.chapterId} header={<span translate="no">{chapters.get(group.chapterId)}</span>} items={group.cards}/>)}
   </div>;
+}
+
+/** What a source is: said verbatim, an excerpt of a document, a memory drawn from conversation. */
+function sourceKind(source: LibrarySource): { label: string; badge: string; tone: ContextTone } {
+  if (source.quote) return { label: "原话", badge: "原", tone: "ink" };
+  if (source.origin === "nexagent" || source.origin === "manual") return { label: "文档摘录", badge: "文", tone: "blue" };
+  if (source.origin === "user" || source.origin === "conversation") return { label: "提取的记忆", badge: "忆", tone: "amber" };
+  return { label: origins[source.origin], badge: origins[source.origin].slice(0, 1), tone: "gray" };
 }

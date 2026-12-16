@@ -18,6 +18,7 @@ import {
 } from "./cli-team.ts";
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
+import { parseToolEdits, type CliToolEdit } from "./cli-tool-edits.ts";
 
 export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta, SecretCardView };
 
@@ -274,6 +275,12 @@ export type CliTurnPhase = "started" | "ended" | "aborted";
 export interface CliTaskEnd { id: string; state: "completed" | "failed" | "cancelled" }
 export interface CliActivityEntry { title: string; state: string }
 export interface CliSessionActivity { todos: CliActivityEntry[]; agents: CliActivityEntry[]; jobs: CliActivityEntry[] }
+export const CLI_PLAN_STATES = ["done", "running", "todo", "failed"] as const;
+export type CliPlanState = typeof CLI_PLAN_STATES[number];
+export interface CliPlanRow { title: string; state: CliPlanState }
+/** One turn's harness task list, sub-agents and background jobs, finished ones included, for its plan card. */
+export interface CliTurnPlan { steps: CliPlanRow[]; agents: CliPlanRow[]; jobs: CliPlanRow[] }
+export const CLI_PLAN_LIMITS = { steps: 32, tasks: 16, title: 120 } as const;
 
 /** Only the first visible item of a conversation turn carries its live status. */
 export interface CliTurnInfo {
@@ -289,6 +296,7 @@ export interface CliTurnInfo {
   provisionalId?: string;
   pages?: string[];
   files?: string[];
+  plan?: CliTurnPlan;
 }
 
 export type CliItem = { turnId?: string; turnInfo?: CliTurnInfo } & (
@@ -304,6 +312,8 @@ export type CliItem = { turnId?: string; turnInfo?: CliTurnInfo } & (
       input: string;
       status: CliToolStatus;
       output?: string;
+      /** the files a file-editing tool changed, so execution details can show the diff (§11) */
+      edits?: CliToolEdit[];
     }
   | { kind: "notice"; id: string; ts: number; seq?: number; level: CliNoticeLevel; text: string; taskEnd?: CliTaskEnd }
   | { kind: "turn"; id: string; ts: number; seq?: number; phase: CliTurnPhase }
@@ -1717,6 +1727,19 @@ export function parseCliSessionActivity(value: unknown): CliSessionActivity | nu
   return guard(() => sessionActivity(value));
 }
 
+function planRows(value: unknown, max: number): CliPlanRow[] {
+  if (value === undefined) return [];
+  return arr(value, max).map(entry => {
+    const row = rec(entry);
+    return { title: str(row.title, CLI_PLAN_LIMITS.title, 1), state: oneOf(row.state, CLI_PLAN_STATES) };
+  });
+}
+
+function turnPlan(value: unknown): CliTurnPlan {
+  const o = rec(value);
+  return { steps: planRows(o.steps, CLI_PLAN_LIMITS.steps), agents: planRows(o.agents, CLI_PLAN_LIMITS.tasks), jobs: planRows(o.jobs, CLI_PLAN_LIMITS.tasks) };
+}
+
 function turnInfo(value: unknown): CliTurnInfo {
   const o = rec(value);
   return pick({
@@ -1731,6 +1754,8 @@ function turnInfo(value: unknown): CliTurnInfo {
     provisionalId: optStr(o, "provisionalId", CLI_LIMITS.itemId, 1),
     pages: present(o, "pages") ? arr(o.pages, 20).map(path => str(path, CLI_LIMITS.cwd, 1)) : undefined,
     files: present(o, "files") ? arr(o.files, 20).map(path => str(path, CLI_LIMITS.cwd, 1)) : undefined,
+    // A malformed plan drops only the plan, never the item that carries it.
+    plan: present(o, "plan") ? guard(() => turnPlan(o.plan)) ?? undefined : undefined,
   });
 }
 
@@ -1778,6 +1803,8 @@ function itemBody(o: Rec): CliItem {
         input: str(o.input, SUMMARY_MAX),
         status: oneOf(o.status, ["running", "ok", "error"] as const),
         output: optStr(o, "output", TOOL_OUTPUT_MAX),
+        // a malformed edit list drops only the diff, never the item
+        edits: present(o, "edits") ? guard(() => parseToolEdits(o.edits)) ?? undefined : undefined,
       });
     case "notice": {
       const info = present(o, "taskEnd") ? guard(() => rec(o.taskEnd)) : undefined;

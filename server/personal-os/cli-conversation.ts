@@ -5,6 +5,7 @@ import {
   type CliItem, type CliTurnInfo,
 } from "../../shared/cli-agents.ts";
 import { fileName, parseFileRef } from "../../shared/cli-files.ts";
+import { collectTurnPlan } from "../../shared/cli-session-activity.ts";
 
 export interface ProjectedTurn {
   /** The native anchor, not a timestamp or a position in a rolling page. */
@@ -122,6 +123,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
   // Keep that snapshot separate from the native start/end markers hidden by projection.
   const closed = last.kind === "turn" && last.phase !== "started";
   const marked = first.kind === "turn" && first.phase === "started";
+  const plan = collectTurnPlan(raw, active);
   const info: CliTurnInfo = {
     state, startedAt: first.ts, ...(active ? {} : { endedAt: last.ts }),
     ...(marked || closed ? { nativeComplete: closed } : {}),
@@ -129,6 +131,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
     ...(provisionalId ? { provisionalId } : preview ? { preview } : {}),
     ...(tool?.kind === "tool" ? { activity: activityLabel(tool) } : {}),
     ...(pages.size ? { pages: [...pages.values()].reverse().slice(0, 20) } : {}),
+    ...(plan ? { plan } : {}),
   };
   if (touched.size) {
     const reply = items.flatMap(item => item.kind === "assistant" ? [item.text] : []).join("\n").toLowerCase();

@@ -26,6 +26,8 @@
     "lint": "oxlint --deny-warnings .",
     "i18n:check": "node scripts/generate-locale.mjs --check",
     "dev": "node --experimental-transform-types scripts/fixture-native-client.mjs --web-dev",
+    "dev:ui": "node --experimental-transform-types scripts/fixture-native-client.mjs --web-dev --design",
+    "dev:remote": "node scripts/preview-remote.mjs",
     "docs:dev": "pnpm --filter @openmausbot/docs dev",
     "docs:build": "pnpm --filter @openmausbot/docs build",
     "docs:preview": "pnpm --filter @openmausbot/docs preview",

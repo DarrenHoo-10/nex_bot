@@ -1,11 +1,13 @@
 import { userErrorText } from "../lib/http-errors";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { Box, Check, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
 import { api, listConnectionModels, modelName, type Connection, type State } from "./api";
 import { useModelSelection } from "./useModelSelection";
 import { ConfirmDialog } from "./ui/Dialog";
 import { Switch } from "./ui/Switch";
 import { ModelMenu } from "./components/ModelMenu";
+import { Fold, FieldNote, type FieldNoteValue } from "./ui/fold";
+import { providerErrorField, providerKind, providerProblem, tidyEndpoint } from "./credential-shapes";
 
 const formats = [{ value: "openai", label: "OpenAI 兼容 (/chat/completions)" }, { value: "anthropic", label: "Anthropic Messages (/v1/messages)" }];
 const errorText = (error: unknown) => userErrorText(error, "操作失败");
@@ -36,12 +38,22 @@ export function ProviderSettings({ state, refresh, active }: { state: State; ref
   </section>;
 }
 
-/** The saved provider’s default is immediately editable, independently of the credentials draft. */
+type CredentialField = "name" | "endpoint" | "apiKey";
+const formatName = (provider: string) => formats.find((format) => format.value === provider)?.label.replace(/\s*\(.*\)$/, "") ?? provider;
+
+/** The saved provider’s default is immediately editable, independently of the credentials draft. A provider
+ * with a saved key shows its connection folded to a summary until 修改; a value pasted into the wrong field
+ * moves to its own, and problems show beside the field (docs/plans/2026-12-16-tone-ui-redesign.md §11.7). */
 function ProviderForm({ connection, refresh, onCreated }: { connection?: Connection; refresh: () => Promise<void>; onCreated?: (id: string) => void }) {
   const [name, setName] = useState(connection?.name ?? ""), [provider, setProvider] = useState(connection?.provider ?? "openai");
   const [endpoint, setEndpoint] = useState(connection?.endpoint ?? ""), [apiKey, setApiKey] = useState(""), [showKey, setShowKey] = useState(false);
   const [pending, setPending] = useState(false), [error, setError] = useState(""), [saved, setSaved] = useState(false), [menu, setMenu] = useState(false), [confirmDelete, setConfirmDelete] = useState(false);
+  const [notes, setNotes] = useState<Partial<Record<CredentialField, FieldNoteValue>>>({});
+  const [editing, setEditing] = useState(!connection?.configured);
+  const folded = Boolean(connection?.configured) && !editing;
   const menuRoot = useRef<HTMLDivElement>(null);
+  const inputs = { name: useRef<HTMLInputElement>(null), endpoint: useRef<HTMLInputElement>(null), apiKey: useRef<HTMLInputElement>(null) };
+  const fieldId = (field: CredentialField) => `${field === "apiKey" ? "key" : field}-${connection?.id ?? "new"}`;
   useEffect(() => {
     if (!menu) return;
     const outside = (event: PointerEvent) => { if (!menuRoot.current?.contains(event.target as Node)) setMenu(false); };
@@ -52,16 +64,65 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
     setPending(true); setError(""); setSaved(false);
     try { await fn(); await refresh(); return true; } catch (failure) { setError(errorText(failure)); return false; } finally { setPending(false); }
   };
+  const edited = (field: CredentialField) => { setSaved(false); setNotes((current) => current[field] ? { ...current, [field]: undefined } : current); };
+  const takeEndpoint = (raw: string) => {
+    const tidy = tidyEndpoint(raw, provider);
+    if (tidy.endpoint !== endpoint) { setEndpoint(tidy.endpoint); setSaved(false); }
+    if (tidy.provider !== provider) setProvider(tidy.provider);
+    return tidy.note;
+  };
+  // A key pasted as the address, or an address pasted as the key, goes to its own field.
+  const paste = (field: "endpoint" | "apiKey") => (event: ClipboardEvent<HTMLInputElement>) => {
+    const text = event.clipboardData.getData("text"), kind = providerKind(text), input = event.currentTarget;
+    const whole = !input.value || (input.selectionStart === 0 && input.selectionEnd === input.value.length);
+    if (field === "endpoint" && kind === "apiKey") {
+      event.preventDefault();
+      setApiKey(text.trim()); setSaved(false);
+      setNotes((current) => ({ ...current, endpoint: undefined, apiKey: { text: "这是 API Key，已移到这里" } }));
+      inputs.apiKey.current?.focus({ preventScroll: true });
+    } else if (kind === "endpoint" && (field === "apiKey" || whole)) {
+      event.preventDefault();
+      const moved = field === "apiKey", tidied = takeEndpoint(text);
+      const said = [moved ? "这是地址，已移到这里" : "", tidied ?? ""].filter(Boolean).join("；");
+      setNotes((current) => ({ ...current, apiKey: moved ? undefined : current.apiKey, endpoint: said ? { text: said } : undefined }));
+      if (moved) inputs.endpoint.current?.focus({ preventScroll: true });
+    }
+  };
   const save = (event: FormEvent) => {
     event.preventDefault();
-    void act(async () => {
-      const result = await api<{ id: string }>("connections/save", { ...(connection ? { id: connection.id, version: connection.version, enabled: connection.enabled } : {}), name, provider, endpoint, ...(apiKey.trim() ? { apiKey } : {}) });
-      setApiKey(""); setShowKey(false); setSaved(true);
-      if (!connection) onCreated?.(result.id);
-    });
+    if (pending) return;
+    const tidy = tidyEndpoint(endpoint, provider);
+    const found: Partial<Record<CredentialField, FieldNoteValue>> = {};
+    for (const [field, value] of [["name", name], ["endpoint", tidy.endpoint], ["apiKey", apiKey]] as const) {
+      const problem = providerProblem(field, value, connection?.configured);
+      if (problem) found[field] = { text: problem, error: true };
+    }
+    const first = (["name", "endpoint", "apiKey"] as const).find((field) => found[field]);
+    setNotes(first ? found : tidy.note ? { endpoint: { text: tidy.note } } : {});
+    if (first) { inputs[first].current?.focus({ preventScroll: true }); return; }
+    if (tidy.endpoint !== endpoint) setEndpoint(tidy.endpoint);
+    if (tidy.provider !== provider) setProvider(tidy.provider);
+    setPending(true); setError(""); setSaved(false);
+    void (async () => {
+      try {
+        const result = await api<{ id: string }>("connections/save", { ...(connection ? { id: connection.id, version: connection.version, enabled: connection.enabled } : {}), name, provider: tidy.provider, endpoint: tidy.endpoint, ...(apiKey.trim() ? { apiKey } : {}) });
+        await refresh();
+        setApiKey(""); setShowKey(false); setSaved(true); setEditing(false);
+        if (!connection) onCreated?.(result.id);
+      } catch (failure) {
+        const text = errorText(failure), field = providerErrorField(text);
+        if (field) { setNotes({ [field]: { text, error: true } }); inputs[field].current?.focus({ preventScroll: true }); } else setError(text);
+      } finally { setPending(false); }
+    })();
   };
+  const cancel = () => {
+    if (!connection) return;
+    setName(connection.name); setProvider(connection.provider); setEndpoint(connection.endpoint); setApiKey(""); setShowKey(false);
+    setNotes({}); setError(""); setEditing(false);
+  };
+  const invalid = (field: CredentialField) => ({ "aria-invalid": notes[field]?.error || undefined, "aria-describedby": `${fieldId(field)}-note` });
   const toggle = (enabled: boolean) => connection && void act(() => api("connections/save", { id: connection.id, version: connection.version, name: connection.name, provider: connection.provider, endpoint: connection.endpoint, enabled }));
-  return <form className="provider-form" onSubmit={save}>
+  return <form className="provider-form" onSubmit={save} noValidate>
     <div className="provider-heading">
       <Box size={20} aria-hidden="true"/>
       <h3>{connection ? connection.name : "添加供应商"}</h3>
@@ -91,17 +152,43 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
           endpoint: connection.endpoint, enabled: connection.enabled, defaultModel: model,
         }))}/>
     </div>}
-    <fieldset disabled={pending}>
-      <label className="field">名称<input required maxLength={60} value={name} onChange={(event) => { setName(event.target.value); setSaved(false); }} placeholder="例如：公司 API"/></label>
-      <label className="field">Base URL<input required type="url" spellCheck={false} value={endpoint} onChange={(event) => { setEndpoint(event.target.value); setSaved(false); }} placeholder="https://api.example.com/v1"/></label>
-      <label className="field">API 格式<select value={provider} onChange={(event) => { setProvider(event.target.value); setSaved(false); }}>{formats.map((format) => <option key={format.value} value={format.value}>{format.label}</option>)}</select></label>
-      <div className="field"><label htmlFor={`key-${connection?.id ?? "new"}`}>API Key</label><div className="preferences-secret-input">
-        <input id={`key-${connection?.id ?? "new"}`} type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} required={!connection?.configured} value={apiKey} onChange={(event) => { setApiKey(event.target.value); setSaved(false); }} placeholder={connection?.configured ? "留空保留已保存的 Key" : "输入 API Key"}/>
-        <button type="button" aria-label={showKey ? "隐藏 API Key" : "显示 API Key"} onClick={() => setShowKey(!showKey)}>{showKey ? <EyeOff size={16}/> : <Eye size={16}/>}</button>
+    {connection?.configured ? <div className="cred-summary">
+      <div className="cred-summary-head">
+        <span>连接</span>
+        {saved ? <span className="preferences-saved" role="status"><Check size={15}/>已保存</span> : null}
+        {folded ? <button type="button" className="cred-edit" onClick={() => { setEditing(true); setSaved(false); requestAnimationFrame(() => inputs.name.current?.focus({ preventScroll: true })); }}>修改</button> : null}
+      </div>
+      <Fold open={folded}><dl className="cred-keys">
+        <div><dt>Base URL</dt><dd title={connection.endpoint}>{connection.endpoint}</dd></div>
+        <div><dt>API 格式</dt><dd>{formatName(connection.provider)}</dd></div>
+        <div><dt>API Key</dt><dd data-mono>••••••••</dd></div>
+      </dl></Fold>
+    </div> : null}
+    <Fold open={!folded}><fieldset disabled={pending}>
+      <div className="field"><label htmlFor={fieldId("name")}>名称</label><div className="field-control">
+        <input ref={inputs.name} id={fieldId("name")} required maxLength={60} value={name} {...invalid("name")} onChange={(event) => { setName(event.target.value); edited("name"); }} placeholder="例如：公司 API"/>
+        <FieldNote id={`${fieldId("name")}-note`} note={notes.name}/>
       </div></div>
-      <div className="preferences-actions"><button className="primary" type="submit" disabled={!changed}>{pending ? "保存中…" : connection ? "保存" : "添加"}</button>{saved ? <span className="preferences-saved" role="status"><Check size={15}/>已保存</span> : null}</div>
+      <div className="field"><label htmlFor={fieldId("endpoint")}>Base URL</label><div className="field-control">
+        <input ref={inputs.endpoint} id={fieldId("endpoint")} required type="url" spellCheck={false} value={endpoint} {...invalid("endpoint")}
+          onChange={(event) => { setEndpoint(event.target.value); edited("endpoint"); }} onPaste={paste("endpoint")}
+          onBlur={() => { const note = takeEndpoint(endpoint); if (note) setNotes((current) => ({ ...current, endpoint: { text: note } })); }}
+          placeholder="https://api.example.com/v1"/>
+        <FieldNote id={`${fieldId("endpoint")}-note`} note={notes.endpoint}/>
+      </div></div>
+      <label className="field">API 格式<select value={provider} onChange={(event) => { setProvider(event.target.value); setSaved(false); }}>{formats.map((format) => <option key={format.value} value={format.value}>{format.label}</option>)}</select></label>
+      <div className="field"><label htmlFor={fieldId("apiKey")}>API Key</label><div className="field-control"><div className="preferences-secret-input">
+        <input ref={inputs.apiKey} id={fieldId("apiKey")} type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} required={!connection?.configured} value={apiKey} {...invalid("apiKey")}
+          onChange={(event) => { setApiKey(event.target.value); edited("apiKey"); }} onPaste={paste("apiKey")}
+          placeholder={connection?.configured ? "留空保留已保存的 Key" : "输入 API Key"}/>
+        <button type="button" aria-label={showKey ? "隐藏 API Key" : "显示 API Key"} onClick={() => setShowKey(!showKey)}>{showKey ? <EyeOff size={16}/> : <Eye size={16}/>}</button>
+      </div><FieldNote id={`${fieldId("apiKey")}-note`} note={notes.apiKey}/></div></div>
+      <div className="preferences-actions">
+        <button className="primary" type="submit" disabled={!changed} aria-disabled={pending || undefined}>{pending ? "保存中…" : connection ? "保存" : "添加"}</button>
+        {connection?.configured ? <button type="button" onClick={cancel}>取消</button> : saved ? <span className="preferences-saved" role="status"><Check size={15}/>已保存</span> : null}
+      </div>
       {error ? <p role="alert" className="model-error">{error}</p> : null}
-    </fieldset>
+    </fieldset></Fold>
     {connection ? (
       <ConfirmDialog
         open={confirmDelete}

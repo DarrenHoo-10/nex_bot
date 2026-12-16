@@ -86,6 +86,17 @@
   box-shadow: 0 0 0 0.5px var(--border-hover), 0 0 0 4px var(--wash);
 }
 .rk-workspace .sidebar-search input { font-size: 13px; }
+/* The field's own ring (above) shows focus; the global focus ring would draw a second one inside it. */
+.rk-workspace .sidebar-search input:focus-visible { outline: none; box-shadow: none; }
+/* A message opened from search: a wash that settles back, instead of a hard frame that stays. */
+.rk-workspace .search-message-target { outline: none; animation: search-target 2.6s var(--ease-out) both; }
+@keyframes search-target {
+  0%, 35% { background: var(--wash); box-shadow: 0 0 0 8px var(--wash); }
+  100% { background: transparent; box-shadow: 0 0 0 8px transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace .search-message-target { animation-duration: 1.6s; animation-timing-function: steps(1, end); }
+}
 .rk-workspace :is(.contact-list-label, .sidebar-section-title) { font-weight: 500; }
 .rk-workspace .contact-item { border-color: transparent; }
 .rk-workspace .contact-item:hover { background: color-mix(in srgb, var(--card) 55%, transparent); }
@@ -277,10 +288,6 @@
   --rail-active-fg: #f0f0ec;
   --rail-active-bar: transparent;
 }
-.workspace-tabs-rail { font-family: var(--font-sans); }
-.workspace-tabs-rail .workspace-tab { border-radius: var(--radius-md); }
-.workspace-tabs-rail .workspace-tab.is-active { box-shadow: var(--shadow-raised); }
-.workspace-tabs-rail .workspace-tab.is-active::before { display: none; }
 .workspace-tab-label { font-size: 12px; }
 .workspace-tab.is-active .workspace-tab-label { font-weight: 600; }
 .workspace-tabs-bottom .workspace-tab.is-active,

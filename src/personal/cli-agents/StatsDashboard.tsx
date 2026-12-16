@@ -38,7 +38,9 @@ import { HarnessMark } from "./tokendance/HarnessMark";
 import { formatQuotaTime, quotaAlias, quotaAliasKey, QUOTA_STATUS_LABELS } from "./quota-display";
 import { AGENT_LABEL } from "./session-model";
 import { TokenActivityCalendar, useStatsToday } from "./TokenActivityCalendar";
+import { InsightCards } from "./InsightCards";
 import { StatsFilterSelect, type StatsFilterOption } from "./StatsFilterSelect";
+import { SortHeader, useSortedRows, type SortValue } from "../ui/records-table";
 import {
   AgentShareCard,
   DeviceSyncCard,
@@ -567,6 +569,8 @@ function OverviewTab({
         </article>
       </div>
 
+      <InsightCards data={data}/>
+
       <TokenTrajectoryCard points={data.trendPoints ?? []} summary={summary}
         granularity={data.trendGranularity} unavailable={data.trendUnavailable}
         onRetry={onRefresh} loading={loading} />
@@ -765,29 +769,7 @@ function ModelsTab({
           <h3>模型效率明细</h3>
           <span className="na-stats-badge">{data.models.length} 个模型</span>
         </div>
-        {data.models.length ? (
-          <div className="na-table-wrap">
-            <table className="na-stats-table na-model-table">
-              <thead>
-                <tr>
-                  <th>模型</th>
-                  <th className="num">输出速度 (tok/s)</th>
-                  <th className="num">均值 / P99</th>
-                  <th className="num">缓存命中率</th>
-                  <th className="num">总 Tokens</th>
-                  <th className="num">占比</th>
-                  <th className="num">请求</th>
-                  <th className="num">费用</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.models.map((item) => (
-                  <ModelRow key={item.key} item={item} maxTps={maxModelTps} />
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
+        {data.models.length ? <ModelTable models={data.models} maxTps={maxModelTps}/> : (
           <div className="na-kpi-sub">暂无模型记录</div>
         )}
       </section>
@@ -825,6 +807,69 @@ function ModelsTab({
         )}
       </section>
     </>
+  );
+}
+
+/** A rough single number for ordering by cost; mixed currencies only need a consistent order. */
+const costAmount = (costs?: readonly CliStatsEstimatedCost[]) =>
+  costs?.length ? costs.reduce((sum, cost) => sum + (Number(cost.amount) || 0), 0) : undefined;
+const MODEL_SORT: Record<"name" | "tps" | "cache" | "tokens" | "share" | "requests" | "cost", (item: CliStatsBreakdownItem) => SortValue> = {
+  name: (item) => item.key,
+  tps: (item) => item.outputTps.p50 ?? undefined,
+  cache: (item) => item.cacheHitRate.value == null ? undefined : rateToPercent(item.cacheHitRate),
+  tokens: (item) => item.totalTokens,
+  share: (item) => item.share,
+  requests: (item) => item.requestCount,
+  cost: (item) => costAmount(item.estimatedCosts),
+};
+
+/** Costs of all rows, added per currency; partial if any row is. */
+function addCosts(models: readonly CliStatsBreakdownItem[]): CliStatsEstimatedCost[] {
+  const sums = new Map<string, { amount: number; partial: boolean }>();
+  for (const cost of models.flatMap((item) => item.estimatedCosts ?? [])) {
+    const amount = Number(cost.amount);
+    if (!Number.isFinite(amount)) continue;
+    const sum = sums.get(cost.currency) ?? { amount: 0, partial: false };
+    sums.set(cost.currency, { amount: sum.amount + amount, partial: sum.partial || cost.coverage === "partial" });
+  }
+  return [...sums].map(([currency, sum]) => ({ currency, amount: String(sum.amount), coverage: sum.partial ? "partial" : "complete" }));
+}
+
+/** Models by efficiency (§9.7): headings sort, a footer adds up tokens, requests and cost. */
+function ModelTable({ models, maxTps }: { models: readonly CliStatsBreakdownItem[]; maxTps: number }) {
+  const { sorted, sort, toggle } = useSortedRows(models, MODEL_SORT);
+  const tokens = models.reduce((sum, item) => sum + item.totalTokens, 0);
+  const requests = models.reduce((sum, item) => sum + item.requestCount, 0);
+  return (
+    <div className="na-table-wrap">
+      <table className="na-stats-table na-model-table records-table">
+        <thead>
+          <tr>
+            <SortHeader label="模型" column="name" sort={sort} toggle={toggle}/>
+            <SortHeader label="输出速度 (tok/s)" column="tps" sort={sort} toggle={toggle} numeric/>
+            <th className="num">均值 / P99</th>
+            <SortHeader label="缓存命中率" column="cache" sort={sort} toggle={toggle} numeric/>
+            <SortHeader label="总 Tokens" column="tokens" sort={sort} toggle={toggle} numeric/>
+            <SortHeader label="占比" column="share" sort={sort} toggle={toggle} numeric/>
+            <SortHeader label="请求" column="requests" sort={sort} toggle={toggle} numeric/>
+            <SortHeader label="费用" column="cost" sort={sort} toggle={toggle} numeric/>
+          </tr>
+        </thead>
+        <tbody>
+          {sorted.map((item) => <ModelRow key={item.key} item={item} maxTps={maxTps}/>)}
+        </tbody>
+        <tfoot>
+          <tr>
+            <td>合计 · <strong>{models.length}</strong> 个模型</td>
+            <td/><td/><td/>
+            <td className="num"><strong>{formatTokens(tokens)}</strong></td>
+            <td className="num">{formatShare(models.reduce((sum, item) => sum + item.share, 0))}</td>
+            <td className="num"><strong>{requests.toLocaleString()}</strong></td>
+            <td className="num"><strong>{formatCost(addCosts(models))}</strong></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
   );
 }
 

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
-import { BookOpen, Check, Download, MessageSquarePlus, Paperclip, Plus, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { AlarmClock, BookOpen, Check, Download, MessageSquarePlus, Paperclip, Plus, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
 
 import { SkillPicker } from "./SkillPicker";
 import type { SkillOption } from "../../../shared/cli-agents";
@@ -7,6 +7,7 @@ import type { Connection } from "../api";
 import { ModelMenu, type ModelChoice } from "./ModelMenu";
 import { ComposerContext } from "./ComposerContext";
 import { useCompactComposer } from "./use-compact-composer";
+import { RoutineSentence, type RoutineDraft } from "./RoutineSentence";
 
 type Props = {
   mode: string; disabled: boolean; uploading: boolean; canExport: boolean;
@@ -16,23 +17,26 @@ type Props = {
   loadSkills: (signal: AbortSignal) => Promise<SkillOption[]>; onSkill: (skill: SkillOption) => void;
   approvalRules?: Array<{ id: string; label: string; active?: boolean }>; onRevokeRule?: (id: string) => void;
   context: Omit<ComponentProps<typeof ComposerContext>, "open" | "onOpenChange">; onToolPolicy?: () => void;
+  /** 定时任务 from one sentence (§11.10); absent where the chat cannot schedule. */
+  onRoutine?: (draft: RoutineDraft) => Promise<void>;
 };
 
-export function ComposerControls({ mode, disabled, uploading, canExport, onMode, onFile, onModel, onExport, onNewTopic, children, connections, choice, modelLabel, loadSkills, onSkill, approvalRules = [], onRevokeRule, context, onToolPolicy }: Props) {
+export function ComposerControls({ mode, disabled, uploading, canExport, onMode, onFile, onModel, onExport, onNewTopic, children, connections, choice, modelLabel, loadSkills, onSkill, approvalRules = [], onRevokeRule, context, onToolPolicy, onRoutine }: Props) {
   const compact = useCompactComposer();
-  const [menu, setMenu] = useState<"add" | "permissions" | "models" | "context" | "skills" | null>(null);
+  const [menu, setMenu] = useState<"add" | "permissions" | "models" | "context" | "skills" | "routine" | null>(null);
+  const popover = menu === "add" || menu === "skills" || menu === "permissions" || menu === "routine";
   const root = useRef<HTMLDivElement>(null), add = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null), id = useId();
   const full = mode === "full", ModeIcon = full ? ShieldAlert : ShieldCheck;
   const close = () => { add.current?.focus(); setMenu(null); };
   useLayoutEffect(() => {
     const panel = menuRef.current;
-    if ((menu !== "add" && menu !== "skills" && menu !== "permissions") || !panel) return;
+    if (!popover || !panel) return;
     panel.showPopover();
     const position = () => {
       const anchor = (menu === "permissions" ? add.current : root.current?.closest("form"))?.getBoundingClientRect();
       if (!anchor) return;
-      panel.style.width = `${Math.min(menu === "add" ? Math.min(232, anchor.width) : menu === "skills" ? Math.min(380, anchor.width) : 216, window.innerWidth - 24)}px`;
+      panel.style.width = `${Math.min(menu === "add" ? Math.min(232, anchor.width) : menu === "skills" || menu === "routine" ? Math.min(380, anchor.width) : 216, window.innerWidth - 24)}px`;
       panel.style.maxHeight = `${Math.max(80, Math.min(360, anchor.top - 20))}px`;
       panel.style.left = `${Math.max(12, Math.min(anchor.left, window.innerWidth - panel.offsetWidth - 12))}px`;
       panel.style.top = `${Math.max(10, anchor.top - panel.offsetHeight - 10)}px`;
@@ -41,14 +45,14 @@ export function ComposerControls({ mode, disabled, uploading, canExport, onMode,
     observer?.observe(panel);
     position(); window.addEventListener("resize", position); window.addEventListener("scroll", position, true);
     return () => { observer?.disconnect(); window.removeEventListener("resize", position); window.removeEventListener("scroll", position, true); if (panel.isConnected) panel.hidePopover(); };
-  }, [menu]);
+  }, [menu, popover]);
   useEffect(() => {
-    if (menu !== "add" && menu !== "skills" && menu !== "permissions") return;
+    if (!popover) return;
     const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setMenu(null); };
     document.addEventListener("pointerdown", outside);
     const frame = requestAnimationFrame(() => (menuRef.current?.querySelector<HTMLInputElement>("input") ?? menuRef.current?.querySelector<HTMLButtonElement>("[aria-checked=true]") ?? menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus());
     return () => { document.removeEventListener("pointerdown", outside); cancelAnimationFrame(frame); };
-  }, [menu]);
+  }, [menu, popover]);
   const navigate = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape" || event.key === "Tab") { event.preventDefault(); event.stopPropagation(); close(); return; }
     if (event.target instanceof HTMLInputElement && event.key !== "ArrowDown") return;
@@ -72,9 +76,13 @@ export function ComposerControls({ mode, disabled, uploading, canExport, onMode,
     {menu === "skills" && <div ref={menuRef} className="composer-popover" popover="manual" role="dialog" aria-label="技能" onKeyDown={event => { if (event.key === "Escape") close(); }}>
       <SkillPicker load={loadSkills} select={row => { close(); onSkill(row); }}/>
     </div>}
+    {menu === "routine" && onRoutine && <div ref={menuRef} className="composer-popover routine-popover" popover="manual" role="dialog" aria-label="定时任务" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); close(); } }}>
+      <RoutineSentence onSave={onRoutine} onDone={() => setMenu(current => current === "routine" ? null : current)}/>
+    </div>}
     {menu === "add" && <div ref={menuRef} id={`${id}-add`} className="composer-popover composer-command-menu" popover="manual" role="menu" aria-label="添加与指令" onKeyDown={navigate}>
       <button type="button" role="menuitem" disabled={disabled || uploading} onClick={() => { close(); onFile(); }}><Paperclip size={18}/><span>添加附件</span></button>
       <button type="button" role="menuitem" onClick={() => setMenu("skills")}><BookOpen size={18}/><span>技能</span></button>
+      {onRoutine && <button type="button" role="menuitem" disabled={disabled} onClick={() => setMenu("routine")}><AlarmClock size={18}/><span>定时任务</span></button>}
       <button type="button" role="menuitem" disabled={disabled} onClick={() => setMenu("permissions")}><ModeIcon size={18}/><span>权限</span><span className="menu-value">{full ? "完全权限" : "标准权限"}</span></button>
       {onNewTopic && <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onNewTopic(); }}><MessageSquarePlus size={18}/><span>新话题</span></button>}
       <button type="button" role="menuitem" disabled={disabled || !canExport} onClick={() => { close(); onExport(); }}><Download size={18}/><span>导出对话</span><span className="menu-value">Markdown</span></button>

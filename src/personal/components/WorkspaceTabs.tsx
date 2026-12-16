@@ -1,18 +1,15 @@
 import type { CSSProperties } from "react";
-import { ChevronRight, PanelLeftClose } from "lucide-react";
 
 export type WorkspaceTab = "bot" | "agent" | "me";
 
+/** Phone main navigation. Desktop uses ModeSwitch at the top of the sidebar and the account row at its foot. */
 export interface WorkspaceTabsProps {
   active: WorkspaceTab;
-  layout: "rail" | "bottom";
   showAgent: boolean;
   botUnread?: number;
   agentWaiting: number;
   userName: string;
   connected: boolean;
-  collapsed?: boolean;
-  onToggleCollapse?(): void;
   onSelect(tab: WorkspaceTab): void;
 }
 
@@ -64,44 +61,20 @@ function PlushTabMark({ variant, size }: { variant: "bot" | "agent"; size: numbe
 
 export function WorkspaceTabs({
   active,
-  layout,
   showAgent,
   botUnread = 0,
   agentWaiting,
   userName,
   connected,
-  collapsed = false,
-  onToggleCollapse,
   onSelect,
 }: WorkspaceTabsProps) {
-  const iconSize = layout === "rail" ? 28 : 26;
+  const iconSize = 26;
   const initial = Array.from(userName.trim())[0] || "?";
   const showBotBadge = active !== "bot" && botUnread > 0;
   const showAgentBadge = active !== "agent" && agentWaiting > 0;
-  const hasAttention = showBotBadge || showAgentBadge;
 
-  if (layout === "rail" && collapsed && onToggleCollapse) {
-    return (
-      <button
-        type="button"
-        className="workspace-rail-expand"
-        aria-label={hasAttention ? "展开主导航，有未处理提醒" : "展开主导航"}
-        title="展开主导航"
-        onClick={onToggleCollapse}
-      >
-        <ChevronRight size={14} aria-hidden="true" />
-        {hasAttention ? (
-          <span
-            className={`workspace-rail-expand-dot ${showAgentBadge ? "is-agent" : ""}`}
-            data-testid={showAgentBadge ? "cli-waiting" : undefined}
-          />
-        ) : null}
-      </button>
-    );
-  }
-
-  const tabs = (
-    <>
+  return (
+    <nav className="workspace-tabs workspace-tabs-bottom" aria-label="主导航" data-active={active}>
       <button
         type="button"
         className={`workspace-tab ${active === "bot" ? "is-active" : ""}`}
@@ -161,33 +134,6 @@ export function WorkspaceTabs({
         </span>
         <span className="workspace-tab-label">我的</span>
       </button>
-    </>
-  );
-
-  return (
-    <nav
-      className={`workspace-tabs workspace-tabs-${layout}`}
-      aria-label="主导航"
-      data-active={active}
-    >
-      {layout === "rail" ? (
-        <>
-          <div className="workspace-tabs-group">{tabs}</div>
-          {onToggleCollapse ? (
-            <button
-              type="button"
-              className="workspace-rail-collapse"
-              aria-label="收起主导航"
-              title="收起主导航"
-              onClick={onToggleCollapse}
-            >
-              <PanelLeftClose size={15} aria-hidden="true" />
-            </button>
-          ) : null}
-        </>
-      ) : (
-        tabs
-      )}
     </nav>
   );
 }

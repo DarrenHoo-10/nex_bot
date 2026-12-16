@@ -43,7 +43,7 @@ import type { DictationProvider } from "./dictation/provider.ts";
 import { installUpgrade } from "./upgrade.ts";
 import { DeviceNode } from "./node.ts";
 import { MessageActions } from "./message-actions.ts";
-import { AgentModule } from "./agents.ts";
+import { AgentModule, isScreenImage } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
@@ -57,6 +57,7 @@ import { CoreIdentity } from "./identity.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { ClientSync } from "./sync.ts";
 import { directory } from "./policy.ts";
+import { taskPlans } from "./task-plans.ts";
 import { HindsightClient } from "./hindsight.ts";
 import { ExternalMemoryPlugin } from "./memory-plugin.ts";
 import { ConnectorModule } from "./connectors.ts";
@@ -458,6 +459,8 @@ export async function createPersonalApp(options: AppOptions) {
   }
   const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, dictation: dictation.handleUpgrade });
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
+  // A plan waits for its owner to approve it in the app: never from Feishu, a group, a background job or a public topic.
+  runtime.planAllowed = task => runtime.taskOrigin(task) === "owner" && !runtime.isExternalTask(task) && !groups.isExecution(task) && !runtime.isTopicTask(task);
   runtime.phoneAllowed = task => {
     if (runtime.taskOrigin(task) !== "owner" || runtime.isExternalTask(task) || groups.isExecution(task) || runtime.isTopicTask(task)?.audience === "public") return false;
     // A system notification can enter an existing owner chat. Require an actual client input.
@@ -521,12 +524,14 @@ export async function createPersonalApp(options: AppOptions) {
         const mismatch = snapshot.secretOriginMismatch === true;
         return {
           ...approval,
-          remember_disabled: mismatch,
+          remember_disabled: mismatch || approval.tool_name === "plan.propose",
           remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
         };
       }),
       ...(settings ? { directory: directory(store) } : {}),
+      // Plan progress rides on state: it changes with each tool call, after its message was published.
+      plans: chat ? taskPlans(store, tasks.filter(task => !scoped || !botId || task.bot_id === botId)) : [],
       routines: work ? routines.list().filter(row => !scoped || !botId || row.bot_id === botId) : [],
       occurrences: work ? routines.occurrences().filter(row => !scoped || !botId || row.bot_id === botId) : [],
       jobs: chat ? jobs.list().filter(job => !scoped || job.botId === botId || job.endedAt == null) : [],
@@ -1262,7 +1267,7 @@ export async function createPersonalApp(options: AppOptions) {
               const { images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
               if ((call.tool_name === "device.computer" || call.tool_name === "device.phone") && Array.isArray(images)) {
                 const imgs = images
-                  .filter((img): img is { mimeType: string; data: string } => !!img && typeof img === "object" && typeof (img as { mimeType?: unknown }).mimeType === "string" && typeof (img as { data?: unknown }).data === "string" && (img as { data: string }).data.length <= 2_800_000)
+                  .filter(isScreenImage)
                   .slice(0, 1)
                   .map((img) => ({ mimeType: img.mimeType, data: img.data }));
                 if (imgs.length) previewImages = imgs;

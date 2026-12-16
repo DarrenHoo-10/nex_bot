@@ -36,6 +36,7 @@ import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
 import { useQueueTranscript } from "./queue-transcript";
 import { RegenerationEditor, SentMessageActions, type MessageSelection, type Regenerate } from "./SentMessageActions";
 import { PageCards } from "./PageCard";
+import { hasTurnPlan, LiveTurnPlan, SettledTurnPlan, TurnPlanToggle, turnPlanTitle } from "./TurnPlan";
 
 type MessageEcho = { text: string; images?: readonly File[] };
 const NO_PENDING: readonly (MessageEcho & { id: string })[] = [];
@@ -385,6 +386,19 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
       )}
       <button type="button" className="na-working-indicator" aria-label={onOpen ? "执行详情" : displayCommand}
         title={onOpen ? "执行详情" : undefined} disabled={!onOpen} onClick={onOpen}>
+        <HarnessWorking engine={activeEngine} label={label}/>
+        {displayCommand ? <LiveWorkingCommand text={displayCommand} /> : null}
+        {onOpen && <ChevronRight size={13} aria-hidden="true"/>}
+      </button>
+    </div>
+  );
+}
+
+/** Each harness keeps its own working animation, also used in the head of a running plan card. */
+export function HarnessWorking({ engine, label }: { engine: CliEngine; label: string }) {
+  const activeEngine = engine;
+  return (
+    <>
         {activeEngine === "claude" ? (
           <span className="na-working-dots" data-kind="claude-ember" role="status" aria-label={label}>
             <span className="na-claude-halo" aria-hidden="true" />
@@ -422,10 +436,7 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
             </span>
           </span>
         )}
-        {displayCommand ? <LiveWorkingCommand text={displayCommand} /> : null}
-        {onOpen && <ChevronRight size={13} aria-hidden="true"/>}
-      </button>
-    </div>
+    </>
   );
 }
 
@@ -441,7 +452,7 @@ export function EchoMessage({ text, images, messageKey }: MessageEcho & { messag
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false }: { scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, onStop }: { onStop?(): Promise<unknown>; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -912,14 +923,30 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   )));
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
   const openExecution = (turn: ConversationTurn) => dock?.open({ key: sessionKey, epoch: transcript.epoch, turnId: turn.id });
+  // A finished turn's plan folds into its reply footer; these are the ones reopened.
+  const [openPlans, setOpenPlans] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => { setOpenPlans(new Set()); }, [sessionKey]);
+  const togglePlan = (id: string) => setOpenPlans(current => {
+    const next = new Set(current);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  });
+  function planToggle(turn: ConversationTurn) {
+    if (preview !== null || turn.info.state === "running" || !hasTurnPlan(turn.info.plan)) return null;
+    return <TurnPlanToggle plan={turn.info.plan} open={openPlans.has(turn.id)} onToggle={() => togglePlan(turn.id)}/>;
+  }
   function executionLink(turn: ConversationTurn) {
-    if (!dock || preview !== null) return null;
+    const plan = planToggle(turn);
+    if (!dock || preview !== null) return plan;
     const { startedAt, endedAt, hasDetails } = turn.info;
     const duration = endedAt && startedAt > 0 ? formatWorkDuration(endedAt - startedAt) : undefined;
-    if (!hasDetails) return duration ? <span className="na-duration">{duration}</span> : null;
-    return <button type="button" aria-label="执行详情" title="执行详情" onClick={() => openExecution(turn)}>
-      {duration ?? "执行详情"}<ChevronRight size={13} strokeWidth={1.75} aria-hidden="true"/>
-    </button>;
+    if (!hasDetails) return duration || plan ? <>{duration ? <span className="na-duration">{duration}</span> : null}{plan}</> : null;
+    return <>
+      <button type="button" aria-label="执行详情" title="执行详情" onClick={() => openExecution(turn)}>
+        {duration ?? "执行详情"}<ChevronRight size={13} strokeWidth={1.75} aria-hidden="true"/>
+      </button>
+      {plan}
+    </>;
   }
 
   // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
@@ -1146,6 +1173,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         {link && <div className="na-reply-actions">{link}</div>}
       </div>);
     }
+    if (openPlans.has(turn.id) && turn.info.state !== "running" && hasTurnPlan(turn.info.plan)) {
+      renderedRows.push(<SettledTurnPlan key={`plan:${turn.id}`} plan={turn.info.plan} title={turnPlanTitle(turn, "本轮任务")} info={turn.info}
+        mark={<HarnessMark agentId={engine ?? "claude"} size="sm"/>}/>);
+    }
   }
   if (editRow && !placedEditor) renderedRows.push(editRow);
   // Only the trailing queue belongs below the current stream. An explicit guide
@@ -1156,11 +1187,20 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   for (const entry of tailPending) {
     renderedRows.push(<EchoMessage key={`pending:${entry.id}`} text={entry.text} images={entry.images} messageKey={`pending:${entry.id}`}/>);
   }
-  if (showWorking) {
+  // A running turn with a task list shows it as the plan card, which carries the harness's own
+  // working mark and the current activity, so the working row steps aside.
+  const livePlan = liveTurn && hasTurnPlan(liveTurn.info.plan) ? liveTurn.info.plan : undefined;
+  const livePreview = guidePreview(liveTurn, guides);
+  if (showWorking && !(livePlan?.steps.length && !livePreview)) {
     renderedRows.splice(streamEnd ?? renderedRows.length, 0, <WorkingRow key="local:working" engine={engine} label={working.label} command={workingCommand}
-      preview={guidePreview(liveTurn, guides)}
+      preview={livePreview}
       onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}
       byline={directEcho || !seenAssistant}/>);
+  }
+  if (liveTurn && livePlan) {
+    renderedRows.splice(streamEnd ?? renderedRows.length, 0, <LiveTurnPlan key="local:plan" plan={livePlan} title={turnPlanTitle(liveTurn, "本轮任务")}
+      startedAt={liveTurn.info.startedAt} activity={workingCommand} onStop={onStop}
+      mark={<HarnessWorking engine={engine ?? "claude"} label={working?.label ?? "运行中"}/>}/>);
   }
   const [imageGallery, setImageGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
   useEffect(() => { setImageGallery(null); }, [sessionKey]);

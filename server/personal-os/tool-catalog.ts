@@ -76,6 +76,10 @@ export const toolCatalog: Entry[] = [
   { action: "job.stop", title: "停止后台任务", fields: "jobId", required: "jobId", help: "按用户要求停止一项后台任务，停止后不再接受输入。", brief: "job.stop(jobId)：停后台任务。", keywords: "后台 任务 停止 取消 job background" },
   { action: "job.report", title: "提交后台任务回报", fields: "state summary question waitingFor", required: "state summary", help: "结束这一轮前调用一次，同一轮以最后一次为准。state=ready 有结果，question 需要用户回答才能继续（question 必填，一个具体问题，不超过 300 字），blocked 缺前提（设备离线、权限不足；资源被占用时 waitingFor 填工具返回的 waitingFor），failed 无法完成，dropped 无需处理。summary 是给用户的结论，不超过 600 字，技术细节留在执行记录。", brief: "job.report(state,summary,question?,waitingFor?)：结束本轮前回报 ready/question/blocked/failed/dropped。", keywords: "后台 任务 回报 结果 问题 job report" },
   { action: "job.progress", title: "记录后台任务进度", fields: "text", required: "text", help: "更新内部进度（不超过 200 字），不通知用户，主对话可以读到。", brief: "job.progress(text)：记录进度，不打扰用户。", keywords: "后台 任务 进度 job progress" },
+  { action: "plan.propose", title: "提出任务计划", fields: "title steps note", required: "title steps", help: "会修改数据或对外产生影响、且要三步以上的任务，动手前先提出整份计划：title 写目标（不超过 60 字）；steps 为 2–8 步，每步 {text, done:false}，text 第一行写这一步做什么，需要时第二行写关键参数（如原时间 → 新时间）；note 写批准前不会发生什么（如“批准前不会改动日历”）。用户在 NexBot 应用里看到计划卡并批准后，这次调用才返回，再按顺序执行。被拒绝就停下，问用户要怎么调整。批准只代表同意开始，其他工具照常按各自规则执行。仅本人在 NexBot 应用的私聊可用；只读查询、问答和一两步的小事不要出计划。", keywords: "计划 步骤 方案 批准 确认 plan" },
+  { action: "ask.choice", title: "给出推荐和备选", fields: "title fields note", required: "title fields", help: "需要用户在几个方案里选一个才能继续时使用：title 写要决定的事（不超过 120 字）；fields 为 2–4 个选项 [{label, detail}]，第一个是你的推荐，label 不超过 40 字且不重复，detail 一句话写代价或差别；note 写推荐理由。调用后立即返回，用户在卡片上选择，选择会作为下一条消息到达；用一两句话说明在等什么就结束本轮。仅本人在 NexBot 应用的私聊可用；只有一个合理做法时直接做，不要出选项。", keywords: "推荐 选项 方案 选择 决定 备选 choice recommend option" },
+  { action: "ask.connect", title: "请求连接工具", fields: "tool note sources", required: "tool note", help: "缺少某个连接（飞书、邮箱、日历、模型服务等）才能继续时使用：tool 写要连接的工具名（不超过 40 字）；note 写为什么需要它；sources 最多 4 条依据（用户原话、报错、缺失的权限）。调用后立即返回，用户去设置里连接或拒绝，结果作为下一条消息到达；说明在等什么就结束本轮。仅本人在 NexBot 应用的私聊可用；能用现有工具完成时不要请求。", keywords: "连接 授权 接入 缺少 配置 connect authorize connector ask" },
+  { action: "plan.update", title: "更新计划进度", fields: "steps note summary", required: "steps", help: "计划获批后，每完成一步调用一次：steps 原样传回已批准的步骤，把完成的标 done=true；note 写刚完成这一步的结果要点（不超过 80 字，如“4 人都有空”）；全部完成时附 summary，一句话写结果。需要增减或改动步骤时，重新 plan.propose。", keywords: "计划 进度 步骤 完成 plan progress" },
 ];
 
 /** Fail without side effects when an action's declared required fields are missing.
@@ -98,7 +102,7 @@ function expandedGrants(granted: string[], origin?: TaskOrigin) {
   const allowed = new Set([...granted, "memory.core.update", "memory.topic", "device.linux_command", ...ownerJobActions]);
   if (!origin || origin === "owner") allowed.add("device.phone");
   if (origin === "job") for (const action of workerJobActions) allowed.add(action);
-  if (origin && origin !== "owner") allowed.delete("sticker.save");
+  if (origin && origin !== "owner") for (const action of ["sticker.save", "plan.propose", "plan.update", "ask.choice", "ask.connect"]) allowed.delete(action);
   return allowed;
 }
 export function commonToolPrompt(granted: string[], origin?: TaskOrigin) {

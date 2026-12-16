@@ -264,9 +264,10 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
       const top = edit.top >= 64 ? edit.top - 54 : Math.min(edit.bottom + 10, vh - 60);
       return { left, top, width };
     }
-    const estWidth = onSide ? 268 : 168;
+    // the selection bar docks under the selected words, above them only near the bottom (§11)
+    const estWidth = onSide ? 300 : 190;
     const left = Math.max(10, Math.min(edit.x, vw - estWidth - 10));
-    const top = edit.top >= 56 ? edit.top - 46 : Math.min(edit.bottom + 8, vh - 52);
+    const top = edit.bottom + 8 + 44 < vh ? edit.bottom + 8 : Math.max(8, edit.top - 48);
     return { left, top };
   })() : undefined;
 
@@ -384,7 +385,8 @@ export function AnnotatedMessage({ id, notes, onNotes, onSide, children }: { onS
             </div>
           )}
         </div>,
-        document.body,
+        // inside the stage, so the menu takes the workspace's colours and dark mode
+        rootRef.current?.closest(".workspace-stage") ?? document.body,
       )}
     </div>
   );

@@ -1,0 +1,152 @@
+/* Code blocks and diffs (docs/plans/2026-12-16-tone-ui-redesign.md §11, ui/code-block.tsx).
+   A light editor panel: header with language or path, numbered lines, quiet syntax colour. */
+
+.code-block {
+  --code-add: #1f8a5b;
+  --code-del: #d3423a;
+  --code-k: #3569e8;
+  --code-s: #b4541a;
+  --code-c: color-mix(in srgb, var(--foreground) 45%, transparent);
+  width: 100%;
+  max-width: 100%;
+  margin: 10px 0;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: 0 0 0 1px var(--border);
+  color: var(--foreground);
+}
+[data-dark="1"] .code-block { --code-add: #3dd68c; --code-del: #ff6b63; --code-k: #8fb6ff; --code-s: #f0a868; }
+.code-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--border);
+  color: color-mix(in srgb, var(--foreground) 60%, transparent);
+  font-size: 12px;
+}
+.code-head > svg { flex: none; }
+.code-lang { font-weight: 500; }
+.code-path {
+  min-width: 0;
+  overflow: hidden;
+  /* keep the file name visible: the path is clipped from the start */
+  direction: rtl;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--foreground);
+  font-family: var(--font-mono);
+}
+.code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  margin-left: auto;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.code-copy:hover { background: var(--wash); color: var(--foreground); }
+.code-copy[data-copied] { color: var(--code-add); }
+
+.code-lines, .diff-lines {
+  margin: 0;
+  padding: 8px 0;
+  overflow: auto;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
+  counter-reset: code-line;
+  scrollbar-width: thin;
+}
+.code-block[data-long] .code-lines { max-height: 440px; }
+.diff-block .diff-lines { max-height: 420px; }
+.code-lines code, .diff-lines code { display: block; min-width: max-content; padding: 0; background: none; font: inherit; color: inherit; }
+.code-line {
+  display: block;
+  padding: 0 14px 0 0;
+  white-space: pre;
+  counter-increment: code-line;
+}
+.code-line::before {
+  content: counter(code-line);
+  display: inline-block;
+  width: 3.2em;
+  margin-right: 12px;
+  padding-right: 8px;
+  border-right: 1px solid var(--border);
+  color: color-mix(in srgb, var(--foreground) 35%, transparent);
+  text-align: right;
+  user-select: none;
+}
+.tok-k { color: var(--code-k); }
+.tok-s, .tok-n { color: var(--code-s); }
+.tok-c { color: var(--code-c); font-style: italic; }
+.tok-f { color: var(--foreground); font-weight: 600; }
+
+/* ---------- Diff rows ---------- */
+.diff-row { position: relative; display: flex; min-width: max-content; white-space: pre; }
+.diff-row[data-kind="add"] { background: color-mix(in srgb, var(--code-add) 9%, transparent); }
+.diff-row[data-kind="del"] { background: color-mix(in srgb, var(--code-del) 8%, transparent); }
+.diff-row[data-kind="add"]::before, .diff-row[data-kind="del"]::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--code-add);
+}
+.diff-row[data-kind="del"]::before {
+  background: repeating-linear-gradient(45deg, var(--code-del) 0, var(--code-del) 1.5px, transparent 1.5px, transparent 3px);
+}
+.diff-num {
+  flex: none;
+  width: 3.2em;
+  margin-right: 12px;
+  padding-right: 8px;
+  border-right: 1px solid var(--border);
+  color: color-mix(in srgb, var(--foreground) 35%, transparent);
+  text-align: right;
+  user-select: none;
+}
+.diff-num::before { content: attr(data-n); }
+.diff-row[data-kind="add"] .diff-num { color: var(--code-add); }
+.diff-row[data-kind="del"] .diff-num { color: var(--code-del); }
+.diff-text { padding-right: 14px; }
+.diff-text mark { margin: 0 -1px; padding: 0 1px; border-radius: 3px; color: inherit; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.diff-text mark[data-change="add"] { background: color-mix(in srgb, var(--code-add) 24%, transparent); }
+.diff-text mark[data-change="del"] { background: color-mix(in srgb, var(--code-del) 22%, transparent); }
+.diff-hunk, .diff-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 26px;
+  margin: 2px 0;
+  padding: 0 12px 0 calc(3.2em + 20px);
+  border: 0;
+  background: color-mix(in srgb, var(--secondary) 70%, transparent);
+  color: color-mix(in srgb, var(--foreground) 50%, transparent);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  white-space: pre;
+}
+.diff-fold { cursor: pointer; }
+.diff-fold:hover { color: var(--foreground); background: var(--wash); }
+.diff-stat { display: inline-flex; gap: 8px; margin-left: auto; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.diff-stat [data-kind="add"] { color: var(--code-add); }
+.diff-stat [data-kind="del"] { color: var(--code-del); }
+.diff-note { margin: 0; padding: 6px 12px 8px; border-top: 1px solid var(--border); color: color-mix(in srgb, var(--foreground) 50%, transparent); font-size: 12px; }
+
+/* Inside chat bubbles the block spans the bubble; the bubble's own pre styles do not apply. */
+:is(.rk-workspace, .na-stage .cli-app) .markdown .code-block pre { margin: 0; padding-inline: 0; border: 0; border-radius: 0; background: transparent; }

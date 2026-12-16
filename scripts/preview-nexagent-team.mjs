@@ -4,6 +4,7 @@
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createViteServer } from "vite";
 import { WebSocketServer } from "ws";
+import { projectConversation } from "../server/personal-os/cli-conversation.ts";
 
 const PORT = Number(process.env.NEXAGENT_TEAM_PREVIEW_PORT) || 5299;
 const DEVICE_ID = "dev-win";
@@ -26,6 +27,8 @@ const LEAD_2 = `${DEVICE_ID}:claude:lead-cache-compare`;
 const W_CMP_A = `${DEVICE_ID}:agy:cmp-agy-1`;
 const W_CMP_B = `${DEVICE_ID}:codex:cmp-codex-1`;
 
+// A session mid-turn with the harness's own task list: shows the plan card and task rows.
+const TONE = `${DEVICE_ID}:claude:tone-todo`;
 const LEAD_3 = `${DEVICE_ID}:codex:lead-payment-idempotent`;
 const FORK_3 = `${DEVICE_ID}:codex:fork-payment-edge`;
 const W_PAY_FAIL = `${DEVICE_ID}:agy:pay-agy-fail`;
@@ -216,6 +219,26 @@ let sessions = [
     hidden: false,
     online: true,
   },
+  {
+    key: TONE,
+    deviceId: DEVICE_ID,
+    engine: "claude",
+    nativeId: "tone-todo",
+    configDir: "~/.claude",
+    cwd: "D:\\ProgrammingProjects\\nex_bot",
+    repoRoot: "D:\\ProgrammingProjects\\nex_bot",
+    title: "设置页改为 Tone 风格",
+    gitBranch: "nexagent/UI-UX-opt",
+    state: "running",
+    liveIn: "nexbot",
+    terminal: "pane-tone",
+    sendVia: "terminal",
+    model: "opus",
+    context: { used: 84_200, window: 200_000 },
+    lastActivityAt: min(0.2),
+    hidden: false,
+    online: true,
+  },
   // Lead 3: Codex lead in another repo + fork + cross-directory failed worker
   {
     key: LEAD_3,
@@ -282,6 +305,7 @@ let workbench = [
   { id: "wb-cmp-a", sessionKey: W_CMP_A, deviceId: DEVICE_ID, engine: "agy", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-cache-agy-1", parentId: "wb-lead-2", kind: "worker", title: "布隆过滤器方案实现", archived: false, deleted: false, version: 1, createdAt: min(45), updatedAt: min(28) },
   { id: "wb-cmp-b", sessionKey: W_CMP_B, deviceId: DEVICE_ID, engine: "codex", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-cache-codex-1", parentId: "wb-lead-2", kind: "worker", title: "Singleflight 空值缓存实现", archived: false, deleted: false, version: 1, createdAt: min(44), updatedAt: min(26) },
 
+  { id: "wb-tone", sessionKey: TONE, deviceId: DEVICE_ID, engine: "claude", cwd: "D:\\ProgrammingProjects\\nex_bot", parentId: null, kind: "main", title: "设置页改为 Tone 风格", archived: false, deleted: false, version: 1, createdAt: min(50), updatedAt: min(0.2) },
   { id: "wb-lead-3", sessionKey: LEAD_3, deviceId: DEVICE_ID, engine: "codex", cwd: "D:\\ProgrammingProjects\\nex_pay", parentId: null, kind: "main", title: "支付回调幂等重构", archived: false, deleted: false, version: 1, createdAt: hour(3), updatedAt: hour(2) },
   { id: "wb-fork-3", sessionKey: FORK_3, deviceId: DEVICE_ID, engine: "codex", cwd: "D:\\ProgrammingProjects\\nex_pay", parentId: "wb-lead-3", kind: "fork", title: "排查超时重试边界（fork）", archived: false, deleted: false, version: 1, createdAt: hour(2.2), updatedAt: hour(1.8) },
   { id: "wb-pay-fail", sessionKey: W_PAY_FAIL, deviceId: DEVICE_ID, engine: "agy", cwd: "D:\\Temp\\sandbox-verify", parentId: "wb-lead-3", kind: "worker", title: "回归支付沙箱对账脚本", archived: false, deleted: false, version: 1, createdAt: hour(2), updatedAt: hour(1.5) },
@@ -459,7 +483,95 @@ let teamRuns = [
   },
 ];
 
+// Usage statistics for the settings page, so the model table (sorting, totals) has rows to show.
+const metric = (value, extra = {}) => ({ value, coverage: "exact", ...extra });
+const usage = (key, totalTokens, requestCount, share, p50, cache, usd) => ({
+  key, name: key, totalTokens, inputTokens: Math.round(totalTokens * 0.78), outputTokens: Math.round(totalTokens * 0.22),
+  cacheReadTokens: Math.round(totalTokens * cache * 0.7), cacheWriteTokens: 0, reasoningTokens: 0, requestCount, share,
+  cacheHitRate: metric(cache), outputTps: metric(p50, { p50, mean: p50 * 1.08, p99: p50 * 1.9 }),
+  estimatedCosts: [{ currency: "USD", amount: String(usd), coverage: "complete" }],
+});
+const STAT_MODELS = [
+  usage("claude-opus-4-5", 4_820_000, 612, 0.46, 58, 0.82, 41.2),
+  usage("gpt-5.2-codex", 2_910_000, 488, 0.28, 74, 0.67, 18.6),
+  usage("gemini-3-pro", 1_640_000, 301, 0.16, 96, 0.41, 7.9),
+  usage("claude-sonnet-4-5", 1_050_000, 260, 0.10, 81, 0.74, 5.3),
+];
+const STAT_AGENTS = [usage("claude", 5_870_000, 872, 0.56, 62, 0.8, 46.5), usage("codex", 2_910_000, 488, 0.28, 74, 0.67, 18.6), usage("agy", 1_640_000, 301, 0.16, 96, 0.41, 7.9)];
+function statsResponse(kind) {
+  const totalTokens = STAT_MODELS.reduce((sum, item) => sum + item.totalTokens, 0);
+  if (kind === "models") return { configured: true, period: "7d", models: STAT_MODELS, agents: STAT_AGENTS, trendMode: "model", seriesKeys: [], trendPoints: [] };
+  if (kind === "skills") return { configured: true, period: "7d", items: [] };
+  if (kind === "quotas") return { configured: true, devices: [] };
+  if (kind === "activity") return { configured: true, supported: false, period: "7d", items: [] };
+  // 28 days of usage (two quiet days) and an afternoon peak, for the overview's insight cards (§11.9).
+  const today = new Date(Date.now() + 8 * 3_600_000);
+  const DAILY = [0.9, 1.4, 0, 1.1, 1.6, 0.7, 1.2, 1.0, 1.3, 0.8, 0, 1.5, 1.7, 1.1, 1.9, 1.4, 2.1, 1.6, 0.9, 1.8, 2.4, 1.7, 2.2, 1.5, 0, 2.0, 2.3, 2.8];
+  const calendar = DAILY.map((scale, index) => {
+    const date = new Date(today); date.setUTCDate(date.getUTCDate() - (DAILY.length - 1 - index));
+    return { date: date.toISOString().slice(0, 10), totalTokens: Math.round(scale * 420_000), activeTimeMs: Math.round(scale * 3_600_000), level: Math.min(4, Math.ceil(scale * 1.6)) };
+  });
+  const HOURS = [0, 0, 0, 0, 0, 0, 0, 0.1, 0.4, 0.9, 1.2, 1.0, 0.5, 0.8, 1.6, 1.9, 1.4, 1.1, 0.6, 0.4, 0.7, 0.5, 0.2, 0.05];
+  const hourlyDistribution = { peakHour: 15, buckets: HOURS.map((scale, hour) => ({ hour, totalTokens: Math.round(scale * 300_000), outputTokens: Math.round(scale * 60_000), requestCount: Math.round(scale * 40), outputTps: metric(scale ? 60 + hour : null) })) };
+  return {
+    configured: true, period: "7d", calendar, hourlyDistribution, devices: [], availableAgents: ["claude", "codex", "agy"], availableModels: STAT_MODELS.map((item) => item.key),
+    trendUnavailable: true, models: STAT_MODELS, agents: STAT_AGENTS,
+    summary: {
+      totalTokens, inputTokens: Math.round(totalTokens * 0.78), outputTokens: Math.round(totalTokens * 0.22), cacheReadTokens: 0, cacheWriteTokens: 0,
+      reasoningTokens: 0, cacheHitRate: metric(0.71), outputTps: metric(68, { p99: 120 }), estimatedCosts: [{ currency: "USD", amount: "73.0", coverage: "complete" }],
+      activeTimeMs: 0, activeDays: 5, currentStreakDays: 3, longestStreakDays: 5, sessionCount: 42, childSessionCount: 9,
+      modelRequestCount: 1661, toolCallCount: 0, skillUseCount: 0, codeAddedLines: 0, codeRemovedLines: 0, codeFileTouchCount: 0,
+    },
+  };
+}
+
+// The Tone session asks three questions at once (radio, multi-select, radio with descriptions).
+// Reloading the page brings it back after it was answered, so the card can be tried again.
+const toneQuestion = () => ({
+  id: `req-tone-ask-${Date.now().toString(36)}`,
+  key: TONE,
+  kind: "question",
+  tool: "AskUserQuestion",
+  summary: "待办页改版的三个决定",
+  questions: [
+    { question: "待办列表按什么分组？", header: "分组", options: [{ label: "按截止日期" }, { label: "按项目" }, { label: "不分组" }] },
+    { question: "每一行要显示哪些信息？", header: "信息", multiSelect: true, options: [{ label: "截止时间" }, { label: "来源会话" }, { label: "负责的 Agent" }] },
+    { question: "完成的待办怎么处理？", header: "完成项", options: [
+      { label: "折叠到底部", description: "保留当天完成的，第二天自动收起" },
+      { label: "直接隐藏", description: "需要时从筛选里找回" },
+    ] },
+  ],
+  createdAt: Date.now(),
+  expiresAt: Date.now() + 3_600_000,
+});
+
+// A Claude Edit waiting for permission: the card shows the change it would make (§11).
+const EDIT_REQUEST = {
+  id: "req-claude-edit-1",
+  key: W_CLAUDE_TEST,
+  kind: "permission",
+  tool: "Edit",
+  summary: "server/auth/rate-limit.ts",
+  detail: JSON.stringify({
+    file_path: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1\\server\\auth\\rate-limit.ts",
+    old_string: "export function windowStart(now: number, windowMs: number) {\n  return now - windowMs;\n}",
+    new_string: "export function windowStart(now: number, windowMs: number) {\n  // align to the window boundary so every node agrees\n  return Math.floor(now / windowMs) * windowMs;\n}",
+  }),
+  always: true,
+  createdAt: min(1.3),
+  expiresAt: NOW + 3_600_000,
+};
+
+// A Codex command nobody answered in time: the lapsed card offers 让它重试 (§11).
+const LAPSED_REQUEST = {
+  id: "req-codex-lapsed-1", key: W_CODEX_1, kind: "permission", tool: "shell",
+  summary: "pnpm test server/auth --reporter=dot", createdAt: min(40), expiresAt: NOW - 20 * 60_000,
+};
+
 let pendingRequests = [
+  toneQuestion(),
+  EDIT_REQUEST,
+  LAPSED_REQUEST,
   {
     id: "req-claude-test-1",
     key: W_CLAUDE_TEST,
@@ -483,7 +595,28 @@ let teamSettings = {
   limits: { mailPerHour: 60, idlePauseHours: 24, circuitBreakerFailures: 3 },
 };
 
+const TONE_BEFORE = ".na-stage .cli-app .cli-row[aria-current=\"true\"] {\n  background: var(--na-selected);\n}\n.na-stage .cli-app .cli-row:hover {\n  background: var(--na-hover);\n}";
+const TONE_AFTER = ".na-stage .cli-app .cli-row[aria-current=\"true\"] {\n  background: var(--na-paper);\n  box-shadow: var(--shadow-raised);\n}\n.na-stage .cli-app .cli-row:hover {\n  background: transparent;\n}";
+const todos = (rows) => JSON.stringify({ todos: rows.map(([content, status]) => ({ content, status, activeForm: content })) });
 const transcripts = {
+  [TONE]: [
+    { kind: "user", id: "tn-u1", ts: min(42), text: "把会话列表的选中态改成浮起的白纸" },
+    { kind: "tool", id: "tn-t1", ts: min(41.5), name: "TodoWrite", status: "ok", output: "Todos updated",
+      input: todos([["读取会话列表的样式", "completed"], ["把选中态改成浮起的白纸", "completed"], ["检查深色模式", "completed"]]) },
+    { kind: "tool", id: "tn-t2", ts: min(41), name: "Read", input: "src/personal/cli-agents/cli-agents.css", status: "ok", output: "1086 lines" },
+    { kind: "tool", id: "tn-t3", ts: min(40), name: "Edit", input: "src/personal/tone.css", status: "ok", output: "Updated",
+      edits: [{ path: "src/personal/tone.css", before: TONE_BEFORE, after: TONE_AFTER }] },
+    { kind: "assistant", id: "tn-a1", ts: min(38), replyPhase: "final", text: "选中态已经改成浮起的白纸：浅色用白底加 0.5px 发丝环，深色用 `#222220`，悬停不再压暗整行。\n\n```css\n.na-stage .cli-app .cli-row[aria-current=\"true\"] {\n  background: var(--na-paper);\n  box-shadow: var(--shadow-raised); /* 浮起的白纸 */\n}\n```" },
+    { kind: "user", id: "tn-u2", ts: min(1.1), text: "把待办页改成 Tone 风格" },
+    { kind: "tool", id: "tn-t4", ts: min(1.05), name: "TodoWrite", status: "ok", output: "Todos updated",
+      input: todos([["读取待办页的样式和组件", "completed"], ["把写死的颜色换成语义变量", "completed"], ["统一分组卡片和分隔线", "completed"], ["调整计划面板和日历选择器", "in_progress"], ["跑 lint 和 typecheck", "pending"]]) },
+    { kind: "tool", id: "tn-t5", ts: min(1), name: "Read", input: "src/personal/todo/todo.css", status: "ok", output: "2480 lines" },
+    { kind: "tool", id: "tn-t6", ts: min(0.9), name: "Task", status: "ok", output: "对比度均达到 4.5:1，12 处已调整。",
+      input: JSON.stringify({ description: "检查深色模式对比度", prompt: "检查待办页深色模式下的文字对比度" }) },
+    { kind: "tool", id: "tn-t7", ts: min(0.6), name: "Bash", status: "ok", output: "Command running in background with ID: bash_3",
+      input: JSON.stringify({ command: "corepack pnpm exec vite --port 5173", run_in_background: true }) },
+    { kind: "tool", id: "tn-t8", ts: min(0.2), name: "Edit", input: "src/personal/todo/todo.css", status: "running" },
+  ],
   [LEAD_1]: [
     { kind: "user", id: "l1-u1", ts: min(18), text: "方案你出，实现交给 agy，做完让 codex 只读审查，再派一个 claude 补 Redis 降级单测，最后给我结果。" },
     {
@@ -818,6 +951,7 @@ async function handleApi(req, res) {
     return true;
   }
   if (p === "/api/cli-agents" && req.method === "GET") {
+    if (!pendingRequests.some((r) => r.key === TONE)) pendingRequests = [toneQuestion(), ...pendingRequests];
     json(res, 200, { devices, sessions, requests: pendingRequests, workbench, queues: [] });
     return true;
   }
@@ -879,7 +1013,18 @@ async function handleApi(req, res) {
   }
   if (p === "/api/cli-agents/items" && req.method === "GET") {
     const key = url.searchParams.get("key") ?? "";
-    json(res, 200, { items: transcripts[key] ?? [], more: false, translationEnabled: false });
+    const raw = transcripts[key] ?? [];
+    const view = url.searchParams.get("view");
+    if (view !== "conversation" && view !== "detail") { json(res, 200, { items: raw, more: false, translationEnabled: false }); return true; }
+    // Answer like current Core: whole projected turns, with each turn's plan in turnInfo.
+    const session = sessions.find((s) => s.key === key);
+    const turns = projectConversation(raw, session?.state === "running");
+    if (view === "detail") {
+      const turnId = url.searchParams.get("turnId") ?? "";
+      json(res, 200, { view, key, turnId, epoch: 1, items: turns.find((turn) => turn.turnId === turnId)?.details ?? [], more: false });
+      return true;
+    }
+    json(res, 200, { view, epoch: 1, items: turns.flatMap((turn) => turn.items), more: false, translationEnabled: false });
     return true;
   }
   if (p === "/api/cli-agents/notes") { json(res, 200, { notes: [] }); return true; }
@@ -916,6 +1061,7 @@ async function handleApi(req, res) {
     json(res, 200, catalogs[engine] ?? { models: [] });
     return true;
   }
+  if (p.startsWith("/api/cli-agents/stats/")) { json(res, 200, statsResponse(p.slice("/api/cli-agents/stats/".length))); return true; }
   if (p === "/api/cli-agents/skills") { json(res, 200, { skills: [{ name: "nex", description: "多 Agent 协作命令指南" }] }); return true; }
   if (p === "/api/cli-agents/search") { json(res, 200, { hits: [] }); return true; }
   if (p === "/api/cli-agents/answer" && req.method === "POST") {
@@ -993,34 +1139,18 @@ async function handleApi(req, res) {
   return false;
 }
 
-const vite = await createViteServer({
-  configFile: "vite.config.ts",
-  server: { middlewareMode: true, hmr: false },
-  appType: "spa",
-});
-
-const server = createHttpServer((req, res) => {
-  const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
-  if (url.pathname === "/" || url.pathname === "/index.html") {
-    res.writeHead(302, { Location: `/personal.html?page=cli&select=${encodeURIComponent(LEAD_1)}` });
-    res.end();
-    return;
-  }
-  if (url.pathname === "/personal.html") req.url = "/index.html" + url.search;
-  if (url.pathname.startsWith("/api/")) {
-    void handleApi(req, res).catch((err) => {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: String(err?.message ?? err) }));
-    });
-    return;
-  }
-  vite.middlewares(req, res);
-});
+// The combined design preview uses only the simulated Agent endpoints. Bot,
+// settings and identity stay on its disposable Core.
+export const agentPage = `/personal.html?page=cli&select=${encodeURIComponent(LEAD_1)}`;
+export async function handleAgentRequest(req, res) {
+  const pathname = req.url.split("?")[0];
+  if (pathname !== "/api/cli-agents" && !pathname.startsWith("/api/cli-agents/")) return false;
+  return handleApi(req, res);
+}
 
 const wss = new WebSocketServer({ noServer: true });
-server.on("upgrade", (req, socket, head) => {
-  const pathname = new URL(req.url || "/", `http://127.0.0.1:${PORT}`).pathname;
-  if (pathname !== "/api/cli-agents/stream") { socket.destroy(); return; }
+export function handleAgentUpgrade(req, socket, head) {
+  if (req.url.split("?")[0] !== "/api/cli-agents/stream") return false;
   wss.handleUpgrade(req, socket, head, (ws) => {
     clients.add(ws);
     ws.on("message", (raw) => {
@@ -1038,21 +1168,47 @@ server.on("upgrade", (req, socket, head) => {
     });
     ws.on("close", () => clients.delete(ws));
   });
-});
+  return true;
+}
 
-await new Promise((resolve, reject) => {
-  server.once("error", (err) => {
-    if (err && err.code === "EADDRINUSE") {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
-    } else {
-      reject(err);
-    }
+if (import.meta.main) {
+  const vite = await createViteServer({
+    configFile: "vite.config.ts",
+    server: { middlewareMode: true, hmr: false },
+    appType: "spa",
   });
-  server.listen(PORT, "127.0.0.1", resolve);
-});
-
-const address = server.address();
-const actualPort = typeof address === "object" && address ? address.port : PORT;
-console.log(`PREVIEW_READY http://127.0.0.1:${actualPort}/personal.html?page=cli&select=${encodeURIComponent(LEAD_1)}`);
-console.log(`SETTINGS_URL  http://127.0.0.1:${actualPort}/personal.html?settings=team`);
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      res.writeHead(302, { Location: agentPage });
+      res.end();
+      return;
+    }
+    if (url.pathname === "/personal.html") req.url = "/index.html" + url.search;
+    if (url.pathname.startsWith("/api/")) {
+      void handleApi(req, res).catch((err) => {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: String(err?.message ?? err) }));
+      });
+      return;
+    }
+    vite.middlewares(req, res);
+  });
+  server.on("upgrade", (req, socket, head) => {
+    if (!handleAgentUpgrade(req, socket, head)) socket.destroy();
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", (err) => {
+      if (err && err.code === "EADDRINUSE") {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      } else {
+        reject(err);
+      }
+    });
+    server.listen(PORT, "127.0.0.1", resolve);
+  });
+  const actualPort = server.address().port;
+  console.log(`PREVIEW_READY http://127.0.0.1:${actualPort}${agentPage}`);
+  console.log(`SETTINGS_URL  http://127.0.0.1:${actualPort}/personal.html?settings=team`);
+}

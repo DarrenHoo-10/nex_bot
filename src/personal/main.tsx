@@ -8,7 +8,9 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import "@fontsource-variable/inter";
 import "@luzixu/mi-sans";
 import "./theme.css";
+import { installMenuGlide } from "./ui/glide";
 async function boot() {
+ installMenuGlide();
  if (desktop?.platform === "win32" && desktop.floating) {
    const bridge = desktop.floating;
    window.addEventListener("nex-session-expired", () => bridge.expired(), { once: true });

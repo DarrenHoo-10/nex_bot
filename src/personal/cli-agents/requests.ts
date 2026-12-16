@@ -11,7 +11,9 @@ export const CLOSED_KEEP = 10;
 export const CLOSED_SHOW_MS = 4000;
 /** Keep a revealed secret card mounted for its 30s self-destruct countdown even after Core resolves the one-time ticket. */
 const REVEAL_CLOSED_SHOW_MS = 35_000;
-const closedShowMs = (record: RequestRecord) => (record.view.kind === "secret-reveal" ? REVEAL_CLOSED_SHOW_MS : CLOSED_SHOW_MS);
+// A request that timed out stays as a lapsed card until it is retried or dismissed (§11): it never just vanishes.
+const closedShowMs = (record: RequestRecord) => record.by === "timeout" ? Infinity
+  : record.view.kind === "secret-reveal" ? REVEAL_CLOSED_SHOW_MS : CLOSED_SHOW_MS;
 
 export interface RequestRecord {
   view: CliRequestView;
@@ -171,7 +173,7 @@ export function nextExpiry(store: RequestStore, now: number): number | null {
   for (const records of store.values()) {
     for (const record of records) {
       const at = record.closed ? (record.closedAt ?? 0) + closedShowMs(record) + 1 : record.view.expiresAt + EXPIRY_GRACE_MS + 1;
-      if (at <= now) continue;
+      if (at <= now || !Number.isFinite(at)) continue;
       if (next === null || at < next) next = at;
     }
   }

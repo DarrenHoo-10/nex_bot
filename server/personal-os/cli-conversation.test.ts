@@ -6,6 +6,36 @@ const user = (i: number): CliItem => ({ kind: "user", id: `u${i}`, text: `prompt
 const action = (i: number): CliItem => ({ kind: "tool", id: `t${i}`, name: "Bash", input: "internal command", output: `private output ${i}`, status: "ok", ts: i, seq: i });
 const answer = (i: number): CliItem => ({ kind: "assistant", id: `a${i}`, text: `answer ${i}`, ts: i, seq: i });
 
+describe("each turn carries its own plan", () => {
+  const todo = (i: number, rows: [string, string][]): CliItem => ({ kind: "tool", id: `todo${i}`, name: "TodoWrite",
+    input: JSON.stringify({ todos: rows.map(([content, status]) => ({ content, status })) }), output: "ok", status: "ok", ts: i, seq: i });
+
+  it("keeps the task list, sub-agents and background jobs, finished ones included", () => {
+    const raw: CliItem[] = [
+      user(1), todo(2, [["读取样式", "completed"], ["改颜色", "in_progress"], ["跑检查", "pending"]]),
+      { kind: "tool", id: "agent", name: "Task", input: JSON.stringify({ description: "检查对比度" }), output: "done", status: "ok", ts: 3, seq: 3 },
+      { kind: "tool", id: "job", name: "Bash", input: JSON.stringify({ command: "corepack pnpm exec vite --port 5173", run_in_background: true }),
+        output: "Command running in background with ID: bash_1", status: "ok", ts: 4, seq: 4 },
+      answer(5), user(6), answer(7),
+    ];
+    const turns = projectConversation(raw, true);
+    expect(parseCliItems(turns[0]!.items)?.[0]?.turnInfo?.plan).toEqual({
+      steps: [{ title: "读取样式", state: "done" }, { title: "改颜色", state: "running" }, { title: "跑检查", state: "todo" }],
+      agents: [{ title: "检查对比度", state: "done" }],
+      jobs: [{ title: "Vite 开发服务器", state: "running" }],
+    });
+    expect(turns[1]!.items[0]!.turnInfo?.plan).toBeUndefined();
+  });
+
+  it("drops a malformed plan without losing the item that carries it", () => {
+    const [turn] = projectConversation([user(1), answer(2)], false);
+    const first = { ...turn!.items[0]!, turnInfo: { ...turn!.items[0]!.turnInfo!, plan: { steps: [{ title: "", state: "done" }], agents: [], jobs: [] } } };
+    const parsed = parseCliItems([first, ...turn!.items.slice(1)]);
+    expect(parsed?.[0]?.id).toBe("u1");
+    expect(parsed?.[0]?.turnInfo).not.toHaveProperty("plan");
+  });
+});
+
 describe("conversation and execution are separate feeds", () => {
   it("distinguishes a delayed idle snapshot from a native end even without a reply", () => {
     const raw: CliItem[] = [{ kind: "turn", id: "start", phase: "started", ts: 1 }, user(2), action(3)];

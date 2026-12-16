@@ -45,6 +45,16 @@
 @import "./cli-agents/message-timeline.css" layer(legacy);
 @import "./cli-agents/tokendance/marks.css" layer(legacy);
 @import "./tone.css" layer(tone);
+@import "./motion.css" layer(tone);
+@import "./plan.css" layer(tone);
+@import "./request-cards.css" layer(tone);
+@import "./composer.css" layer(tone);
+@import "./context-cards.css" layer(tone);
+@import "./records-table.css" layer(tone);
+@import "./code-block.css" layer(tone);
+@import "./tool-steps.css" layer(tone);
+@import "./credentials.css" layer(tone);
+@import "./cli-agents/insights.css" layer(tone);
 
 @custom-variant dark (&:where([data-dark="1"], [data-dark="1"] *));
 

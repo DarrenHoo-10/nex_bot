@@ -1,6 +1,8 @@
 import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { CoreStore, hash, id, now, optionalText, text, canonical, type Row } from "./store.ts";
+import { taskReferences } from "./task-references.ts";
+import { askFromCall, type TaskAsk } from "./task-asks.ts";
 import { conversationAudience, type Audience } from "./memory-scope.ts";
 import { entryPage, entryText } from './context-tools.ts';
 import type { TaskRuntime } from "./runtime.ts";
@@ -49,6 +51,12 @@ const computerOpLabels: Record<string, string> = {
   clipboard_write: "写入剪贴板",
   run_steps: "批量操作",
 };
+/** A screen a device.computer / device.phone call returned that the preview may show. */
+export function isScreenImage(value: unknown): value is { mimeType: string; data: string } {
+  if (!value || typeof value !== "object") return false;
+  const { mimeType, data } = value as { mimeType?: unknown; data?: unknown };
+  return typeof mimeType === "string" && mimeType.startsWith("image/") && typeof data === "string" && data.length > 0 && data.length <= 2_800_000;
+}
 function summarizeComputerCall(args: Record<string, unknown>): string {
   const op = String(args.operation || "");
   const label = computerOpLabels[op] ?? op;
@@ -201,7 +209,8 @@ export class AgentModule {
     });
     // Explicitly selecting full mode authorizes pending effects too, with the
     // existing per-call digest/grant checks. Never revive rejected/unknown work.
-    if (mode === "full") for (const approval of this.store.all("SELECT a.*,t.task_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE t.bot_id=? AND t.status='awaiting_approval' AND a.status='pending'", botId)) {
+    // A plan is the user's own go-ahead, not an effect the mode can approve for them.
+    if (mode === "full") for (const approval of this.store.all("SELECT a.*,t.task_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE t.bot_id=? AND t.status='awaiting_approval' AND a.status='pending' AND t.tool_name<>'plan.propose'", botId)) {
       try { this.runtime.decide(String(approval.id), String(approval.argument_hash), true); } catch { this.runtime.cancel(String(approval.task_id), "操作权限已变化，旧操作已停止，请重新发送要求"); }
     }
     this.runtime.changed();
@@ -730,7 +739,11 @@ export class AgentModule {
                       ELSE t.title END todo_title
           FROM tool_calls c LEFT JOIN todo_tool_receipts r ON r.call_id=c.id AND c.status='succeeded'
           LEFT JOIN todos t ON t.id=r.todo_id AND t.workspace_id=? AND t.owner_user_id=?
-          WHERE c.task_id=? AND c.retention_stage<2 ORDER BY c.created_at,c.rowid`, this.store.workspace, this.store.owner, String(projected.task_id));
+          WHERE c.task_id=? AND c.retention_stage<2 AND c.tool_name NOT LIKE 'plan.%' AND c.tool_name NOT LIKE 'ask.%' ORDER BY c.created_at,c.rowid`, this.store.workspace, this.store.owner, String(projected.task_id));
+        // ask.choice / ask.connect show as cards under the reply, not as steps (§11.11–11.12).
+        const asks = this.store.all("SELECT id,tool_name,arguments_json FROM tool_calls WHERE task_id=? AND retention_stage<2 AND tool_name IN ('ask.choice','ask.connect') AND status='succeeded' ORDER BY created_at,rowid", String(projected.task_id))
+          .map((call) => askFromCall({ id: call.id, tool_name: call.tool_name, arguments_json: call.arguments_json })).filter((ask): ask is TaskAsk => !!ask);
+        if (asks.length) projected = { ...projected, asks };
         if (calls.length) {
           const cards = new Map<string, { id: string; action: "save" | "delete" }>();
           for (const c of calls) {
@@ -741,10 +754,15 @@ export class AgentModule {
             }
           }
           const todos = [...cards.values()];
+          // What the lookups of this task returned, as cards under the reply (§9.6). The message that started
+          // the task (written in the same transaction) and any sent while it ran are the question, not material.
+          const startedAt = Number(this.store.get("SELECT created_at FROM tasks WHERE id=?", String(projected.task_id))?.created_at ?? 0);
+          const references = taskReferences(calls, startedAt ? startedAt - 5_000 : Infinity);
           projected = {
             ...projected,
             ...(todos.length ? { todo: todos.at(-1) } : {}),
             ...(todos.length > 1 ? { todos } : {}),
+            ...(references ? { references } : {}),
             tool_steps: calls.map((c) => {
               let summary = String(c.todo_title ?? c.target_id ?? "");
               try {
@@ -779,19 +797,25 @@ export class AgentModule {
                   summary = summary ? `${summary} · ${secretNote}` : secretNote;
                 }
               } catch { /* ignore */ }
-              let preview = "";
-              // Phone screens are available on explicit detail requests, not in the message feed.
-              if (c.result_json && c.tool_name !== "device.phone") {
-                try {
-                  const parsed = JSON.parse(String(c.result_json));
-                  const { images: _images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
-                  if (typeof rest.masked === "number" && rest.masked > 0) {
-                    summary = summary ? `${summary} · 已遮挡 ${rest.masked} 处` : `已遮挡 ${rest.masked} 处`;
+              let preview = "", screen = false;
+              if (c.result_json) {
+                let parsed: unknown, valid = true;
+                try { parsed = JSON.parse(String(c.result_json)); } catch { valid = false; }
+                const { images, ...rest } = (valid && parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
+                // Only a flag: the screen itself is fetched through /api/preview when the card shows it (§11.8).
+                screen = valid && (c.tool_name === "device.computer" || c.tool_name === "device.phone") && Array.isArray(images) && images.some(isScreenImage);
+                // Phone screens are available on explicit detail requests, not in the message feed.
+                if (c.tool_name !== "device.phone") {
+                  if (!valid) preview = String(c.result_json).slice(0, 1600);
+                  else {
+                    if (typeof rest.masked === "number" && rest.masked > 0) {
+                      summary = summary ? `${summary} · 已遮挡 ${rest.masked} 处` : `已遮挡 ${rest.masked} 处`;
+                    }
+                    preview = JSON.stringify(rest, null, 2).slice(0, 1600);
                   }
-                  preview = JSON.stringify(rest, null, 2).slice(0, 1600);
-                } catch { preview = String(c.result_json).slice(0, 1600); }
+                }
               }
-              return { id: String(c.id), tool_name: String(c.tool_name), status: String(c.status), summary, preview, created_at: Number(c.created_at) };
+              return { id: String(c.id), tool_name: String(c.tool_name), status: String(c.status), summary, preview, created_at: Number(c.created_at), ...(screen ? { screen: true } : {}) };
             }),
           };
         }

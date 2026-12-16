@@ -39,23 +39,8 @@
 .lib-toolbar-actions { flex: none; gap: 5px; white-space: nowrap; font-size: 13px; }
 .lib-toolbar-actions i { margin-inline: 5px; }
 .lib-toolbar .lib-icon { min-width: 33px; min-height: 33px; color: var(--secondary-foreground); }
-.lib-toolbar .lib-typography { font: 500 16px Georgia, serif; }
 .lib-reader .lib-exit-focus { position: absolute; top: max(14px, env(safe-area-inset-top)); right: var(--right); z-index: 1; opacity: .65; border: 1px solid var(--border); background: var(--sheet); }
 .lib-reader .lib-exit-focus:hover, .lib-reader .lib-exit-focus:focus-visible { opacity: 1; }
-.lib-options {
-  position: absolute;
-  top: calc(var(--bar) + 6px);
-  right: var(--right);
-  z-index: 3;
-  width: min(300px, calc(100% - 28px));
-  max-height: calc(100% - var(--bar) - 12px);
-  overflow: auto;
-  padding: 8px 15px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  box-shadow: 0 7px 24px var(--lib-shade);
-  background: var(--sheet);
-}
 .lib-find { gap: 3px; width: min(355px, 100%); height: 38px; margin-left: auto; padding-inline: 14px 6px; border-radius: 7px; border: 1px solid var(--border); }
 .lib-find:focus-within { border-color: var(--brand-ink); }
 .lib-find > span { margin-right: 4px; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
@@ -188,19 +173,12 @@
 }
 .lib-sources .lib-panel-heading { min-height: 54px; padding: env(safe-area-inset-top, 0px) 18px 0 24px; border-bottom: 1px solid var(--border); }
 .lib-source-list { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; overflow-wrap: anywhere; overscroll-behavior: contain; user-select: text; padding: 18px 24px max(40px, env(safe-area-inset-bottom)); }
-.lib-source-list h3 { margin: 1.8em 0 12px; font-size: 15px; font-weight: 600; }
-.lib-source-list > h3:first-child { margin-top: 12px; }
-.lib-source-list > span, .lib-source-list > p, .lib-reference details { font-size: 13px; color: var(--muted-foreground); }
-.lib-reference { padding: 13px 12px; margin-inline: -10px; border-top: 1px solid var(--border); scroll-margin: 30px; }
-.lib-reference[data-picked="true"] { background: var(--lib-annotation); border-color: transparent; border-radius: 6px; }
-.lib-reference > div { display: flex; gap: 4px 9px; align-items: center; flex-wrap: wrap; color: var(--secondary-foreground); font-size: 12px; line-height: 1.7; }
-.lib-reference b { color: var(--brand-ink); }
-.lib-reference time { margin-left: auto; font-variant-numeric: tabular-nums; }
-.lib-reference strong { display: block; font-size: 13px; font-weight: 600; margin-top: 7px; }
-.lib-reference :is(p, blockquote) { margin-top: 7px; white-space: pre-wrap; line-height: 1.8; }
-.lib-reference details { margin-top: 8px; }
-.lib-reference summary { cursor: pointer; }
-.lib-reference summary:hover { color: var(--brand-ink); }
+.lib-source-list > h3 { margin: 12px 0 2px; font-size: 15px; font-weight: 600; }
+.lib-source-list > span, .lib-source-list > p { font-size: 13px; color: var(--muted-foreground); }
+/* Sources are context cards (ui/context-cards.tsx), one group per chapter. */
+.lib-source-list > .ctx-cards { width: 100%; margin-top: 22px; }
+.lib-reference { scroll-margin: 30px; }
+.lib-reference :is(p, blockquote) { white-space: pre-wrap; }
 
 @container memory (max-width: 1000px) {
   .lib-reader[data-bar="true"] { --bar: calc(50px + env(safe-area-inset-top, 0px)); }
