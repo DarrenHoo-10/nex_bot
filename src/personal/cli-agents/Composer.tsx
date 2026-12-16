@@ -61,7 +61,7 @@ export function deliveryNote(result: unknown): string {
 import { useReview, type Note } from "./WorkbenchReview";
 
 export interface SideDraftOptions {
-  id:string; quote:string; model:string; effort:string;
+  id:string; quote:string; message?:string; model:string; effort:string;
   busy?:boolean;
   configure(model:string,effort:string):void;
 }
@@ -205,7 +205,7 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
     if(media.length>5){setError(media.some(isPickedVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片");return}
     changeExtra({...current,files:[...current.files,...files.map(file=>({id:crypto.randomUUID(),file}))]});
   }
-  const [text, setText] = useState(() => drafts.get(key)?.text ?? "");
+  const [text, setText] = useState(() => drafts.get(key)?.text ?? draft?.message ?? "");
   const floating = !!onFloatSent;
   const [sending,setSending]=useState(() => floating && floatPending.has(key));
   const [failedDraft, setFailedDraft] = useState<FloatFailure>();
@@ -267,7 +267,7 @@ export function Composer({ session, inputRef, onSend, onFloatSent, onCompact, co
   // another session: its own draft, no stale error
   useEffect(() => {
     const saved = drafts.get(key);
-    setText(saved?.text ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
+    setText(saved?.text ?? draft?.message ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
     setError("");
     setNote("");
     // eslint-disable-next-line react-hooks/exhaustive-deps

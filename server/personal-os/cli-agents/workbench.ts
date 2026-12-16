@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import {
   CLI_LIMITS,
   cliQuestionToSteer,
+  isHiddenQueueCommand,
   parseCliOpArgs,
   type CliDelivery,
   type CliDeliveryAction,
@@ -692,9 +693,10 @@ export class CliAgentWorkbench {
       const delivery = acknowledgedBody ? "unconfirmed" : receipt.delivery;
       if (outcome && delivery) outcome.delivery = delivery;
       if (outcome && receipt.waiting === true) outcome.waiting = true;
+      const hiddenCommand = isHiddenQueueCommand(message);
       this.store.run(
         "UPDATE cli_agent_outbox SET status=?,op_id=?,body=coalesce(?,body),version=version+1,updated_at=? WHERE id=?",
-        delivery === "confirmed" ? "confirmed" : "sent", opId, acknowledgedBody, now(), entryId,
+        hiddenCommand || delivery === "confirmed" ? "confirmed" : "sent", opId, acknowledgedBody, now(), entryId,
       );
       return null;
     } catch (error) {
@@ -1109,10 +1111,12 @@ export class CliAgentWorkbench {
       this.pushQueue(workbenchId);
       // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.
       // Only an event for the turn this dispatch started can release the next message.
+      // Internal `/model` and `/effort` switches never open an LLM turn.
+      const hiddenCommand = isHiddenQueueCommand(this.entryText(head));
       const turn = isManagedProtocol(session) ? outcome.turn ?? null : null;
       const ended = this.hub.lastTurn(key);
       const alreadyEnded = turn !== null && ended !== before && ended?.turn === turn;
-      if (outcome.started && !alreadyEnded) this.awaitingTurnEnd.set(workbenchId, turn);
+      if (!hiddenCommand && outcome.started && !alreadyEnded) this.awaitingTurnEnd.set(workbenchId, turn);
       else this.pump(workbenchId);
       return;
     }

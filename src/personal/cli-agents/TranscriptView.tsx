@@ -1146,8 +1146,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (queued?.status === "pending") pendingStart ??= renderedRows.length;
       else pendingStart = undefined;
       if (queued) {
-        renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions}
-          onEditingChange={open => outbox.setEditor(queued.id, open)} />);
+        renderedRows.push(<QueuedMessage key={row.id} entry={queued} engine={engine ?? ""} {...queueActions} />);
         continue;
       }
       if (row.kind === "user") seenAssistant = false;

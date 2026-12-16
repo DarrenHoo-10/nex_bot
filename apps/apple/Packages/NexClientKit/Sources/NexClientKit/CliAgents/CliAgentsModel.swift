@@ -924,7 +924,7 @@ public final class CliAgentsModel {
         let previous = queues[key]?.entries ?? []
         let waiting = Set(previous.filter { $0.status == "pending" || $0.status == "claimed" }.map(\.id))
         var anchors = queueAnchors[key] ?? [:]
-        for entry in queue.entries where !entry.isCompact {
+        for entry in queue.entries where !entry.isHiddenInQueue {
             switch entry.status {
             case "claimed", "sent", "confirmed", "uncertain":
                 guard entry.delivery != "send", entry.delivery != "steer" else { continue }

@@ -72,7 +72,7 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const tabs=[
     ...remote.filter(s=>!closed.includes(s.key) && !local.some(d=>d.target===s.key)).map(s=>({id:s.key,title:remoteTitle(s.key)})),
     ...pendingPromoted.filter(p=>!closed.includes(p.key) && !local.some(d=>d.target===p.key)).map(p=>({id:p.key,title:p.title})),
-    ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||"侧边聊天"})),
+    ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||d.message.slice(0,24)||"侧边聊天"})),
     ...files.filter(f=>f.parent===parent).map(f=>({id:f.id,title:f.title||fileTabTitle(f),file:true,page:/\.html?$/i.test(f.ref.path)})),
     ...(parent && terminals.includes(parent)?[{id:terminalId,title:"远程终端"}]:[]),
     ...(target?[{id:executionId,title:"执行详情"}]:[])
@@ -100,7 +100,7 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     const record=review?.records[source.key];
     const side=review ? record?.kind==="side" ? record.parent : undefined : sideOf(source.key);
     const owner=side ?? source.key;
-    if(!fresh && !quote && owner===parent) {
+    if(!fresh && !quote && !message && owner===parent) {
       if(selected && isChatTab(selected))return;
       const existing=tabs.filter(isChatTab).at(-1)?.id ?? remote[0]?.key;
       if(existing){setClosed(c=>c.filter(k=>k!==existing));setActive(existing);return}

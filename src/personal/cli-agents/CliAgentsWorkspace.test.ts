@@ -84,7 +84,9 @@ const text = () => container.textContent ?? "";
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
 const button = (label: string, scope: ParentNode = container) => [...scope.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === label || entry.getAttribute("aria-label") === label) ?? null;
 const transcript = () => container.querySelector<HTMLElement>("[data-testid=cli-transcript]")!;
-const queueRows = () => [...transcript().querySelectorAll<HTMLElement>(".na-queue-message")];
+const queueTray = () => container.querySelector<HTMLElement>("[data-testid=na-queue-tray]");
+const queueRows = () => [...(queueTray()?.querySelectorAll<HTMLElement>(".na-queue-message") ?? [])];
+const deliveredQueueRows = () => [...transcript().querySelectorAll<HTMLElement>(".na-queue-delivered")];
 const queueEntry = (over: Partial<CliQueueEntry> = {}): CliQueueEntry => ({
   id: "q1", seq: 1, text: "稍后", status: "pending", version: 1, createdAt: 1, updatedAt: 1, ...over,
 });
@@ -934,7 +936,7 @@ describe("session pane", () => {
     fixture.steerQueued.mockResolvedValue({ entry: queueEntry({ status: "sent" }) });
     await mount({ devices: [computer], sessions: [row] }, row.key);
     expect(queueRows()).toHaveLength(1);
-    expect(button("编辑排队消息", queueRows()[0])).not.toBeNull();
+    expect(button("更多操作", queueRows()[0])).not.toBeNull();
     const steer = button("引导", queueRows()[0]);
     expect(!!steer).toBe(canSteer);
     if (canSteer) {
@@ -943,7 +945,7 @@ describe("session pane", () => {
     }
   });
 
-  it("edits and withdraws the failed transcript entry by id/version without changing the composer draft", async () => {
+  it("edits and withdraws the failed queued entry in the tray by id/version without changing the composer draft", async () => {
     const original = queueEntry({ id: "failed", status: "failed", version: 4 });
     const claimed = queueEntry({ id: "claimed", text: "投递另一条", status: "claimed", seq: 2 });
     let snapshot = snapshotQueue({ entries: [original, claimed] });
@@ -953,17 +955,17 @@ describe("session pane", () => {
     await typeText(composerDraft, "下一条草稿");
     expect(queueRows()).toHaveLength(2);
     expect(queueRows().find(row => row.textContent?.includes(claimed.text))?.textContent).toContain("投递中");
-    await click(button("编辑排队消息", transcript()));
-    const editor = transcript().querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑排队消息"]')!;
+    await click(button("更多操作", queueTray()!));
+    await click(button("编辑消息", document.body));
+    const editor = queueTray()!.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑排队消息"]')!;
     expect(editor.value).toBe(original.text);
     await typeText(editor, "重新发送的内容");
     const updated = { ...original, text: "重新发送的内容", version: 5 };
     snapshot = { ...snapshot, entries: [updated, claimed] };
-    await click(button("保存修改", transcript()));
+    await click(button("保存修改", queueTray()!));
     expect(fixture.editQueued).toHaveBeenCalledWith(original.id, 4, updated.text);
-    await click(button("编辑排队消息", transcript()));
     snapshot = { ...snapshot, entries: [claimed] };
-    await click(button("撤销排队", transcript()));
+    await click(button("撤销排队", queueTray()!));
     expect(fixture.withdrawQueued).toHaveBeenCalledWith(original.id, 5);
     expect(queueRows()).toHaveLength(1);
     expect(queueRows()[0].textContent).toContain(claimed.text);
@@ -972,15 +974,15 @@ describe("session pane", () => {
     await typeText(composerDraft, "");
   });
 
-  it("offers resume in the transcript only while a paused queue has outstanding messages", async () => {
+  it("offers resume in the queue tray only while a paused queue has outstanding messages", async () => {
     const stoppedQueue = snapshotQueue({ paused: true, pauseReason: "stopped" });
     fixture.fetchQueue.mockResolvedValue(stoppedQueue);
     await mount({ devices: [device()], sessions: [session()] }, stoppedQueue.sessionKey);
     await act(async () => socket.open());
-    expect(transcript().textContent).toContain("队列已暂停");
-    expect(transcript().textContent).toContain("已停止");
+    expect(queueTray()?.textContent).toContain("队列已暂停");
+    expect(queueTray()?.textContent).toContain("已停止");
     expect(button("继续队列", container.querySelector("[data-testid=cli-composer]")!)).toBeNull();
-    await click(button("继续队列", transcript()));
+    await click(button("继续队列", queueTray()!));
     expect(fixture.resumeQueue).toHaveBeenCalledWith(stoppedQueue.sessionKey);
     await act(async () => socket.push({ type: "queue", queue: { ...stoppedQueue, entries: [] } }));
     expect(text()).not.toContain("队列已暂停");
@@ -1496,16 +1498,20 @@ describe("session pane", () => {
       expectImages();
       expect(fixture.sendMessage).not.toHaveBeenCalled();
       await act(async () => finish[0]());
-      expectImages();
+      if (state === "running") {
+        expect(queueRows()).toHaveLength(1);
+        expect(queueRows()[0].textContent).toContain("看这两张图");
+      } else {
+        expectImages();
+      }
       expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
       expect(fixture.sendMessage.mock.calls[0][1]).toBe(`看这两张图\n\n![one.png](${paths[0]})\n\n![two.png](${paths[1]})`);
-      if (state === "running") expect(queueRows()).toHaveLength(1);
       await act(async () => acknowledge());
-      expectImages();
+      if (state !== "running") expectImages();
     } finally { local.mockRestore(); clearLocalCache(); }
   });
 
-  it.each(["receipt first", "stream first"] as const)("reconciles a queued send to one transcript bubble (%s)", async (order) => {
+  it.each(["receipt first", "stream first"] as const)("reconciles a queued send to one tray row (%s)", async (order) => {
     const row = session({ state: "running" });
     const snapshot = snapshotQueue();
     // A tool-only turn can carry the preview on an invisible marker. Its device
@@ -1527,29 +1533,30 @@ describe("session pane", () => {
     await typeText(composer.querySelector("textarea")!, "稍后");
     await click(button("发送", composer));
     expect(fixture.sendMessage).toHaveBeenCalledWith(row.key, "稍后", expect.objectContaining({ delivery: "queue" }));
-    const expectSingleBubble = () => {
+    const expectSingleRow = () => {
       expect(queueRows()).toHaveLength(1);
-      expect(transcript().textContent).toMatch(/正在处理[\s\S]*稍后[\s\S]*排队中/);
-      expect(transcript().textContent?.split("稍后").length).toBe(2);
+      expect(queueRows()[0].textContent).toContain("稍后");
+      expect(transcript().textContent).toContain("正在处理");
+      expect(transcript().textContent).not.toContain("稍后");
       expect(composer.querySelector(".na-queue-message")).toBeNull();
       return queueRows()[0];
     };
-    expect(expectSingleBubble().querySelector("button")).toBeNull();
+    expect(expectSingleRow().querySelector("button")).toBeNull();
     if (order === "stream first") {
       const clientMessageId = fixture.sendMessage.mock.calls[0][2].clientMessageId;
       expect(clientMessageId).toEqual(expect.any(String));
       snapshot.entries[0] = queueEntry({ clientMessageId });
       await act(async () => { socket.open(); socket.push({ type: "queue", queue: snapshot }); });
-      expect(button("编辑排队消息", expectSingleBubble())).not.toBeNull();
+      expect(button("更多操作", expectSingleRow())).not.toBeNull();
     }
     await act(async () => acknowledge());
-    if (order === "receipt first") expect(expectSingleBubble().querySelector("button")).toBeNull();
-    else expect(button("编辑排队消息", expectSingleBubble())).not.toBeNull();
+    if (order === "receipt first") expect(expectSingleRow().querySelector("button")).toBeNull();
+    else expect(button("更多操作", expectSingleRow())).not.toBeNull();
     await act(async () => resolveQueue(snapshot));
-    const bubble = expectSingleBubble();
+    const item = expectSingleRow();
     expect(transcript().querySelector("[data-testid=cli-user-echo]")).toBeNull();
-    expect(button("编辑排队消息", bubble)).not.toBeNull();
-    await click(button("引导", bubble));
+    expect(button("更多操作", item)).not.toBeNull();
+    await click(button("引导", item));
     expect(fixture.steerQueued).toHaveBeenCalledWith("q1", 1, { questionId: undefined });
   });
 
@@ -1563,19 +1570,22 @@ describe("session pane", () => {
     await mount({ devices: [device()], sessions: [session({ state: "running" })] }, snapshot.sessionKey);
     await act(async () => { socket.open(); socket.push({ type: "items", key: snapshot.sessionKey, items: [last] }); });
     const orderedText = () => transcript().textContent ?? "";
-    expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
-    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [{ ...entry, status: "confirmed", version: 2 }] } }));
-    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [] } }));
     expect(queueRows()).toHaveLength(1);
     expect(queueRows()[0].textContent).toContain(entry.text);
-    expect(queueRows()[0].querySelector("button")).toBeNull();
-    await act(async () => socket.push({ type: "items", key: snapshot.sessionKey, items: [first, userItem("u1", 3, entry.text), last], reset: true }));
+    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [{ ...entry, status: "confirmed", version: 2 }] } }));
+    await act(async () => socket.push({ type: "queue", queue: { ...snapshot, entries: [] } }));
     expect(queueRows()).toHaveLength(0);
+    expect(deliveredQueueRows()).toHaveLength(1);
+    expect(deliveredQueueRows()[0].textContent).toContain(entry.text);
+    expect(deliveredQueueRows()[0].querySelector("button")).toBeNull();
+    expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
+    await act(async () => socket.push({ type: "items", key: snapshot.sessionKey, items: [first, userItem("u1", 3, entry.text), last], reset: true }));
+    expect(deliveredQueueRows()).toHaveLength(0);
     expect(transcript().querySelectorAll("[data-testid=cli-user]")).toHaveLength(1);
     expect(orderedText()).toMatch(/开始处理[\s\S]*稍后[\s\S]*处理完成/);
   });
 
-  it("keeps pending Codex prompts below the same stream through updates, a preview and withdrawal", async () => {
+  it("keeps pending Codex prompts in the docked tray through stream updates, a preview and withdrawal", async () => {
     const row = session({ engine: "codex", state: "running" });
     const key = row.key, turnId = "t";
     const page = { view: "conversation", epoch: 1, more: false };
@@ -1593,8 +1603,9 @@ describe("session pane", () => {
     expect(indicator).not.toBeNull();
     const expectOrder = (...progress: string[]) => {
       const rows = [...transcript().querySelectorAll(".cli-msg")].map(node => node.textContent);
-      const expected = ["检查账号", ...progress, first.text, second.text];
+      const expected = ["检查账号", ...progress];
       expect(rows).toEqual(expected.map(text => expect.stringContaining(text)));
+      expect(queueRows().map(node => node.textContent)).toEqual([first.text, second.text].map(text => expect.stringContaining(text)));
       expect(transcript().querySelector(".na-working-dots")).toBe(indicator);
       expect(transcript().querySelectorAll(".na-byline")).toHaveLength(1);
     };
@@ -1607,14 +1618,14 @@ describe("session pane", () => {
     expect(transcript().querySelector(".na-working-preview")?.textContent).toBe(preview);
     expectOrder(preview);
     await act(async () => socket.push({ type: "queue", queue: { ...queue, entries: [second] } }));
-    expect(transcript().textContent).not.toContain(first.text);
-    expect(transcript().textContent).toMatch(/正在查看账号列表[\s\S]*再看其他设备/);
+    expect(queueRows()).toHaveLength(1);
+    expect(queueRows()[0].textContent).toContain(second.text);
     await act(async () => socket.push({ type: "queue", queue: { ...queue, entries: [] } }));
     expect(queueRows()).toHaveLength(0);
     expect(transcript().querySelector(".na-working-dots")).toBe(indicator);
   });
 
-  it("renders annotations in the queue and keeps the guide between the streamed and resumed replies", async () => {
+  it("summarizes annotations in the docked queue and keeps the guide between the streamed and resumed replies", async () => {
     const row = session({ state: "running" });
     const turnId = "t", key = row.key;
     const text = "引用「原文片段」\n注释：请核对";
@@ -1629,14 +1640,14 @@ describe("session pane", () => {
     await mount({ devices: [device()], sessions: [row] }, key);
     await act(async () => socket.open());
     const pill = () => transcript().querySelector(".na-sent-notes-pill");
-    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释[\s\S]*排队中/);
+    expect(queueRows()).toHaveLength(2);
+    expect(queueRows()[0].textContent).toContain("1 条注释");
     expect(queueRows()[0].textContent).not.toContain("引用「");
-    await click(pill());
-    expect(queueRows()[0].querySelector(".na-note-comment")?.textContent).toBe("请核对");
     await click(button("引导", queueRows()[0]));
-    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释[\s\S]*稍后再查/);
+    expect(transcript().textContent).toMatch(/检查版本[\s\S]*正在核对[\s\S]*1 条注释/);
     expect(transcript().querySelector(".na-working-preview")).toBeNull();
     expect(queueRows()).toHaveLength(1);
+    expect(queueRows()[0].textContent).toContain("稍后再查");
     await act(async () => socket.push({ type: "queue", queue: snapshotQueue({ entries: [] }) }));
     await act(async () => socket.push({ type: "items", key, ...page, reset: true, items: [
       { ...first, turnInfo: { ...info, revision: "2", preview: undefined, provisionalId: "b" } },

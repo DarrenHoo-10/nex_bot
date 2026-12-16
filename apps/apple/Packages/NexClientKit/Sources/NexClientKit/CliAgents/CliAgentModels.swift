@@ -824,6 +824,12 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public let status: String
     public var command: String? = nil
     public var isCompact: Bool { command == "compact" }
+    /// Internal setup slash commands (`/model`, `/effort`) queued alongside a message without creating a visible user turn.
+    public var isHiddenCommand: Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(of: #"^/(?:model|effort)[ \t]+\S[^\r\n]*$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    public var isHiddenInQueue: Bool { isCompact || isHiddenCommand }
     public var createdAt: Int? = nil
     public var seq: Int? = nil
     public var clientMessageId: String? = nil

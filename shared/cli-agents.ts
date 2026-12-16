@@ -2901,6 +2901,13 @@ export function isCliCommandRecord(text: string): boolean {
   return CLI_COMMAND_RECORD.test(text) || /^\/compact(?:[ \t][^\r\n]*)?$/i.test(text.trim());
 }
 
+/** Internal slash commands sent alongside a message (`/model`, `/effort`) that
+ * update CLI settings without producing a visible user turn in the transcript. */
+const HIDDEN_QUEUE_COMMAND = /^\/(?:model|effort)[ \t]+\S[^\r\n]*$/i;
+export function isHiddenQueueCommand(text: string): boolean {
+  return HIDDEN_QUEUE_COMMAND.test(text.trim());
+}
+
 export const CLI_COMPACT_TEXT = "上下文已压缩";
 export function isCliCompactNotice(text: string): boolean {
   return text === CLI_COMPACT_TEXT || text.startsWith(`${CLI_COMPACT_TEXT} · `);

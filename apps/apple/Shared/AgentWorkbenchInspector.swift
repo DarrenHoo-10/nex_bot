@@ -34,6 +34,7 @@ struct AgentWorkbenchInspector: View {
     @Binding var tab: AgentWorkbenchTab
     @Binding var noteDraft: AgentNoteDraft?
     @Binding var notes: [CliNote]
+    @Binding var sideChatPrefill: String?
     var onNoteSaved: () -> Void = {}
     var executionTarget: CliAgentsModel.ExecutionTarget? = nil
     var onOpenTerminal: (() -> Void)? = nil
@@ -78,7 +79,7 @@ struct AgentWorkbenchInspector: View {
                 case .notes:
                     AgentNotesPane(model: model, session: session, draft: $noteDraft, notes: $notes, onSaved: onNoteSaved)
                 case .sideChats:
-                    AgentSideChatsPane(model: model, session: session)
+                    AgentSideChatsPane(model: model, session: session, prefill: $sideChatPrefill)
                 case .execution:
                     if let executionTarget {
                         AgentExecutionDetails(model: model, session: session, target: executionTarget)
@@ -695,6 +696,7 @@ private struct AgentNotesPane: View {
 private struct AgentSideChatsPane: View {
     let model: CliAgentsModel
     let session: CliSession
+    @Binding var prefill: String?
 
     @State private var selectedSideKey: CliSessionKey?
     @State private var awaitingNewSideKey: CliSessionKey?
@@ -780,6 +782,10 @@ private struct AgentSideChatsPane: View {
         }
         .onAppear {
             if selectedSideKey == nil { selectedSideKey = sides.first?.key }
+            consumePrefill()
+        }
+        .onChange(of: prefill) { _, _ in
+            consumePrefill()
         }
         .onChange(of: session.key) { _, _ in
             selectedSideKey = sides.first?.key
@@ -802,16 +808,24 @@ private struct AgentSideChatsPane: View {
         }
     }
 
-    private func createSide() async {
+    private func consumePrefill() {
+        guard let text = prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
+        prefill = nil
+        Task { await createSide(prefill: text) }
+    }
+
+    private func createSide(prefill initialText: String? = nil) async {
         creating = true; error = ""
         let reqId = pendingCreateRequestId ?? UUID().uuidString
         pendingCreateRequestId = reqId
         defer { creating = false }
         do {
-            let key = try await model.forkWorkbenchSession(session, title: "侧聊", kind: .side, requestId: reqId)
+            let title = initialText.map { String($0.prefix(24)) } ?? "侧聊"
+            let key = try await model.forkWorkbenchSession(session, title: title, kind: .side, requestId: reqId)
             pendingCreateRequestId = nil
             awaitingNewSideKey = key
             selectedSideKey = key
+            if let initialText { drafts[key] = initialText }
         } catch {
             if let status = CoreError.wrap(error).status, (400..<500).contains(status) {
                 pendingCreateRequestId = nil
