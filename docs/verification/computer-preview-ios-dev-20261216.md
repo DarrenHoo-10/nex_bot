@@ -1,7 +1,7 @@
-# iPhone 实时查看 bot 操作 Mac：开发隔离验证记录（2026-12-16）
+# 手机与网页实时查看 bot 操作 Mac：开发隔离验证记录（2026-12-16）
 
 - 分支：`feat/mac-native-computer`（基于 `f417e3c3a` 的 NexComputer 驱动）
-- 范围：Mac 设备端取帧推流、Core 只读观看通道、iOS 入口条与全屏查看器、停止链路。Web 端未做。
+- 范围：Mac 设备端取帧推流、Core 只读观看通道、iOS 与网页的入口条和全屏查看器、点击位置标记、停止链路；NexComputer 后台点击文本框的焦点修复。
 - 环境：Core 测试在 231 开发机；Swift、iOS 构建与端到端在 Mac mini（macOS 27.0、Xcode 27.2、iOS 27.2 模拟器）。
 
 ## 链路
@@ -36,8 +36,30 @@
 | 原生取消 | 直接对已安装守护进程发起 25 秒 `wait_for`，3 秒后发 `cancel`：立即返回 `user_aborted` |
 | 系统弹窗遮挡 | 通知授权弹窗在上时查看器仍保持连接（只在退到后台时断开） |
 
+## 第二轮：点击标记、网页查看器、后台焦点修复
+
+- 点击标记：NexComputer 的 click / double_click / right_click / scroll / drag / move_cursor 结果带 `structured.pointer`（目标窗口内 0~1 坐标）；Core 只在实时 `done` 步骤上转发 `pointer`，回放不带；iOS 与网页在画面对应位置画 1.2 秒的蓝点加波纹，减弱动态效果时只画圆点。
+- 网页：聊天输入区上方的入口条与全屏查看器（`src/personal/computer-preview/`），桌面三段布局，手机竖屏/横屏与 iOS 一致。Android WebView 暂不显示入口。
+- 焦点：后台像素点击命中文本框时，先用 AX 把焦点移过去，再投递点击放置光标。
+- NexBot.app 启动本机执行器时透传 `NEXBOT_COMPUTER_PROVIDER`、`NEX_COMPUTER_APP`。
+
+| 检查 | 结果 |
+|---|---|
+| 231：`pnpm typecheck`、`pnpm lint`、`pnpm i18n:check`（整合后的代码） | 通过 |
+| 231：`vitest run server/personal-os shared src/personal` 全量 | 3318 通过、8 跳过、2 失败。`launch.test.ts` 同上为环境原因；`secrets-p1.test.ts` P1-8 单独重跑在本分支与改动前检出上均通过，属全量负载下偶发 |
+| 231：预览相关（`shared/computer-preview`、`computer-preview`、`devices-preview`、`src/personal/computer-preview`） | 通过（含 pointer 校验、实时步骤带 pointer、回放不带、失败步骤不带） |
+| Mac mini：NexComputer `swift test` | XCTest 59、Swift Testing 27 全部通过（含 pointer 坐标换算） |
+| Mac mini：NexClientKit `ComputerPreviewTests` | 15/15 通过（含 pointer 解码与标记生命周期） |
+| Mac mini：NexBotMac Debug 构建（执行器环境变量白名单） | 通过 |
+| Mac mini：NexBotiOS 模拟器构建、RenderiOS `ComputerPreviewRenderingTests` | 通过；pointer 竖屏/横屏截图标记落在目标按钮中心 |
+| 网页离线设计夹具 `scripts/preview-computer-design.mjs` | 桌面 1440×900、手机竖屏 390×844、横屏 844×390 各状态截图逐张核对，无遮挡与溢出 |
+
+| 端到端（夹具 Core 的网页端 + 已安装新版 NexComputer，Mac 锁屏） | 结果 |
+|---|---|
+| 桌面 1440×900 | 任务执行中聊天区出现「正在操作 {设备名}」入口；查看器显示「Mac 已锁屏」与实时步骤；点停止后收到 `ended/cancelled`，显示「已停止」，Core 观看者与推流归零；关闭后入口消失 |
+| 手机宽度 390×844 | 入口、查看器、停止同上 |
+
 ## 未覆盖
 
 - 真机 iPhone、真实 NexBot.app 内嵌 NexComputer 的权限继承。
-- 后台像素点击文本区域后不切换焦点：端到端中点击备注区再输入，文字落在原先聚焦的名字框。属于 NexComputer 后台输入行为，与预览无关。
-- Web 查看器、点击位置标记。
+- 解锁状态下的焦点修复端到端（`scripts/e2e.py` 新增用例）与实时画面上的点击标记：Mac mini 锁屏期间无法执行。
