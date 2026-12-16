@@ -13,8 +13,9 @@ import {
   Eye,
   Loader,
   PanelRight,
+  X,
 } from "lucide-react";
-import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
+import type { CliSessionKey, CliSessionView, ServerMessage } from "../../../shared/cli-agents";
 import type {
   CliBoard,
   CliBoardDispatch,
@@ -22,7 +23,8 @@ import type {
   CliBoardTask,
   CliBoardTaskStatus,
 } from "../../../shared/cli-board";
-import { cliErrorText, fetchBoard } from "./api";
+import { ConfirmDialog } from "../ui/Dialog";
+import { cancelDispatch, cliErrorText, fetchBoard } from "./api";
 import {
   BOARD_DISPATCH_STATUS_LABEL,
   BOARD_RUN_STATUS_LABEL,
@@ -31,6 +33,7 @@ import {
   formatRelativeTime,
   formatWaitingDependencies,
   isBoardRunOpen,
+  isDispatchOpen,
   splitBoard,
 } from "./board";
 import { sessionTitle } from "./session-model";
@@ -38,7 +41,30 @@ import type { CliStream } from "./stream";
 import "./task-board.css";
 
 const STREAM_DEBOUNCE_MS = 500;
+const STREAM_THROTTLE_MS = 1_500;
 const REFRESH_INTERVAL_MS = 15_000;
+
+function boardDispatchSignature(board: CliBoard): string {
+  const parts: string[] = [];
+  for (const d of board.dispatches) {
+    if (!isDispatchOpen(d.status)) continue;
+    parts.push(`${d.sessionKey}:${d.id}:${d.status}:${d.reworkCount}:${d.question ?? ""}`);
+  }
+  parts.sort();
+  return parts.join("|");
+}
+
+function attentionDispatchSignature(message: ServerMessage): string | null {
+  if (message.type !== "attention") return null;
+  const parts: string[] = [];
+  for (const view of message.sessions) {
+    if (!view.dispatch) continue;
+    const d = view.dispatch;
+    parts.push(`${view.key}:${d.id}:${d.status}:${d.reworkCount}:${d.question ?? ""}`);
+  }
+  parts.sort();
+  return parts.join("|");
+}
 
 export interface TaskBoardProps {
   stream: CliStream;
@@ -134,6 +160,7 @@ function DispatchRow({
   onSelect,
   onPeek,
   onPin,
+  onCancel,
 }: {
   dispatch: CliBoardDispatch;
   sessionName: string;
@@ -144,6 +171,7 @@ function DispatchRow({
   onSelect(key: CliSessionKey): void;
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
   onPin?(key: CliSessionKey): void;
+  onCancel?(dispatch: CliBoardDispatch): void;
 }) {
   const statusLabel = BOARD_DISPATCH_STATUS_LABEL[dispatch.status];
   const hasCriteria = dispatch.doneWhen.length > 0;
@@ -191,6 +219,17 @@ function DispatchRow({
         </button>
         <div className="tb-row-actions">
           <SessionActionButtons sessionKey={dispatch.sessionKey} onPeek={onPeek} onPin={onPin} />
+          {onCancel && isDispatchOpen(dispatch.status) ? (
+            <button
+              type="button"
+              className="tb-action-btn"
+              aria-label="取消派活"
+              title="取消派活"
+              onClick={() => onCancel(dispatch)}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          ) : null}
           {hasCriteria ? (
             <button
               type="button"
@@ -356,8 +395,10 @@ export function TaskBoard({
   const [error, setError] = useState("");
   const [tab, setTab] = useState<BoardTab>("active");
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [cancelling, setCancelling] = useState<CliBoardDispatch | null>(null);
   const inFlight = useRef<AbortController | null>(null);
   const lastLoadAt = useRef(0);
+  const lastAttentionSig = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     inFlight.current?.abort();
@@ -367,6 +408,7 @@ export function TaskBoard({
     try {
       const next = await fetchBoard(controller.signal);
       if (controller.signal.aborted) return;
+      lastAttentionSig.current = boardDispatchSignature(next);
       setBoard(next);
       setError("");
     } catch (cause) {
@@ -407,15 +449,28 @@ export function TaskBoard({
       startPoll();
     };
 
-    const off = stream.on((event) => {
-      if (event.type !== "message") return;
-      const msgType: string = event.message.type;
-      if (msgType !== "attention" && msgType !== "cli.team" && msgType !== "team") return;
+    const scheduleLoad = () => {
       if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      const sinceLast = Date.now() - lastLoadAt.current;
+      const waitMs = Math.max(STREAM_DEBOUNCE_MS, STREAM_THROTTLE_MS - sinceLast);
       debounceTimer = setTimeout(() => {
         debounceTimer = undefined;
         void load();
-      }, STREAM_DEBOUNCE_MS);
+      }, waitMs);
+    };
+
+    const off = stream.on((event) => {
+      if (event.type !== "message") return;
+      const msgType: string = event.message.type;
+      if (msgType === "attention") {
+        const sig = attentionDispatchSignature(event.message);
+        if (sig === lastAttentionSig.current) return;
+        lastAttentionSig.current = sig;
+        scheduleLoad();
+        return;
+      }
+      if (msgType !== "cli.team" && msgType !== "team") return;
+      scheduleLoad();
     });
 
     void load();
@@ -482,7 +537,6 @@ export function TaskBoard({
         ) : null}
         <div className="tb-title">
           <h2>任务</h2>
-          {board ? <small>{split.activeCount} 项进行中</small> : null}
         </div>
         <div className="tb-tools">
           <div className="tb-seg" role="tablist" aria-label="任务状态">
@@ -551,6 +605,7 @@ export function TaskBoard({
                         onSelect={onSelect}
                         onPeek={onPeek}
                         onPin={onPin}
+                        onCancel={isDispatchOpen(dispatch.status) ? setCancelling : undefined}
                       />
                     );
                   })}
@@ -586,6 +641,24 @@ export function TaskBoard({
           </div>
         )}
       </div>
+      {cancelling ? (
+        <ConfirmDialog
+          open
+          title="取消派活"
+          description={`取消派活「${cancelling.title}」？`}
+          onClose={() => setCancelling(null)}
+          onConfirm={async () => {
+            const target = cancelling;
+            setCancelling(null);
+            try {
+              await cancelDispatch({ id: target.id });
+              await load();
+            } catch (cause) {
+              setError(cliErrorText(cause, "取消派活失败"));
+            }
+          }}
+        />
+      ) : null}
     </section>
   );
 }

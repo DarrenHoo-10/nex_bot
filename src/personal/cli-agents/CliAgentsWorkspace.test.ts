@@ -231,7 +231,7 @@ describe("Agent attention snapshots", () => {
       expect(avatar?.querySelector<HTMLElement>(".agent-glyph")?.style.width).toBe("16px");
       for (const [title, tone, label] of [
         ["故障", "failed", "出错"], ["待处理", "waiting", "等你处理"], ["决策", "waiting", "待你决定"],
-        ["执行", "bot", "派活中"], ["返修", "bot", "返工 1/2"], ["验收", "muted", "Bot 验收中"],
+        ["执行", "bot", "派活中"], ["返修", "bot", "返工 1/2"], ["验收", "muted", "待验收"],
       ]) expect(item(title).querySelector(`.cli-waiting-tag[data-tone="${tone}"]`)?.textContent).toBe(label);
       expect(item("运行").querySelector(".cli-waiting-tag")).toBeNull();
       expect(item("完成").querySelector(".cli-waiting-tag")).toBeNull();
@@ -324,6 +324,52 @@ describe("Agent attention snapshots", () => {
     expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }, { key: s.key, active: false }]);
   });
 
+  it("stops renewing forgotten drafts after 30s idle and immediately when hidden (#6)", async () => {
+    const s = row("静置草稿", 21);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push();
+    vi.useFakeTimers();
+    try {
+      const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+      await typeText(box, "写了一半");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+
+      // After 10s (still within 30s active window): renews once.
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }, { key: s.key, active: true }]);
+
+      // After 30s total with no further edits: sends active:false and stops renewing forever.
+      await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+      const afterExpiry = bodies("cli-agents/draft");
+      expect(afterExpiry.at(-1)).toEqual({ key: s.key, active: false });
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(bodies("cli-agents/draft")).toHaveLength(afterExpiry.length);
+
+      // Typing again resumes reporting, and hiding the page stops it immediately.
+      await typeText(box, "写了一半，继续");
+      expect(bodies("cli-agents/draft").at(-1)).toEqual({ key: s.key, active: true });
+      const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(bodies("cli-agents/draft").at(-1)).toEqual({ key: s.key, active: false });
+      vis.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps default avatar color stable by creation order when main Bot changes (#19)", async () => {
+    const { defaultAppearance, firstCreatedBotId } = await import("../../../shared/personal-appearance");
+    const first = { id: "bot-first", created_at: 1000, is_main: 0 };
+    const second = { id: "bot-second", created_at: 2000, is_main: 1 };
+    // Even though second is pinned first in the list as main Bot, firstCreatedBotId still picks bot-first.
+    const sorted = [second, first];
+    const anchor = firstCreatedBotId(sorted);
+    expect(anchor).toBe("bot-first");
+    expect(defaultAppearance(first.id, anchor)).toEqual({ kind: "plush", id: "blue" });
+    expect(defaultAppearance(second.id, anchor)).toEqual(defaultAppearance(second.id, first.id));
+  });
+
   it("opens the responsible Bot, reveals criteria and confirms reassignment before posting", async () => {
     const s = row("决定"), onOpenBot = vi.fn();
     await mount({ devices: [device()], sessions: [s] }, s.key, { bots, onOpenBot });
@@ -345,10 +391,24 @@ describe("Agent attention snapshots", () => {
     await click(button("改由…负责", bar));
     expect([...bar.querySelectorAll(".na-owner-choice")].map(item => item.textContent)).toEqual(["主理人", "小林"]);
     await click(button("主理人", bar));
+    expect(container.querySelector("dialog")?.textContent).toContain("更换负责 Bot");
     expect(container.querySelector("dialog")?.textContent).toContain("当前派活会被取消，改由 主理人 负责？");
     expect(bodies("bots/sessions/link")).toEqual([]);
     await click(button("确认", container.querySelector("dialog")!));
     expect(bodies("bots/sessions/link")).toEqual([{ botId: "main", key: s.key }]);
+    // Unlinking while an open dispatch exists requires confirmation (#16) and cancel dispatch also confirms (#2).
+    await push(view(s, "dispatched", { owner: { ...owner, botId: "main", name: "主理人" }, dispatch }));
+    await click(container.querySelector(".na-owner-more"));
+    await click(button("取消关联"));
+    expect(container.querySelector("dialog")?.textContent).toContain("当前派活会被取消，确认取消关联？");
+    expect(bodies("bots/sessions/unlink")).toEqual([]);
+    await click(button("取消", container.querySelector("dialog")!));
+    await click(container.querySelector(".na-owner-more"));
+    await click(button("取消派活"));
+    expect(container.querySelector("dialog")?.textContent).toContain("取消派活「核对导航」？");
+    await click(button("确认", container.querySelector("dialog")!));
+    expect(bodies("bots/dispatches/cancel")).toEqual([{ key: s.key }]);
+    // Without an open dispatch, unlinking proceeds directly.
     await push(view(s, "idle", { owner: { ...owner, botId: "main", name: "主理人" } }));
     await click(container.querySelector(".na-owner-more"));
     await click(button("取消关联"));

@@ -22,39 +22,86 @@ import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
 
-const drafts = new Map<string, { text: string }>();
+const drafts = new Map<string, { text: string; editedAt: number }>();
 
 const DRAFT_RENEW_MS = 10_000;
+/** Only keep reporting draft presence while the user edited within this window and the page is visible. */
+export const DRAFT_ACTIVE_EDIT_MS = 30_000;
 // Switching away and back remounts the composer. Keep the throttle per
 // workspace stream and session, including across short empty drafts.
 const nextDraftReport = new WeakMap<CliStream, Map<CliSessionKey, number>>();
-function useDraftPresence(stream: CliStream | undefined, key: CliSessionKey, nonempty: boolean) {
+function useDraftPresence(stream: CliStream | undefined, key: CliSessionKey, nonempty: boolean, editedAt: number) {
+  const editedAtRef = useRef(editedAt);
+  editedAtRef.current = editedAt;
+  const kickRef = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
-    if (!stream?.isOpen || !nonempty || !isCliKey(key) || isLaunchKey(key)) return;
+    if (!stream?.isOpen || !nonempty || !isCliKey(key) || isLaunchKey(key)) {
+      kickRef.current = null;
+      return;
+    }
     const next = nextDraftReport.get(stream) ?? new Map<CliSessionKey, number>();
     nextDraftReport.set(stream, next);
     const now = Date.now();
     for (const [id, at] of next) if (at <= now) next.delete(id);
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let reported = false;
+    const clear = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const isVisible = () => typeof document === "undefined" || document.visibilityState === "visible";
+    const stopReporting = () => {
+      clear();
+      if (reported && stream.isOpen) {
+        reported = false;
+        void reportDraft(key, false).catch(() => undefined);
+      }
+    };
     const renew = () => {
-      if (!stream.isOpen) return;
+      clear();
+      if (!stream.isOpen || !isVisible()) {
+        stopReporting();
+        return;
+      }
+      const remaining = editedAtRef.current + DRAFT_ACTIVE_EDIT_MS - Date.now();
+      if (remaining <= 0) {
+        stopReporting();
+        return;
+      }
       const delay = (next.get(key) ?? 0) - Date.now();
       if (delay > 0) {
-        timer = setTimeout(renew, delay);
+        timer = setTimeout(renew, Math.min(delay, remaining));
         return;
       }
       reported = true;
       next.set(key, Date.now() + DRAFT_RENEW_MS);
       void reportDraft(key, true).catch(() => undefined);
-      timer = setTimeout(renew, DRAFT_RENEW_MS);
+      timer = setTimeout(renew, Math.min(DRAFT_RENEW_MS, remaining));
     };
+    const onVisibility = () => {
+      if (isVisible()) renew();
+      else stopReporting();
+    };
+    kickRef.current = () => {
+      if (timer === undefined) renew();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     renew();
     return () => {
-      clearTimeout(timer);
-      if (reported && stream.isOpen) void reportDraft(key, false).catch(() => undefined);
+      kickRef.current = null;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+      stopReporting();
     };
   }, [stream, key, nonempty]);
+  useLayoutEffect(() => {
+    if (editedAt > 0) kickRef.current?.();
+  }, [editedAt]);
 }
 
 // A send can finish while the popup is collapsed or looking at a different chat.
@@ -241,7 +288,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const [text, setText] = useState(() => drafts.get(key)?.text ?? "");
   // On a key promotion the textarea state may still belong to the old key
   // until its restore effect runs. Consult the same per-key draft as restore.
-  useDraftPresence(draftStream, session.key, !!drafts.get(key)?.text);
+  const currentDraft = drafts.get(key);
+  useDraftPresence(draftStream, session.key, !!currentDraft?.text, currentDraft?.editedAt ?? 0);
   const floating = !!onFloatSent;
   const [sending,setSending]=useState(() => floating && floatPending.has(key));
   const [failedDraft, setFailedDraft] = useState<FloatFailure>();
@@ -319,7 +367,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       files: [...failure.extra.files, ...current.files],
       restored: [...failure.extra.restored, ...current.restored],
     };
-    if (words) drafts.set(key, { text: words });
+    if (words) drafts.set(key, { text: words, editedAt: Date.now() });
     saveExtras(key, restored);
     setExtra(restored); setText(words); setSkill(failure.skill); setError(failure.message);
   }
@@ -341,7 +389,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const change = (value: string) => {
     editVersion.current++;
     setText(value);
-    if (value) drafts.set(key, { text: value });
+    if (value) drafts.set(key, { text: value, editedAt: Date.now() });
     else drafts.delete(key);
     if (error) setError("");
     if (note) setNote("");
@@ -409,7 +457,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         return value;
       });
     } catch (cause) {
-      if (forkedKey && kept.text) drafts.set(forkedKey, { text: kept.text });
+      if (forkedKey && kept.text) drafts.set(forkedKey, { text: kept.text, editedAt: Date.now() });
       if (mounted.current) setError(cliErrorText(cause));
     } finally {
       submitting.current = false;
@@ -498,7 +546,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       // the message goes back in the box, unless something new was typed meanwhile
       const currentExtras = getExtras(key);
       if (!drafts.get(key) && !currentExtras.files.length && !currentExtras.restored.length) {
-        if (kept.text) drafts.set(key, { text: kept.text });
+        if (kept.text) drafts.set(key, { text: kept.text, editedAt: Date.now() });
         saveExtras(key,{files:kept.files,restored:kept.restored,goal:kept.goal});
         if (kept.notes.length) onNotes?.(kept.notes);
         if (mounted.current) { setText(kept.text); setExtra(getExtras(key)); setSkill(kept.skill); }

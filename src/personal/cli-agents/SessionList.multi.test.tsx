@@ -38,14 +38,15 @@ const row = (nativeId: string, title: string, extra: Parameters<typeof session>[
 
 async function mount(
   sessions: ReturnType<typeof session>[],
-  options: Partial<Pick<SessionListProps, "attention" | "selectedKey" | "onPeek" | "onPin" | "canSpacePeek">> = {},
+  options: Partial<Pick<SessionListProps, "attention" | "selectedKey" | "onSelect" | "onVisibleOrder" | "onPeek" | "onPin" | "canSpacePeek">> = {},
 ) {
   await act(async () => {
     root.render(createElement(SessionList, {
       groups: groupSessions([device()], sessions, true),
       selectedKey: options.selectedKey ?? null,
       attention: options.attention,
-      onSelect,
+      onSelect: options.onSelect ?? onSelect,
+      onVisibleOrder: options.onVisibleOrder,
       onPeek: options.onPeek,
       onPin: options.onPin,
       canSpacePeek: options.canSpacePeek,
@@ -142,11 +143,67 @@ describe("attention status filters", () => {
     expect(activeTitles()).toEqual(["构建报错"]);
     expect(container.querySelector(".cli-device")).toBeNull();
 
+    // Escape outside the list (e.g. in an external composer textarea) must NOT clear the active filter (#18).
+    const outsideInput = document.createElement("textarea");
+    document.body.appendChild(outsideInput);
+    outsideInput.focus();
     await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      outsideInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(activeTitles()).toEqual(["构建报错"]);
+    outsideInput.remove();
+
+    // Escape inside the list clears the filter and restores project tree.
+    const listNav = container.querySelector<HTMLElement>(".cli-list")!;
+    errBtn.focus();
+    await act(async () => {
+      listNav.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     expect(activeTitles()).toHaveLength(7);
     expect(container.querySelector(".cli-device")).not.toBeNull();
+  });
+
+  it("keeps the selected done/error session anchored in place even after its phase flips to idle, both unfiltered and filtered (#15)", async () => {
+    const a = row("a", "结果甲");
+    const b = row("b", "结果乙");
+    const c = row("c", "报错丙");
+    let currentKey: CliSessionKey | null = null;
+    let lastVisibleOrder: CliSessionKey[] = [];
+
+    const renderWith = (attention: AttentionSnapshot, selectedKey: CliSessionKey | null) => {
+      currentKey = selectedKey;
+      return mount([a, b, c], {
+        attention,
+        selectedKey,
+        onSelect: (k) => { currentKey = k; },
+        onVisibleOrder: (keys) => { lastVisibleOrder = keys; },
+      });
+    };
+
+    const initial = snapshotOf(view(c, "error", { since: 100 }), view(a, "done", { since: 200 }), view(b, "done", { since: 150 }));
+    await renderWith(initial, null);
+    expect(activeTitles()).toEqual(["报错丙", "结果甲", "结果乙"]);
+
+    // Select "结果甲" (index 1); then simulate useSeen flipping it to idle.
+    await renderWith(initial, a.key);
+    const afterSeenA = snapshotOf(view(c, "error", { since: 100 }), view(b, "done", { since: 150 }));
+    await renderWith(afterSeenA, a.key);
+    // "结果甲" stays anchored at index 1 in 「需要关注」, so ⌥⌘↓ / Ctrl+Alt+↓ continues to "结果乙".
+    expect(activeTitles()).toEqual(["报错丙", "结果甲", "结果乙"]);
+    expect(lastVisibleOrder.slice(0, 3)).toEqual([c.key, a.key, b.key]);
+
+    // Switching selection to "结果乙" releases "结果甲" from 「需要关注」.
+    await renderWith(afterSeenA, b.key);
+    expect(activeTitles()).toEqual(["报错丙", "结果乙"]);
+
+    // Filter by "新结果" while "结果乙" is selected; even when "结果乙" becomes idle, it stays anchored until deselected.
+    const doneBtn = filterButtons().find((btn) => btn.dataset.filter === "done")!;
+    await click(doneBtn);
+    expect(activeTitles()).toEqual(["结果乙"]);
+    const allSeen = snapshotOf(view(c, "error", { since: 100 }));
+    await renderWith(allSeen, b.key);
+    expect(activeTitles()).toEqual(["结果乙"]);
+    expect(currentKey).toBe(b.key);
   });
 
   it("hides zero-count pills, hides the whole row when all 5 counts are zero, and hides filters when section is folded", async () => {

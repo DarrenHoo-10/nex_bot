@@ -1,7 +1,7 @@
-import { defaultAppearance, parseAppearance, type Appearance } from "../../../shared/personal-appearance.ts";
+import { defaultAppearance, firstCreatedBotId, parseAppearance, type Appearance } from "../../../shared/personal-appearance.ts";
 import type { RecordRow } from "../api";
 
-export { CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, plushIds, type Appearance } from "../../../shared/personal-appearance.ts";
+export { CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, firstCreatedBotId, plushIds, type Appearance } from "../../../shared/personal-appearance.ts";
 
 export function appearanceOf(bot?: RecordRow, firstId?: string): Appearance {
   try { if (bot?.appearance_json) return parseAppearance(JSON.parse(String(bot.appearance_json))); } catch { /* Older cached snapshot. */ }

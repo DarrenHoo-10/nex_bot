@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 
 import { X } from "lucide-react";
 import { userErrorText } from "../../lib/http-errors";
 import { api } from "../api";
+import { ConfirmDialog } from "../ui/Dialog";
 import { ENGINE_LABEL, folderLabel, sessionStatusLabel, sessionTone } from "../cli-agents/session-model";
 import { isAbsoluteCwd, parseCliKey, type CliEngine } from "../../../shared/cli-agents";
 
@@ -33,7 +34,7 @@ export type BotLinkTone = "running" | "attention" | "muted";
 export function sessionBadge(session: Pick<BotLinkedSession, "state" | "online" | "dispatch" | "gone">): { label: string; tone: BotLinkTone } {
   if (session.gone) return { label: "已失效", tone: "muted" };
   const dispatch = session.dispatch;
-  if (dispatch?.status === "running") return { label: dispatch.reworkCount > 0 ? `返工 ${dispatch.reworkCount}/${REWORK_LIMIT}` : "进行中", tone: "running" };
+  if (dispatch?.status === "running") return { label: dispatch.reworkCount > 0 ? `返工 ${dispatch.reworkCount}/${REWORK_LIMIT}` : "派活中", tone: "running" };
   if (dispatch?.status === "reviewing") return { label: "待验收", tone: "attention" };
   if (dispatch?.status === "needs_user") return { label: "待你决定", tone: "attention" };
   const tone = sessionTone(session);
@@ -78,6 +79,7 @@ function AgentWorkLinks({ botId, onChanged, onOpenSession }: BotWorkLinksProps) 
   const [errors, setErrors] = useState<{ projects?: string; sessions?: string }>({});
   const [draft, setDraft] = useState<ProjectDraft>();
   const [picking, setPicking] = useState(false);
+  const [confirmUnlink, setConfirmUnlink] = useState<BotLinkedSession | null>(null);
   const mounted = useRef(false);
   const latest = useRef(0);
   const listId = useId();
@@ -219,12 +221,30 @@ function AgentWorkLinks({ botId, onChanged, onOpenSession }: BotWorkLinksProps) 
               ? <button type="button" className="bot-link-body bot-link-open" onClick={() => onOpenSession(session.key)}>{body}</button>
               : <div className="bot-link-body">{body}</div>}
             {session.origin !== "project" ? <button type="button" className="icon-button bot-link-remove" aria-label={`解除关联 ${title}`} title="解除关联" disabled={busy}
-              onClick={() => void write("sessions", "bots/sessions/unlink", { key: session.key })}><X size={14} aria-hidden="true"/></button> : null}
+              onClick={() => {
+                const openDispatch = !session.gone && session.dispatch
+                  && (session.dispatch.status === "running" || session.dispatch.status === "reviewing" || session.dispatch.status === "needs_user");
+                if (openDispatch) setConfirmUnlink(session);
+                else void write("sessions", "bots/sessions/unlink", { key: session.key });
+              }}><X size={14} aria-hidden="true"/></button> : null}
           </li>;
         })}
       </ul> : <p className="bot-link-empty">还没有 Agent 会话</p> : null}
       {errors.sessions ? <p className="bot-link-error" role="alert">{errors.sessions}</p> : null}
     </div>
+    {confirmUnlink ? (
+      <ConfirmDialog
+        open
+        title="取消关联"
+        description="当前派活会被取消，确认取消关联？"
+        onClose={() => setConfirmUnlink(null)}
+        onConfirm={() => {
+          const target = confirmUnlink;
+          setConfirmUnlink(null);
+          return write("sessions", "bots/sessions/unlink", { key: target.key });
+        }}
+      />
+    ) : null}
   </>;
 }
 

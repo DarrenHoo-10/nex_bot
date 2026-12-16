@@ -33,8 +33,8 @@ export const BOARD_TASK_STATUSES: readonly CliBoardTaskStatus[] = [
 ];
 
 export const BOARD_DISPATCH_STATUS_LABEL: Record<CliBoardDispatchStatus, string> = {
-  running: "进行中",
-  reviewing: "验收中",
+  running: "派活中",
+  reviewing: "待验收",
   needs_user: "待你决定",
   accepted: "已验收",
   cancelled: "已取消",

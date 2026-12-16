@@ -109,7 +109,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,bots,onChangeOwner,onReadAll,onVisibleOrder}:SessionListProps) {
+export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,bots,onChangeOwner,onCancelDispatch,onReadAll,onVisibleOrder}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -154,7 +154,10 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     const escape=(e:KeyboardEvent)=>{
       if(e.key!=="Escape")return;
       if(menu||projectMenu||dialog){setMenu(null);setProjectMenu(null);dismissDialog();return}
-      if(statusFilter && !e.defaultPrevented && !document.querySelector('[role="dialog"], dialog[open]'))setStatusFilter(null);
+      const target = e.target as Node | null;
+      const insideList = Boolean(listRef.current && ((target && listRef.current.contains(target)) || (document.activeElement && listRef.current.contains(document.activeElement))));
+      const inEditable = target instanceof HTMLElement && Boolean(target.closest('input, textarea, select, [contenteditable]'));
+      if(statusFilter && insideList && !inEditable && !e.defaultPrevented && !document.querySelector('[role="dialog"], dialog[open]'))setStatusFilter(null);
     };
     document.addEventListener("pointerdown",outside);document.addEventListener("keydown",escape);
     return ()=>{document.removeEventListener("pointerdown",outside);document.removeEventListener("keydown",escape)};
@@ -495,6 +498,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(changed.length)setOrder(current=>{const all={...current,...Object.fromEntries(changed)};writeOrder(all);return all});
   });
   const flat=byTime?allListedSessions.filter(s=>found(s,{label:"",root:""})).sort((a,b)=>b.lastActivityAt-a.lastActivityAt):[];
+  const pinned = useRef<{ key: CliSessionKey; index: number; filter: AttentionFilter | null; filterIndex: number } | null>(null);
+  const anchor = pinned.current && pinned.current.key === selectedKey ? pinned.current : null;
   /** running or waiting sessions on every computer, pinned above the projects.
    * Normally working collaboration workers fold into their lead row; waiting workers stay pinned. */
   const active=!showActive?[]:allListedSessions.filter(s=>{
@@ -516,10 +521,27 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     const left=attention.byKey.get(a.key),right=attention.byKey.get(b.key);
     return (left?.rank ?? 30)-(right?.rank ?? 30) || (right?.since ?? b.lastActivityAt)-(left?.since ?? a.lastActivityAt);
   });
+  // Keep the selected session anchored in place in 「需要关注」 even after useSeen turns its phase idle,
+  // until the user switches selection (so ⌥⌘↓ / Ctrl+Alt+↓ also continues from this position).
+  if (attention && anchor && showActive) {
+    const existingIndex = active.findIndex(s => s.key === anchor.key);
+    if (existingIndex >= 0) {
+      if (anchor.index !== existingIndex) {
+        const [current] = active.splice(existingIndex, 1);
+        active.splice(Math.min(anchor.index, active.length), 0, current);
+      }
+    } else {
+      const held = sessionsByKey.get(anchor.key);
+      if (held && (!query || found(held, projectInfo(held)))) {
+        active.splice(Math.min(anchor.index, active.length), 0, held);
+      }
+    }
+  }
+  const heldForFilter = Boolean(attention && anchor && statusFilter && anchor.filter === statusFilter && active.some(s => s.key === anchor.key));
   const filterPills = attention
     ? ATTENTION_FILTERS
       .map(item => ({ ...item, count: active.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
-      .filter(item => item.count > 0)
+      .filter(item => item.count > 0 || (heldForFilter && item.id === statusFilter))
     : [];
   const activeFilter = !activeFolded && statusFilter
     ? filterPills.find(item => item.id === statusFilter) ?? null
@@ -528,21 +550,42 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   useEffect(() => {
     if (statusFilter && !activeFilterPresent) setStatusFilter(null);
   }, [statusFilter, activeFilterPresent]);
-  const displayedActive = activeFilter
-    ? active.filter(s => activeFilter.matches(attention?.byKey.get(s.key)?.phase))
-    : active;
+  const displayedActive = (() => {
+    if (!activeFilter) return active;
+    const filtered = active.filter(s => activeFilter.matches(attention?.byKey.get(s.key)?.phase));
+    if (heldForFilter && anchor) {
+      const idx = filtered.findIndex(s => s.key === anchor.key);
+      if (idx >= 0) {
+        if (idx !== anchor.filterIndex) {
+          const [current] = filtered.splice(idx, 1);
+          filtered.splice(Math.min(anchor.filterIndex, filtered.length), 0, current);
+        }
+      } else {
+        const held = active.find(s => s.key === anchor.key);
+        if (held) filtered.splice(Math.min(anchor.filterIndex, filtered.length), 0, held);
+      }
+    }
+    return filtered;
+  })();
   const collapseProjects = Boolean(activeFilter);
-  const pinned = useRef<{ key: CliSessionKey; index: number } | null>(null);
   const selectedIndex = attention && selectedKey ? active.findIndex(s => s.key === selectedKey) : -1;
-  const anchor = pinned.current;
-  if (selectedIndex >= 0 && anchor && anchor.key === selectedKey && anchor.index !== selectedIndex) {
-    const [current] = active.splice(selectedIndex, 1);
-    active.splice(Math.min(anchor.index, active.length), 0, current);
-  }
+  const displayedSelectedIndex = attention && selectedKey ? displayedActive.findIndex(s => s.key === selectedKey) : -1;
   useLayoutEffect(() => {
-    if (!attention || pinned.current?.key !== selectedKey) pinned.current = null;
-    if (!pinned.current && selectedKey && selectedIndex >= 0) pinned.current = { key: selectedKey, index: selectedIndex };
-  }, [attention, selectedKey, selectedIndex]);
+    if (!attention || !selectedKey) { pinned.current = null; return; }
+    if (pinned.current?.key !== selectedKey) {
+      pinned.current = selectedIndex >= 0
+        ? { key: selectedKey, index: selectedIndex, filter: activeFilter?.id ?? null, filterIndex: displayedSelectedIndex >= 0 ? displayedSelectedIndex : selectedIndex }
+        : null;
+      return;
+    }
+    if (pinned.current.filter !== (activeFilter?.id ?? null)) {
+      pinned.current = {
+        ...pinned.current,
+        filter: activeFilter?.id ?? null,
+        filterIndex: displayedSelectedIndex >= 0 ? displayedSelectedIndex : pinned.current.index,
+      };
+    }
+  }, [attention, selectedKey, selectedIndex, activeFilter?.id, displayedSelectedIndex]);
   const sectionTitle = attention ? "需要关注" : "进行中";
   const waitingDot = activeFolded && active.some(s => attention ? attention.byKey.get(s.key)?.counted
     : askedSession(s,pending?.get(s.key)||0).state==="waiting" || workerBinding(s.key)?.worker.status==="waiting");
@@ -666,8 +709,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         setMenu(null);
         onPin(menu.row.key);
       }}><Pin size={14}/>在右侧打开</button>}
-      {attention && onChangeOwner && !archived && !isLaunchKey(menu.row.key) && <OwnerMenuItems key={menu.row.key}
-        view={attention.byKey.get(menu.row.key)} sessionKey={menu.row.key} bots={bots} onChangeOwner={onChangeOwner}
+      {attention && (onChangeOwner || onCancelDispatch) && !archived && !isLaunchKey(menu.row.key) && <OwnerMenuItems key={menu.row.key}
+        view={attention.byKey.get(menu.row.key)} sessionKey={menu.row.key} bots={bots} onChangeOwner={onChangeOwner} onCancelDispatch={onCancelDispatch}
         close={() => { setMenu(null); trigger.current?.focus(); }}/>}
       {(review||wbActions)&&archived?(()=>{
         const dev=deviceOf(menu.row.deviceId);

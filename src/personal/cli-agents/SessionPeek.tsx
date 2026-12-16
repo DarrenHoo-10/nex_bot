@@ -118,7 +118,7 @@ function peekStatus(
         const count = attention.dispatch?.reworkCount ?? 0;
         return { tone: "bot", label: count > 0 ? `返工 ${count}/2` : "派活中" };
       }
-      case "reviewing": return { tone: "muted", label: "Bot 验收中" };
+      case "reviewing": return { tone: "muted", label: "待验收" };
       default: break;
     }
   }

@@ -93,7 +93,7 @@ const queuePauseReasons: Record<string, string> = {
 };
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onChangeOwner, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onChangeOwner, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -624,7 +624,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         </button>}
       </header>}
       {attention && (attention.owner || attention.dispatch) && <SessionOwner key={attention.dispatch?.id ?? session.key}
-        view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onChangeOwner={onChangeOwner}/>}
+        view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onChangeOwner={onChangeOwner} onCancelDispatch={onCancelDispatch}/>}
       {!compact && workerBinding ? (
         <div className="na-worker-banner" role="region" aria-label="协作工人信息">
           <button

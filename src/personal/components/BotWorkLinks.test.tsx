@@ -80,7 +80,7 @@ async function submit() {
 describe("sessionBadge", () => {
   it("shows the open dispatch first, then the session state", () => {
     const base = session("k");
-    expect(sessionBadge({ ...base, dispatch: { id: "d", title: "t", status: "running", reworkCount: 0 } })).toEqual({ label: "进行中", tone: "running" });
+    expect(sessionBadge({ ...base, dispatch: { id: "d", title: "t", status: "running", reworkCount: 0 } })).toEqual({ label: "派活中", tone: "running" });
     expect(sessionBadge({ ...base, dispatch: { id: "d", title: "t", status: "running", reworkCount: 2 } }).label).toBe("返工 2/2");
     expect(sessionBadge({ ...base, dispatch: { id: "d", title: "t", status: "reviewing", reworkCount: 0 } }).label).toBe("待验收");
     expect(sessionBadge({ ...base, dispatch: { id: "d", title: "t", status: "needs_user", reworkCount: 0 } })).toEqual({ label: "待你决定", tone: "attention" });
@@ -117,7 +117,7 @@ describe("BotWorkLinks", () => {
 
     const sessions = rows("sessions");
     const stage = (title: string) => sessions.find((row) => row.querySelector(".bot-link-title")?.textContent === title)?.querySelector(".bot-link-stage")?.textContent;
-    expect(stage("修登录")).toBe("进行中");
+    expect(stage("修登录")).toBe("派活中");
     expect(stage("补测试")).toBe("返工 1/2");
     expect(stage("改文案")).toBe("待验收");
     expect(stage("迁移")).toBe("待你决定");
@@ -129,14 +129,23 @@ describe("BotWorkLinks", () => {
     expect(sessions.find((row) => row.textContent?.includes("目录会话"))?.querySelector(".bot-link-sub")?.textContent).toBe("Codex · /Users/me/app/web");
   });
 
-  it("offers unlinking only for sessions that are not owned through a project", async () => {
+  it("offers unlinking only for sessions not owned through a project, and confirms when an open dispatch exists (#16)", async () => {
     await render();
     expect(button("解除关联 修登录")).toBeTruthy();
     expect(button("解除关联 目录会话")).toBeUndefined();
+    // Session with an open dispatch requires confirmation before unlinking.
     await click(button("解除关联 修登录"));
+    const dialog = container.querySelector("dialog");
+    expect(dialog?.textContent).toContain("当前派活会被取消，确认取消关联？");
+    expect(apiMock).not.toHaveBeenCalledWith("bots/sessions/unlink", expect.anything());
+    await click([...dialog!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "确认"));
     expect(apiMock).toHaveBeenCalledWith("bots/sessions/unlink", { key: "s-run" });
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(apiMock.mock.calls.filter(([route]) => String(route).startsWith("bots/links?"))).toHaveLength(2);
+    // Session without an open dispatch (accepted) unlinks directly without confirmation.
+    await click(button("解除关联 已验收"));
+    expect(container.querySelector("dialog")).toBeNull();
+    expect(apiMock).toHaveBeenCalledWith("bots/sessions/unlink", { key: "s-done" });
   });
 
   it("opens a session row, and leaves rows inert without the Agent area", async () => {
@@ -268,8 +277,8 @@ describe("BotWorkLinks", () => {
     await render();
     let finish!: () => void;
     apiMock.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
-    await click(button("解除关联 修登录"));
-    expect(apiMock).toHaveBeenCalledWith("bots/sessions/unlink", { key: "s-run" });
+    await click(button("解除关联 已验收"));
+    expect(apiMock).toHaveBeenCalledWith("bots/sessions/unlink", { key: "s-done" });
     if (action === "unmount") await act(async () => { root.render(null); });
     else await render({ botId: "bot-2" });
     apiMock.mockClear();

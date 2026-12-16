@@ -15,7 +15,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...api }));
 
-import { PINNED_SESSIONS_KEY, useSideChats, type SideChatHost, type SideChatOptions } from "./use-side-chats";
+import { PINNED_SESSIONS_KEY, pinnedStorageKey, useSideChats, type SideChatHost, type SideChatOptions } from "./use-side-chats";
 
 const parent = session();
 type Chats = ReturnType<typeof useSideChats>;
@@ -320,5 +320,22 @@ describe("pinned sessions", () => {
     expect(latest.selected?.pinned).toBe(promoted.key);
     expect(latest.session?.key).toBe(promoted.key);
     expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([promoted.key]);
+  });
+
+  it("isolates pinned sessions per accountScope and updates non-active pinned keys via rekeyPinned (#20)", async () => {
+    const promoted = session({ nativeId: "s2-promoted", title: "二号继续" });
+    await mount(emptyHost(), [parent, s2, s3, promoted], { options: { storageScope: "acct-a" } });
+    await act(async () => { latest.pin(s2.key); });
+    await act(async () => { latest.pin(s3.key); });
+    // Active tab is s3; rekeying s2 (inactive pinned tab!) still updates s2 in pinned and storage.
+    await act(async () => { latest.rekeyPinned(s2.key, promoted.key); });
+    expect(latest.pinned).toEqual([promoted.key, s3.key]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-a"))!)).toEqual([promoted.key, s3.key]);
+
+    // Switching to acct-b with different sessions never wipes acct-a's persisted pins.
+    const other = session({ nativeId: "s-other", title: "B 账号会话" });
+    await mount(emptyHost(), [other], { parent: other.key, options: { storageScope: "acct-b", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-a"))!)).toEqual([promoted.key, s3.key]);
   });
 });

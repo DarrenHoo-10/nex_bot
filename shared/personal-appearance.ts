@@ -34,6 +34,25 @@ export function defaultAppearance(botId = "", firstId = ""): Appearance {
   return { kind: "plush", id: plushIds[seed % plushIds.length] };
 }
 
+/** Stable default-color anchor: earliest-created Bot, unaffected by main-Bot pinning at the top of the list. */
+export function firstCreatedBotId(bots?: readonly { id?: unknown; created_at?: unknown }[]): string {
+  if (!bots?.length) return "";
+  let bestId = String(bots[0]?.id ?? "");
+  let bestAt = Number.POSITIVE_INFINITY;
+  let sawTimestamp = false;
+  for (const bot of bots) {
+    const raw = bot?.created_at;
+    const at = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
+    if (!Number.isFinite(at)) continue;
+    if (!sawTimestamp || at < bestAt) {
+      sawTimestamp = true;
+      bestAt = at;
+      bestId = String(bot.id ?? "");
+    }
+  }
+  return bestId;
+}
+
 export function parseAppearance(value: unknown): Appearance {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("头像配置无效");
   const data = value as Record<string, unknown>;

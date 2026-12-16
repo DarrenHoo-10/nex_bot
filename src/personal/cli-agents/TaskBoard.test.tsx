@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import type { CliBoard } from "../../../shared/cli-board";
-import { CliApiError, fetchBoard } from "./api";
+import { cancelDispatch, CliApiError, fetchBoard } from "./api";
 import { session } from "./fixtures";
 import type { CliStream, StreamEvent } from "./stream";
 import { TaskBoard, type TaskBoardProps } from "./TaskBoard";
@@ -14,6 +14,7 @@ vi.mock("./api", async (original) => {
   return {
     ...actual,
     fetchBoard: vi.fn(),
+    cancelDispatch: vi.fn().mockResolvedValue({ ok: true, cancelled: true }),
   };
 });
 
@@ -251,7 +252,7 @@ describe("TaskBoard", () => {
     await renderBoard();
 
     expect(container.querySelector(".tb-title h2")?.textContent).toBe("任务");
-    expect(container.querySelector(".tb-title small")?.textContent).toBe("3 项进行中");
+    expect(container.querySelector(".tb-title small")).toBeNull();
     expect(container.querySelector('[data-testid="supervision-slot"]')?.textContent).toBe("自动处理");
 
     // Active dispatches
@@ -328,7 +329,7 @@ describe("TaskBoard", () => {
     vi.mocked(fetchBoard).mockResolvedValueOnce({ at: NOW, dispatches: [], runs: [] });
     await renderBoard();
 
-    expect(container.querySelector(".tb-title small")?.textContent).toBe("0 项进行中");
+    expect(container.querySelector(".tb-title small")).toBeNull();
     expect(container.querySelector(".tb-state")?.textContent).toBe("没有进行中的任务");
 
     const endedTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "已结束")!;
@@ -403,12 +404,32 @@ describe("TaskBoard", () => {
     // Subsequent stream-triggered refresh fails -> keeps board and shows banner with retry
     vi.useFakeTimers();
     fakeStream.emit({ type: "message", message: { type: "attention", sessions: [], needsYou: 0, unread: 0 } });
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
     expect(container.querySelector(".tb-banner")?.textContent).toContain("刷新超时");
     expect(container.querySelector(".tb-dispatch-item")).not.toBeNull();
   });
 
-  it("debounces attention/team stream updates by 500ms, polls every 15s while visible, and aborts on unmount", async () => {
+  it("cancels an open dispatch from the board after confirmation (#2)", async () => {
+    vi.mocked(fetchBoard)
+      .mockResolvedValueOnce(sampleBoard())
+      .mockResolvedValueOnce({ at: NOW + 1000, dispatches: [], runs: [] });
+    vi.mocked(cancelDispatch).mockClear();
+    await renderBoard();
+
+    const firstDispatch = container.querySelectorAll(".tb-dispatch-item")[0]!;
+    const cancelBtn = firstDispatch.querySelector<HTMLButtonElement>('[aria-label="取消派活"]')!;
+    await act(async () => cancelBtn.click());
+    const dialog = container.querySelector("dialog")!;
+    expect(dialog.textContent).toContain("取消派活「修复登录鉴权」？");
+    expect(cancelDispatch).not.toHaveBeenCalled();
+
+    const confirmBtn = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "确认")!;
+    await act(async () => confirmBtn.click());
+    expect(cancelDispatch).toHaveBeenCalledWith({ id: "d-need" });
+    expect(fetchBoard).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores unrelated attention updates, debounces/throttles dispatch and team updates, polls every 15s while visible, and aborts on unmount (#7)", async () => {
     vi.useFakeTimers();
     const signals: AbortSignal[] = [];
     vi.mocked(fetchBoard).mockImplementation(async (signal) => {
@@ -419,12 +440,25 @@ describe("TaskBoard", () => {
     const { fakeStream } = await renderBoard();
     expect(fetchBoard).toHaveBeenCalledTimes(1);
 
-    // Unrelated stream messages do not reload
+    // Unrelated stream messages and attention snapshots with identical open dispatches do not reload
     fakeStream.emit({ type: "message", message: { type: "summary", waiting: 0, running: 1 } });
-    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    fakeStream.emit({
+      type: "message",
+      message: {
+        type: "attention",
+        needsYou: 1,
+        unread: 1,
+        sessions: [
+          { key: DISP_KEY, phase: "decide", rank: 11, counted: true, since: 1, dispatch: { id: "d-need", botId: "bot-1", title: "修复登录鉴权", status: "needs_user", reworkCount: 1, question: "是否允许同时修改回调地址？", doneWhen: [] } },
+          { key: LEAD_KEY, phase: "dispatched", rank: 31, counted: false, since: 1, dispatch: { id: "d-run", botId: "bot-2", title: "接入任务页", status: "running", reworkCount: 0, doneWhen: [] } },
+          { key: WORKER_KEY, phase: "done", rank: 20, counted: false, since: 2 },
+        ],
+      },
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
     expect(fetchBoard).toHaveBeenCalledTimes(1);
 
-    // Rapid burst of attention + cli.team collapses into one reload 500ms after the last event
+    // Rapid burst of dispatch-changing attention + cli.team collapses into one reload 500ms after the last event
     fakeStream.emit({ type: "message", message: { type: "attention", sessions: [], needsYou: 0, unread: 0 } });
     await act(async () => { await vi.advanceTimersByTimeAsync(300); });
     expect(fetchBoard).toHaveBeenCalledTimes(1);
@@ -461,7 +495,7 @@ describe("TaskBoard", () => {
       return new Promise(() => {});
     });
     fakeStream.emit({ type: "message", message: { type: "attention", sessions: [], needsYou: 1, unread: 0 } });
-    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
     expect(pendingSignal?.aborted).toBe(false);
 
     await act(async () => root.unmount());

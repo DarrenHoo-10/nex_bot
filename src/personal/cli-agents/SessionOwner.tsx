@@ -1,5 +1,5 @@
 import { useRef, useState, type KeyboardEvent } from "react";
-import { Bot, Ellipsis, Unlink } from "lucide-react";
+import { Bot, Ellipsis, Unlink, X } from "lucide-react";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { useAnchoredPopover } from "../components/anchored-popover";
@@ -9,6 +9,7 @@ import type { CliBotChoice } from "./ForkDialog";
 export interface OwnerActions {
   bots?: readonly CliBotChoice[];
   onChangeOwner?(key: CliSessionKey, bot?: CliBotChoice): void;
+  onCancelDispatch?(key: CliSessionKey, title: string): void;
 }
 
 export function OwnerAvatar({ owner, bots }: Pick<OwnerActions, "bots"> & { owner: { botId: string; name: string } }) {
@@ -33,7 +34,7 @@ export function AttentionStatus({ view, asked }: { view: CliAttentionView; asked
       const count = view.dispatch?.reworkCount ?? 0;
       return chip("bot", count > 0 ? `返工 ${count}/2` : "派活中");
     }
-    case "reviewing": return chip("muted", "Bot 验收中");
+    case "reviewing": return chip("muted", "待验收");
     case "done": return <ResultDot/>;
     default: return null;
   }
@@ -51,7 +52,7 @@ export function focusMenuItem(event: KeyboardEvent<HTMLDivElement>) {
 }
 
 /** Both menus use the current snapshot, including when the owner changes while open. */
-export function OwnerMenuItems({ bots, view, sessionKey, onChangeOwner, close, allowUnlink }: OwnerActions & {
+export function OwnerMenuItems({ bots, view, sessionKey, onChangeOwner, onCancelDispatch, close, allowUnlink }: OwnerActions & {
   view?: CliAttentionView;
   sessionKey: CliSessionKey;
   close(): void;
@@ -66,17 +67,21 @@ export function OwnerMenuItems({ bots, view, sessionKey, onChangeOwner, close, a
     onChangeOwner?.(sessionKey, bot);
   };
   return <>
-    <button type="button" role="menuitem" disabled={!choices.length} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      <Bot size={14}/>{view?.owner || allowUnlink ? "改由…负责" : "设置负责 Bot…"}
-    </button>
-    {expanded && choices.map(bot => <button type="button" role="menuitem" className="na-owner-choice" key={bot.id}
-      onClick={() => choose(bot)}><AgentAvatar bot={bot.bot} allBots={bot.allBots} size={16}/><span title={bot.name}>{bot.name}</span></button>)}
-    {allowUnlink && view?.owner && view.owner.origin !== "project" &&
+    {onChangeOwner && <>
+      <button type="button" role="menuitem" disabled={!choices.length} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <Bot size={14}/>{view?.owner || allowUnlink ? "改由…负责" : "设置负责 Bot…"}
+      </button>
+      {expanded && choices.map(bot => <button type="button" role="menuitem" className="na-owner-choice" key={bot.id}
+        onClick={() => choose(bot)}><AgentAvatar bot={bot.bot} allBots={bot.allBots} size={16}/><span title={bot.name}>{bot.name}</span></button>)}
+    </>}
+    {view?.dispatch && onCancelDispatch &&
+      <button type="button" role="menuitem" className="na-danger" onClick={() => { close(); onCancelDispatch(sessionKey, view.dispatch!.title); }}><X size={14}/>取消派活</button>}
+    {allowUnlink && onChangeOwner && view?.owner && view.owner.origin !== "project" &&
       <button type="button" role="menuitem" onClick={() => choose()}><Unlink size={14}/>取消关联</button>}
   </>;
 }
 
-export function SessionOwner({ view, asked, bots, onChangeOwner, onOpenBot }: OwnerActions & {
+export function SessionOwner({ view, asked, bots, onChangeOwner, onCancelDispatch, onOpenBot }: OwnerActions & {
   view: CliAttentionView;
   asked: number;
   onOpenBot?(botId: string): void;
@@ -105,7 +110,7 @@ export function SessionOwner({ view, asked, bots, onChangeOwner, onOpenBot }: Ow
         <AttentionStatus view={view} asked={asked}/>
         {dispatch.doneWhen.length > 0 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>完成标准</button>}
       </>}
-      {onChangeOwner && <button type="button" ref={trigger} className="na-owner-more" aria-label="会话操作"
+      {(onChangeOwner || (dispatch && onCancelDispatch)) && <button type="button" ref={trigger} className="na-owner-more" aria-label="会话操作"
         aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Ellipsis size={16}/></button>}
       {menu && <div ref={panel} className="na-menu na-owner-menu" popover="manual" role="menu" tabIndex={-1}
         aria-label="会话操作" onKeyDown={event => {
@@ -114,7 +119,7 @@ export function SessionOwner({ view, asked, bots, onChangeOwner, onOpenBot }: Ow
         }} onBlur={event => {
           if (event.relatedTarget && event.relatedTarget !== trigger.current && !event.currentTarget.contains(event.relatedTarget)) setMenu(false);
         }}>
-        <OwnerMenuItems view={view} sessionKey={view.key} bots={bots} onChangeOwner={onChangeOwner} close={close} allowUnlink/>
+        <OwnerMenuItems view={view} sessionKey={view.key} bots={bots} onChangeOwner={onChangeOwner} onCancelDispatch={onCancelDispatch} close={close} allowUnlink/>
       </div>}
     </div>
     {expanded && dispatch && <ul>{dispatch.doneWhen.map((item, i) => <li key={i}>{item}</li>)}</ul>}

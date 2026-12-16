@@ -1,6 +1,7 @@
 // HTTP side of Agent mode (plan 5.4). Not the shared `api()` wrapper: that one
 // keeps only the error text, and this page needs Core's `code` to say what
 // happened. Responses are validated with the shared parsers.
+import { api } from "../api";
 import {
   CLI_ATTACH_MAX_BYTES,
   CLI_ATTACH_NAME_MAX,
@@ -69,6 +70,10 @@ export function markSeen(target: { key: CliSessionKey } | { all: true }) {
 
 export function reportDraft(key: CliSessionKey, active: boolean) {
   return call<{ ok: true }>("/draft", { key, active });
+}
+
+export function cancelDispatch(target: { id?: string; key?: CliSessionKey }) {
+  return api<{ ok: true; cancelled: boolean; id?: string; key?: CliSessionKey }>("bots/dispatches/cancel", target);
 }
 
 export function fetchSummarySettings(signal: AbortSignal) {
