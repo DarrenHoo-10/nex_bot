@@ -14,7 +14,9 @@ import { isDeviceRead } from "./computer.ts";
 import { retentionKey } from "./call-retention.ts";
 import {
   PREVIEW_MAX_JPEG_BYTES,
+  parseComputerPointer,
   type ComputerFrameMessage,
+  type ComputerPointer,
   type ComputerPreviewControl,
   type ComputerPreviewPausedMessage,
   type ComputerPreviewPauseReason,
@@ -27,6 +29,8 @@ export interface ComputerStepEvent {
   args: Record<string, unknown>;
   status: "running" | "done" | "failed" | "unknown";
   at: number;
+  /** Where a finished pointer action landed in the window (NexComputer only). */
+  pointer?: ComputerPointer;
 }
 
 export interface ComputerPreviewSink {
@@ -695,6 +699,7 @@ export class DeviceGateway {
           // A lease kept for a stopped round's in-flight call can go now that the device has reported.
           if (call.tool_name === "device.computer") {
             const failedResult = event.failed === true || (!!storedResult && typeof storedResult === "object" && ((storedResult as { isError?: unknown }).isError === true || Boolean((storedResult as { error?: unknown }).error)));
+            const pointer = failedResult ? undefined : parseComputerPointer((storedResult as { structured?: { pointer?: unknown } } | null)?.structured?.pointer);
             this.computerPreview?.onStep({
               taskId: String(call.task_id),
               deviceId,
@@ -702,6 +707,7 @@ export class DeviceGateway {
               args: parseArgsObject(call.arguments_json),
               status: failedResult ? "failed" : "done",
               at: now(),
+              ...(pointer ? { pointer } : {}),
             });
           }
           this.onCallSettled?.(callId);

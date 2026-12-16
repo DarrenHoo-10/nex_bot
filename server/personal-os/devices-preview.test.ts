@@ -321,7 +321,7 @@ describe("devices.ts computer preview & cancel race", () => {
     const wire1 = await until(() => dev.msgs.find((m) => m.type === "call" && m.callId === call1.id), "call 1");
     expect(steps.at(-1)).toMatchObject({ taskId: ctx.taskId, deviceId: dev.id, callId: call1.id, status: "running" });
 
-    const res1 = { ok: true };
+    const res1 = { text: "pid-events unverifiable", structured: { via: "pid-events", pointer: { x: 0.5, y: 1 } }, isError: false };
     dev.send({
       type: "result",
       callId: call1.id,
@@ -331,14 +331,14 @@ describe("devices.ts computer preview & cancel race", () => {
       failed: false,
     });
     await exec1;
-    expect(steps.at(-1)).toMatchObject({ taskId: ctx.taskId, deviceId: dev.id, callId: call1.id, status: "done" });
+    expect(steps.at(-1)).toMatchObject({ taskId: ctx.taskId, deviceId: dev.id, callId: call1.id, status: "done", pointer: { x: 0.5, y: 1 } });
 
     // 2. Failed call
     const args2 = { action: "device.computer", deviceId: dev.id, operation: "type_text", parameters: { text: "hi" } };
     const call2 = insertToolCall(app, ctx, { deviceId: dev.id, args: args2 });
     const exec2 = app.gateway.execute(call2, args2);
     const wire2 = await until(() => dev.msgs.find((m) => m.type === "call" && m.callId === call2.id), "call 2");
-    const res2 = { error: "permission denied", isError: true };
+    const res2 = { error: "permission denied", isError: true, structured: { pointer: { x: 0.5, y: 0.5 } } };
     dev.send({
       type: "result",
       callId: call2.id,
@@ -349,6 +349,7 @@ describe("devices.ts computer preview & cancel race", () => {
     });
     await exec2;
     expect(steps.at(-1)).toMatchObject({ taskId: ctx.taskId, deviceId: dev.id, callId: call2.id, status: "failed" });
+    expect(steps.at(-1)?.pointer).toBeUndefined();
 
     // 3. Unknown call
     const args3 = { action: "device.computer", deviceId: dev.id, operation: "hotkey", parameters: { keys: ["cmd", "s"] } };

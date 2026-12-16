@@ -718,6 +718,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         text: stepText,
         status: step.status,
         at: step.at,
+        ...(step.pointer ? { pointer: step.pointer } : {}),
       });
     }
     this.syncStream(step.taskId, step.deviceId);

@@ -36,6 +36,8 @@ export const PREVIEW_MAX_BUFFERED_BYTES = 512 * 1024;
 export const PREVIEW_RECHECK_MS = 5_000;
 /** Most recent steps replayed to a viewer when it connects. */
 export const PREVIEW_STEP_HISTORY = 5;
+/** How long a viewer shows the marker of a pointer step. */
+export const PREVIEW_POINTER_MARK_MS = 1_200;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Device ↔ Core (DCP JSON text messages)
@@ -122,9 +124,22 @@ export type ViewerMessage =
       text: string;
       status: "running" | "done" | "failed" | "unknown";
       at: number;
+      /** Where a finished click, scroll, drag or move landed. Sent on live `done` steps only, never replayed. */
+      pointer?: ComputerPointer;
     }
   | { type: "tick"; capturedAt: number }
   | { type: "pong" };
+
+/** Fractions (0…1) of the previewed window, origin top-left, so `x * frameWidth` is the pixel in the frame. */
+export type ComputerPointer = { x: number; y: number };
+
+/** The `pointer` a driver reports in a tool result's `structured`, if it is a valid fraction pair. */
+export function parseComputerPointer(value: unknown): ComputerPointer | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { x, y } = value as { x?: unknown; y?: unknown };
+  const fraction = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
+  return fraction(x) && fraction(y) ? { x, y } : undefined;
+}
 
 /** Viewer → Core. Anything else closes the socket with code 1008. */
 export type ViewerClientMessage = { type: "ping" };

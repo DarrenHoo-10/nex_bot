@@ -657,7 +657,7 @@ describe("computer preview viewer stream", () => {
     );
     await until(() => f.app.computerPreview.activeStreams === 1, "stream started on first computer step");
 
-    const okResult = { ok: true };
+    const okResult = { text: "pid-events unverifiable", structured: { via: "pid-events", pointer: { x: 0.25, y: 0.5 } }, isError: false };
     dev.send({
       type: "result",
       callId: liveCall.callId,
@@ -671,6 +671,15 @@ describe("computer preview viewer stream", () => {
       () => vLive.msgs.some((m) => m.type === "step" && m.callId === liveCall.callId && m.status === "done" && m.text === summarizeComputerCall(liveCall.args)),
       "live done step",
     );
+    const liveSteps = vLive.msgs.filter((m): m is Extract<ViewerMessage, { type: "step" }> => m.type === "step" && m.callId === liveCall.callId);
+    expect(liveSteps.find((m) => m.status === "running")?.pointer).toBeUndefined();
+    expect(liveSteps.find((m) => m.status === "done")?.pointer).toEqual({ x: 0.25, y: 0.5 });
+    // A replay rebuilds steps from tool_calls and never carries a pointer.
+    const vAgain = await connectViewer(f.origin, { taskId: ctxLive.taskId, bearer: OWNER });
+    await until(() => vAgain.msgs.some((m) => m.type === "step" && m.callId === liveCall.callId), "replayed live step");
+    expect(vAgain.msgs.some((m) => m.type === "step" && "pointer" in m)).toBe(false);
+    vAgain.close();
+    await vAgain.closed;
     vLive.close();
     await vLive.closed;
   });
