@@ -49,7 +49,7 @@ const computerOpLabels: Record<string, string> = {
   clipboard_write: "写入剪贴板",
   run_steps: "批量操作",
 };
-function summarizeComputerCall(args: Record<string, unknown>): string {
+export function summarizeComputerCall(args: Record<string, unknown>): string {
   const op = String(args.operation || "");
   const label = computerOpLabels[op] ?? op;
   const p = (args.parameters && typeof args.parameters === "object" && !Array.isArray(args.parameters) ? args.parameters : {}) as Record<string, unknown>;

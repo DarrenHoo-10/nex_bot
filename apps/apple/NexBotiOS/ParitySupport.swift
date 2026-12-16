@@ -97,7 +97,8 @@ extension View {
 /// NEXBOT_DEBUG_UI_FILE is polled and consumed line by line as `<name> [argument]`; views react with `.debugCommand`.
 /// Names: createagent, identity, avatar [plush:<id>|state:<id>|pick:<n>], policy, memoryedit,
 /// archive, pin, type <text>, quote, mention, search <text>, find <q>, reflect <q>, expand, forgetpreview <q>, filechip <path>,
-/// toolstep, scroll top|bottom, workstop, resume, runroutine, togglegroup.
+/// toolstep, scroll top|bottom, workstop, resume, runroutine, togglegroup,
+/// computer-pill [off], computer-demo <preset|close>, computer-open (live viewer of the active computer task), computer-stop.
 @MainActor @Observable
 final class UIDebug {
     static let shared = UIDebug()

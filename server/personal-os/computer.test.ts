@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { ComputerExecutor, computerOperations, computerReads, nativeSdkLibraryName } from "./computer.ts";
+import { PREVIEW_JPEG_QUALITY, PREVIEW_MAX_DIMENSION } from "../../shared/computer-preview.ts";
+import { ComputerExecutor, computerOperations, computerReads, nativeSdkLibraryName, type CapturedFrame, type FrameCaptureParams } from "./computer.ts";
 
 function fixture() {
   const executor = new ComputerExecutor(), calls: Array<{ name: string; args: Record<string, unknown> }> = [];
@@ -199,5 +200,144 @@ describe("computer use boundary", () => {
     expect(await f.executor.execute("type_text", target, 1000)).toMatchObject({ unknown: true });
     await expect(f.executor.execute("type_text", target, 1000)).rejects.toThrow("重新观察");
     expect(f.callNames()).toEqual(["get_window_state", "type_text"]);
+  });
+});
+
+describe("computer preview target and capture", () => {
+  it("tracks window targets, reuses existing app/title metadata and forwards capturePreviewFrame params", async () => {
+    const executor = new ComputerExecutor();
+    const capturedParams: FrameCaptureParams[] = [];
+    let toolCalls = 0;
+    executor.load = async () => ({
+      supportsPreview: true,
+      async callTool(name: string, argsJson: string) {
+        toolCalls++;
+        const args = JSON.parse(argsJson) as Record<string, unknown>;
+        if (name === "list_windows") {
+          return {
+            text: "windows",
+            images: [],
+            rawJson: "{}",
+            isError: false,
+            structuredJson: JSON.stringify({
+              windows: [
+                { pid: 100111, window_id: 42, app_name: "Safari", title: "Home" },
+              ],
+            }),
+          };
+        }
+        if (name === "get_window_state") {
+          const isSecond = args.window_id === 99;
+          return {
+            text: "window",
+            images: [],
+            rawJson: "{}",
+            isError: false,
+            structuredJson: JSON.stringify(
+              isSecond
+                ? { snapshot_id: "s00000002" }
+                : { snapshot_id: "s00000001", app_name: "Safari", window_title: "NexBot Repo" },
+            ),
+          };
+        }
+        return { text: "ok", images: [], rawJson: "{}", isError: false };
+      },
+      async captureFrame(params: FrameCaptureParams): Promise<CapturedFrame> {
+        capturedParams.push(params);
+        return {
+          hash: "abc123",
+          unchanged: false,
+          width: 960,
+          height: 600,
+          frame: { x: 0, y: 0, width: 960, height: 600 },
+          capturedAt: 1700000000123,
+          mimeType: "image/jpeg",
+          jpeg: "ZmFrZQ==",
+        };
+      },
+      async listToolsJson() { return '{"tools":[]}'; },
+      async shutdown() {},
+    });
+
+    expect(executor.previewTarget).toBeUndefined();
+    await expect(executor.capturePreviewFrame()).rejects.toMatchObject({ code: "no_window" });
+
+    // list_windows caches metadata without setting a preview window target.
+    await executor.execute("list_windows", {}, 1000, undefined, "call-list");
+    expect(executor.previewTarget).toBeUndefined();
+
+    // Read-only get_window_state updates preview target and refreshes title from structured response.
+    await executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000, undefined, "call-obs-1");
+    expect(executor.previewTarget).toEqual({
+      callId: "call-obs-1",
+      pid: 100111,
+      windowId: 42,
+      app: "Safari",
+      title: "NexBot Repo",
+    });
+
+    const frame = await executor.capturePreviewFrame("prev-hash-1");
+    expect(frame.hash).toBe("abc123");
+    expect(capturedParams).toEqual([
+      {
+        pid: 100111,
+        windowId: 42,
+        maxDimension: PREVIEW_MAX_DIMENSION,
+        quality: PREVIEW_JPEG_QUALITY,
+        previousHash: "prev-hash-1",
+      },
+    ]);
+
+    // Subsequent click via element_token reuses cached app/title without extra tool calls.
+    const beforeClickToolCalls = toolCalls;
+    await executor.execute("click", { element_token: "s00000001:3" }, 1000, undefined, "call-click-1");
+    expect(toolCalls).toBe(beforeClickToolCalls + 1);
+    expect(executor.previewTarget).toEqual({
+      callId: "call-click-1",
+      pid: 100111,
+      windowId: 42,
+      app: "Safari",
+      title: "NexBot Repo",
+    });
+
+    // Window without available metadata omits app and title keys.
+    await executor.execute("get_window_state", { pid: 200222, window_id: 99 }, 1000, undefined, "call-obs-2");
+    expect(executor.previewTarget).toEqual({
+      callId: "call-obs-2",
+      pid: 200222,
+      windowId: 99,
+    });
+    expect("app" in executor.previewTarget!).toBe(false);
+    expect("title" in executor.previewTarget!).toBe(false);
+
+    // Rejected write preconditions do not overwrite the valid preview target.
+    await expect(executor.execute("click", { pid: 100111, window_id: 42 }, 1000, undefined, "call-rejected")).rejects.toThrow("重新观察");
+    expect(executor.previewTarget).toEqual({
+      callId: "call-obs-2",
+      pid: 200222,
+      windowId: 99,
+    });
+
+    // Desktop operations set { callId, desktop: true } and refuse frame capture.
+    await executor.execute("get_desktop_state", {}, 1000, undefined, "call-desktop-obs");
+    expect(executor.previewTarget).toEqual({ callId: "call-desktop-obs", desktop: true });
+    await expect(executor.capturePreviewFrame()).rejects.toMatchObject({ code: "desktop_scope" });
+    expect(capturedParams).toHaveLength(1);
+
+    await executor.execute("click", { scope: "desktop", x: 10, y: 20 }, 1000, undefined, "call-desktop-click");
+    expect(executor.previewTarget).toEqual({ callId: "call-desktop-click", desktop: true });
+  });
+
+  it("rejects capturePreviewFrame when the loaded driver lacks captureFrame (cua)", async () => {
+    const executor = new ComputerExecutor();
+    executor.load = async () => ({
+      async callTool() {
+        return { text: "ok", images: [], rawJson: "{}", isError: false };
+      },
+      async listToolsJson() { return '{"tools":[]}'; },
+      async shutdown() {},
+    });
+    await executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000, undefined, "call-1");
+    await expect(executor.capturePreviewFrame()).rejects.toMatchObject({ code: "unsupported" });
   });
 });

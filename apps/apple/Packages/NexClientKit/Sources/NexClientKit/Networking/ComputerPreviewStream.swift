@@ -1,0 +1,374 @@
+import Foundation
+
+/// Connection phase of the read-only computer-preview WebSocket.
+public enum ComputerPreviewLinkPhase: Sendable, Equatable {
+    case idle
+    case connecting
+    case open
+    case reconnecting
+    case closed(code: Int)
+}
+
+/// Pure, testable state reducer for the live computer-preview viewer.
+public struct ComputerPreviewState: Sendable, Equatable {
+    public static let maxVisibleSteps = 3
+    public static let stallThreshold: Double = 6.0
+
+    public var taskId: String
+    public var deviceId: String?
+    public var deviceName: String?
+    public var app: String?
+    public var title: String?
+    public var linkPhase: ComputerPreviewLinkPhase = .connecting
+    public var viewerStatus: ComputerViewerStatus?
+    public var reason: String?
+    /// Most recent steps (up to ``maxVisibleSteps``), ordered newest first.
+    public var steps: [ComputerViewerStep] = []
+    public var lastFrameSeq: UInt32?
+    public var frameWidth: Int?
+    public var frameHeight: Int?
+    public var hasFrame = false
+    /// Local timestamp (seconds) of the last frame/tick (or entering `live`), for 6 s stall detection.
+    public var lastActivityAt: Double?
+    /// Last `capturedAt` reported by the device (ms or s as sent by Core).
+    public var lastCapturedAt: Double?
+    public var isStopping = false
+
+    public init(
+        taskId: String,
+        deviceId: String? = nil,
+        deviceName: String? = nil,
+        app: String? = nil,
+        title: String? = nil,
+        linkPhase: ComputerPreviewLinkPhase = .connecting,
+        viewerStatus: ComputerViewerStatus? = nil,
+        reason: String? = nil,
+        steps: [ComputerViewerStep] = [],
+        hasFrame: Bool = false,
+        lastActivityAt: Double? = nil,
+        isStopping: Bool = false
+    ) {
+        self.taskId = taskId
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.app = app
+        self.title = title
+        self.linkPhase = linkPhase
+        self.viewerStatus = viewerStatus
+        self.reason = reason
+        self.steps = Array(steps.prefix(Self.maxVisibleSteps))
+        self.hasFrame = hasFrame
+        self.lastActivityAt = lastActivityAt
+        self.isStopping = isStopping
+    }
+
+    public var latestStep: ComputerViewerStep? { steps.first }
+    public var earlierSteps: [ComputerViewerStep] { Array(steps.dropFirst()) }
+    public var pauseReason: ComputerPreviewPauseReason? { reason.flatMap(ComputerPreviewPauseReason.init(rawValue:)) }
+    public var endReason: ComputerViewerEndReason? { reason.flatMap(ComputerViewerEndReason.init(rawValue:)) }
+    public var isEnded: Bool { viewerStatus == .ended }
+
+    public var shouldReconnect: Bool {
+        if viewerStatus == .ended { return false }
+        if case .closed(let code) = linkPhase, code == ComputerPreviewStream.unauthorizedCode { return false }
+        return true
+    }
+
+    /// Formatted "{app} · {title}", omitting empty or repeated parts; nil when both are blank.
+    public var windowSubtitle: String? {
+        let a = app?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let t = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !a.isEmpty && !t.isEmpty { return a == t ? a : "\(a) · \(t)" }
+        if !a.isEmpty { return a }
+        if !t.isEmpty { return t }
+        return nil
+    }
+
+    /// True when the stream is live & connected, yet neither a new frame nor a tick has arrived for >= 6 s.
+    public func isDelayed(now: Double) -> Bool {
+        guard linkPhase == .open, viewerStatus == .live, let lastActivityAt else { return false }
+        return now - lastActivityAt >= Self.stallThreshold
+    }
+
+    public mutating func apply(linkPhase next: ComputerPreviewLinkPhase, now: Double) {
+        if viewerStatus == .ended, next == .reconnecting { return }
+        linkPhase = next
+        if case .closed(let code) = next, code == ComputerPreviewStream.unauthorizedCode, viewerStatus != .ended {
+            viewerStatus = .ended
+            reason = ComputerViewerEndReason.sessionLost.rawValue
+            isStopping = false
+        }
+        if next == .open, viewerStatus == .live, lastActivityAt == nil {
+            lastActivityAt = now
+        }
+    }
+
+    public mutating func apply(_ message: ComputerViewerMessage, now: Double) {
+        switch message {
+        case .state(let state):
+            let previousStatus = viewerStatus
+            viewerStatus = state.status
+            reason = state.reason
+            if let id = state.deviceId, !id.isEmpty { deviceId = id }
+            if let name = state.deviceName, !name.isEmpty { deviceName = name }
+            if state.status == .live {
+                app = state.app
+                title = state.title
+                if previousStatus != .live || lastActivityAt == nil {
+                    lastActivityAt = now
+                }
+            } else {
+                if let a = state.app { app = a }
+                if let t = state.title { title = t }
+            }
+            if state.status == .ended {
+                isStopping = false
+            }
+        case .step(let step):
+            upsertStep(step)
+        case .tick(let capturedAt):
+            lastActivityAt = now
+            lastCapturedAt = capturedAt
+        case .pong:
+            break
+        }
+    }
+
+    public mutating func apply(frame: ComputerViewerFrame, now: Double) {
+        hasFrame = true
+        lastFrameSeq = frame.seq
+        frameWidth = Int(frame.width)
+        frameHeight = Int(frame.height)
+        lastActivityAt = now
+        lastCapturedAt = frame.capturedAt
+        if viewerStatus == nil || viewerStatus == .waiting {
+            viewerStatus = .live
+        }
+    }
+
+    private mutating func upsertStep(_ step: ComputerViewerStep) {
+        if let index = steps.firstIndex(where: { $0.callId == step.callId }) {
+            steps[index] = step
+        } else {
+            // Insert at front so equal timestamps keep the latest-arrived step first under stable sort.
+            steps.insert(step, at: 0)
+        }
+        steps.sort { lhs, rhs in
+            lhs.at > rhs.at
+        }
+        if steps.count > Self.maxVisibleSteps {
+            steps = Array(steps.prefix(Self.maxVisibleSteps))
+        }
+    }
+}
+
+/// Read-only WebSocket client for `/api/computer/stream?taskId=<id>`.
+/// Sends only `{"type":"ping"}` every 15 s, stops reconnecting after receiving `ended` (or 4401),
+/// and otherwise backs off from 0.5 s to 5 s while the task is still active.
+public actor ComputerPreviewStream {
+    public enum Event: Sendable {
+        case link(ComputerPreviewLinkPhase)
+        case message(ComputerViewerMessage)
+        case frame(ComputerViewerFrame)
+    }
+
+    public typealias Sleeper = @Sendable (Double) async throws -> Void
+    public typealias RequestProvider = @Sendable () async -> URLRequest?
+    public typealias SocketFactory = @Sendable (URLRequest) -> any CliSocket
+    public typealias ActiveChecker = @Sendable () async -> Bool
+
+    public static let pingInterval = 15.0
+    public static let silenceLimit = 35.0
+    public static let unauthorizedCode = 4401
+
+    /// Reconnect delay for 0-based `attempt`: 0.5 s doubling up to 5 s (plus up to 15% jitter, clamped to 0.5...5 s).
+    public static func reconnectDelay(attempt: Int, random: Double = 0) -> Double {
+        let base = min(5.0, 0.5 * pow(2.0, Double(max(0, min(attempt, 10)))))
+        let jittered = base * (1 + 0.15 * max(0, min(1, random)))
+        return min(5.0, max(0.5, jittered))
+    }
+
+    public nonisolated let events: AsyncStream<Event>
+    private let continuation: AsyncStream<Event>.Continuation
+    private let requestProvider: RequestProvider
+    private let makeSocket: SocketFactory
+    private let shouldReconnect: ActiveChecker
+    private let sleep: Sleeper
+    private let random: @Sendable () -> Double
+    private let now: @Sendable () -> Double
+
+    private var phase: ComputerPreviewLinkPhase = .idle
+    private var runTask: Task<Void, Never>?
+    private var socket: (any CliSocket)?
+    private var generation = 0
+    private var attempt = 0
+    private var lastRx = 0.0
+    private var rxCount: UInt64 = 0
+    private var endedByServer = false
+
+    public init(
+        requestProvider: @escaping RequestProvider,
+        makeSocket: @escaping SocketFactory = { URLSessionCliSocket(request: $0) },
+        shouldReconnect: @escaping ActiveChecker = { true },
+        sleep: @escaping Sleeper = { try await Task.sleep(for: .seconds($0)) },
+        random: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
+        now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }
+    ) {
+        let pair = AsyncStream<Event>.makeStream(bufferingPolicy: .unbounded)
+        events = pair.stream
+        continuation = pair.continuation
+        self.requestProvider = requestProvider
+        self.makeSocket = makeSocket
+        self.shouldReconnect = shouldReconnect
+        self.sleep = sleep
+        self.random = random
+        self.now = now
+    }
+
+    /// Convenience initializer bound to a `CoreClient` provider (reads the latest bearer token on each connect).
+    public init(
+        client: @escaping @Sendable () async -> CoreClient,
+        taskID: String,
+        shouldReconnect: @escaping ActiveChecker = { true }
+    ) {
+        self.init(
+            requestProvider: { await client().computerStreamRequest(taskID: taskID) },
+            shouldReconnect: shouldReconnect
+        )
+    }
+
+    public func currentPhase() -> ComputerPreviewLinkPhase { phase }
+    public func hasEnded() -> Bool { endedByServer }
+
+    public func start() {
+        guard runTask == nil, !endedByServer else { return }
+        attempt = 0
+        generation += 1
+        let mine = generation
+        runTask = Task { await self.run(generation: mine) }
+    }
+
+    public func stop() {
+        generation += 1
+        runTask?.cancel()
+        runTask = nil
+        socket?.cancel()
+        socket = nil
+        if !endedByServer {
+            setPhase(.idle)
+        }
+    }
+
+    public func finish() {
+        stop()
+        continuation.finish()
+    }
+
+    private func setPhase(_ next: ComputerPreviewLinkPhase) {
+        guard next != phase else { return }
+        phase = next
+        continuation.yield(.link(next))
+    }
+
+    private func run(generation mine: Int) async {
+        var everOpened = false
+        while !Task.isCancelled, generation == mine, !endedByServer {
+            guard let request = await requestProvider() else {
+                setPhase(.closed(code: Self.unauthorizedCode))
+                break
+            }
+            guard !Task.isCancelled, generation == mine, !endedByServer else { break }
+            setPhase(everOpened || attempt > 0 ? .reconnecting : .connecting)
+            let socket = makeSocket(request)
+            self.socket = socket
+            socket.resume()
+            var failed = false
+            do { try await socket.opened() } catch { failed = true }
+            guard !Task.isCancelled, generation == mine else { socket.cancel(); break }
+            if !failed {
+                everOpened = true
+                lastRx = now()
+                rxCount &+= 1
+                setPhase(.open)
+                let pinger = Task { await self.pingLoop(socket: socket, generation: mine) }
+                await receiveLoop(socket: socket, generation: mine)
+                pinger.cancel()
+            }
+            let code = socket.closeCode
+            socket.cancel()
+            if self.socket === socket { self.socket = nil }
+            guard !Task.isCancelled, generation == mine else { break }
+            if endedByServer {
+                setPhase(.closed(code: code))
+                break
+            }
+            if code == Self.unauthorizedCode {
+                setPhase(.closed(code: code))
+                break
+            }
+            guard await shouldReconnect() else {
+                setPhase(.closed(code: code))
+                break
+            }
+            guard !Task.isCancelled, generation == mine, !endedByServer else { break }
+            setPhase(.reconnecting)
+            let delay = Self.reconnectDelay(attempt: attempt, random: random())
+            attempt += 1
+            do { try await sleep(delay) } catch { break }
+        }
+        if generation == mine { runTask = nil }
+    }
+
+    private func receiveLoop(socket: any CliSocket, generation mine: Int) async {
+        while !Task.isCancelled, generation == mine {
+            let message: CliSocketMessage
+            do { message = try await socket.receive() } catch { return }
+            guard generation == mine else { return }
+            lastRx = now()
+            rxCount &+= 1
+            attempt = 0
+            if handle(message) { return }
+        }
+    }
+
+    private func pingLoop(socket: any CliSocket, generation mine: Int) async {
+        var awaitingPong: (sentAt: Double, rxSnapshot: UInt64)?
+        while !Task.isCancelled, generation == mine {
+            do { try await sleep(Self.pingInterval) } catch { return }
+            guard !Task.isCancelled, generation == mine, phase == .open, !endedByServer else { return }
+            let at = now()
+            if let pending = awaitingPong {
+                if rxCount > pending.rxSnapshot {
+                    awaitingPong = nil
+                } else if at - pending.sentAt > Self.silenceLimit {
+                    socket.cancel()
+                    return
+                }
+            }
+            if awaitingPong == nil {
+                awaitingPong = (at, rxCount)
+            }
+            socket.send(.text(ComputerPreviewProtocol.pingMessage))
+        }
+    }
+
+    /// Returns true if the message terminated the stream (`state` with `status == .ended`).
+    private func handle(_ message: CliSocketMessage) -> Bool {
+        switch message {
+        case .data(let data):
+            if let frame = ComputerViewerFrame.decode(data) {
+                continuation.yield(.frame(frame))
+            }
+            return false
+        case .text(let text):
+            guard let parsed = ComputerViewerMessage.parse(Data(text.utf8)) else { return false }
+            if case .state(let state) = parsed, state.status == .ended {
+                endedByServer = true
+                continuation.yield(.message(parsed))
+                return true
+            }
+            continuation.yield(.message(parsed))
+            return false
+        }
+    }
+}

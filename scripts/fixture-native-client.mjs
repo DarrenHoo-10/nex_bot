@@ -1,7 +1,7 @@
 // Isolated Core, identity and model for local web development and native client verification.
 // Foreground launcher: node --experimental-strip-types scripts/fixture-native-client.mjs [--port=N]
 // Never touches user data. Owns one temp root and removes only that on exit.
-import { mkdtempSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +32,12 @@ const mcp = await startFakeMcp();
 // Thin proxy in front of the fake model so `reply` can stream slowly in many deltas.
 const streamQueue = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// The request body is already consumed (Node then marks `req` destroyed), so only the response tells us the client left.
+const waitTurnDelay = (ms, res) => new Promise((resolve) => {
+  const done = () => { clearTimeout(timer); res.off("close", done); resolve(); };
+  const timer = setTimeout(done, ms);
+  res.once("close", done);
+});
 const proxy = createServer((req, res) => { void (async () => {
   const chunks = []; for await (const c of req) chunks.push(c);
   const body = Buffer.concat(chunks);
@@ -44,6 +50,13 @@ const proxy = createServer((req, res) => { void (async () => {
     for (let i = 0; i < chars.length; i += size) { if (res.destroyed) return; frame({ content: chars.slice(i, i + size).join("") }); await sleep(450); }
     frame({}, "stop", { usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } });
     res.end("data: [DONE]\n\n"); return;
+  }
+  if (req.method === "POST" && req.url.includes("/chat/completions") && model.scripts.length > 0) {
+    const delayMs = model.scripts[0]?.delayMs;
+    if (typeof delayMs === "number" && delayMs > 0) {
+      await waitTurnDelay(delayMs, res);
+      if (res.destroyed) return;
+    }
   }
   if (req.method === "POST" && model.scripts.length === 0) model.scripts.push({ kind: "openai-text", text: "收到。这是夹具模型的默认回复。" });
   const upstream = await fetch(model.origin + req.url, { method: req.method, headers: { "content-type": req.headers["content-type"] ?? "application/json" }, ...(req.method === "POST" ? { body } : {}) });
@@ -123,7 +136,8 @@ Fake MCP    : ${mcp.origin}/mcp   (add it as a connector and test; tools: echo, 
 Model       : configured (state.config present)
 Temp dir    : ${root}
 PID         : ${process.pid}
-Commands (stdin): reply <text> | approval | devices | device-exec <deviceName|"device name"> <command> | send <agent> <text> | history <agent> <n> | revoke-others | forget <agent> |
+Commands (stdin): reply <text> | approval | devices | computer-on | computer-script <agent> <deviceName|"device name"> <jsonPath> | clear-scripts | preview-status |
+                  device-exec <deviceName|"device name"> <command> | send <agent> <text> | history <agent> <n> | revoke-others | forget <agent> |
                   memory <agent> <title> | <content> | routine <agent> <name> | peer | status | quit
 Ctrl-C or "quit" stops everything and removes only the temp dir.
 ======================================`);
@@ -144,7 +158,126 @@ async function command(line) {
   }
   else if (cmd === "devices") {
     const s = await api("state"), online = new Set(s.onlineDevices ?? []);
-    console.log(JSON.stringify({ hostDeviceId: s.hostDeviceId ?? null, devices: (s.devices ?? []).map((d) => ({ id: d.id, name: d.name, status: d.status, online: online.has(d.id) })) }, null, 1));
+    console.log(JSON.stringify({
+      hostDeviceId: s.hostDeviceId ?? null,
+      node: s.node ? { computer: s.node.computer, computerSupported: s.node.computerSupported, connected: s.node.connected, hosted: s.node.hosted } : null,
+      devices: (s.devices ?? []).map((d) => {
+        let caps = [];
+        try { caps = JSON.parse(String(d.capabilities_json ?? "[]")); } catch { caps = []; }
+        return {
+          id: d.id,
+          name: d.name,
+          status: d.status,
+          online: online.has(d.id),
+          isHost: d.id === s.hostDeviceId,
+          computer: Array.isArray(caps) && caps.includes("device.computer"),
+          computerPreview: Boolean(core.gateway?.supportsComputerPreview?.(d.id)),
+        };
+      }),
+    }, null, 1));
+  }
+  else if (cmd === "clear-scripts") {
+    // A stopped run leaves its remaining scripted turns queued; drop them before the next scripted run.
+    const dropped = model.scripts.length; model.scripts.length = 0; streamQueue.length = 0;
+    console.log(`OK cleared ${dropped} queued model turn(s)`);
+  }
+  else if (cmd === "preview-status") {
+    console.log("preview " + JSON.stringify({ viewers: core.computerPreview?.size ?? 0, streams: core.computerPreview?.activeStreams ?? 0, droppedFromDevice: core.gateway?.droppedPreviewMessages ?? 0, droppedBackpressure: core.computerPreview?.droppedBackpressureFrames ?? 0 }));
+  }
+  else if (cmd === "computer-on") {
+    const before = await api("state");
+    if (before.node?.hosted) throw new Error("host device is disabled in --web-dev/--web-preview mode");
+    await api("node", { computer: true });
+    const deadline = Date.now() + 5_000;
+    let latest = await api("state");
+    while (Date.now() < deadline) {
+      const hostId = latest.hostDeviceId;
+      const hostDev = (latest.devices ?? []).find((d) => d.id === hostId);
+      let caps = [];
+      try { caps = JSON.parse(String(hostDev?.capabilities_json ?? "[]")); } catch { caps = []; }
+      if (hostId && (latest.onlineDevices ?? []).includes(hostId) && Array.isArray(caps) && caps.includes("device.computer")) break;
+      await sleep(100);
+      latest = await api("state");
+    }
+    const hostId = latest.hostDeviceId ?? null;
+    console.log("OK host computer enabled: " + JSON.stringify({
+      hostDeviceId: hostId,
+      computer: Boolean(latest.node?.computer),
+      computerSupported: Boolean(latest.node?.computerSupported),
+      connected: Boolean(latest.node?.connected),
+      online: Boolean(hostId && (latest.onlineDevices ?? []).includes(hostId)),
+      computerPreview: Boolean(hostId && core.gateway?.supportsComputerPreview?.(hostId)),
+    }));
+  }
+  else if (cmd === "computer-script") {
+    const parsed = line.trim().slice(cmd.length).trim().match(/^(?:"([^"]+)"|(\S+))\s+(?:"([^"]+)"|(\S+))\s+(.+)$/);
+    if (!parsed) throw new Error('usage: computer-script <agent> <deviceName | "device name" | host> <jsonPath>');
+    const agentName = parsed[1] ?? parsed[2];
+    const deviceName = parsed[3] ?? parsed[4];
+    let jsonPath = parsed[5].trim();
+    if ((jsonPath.startsWith('"') && jsonPath.endsWith('"')) || (jsonPath.startsWith("'") && jsonPath.endsWith("'"))) {
+      jsonPath = jsonPath.slice(1, -1);
+    }
+    const bot = await botByName(agentName);
+    const s = await api("state");
+    const bound = (s.devices ?? []).filter((d) => d.status === "bound");
+    let matches = bound.filter((d) => d.name === deviceName);
+    if (matches.length === 0 && deviceName === "host" && s.hostDeviceId) {
+      matches = bound.filter((d) => d.id === s.hostDeviceId);
+    }
+    if (matches.length === 0) {
+      matches = bound.filter((d) => d.id === deviceName);
+    }
+    if (matches.length !== 1) throw new Error(`expected one bound device named ${JSON.stringify(deviceName)}, found ${matches.length}`);
+    const device = matches[0];
+    const raw = JSON.parse(readFileSync(path.resolve(jsonPath), "utf8"));
+    if (!Array.isArray(raw) || raw.length === 0) throw new Error("computer-script JSON must be a non-empty array of {operation, parameters?, delayMs?}");
+    const steps = raw.map((entry, idx) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`step[${idx}] must be an object`);
+      if (typeof entry.operation !== "string" || !entry.operation.trim()) throw new Error(`step[${idx}].operation must be a non-empty string`);
+      if (entry.parameters !== undefined && (!entry.parameters || typeof entry.parameters !== "object" || Array.isArray(entry.parameters))) {
+        throw new Error(`step[${idx}].parameters must be an object`);
+      }
+      if (entry.delayMs !== undefined && (typeof entry.delayMs !== "number" || !Number.isFinite(entry.delayMs) || entry.delayMs < 0)) {
+        throw new Error(`step[${idx}].delayMs must be a non-negative number`);
+      }
+      if (entry.risk !== undefined && entry.risk !== "standard" && entry.risk !== "dangerous") {
+        throw new Error(`step[${idx}].risk must be "standard" or "dangerous"`);
+      }
+      if (entry.riskReason !== undefined && typeof entry.riskReason !== "string") {
+        throw new Error(`step[${idx}].riskReason must be a string`);
+      }
+      return entry;
+    });
+    let pendingDelayMs = 0;
+    for (const step of steps) {
+      const callArgs = {
+        deviceId: device.id,
+        operation: step.operation.trim(),
+        ...(step.parameters !== undefined ? { parameters: step.parameters } : {}),
+        ...(step.risk !== undefined ? { risk: step.risk } : {}),
+        ...(step.riskReason !== undefined ? { riskReason: step.riskReason } : {}),
+      };
+      model.scripts.push({
+        kind: "openai-tool",
+        ...(pendingDelayMs > 0 ? { delayMs: pendingDelayMs } : {}),
+        calls: [{ id: "fixture-cu-" + randomBytes(4).toString("hex"), name: "computer_use", args: JSON.stringify(callArgs) }],
+      });
+      pendingDelayMs = typeof step.delayMs === "number" && step.delayMs > 0 ? step.delayMs : 0;
+    }
+    model.scripts.push({
+      kind: "openai-text",
+      ...(pendingDelayMs > 0 ? { delayMs: pendingDelayMs } : {}),
+      text: `已完成 ${steps.length} 步电脑操作。`,
+    });
+    let caps = [];
+    try { caps = JSON.parse(String(device.capabilities_json ?? "[]")); } catch { caps = []; }
+    const warn = Array.isArray(caps) && caps.includes("device.computer")
+      ? ""
+      : device.id === s.hostDeviceId
+        ? " (WARNING: host device does not have device.computer enabled yet; run `computer-on` first)"
+        : " (WARNING: device does not currently declare device.computer)";
+    console.log(`OK queued ${steps.length} computer_use step(s) for ${bot.name} on ${device.name} (${device.id}). Now \`send ${bot.name} <text>\`.${warn}`);
   }
   else if (cmd === "device-exec") {
     const parsed = line.trim().slice(cmd.length).trim().match(/^(?:"([^"]+)"|(\S+))\s+(.+)$/);

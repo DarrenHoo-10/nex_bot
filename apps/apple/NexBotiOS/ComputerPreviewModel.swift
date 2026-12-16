@@ -1,0 +1,599 @@
+import SwiftUI
+import UIKit
+import Observation
+import NexClientKit
+
+/// Presentation item for opening the full-screen computer preview viewer from `ChatView`.
+struct ComputerPreviewSessionTarget: Identifiable, Equatable {
+    enum Mode: Equatable {
+        case live(taskID: String, deviceID: String?, deviceName: String)
+        case demo(ComputerPreviewDemoPreset)
+    }
+
+    let id: String
+    let mode: Mode
+
+    static func live(taskID: String, deviceID: String?, deviceName: String) -> Self {
+        Self(id: "live:\(taskID)", mode: .live(taskID: taskID, deviceID: deviceID, deviceName: deviceName))
+    }
+
+    static func demo(_ preset: ComputerPreviewDemoPreset) -> Self {
+        Self(id: "demo:\(preset.rawValue):\(UUID().uuidString)", mode: .demo(preset))
+    }
+}
+
+/// Local demo presets used by DEBUG `computer-demo <state>` and RenderiOS snapshot tests.
+enum ComputerPreviewDemoPreset: String, CaseIterable, Equatable, Sendable {
+    case live
+    case connecting
+    case waiting
+    case locked
+    case pausedWithFrame = "paused-frame"
+    case unsupported
+    case ended
+    case stopping
+    case landscape
+    case delayed
+
+    static func fromCommandArgument(_ raw: String) -> ComputerPreviewDemoPreset {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case "", "live": return .live
+        case "connecting": return .connecting
+        case "waiting": return .waiting
+        case "locked": return .locked
+        case "paused-frame", "paused_frame", "paused": return .pausedWithFrame
+        case "unsupported": return .unsupported
+        case "ended": return .ended
+        case "stopping": return .stopping
+        case "landscape": return .landscape
+        case "delayed": return .delayed
+        default: return .live
+        }
+    }
+}
+
+/// Off-main-thread JPEG decoder that keeps only the latest incoming frame and drops stale ones before display.
+private final class LatestFrameDecoder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: (generation: UInt64, frame: ComputerViewerFrame)?
+    private var latestGeneration: UInt64 = 0
+    private var running = false
+    private var cancelled = false
+    private let onDecoded: @Sendable (UIImage, ComputerViewerFrame, UInt64) -> Void
+
+    init(onDecoded: @escaping @Sendable (UIImage, ComputerViewerFrame, UInt64) -> Void) {
+        self.onDecoded = onDecoded
+    }
+
+    func enqueue(_ frame: ComputerViewerFrame) {
+        let shouldStart: Bool = lock.withLock {
+            guard !cancelled else { return false }
+            latestGeneration &+= 1
+            pending = (latestGeneration, frame)
+            if running { return false }
+            running = true
+            return true
+        }
+        if shouldStart {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                self?.drainLoop()
+            }
+        }
+    }
+
+    func isCurrent(_ generation: UInt64) -> Bool {
+        lock.withLock { !cancelled && latestGeneration == generation }
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            pending = nil
+            latestGeneration &+= 1
+        }
+    }
+
+    private func drainLoop() {
+        while true {
+            let next: (generation: UInt64, frame: ComputerViewerFrame)? = lock.withLock {
+                guard !cancelled, let item = pending else {
+                    running = false
+                    return nil
+                }
+                pending = nil
+                return item
+            }
+            guard let item = next else { return }
+            guard let raw = UIImage(data: item.frame.jpeg) else { continue }
+            let decoded = raw.preparingForDisplay() ?? raw
+            guard isCurrent(item.generation) else { continue }
+            onDecoded(decoded, item.frame, item.generation)
+        }
+    }
+}
+
+/// Drives the full-screen computer-preview viewer from either a live `ComputerPreviewStream` or a local demo preset.
+@MainActor @Observable
+final class ComputerPreviewModel {
+    private(set) var state: ComputerPreviewState
+    private(set) var frameImage: UIImage?
+    private(set) var isDelayed = false
+    private(set) var stopError: String?
+    let isDemo: Bool
+    let forceCompactChrome: Bool
+
+    @ObservationIgnored private let workspace: WorkspaceStore?
+    @ObservationIgnored private var stream: ComputerPreviewStream?
+    @ObservationIgnored private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var stallTask: Task<Void, Never>?
+    @ObservationIgnored private var decoder: LatestFrameDecoder?
+    @ObservationIgnored private let now: @Sendable () -> Double
+
+    init(
+        workspace: WorkspaceStore,
+        taskID: String,
+        deviceID: String?,
+        deviceName: String,
+        now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.workspace = workspace
+        self.isDemo = false
+        self.forceCompactChrome = false
+        self.now = now
+        self.state = ComputerPreviewState(
+            taskId: taskID,
+            deviceId: deviceID,
+            deviceName: deviceName,
+            linkPhase: .connecting
+        )
+    }
+
+    init(
+        demo preset: ComputerPreviewDemoPreset,
+        now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.workspace = nil
+        self.isDemo = true
+        self.forceCompactChrome = (preset == .landscape)
+        self.now = now
+        let built = Self.makeDemo(preset: preset, now: now())
+        self.state = built.state
+        self.frameImage = built.image
+        self.isDelayed = built.delayed
+    }
+
+    var displayDeviceName: String {
+        let name = state.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "Mac" : name
+    }
+
+    func connect() {
+        guard !isDemo, !state.isEnded, stream == nil, let workspace else { return }
+        stopError = nil
+        let taskID = state.taskId
+        let timestamp = now()
+        if state.viewerStatus == nil {
+            state.apply(linkPhase: .connecting, now: timestamp)
+        }
+
+        let newStream = ComputerPreviewStream(
+            client: { @MainActor in workspace.client },
+            taskID: taskID,
+            shouldReconnect: { @MainActor [weak self, weak workspace] in
+                guard let self, !self.state.isEnded else { return false }
+                guard let task = workspace?.state?.tasks.first(where: { $0.id == taskID }) else { return true }
+                if !task.isUnfinished || ["succeeded", "failed", "cancelled"].contains(task.status) {
+                    let reason: ComputerViewerEndReason = switch task.status {
+                    case "cancelled": .cancelled
+                    case "failed": .failed
+                    default: .finished
+                    }
+                    self.state.apply(.state(ComputerViewerStateMessage(
+                        taskId: taskID,
+                        status: .ended,
+                        reason: reason.rawValue
+                    )), now: self.now())
+                    self.isDelayed = false
+                    return false
+                }
+                return true
+            }
+        )
+        stream = newStream
+
+        let newDecoder = LatestFrameDecoder { [weak self] image, frame, generation in
+            Task { @MainActor [weak self] in
+                guard let self, self.decoder?.isCurrent(generation) == true else { return }
+                self.frameImage = image
+                self.state.apply(frame: frame, now: self.now())
+                self.isDelayed = false
+            }
+        }
+        decoder = newDecoder
+
+        eventTask = Task { [weak self] in
+            for await event in newStream.events {
+                guard let self, !Task.isCancelled else { break }
+                self.handle(event)
+            }
+        }
+        stallTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { break }
+                self.refreshDelay()
+            }
+        }
+        Task { await newStream.start() }
+    }
+
+    func disconnect() {
+        guard !isDemo else { return }
+        eventTask?.cancel()
+        eventTask = nil
+        stallTask?.cancel()
+        stallTask = nil
+        decoder?.cancel()
+        decoder = nil
+        let activeStream = stream
+        stream = nil
+        if let activeStream {
+            Task { await activeStream.finish() }
+        }
+    }
+
+    func requestStop() {
+        guard !state.isEnded, !state.isStopping else { return }
+        stopError = nil
+        state.isStopping = true
+        guard !isDemo, let workspace else { return }
+        let taskID = state.taskId
+        Task { [weak self] in
+            do {
+                try await workspace.cancelTask(taskID)
+            } catch {
+                guard let self, !self.state.isEnded else { return }
+                self.state.isStopping = false
+                self.stopError = (error as? CoreError)?.message ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func handle(_ event: ComputerPreviewStream.Event) {
+        let at = now()
+        switch event {
+        case .link(let phase):
+            state.apply(linkPhase: phase, now: at)
+            if state.isEnded {
+                disconnect()
+            }
+            refreshDelay()
+        case .message(let message):
+            state.apply(message, now: at)
+            if state.isEnded {
+                isDelayed = false
+                disconnect()
+            } else {
+                refreshDelay()
+            }
+        case .frame(let frame):
+            // Mark activity immediately on receipt so decode latency never triggers a false stall.
+            state.lastActivityAt = at
+            isDelayed = false
+            decoder?.enqueue(frame)
+        }
+    }
+
+    private func refreshDelay() {
+        let next = state.isDelayed(now: now())
+        if next != isDelayed {
+            isDelayed = next
+        }
+    }
+
+    // MARK: - Demo & Snapshot Presets
+
+    private static func makeDemo(preset: ComputerPreviewDemoPreset, now: Double) -> (state: ComputerPreviewState, image: UIImage?, delayed: Bool) {
+        let device = "Fan 的 Mac mini"
+        let sampleSteps = [
+            ComputerViewerStep(callId: "c3", text: "点击按钮「提交评论」", status: .running, at: 300),
+            ComputerViewerStep(callId: "c2", text: "输入文本「已确认 PR 改动，可以合并」", status: .done, at: 200),
+            ComputerViewerStep(callId: "c1", text: "滚动页面至底部评论输入框", status: .done, at: 100),
+        ]
+        switch preset {
+        case .live, .landscape:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-live",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    app: "Safari",
+                    title: "Pull Request #418 · nexbot",
+                    linkPhase: .open,
+                    viewerStatus: .live,
+                    steps: sampleSteps,
+                    hasFrame: true,
+                    lastActivityAt: now
+                ),
+                ComputerPreviewMockImage.windowImage(),
+                false
+            )
+        case .delayed:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-delayed",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    app: "Safari",
+                    title: "Pull Request #418 · nexbot",
+                    linkPhase: .open,
+                    viewerStatus: .live,
+                    steps: sampleSteps,
+                    hasFrame: true,
+                    lastActivityAt: now - 10
+                ),
+                ComputerPreviewMockImage.windowImage(),
+                true
+            )
+        case .connecting:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-connecting",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    linkPhase: .connecting,
+                    viewerStatus: nil
+                ),
+                nil,
+                false
+            )
+        case .waiting:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-waiting",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    linkPhase: .open,
+                    viewerStatus: .waiting
+                ),
+                nil,
+                false
+            )
+        case .locked:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-locked",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    linkPhase: .open,
+                    viewerStatus: .paused,
+                    reason: ComputerPreviewPauseReason.screenLocked.rawValue
+                ),
+                nil,
+                false
+            )
+        case .pausedWithFrame:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-paused-frame",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    app: "Safari",
+                    title: "Pull Request #418 · nexbot",
+                    linkPhase: .open,
+                    viewerStatus: .paused,
+                    reason: ComputerPreviewPauseReason.windowHidden.rawValue,
+                    steps: Array(sampleSteps.dropFirst()),
+                    hasFrame: true,
+                    lastActivityAt: now
+                ),
+                ComputerPreviewMockImage.windowImage(),
+                false
+            )
+        case .unsupported:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-unsupported",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    linkPhase: .open,
+                    viewerStatus: .unsupported
+                ),
+                nil,
+                false
+            )
+        case .ended:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-ended",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    app: "Safari",
+                    title: "Pull Request #418 · nexbot",
+                    linkPhase: .open,
+                    viewerStatus: .ended,
+                    reason: ComputerViewerEndReason.cancelled.rawValue,
+                    steps: [
+                        ComputerViewerStep(callId: "c3", text: "点击按钮「提交评论」", status: .unknown, at: 300),
+                        ComputerViewerStep(callId: "c2", text: "输入文本「已确认 PR 改动，可以合并」", status: .done, at: 200),
+                        ComputerViewerStep(callId: "c1", text: "滚动页面至底部评论输入框", status: .done, at: 100),
+                    ],
+                    hasFrame: true,
+                    lastActivityAt: now
+                ),
+                ComputerPreviewMockImage.windowImage(),
+                false
+            )
+        case .stopping:
+            return (
+                ComputerPreviewState(
+                    taskId: "demo-stopping",
+                    deviceId: "dev-mac-mini",
+                    deviceName: device,
+                    app: "Safari",
+                    title: "Pull Request #418 · nexbot",
+                    linkPhase: .open,
+                    viewerStatus: .live,
+                    steps: sampleSteps,
+                    hasFrame: true,
+                    lastActivityAt: now,
+                    isStopping: true
+                ),
+                ComputerPreviewMockImage.windowImage(),
+                false
+            )
+        }
+    }
+}
+
+/// Renders a 640×420 synthetic macOS window frame with `UIGraphicsImageRenderer` for DEBUG demos and snapshot tests.
+enum ComputerPreviewMockImage {
+    static func windowImage() -> UIImage {
+        let size = CGSize(width: 640, height: 420)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+
+            // Base window surface
+            UIColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1).setFill()
+            cg.fill(CGRect(origin: .zero, size: size))
+
+            // macOS titlebar
+            let titleRect = CGRect(x: 0, y: 0, width: size.width, height: 38)
+            UIColor(red: 0.92, green: 0.94, blue: 0.97, alpha: 1).setFill()
+            cg.fill(titleRect)
+            UIColor(red: 0.82, green: 0.86, blue: 0.92, alpha: 1).setFill()
+            cg.fill(CGRect(x: 0, y: 37.5, width: size.width, height: 0.5))
+
+            // Traffic lights
+            let dots: [(CGFloat, UIColor)] = [
+                (16, UIColor(red: 1.0, green: 0.37, blue: 0.34, alpha: 1)),
+                (34, UIColor(red: 1.0, green: 0.74, blue: 0.18, alpha: 1)),
+                (52, UIColor(red: 0.15, green: 0.79, blue: 0.25, alpha: 1)),
+            ]
+            for (x, color) in dots {
+                color.setFill()
+                cg.fillEllipse(in: CGRect(x: x, y: 13, width: 12, height: 12))
+            }
+
+            // Address bar pill
+            let addressRect = CGRect(x: 170, y: 7, width: 300, height: 24)
+            UIColor.white.setFill()
+            UIBezierPath(roundedRect: addressRect, cornerRadius: 6).fill()
+            let addrAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 11, weight: .medium),
+                .foregroundColor: UIColor(red: 0.35, green: 0.42, blue: 0.52, alpha: 1),
+            ]
+            ("github.com/nexbot/pull/418" as NSString).draw(
+                in: CGRect(x: 242, y: 12, width: 190, height: 16),
+                withAttributes: addrAttrs
+            )
+
+            // Left sidebar
+            let sidebarRect = CGRect(x: 0, y: 38, width: 152, height: size.height - 38)
+            UIColor(red: 0.94, green: 0.96, blue: 0.99, alpha: 1).setFill()
+            cg.fill(sidebarRect)
+            UIColor(red: 0.86, green: 0.89, blue: 0.94, alpha: 1).setFill()
+            cg.fill(CGRect(x: 151.5, y: 38, width: 0.5, height: size.height - 38))
+
+            let navItems = ["概览", "文件变更 (6)", "检查项 ✓", "评论 (3)"]
+            for (index, title) in navItems.enumerated() {
+                let y = CGFloat(56 + index * 32)
+                if index == 3 {
+                    UIColor(red: 0.21, green: 0.41, blue: 0.91, alpha: 0.12).setFill()
+                    UIBezierPath(roundedRect: CGRect(x: 10, y: y - 4, width: 132, height: 26), cornerRadius: 6).fill()
+                }
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 12, weight: index == 3 ? .semibold : .regular),
+                    .foregroundColor: index == 3
+                        ? UIColor(red: 0.21, green: 0.41, blue: 0.91, alpha: 1)
+                        : UIColor(red: 0.28, green: 0.34, blue: 0.44, alpha: 1),
+                ]
+                (title as NSString).draw(at: CGPoint(x: 20, y: y), withAttributes: attrs)
+            }
+
+            // Main content card
+            let cardRect = CGRect(x: 172, y: 56, width: 448, height: 172)
+            UIColor.white.setFill()
+            let cardPath = UIBezierPath(roundedRect: cardRect, cornerRadius: 10)
+            cardPath.fill()
+            UIColor(red: 0.86, green: 0.89, blue: 0.94, alpha: 1).setStroke()
+            cardPath.lineWidth = 1
+            cardPath.stroke()
+
+            let headingAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 15, weight: .semibold),
+                .foregroundColor: UIColor(red: 0.08, green: 0.12, blue: 0.18, alpha: 1),
+            ]
+            ("feat(ios): 添加 Mac 实时画面观察窗口" as NSString).draw(at: CGPoint(x: 190, y: 72), withAttributes: headingAttrs)
+
+            // Green status badge
+            let badgeRect = CGRect(x: 190, y: 98, width: 78, height: 22)
+            UIColor(red: 0.09, green: 0.64, blue: 0.29, alpha: 0.14).setFill()
+            UIBezierPath(roundedRect: badgeRect, cornerRadius: 11).fill()
+            let badgeAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: UIColor(red: 0.09, green: 0.55, blue: 0.24, alpha: 1),
+            ]
+            ("全部检查通过" as NSString).draw(at: CGPoint(x: 198, y: 102), withAttributes: badgeAttrs)
+
+            // Code diff bars
+            let lines: [(CGFloat, UIColor)] = [
+                (380, UIColor(red: 0.90, green: 0.97, blue: 0.92, alpha: 1)),
+                (340, UIColor(red: 0.90, green: 0.97, blue: 0.92, alpha: 1)),
+                (290, UIColor(red: 0.94, green: 0.96, blue: 0.98, alpha: 1)),
+                (360, UIColor(red: 0.94, green: 0.96, blue: 0.98, alpha: 1)),
+            ]
+            for (idx, item) in lines.enumerated() {
+                item.1.setFill()
+                UIBezierPath(roundedRect: CGRect(x: 190, y: CGFloat(132 + idx * 20), width: item.0, height: 12), cornerRadius: 3).fill()
+            }
+
+            // Comment box card
+            let boxRect = CGRect(x: 172, y: 244, width: 448, height: 152)
+            UIColor.white.setFill()
+            let boxPath = UIBezierPath(roundedRect: boxRect, cornerRadius: 10)
+            boxPath.fill()
+            UIColor(red: 0.86, green: 0.89, blue: 0.94, alpha: 1).setStroke()
+            boxPath.lineWidth = 1
+            boxPath.stroke()
+
+            let inputRect = CGRect(x: 188, y: 260, width: 416, height: 74)
+            UIColor(red: 0.97, green: 0.98, blue: 1.0, alpha: 1).setFill()
+            let inputPath = UIBezierPath(roundedRect: inputRect, cornerRadius: 8)
+            inputPath.fill()
+            UIColor(red: 0.82, green: 0.86, blue: 0.93, alpha: 1).setStroke()
+            inputPath.lineWidth = 1
+            inputPath.stroke()
+
+            let bodyAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 13),
+                .foregroundColor: UIColor(red: 0.14, green: 0.18, blue: 0.25, alpha: 1),
+            ]
+            ("已确认 PR 改动，单元测试和渲染截图全部通过，可以合并。" as NSString).draw(
+                in: CGRect(x: 200, y: 274, width: 392, height: 48),
+                withAttributes: bodyAttrs
+            )
+
+            // Highlighted primary button being clicked by bot
+            let buttonRect = CGRect(x: 508, y: 348, width: 96, height: 32)
+            UIColor(red: 0.21, green: 0.41, blue: 0.91, alpha: 1).setFill()
+            UIBezierPath(roundedRect: buttonRect, cornerRadius: 8).fill()
+            // Focus ring around the target button
+            UIColor(red: 0.21, green: 0.41, blue: 0.91, alpha: 0.35).setStroke()
+            let ring = UIBezierPath(roundedRect: buttonRect.insetBy(dx: -3, dy: -3), cornerRadius: 11)
+            ring.lineWidth = 2.5
+            ring.stroke()
+
+            let btnAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
+                .foregroundColor: UIColor.white,
+            ]
+            ("提交评论" as NSString).draw(at: CGPoint(x: 530, y: 356), withAttributes: btnAttrs)
+        }
+    }
+}

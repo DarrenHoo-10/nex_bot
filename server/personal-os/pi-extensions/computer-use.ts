@@ -11,7 +11,7 @@ const operationSchema = Type.Union(
   ],
   {
     description:
-      "cua-driver 操作名。常用：tools、check_permissions、list_apps、list_windows、launch_app、get_window_state、get_desktop_state、click、double_click、right_click、type_text、set_value、press_key、hotkey、scroll、drag、invoke_menu、run_steps、verify_state、zoom、bring_to_front、set_window_frame、clipboard_read、clipboard_write。",
+      "电脑操作名（macOS 默认 NexComputer，其他平台 cua-driver，操作名一致）。常用：tools、check_permissions、list_apps、list_windows、launch_app、get_window_state、get_desktop_state、click、double_click、right_click、type_text、set_value、press_key、hotkey、scroll、drag、invoke_menu、run_steps、verify_state、zoom、bring_to_front、set_window_frame、clipboard_read、clipboard_write。",
   },
 );
 
@@ -31,10 +31,10 @@ export const computerUseParameters = Type.Object({
 });
 
 export const computerUseDescription =
-  "基于 cua-driver 在已授权的 Windows / macOS / Linux 设备上观察、操控并验证桌面应用界面（Computer Use）。先用 device.inventory 确认目标设备 computer=true；优先 list_windows/launch_app 定位窗口，用 get_window_state(query) 获取无障碍树与截图，再用 element_token 或 run_steps(steps, observe:{}) 执行后台输入并验证结果。";
+  "在已授权的 Windows / macOS / Linux 设备上（macOS 默认 NexComputer，其他平台 cua-driver）观察、操控并验证桌面应用界面（Computer Use）。先用 device.inventory 确认目标设备 computer=true；优先 list_windows/launch_app 定位窗口，用 get_window_state(query) 获取无障碍树与截图，再用 element_token 或 run_steps(steps, observe:{}) 执行后台输入并验证结果。";
 
 export const computerUsePromptSnippet =
-  "通过 cua-driver 操控已授权 Windows/macOS/Linux 电脑的桌面界面（观察窗口/桌面、点击、输入、快捷键、菜单、剪贴板、run_steps 批量执行）。";
+  "操控已授权 Windows/macOS/Linux 电脑的桌面界面（观察窗口/桌面、点击、输入、快捷键、菜单、剪贴板、run_steps 批量执行）。";
 
 export const computerUsePromptGuidelines = [
   "操作电脑 GUI 前先确认目标设备已开启 computer 能力（device.inventory），未指定设备时优先 currentClient.deviceId；macOS 遇黑屏或空树先调用 operation='check_permissions'。",
@@ -43,7 +43,7 @@ export const computerUsePromptGuidelines = [
 ];
 
 /**
- * First-party Pi extension for NexBot Computer Use (`@trycua/cua-driver`).
+ * First-party Pi extension for NexBot Computer Use (NexComputer on macOS, `@trycua/cua-driver` elsewhere).
  *
  * Registers the `computer_use` tool through Pi's standard `ExtensionAPI` and
  * bridges execution through NexBot Core → DCP WebSocket → the target Windows/macOS

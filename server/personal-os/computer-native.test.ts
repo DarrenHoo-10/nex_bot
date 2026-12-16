@@ -31,12 +31,28 @@ function serve(input, output) {
   readline.createInterface({ input }).on("line", line => {
     const { id, method, params } = JSON.parse(line);
     const send = response => output.write(JSON.stringify({ id, ...response }) + "\n");
-    fs.appendFileSync(process.env.NEX_TEST_LOG, JSON.stringify({ id, method, name: params.name }) + "\n");
+    fs.appendFileSync(process.env.NEX_TEST_LOG, JSON.stringify({ id, method, name: params.name, params }) + "\n");
     if (method === "ping") return send({ result: { mode: process.argv[2] } });
     if (method === "tools/list") return send({ result: { tools: [
       { name: "list_windows", description: "windows", inputSchema: { type: "object" } },
       { name: "kill_app", inputSchema: {} }
     ] } });
+    if (method === "cancel") return send({ result: { cancelled: !!held } });
+    if (method === "frame/capture") {
+      if (params.window_id === 404) return send({ error: { code: "window_not_found", message: "window gone" } });
+      if (params.window_id === 403) return send({ error: { code: "permission_denied", message: "no screen recording" } });
+      const hash = "hash-" + params.pid + "-" + params.window_id;
+      const unchanged = params.previous_hash === hash;
+      return send({ result: {
+        hash,
+        unchanged,
+        width: 640,
+        height: 480,
+        frame: { x: 10, y: 20, width: 640, height: 480 },
+        captured_at: 1700000000000,
+        ...(unchanged ? {} : { mime_type: "image/jpeg", jpeg: "ZmFrZWpwZWc=" })
+      } });
+    }
     if (method !== "tools/call") throw Error("unexpected method");
     const { name, arguments: args } = params;
     if (name === "disconnect") return input === process.stdin ? process.exit(0) : output.destroy();
@@ -111,7 +127,7 @@ function fixture(platform: NodeJS.Platform = "darwin") {
   }
   function calls() {
     return readFileSync(log, "utf8").trim().split("\n").map((line) =>
-      JSON.parse(line) as { id: number; method: string; name?: string });
+      JSON.parse(line) as { id: number; method: string; name?: string; params?: Record<string, unknown> });
   }
   return { executor, root, applications, binary, socketPath, embedded, cua, serve, calls };
 }
@@ -148,7 +164,7 @@ describe.skipIf(process.platform === "win32").each(["stdio", "socket"] as const)
     expect(JSON.parse(await driver.listToolsJson()).tools[0].name).toBe("list_windows");
   });
 
-  it("shares startup, matches out-of-order replies by id and discards late replies after abort", async () => {
+  it("shares startup, matches out-of-order replies by id, sends cancel on abort and discards late replies", async () => {
     const { call, calls } = await driverFixture(mode);
     const slow = call("hold", { text: "first" });
     expect((await call("second", { delay: 10 })).text).toBe("second");
@@ -161,8 +177,78 @@ describe.skipIf(process.platform === "win32").each(["stdio", "socket"] as const)
     await expect(aborted).rejects.toThrow(/aborted/);
     await expect(call("never_sent", {}, controller.signal)).rejects.toBeInstanceOf(Error);
     expect((await call("release")).text).toBe("release");
-    expect(calls().map((entry) => entry.id)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(calls().map((entry) => entry.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     expect(calls().filter((entry) => entry.method === "ping")).toHaveLength(1);
+    const cancels = calls().filter((entry) => entry.method === "cancel");
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0].params).toEqual({ id: 5 });
+  });
+
+  it("captures preview frames over frame/capture, respects previous_hash and propagates error codes", async () => {
+    const { driver, calls } = await driverFixture(mode);
+    expect(driver.supportsPreview).toBe(true);
+    const first = await driver.captureFrame({
+      pid: 812,
+      windowId: 3616,
+      maxDimension: 960,
+      quality: 0.55,
+    });
+    expect(first).toEqual({
+      hash: "hash-812-3616",
+      unchanged: false,
+      width: 640,
+      height: 480,
+      frame: { x: 10, y: 20, width: 640, height: 480 },
+      capturedAt: 1700000000000,
+      mimeType: "image/jpeg",
+      jpeg: "ZmFrZWpwZWc=",
+    });
+
+    const second = await driver.captureFrame({
+      pid: 812,
+      windowId: 3616,
+      maxDimension: 960,
+      quality: 0.55,
+      previousHash: first.hash,
+    });
+    expect(second).toMatchObject({
+      hash: "hash-812-3616",
+      unchanged: true,
+      width: 640,
+      height: 480,
+    });
+    expect(second.jpeg).toBeUndefined();
+
+    await expect(driver.captureFrame({ pid: 812, windowId: 404 })).rejects.toMatchObject({
+      code: "window_not_found",
+      message: "window gone",
+    });
+    await expect(driver.captureFrame({ pid: 812, windowId: 403 })).rejects.toMatchObject({
+      code: "permission_denied",
+    });
+    await expect(driver.captureFrame({ pid: 812, windowId: 0 })).rejects.toMatchObject({
+      code: "invalid_arguments",
+    });
+    await expect(driver.captureFrame({ pid: 0, windowId: 3616 })).rejects.toMatchObject({
+      code: "invalid_arguments",
+    });
+
+    const frameCalls = calls().filter((entry) => entry.method === "frame/capture");
+    expect(frameCalls).toHaveLength(4);
+    expect(frameCalls[0].params).toEqual({
+      pid: 812,
+      window_id: 3616,
+      max_dimension: 960,
+      quality: 0.55,
+    });
+    expect(frameCalls[1].params).toEqual({
+      pid: 812,
+      window_id: 3616,
+      max_dimension: 960,
+      quality: 0.55,
+      previous_hash: "hash-812-3616",
+    });
+    expect(calls().some((entry) => entry.method === "tools/call")).toBe(false);
   });
 
   it("drops a canceled input while the shared connection is starting", async () => {
@@ -203,25 +289,33 @@ describe("computer provider discovery", () => {
     const { executor, socketPath, binary, cua, embedded } = fixture();
     expect(executor.available()).toBe(false);
     expect(executor.provider).toBe("none");
+    expect(executor.supportsPreview()).toBe(false);
     await expect(executor.load()).rejects.toThrow("运行时");
     embedded();
     vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", "cua");
     expect(executor.available()).toBe(false);
+    expect(executor.supportsPreview()).toBe(false);
     rmSync(binary);
     vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", undefined);
     cua();
     expect(executor.provider).toBe("cua");
+    expect(executor.supportsPreview()).toBe(false);
     vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", "native");
     expect(executor.available()).toBe(false);
+    expect(executor.supportsPreview()).toBe(false);
     vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", undefined);
     writeFileSync(socketPath, "");
     expect(executor.provider).toBe("nex-computer:standalone");
+    expect(executor.supportsPreview()).toBe(true);
     embedded();
     expect(executor.available()).toBe(true);
     expect(executor.provider).toBe("nex-computer:embedded");
+    expect(executor.supportsPreview()).toBe(true);
     vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", "cua");
     expect(executor.provider).toBe("cua");
+    expect(executor.supportsPreview()).toBe(false);
     expect(await executor.execute("tools", {}, 1000)).toMatchObject({ provider: "cua", tools: [] });
+    expect(executor.supportsPreview()).toBe(false);
     expect(launch).not.toHaveBeenCalled();
   });
 
@@ -233,6 +327,7 @@ describe("computer provider discovery", () => {
     cua();
     expect(executor.provider).toBe("cua");
     expect(executor.available()).toBe(true);
+    expect(executor.supportsPreview()).toBe(false);
   });
 
   it.skipIf(process.platform === "win32")("launches the first installed app via LaunchServices only when needed", async () => {
@@ -287,6 +382,7 @@ process.stdin.once("data", () => {
     const [a, b] = await Promise.all([f.executor.load(), f.executor.load()]);
     expect(a).toBe(b);
     expect(f.executor.provider).toBe("cua");
+    expect(f.executor.supportsPreview()).toBe(false);
     expect(await f.executor.execute("tools", {}, 1000)).toMatchObject({ provider: "cua" });
     expect(warn).toHaveBeenCalledExactlyOnceWith("NexComputer connection failed, falling back to cua");
   });

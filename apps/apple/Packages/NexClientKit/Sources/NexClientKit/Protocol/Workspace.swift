@@ -87,6 +87,14 @@ public struct AgentTask: RowBacked {
     public var objective: String { row.string("objective") ?? "" }
     public var origin: String { row.string("origin") ?? "" }
     public var activeTool: String? { row.string("active_tool") }
+    /// Target device of this task's most recent `device.computer` call, or nil when absent/null.
+    public var computerDeviceId: String? {
+        row.string("computer_device_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// Name of that device (`devices[]` is absent from chat-scoped state), or nil.
+    public var computerDeviceName: String? {
+        row.string("computer_device_name").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     /// Nil while the task is unfinished.
     public var endedAt: Date? { dateFromMilliseconds(row.double("ended_at")) }
@@ -212,6 +220,36 @@ public struct WorkspaceState: Codable, Sendable {
     public func unfinishedTask(botID: String) -> AgentTask? { tasks.first { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished } }
     /// All unfinished main-chat tasks of a bot, newest first.
     public func unfinishedTasks(botID: String) -> [AgentTask] { tasks.filter { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished } }
+    /// Task statuses eligible for the live computer-preview entry bar.
+    public static let activeComputerTaskStatuses: Set<String> = ["queued", "running", "awaiting_approval"]
+    /// Most recently started active task of `botID` that has a non-empty `computerDeviceId`.
+    public func activeComputerTask(botID: String) -> AgentTask? {
+        var best: AgentTask?
+        for task in tasks {
+            guard task.botID == botID,
+                  task.isUnfinished,
+                  Self.activeComputerTaskStatuses.contains(task.status),
+                  task.computerDeviceId != nil else { continue }
+            if let current = best {
+                if let candidateDate = task.createdAt {
+                    if let currentDate = current.createdAt {
+                        if candidateDate > currentDate { best = task }
+                    } else {
+                        best = task
+                    }
+                }
+            } else {
+                best = task
+            }
+        }
+        return best
+    }
+    /// Looks up a device's display name by id from `devices[]`.
+    public func deviceName(for deviceID: String) -> String? {
+        guard let raw = devices.first(where: { $0.id == deviceID })?.name else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
     public func jobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID } }
     /// Jobs that still need the assistant or the user.
     public func openJobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID && $0.isOpen } }

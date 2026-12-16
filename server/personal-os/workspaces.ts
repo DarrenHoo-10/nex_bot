@@ -1,3 +1,4 @@
+import { COMPUTER_STREAM_PATH } from "../../shared/computer-preview.ts";
 import { DICTATION_PATH } from "../../shared/dictation.ts";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, lstatSync } from "node:fs";
@@ -156,7 +157,8 @@ export async function createWorkspaceService(options: AppOptions) {
     primary.server.removeListener("upgrade", primary.handleUpgrade);
     primary.server.on("upgrade", (request, socket, head) => {
       const bearer = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
-      if (request.url === CLI_STREAM_PATH || request.url === DICTATION_PATH) {
+      const pathname = (request.url ?? "").split("?")[0];
+      if (pathname === CLI_STREAM_PATH || request.url === DICTATION_PATH || pathname === COMPUTER_STREAM_PATH) {
         // Browser streams use the nex cookie. The workspace owning that session authenticates the upgrade.
         if (closing) { socket.destroy(); return; }
         const token = bearer || request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) || "";

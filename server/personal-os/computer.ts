@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { PREVIEW_JPEG_QUALITY, PREVIEW_MAX_DIMENSION } from "../../shared/computer-preview.ts";
 import { secretRefsIn } from "../../shared/secrets.ts";
 import { NexComputerDriver, type NexComputerTarget } from "./computer-native.ts";
 import { phoneReads } from "./phone.ts";
@@ -64,6 +65,7 @@ const RUN_STEPS_ALLOWED_TOOLS = new Set([
 const FORBIDDEN_KEYS = ["session", "session_id", "socket", "url", "profile", "screenshot_out_file"] as const;
 const OBSERVATION_TTL_MS = 120_000;
 const MAX_TRACKED_SNAPSHOTS = 64;
+const MAX_TRACKED_WINDOW_META = 256;
 const WINDOW_ONLY_OPERATIONS = new Set([
   "get_window_state",
   "verify_state",
@@ -112,8 +114,45 @@ export interface NativeResult {
   action?: { completion: number };
 }
 
+export interface FrameCaptureParams {
+  pid: number;
+  windowId: number;
+  maxDimension?: number;
+  quality?: number;
+  previousHash?: string;
+  signal?: AbortSignal;
+}
+
+export interface CapturedFrame {
+  hash: string;
+  unchanged: boolean;
+  width: number;
+  height: number;
+  frame: { x: number; y: number; width: number; height: number };
+  capturedAt: number;
+  mimeType?: string;
+  jpeg?: string;
+}
+
+export type PreviewWindowTarget = {
+  callId: string;
+  pid: number;
+  windowId: number;
+  app?: string;
+  title?: string;
+};
+
+export type PreviewDesktopTarget = {
+  callId: string;
+  desktop: true;
+};
+
+export type PreviewTarget = PreviewWindowTarget | PreviewDesktopTarget;
+
 export interface Driver {
+  readonly supportsPreview?: boolean;
   callTool(name: string, args: string, options: { signal: AbortSignal }): Promise<NativeResult>;
+  captureFrame?(params: FrameCaptureParams): Promise<CapturedFrame>;
   listToolsJson(): Promise<string>;
   shutdown(): Promise<void>;
   uniffiDestroy?(): void;
@@ -180,14 +219,28 @@ function extractSnapshotId(structured: unknown): string | undefined {
   return undefined;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function extractWindowMeta(obj: unknown): { app?: string; title?: string } {
+  if (!isPlainObject(obj)) return {};
+  const app = nonEmptyString(obj.app_name) ?? nonEmptyString(obj.app) ?? nonEmptyString(obj.owner_name);
+  const title = nonEmptyString(obj.window_title) ?? nonEmptyString(obj.title);
+  return { ...(app ? { app } : {}), ...(title ? { title } : {}) };
+}
+
 export class ComputerExecutor {
   private activeProvider?: ComputerTarget["provider"];
+  private activeDriver?: Driver;
   private loading?: Promise<Driver>;
   private readonly observed = new Map<string, number>();
   private readonly listedWindows = new Map<string, number>();
   private readonly snapshots = new Map<string, { pid: number; windowId: number; windowKey: string }>();
+  private readonly windowMeta = new Map<string, { app?: string; title?: string }>();
   private readonly foregroundAllowed = new Set<string>();
   private desktopObservedAt = 0;
+  private currentPreviewTarget?: PreviewTarget;
 
   readonly resources: string;
   private readonly platform: NodeJS.Platform;
@@ -236,6 +289,40 @@ export class ComputerExecutor {
     return this.select().provider !== "none";
   }
 
+  supportsPreview(): boolean {
+    if (this.activeDriver) {
+      return this.activeDriver.supportsPreview ?? typeof this.activeDriver.captureFrame === "function";
+    }
+    const provider = this.provider;
+    return provider === "nex-computer:embedded" || provider === "nex-computer:standalone";
+  }
+
+  get previewTarget(): PreviewTarget | undefined {
+    return this.currentPreviewTarget;
+  }
+
+  async capturePreviewFrame(previousHash?: string, signal?: AbortSignal): Promise<CapturedFrame> {
+    const target = this.currentPreviewTarget;
+    if (!target) {
+      throw Object.assign(new Error("No preview window target"), { code: "no_window" });
+    }
+    if ("desktop" in target) {
+      throw Object.assign(new Error("Preview target is desktop scope"), { code: "desktop_scope" });
+    }
+    const driver = await this.load();
+    if (!driver.captureFrame) {
+      throw Object.assign(new Error("Computer driver does not support preview frame capture"), { code: "unsupported" });
+    }
+    return driver.captureFrame({
+      pid: target.pid,
+      windowId: target.windowId,
+      maxDimension: PREVIEW_MAX_DIMENSION,
+      quality: PREVIEW_JPEG_QUALITY,
+      ...(previousHash ? { previousHash } : {}),
+      ...(signal ? { signal } : {}),
+    });
+  }
+
   async load() {
     return this.loading ??= this.loadDriver().catch((error) => {
       this.loading = undefined;
@@ -252,6 +339,7 @@ export class ComputerExecutor {
     try {
       await driver.connect();
       this.activeProvider = target.provider;
+      this.activeDriver = driver;
       return driver;
     } catch (error) {
       await driver.shutdown();
@@ -273,6 +361,7 @@ export class ComputerExecutor {
     const sdk = await import(pathToFileURL(path.join(this.resources, "sdk.mjs")).href);
     const driver = sdk.CuaDriver.create({ embedded: true }) as Driver;
     this.activeProvider = "cua";
+    this.activeDriver = driver;
     return driver;
   }
 
@@ -284,6 +373,73 @@ export class ComputerExecutor {
       const oldest = this.snapshots.keys().next().value;
       if (oldest) this.snapshots.delete(oldest);
     }
+  }
+
+  private rememberWindowMeta(pid: number, windowId: number, meta: { app?: string; title?: string }) {
+    if (!meta.app && !meta.title) return;
+    const key = `${pid}:${windowId}`;
+    const prev = this.windowMeta.get(key);
+    const app = meta.app ?? prev?.app;
+    const title = meta.title ?? prev?.title;
+    const merged = {
+      ...(app ? { app } : {}),
+      ...(title ? { title } : {}),
+    };
+    this.windowMeta.delete(key);
+    this.windowMeta.set(key, merged);
+    if (this.windowMeta.size > MAX_TRACKED_WINDOW_META) {
+      const oldest = this.windowMeta.keys().next().value;
+      if (oldest) this.windowMeta.delete(oldest);
+    }
+    if (
+      this.currentPreviewTarget &&
+      !("desktop" in this.currentPreviewTarget) &&
+      this.currentPreviewTarget.pid === pid &&
+      this.currentPreviewTarget.windowId === windowId
+    ) {
+      this.currentPreviewTarget = {
+        callId: this.currentPreviewTarget.callId,
+        pid,
+        windowId,
+        ...(app ? { app } : {}),
+        ...(title ? { title } : {}),
+      };
+    }
+  }
+
+  private rememberListedWindowsMeta(windows: unknown) {
+    if (!Array.isArray(windows)) return;
+    for (const win of windows) {
+      if (!isPlainObject(win)) continue;
+      const pid = positiveInt(win.pid);
+      const windowId = positiveInt(win.window_id);
+      if (pid && windowId) {
+        this.rememberWindowMeta(pid, windowId, extractWindowMeta(win));
+      }
+    }
+  }
+
+  private setPreviewWindow(callId: string, pid: number, windowId: number, parameters?: Record<string, unknown>) {
+    const paramMeta = parameters
+      ? {
+          ...extractWindowMeta(parameters),
+          ...extractWindowMeta(parameters.target),
+        }
+      : {};
+    const cached = this.windowMeta.get(`${pid}:${windowId}`);
+    const app = cached?.app ?? paramMeta.app;
+    const title = cached?.title ?? paramMeta.title;
+    this.currentPreviewTarget = {
+      callId,
+      pid,
+      windowId,
+      ...(app ? { app } : {}),
+      ...(title ? { title } : {}),
+    };
+  }
+
+  private setPreviewDesktop(callId: string) {
+    this.currentPreviewTarget = { callId, desktop: true };
   }
 
   private resolveTargetFromToken(token: unknown): { pid: number; windowId: number; windowKey: string } | undefined {
@@ -444,7 +600,13 @@ export class ComputerExecutor {
     }
   }
 
-  async execute(operation: string, parameters: Record<string, unknown>, timeout: number, signal?: AbortSignal) {
+  async execute(
+    operation: string,
+    parameters: Record<string, unknown>,
+    timeout: number,
+    signal?: AbortSignal,
+    callId?: string,
+  ) {
     if (!computerOperations.includes(operation)) throw new Error("不支持的 computer use 操作");
     checkForbiddenKeys(parameters);
     if (secretRefsIn(parameters).length > 0) {
@@ -508,6 +670,24 @@ export class ComputerExecutor {
     const activeTargets = runStepsInfo ? runStepsInfo.targets : resolvedTarget ? [resolvedTarget] : [];
     const isWrite = !computerReads.includes(operation);
 
+    const previewCallId = callId ?? "";
+    if (operation === "get_desktop_state") {
+      this.setPreviewDesktop(previewCallId);
+    } else if (operation === "run_steps" && runStepsInfo) {
+      const lastTarget = runStepsInfo.targets.at(-1);
+      if (lastTarget?.kind === "desktop") {
+        this.setPreviewDesktop(previewCallId);
+      } else if (runStepsInfo.primaryWindow?.pid && runStepsInfo.primaryWindow.windowId) {
+        this.setPreviewWindow(previewCallId, runStepsInfo.primaryWindow.pid, runStepsInfo.primaryWindow.windowId, parameters);
+      }
+    } else if (resolvedTarget) {
+      if (resolvedTarget.kind === "desktop") {
+        this.setPreviewDesktop(previewCallId);
+      } else if (resolvedTarget.pid && resolvedTarget.windowId) {
+        this.setPreviewWindow(previewCallId, resolvedTarget.pid, resolvedTarget.windowId, parameters);
+      }
+    }
+
     let result: NativeResult;
     try {
       const callSignal = signal
@@ -537,6 +717,7 @@ export class ComputerExecutor {
             this.listedWindows.set(`${win.pid}:${win.window_id}`, Date.now());
           }
         }
+        this.rememberListedWindowsMeta(structured.windows);
       }
     } else if (operation === "launch_app" && !result.isError && Array.isArray(structured?.windows)) {
       for (const win of structured.windows) {
@@ -544,6 +725,7 @@ export class ComputerExecutor {
           this.listedWindows.set(`${win.pid}:${win.window_id}`, Date.now());
         }
       }
+      this.rememberListedWindowsMeta(structured.windows);
     } else if (operation === "get_window_state" && resolvedTarget?.windowKey) {
       if (!result.isError) {
         this.observed.set(resolvedTarget.windowKey, Date.now());
@@ -551,11 +733,15 @@ export class ComputerExecutor {
         if (snapshotId && resolvedTarget.pid && resolvedTarget.windowId) {
           this.rememberSnapshot(snapshotId, resolvedTarget.pid, resolvedTarget.windowId);
         }
+        if (resolvedTarget.pid && resolvedTarget.windowId) {
+          this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
+        }
       } else {
         this.observed.delete(resolvedTarget.windowKey);
       }
     } else if (operation === "get_desktop_state") {
       this.desktopObservedAt = result.isError ? 0 : Date.now();
+      if (!result.isError) this.rememberListedWindowsMeta(structured?.windows);
     } else if (operation === "run_steps" && runStepsInfo) {
       this.consumeTargets(runStepsInfo.targets);
       const primary = runStepsInfo.primaryWindow;
@@ -563,6 +749,8 @@ export class ComputerExecutor {
         this.observed.set(primary.windowKey, Date.now());
         const snapshotId = extractSnapshotId(structured);
         if (snapshotId) this.rememberSnapshot(snapshotId, primary.pid, primary.windowId);
+        const obs = isPlainObject(structured?.observation) ? structured.observation : structured;
+        this.rememberWindowMeta(primary.pid, primary.windowId, extractWindowMeta(obs));
       }
       if (primary?.windowKey) {
         if (hasBackgroundUnavailable(result)) this.foregroundAllowed.add(primary.windowKey);
@@ -574,6 +762,8 @@ export class ComputerExecutor {
         if (hasBackgroundUnavailable(result)) this.foregroundAllowed.add(resolvedTarget.windowKey);
         else this.foregroundAllowed.delete(resolvedTarget.windowKey);
       }
+    } else if (!result.isError && resolvedTarget?.pid && resolvedTarget.windowId) {
+      this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
     }
 
     // Preserve native screenshot IDs/coordinates and image bytes. Never paste
@@ -589,6 +779,7 @@ export class ComputerExecutor {
   }
 
   async close() {
+    this.activeDriver = undefined;
     if (this.loading) {
       const driver = await this.loading.catch(() => undefined);
       if (driver) {

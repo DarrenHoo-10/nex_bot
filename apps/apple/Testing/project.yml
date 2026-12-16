@@ -55,6 +55,7 @@ targetTemplates:
       - path: ../Shared/AgentWorkbenchInspector.swift
       - path: ../Shared/ChatSkillPicker.swift
       - path: ../Shared/AgentImages.swift
+      - path: ../Shared/ImageClipboard.swift
       - path: ../Shared/VideoMediaSupport.swift
       - path: ../Shared/FinanceTopicsView.swift
       - path: ../Shared/MessageSelection.swift
@@ -64,7 +65,10 @@ targetTemplates:
       - path: ../Shared/AgentStatsChart.swift
       - path: ../Shared/AgentTokenCalendarView.swift
       - path: ../Shared/AgentComposerTelemetry.swift
+      - path: ../Shared/AgentFileViewer.swift
+      - path: ../Shared/AgentQueuedMessage.swift
       - path: ../Shared/ComposerContextControl.swift
+      - path: ../Shared/MessageComposerAppearance.swift
       - path: ../Shared/AgentNotifier.swift
       - path: ../Shared/CliTerminalView.swift
       - path: ../Shared/CliTerminalPrefs.swift
@@ -109,7 +113,12 @@ targets:
     sources:
       - path: ../NexBotiOS/ApprovalCard.swift
       - path: ../NexBotiOS/ChatModelSheet.swift
+      - path: ../NexBotiOS/FormParts.swift
+      - path: ../NexBotiOS/ParitySupport.swift
       - path: ../NexBotiOS/Support.swift
+      - path: ../NexBotiOS/ComputerPreviewEntryBar.swift
+      - path: ../NexBotiOS/ComputerPreviewModel.swift
+      - path: ../NexBotiOS/ComputerPreviewViewer.swift
     settings:
       base:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -122,6 +131,8 @@ targets:
   RenderiOSTests:
     templates: [tests]
     platform: iOS
+    sources:
+      - path: ComputerPreviewRenderingTests.swift
     dependencies:
       - target: RenderiOS
 schemes:
