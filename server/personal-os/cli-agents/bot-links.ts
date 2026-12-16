@@ -22,7 +22,7 @@ import { isTeamPromptText, LEADING_MEMORY_CONTEXT } from "../../../shared/cli-tu
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { IdentityError } from "../identity-provider.ts";
 import { isHumanSendActor } from "./attention.ts";
-import { CliOpError, type CliAgentHub, type CliListDelta, type CliTurnEvent } from "./hub.ts";
+import { CliOpError, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
 
 /** How long after a turn end the cache gets to receive the closing text (as the supervisor waits). */
@@ -652,7 +652,7 @@ export class BotLinks {
            FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
            WHERE d.session_key=? AND b.workspace_id=? AND b.owner_user_id=? AND d.status IN ${ACTIVE}
            ORDER BY d.created_at DESC,d.rowid DESC LIMIT 1`,
-          key, this.store.workspace, this.store.owner,
+          key ?? "", this.store.workspace, this.store.owner,
         );
       if (!row) return null;
       const changed = this.store.run(
@@ -1151,7 +1151,7 @@ export class BotLinks {
     }
   }
 
-  private onList(delta: CliListDelta) {
+  private onList(delta: ListDelta) {
     if (this.closed || !delta.upserts.length) return;
     const byKey = new Map<string, CliSessionView>();
     for (const session of delta.upserts) byKey.set(session.key, session);

@@ -9,7 +9,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
-import type { CliAgentHub, CliListDelta, CliTurnEvent } from "./hub.ts";
+import type { CliAgentHub, CliTurnEvent, ListDelta } from "./hub.ts";
 
 export const ATTENTION_DEBOUNCE_MS = 300;
 export const ATTENTION_MAX_WAIT_MS = 1_500;
@@ -186,7 +186,7 @@ export class CliAttention {
     this.lastSendActor.set(key, actor);
   }
 
-  private onList(delta: CliListDelta): void {
+  private onList(delta: ListDelta): void {
     if (this.closed) return;
     if (delta.removes.length) {
       this.store.transaction(() => {
@@ -348,7 +348,7 @@ export class CliAttention {
     for (const card of this.hub.secretRequestsProvider?.() ?? []) asked.add(card.key);
 
     const existingRows = this.loadRows(visible.map((session) => session.key));
-    const visibleKeys = new Set(visible.map((session) => session.key));
+    const visibleKeys = new Set<string>(visible.map((session) => session.key));
     for (const key of this.idleSince.keys()) {
       if (!visibleKeys.has(key)) this.idleSince.delete(key);
     }

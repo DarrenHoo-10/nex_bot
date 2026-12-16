@@ -1,4 +1,4 @@
-import { defaultAppearance, firstCreatedBotId, parseAppearance, type Appearance } from "../../../shared/personal-appearance.ts";
+import { defaultAppearance, parseAppearance, type Appearance } from "../../../shared/personal-appearance.ts";
 import type { RecordRow } from "../api";
 
 export { CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, firstCreatedBotId, plushIds, type Appearance } from "../../../shared/personal-appearance.ts";

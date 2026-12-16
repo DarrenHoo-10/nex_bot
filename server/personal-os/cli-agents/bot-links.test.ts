@@ -13,7 +13,7 @@ import { ClientIdentity } from "../clients.ts";
 import { CoreStore, hash } from "../store.ts";
 import { directory } from "../policy.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
-import type { CliItem } from "../../../shared/cli-agents.ts";
+import type { CliAgentsCapability, CliItem } from "../../../shared/cli-agents.ts";
 import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR } from "./bot-links.ts";
 import { CliAgentHub, CliOpError } from "./hub.ts";
 import { cliToolExecutor } from "./tools.ts";
@@ -24,7 +24,7 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const OWNER = "synthetic-bot-links-owner";
-const CAP = { version: 1, engines: ["claude", "codex"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+const CAP: CliAgentsCapability = { version: 1, engines: ["claude", "codex"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(read: () => T | undefined | null | false, what = "condition", ms = 20_000): Promise<T> {
