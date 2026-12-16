@@ -454,11 +454,19 @@ struct AgentTeamMessageCard: View {
     let card: CliTeamCard
     var onSelectSession: ((CliSessionKey) -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
+    @State private var expanded = false
 
     private static let maxBriefFiles = 4
 
+    private var isDispatch: Bool { card.kind == .task || card.kind == .followup }
+    private var isReportLike: Bool { card.kind == .report || card.kind == .review || card.kind == .escalation }
+    private var isSummaryCard: Bool { isDispatch || isReportLike }
+    private var isBlocked: Bool {
+        card.kind == .escalation || card.outcome == "blocked" || (card.blocker?.isEmpty == false && card.outcome != "succeeded")
+    }
+
     private var accentColor: Color {
-        if card.outcome == "failed" { return Theme.danger }
+        if card.outcome == "failed" || isBlocked { return Theme.danger }
         switch card.kind {
         case .task: return Theme.brand
         case .report, .done: return Theme.nexAgentAccent
@@ -472,6 +480,7 @@ struct AgentTeamMessageCard: View {
 
     private var symbol: String {
         if card.outcome == "failed" { return "xmark.circle.fill" }
+        if isBlocked { return "exclamationmark.triangle.fill" }
         switch card.kind {
         case .task: return "paperplane.fill"
         case .report, .done: return "checkmark.circle.fill"
@@ -482,6 +491,18 @@ struct AgentTeamMessageCard: View {
         case .nudge: return "bell.fill"
         case .escalation: return "exclamationmark.triangle.fill"
         }
+    }
+
+    private func normalizeComparable(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: #"(^|\n)\s*#{1,6}\s+"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"(^|\n)\s*(?:[-*•]|\d+[.)、])\s+"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"__([^_]+)__"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
     }
 
     private func severityStyle(_ severity: String) -> (fg: Color, bg: Color) {
@@ -509,16 +530,99 @@ struct AgentTeamMessageCard: View {
         .background(style.bg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
+    private func metaChip(label: String, value: String, role: String? = nil, engine: CliEngine? = nil) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Theme.nexAgentMuted)
+            if let engine {
+                AgentEngineIcon(engine: engine, tone: .idle, size: 14)
+            }
+            Text(value)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
+                .lineLimit(1)
+            if let role, !role.isEmpty {
+                Text("· \(role)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+    }
+
     var body: some View {
         let badge = card.outcome == "failed" ? "失败" : card.kind.badge
-        let isBriefing = card.kind == .report || card.kind == .review
-        let displayText = isBriefing ? (card.brief ?? card.body) : card.body
+        let statusPill: (label: String, tone: TeamStatusTone)? = if card.outcome == "failed" {
+            ("失败", .failed)
+        } else if isBlocked {
+            ("已阻塞", .failed)
+        } else if card.outcome == "succeeded" {
+            ("已完成", .reported)
+        } else {
+            nil
+        }
+
+        let normGoal = card.goal.map(normalizeComparable) ?? ""
+        let normBrief = card.brief.map(normalizeComparable) ?? ""
+        let normBlocker = card.blocker.map(normalizeComparable) ?? ""
+
+        let showDispatchBrief: String? = if isDispatch {
+            if let b = card.brief, !b.isEmpty, normBrief != normGoal { b }
+            else if card.goal?.isEmpty != false { card.body }
+            else { nil }
+        } else { nil }
+
+        let showReportBrief: String? = if isReportLike {
+            if let b = card.brief, !b.isEmpty, normBrief != normBlocker { b }
+            else if card.blocker?.isEmpty != false { card.body }
+            else { nil }
+        } else { nil }
+
+        let showGenericBody: String? = !isSummaryCard ? (card.brief ?? card.body) : nil
+
+        let renderedFallbackBody = (card.body?.isEmpty == false) && (
+            (isDispatch && card.brief?.isEmpty != false && card.goal?.isEmpty != false)
+            || (isReportLike && card.brief?.isEmpty != false && card.blocker?.isEmpty != false)
+        )
+
         let findingCounts = card.findingCounts
         let totalFindings = findingCounts.reduce(0) { $0 + $1.count }
         let showReviewStrip = card.kind == .review && (!findingCounts.isEmpty || card.outcome != "failed")
-        let visibleFiles = Array(card.files.prefix(Self.maxBriefFiles))
+        let showBlockerBox = (card.blocker?.isEmpty == false) || (card.needsHelp?.isEmpty == false)
+
+        let visibleSummaryText = normalizeComparable(
+            [card.goal, showDispatchBrief, showReportBrief, card.blocker, card.needsHelp]
+                .compactMap { $0 }
+                .joined(separator: " ")
+        )
+        let normBody = card.body.map(normalizeComparable) ?? ""
+        let hasExtraBody = isSummaryCard
+            && (card.body?.isEmpty == false)
+            && !renderedFallbackBody
+            && !normBody.isEmpty
+            && (visibleSummaryText.isEmpty || !visibleSummaryText.contains(normBody))
+        let visibleFiles = expanded ? card.files : Array(card.files.prefix(Self.maxBriefFiles))
         let hiddenFiles = max(0, card.files.count - visibleFiles.count)
-        let hasContent = (displayText?.isEmpty == false) || showReviewStrip || !visibleFiles.isEmpty
+        let hasExtraFiles = card.files.count > Self.maxBriefFiles
+        let hasFindingsDetails = !card.findings.isEmpty
+        let canExpand = isSummaryCard && (hasExtraBody || hasExtraFiles || hasFindingsDetails)
+
+        let showDispatchMeta = isDispatch && (card.assignee?.isEmpty == false)
+        let showReportMeta = isReportLike && ((card.workerName?.isEmpty == false) || (card.taskTitle?.isEmpty == false))
+        let hasContent = showDispatchMeta
+            || showReportMeta
+            || (isDispatch && ((card.goal?.isEmpty == false) || (showDispatchBrief?.isEmpty == false)))
+            || showReviewStrip
+            || (showReportBrief?.isEmpty == false)
+            || showBlockerBox
+            || (showGenericBody?.isEmpty == false)
+            || !visibleFiles.isEmpty
+            || canExpand
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 if let engine = card.actorEngine {
@@ -538,8 +642,8 @@ struct AgentTeamMessageCard: View {
                     }
                 }
                 Spacer(minLength: 6)
-                if let outcome = card.outcome {
-                    teamStatusPill(outcome == "failed" ? "失败" : "已完成", tone: outcome == "failed" ? .failed : .reported)
+                if let statusPill {
+                    teamStatusPill(statusPill.label, tone: statusPill.tone)
                 }
                 if let jumpKey = card.jumpKey, let onSelectSession {
                     Button { onSelectSession(jumpKey) } label: {
@@ -556,7 +660,57 @@ struct AgentTeamMessageCard: View {
 
             if hasContent {
                 Divider().overlay(Theme.nexAgentBorder)
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 9) {
+                    if showDispatchMeta, let assignee = card.assignee {
+                        OutlineFlow(spacing: 6) {
+                            metaChip(label: "指派", value: assignee, role: card.role, engine: card.targetEngine)
+                        }
+                        .accessibilityLabel("派发对象")
+                    }
+
+                    if showReportMeta {
+                        OutlineFlow(spacing: 6) {
+                            if let worker = card.workerName, !worker.isEmpty {
+                                metaChip(label: "工人", value: worker, role: card.role)
+                            }
+                            if let taskTitle = card.taskTitle, !taskTitle.isEmpty {
+                                metaChip(label: "任务", value: taskTitle)
+                            }
+                        }
+                        .accessibilityLabel("汇报信息")
+                    }
+
+                    if isDispatch && ((card.goal?.isEmpty == false) || (showDispatchBrief?.isEmpty == false)) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let goal = card.goal, !goal.isEmpty {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("目标")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Theme.nexAgentMuted)
+                                        .frame(width: 30, alignment: .leading)
+                                    Text(goal)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(Theme.nexAgentInk)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            if let briefText = showDispatchBrief, !briefText.isEmpty {
+                                if card.goal?.isEmpty == false {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Text("内容")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundStyle(Theme.nexAgentMuted)
+                                            .frame(width: 30, alignment: .leading)
+                                            .padding(.top, 2)
+                                        MarkdownText(source: briefText, fontSize: 13.5)
+                                    }
+                                } else {
+                                    MarkdownText(source: briefText, fontSize: 13.5)
+                                }
+                            }
+                        }
+                    }
+
                     if showReviewStrip {
                         OutlineFlow(spacing: 6) {
                             if !findingCounts.isEmpty {
@@ -575,9 +729,49 @@ struct AgentTeamMessageCard: View {
                         }
                         .accessibilityLabel("审查问题简报")
                     }
-                    if let text = displayText, !text.isEmpty {
+
+                    if let reportBrief = showReportBrief, !reportBrief.isEmpty {
+                        MarkdownText(source: reportBrief, fontSize: 13.5)
+                    }
+
+                    if showBlockerBox {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let blocker = card.blocker, !blocker.isEmpty {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Label("阻塞原因", systemImage: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Theme.danger)
+                                        .fixedSize()
+                                    Text(blocker)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Theme.nexAgentInk)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            if let needsHelp = card.needsHelp, !needsHelp.isEmpty {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Label("需要协助", systemImage: "questionmark.circle.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Theme.approval)
+                                        .fixedSize()
+                                    Text(needsHelp)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Theme.nexAgentInk)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.danger.opacity(scheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.danger.opacity(0.28)))
+                        .accessibilityLabel("阻塞与协助信息")
+                    }
+
+                    if let text = showGenericBody, !text.isEmpty {
                         MarkdownText(source: text, fontSize: 13.5)
                     }
+
                     if !visibleFiles.isEmpty {
                         OutlineFlow(spacing: 6) {
                             ForEach(visibleFiles, id: \.self) { file in
@@ -598,6 +792,56 @@ struct AgentTeamMessageCard: View {
                                     .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Theme.nexAgentBorder))
                             }
+                        }
+                    }
+
+                    if expanded {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Divider().overlay(Theme.nexAgentBorder)
+                            if !card.findings.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(card.findings) { finding in
+                                        let style = severityStyle(finding.severity)
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Text(finding.severityLabel)
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(style.fg)
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(style.bg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(finding.line.map { "\(finding.file):\($0)" } ?? finding.file)
+                                                    .font(.system(size: 11.5, design: .monospaced))
+                                                    .foregroundStyle(Theme.nexAgentMuted)
+                                                Text(finding.issue)
+                                                    .font(.system(size: 13))
+                                                    .foregroundStyle(Theme.nexAgentInk)
+                                                    .textSelection(.enabled)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if hasExtraBody, let fullBody = card.body, !fullBody.isEmpty {
+                                MarkdownText(source: fullBody, fontSize: 13)
+                            }
+                        }
+                    }
+
+                    if canExpand {
+                        HStack {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(expanded ? "收起详情" : "查看详情")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                .foregroundStyle(Theme.nexAgentAccent)
+                            }
+                            .buttonStyle(.plain)
+                            Spacer(minLength: 0)
                         }
                     }
                 }

@@ -115,6 +115,8 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     setPinned(readPinned(storageKey));
     setActive(current=>current?.startsWith("pin:") ? null : current);
   },[storageKey]);
+  // sessions promoted to a new key (e.g. stopped side chat resumed) stay visible until Core lists the new key
+  const [promoted,setPromoted]=useState<Array<{key:CliSessionKey;parent:CliSessionKey;title:string;session:CliSessionView}>>([]);
   // file viewer tabs, kept per main session like side chats
   const [files,setFiles]=useState<(FileTabTarget&{parent:CliSessionKey;title?:string})[]>([]);
   const terminalId="terminal:"+parent;
@@ -145,7 +147,9 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const sideOf=(key:CliSessionKey)=>review ? (review.records[key]?.kind==="side" && !review.records[key].deleted ? review.records[key].parent : undefined)
     : (host?.meta.get(key)?.kind==="side" ? host.meta.get(key)?.parent ?? undefined : nativeSide(key));
   const remote=sessions.filter(s=>parent!==null && sideOf(s.key)===parent);
-  const remoteTitle=(key:CliSessionKey)=>(review?.records[key]?.title ?? host?.meta.get(key)?.title) || byKey.get(key)?.title || "侧边聊天";
+  const remoteKeys=new Set(remote.map(s=>s.key));
+  const pendingPromoted=promoted.filter(p=>parent!==null && p.parent===parent && !remoteKeys.has(p.key));
+  const remoteTitle=(key:CliSessionKey)=>(review?.records[key]?.title ?? host?.meta.get(key)?.title) || byKey.get(key)?.title || pendingPromoted.find(p=>p.key===key)?.title || "侧边聊天";
   const pinnedTitle=(key:CliSessionKey)=>{
     const custom=host?.title?.(key);
     if(custom)return custom;
@@ -161,7 +165,8 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const tabs:SideTab[]=[
     ...pinnedTabs,
     ...remote.filter(s=>!closed.includes(s.key) && !local.some(d=>d.target===s.key)).map(s=>({id:s.key,title:remoteTitle(s.key)})),
-    ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||"侧边聊天"})),
+    ...pendingPromoted.filter(p=>!closed.includes(p.key) && !local.some(d=>d.target===p.key)).map(p=>({id:p.key,title:p.title})),
+    ...local.map(d=>({id:d.id,title:d.quote.slice(0,24)||d.message.slice(0,24)||"侧边聊天"})),
     ...files.filter(f=>f.parent===parent).map(f=>({id:f.id,title:f.title||fileTabTitle(f),file:true,page:/\.html?$/i.test(f.ref.path)})),
     ...(parent && terminals.includes(parent)?[{id:terminalId,title:"远程终端"}]:[]),
     ...(target?[{id:executionId,title:"执行详情"}]:[])
@@ -171,8 +176,11 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const isChatTab=(t:SideTab)=>t.id!==terminalId && t.id!==executionId && !t.file && !t.pinned;
   const draft=local.find(d=>d.id===active);
   const pinnedSession=selected?.pinned ? byKey.get(selected.pinned) : undefined;
+  const draftSession=draft && draft.sent && draft.target
+    ? (sessions.find(s=>s.key===draft.target) ?? {...draft.source,key:draft.target,title:draft.quote.slice(0,24)||"侧边聊天",state:"running" as const,updatedAt:Date.now()})
+    : undefined;
   // Keep the source compact pane subscribed while its own detail tab is visible.
-  const session=execution?.source ? byKey.get(execution.key) : pinnedSession ?? (draft ? (draft.sent ? sessions.find(s=>s.key===draft.target) : undefined) : remote.find(s=>s.key===active));
+  const session=execution?.source ? byKey.get(execution.key) : pinnedSession ?? (draft ? draftSession : (remote.find(s=>s.key===active) ?? pendingPromoted.find(p=>p.key===active)?.session));
   const pin=useCallback((key:CliSessionKey)=>{
     if(!pinnedEnabledRef.current || !byKeyRef.current.has(key))return;
     setPinned(current=>{
@@ -207,7 +215,7 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     const record=review?.records[source.key];
     const side=review ? record?.kind==="side" ? record.parent : undefined : sideOf(source.key);
     const owner=side ?? source.key;
-    if(!fresh && !quote && owner===parent) {
+    if(!fresh && !quote && !message && owner===parent) {
       if(selected && isChatTab(selected))return;
       const existing=tabs.filter(isChatTab).at(-1)?.id ?? remote[0]?.key;
       if(existing){setClosed(c=>c.filter(k=>k!==existing));setActive(existing);return}
@@ -281,6 +289,7 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
       attempts.current.delete(id);
     }
     const remoteKey=item?.target ?? id;
+    setPromoted(current=>current.filter(p=>p.key!==remoteKey && p.key!==id));
     setClosed(current=>[...current,remoteKey]);
     if(id===active)setActive(tabs.filter(t=>t.id!==id).at(-1)?.id??null);
   }
@@ -351,7 +360,23 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
       setActive(pinTabId(key));
       return;
     }
-    if(draft)patch(draft.id,{target:key});else setActive(key);
+    if(draft){
+      patch(draft.id,{target:key});
+      return;
+    }
+    const prevKey = active as CliSessionKey | null;
+    const prevSession = session ?? (prevKey ? byKey.get(prevKey) : undefined);
+    const owner = parentRef.current;
+    if (owner && prevSession) {
+      const title = prevKey ? remoteTitle(prevKey) : prevSession.title || "侧边聊天";
+      setPromoted(current => [
+        ...current.filter(p => p.key !== key && p.key !== prevKey),
+        { key, parent: owner, title, session: { ...prevSession, key, state: "running", updatedAt: Date.now() } },
+      ]);
+      setClosed(current => current.filter(k => k !== key));
+      host?.refresh();
+    }
+    setActive(key);
   }
   /** An HTML page names its tab with its own <title>. */
   function titleFile(id:string,title:string) {

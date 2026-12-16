@@ -11,16 +11,15 @@ private struct MessageComposerSurface: ViewModifier {
     @ObservedObject var dictation: DictationController
 
     func body(content: Content) -> some View {
-        let showFocus = focused && !dictation.isActive
         let border = RoundedRectangle(cornerRadius: 18, style: .continuous)
         content
             .background(Theme.nexAgentSurface, in: border)
             .overlay(
-                border.strokeBorder(showFocus ? Theme.nexAgentAccent.opacity(0.65) : Theme.nexAgentBorderStrong, lineWidth: 1)
+                border.strokeBorder(Theme.nexAgentBorderStrong, lineWidth: 1)
                     .allowsHitTesting(false)
             )
             .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 18)
-            .shadow(color: Theme.shadowInk.opacity(showFocus ? 0.06 : 0.035), radius: showFocus ? 8 : 5, y: 2)
+            .shadow(color: Theme.shadowInk.opacity(0.035), radius: 5, y: 2)
     }
 }
 

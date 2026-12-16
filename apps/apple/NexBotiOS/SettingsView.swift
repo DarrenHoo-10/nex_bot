@@ -52,8 +52,11 @@ struct SettingsDetailView: View {
     let workspace: WorkspaceStore
     let category: SettingsCategory
     @State private var confirmLogout = false
+    @State private var confirmDelete = false
+    @State private var deleting = false
     @State private var revoking: ClientSession?
     @State private var errorText: String?
+    @State private var methodsRefresh = 0
     @State private var statsEndNonce = 0
     @State private var sessionsLoaded = false
     @State private var sessionsFailed = false
@@ -72,7 +75,7 @@ struct SettingsDetailView: View {
             } else {
                 settingsScroll
                     .refreshable {
-                        if category == .account { await load() }
+                        if category == .account { methodsRefresh += 1; await load() }
                         await workspace.refresh()
                     }
             }
@@ -141,6 +144,7 @@ struct SettingsDetailView: View {
                 FactRow(title: "本次登录有效期", value: model.credential.map { Self.date(Date(timeIntervalSince1970: $0.expiresAt / 1000)) } ?? "—")
             }
             .padding(.horizontal, 14).cardStyle()
+            AccountMethodsSection(workspace: workspace, refresh: methodsRefresh).id(ObjectIdentifier(workspace))
             DailyPanelToggle(workspace: workspace)
             HStack {
                 Text("登录设备").font(.subheadline.weight(.semibold))
@@ -153,6 +157,24 @@ struct SettingsDetailView: View {
                 else if !sessionsLoaded { Text("正在加载登录设备…").font(.footnote).foregroundStyle(Theme.muted) }
                 else if activeSessions.filter({ $0.sessionID != workspace.currentSessionID }).isEmpty { Text("暂无其他有效登录。").font(.footnote).foregroundStyle(Theme.muted) }
             }
+            Button(deleting ? "正在注销…" : "注销账号") { confirmDelete = true }
+                .buttonStyle(PillButtonStyle(danger: true)).disabled(deleting)
+                .padding(.top, 12)
+        }
+        .alert("注销账号", isPresented: $confirmDelete) {
+            Button("取消", role: .cancel) {}
+            Button("注销", role: .destructive, action: deleteAccount)
+        } message: {
+            Text("注销后账号立即失效，所有数据将被删除且无法恢复。")
+        }
+    }
+
+    /// Success replaces the whole connected UI with the login screen; Core's refusal (the owner account) is shown.
+    private func deleteAccount() {
+        deleting = true
+        Task {
+            do { try await model.deleteAccount() } catch { errorText = coreMessage(error) }
+            deleting = false
         }
     }
 

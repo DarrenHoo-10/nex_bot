@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import {
   CLI_LIMITS,
   cliQuestionToSteer,
+  isHiddenQueueCommand,
   parseCliOpArgs,
   type CliDelivery,
   type CliDeliveryAction,
@@ -30,6 +31,16 @@ import { isCodexInputHint } from "../codex-delivery.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { CliOpError, TrackedOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import type { CliImages } from "./images.ts";
+
+const CLAUDE_COMPACT_HINTS = new Set([
+  "请确认 Claude 输入框为空",
+  "无法读取会话记录，请稍后重试",
+  "无法核对压缩记录，请稍后重试",
+]);
+
+function isAllowedReadOnlyHint(message: unknown): message is string {
+  return typeof message === "string" && (isCodexInputHint(message) || CLAUDE_COMPACT_HINTS.has(message));
+}
 
 export interface WaitingSteer {
   questionId?: string;
@@ -629,12 +640,14 @@ export class CliAgentWorkbench {
    * "this began a turn" answer, which the consumer uses to wait or advance. */
   private async dispatch(actor: string, key: string, deviceId: string, op: "send" | "steer", entryId: string, outcome?: DispatchOutcome, { questionId, interruptWaiting, regenerate, revisesMessageId }: WaitingSteer & Pick<WorkbenchSubmitInput, "regenerate" | "revisesMessageId"> = {}): Promise<DispatchFailure | null> {
     const ref = parseCliKey(key)?.ref ?? "";
+    let compact = false;
     if (interruptWaiting || regenerate) this.replacingTurn.add(key);
     try {
       const entry = this.entryRow(entryId);
+      compact = isCompact(entry);
       const body = this.entryBody(entry);
       const message = typeof body.text === "string" ? body.text : "";
-      if (isCompact(entry)) {
+      if (compact) {
         const session = this.hub.session(key);
         if (!session || !this.hub.canCompact(session)) throw new CliOpError("not_in_terminal");
         if (op !== "send" || (message !== "/compact" && !message.startsWith("/compact "))) throw new CliOpError("invalid");
@@ -680,14 +693,18 @@ export class CliAgentWorkbench {
       const delivery = acknowledgedBody ? "unconfirmed" : receipt.delivery;
       if (outcome && delivery) outcome.delivery = delivery;
       if (outcome && receipt.waiting === true) outcome.waiting = true;
+      const hiddenCommand = isHiddenQueueCommand(message);
       this.store.run(
         "UPDATE cli_agent_outbox SET status=?,op_id=?,body=coalesce(?,body),version=version+1,updated_at=? WHERE id=?",
-        delivery === "confirmed" ? "confirmed" : "sent", opId, acknowledgedBody, now(), entryId,
+        hiddenCommand || delivery === "confirmed" ? "confirmed" : "sent", opId, acknowledgedBody, now(), entryId,
       );
       return null;
     } catch (error) {
       if (error instanceof TrackedOpError) {
-        const hint = ref.startsWith("codex:") && error.error.code === "read_only" && isCodexInputHint(error.error.message) ? error.error.message : undefined;
+        const hint = error.error.code === "read_only" &&
+          ((ref.startsWith("codex:") && isCodexInputHint(error.error.message)) ||
+            (compact && isAllowedReadOnlyHint(error.error.message)))
+          ? error.error.message : undefined;
         return new DispatchFailure(error.opId, error.error.code, hint);
       }
       if (error instanceof CliOpError) return new DispatchFailure(null, error.code);
@@ -1015,7 +1032,7 @@ export class CliAgentWorkbench {
       ...(isCompact(row) ? { command: "compact" as const } : {}),
       delivery: row.delivery as CliQueueEntryView["delivery"],
       text: typeof body.text === "string" ? body.text : "",
-      ...(row.status === "failed" && row.error_code === "read_only" && isCodexInputHint(body.errorMessage) ? { errorMessage: body.errorMessage } : {}),
+      ...(row.status === "failed" && row.error_code === "read_only" && isAllowedReadOnlyHint(body.errorMessage) ? { errorMessage: body.errorMessage } : {}),
       status: String(row.status) as CliQueueStatus,
       version: Number(row.version),
       createdAt: Number(row.created_at),
@@ -1104,10 +1121,12 @@ export class CliAgentWorkbench {
       this.pushQueue(workbenchId);
       // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.
       // Only an event for the turn this dispatch started can release the next message.
+      // Internal `/model` and `/effort` switches never open an LLM turn.
+      const hiddenCommand = isHiddenQueueCommand(this.entryText(head));
       const turn = isManagedProtocol(session) ? outcome.turn ?? null : null;
       const ended = this.hub.lastTurn(key);
       const alreadyEnded = turn !== null && ended !== before && ended?.turn === turn;
-      if (outcome.started && !alreadyEnded) this.awaitingTurnEnd.set(workbenchId, turn);
+      if (!hiddenCommand && outcome.started && !alreadyEnded) this.awaitingTurnEnd.set(workbenchId, turn);
       else this.pump(workbenchId);
       return;
     }

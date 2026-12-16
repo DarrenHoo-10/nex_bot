@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 
 export function formatWorkDuration(durationMs?: number): string | undefined {
@@ -13,11 +13,18 @@ export function formatWorkDuration(durationMs?: number): string | undefined {
 }
 
 /** Mount the original output only when the reader opens it. */
-export function MoreContent({ children, durationMs, forceOpen = false, onDetach }: { children: ReactNode | (() => ReactNode); durationMs?: number; forceOpen?: boolean; onDetach?: () => void }) {
-  const [open, setOpen] = useState(forceOpen);
+export function MoreContent({ children, durationMs, defaultOpen = false, forceOpen = false, onDetach }: { children: ReactNode | (() => ReactNode); durationMs?: number; defaultOpen?: boolean; forceOpen?: boolean; onDetach?: () => void }) {
+  const [open, setOpen] = useState(forceOpen || defaultOpen);
+  const appliedDefault = useRef(defaultOpen);
   useEffect(() => {
     if (forceOpen) setOpen(true);
   }, [forceOpen]);
+  useEffect(() => {
+    if (defaultOpen && !appliedDefault.current) {
+      appliedDefault.current = true;
+      setOpen(true);
+    }
+  }, [defaultOpen]);
   const label = formatWorkDuration(durationMs) ?? "更多内容";
   return <div className="message-progress" data-open={open || undefined}>
     <button type="button" className="more-content-toggle" aria-expanded={open} onClick={() => {

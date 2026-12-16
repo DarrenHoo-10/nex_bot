@@ -221,9 +221,19 @@ extension CoreClient {
         return r.key
     }
 
-    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: UUID = UUID()) async throws -> CliSendResult {
-        let body = CliSendBody(key: key, text: text, delivery: "queue", clientMessageId: clientMessageId.uuidString, requestId: UUID().uuidString)
+    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
+        let body = CliSendBody(
+            key: key,
+            text: text,
+            delivery: "queue",
+            clientMessageId: clientMessageId?.isEmpty == false ? clientMessageId : UUID().uuidString,
+            requestId: requestId?.isEmpty == false ? requestId : UUID().uuidString
+        )
         return try await post(Self.cliBase + "/send", body: body, timeout: 90)
+    }
+
+    @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: UUID, requestId: String? = nil) async throws -> CliSendResult {
+        try await cliEnqueue(key: key, text: text, clientMessageId: clientMessageId.uuidString, requestId: requestId)
     }
 
     public func cliCompact(key: CliSessionKey, requestId: UUID, instructions: String, retry: CliQueuedEntry?) async throws -> CliSessionQueue {
@@ -262,8 +272,8 @@ extension CoreClient {
         try await post(Self.cliBase + "/queue/resume", body: CliKeyBody(key: key))
     }
 
-    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
-        if let revisesMessageId {
+    @discardableResult public func cliSend(key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {
+        if let revisesMessageId, !revisesMessageId.isEmpty {
             // Never fall back to /send: an older Core would append a second prompt.
             let id = requestId ?? UUID().uuidString
             let body = CliSendBody(key: key, text: text, delivery: "send", clientMessageId: id, requestId: id, revisesMessageId: revisesMessageId)
@@ -274,6 +284,18 @@ extension CoreClient {
                 throw CoreError(kind: .http, message: result.held == true ? CliSendResult.heldNote : "投递结果待确认", code: "unknown")
             }
             return result
+        }
+        let hasClientId = clientMessageId?.isEmpty == false
+        let hasRequestId = requestId?.isEmpty == false
+        if hasClientId || hasRequestId {
+            let body = CliSendBody(
+                key: key,
+                text: text,
+                delivery: "send",
+                clientMessageId: hasClientId ? clientMessageId : UUID().uuidString,
+                requestId: hasRequestId ? requestId : UUID().uuidString
+            )
+            return try await post(Self.cliBase + "/send", body: body, timeout: 90)
         }
         return try await post(Self.cliBase + "/send", body: CliSendBody(key: key, text: text), timeout: 90)
     }
@@ -407,7 +429,9 @@ extension CoreClient {
         let status = http?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             let errData = (try? Data(contentsOf: tempURL, options: .mappedIfSafe)).map { Data($0.prefix(4096)) } ?? Data()
-            throw Self.httpError(status: status, data: errData)
+            let err = Self.httpError(status: status, data: errData, requestID: Self.requestID(from: http))
+            Self.logFailure(method: "GET", path: path, error: err)
+            throw err
         }
         var headers: [String: String] = [:]
         for (k, v) in http?.allHeaderFields ?? [:] { if let k = k as? String, let v = v as? String { headers[k.lowercased()] = v } }
@@ -559,12 +583,20 @@ extension CoreClient {
         let r = try request(Self.cliBase + "/file/raw", query: [("key", key), ("path", path)], body: nil, timeout: 120)
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(for: r, delegate: Self.refuser) } catch { throw CoreError.wrap(error) }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
         guard (200..<300).contains(status) else {
+            let reqID = Self.requestID(from: http)
             // a refused read answers in plain text ("文件不存在"), other failures in JSON
             let text = data.count <= 4096 ? (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            if !text.isEmpty, !text.hasPrefix("{"), !text.hasPrefix("<") { throw CoreError(kind: .http, message: text, status: status) }
-            throw Self.httpError(status: status, data: data)
+            let err: CoreError
+            if !text.isEmpty, !text.hasPrefix("{"), !text.hasPrefix("<") {
+                err = CoreError(kind: .http, message: text, status: status, requestID: reqID)
+            } else {
+                err = Self.httpError(status: status, data: data, requestID: reqID)
+            }
+            Self.logFailure(method: "GET", path: Self.cliBase + "/file/raw", error: err)
+            throw err
         }
         return data
     }

@@ -130,6 +130,6 @@
 - `POST /api/bots/sessions/unlink`：`{ key }`。
 - `POST /api/bots/dispatches/cancel`：`{ id }` 或 `{ key }`，取消进行中的派活并通知派活方。
 
-## 8. 数据（迁移 97）
+## 8. 数据（迁移 98）
 
 新增三张表：`bot_projects`、`bot_cli_sessions`、`bot_cli_dispatches`（含 `prompt_hash`、`delivery_task_id`、`delivery_attempts`）。主 Bot 复用 `agent_roles`，不改 `bots` 表。

@@ -9,13 +9,39 @@ import {
   type Row,
 } from "./store.ts";
 import type { AgentModule } from "./agents.ts";
+import { ChatFiles } from "./chat-files.ts";
 import type { JobModule } from "./jobs.ts";
 import type {
+  TodoAttachment,
   TodoItem,
   TodoSummary,
   TodoStatus,
   TodoStep,
 } from "../../shared/personal-todos.ts";
+
+const ATTACHMENT_URL_RE = /\/api\/attachments\/([A-Za-z0-9_-]{1,100})/g;
+const MAX_TODO_ATTACHMENTS = 20;
+
+function normalizeAttachmentId(value: unknown): string {
+  const raw = text(value, 300);
+  const match = /\/api\/attachments\/([A-Za-z0-9_-]{1,100})(?:[?#].*)?$/.exec(raw);
+  const fileId = match ? match[1]! : raw;
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(fileId)) throw new Error("附件 ID 无效");
+  return fileId;
+}
+
+function extractAttachmentIdsFromText(value: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const match of value.matchAll(ATTACHMENT_URL_RE)) {
+    const fileId = match[1];
+    if (fileId && !seen.has(fileId)) {
+      seen.add(fileId);
+      ids.push(fileId);
+    }
+  }
+  return ids;
+}
 
 export class TodoConflict extends Error {
   status = 409;
@@ -81,6 +107,85 @@ export class TodoModule {
     this.agents.runtime.changed();
     return todoId;
   }
+  private attachmentsFor(todoId: string): TodoAttachment[] {
+    return this.store
+      .all(
+        `SELECT a.id, a.name, a.mime, a.size
+         FROM todo_attachments ta
+         JOIN chat_attachments a ON a.id = ta.attachment_id
+         WHERE ta.todo_id = ?
+         ORDER BY ta.sort_order ASC, ta.created_at ASC`,
+        todoId,
+      )
+      .map((a) => {
+        const fileId = String(a.id);
+        const mime = String(a.mime);
+        const url = `/api/attachments/${fileId}`;
+        return {
+          id: fileId,
+          name: String(a.name),
+          mime,
+          size: Number(a.size),
+          url,
+          previewUrl: mime.startsWith("image/") ? `${url}?preview=1&compact=1` : `${url}?preview=1`,
+        };
+      });
+  }
+  private inferToolAttachmentIds(call: Row, description: string): string[] {
+    const botId = call.bot_id ? String(call.bot_id) : undefined;
+    const candidates: string[] = [];
+    const pushAll = (ids: string[]) => {
+      for (const fileId of ids) if (!candidates.includes(fileId)) candidates.push(fileId);
+    };
+    pushAll(extractAttachmentIdsFromText(description));
+    if (call.task_id) {
+      const taskMessages = this.store.all(
+        "SELECT content FROM visible_agent_messages WHERE task_id=? AND role='user' ORDER BY seq ASC",
+        call.task_id,
+      );
+      for (const m of taskMessages) pushAll(extractAttachmentIdsFromText(String(m.content ?? "")));
+      if (!candidates.length) {
+        const transcriptRows = this.store.all(
+          "SELECT content FROM transcript WHERE task_id=? AND role='user' ORDER BY created_at ASC, rowid ASC",
+          call.task_id,
+        );
+        for (const row of transcriptRows) pushAll(extractAttachmentIdsFromText(String(row.content ?? "")));
+      }
+    }
+    // Belt-and-suspenders for multi-message Feishu turns (e.g. user sends an image then asks to save a todo).
+    if (!candidates.length && call.conversation_id) {
+      const isFeishuConv = !!this.store.get(
+        "SELECT 1 FROM personal_feishu_messages WHERE conversation_id=? LIMIT 1",
+        call.conversation_id,
+      );
+      if (isFeishuConv) {
+        const recentUsers = this.store.all(
+          "SELECT content FROM visible_agent_messages WHERE conversation_id=? AND role='user' AND created_at>=? ORDER BY seq DESC LIMIT 5",
+          call.conversation_id,
+          now() - 5 * 60_000,
+        );
+        for (const m of recentUsers) {
+          const found = extractAttachmentIdsFromText(String(m.content ?? ""));
+          if (found.length) {
+            pushAll(found);
+            break;
+          }
+        }
+      }
+    }
+    if (!candidates.length) return [];
+    const files = new ChatFiles(this.store);
+    const valid: string[] = [];
+    for (const fileId of candidates.slice(0, MAX_TODO_ATTACHMENTS)) {
+      try {
+        files.authorize(fileId, botId);
+        valid.push(fileId);
+      } catch {
+        // Best-effort fallback never fails todo creation on unauthorized/stale IDs.
+      }
+    }
+    return valid;
+  }
   private view(row: Row): TodoItem {
     const task = row.task_id
       ? this.store.get(
@@ -104,6 +209,7 @@ export class TodoModule {
       status: row.status as TodoStatus,
       version: Number(row.version),
       steps: JSON.parse(String(row.steps_json)) as TodoStep[],
+      attachments: this.attachmentsFor(String(row.id)),
       taskId: row.task_id ? String(row.task_id) : null,
       taskStatus: task ? String(task.status) : null,
       result: forgotten ? "" : String(task?.result_summary ?? ""),
@@ -206,8 +312,18 @@ export class TodoModule {
       if (!existing && (typeof args.title !== "string" || !args.title.trim()))
         throw new Error("新建待办须传 title；修改或完成已有待办须先 todo.list，再传 todoId 和 expectedVersion");
       if (existing) this.checked({ id: existing.id, version: args.expectedVersion });
+      const rawAttachmentIds = args.attachmentIds !== undefined ? args.attachmentIds : args.attachment_ids;
+      const actorBotId = call.bot_id ? String(call.bot_id) : undefined;
       const statusOnly = existing && args.status !== undefined &&
-        !["title", "description", "owner", "date", "priority", "steps"].some((key) => args[key] !== undefined);
+        !["title", "description", "owner", "date", "priority", "steps", "attachmentIds", "attachment_ids"].some((key) => args[key] !== undefined);
+      const resolvedAttachmentIds = rawAttachmentIds !== undefined
+        ? rawAttachmentIds
+        : !existing
+          ? (() => {
+              const inferred = this.inferToolAttachmentIds(call, typeof args.description === "string" ? args.description : "");
+              return inferred.length ? inferred : undefined;
+            })()
+          : undefined;
       let item = statusOnly ? existing : this.save({
         id: existing?.id ?? `tool:${call.id}`,
         version: existing ? args.expectedVersion : 0,
@@ -217,7 +333,8 @@ export class TodoModule {
         date: args.date,
         priority: args.priority ?? existing?.priority ?? "普通",
         steps: args.steps ?? existing?.steps ?? [],
-      });
+        ...(resolvedAttachmentIds !== undefined ? { attachmentIds: resolvedAttachmentIds } : {}),
+      }, actorBotId);
       if (args.status !== undefined && args.status !== item.status) {
         item = this.action({ id: item.id, version: item.version,
           action: args.status === "done" ? "complete" : "reopen" }, this.store.session) as TodoItem;
@@ -226,13 +343,27 @@ export class TodoModule {
       return { saved: true, item };
     });
   }
-  save(data: Record<string, unknown>) {
+  save(data: Record<string, unknown>, actorBotId?: string) {
     const todoId = text(data.id, 100),
       title = text(data.title, 120),
       description = optionalText(data.description, 4000),
       date = data.date === null ? null : optionalText(data.date, 10),
       owner = text(data.owner, 100),
       priority = text(data.priority, 10);
+    let attachmentIds: string[] | undefined;
+    if (data.attachmentIds !== undefined) {
+      if (!Array.isArray(data.attachmentIds) || data.attachmentIds.length > MAX_TODO_ATTACHMENTS)
+        throw new Error("附件列表无效");
+      const seen = new Set<string>();
+      attachmentIds = [];
+      for (const entry of data.attachmentIds) {
+        const fileId = normalizeAttachmentId(entry);
+        if (!seen.has(fileId)) {
+          seen.add(fileId);
+          attachmentIds.push(fileId);
+        }
+      }
+    }
     if (
       date &&
       (!/^\d{4}-\d{2}-\d{2}$/.test(date) ||
@@ -312,6 +443,29 @@ export class TodoModule {
         });
         this.event(todoId, "你添加了待办");
       }
+      if (attachmentIds !== undefined) {
+        if (attachmentIds.length > 0) {
+          const files = new ChatFiles(this.store);
+          for (const fileId of attachmentIds) {
+            const alreadyOnTodo = existing && this.store.get(
+              "SELECT 1 FROM todo_attachments WHERE todo_id=? AND attachment_id=?",
+              todoId,
+              fileId,
+            );
+            if (!alreadyOnTodo) files.authorize(fileId, actorBotId);
+          }
+        }
+        this.store.run("DELETE FROM todo_attachments WHERE todo_id=?", todoId);
+        const linkedAt = now();
+        attachmentIds.forEach((attachmentId, index) => {
+          this.store.insert("todo_attachments", {
+            todo_id: todoId,
+            attachment_id: attachmentId,
+            sort_order: index,
+            created_at: linkedAt,
+          });
+        });
+      }
       this.store.audit("todo.save", "todo", todoId, {});
     });
     this.agents.runtime.changed();
@@ -339,11 +493,15 @@ export class TodoModule {
         if (!["todo", "review"].includes(String(row.status)) || !row.bot_id)
           throw new TodoConflict("请选择 Agent，并确认待办尚未完成");
         const feedback = optionalText(data.feedback, 2000);
-        const previous = this.get(todoId).result;
+        const todo = this.get(todoId);
+        const previous = todo.result;
         const steps = (JSON.parse(String(row.steps_json)) as TodoStep[])
           .map((s) => `- [${s.done ? "x" : " "}] ${s.text}`)
           .join("\n");
-        const prompt = `请完成待办：${row.title}\n\n${row.description}${steps ? "\n\n步骤：\n" + steps : ""}${row.due_date ? "\n截止日期：" + row.due_date : ""}${feedback ? "\n\n上一版结果：\n" + previous.slice(0, 12000) + "\n\n修改要求：" + feedback : ""}\n\n完成后提交具体结果，等待用户验收。`;
+        const attachmentLines = (todo.attachments ?? [])
+          .map((a) => `- [${a.name.replace(/[[\]\\]/g, "_")}](${a.url})（可用 attachment.read 读取，attachmentId: ${a.id}）`)
+          .join("\n");
+        const prompt = `请完成待办：${row.title}\n\n${row.description}${steps ? "\n\n步骤：\n" + steps : ""}${attachmentLines ? "\n\n附件：\n" + attachmentLines : ""}${row.due_date ? "\n截止日期：" + row.due_date : ""}${feedback ? "\n\n上一版结果：\n" + previous.slice(0, 12000) + "\n\n修改要求：" + feedback : ""}\n\n完成后提交具体结果，等待用户验收。`;
         // A todo runs as a background job: the main chat stays free, and a busy assistant queues it
         // in its background slots. A revision goes to the todo's own job while it is not stopped.
         const job = this.store.get(

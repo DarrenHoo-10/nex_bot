@@ -773,8 +773,8 @@ extension CoreClient {
         return list.items
     }
 
-    public func saveTodo(_ item: TodoItem) async throws -> TodoItem {
-        try await post("/api/todos/save", body: TodoSaveRequest(item: item))
+    public func saveTodo(_ item: TodoItem, attachmentIds: [String]? = nil) async throws -> TodoItem {
+        try await post("/api/todos/save", body: TodoSaveRequest(item: item, attachmentIds: attachmentIds))
     }
 
     public func performTodoAction(_ action: TodoAction) async throws {

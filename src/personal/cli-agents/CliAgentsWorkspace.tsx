@@ -42,6 +42,8 @@ import { activeWorkingWorkers, isRunLive } from "./team";
 import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
 import { resolveFileRef } from "../../../shared/cli-files";
 import { CliStream } from "./stream";
+import type { PastedTextCard } from "../paste-cards";
+import { PastedTextPreviewPane } from "../components/PastedTextCards";
 
 const SELECTED_KEY = "nexbot.cliSelected";
 const SIDE_WIDTH_KEY = "nexagent.sideWidth";
@@ -388,7 +390,11 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   devicesRef.current = devices;
   const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => devicesRef.current.find((device) => device.id === deviceId)?.cliAgents?.features), []);
   const recentFor = useCallback((deviceId: string) => recentCwds(sessions, deviceId), [sessions]);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings]);
+  const [pastePreview, setPastePreview] = useState<{ card: PastedTextCard; onExpand?: () => void } | null>(null);
+  const inspectPaste = useCallback((card: PastedTextCard, onExpand: () => void) => {
+    setPastePreview({ card, onExpand });
+  }, []);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setPastePreview(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings]);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -587,6 +593,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
       if (closeTopLayer()) return;
       if (peek) { setPeek(null); return; }
       if (forking) { setForking(null); return; }
+      if (pastePreview) { setPastePreview(null); return; }
       if (sideChats.selected) { collapseSide(); return; }
       if (paneBack.current?.()) return;
       if (!sidebarList && mobileView === "pane") { setMobileView("list"); return; }
@@ -595,7 +602,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [active, showingSettings, peek, forking, sideChats, sidebarList, mobileView]);
+  }, [active, showingSettings, peek, forking, pastePreview, sideChats, sidebarList, mobileView]);
 
   if (!active) return null;
 
@@ -611,7 +618,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
         onReadAll={() => { void markSeen({ all: true }).catch(() => undefined); }}
         onVisibleOrder={keys => { visibleOrder.current = keys; }}
         emptyMessage={reading ?? (!groups.length && !error ? "还没有电脑接入" : undefined)}
-        selectedKey={showingSettings ? null : selectedKey}
+        selectedKey={showingSettings || creating ? null : selectedKey}
         timeline={review || !canViewTimeline ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
           waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
         tasks={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setPeek(null); setSelectedKey("tasks"); setMobileView("pane"); onExitSettings?.(); },
@@ -645,7 +652,10 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
   const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
   const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
-  const showSide = Boolean(sideChats.selected && !creating && (selected || sideChats.selected.pinned));
+  // A pinned session opens the right-hand workspace even with nothing selected in the main pane.
+  const showSideWorkspace = Boolean(sideChats.selected && !creating && (selected || sideChats.selected.pinned));
+  const showPastePreview = Boolean(pastePreview);
+  const sideOpen = showSideWorkspace || showPastePreview;
   return (
     <CliSessionActionsContext.Provider value={sessionActions}>
     <div className="workspace-stage na-stage" data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
@@ -659,8 +669,8 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
           </header>}
           <CliFileOpenContext.Provider value={openFile}>
           <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
-          <div className="cli-body" ref={bodyRef} data-side={showSide?(sideFile?"file":"open"):undefined}
-            data-side-sized={showSide && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
+          <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
+            data-side-sized={sideOpen && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
             {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded}>{list}</aside>}
             <div className="cli-content glass" inert={mobileExecution}>
@@ -675,8 +685,10 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   calendarDays={workspaceTelemetry.overview?.calendar}
                   streakDays={workspaceTelemetry.overview?.summary?.currentStreakDays}
                   onOpenStatsDate={onOpenStatsDate}
+                  onInspectPaste={inspectPaste}
                   onShowDirectory={() => setMobileView("list")}
                   onLaunch={(request) => {
+                    setPastePreview(null);
                     const keepFocus = Boolean(document.activeElement?.matches("textarea"));
                     select(launcher.launch(request).key, keepFocus);
                   }}
@@ -745,13 +757,14 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   workspaceTelemetry={workspaceTelemetry}
                   companionsEnabled={companionsEnabled}
                   autoFocusComposer={paneSession.key === autoFocusKey}
+                  onInspectPaste={inspectPaste}
                 />
                 );
               })() : (
                 <div className="cli-placeholder" role="status">{reading && !collapsed ? null : reading ?? "选择一个会话"}</div>
               )}
             </div>
-            {showSide && <aside className="na-side" data-execution={mobileExecution ? "page" : sideChats.execution ? "tab" : undefined} aria-label={mobileExecution ? "执行详情" : "右侧工作区"}>
+            {sideOpen && <aside className="na-side" data-execution={!showPastePreview && mobileExecution ? "page" : !showPastePreview && sideChats.execution ? "tab" : undefined} aria-label={showPastePreview ? "粘贴文本全文" : mobileExecution ? "执行详情" : "右侧工作区"}>
               <div className="na-side-resize" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度" title="拖动调整宽度，双击恢复" tabIndex={0}
                 onPointerDown={e=>{if(e.button!==0)return;e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault();setResizing(true)}}
                 onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeSide(e.clientX)}}
@@ -765,6 +778,13 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   if(!box||!side)return;
                   resizeSide(box.right-(side.width+(e.key==="ArrowLeft"?24:-24)));saveSideWidth();
                 }}/>
+              {showPastePreview && pastePreview ? (
+                <PastedTextPreviewPane
+                  card={pastePreview.card}
+                  onExpand={pastePreview.onExpand}
+                  onClose={() => setPastePreview(null)}
+                />
+              ) : showSideWorkspace ? <>
               {mobileExecution ? <header className="na-execution-head">
                 <button className="icon-button" type="button" aria-label="返回对话" onClick={collapseSide}><ArrowLeft size={18}/></button>
                 <strong>执行详情</strong>
@@ -830,12 +850,14 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       requests={requests.store.get(side.key)}
                       now={requests.now}
                       onAnswer={(id, d, a, al) => answer(side.key, id, d, a, al)}
+                      onInspectPaste={inspectPaste}
                     />
                   );
                 })()
                 : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
-                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/>)}
+                  onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}} onInspectPaste={inspectPaste}/>)}
+              </> : null}
             </aside>}
           </div>
           </ExecutionDock.Provider>

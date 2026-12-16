@@ -21,6 +21,8 @@ import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightb
 import { PixelCompanions } from "../components/PixelCompanions";
 import { ComposerTelemetryPills, ContextTelemetryPopover } from "./ComposerTelemetry";
 import type { ComposerTelemetryData } from "./composer-telemetry";
+import { combineTextAndPasteCards, createPastedTextCard, insertPasteCardIntoText, isLongTextPaste, type PastedTextCard } from "../paste-cards";
+import { PastedTextCards } from "../components/PastedTextCards";
 
 const drafts = new Map<string, { text: string; editedAt: number }>();
 
@@ -119,7 +121,7 @@ export function transferComposerDraft(from:string,to:string, keepSettings = fals
   const draft=drafts.get(from);
   if(draft && !drafts.has(to))drafts.set(to,draft);
   const extra=getExtras(from), current=getExtras(to);
-  if((extra.files.length||extra.restored.length) && !current.files.length && !current.restored.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored});
+  if((extra.files.length||extra.restored.length||extra.pastes.length) && !current.files.length && !current.restored.length && !current.pastes.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored,pastes:extra.pastes});
   transferGoal(from,to);
   discardComposerDraft(from);
   if (!keepSettings) { saveLaunch(from,{model:"",effort:""});savePermission(from,null); }
@@ -141,7 +143,7 @@ export function deliveryNote(result: unknown): string {
 import { useReview, type Note } from "./WorkbenchReview";
 
 export interface SideDraftOptions {
-  id:string; quote:string; model:string; effort:string;
+  id:string; quote:string; message?:string; model:string; effort:string;
   busy?:boolean;
   configure(model:string,effort:string):void;
 }
@@ -195,9 +197,11 @@ export interface ComposerProps {
   autoFocus?: boolean;
   /** bumped on turn completion to play a celebration sparkle on companions */
   celebrateNonce?: number;
+  /** Opens a pasted long-text card in the right-side preview window. */
+  onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -285,7 +289,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if(media.length>5){setError(media.some(isPickedVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片");return}
     changeExtra({...current,files:[...current.files,...files.map(file=>({id:crypto.randomUUID(),file}))]});
   }
-  const [text, setText] = useState(() => drafts.get(key)?.text ?? "");
+  const [text, setText] = useState(() => drafts.get(key)?.text ?? draft?.message ?? "");
   // On a key promotion the textarea state may still belong to the old key
   // until its restore effect runs. Consult the same per-key draft as restore.
   const currentDraft = drafts.get(key);
@@ -351,7 +355,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   // another session: its own draft, no stale error
   useEffect(() => {
     const saved = drafts.get(key);
-    setText(saved?.text ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
+    setText(saved?.text ?? draft?.message ?? "");setSkill("");setPanel(null);setSlashSearch(false);setExtra(getExtras(key));
     setError("");
     setNote("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -362,10 +366,11 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     setFailedDraft(undefined);
     const current = getExtras(key);
     const words = [failure.text, drafts.get(key)?.text].filter(Boolean).join("\n\n");
-    const restored = {
+    const restored: ComposerExtras = {
       goal: current.goal ?? failure.extra.goal,
       files: [...failure.extra.files, ...current.files],
       restored: [...failure.extra.restored, ...current.restored],
+      pastes: [...failure.extra.pastes, ...current.pastes],
     };
     if (words) drafts.set(key, { text: words, editedAt: Date.now() });
     saveExtras(key, restored);
@@ -378,7 +383,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       const failure = floatFailures.get(key);
       if (!failure) return;
       const current = getExtras(key);
-      if (drafts.has(key) || current.files.length || current.restored.length) setFailedDraft(failure);
+      if (drafts.has(key) || current.files.length || current.restored.length || current.pastes.length) setFailedDraft(failure);
       else restoreDraft(failure);
     };
     floatListeners.set(key, sync);
@@ -411,7 +416,8 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
 
   const goal=extra.goal?.trim();
   const invocation = skill && mode.kind === "send" && mode.outside && session.sendVia === "inbox" ? `请调用 Skill 工具使用「${skill.slice(1)}」技能。` : skill;
-  const body=[invocation,goal?"当前目标："+goal:"",text.trim(),...notes.map(n=>"引用「"+n.quote+"」\n注释："+n.body)].filter(Boolean).join("\n\n");
+  const combinedText = combineTextAndPasteCards(text, extra.pastes);
+  const body=[invocation,goal?"当前目标："+goal:"",combinedText,...notes.map(n=>"引用「"+n.quote+"」\n注释："+n.body)].filter(Boolean).join("\n\n");
   // Only these transports already have a guarded native compaction operation.
   // A command advertised by another protocol (e.g. ACP) belongs to that protocol.
   const compactMatch = session.engine === "claude" || session.engine === "codex"
@@ -419,7 +425,25 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const compactCommand = !!compactMatch;
   const tooLarge=utf8ByteLength(body)>MAX_SEND_TEXT;
   const hasAttachments = extra.files.length > 0 || extra.restored.length > 0;
-  const mixedCommand = !!skill || !!notes.length || hasAttachments || extra.goal !== null;
+  const mixedCommand = !!skill || !!notes.length || hasAttachments || extra.pastes.length > 0 || extra.goal !== null;
+  const expandPasteCard = (card: PastedTextCard) => {
+    const el = draftRef.current;
+    const currentText = drafts.get(key)?.text ?? text;
+    const nextText = insertPasteCardIntoText(
+      currentText,
+      card.content,
+      document.activeElement === el ? el?.selectionStart : null,
+      document.activeElement === el ? el?.selectionEnd : null,
+    );
+    change(nextText);
+    const currentExtras = getExtras(key);
+    changeExtra({ ...currentExtras, pastes: currentExtras.pastes.filter((entry) => entry.id !== card.id) });
+    draftRef.current?.focus();
+  };
+  const removePasteCard = (card: PastedTextCard) => {
+    const currentExtras = getExtras(key);
+    changeExtra({ ...currentExtras, pastes: currentExtras.pastes.filter((entry) => entry.id !== card.id) });
+  };
   // a new session may start without a message: it only opens the CLI in that folder
   const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : !!(body || hasAttachments)) && (extra.goal===null || !!goal);
   const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments || compactCommand);
@@ -435,7 +459,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       if (tooLarge) { setError("内容太长"); return; }
       if (extra.goal !== null && !goal) { setError("请填写会话目标"); return; }
     }
-    const kept = { text, files: extra.files, restored: extra.restored, goal: extra.goal, skill, notes };
+    const kept = { text, files: extra.files, restored: extra.restored, pastes: extra.pastes, goal: extra.goal, skill, notes };
     submitting.current = true;
     setTakingOver(true);
     setError("");
@@ -451,7 +475,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         const value = [body, ...references].filter(Boolean).join("\n\n");
         if (utf8ByteLength(value) > MAX_SEND_TEXT) throw Error("消息和附件内容超过可发送长度");
         drafts.delete(key);
-        saveExtras(key, { files: [], restored: [], goal: kept.goal });
+        saveExtras(key, { files: [], restored: [], pastes: [], goal: kept.goal });
         if (kept.notes.length) onNotes?.([]);
         if (mounted.current) { setText(""); setExtra(getExtras(key)); setSkill(""); setPanel(null); }
         return value;
@@ -509,15 +533,15 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     }
     if(starter){
       starter.onStart(body, extra.files.map(entry=>entry.file));
-      drafts.delete(key);saveExtras(key,{files:[],goal:null});
+      drafts.delete(key);saveExtras(key,{files:[],pastes:[],goal:null});
       if(mounted.current){setExtra(getExtras(key));change("");setSkill("");setPanel(null);onNotes?.([])}
       return;
     }
     // The box empties at once and the message shows in the conversation (SessionPane);
     // only a failure puts it back.
     const version = editVersion.current;
-    const kept={text,files:extra.files,restored:extra.restored,goal:extra.goal,skill,notes};
-    drafts.delete(key);saveExtras(key,{files:[],restored:[],goal:extra.goal});
+    const kept={text,files:extra.files,restored:extra.restored,pastes:extra.pastes,goal:extra.goal,skill,notes};
+    drafts.delete(key);saveExtras(key,{files:[],restored:[],pastes:[],goal:extra.goal});
     setText("");setExtra(getExtras(key));setSkill("");setPanel(null);if(notes.length)onNotes?.([]);
     setError("");setNote("");
     if (keepFocus) draftRef.current?.focus({ preventScroll: true });
@@ -540,14 +564,14 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       if (floating) {
         if (kept.notes.length) onNotes?.(kept.notes);
         floatFailures.set(key, { message: cliErrorText(cause), text: kept.text, skill: kept.skill,
-          extra: { files: kept.files, restored: kept.restored, goal: kept.goal } });
+          extra: { files: kept.files, restored: kept.restored, pastes: kept.pastes, goal: kept.goal } });
         return;
       }
       // the message goes back in the box, unless something new was typed meanwhile
       const currentExtras = getExtras(key);
-      if (!drafts.get(key) && !currentExtras.files.length && !currentExtras.restored.length) {
+      if (!drafts.get(key) && !currentExtras.files.length && !currentExtras.restored.length && !currentExtras.pastes.length) {
         if (kept.text) drafts.set(key, { text: kept.text, editedAt: Date.now() });
-        saveExtras(key,{files:kept.files,restored:kept.restored,goal:kept.goal});
+        saveExtras(key,{files:kept.files,restored:kept.restored,pastes:kept.pastes,goal:kept.goal});
         if (kept.notes.length) onNotes?.(kept.notes);
         if (mounted.current) { setText(kept.text); setExtra(getExtras(key)); setSkill(kept.skill); }
       }
@@ -614,6 +638,13 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
       <input type="file" hidden multiple ref={picker} aria-label="选择附件" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
       }}/>
+      <PastedTextCards
+        cards={extra.pastes}
+        disabled={busy || Boolean(draft?.busy)}
+        onInspect={onInspectPaste ? (card) => onInspectPaste(card, () => expandPasteCard(card)) : undefined}
+        onExpand={expandPasteCard}
+        onRemove={removePasteCard}
+      />
       {(extra.files.length > 0 || extra.restored.length > 0) && <div className="na-file-list">{extra.restored.map(entry=>{
         const remove=()=>changeExtra({...extra,restored:extra.restored.filter(item=>item.id!==entry.id)});
         if (entry.kind === "image" && entry.previewUrl) {
@@ -672,9 +703,16 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
         onPaste={(event) => {
           // a pasted screenshot or video file becomes an attachment, as in the assistant's composer
           const media = mediaFilesFromClipboard(event.clipboardData);
-          if (!media.length) return;
+          if (media.length) {
+            event.preventDefault();
+            addFiles(media);
+            return;
+          }
+          const pastedText = event.clipboardData?.getData("text/plain") ?? "";
+          if (!isLongTextPaste(pastedText)) return;
           event.preventDefault();
-          addFiles(media);
+          const currentExtras = getExtras(key);
+          changeExtra({ ...currentExtras, pastes: [...currentExtras.pastes, createPastedTextCard(pastedText)] });
         }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return;

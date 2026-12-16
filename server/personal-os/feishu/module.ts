@@ -4,7 +4,9 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
+import { chatAttachmentReference } from "../../../shared/chat-attachments.ts";
 import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, type MaskEntry } from "../../../shared/secrets.ts";
+import { attachmentLimit, ChatFiles } from "../chat-files.ts";
 import { now, text, id, hash, canonical, type CoreStore, type Row } from "../store.ts";
 import type { AgentModule } from "../agents.ts";
 import type { TaskRuntime } from "../runtime.ts";
@@ -53,13 +55,72 @@ function sleepAbort(ms: number, signal: AbortSignal) {
   });
 }
 
-/** 飞书富文本（post）与文本消息的纯文本提取。 */
-function extractText(message: Record<string, unknown>): string {
+function imageExtensionForMime(mime: string): string {
+  switch (mime.toLowerCase()) {
+    case "image/jpeg":
+    case "image/jpg":
+      return "jpg";
+    case "image/webp":
+      return "webp";
+    case "image/gif":
+      return "gif";
+    default:
+      return "png";
+  }
+}
+
+function extractPostBody(data: Record<string, unknown>): Record<string, unknown> {
+  return data.content
+    ? data
+    : record(
+        data.zh_cn ??
+          data.en_us ??
+          data.ja_jp ??
+          Object.values(data).find(
+            (value) => value && typeof value === "object" && "content" in (value as Record<string, unknown>),
+          ),
+      );
+}
+
+/** 从飞书 image / post 消息中按出现顺序提取所有唯一 image_key。 */
+function extractImageKeys(message: Record<string, unknown>, limit = 10): string[] {
+  const msgType = pick(message, ["message_type", "msg_type"]) ?? "";
+  if (msgType !== "image" && msgType !== "post") return [];
+  const rawContent = typeof message.content === "string"
+    ? message.content
+    : typeof record(message.body).content === "string"
+      ? String(record(message.body).content)
+      : "";
+  const data = record(safeJson(rawContent));
+  if (msgType === "image") {
+    const key = pick(data, ["image_key"]);
+    return key ? [key] : [];
+  }
+  const postBody = extractPostBody(data);
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  const walk = (value: unknown, depth = 0) => {
+    if (depth > 6 || keys.length >= limit) return;
+    if (Array.isArray(value)) { value.forEach((item) => walk(item, depth + 1)); return; }
+    const node = record(value);
+    if (node.tag === "img") {
+      const key = typeof node.image_key === "string" ? node.image_key.trim() : "";
+      if (key && !seen.has(key)) { seen.add(key); keys.push(key); }
+      return;
+    }
+    for (const child of Object.values(node)) if (child && typeof child === "object") walk(child, depth + 1);
+  };
+  walk(postBody.content);
+  return keys;
+}
+
+/** 飞书富文本（post）与文本消息的纯文本提取；传入 imageRefs 时将图片节点替换为真实附件引用。 */
+function extractText(message: Record<string, unknown>, imageRefs?: ReadonlyMap<string, string>): string {
   let payload: unknown;
   try { payload = JSON.parse(String(message.content ?? "{}")); } catch { return ""; }
   const data = record(payload);
-  if (pick(message, ["message_type"]) === "text") return typeof data.text === "string" ? data.text : "";
-  const postBody = data.content ? data : record(data.zh_cn ?? data.en_us ?? data.ja_jp ?? Object.values(data).find((value) => value && typeof value === "object" && "content" in (value as Record<string, unknown>)));
+  if (pick(message, ["message_type", "msg_type"]) === "text") return typeof data.text === "string" ? data.text : "";
+  const postBody = extractPostBody(data);
   const out: string[] = [];
   if (typeof postBody.title === "string" && postBody.title.trim()) out.push(postBody.title.trim());
   const walk = (value: unknown, depth = 0) => {
@@ -69,7 +130,12 @@ function extractText(message: Record<string, unknown>): string {
     const tag = typeof node.tag === "string" ? node.tag : "";
     if (tag === "text" || tag === "a") { if (typeof node.text === "string") out.push(node.text); return; }
     if (tag === "at") { out.push(`@${typeof node.user_name === "string" ? node.user_name : "成员"}`); return; }
-    if (tag === "img" || tag === "media" || tag === "file") { out.push(tag === "img" ? "[图片]" : tag === "media" ? "[视频]" : "[文件]"); return; }
+    if (tag === "img") {
+      const key = typeof node.image_key === "string" ? node.image_key.trim() : "";
+      out.push((key && imageRefs?.get(key)) || "[图片]");
+      return;
+    }
+    if (tag === "media" || tag === "file") { out.push(tag === "media" ? "[视频]" : "[文件]"); return; }
     for (const child of Object.values(node)) if (child && typeof child === "object") walk(child, depth + 1);
   };
   walk(postBody.content);
@@ -88,7 +154,7 @@ function resolveMentions(message: Record<string, unknown>, content: string): str
 }
 
 /** 从飞书事件或 GET /im/v1/messages/{id} 响应中提取被引用消息的纯文本摘要。 */
-function extractQuotedText(message: Record<string, unknown>, limit = 1500): string {
+function extractQuotedText(message: Record<string, unknown>, limit = 1500, imageRefs?: ReadonlyMap<string, string>): string {
   if (message.deleted === true) return "[原消息已撤回]";
   const type = pick(message, ["message_type", "msg_type"]) ?? "";
   const rawContent = typeof message.content === "string"
@@ -101,7 +167,7 @@ function extractQuotedText(message: Record<string, unknown>, limit = 1500): stri
   if (type === "text") {
     extracted = typeof data.text === "string" ? resolveMentions(message, data.text) : "";
   } else if (type === "post") {
-    extracted = resolveMentions(message, extractText({ message_type: "post", content: rawContent }));
+    extracted = resolveMentions(message, extractText({ message_type: "post", content: rawContent }, imageRefs));
   } else if (type === "interactive") {
     const out: string[] = [];
     const headerTitle = pick(record(record(data.header).title), ["content"]);
@@ -129,7 +195,8 @@ function extractQuotedText(message: Record<string, unknown>, limit = 1500): stri
     walk(data.elements ?? record(data.body).elements);
     extracted = out.join("\n");
   } else if (type === "image") {
-    extracted = "[图片]";
+    const key = pick(data, ["image_key"]);
+    extracted = (key && imageRefs?.get(key)) || "[图片]";
   } else if (type === "file") {
     extracted = typeof data.file_name === "string" && data.file_name.trim() ? `[文件：${data.file_name.trim()}]` : "[文件]";
   } else if (type === "media") {
@@ -306,6 +373,7 @@ export interface FeishuModuleOptions { registerApp: RegisterAppFn; transport?: T
   uploadImage?: (appId: string, bytes: Uint8Array<ArrayBuffer>, mime: string, filename: string, beforeSend?: () => void) => Promise<string>;
   otherChannelGroup?: (taskId: string) => boolean;
   jevDecider?: JevDeciderFn;
+  files?: ChatFiles;
 }
 
 /**
@@ -314,6 +382,7 @@ export interface FeishuModuleOptions { registerApp: RegisterAppFn; transport?: T
  */
 export class FeishuModule {
   readonly stickers: FeishuStickerStore;
+  private readonly files: ChatFiles;
   private readonly api: FeishuApi;
   private readonly transportFactory: TransportFactory;
   private job: RegisterJob | undefined;
@@ -335,7 +404,8 @@ export class FeishuModule {
   private readonly stickerIngestUntil = new Map<string, number>();
   vault?: Vault;
 
-  constructor(private readonly store: CoreStore, readonly changed: () => void, private readonly agents: AgentModule, private readonly runtime: TaskRuntime, private readonly options: FeishuModuleOptions) {
+  constructor(private readonly store: CoreStore, readonly changed: () => void, private readonly agents: AgentModule, private readonly runtime: TaskRuntime, private readonly options: FeishuModuleOptions, files?: ChatFiles) {
+    this.files = files ?? options.files ?? new ChatFiles(store);
     ensureFeishuDeliverySchema(store);
     this.stickers = new FeishuStickerStore(store);
     // Keep existing Feishu connectors synced with newly added built-in tools without bumping version.
@@ -1178,21 +1248,57 @@ export class FeishuModule {
     } finally {this.recovering=false;for(const resolve of this.recoverWaiters)resolve();this.recoverWaiters.clear();}
   }
 
-  private async fetchQuotedMessage(appId: string, chatId: string, parentId: string): Promise<string | undefined> {
+  private async fetchQuotedEnvelope(appId: string, chatId: string, parentId: string): Promise<Record<string, unknown> | undefined> {
     const local = this.store.get("SELECT payload FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND payload IS NOT NULL", appId, chatId, parentId);
     if (local?.payload) {
-      const extracted = extractQuotedText(record(record(safeJson(local.payload)).message));
-      if (extracted) return extracted;
+      const msg = record(record(safeJson(local.payload)).message);
+      if (Object.keys(msg).length > 0) return msg;
     }
     try {
       const result = await this.requestForApp(appId, "GET", `/open-apis/im/v1/messages/${encodeURIComponent(parentId)}?card_msg_content_type=user_card_content`);
       const items = record(result.data).items;
       const message = Array.isArray(items) && items.length > 0 ? record(items[0]) : undefined;
       if (!message || (typeof message.chat_id === "string" && message.chat_id !== chatId)) return undefined;
-      return extractQuotedText(message) || undefined;
+      return message;
     } catch {
       return undefined;
     }
+  }
+
+  private async downloadAndUploadImages(
+    app: Row,
+    botId: string,
+    requests: Array<{ messageId: string; imageKey: string }>,
+    prefetched?: ReadonlyMap<string, { bytes: Buffer; mime: string }>,
+  ): Promise<{ ids: string[]; refs: Map<string, string> }> {
+    const ids: string[] = [];
+    const refs = new Map<string, string>();
+    if (!requests.length || !app.app_secret) return { ids, refs };
+    const credentials = this.credentials(app);
+    const total = requests.length;
+    for (let i = 0; i < requests.length; i++) {
+      if (this.closed) break;
+      const { messageId, imageKey } = requests[i]!;
+      const cacheKey = `${messageId}:${imageKey}`;
+      try {
+        const media = prefetched?.get(cacheKey)
+          ?? await this.api.downloadMessageResource(credentials, messageId, imageKey, "image", attachmentLimit);
+        if (this.closed) break;
+        if (!media.bytes.length || media.bytes.length > attachmentLimit) continue;
+        const ext = imageExtensionForMime(media.mime);
+        const name = total > 1 ? `飞书图片_${i + 1}.${ext}` : `飞书图片.${ext}`;
+        const file = this.files.upload(
+          { botId, name, data: media.bytes.toString("base64") },
+          this.store.session,
+        );
+        await this.files.persist(file.id).catch(() => {});
+        ids.push(file.id);
+        refs.set(cacheKey, chatAttachmentReference(file.name, file.id));
+      } catch {
+        // Skip failed individual downloads so remaining images and text still route cleanly.
+      }
+    }
+    return { ids, refs };
   }
 
   private async routeMessage(row: Row) {
@@ -1203,9 +1309,10 @@ export class FeishuModule {
     const event = record(safeJson(row.payload)), envelope = record(event.message);
     const msgType = pick(envelope, ["message_type", "msg_type"]) ?? "text";
     const bodyData = record(safeJson(envelope.content));
-    const imageKey = msgType === "image" ? pick(bodyData, ["image_key"]) : undefined;
+    const imageKeys = extractImageKeys(envelope);
+    const imageKey = imageKeys[0];
     const fileKey = msgType === "sticker" ? pick(bodyData, ["file_key"]) : undefined;
-    const hasImage = msgType === "image" || msgType === "sticker";
+    const hasImage = imageKeys.length > 0 || msgType === "sticker";
     let content = extractText(envelope).trim();
     const mentionsList = this.extractMentions(envelope);
     for (const m of mentionsList) if (m.openId && m.name) this.cacheUser(appId, m.openId, m.name);
@@ -1284,6 +1391,8 @@ export class FeishuModule {
     const destination = this.store.get("SELECT * FROM feishu_destinations WHERE app_id=? AND chat_id=? AND enabled=1", appId, chatId);
     let triggerReason = row.chat_type === "p2p" ? "p2p" : "mention";
     let quotedTextForJev: string | undefined;
+    let quotedEnvelope: Record<string, unknown> | undefined;
+    const prefetchedImages = new Map<string, { bytes: Buffer; mime: string }>();
 
     if (row.chat_type === "group") {
       // An unclaimed group cannot execute in the owner's workspace.
@@ -1348,6 +1457,7 @@ export class FeishuModule {
           if (imageKey && app.app_secret) {
             try {
               imagePayload = await this.api.downloadMessageResource(this.credentials(app), messageId, imageKey, "image");
+              prefetchedImages.set(`${messageId}:${imageKey}`, imagePayload);
             } catch {
               if (!cleanedForGate && pre.decision !== "allow") {
                 this.recordJevDecision({ appId, chatId, messageId, senderName: resolvedSenderName, preview: "[图片下载失败]", outcome: "ignored", reason: "image_download_failed" });
@@ -1355,7 +1465,10 @@ export class FeishuModule {
               }
             }
           }
-          if (parentId) quotedTextForJev = await this.fetchQuotedMessage(appId, chatId, parentId);
+          if (parentId) {
+            quotedEnvelope = await this.fetchQuotedEnvelope(appId, chatId, parentId);
+            quotedTextForJev = quotedEnvelope ? (extractQuotedText(quotedEnvelope) || undefined) : undefined;
+          }
           if (this.closed) return;
           const recentMessages: JevMessageContextItem[] = recent.map((item) => ({
             sender: item.senderName || item.senderOpenId,
@@ -1439,10 +1552,10 @@ export class FeishuModule {
         if (!respond) { ignore(); return; }
         triggerReason = mentioned ? "mention" : trigger;
         content = this.stripMentions(envelope, content, botOpenId).trim();
-        if (!content && !mentioned) { ignore(); return; }
+        if (!content && !mentioned && !imageKeys.length) { ignore(); return; }
       }
     } else {
-      if (!content) { ignore(); return; }
+      if (!content && !imageKeys.length) { ignore(); return; }
       this.store.run("INSERT OR IGNORE INTO feishu_destinations(app_id,chat_id,chat_type,actor_open_id) VALUES(?,?,'p2p',?)", appId, chatId, actor);
     }
 
@@ -1459,16 +1572,52 @@ export class FeishuModule {
       this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state='routed' AND conversation_id=?", appId, chatId, parentId, targetConversationId)
       || this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND message_id=? AND conversation_id=?", appId, chatId, parentId, targetConversationId)
     ));
-    const quotedText = quotedTextForJev ?? (parentId && !activeJob && !parentInConversation
-      ? await this.fetchQuotedMessage(appId, chatId, parentId)
-      : undefined);
+    if (!quotedEnvelope && parentId && !activeJob && !parentInConversation) {
+      quotedEnvelope = await this.fetchQuotedEnvelope(appId, chatId, parentId);
+    }
     if (this.closed) return;
+    const quotedImageKeys = quotedEnvelope && parentId && !activeJob && !parentInConversation
+      ? extractImageKeys(quotedEnvelope)
+      : [];
+    const imageRequests: Array<{ messageId: string; imageKey: string }> = [
+      ...imageKeys.map((key) => ({ messageId, imageKey: key })),
+      ...(parentId ? quotedImageKeys.map((key) => ({ messageId: parentId, imageKey: key })) : []),
+    ].slice(0, 10);
+    const { ids: uploadedIds, refs: uploadedRefMap } = await this.downloadAndUploadImages(app, receiver, imageRequests, prefetchedImages);
+    if (this.closed) return;
+    const ownImageRefs = new Map<string, string>();
+    for (const key of imageKeys) {
+      const ref = uploadedRefMap.get(`${messageId}:${key}`);
+      if (ref) ownImageRefs.set(key, ref);
+    }
+    const quotedImageRefs = new Map<string, string>();
+    if (parentId) {
+      for (const key of quotedImageKeys) {
+        const ref = uploadedRefMap.get(`${parentId}:${key}`);
+        if (ref) quotedImageRefs.set(key, ref);
+      }
+    }
+    if (msgType === "image" && ownImageRefs.size > 0) {
+      content = [...ownImageRefs.values()].join("\n");
+    } else if (msgType === "post" && ownImageRefs.size > 0) {
+      const withImages = extractText(envelope, ownImageRefs).trim();
+      content = row.chat_type === "group"
+        ? this.stripMentions(envelope, withImages, String(app.bot_open_id ?? "")).trim()
+        : withImages;
+    }
+    const quotedText = quotedEnvelope && !activeJob && !parentInConversation
+      ? (extractQuotedText(quotedEnvelope, 1500, quotedImageRefs.size ? quotedImageRefs : undefined) || quotedTextForJev)
+      : quotedTextForJev;
+    if (row.chat_type === "p2p" && !content && !quotedText) { ignore(); return; }
     const userContent = content || (quotedText ? "请查看上述引用消息" : "（在群里 @ 了你）");
     const routedContent = quotedText ? formatQuotedInput(quotedText, userContent) : userContent;
     const clientId = `feishu:${hash(appId + ":" + chatId + ":" + messageId)}`;
     const chatName = typeof group?.name === "string" && group.name ? group.name : undefined;
     this.store.transaction(() => {
-      if (!this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", appId, chatId, messageId)) return;
+      if (!this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state IN ('pending','retry')", appId, chatId, messageId)) {
+        for (const fileId of uploadedIds) this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
+        return;
+      }
       const directJob = alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
       const aliasTopic = alias ? this.store.get("SELECT audience FROM agent_topics WHERE conversation_id=?", alias.conversation_id) : undefined;
       const useTopic = !inline || !!aliasTopic;
@@ -1483,6 +1632,18 @@ export class FeishuModule {
           : this.agents.send(receiver, routedContent, clientId, this.store.session, {
             audience: row.chat_type === "group" ? "public" : "private",
           });
+      if (uploadedIds.length > 0) {
+        if (directJob && this.agents.jobs && owner) {
+          const jobMsg = this.store.get("SELECT id FROM agent_messages WHERE source_key=?", `job-input:${directJob.id}:${clientId}`);
+          if (jobMsg) {
+            for (const fileId of uploadedIds) {
+              this.store.run("UPDATE chat_attachments SET message_id=? WHERE id=? AND bot_id=? AND message_id IS NULL", jobMsg.id, fileId, receiver);
+            }
+          }
+        } else if (this.store.get("SELECT id FROM agent_messages WHERE source_key=?", `agent-input:${receiver}:${clientId}`)) {
+          this.files.bind(uploadedIds, receiver, clientId);
+        }
+      }
       const taskId = accepted.taskId;
       const conversationId = directJob && alias ? String(alias.conversation_id) : "conversationId" in accepted ? String(accepted.conversationId) : String(this.store.get("SELECT conversation_id FROM tasks WHERE id=?", taskId!)?.conversation_id);
       if (useTopic && !aliasTopic && quotedText) this.store.run("UPDATE conversations SET title=? WHERE id=?", (content ? `${content} · ${quotedText}` : quotedText).replace(/\s+/g, " ").slice(0, 60), conversationId);

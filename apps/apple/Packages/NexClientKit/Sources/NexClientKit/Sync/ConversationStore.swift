@@ -361,11 +361,13 @@ public final class ConversationStore {
     /// the same files reuses the same `clientId` and attachment ids, so a retry is never a duplicate. Files are cleared only
     /// after success. Returns false while a file is uploading.
     @discardableResult
-    public func send(text override: String? = nil) async -> Bool {
+    public func send(text override: String? = nil, preserveWhitespace: Bool = false) async -> Bool {
         let submittedDraft = draft
-        let text = (override ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = override ?? draft
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = trimmed.isEmpty ? "" : (preserveWhitespace ? raw : trimmed)
         let ids = readyAttachments.map(\.id)
-        guard (!text.isEmpty || !ids.isEmpty), !isSending, !isUploadingAttachments else { return false }
+        guard (!trimmed.isEmpty || !ids.isEmpty), !isSending, !isUploadingAttachments else { return false }
         if let job = replyJob { return await reply(to: job, text: text, override: override, submittedDraft: submittedDraft) }
         if pending?.text != text || pending?.attachmentIDs != ids { pending = (text, ids, UUID().uuidString) }
         let clientID = pending!.clientID

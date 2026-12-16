@@ -295,6 +295,21 @@ describe("queue delivery", () => {
     expect(device.ops("send")[1].args.text).toBe("C");
   });
 
+  it("does not deadlock the queued message behind a queued /effort or /model switch even when the device reports started=true", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "effort-queue");
+    const key = await sessionOn(f, device, "q-effort", "running");
+    await f.call("cli-agents/send", { key, text: "/effort xhigh", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    await f.call("cli-agents/send", { key, text: "这里如果没有就不要渲染", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+
+    // Current turn ends: `/effort xhigh` goes first (and mock returns started=true without a turn.end),
+    // yet the real queued message right behind it must dispatch immediately without waiting forever.
+    device.sessions([runningWire("q-effort", { state: "idle" })]);
+    device.turn("q-effort", 1);
+    await until(() => device.ops("send").length >= 2, "both /effort and queued message dispatched");
+    expect(device.ops("send").map((op) => op.args.text)).toEqual(["/effort xhigh", "这里如果没有就不要渲染"]);
+  });
+
   it("releases the ACP queue only for the matching turn, even when it finishes before the receipt", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "agy-queue");

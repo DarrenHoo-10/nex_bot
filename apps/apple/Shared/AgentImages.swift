@@ -292,16 +292,29 @@ private struct AgentMacImagePasteModifier: ViewModifier {
     let active: Bool
     @Binding var images: [CliImageUpload]
     @Binding var error: String
+    var onPasteLongText: ((String) -> Void)? = nil
     @State private var box = AgentPasteMonitorBox()
 
     func body(content: Content) -> some View {
         let imagesBinding = $images
         let errorBinding = $error
+        let longTextHandler = onPasteLongText
         content
             .onAppear {
                 box.active = active
                 box.paste = {
-                    AgentComposerAdd.pasteImageFromClipboard(to: &imagesBinding.wrappedValue, error: &errorBinding.wrappedValue, requireImageOnly: true)
+                    if AgentComposerAdd.pasteImageFromClipboard(to: &imagesBinding.wrappedValue, error: &errorBinding.wrappedValue, requireImageOnly: true) {
+                        return true
+                    }
+                    if let longTextHandler {
+                        let board = NSPasteboard.general
+                        let files = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+                        if files.isEmpty, let text = board.string(forType: .string), PastedTextCard.shouldConvert(text) {
+                            longTextHandler(text)
+                            return true
+                        }
+                    }
+                    return false
                 }
                 box.install()
             }
@@ -315,8 +328,8 @@ private struct AgentMacImagePasteModifier: ViewModifier {
 }
 
 extension View {
-    func agentImagePaste(active: Bool, images: Binding<[CliImageUpload]>, error: Binding<String>) -> some View {
-        modifier(AgentMacImagePasteModifier(active: active, images: images, error: error))
+    func agentImagePaste(active: Bool, images: Binding<[CliImageUpload]>, error: Binding<String>, onPasteLongText: ((String) -> Void)? = nil) -> some View {
+        modifier(AgentMacImagePasteModifier(active: active, images: images, error: error, onPasteLongText: onPasteLongText))
     }
 }
 #endif

@@ -120,6 +120,24 @@ describe("connection", () => {
     expect(messages[0]?.message).toMatchObject({ type: "list", sessions: [{ nativeId: "a" }, { nativeId: "b" }, { nativeId: "c" }] });
   });
 
+  it("publishes a split list only after its last frame, and discards interrupted batches", () => {
+    stream.start();
+    stream.subscribeList();
+    last().open();
+    const first = { type: "list", devices: [], sessions: [session()], continues: true };
+    last().receive(JSON.stringify(first));
+    last().drop();
+    vi.advanceTimersByTime(1000);
+    last().open();
+    last().receive(JSON.stringify({ ...first, sessions: [session({ nativeId: "a" })] }));
+    last().receive(JSON.stringify({ type: "list.delta", upserts: [session({ nativeId: "b" })], removes: [], continues: true }));
+    expect(events.filter(event => event.type === "message")).toHaveLength(0);
+    last().receive(JSON.stringify({ type: "list.delta", upserts: [session({ nativeId: "c" })], removes: [] }));
+    const messages = events.filter(event => event.type === "message");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.message).toMatchObject({ type: "list", sessions: [{ nativeId: "a" }, { nativeId: "b" }, { nativeId: "c" }] });
+  });
+
   it("backs off further while nothing gets through and starts over after a message", () => {
     stream.start();
     last().drop();

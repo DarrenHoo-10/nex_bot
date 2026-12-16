@@ -55,7 +55,7 @@ export class ChatFiles {
     return file;
   }
   pruneUnbound() {
-    this.store.run("DELETE FROM chat_attachments WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0)", now() - 86400_000);
+    this.store.run("DELETE FROM chat_attachments WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND message_id IS NULL AND created_at<? AND NOT EXISTS(SELECT 1 FROM transcript t JOIN conversations c ON c.id=t.conversation_id WHERE c.bot_id=chat_attachments.bot_id AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||chat_attachments.id)>0) AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)", now() - 86400_000);
   }
   references(botId: string, ids: unknown, sessionId: string) {
     if (!Array.isArray(ids) || ids.length > 5 || new Set(ids).size !== ids.length) throw new Error("最多添加 5 个附件");
@@ -74,11 +74,35 @@ export class ChatFiles {
     // Routine output has no inbox message until settlement. A Core-generated
     // image transcript is its durable ownership proof in the meantime; arbitrary
     // user/tool text containing an attachment URL is never sufficient.
-    const row = this.store.get(`SELECT a.id,a.bot_id,a.name,a.mime,a.size,a.message_id FROM chat_attachments a WHERE a.id=? AND a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND (
-      EXISTS(SELECT 1 FROM visible_agent_messages m WHERE m.id=a.message_id AND m.bot_id=a.bot_id AND instr(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id))
-      OR (a.message_id IS NULL AND EXISTS(SELECT 1 FROM transcript t JOIN tasks k ON k.id=t.task_id WHERE k.bot_id=a.bot_id AND t.conversation_id=k.conversation_id AND t.role='assistant' AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=k.id)))
-    )`, fileId);
-    if (!row || (botId && row.bot_id !== botId)) throw new Error("附件不存在或不可访问");
+    // Attachments linked to an active todo stay accessible across owner/bot
+    // reassignments or message deletion.
+    const row = this.store.get(`SELECT a.id,a.bot_id,a.name,a.mime,a.size,a.message_id FROM chat_attachments a WHERE a.id=? AND (
+      (a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND (
+        EXISTS(SELECT 1 FROM visible_agent_messages m WHERE m.id=a.message_id AND m.bot_id=a.bot_id AND instr(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id))
+        OR (a.message_id IS NULL AND EXISTS(SELECT 1 FROM transcript t JOIN tasks k ON k.id=t.task_id WHERE k.bot_id=a.bot_id AND t.conversation_id=k.conversation_id AND t.role='assistant' AND t.source_key LIKE 'image:%' AND instr(t.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=k.id)))
+      ))
+      OR EXISTS(
+        SELECT 1 FROM todo_attachments ta
+        JOIN todos td ON td.id=ta.todo_id
+        WHERE ta.attachment_id=a.id
+          AND td.workspace_id=?
+          AND td.owner_user_id=?
+          AND td.deleted_at IS NULL
+      )
+    )`, fileId, this.store.workspace, this.store.owner);
+    if (!row) throw new Error("附件不存在或不可访问");
+    if (botId && row.bot_id !== botId) {
+      const assignedTodo = this.store.get(
+        `SELECT 1 FROM todo_attachments ta
+         JOIN todos td ON td.id=ta.todo_id
+         WHERE ta.attachment_id=? AND td.bot_id=? AND td.workspace_id=? AND td.owner_user_id=? AND td.deleted_at IS NULL`,
+        fileId,
+        botId,
+        this.store.workspace,
+        this.store.owner,
+      );
+      if (!assignedTodo) throw new Error("附件不存在或不可访问");
+    }
     return row;
   }
   objectKey(fileId: string) {
@@ -125,7 +149,7 @@ export class ChatFiles {
     return job;
   }
   async migrate(shouldStop: () => boolean = () => false) {
-    const rows = this.store.all("SELECT id FROM chat_attachments WHERE ciphertext<>'' AND message_id IS NOT NULL AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') LIMIT 20");
+    const rows = this.store.all("SELECT id FROM chat_attachments WHERE ciphertext<>'' AND (message_id IS NOT NULL OR EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)) AND bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') LIMIT 20");
     for (const row of rows) { if (shouldStop()) break; await this.persist(String(row.id)); }
     return rows.length;
   }
@@ -157,16 +181,19 @@ export class ChatFiles {
     const task = message.task_id ? this.store.get("SELECT status FROM tasks WHERE id=?", String(message.task_id)) : undefined;
     if (task && !TERMINAL_TASK_STATUSES.has(String(task.status))) throw new Error("正在处理，稍后再删除");
     const remaining = withoutAttachmentReference(String(message.content), fileId);
+    const todoLinked = "EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=chat_attachments.id AND td.deleted_at IS NULL)";
     const objectKeys = this.store.all(
-      `SELECT o.object_key FROM chat_attachments a JOIN attachment_objects o ON o.attachment_id=a.id WHERE a.bot_id=? AND ${remaining ? "a.id=?" : "a.message_id=?"}`,
+      `SELECT o.object_key FROM chat_attachments a JOIN attachment_objects o ON o.attachment_id=a.id WHERE a.bot_id=? AND ${remaining ? "a.id=?" : "a.message_id=?"} AND NOT EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos td ON td.id=ta.todo_id WHERE ta.attachment_id=a.id AND td.deleted_at IS NULL)`,
       ...(remaining ? [botId, fileId] : [botId, messageId]),
     ).map((row) => row.object_key).filter((key): key is string => typeof key === "string");
     this.store.transaction(() => {
       if (remaining) {
         this.store.run("UPDATE agent_messages SET content=? WHERE id=? AND bot_id=?", remaining, messageId, botId);
-        this.store.run("DELETE FROM chat_attachments WHERE id=? AND bot_id=? AND message_id=?", fileId, botId, messageId);
+        this.store.run(`UPDATE chat_attachments SET message_id=NULL WHERE id=? AND bot_id=? AND message_id=? AND ${todoLinked}`, fileId, botId, messageId);
+        this.store.run(`DELETE FROM chat_attachments WHERE id=? AND bot_id=? AND message_id=? AND NOT ${todoLinked}`, fileId, botId, messageId);
       } else {
-        this.store.run("DELETE FROM chat_attachments WHERE message_id=? AND bot_id=?", messageId, botId);
+        this.store.run(`UPDATE chat_attachments SET message_id=NULL WHERE message_id=? AND bot_id=? AND ${todoLinked}`, messageId, botId);
+        this.store.run(`DELETE FROM chat_attachments WHERE message_id=? AND bot_id=? AND NOT ${todoLinked}`, messageId, botId);
         this.store.run("DELETE FROM agent_messages WHERE id=? AND bot_id=?", messageId, botId);
       }
     });

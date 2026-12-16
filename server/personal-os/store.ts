@@ -24,7 +24,7 @@ import { clipTokens, tokens } from "./token-estimate.ts";
 import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
-import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
+import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { botLinkSchema } from "./cli-agents/bot-link-schema.ts";
@@ -937,12 +937,16 @@ CREATE TABLE personal_connector_deliveries (
       }
     }
     if (!this.get("SELECT version FROM schema_migrations WHERE version=97")) this.transaction(() => {
-      this.db.exec(botLinkSchema);
-      this.insert("schema_migrations", { version: 97, checksum: hash(botLinkSchema), applied_at: now() });
+      this.db.exec(todoAttachmentsSchema);
+      this.insert("schema_migrations", { version: 97, checksum: hash(todoAttachmentsSchema), applied_at: now() });
     });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=98")) this.transaction(() => {
+      this.db.exec(botLinkSchema);
+      this.insert("schema_migrations", { version: 98, checksum: hash(botLinkSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=99")) this.transaction(() => {
       this.db.exec(cliAttentionSchema);
-      this.insert("schema_migrations", { version: 98, checksum: hash(cliAttentionSchema), applied_at: now() });
+      this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

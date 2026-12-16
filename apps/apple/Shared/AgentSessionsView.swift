@@ -122,14 +122,14 @@ struct AgentSessionsView: View {
         let canViewTimeline = workspace.state?.workspaceAdmin == true
         return AgentSessionList(
             model: model,
-            selected: composing == nil ? model.selectedKey : nil,
-            onSelect: { key in composing = nil; onSelect(key) },
-            onCreate: { composing = AgentNewTarget(session: model.selected) },
-            onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) },
-            onTimeline: canViewTimeline ? { boardOpen = false; timelineOpen = true } : nil,
-            timelineSelected: canViewTimeline && timelineOpen,
-            onBoard: { timelineOpen = false; boardOpen = true },
-            boardSelected: boardOpen,
+            selected: composing == nil && !(canViewTimeline && timelineOpen) && !boardOpen ? model.selectedKey : nil,
+            onSelect: { key in timelineOpen = false; boardOpen = false; composing = nil; onSelect(key) },
+            onCreate: { timelineOpen = false; pushed = nil; composing = AgentNewTarget(session: model.selected) },
+            onNew: { timelineOpen = false; pushed = nil; composing = AgentNewTarget(deviceId: $0, cwd: $1) },
+            onTimeline: canViewTimeline ? { composing = nil; pushed = nil; boardOpen = false; timelineOpen = true } : nil,
+            timelineSelected: canViewTimeline && timelineOpen && composing == nil,
+            onBoard: { composing = nil; pushed = nil; timelineOpen = false; boardOpen = true },
+            boardSelected: boardOpen && composing == nil,
             shortcutsEnabled: pushed == nil && composing == nil && !timelineOpen && !boardOpen
         )
     }
@@ -838,7 +838,7 @@ struct AgentSessionList: View {
                     Button(action: onCreate) {
                         Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
                             .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .center)
                             .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
                             .contentShape(Rectangle())

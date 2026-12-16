@@ -134,17 +134,24 @@ struct MainView: View {
     private func columns(windowWidth: CGFloat, topInset: CGFloat) -> some View {
         let reader = AgentUI.shared.reader
         let reading = reader != nil && reader?.botID == workspace.selectedBotID && ui.page == .conversation && workspace.state != nil
+        let pastedPreview = AgentUI.shared.pastedTextPreview
+        let previewingCard: PastedTextCard? = {
+            guard !reading, let pastedPreview, pastedPreview.botID == workspace.selectedBotID,
+                  ui.page == .conversation, workspace.state != nil else { return nil }
+            return AgentUI.shared.pastedTextCards[pastedPreview.botID]?.first { $0.id == pastedPreview.cardID }
+        }()
+        let hasRightDrawer = reading || previewingCard != nil
         let showPinnedPane = !visiblePinnedSessions.isEmpty
         let navRailWidth: CGFloat = ui.navRailOpen ? 64 : 0
         let contentWidth = max(320, windowWidth - navRailWidth)
         let readerWidth = min(560, max(248, contentWidth * 0.32))
         let pinnedWidth = min(540, max(320, contentWidth * 0.38))
-        let allowsInspector = !reading || contentWidth >= 1380
+        let allowsInspector = !hasRightDrawer || contentWidth >= 1380
         // Reserve space for the inspector even in NexAgent so switching modes keeps the divider fixed.
         let reserved = ui.inspectorVisible ? inspectorWidth : 0
         let required = showPinnedPane
             ? max(340 + reserved, 260 + pinnedWidth)
-            : reading ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
+            : hasRightDrawer ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
         let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, contentWidth - required))
         return HStack(spacing: 0) {
             if ui.navRailOpen {
@@ -197,6 +204,23 @@ struct MainView: View {
                     .frame(width: readerWidth)
                     .padding(.top, topInset)
                     .overlay(alignment: .leading) { Divider() }
+            } else if let previewingCard, let botID = pastedPreview?.botID {
+                PastedTextPreviewPane(
+                    card: previewingCard,
+                    surface: .chat,
+                    onShowInInput: {
+                        let conv = workspace.conversation(for: botID)
+                        conv.draft = PastedTextCard.appendToDraft(conv.draft, cardText: previewingCard.text)
+                        AgentUI.shared.pastedTextCards[botID]?.removeAll { $0.id == previewingCard.id }
+                        AgentUI.shared.pastedTextPreview = nil
+                        ui.composerFocusTick += 1
+                    },
+                    onClose: { AgentUI.shared.pastedTextPreview = nil }
+                )
+                .id(previewingCard.id)
+                .frame(width: readerWidth)
+                .padding(.top, topInset)
+                .overlay(alignment: .leading) { Divider() }
             }
             if panelOpen, allowsInspector, let id = workspace.selectedBotID {
                 InspectorView(workspace: workspace, botID: id)
@@ -352,6 +376,7 @@ struct MainView: View {
                 if ui.page == .library { ui.page = .conversation }
             }
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             AppUpdater.shared.stop()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
@@ -359,11 +384,15 @@ struct MainView: View {
             if ui.agentsVisible || agents.notificationsOn { agents.reconnect() }
         }
         .onChange(of: ui.page == .conversation, initial: true) { _, visible in
-            if !visible { AgentUI.shared.reader = nil }
+            if !visible {
+                AgentUI.shared.reader = nil
+                AgentUI.shared.pastedTextPreview = nil
+            }
             workspace.setChatVisible(visible)
         }
         .onChange(of: workspace.selectedBotID) { _, next in
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             if let next {
                 mainBotOpened = true
                 preferences.selectedAgentID = next
@@ -374,6 +403,7 @@ struct MainView: View {
         }
         .onChange(of: workspace.contentCacheScope) { old, new in
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
         .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }

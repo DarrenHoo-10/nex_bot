@@ -1,42 +1,268 @@
-.na-queue-message {
-  --queue-focus: var(--na-muted, #58685e);
+/* Docked queue tray tucked directly above the NexAgent composer. */
+.na-composer-dock {
+  flex: none;
+  box-sizing: border-box;
+  width: min(940px, calc(100% - clamp(24px, 5vw, 80px)));
+  margin: 0 auto 20px;
+  display: flex;
+  flex-direction: column;
+}
+.na-stage .cli-app .na-side .na-composer-dock {
+  width: calc(100% - 20px);
+  margin: 0 auto 14px;
+}
+.float-conversation .na-composer-dock {
+  width: calc(100% - 24px);
+  margin: 0 12px 12px;
+}
+@media (max-width: 720px) {
+  .na-composer-dock {
+    width: calc(100% - 18px);
+    margin: 0 auto 10px;
+  }
+}
+
+.na-composer-dock > form.na-message-box,
+.na-stage .cli-app .na-composer-dock > form.na-message-box,
+.na-stage .cli-app .na-side .na-composer-dock > form.na-message-box,
+.float-conversation .na-composer-dock > form.na-message-box {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  margin: 0;
+}
+
+.na-queue-tray {
   --queue-warning: #875522;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  justify-items: end;
-  min-width: 0;
+  position: relative;
+  z-index: 1;
+  margin: 8px 12px -15px;
+  padding: 5px 8px 20px;
+  border: 1px solid var(--na-line, var(--border));
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  background: color-mix(in srgb, var(--na-paper, var(--card)) 88%, var(--na-inset, var(--secondary)));
   color: var(--na-ink, var(--foreground));
-  font-size: 15px;
-  line-height: 1.65;
   -webkit-tap-highlight-color: transparent;
 }
-[data-dark="1"] .na-queue-message { --queue-warning: #edb579; }
-.na-queue-message > .message-media { justify-content: flex-end; max-width: 100%; }
+:root[data-dark="1"] .na-queue-tray,
+[data-dark="1"] .na-queue-tray {
+  --queue-warning: #edb579;
+  background: color-mix(in srgb, var(--na-paper, var(--card)) 82%, var(--na-inset, var(--secondary)));
+}
+.float-conversation .na-queue-tray {
+  margin: 4px 8px -12px;
+  padding: 4px 6px 16px;
+  border-radius: 13px 13px 0 0;
+}
+
+.na-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 168px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.na-queue-message {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.na-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 3px 4px 3px 8px;
+  border-radius: 10px;
+  min-width: 0;
+}
+.na-queue-row-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  color: var(--na-muted, var(--muted-foreground));
+}
+.na-queue-row-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--na-ink, var(--foreground));
+}
+.na-queue-status {
+  flex: none;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--na-inset, var(--secondary));
+  color: var(--na-muted, var(--muted-foreground));
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+.na-queue-status[data-warning] {
+  color: var(--queue-warning);
+  background: color-mix(in srgb, var(--queue-warning) 12%, transparent);
+}
+
+.na-queue-row-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.na-queue-steer,
+.na-queue-icon-btn,
+.na-queue-more-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  appearance: none;
+  background: transparent;
+  color: var(--na-muted, var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.na-queue-steer {
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.na-queue-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+}
+.na-queue-more-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+}
+.na-queue-more-btn[data-open="1"] {
+  background: var(--na-inset, var(--secondary));
+  color: var(--na-ink, var(--foreground));
+}
+@media (hover: hover) {
+  .na-queue-steer:enabled:hover,
+  .na-queue-icon-btn:enabled:hover {
+    background: var(--na-hover, var(--secondary));
+    color: var(--na-ink, var(--foreground));
+  }
+  .na-queue-more-btn:enabled:hover {
+    background: var(--na-inset, var(--secondary));
+    color: var(--na-ink, var(--foreground));
+  }
+}
+.na-queue-steer:disabled,
+.na-queue-icon-btn:disabled,
+.na-queue-more-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Floating popover menu for ⋯ button (portaled to document.body) */
+.na-queue-menu {
+  z-index: 60;
+  min-width: 176px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 14px;
+  border: 1px solid var(--na-line, var(--border));
+  background: var(--na-paper, var(--card));
+  color: var(--na-ink, var(--foreground));
+  box-shadow: 0 12px 32px rgba(17, 32, 27, 0.14), 0 2px 8px rgba(17, 32, 27, 0.06);
+  animation: na-queue-menu-in 120ms ease-out;
+}
+:root[data-dark="1"] .na-queue-menu {
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+@keyframes na-queue-menu-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.na-queue-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--na-ink, var(--foreground));
+  font-size: 13.5px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.na-queue-menu button svg {
+  flex: none;
+  color: var(--na-muted, var(--muted-foreground));
+}
+@media (hover: hover) {
+  .na-queue-menu button:hover {
+    background: var(--na-inset, var(--secondary));
+  }
+}
+.na-queue-menu button:focus-visible {
+  outline: none;
+  background: var(--na-inset, var(--secondary));
+}
+
+/* Inline editor inside a queued tray row */
 .na-queue-editor {
-  box-sizing: border-box;
-  width: fit-content;
-  max-width: 88%;
-  min-width: min(7rem, 88%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px;
   margin: 0;
 }
 .na-queue-surface {
   position: relative;
   overflow: hidden;
-  background: var(--na-inset, var(--secondary));
-  border-radius: 15px;
+  border: 1px solid var(--na-line, var(--border));
+  background: var(--na-paper, var(--card));
+  border-radius: 11px;
+  font-size: 13.5px;
+  line-height: 1.5;
 }
 .na-queue-surface > :is(span, textarea) {
   box-sizing: border-box;
   margin: 0;
-  padding: 9px 14px;
+  padding: 7px 10px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   text-align: start;
   font: inherit;
   letter-spacing: inherit;
 }
-/* The inaccessible mirror sizes both axes, including an empty final line. */
-.na-queue-surface > span { display: block; max-height: 7.5rem; visibility: hidden; }
+.na-queue-surface > span {
+  display: block;
+  min-height: 2.2rem;
+  max-height: 7.5rem;
+  visibility: hidden;
+}
 .na-queue-surface > textarea {
   position: absolute;
   inset: 0;
@@ -53,62 +279,100 @@
   caret-color: currentColor;
   box-shadow: none;
 }
-.na-queue-message .na-queue-surface > textarea:focus { outline: none; box-shadow: none; }
-.na-queue-message ::selection { background: var(--na-control, #dfe5df); color: inherit; }
-.na-queue-tools {
+.na-queue-surface > textarea:focus {
+  outline: none;
+  box-shadow: none;
+}
+.na-queue-editor-actions {
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  min-width: 0;
-  color: var(--na-muted, var(--muted-foreground));
-  font-size: 12px;
-  line-height: 1.5;
+  gap: 4px;
 }
-.na-queued-paused {
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 6px;
-  color: var(--na-muted);
-  font-size: 12px;
-}
-.na-queued-paused button { color: var(--na-accent); }
-.na-queue-tools > output { padding-block: 3px; }
-.na-queue-tools > output:has(+ button) { margin-inline-end: 4px; }
-.na-queue-tools > output[data-warning], .na-queue-note { color: var(--queue-warning); }
-.na-queue-note { max-width: 100%; overflow-wrap: anywhere; font-size: 12px; }
-.na-queue-message .na-queue-tools > button {
-  display: grid;
-  flex: none;
+.na-queue-editor-actions > button {
+  display: inline-grid;
   place-items: center;
   width: 28px;
-  height: 30px;
+  height: 28px;
   padding: 0;
   border: 0;
   border-radius: 7px;
-  appearance: none;
   background: transparent;
-  color: inherit;
+  color: var(--na-muted, var(--muted-foreground));
   cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
 }
-.na-queue-message .na-queue-tools > .na-queue-withdraw { margin-inline-end: auto; }
-.na-queue-message .na-queue-tools > .na-queue-save { color: var(--na-accent, #226044); }
-.na-queue-message .na-queue-tools > button:disabled { opacity: .5; cursor: default; }
+.na-queue-editor-actions > .na-queue-withdraw {
+  margin-inline-end: auto;
+}
+.na-queue-editor-actions > .na-queue-save {
+  color: var(--na-accent, #226044);
+}
+.na-queue-editor-actions > button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 @media (hover: hover) {
-  .na-queue-message .na-queue-tools > button:enabled:hover { background: var(--na-inset, var(--secondary)); }
+  .na-queue-editor-actions > button:enabled:hover {
+    background: var(--na-hover, var(--secondary));
+  }
 }
-.na-queue-message:focus-visible,
-.na-queue-message .na-queue-tools > button:focus-visible {
-  outline: 2px solid var(--queue-focus);
-  outline-offset: -2px;
-  box-shadow: none;
+
+.na-queued-paused,
+.na-queue-tray-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--na-line, var(--border)) 70%, transparent);
+  margin-bottom: 3px;
+  font-size: 12px;
+  color: var(--na-muted, var(--muted-foreground));
 }
-@media (pointer: coarse) {
-  .na-queue-message .na-queue-tools > button { width: 30px; height: 40px; }
+.na-queue-tray-error {
+  color: var(--queue-warning);
 }
+.na-queued-paused button,
+.na-queue-tray-error button {
+  border: 0;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--na-accent, var(--brand));
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.na-queue-note {
+  padding: 0 8px 3px;
+  color: var(--queue-warning);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* Delivered handoff bubble in transcript */
+.na-queue-delivered {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: end;
+  min-width: 0;
+}
+.na-queue-delivered > .message-media {
+  justify-content: flex-end;
+  max-width: 100%;
+}
+
 @media (max-width: 720px) {
-  /* SessionPane's transcript and composer are siblings via .cli-pane-main.
-     Hide only this pane's composer; keeping it mounted preserves its draft. */
-  .cli-app .cli-pane > .cli-pane-main:has(> .cli-pane-body .na-queue-editor) ~ form.cli-composer { display: none; }
+  .na-queue-tray {
+    margin: 6px 8px -13px;
+    padding: 4px 6px 17px;
+  }
+  .na-queue-steer span {
+    font-size: 12px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .na-queue-menu {
+    animation: none;
+  }
 }

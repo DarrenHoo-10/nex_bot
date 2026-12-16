@@ -101,7 +101,8 @@ struct TodoActionRow: View {
                         Text(item.title).font(.subheadline.weight(.medium)).strikethrough(item.status == "done")
                         Text([item.owner == "me" ? "我" : workspace.bot(item.owner)?.name ?? "已归档助手",
                               item.date.isEmpty ? "无日期" : item.date == workspace.todoToday ? "今天" : item.date,
-                              item.statusTitle].joined(separator: " · "))
+                              item.statusTitle,
+                              item.attachments.isEmpty ? nil : "\(item.attachments.count) 个附件"].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption).foregroundStyle(Theme.muted)
                     }.multilineTextAlignment(.leading)
                 }.buttonStyle(.plain)

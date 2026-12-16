@@ -4,19 +4,22 @@
 import {
   isCliEngine,
   isCliKey,
-  type CliEngine,
   type CliSessionKey,
   type CliSessionView,
 } from "../../../shared/cli-agents";
 import {
+  CLI_TEAM_CARD_KINDS,
   DEFAULT_TEAM_SETTINGS,
   TEAM_DISPATCH_MODE_LABEL,
   TEAM_FINDING_SEVERITY_LABEL,
   TEAM_RUN_STATUS_LABEL,
   TEAM_WORKER_STATUS_LABEL,
   buildTeamReportBrief,
+  buildTeamTaskBrief,
+  extractTeamBlockerInfo,
   formatFindingCountsSummary,
   isRunLive,
+  isTeamPointerLine,
   isWorkerLive,
   isWorkerVisible,
   isWorkerWorking,
@@ -28,25 +31,33 @@ import {
   stripTeamMessageFraming,
   summarizeFindingCounts,
   visibleTeamWorkers,
+  type CliTeamBlockerInfo,
+  type CliTeamCard,
+  type CliTeamCardKind,
   type CliTeamDispatchMode,
   type CliTeamFinding,
   type CliTeamFindingCount,
   type CliTeamRunStatus,
   type CliTeamRunView,
   type CliTeamSettings,
+  type CliTeamTaskBrief,
   type CliTeamWorkerStatus,
   type CliTeamWorkerView,
 } from "../../../shared/cli-team";
 
 export {
+  CLI_TEAM_CARD_KINDS,
   DEFAULT_TEAM_SETTINGS,
   TEAM_DISPATCH_MODE_LABEL,
   TEAM_FINDING_SEVERITY_LABEL,
   TEAM_RUN_STATUS_LABEL,
   TEAM_WORKER_STATUS_LABEL,
   buildTeamReportBrief,
+  buildTeamTaskBrief,
+  extractTeamBlockerInfo,
   formatFindingCountsSummary,
   isRunLive,
+  isTeamPointerLine,
   isWorkerLive,
   isWorkerVisible,
   isWorkerWorking,
@@ -57,12 +68,16 @@ export {
   stripTeamMessageFraming,
   summarizeFindingCounts,
   visibleTeamWorkers,
+  type CliTeamBlockerInfo,
+  type CliTeamCard,
+  type CliTeamCardKind,
   type CliTeamDispatchMode,
   type CliTeamFinding,
   type CliTeamFindingCount,
   type CliTeamRunStatus,
   type CliTeamRunView,
   type CliTeamSettings,
+  type CliTeamTaskBrief,
   type CliTeamWorkerStatus,
   type CliTeamWorkerView,
 };
@@ -157,47 +172,39 @@ export function activeWorkingWorkers(
 // ---------------------------------------------------------------------------
 // Collaboration message cards in transcript
 
-export type CliTeamCardKind =
-  | "task"
-  | "report"
-  | "review"
-  | "followup"
-  | "question"
-  | "answer"
-  | "nudge"
-  | "escalation"
-  | "done";
-
-export interface CliTeamCard {
-  kind: CliTeamCardKind;
-  heading: string;
-  subtitle?: string;
-  actorEngine?: CliEngine;
-  actorLabel?: string;
-  targetEngine?: CliEngine;
-  targetLabel?: string;
-  targetSessionKey?: CliSessionKey;
-  sourceSessionKey?: CliSessionKey;
-  role?: string;
-  outcome?: "succeeded" | "failed";
-  /** Concise briefing ("简报") rendered on report/review cards instead of full essays. */
-  brief?: string;
-  /** Severity breakdown for review cards (e.g., 2 P1, 1 P2). */
-  findingCounts?: CliTeamFindingCount[];
-  body?: string;
-  files?: string[];
-  findings?: CliTeamFinding[];
-}
-
-const CARD_KINDS: readonly CliTeamCardKind[] = [
-  "task", "report", "review", "followup", "question", "answer", "nudge", "escalation", "done",
-];
-
 const CARD_ENVELOPE_RE = /^\s*<!--\s*nexagent-team:([\s\S]*?)-->\s*([\s\S]*)$/;
 const PLAIN_TEAM_HEAD_RE = /^\[NexAgent team\]\s+From\s+([^\s·]+)\s+·\s+([^\s·]+)\s+·\s+([^\n]+)(?:\n+([\s\S]*))?$/;
 const PLAIN_NUDGE_RE = /^\[NexAgent\]\s+(Your turn ended without a report\.[\s\S]*)$/;
 const PLAIN_ASSIGN_RE = /^\[NexAgent\]\s+The lead assigned you a task\.[\s\S]*$/;
 const PLAIN_INBOX_RE = /^\[NexAgent\]\s+You have (\d+) new team messages?\.[\s\S]*$/;
+const SUBTITLE_PREFIX_RE = /^(?:跟进要求|补充说明|阻塞升级|提问|答复)\s*·\s*/;
+
+function trimOptional(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function cleanTaskTitleFromSubtitle(subtitle?: string): string | undefined {
+  if (!subtitle) return undefined;
+  const cleaned = subtitle.replace(SUBTITLE_PREFIX_RE, "").trim();
+  return cleaned || undefined;
+}
+
+function inferAssigneeFromHeading(heading: string): string | undefined {
+  const arrow = /→\s*([^·\n]+)/.exec(heading);
+  if (arrow?.[1]?.trim()) return arrow[1].trim();
+  const assign = /^派发给\s+([^·\n]+)/.exec(heading);
+  if (assign?.[1]?.trim()) return assign[1].trim();
+  return undefined;
+}
+
+function inferWorkerFromHeading(heading: string): string | undefined {
+  if (heading.includes("→")) return undefined;
+  const head = heading.split("·")[0]?.trim();
+  if (!head || head === "主会话" || head === "NexAgent" || head === "系统催促" || head.startsWith("协作通知")) {
+    return undefined;
+  }
+  return head;
+}
 
 function parseFindingCounts(value: unknown): CliTeamFindingCount[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -221,8 +228,9 @@ export function parseTeamCard(text: string): CliTeamCard | null {
     try {
       const meta = asRecord(JSON.parse(envelope[1]!.trim()));
       const rawBody = envelope[2]?.trim() || (typeof meta?.body === "string" ? meta.body.trim() : undefined);
-      const cleanedBody = rawBody ? stripTeamMessageFraming(rawBody) : undefined;
-      if (meta && typeof meta.kind === "string" && (CARD_KINDS as readonly string[]).includes(meta.kind) && typeof meta.heading === "string") {
+      const isPointerBody = Boolean(rawBody && isTeamPointerLine(rawBody));
+      const cleanedBody = rawBody && !isPointerBody ? stripTeamMessageFraming(rawBody) : undefined;
+      if (meta && typeof meta.kind === "string" && (CLI_TEAM_CARD_KINDS as readonly string[]).includes(meta.kind) && typeof meta.heading === "string") {
         const kind = meta.kind as CliTeamCardKind;
         const findings: CliTeamFinding[] | undefined = Array.isArray(meta.findings)
           ? meta.findings
@@ -237,33 +245,82 @@ export function parseTeamCard(text: string): CliTeamCard | null {
           : undefined;
         const files = Array.isArray(meta.files) ? meta.files.filter((entry): entry is string => typeof entry === "string" && !!entry.trim()) : undefined;
         const outcome = meta.outcome === "succeeded" || meta.outcome === "failed" ? meta.outcome : undefined;
-        const explicitBrief = typeof meta.brief === "string" && meta.brief.trim() ? meta.brief.trim() : undefined;
+        const subtitle = trimOptional(meta.subtitle);
+        const actorLabel = trimOptional(meta.actorLabel);
+        const targetLabel = trimOptional(meta.targetLabel);
+        const role = trimOptional(meta.role);
+        const taskTitle = trimOptional(meta.taskTitle) ?? cleanTaskTitleFromSubtitle(subtitle);
+        const explicitBrief = trimOptional(meta.brief) ?? trimOptional(meta.summary);
+        const explicitGoal = trimOptional(meta.goal);
+        const explicitBlocker = trimOptional(meta.blocker);
+        const explicitNeedsHelp = trimOptional(meta.needsHelp) ?? trimOptional(meta.needs);
         const metaCounts = parseFindingCounts(meta.findingCounts);
-        const isReportLike = kind === "report" || kind === "review";
-        const summary = isReportLike
-          ? buildTeamReportBrief({
+
+        const isDispatchLike = kind === "task" || kind === "followup";
+        const isReportLike = kind === "report" || kind === "review" || kind === "escalation";
+        const assignee = trimOptional(meta.assignee)
+          ?? (isDispatchLike ? (targetLabel ?? trimOptional(meta.workerName) ?? inferAssigneeFromHeading(meta.heading)) : undefined);
+        const workerName = trimOptional(meta.workerName)
+          ?? (isReportLike || kind === "question" ? (actorLabel ?? inferWorkerFromHeading(meta.heading)) : undefined);
+
+        let goal = explicitGoal;
+        let brief = explicitBrief;
+        let findingCounts = metaCounts;
+        let blocker = explicitBlocker;
+        let needsHelp = explicitNeedsHelp;
+
+        if (isDispatchLike) {
+          const taskSummary = buildTeamTaskBrief({
+            title: taskTitle ?? subtitle,
+            goal: explicitGoal,
             brief: explicitBrief,
             body: cleanedBody,
-            findings,
-            isReview: kind === "review",
+          });
+          goal = kind === "task" ? (taskSummary.goal || explicitGoal) : explicitGoal;
+          brief = taskSummary.brief || explicitBrief;
+        } else if (isReportLike) {
+          const reportSummary = (explicitBrief || cleanedBody || findings?.length)
+            ? buildTeamReportBrief({
+              brief: explicitBrief,
+              body: cleanedBody,
+              findings,
+              isReview: kind === "review",
+              outcome: kind === "escalation" ? "failed" : outcome,
+            })
+            : null;
+          const blockerInfo = extractTeamBlockerInfo({
+            blocker: explicitBlocker,
+            needsHelp: explicitNeedsHelp,
+            body: cleanedBody,
+            brief: reportSummary?.brief,
+            kind,
             outcome,
-          })
-          : null;
-        const findingCounts = metaCounts ?? (summary?.findingCounts.length ? summary.findingCounts : undefined);
-        const brief = summary?.brief || explicitBrief;
+          });
+          findingCounts = metaCounts ?? (reportSummary?.findingCounts.length ? reportSummary.findingCounts : undefined);
+          brief = reportSummary?.brief || explicitBrief;
+          blocker = blockerInfo.blocker;
+          needsHelp = blockerInfo.needsHelp;
+        }
+
         return {
           kind,
           heading: meta.heading,
-          ...(typeof meta.subtitle === "string" && meta.subtitle.trim() ? { subtitle: meta.subtitle.trim() } : {}),
+          ...(subtitle ? { subtitle } : {}),
           ...(isCliEngine(meta.actorEngine) ? { actorEngine: meta.actorEngine } : {}),
-          ...(typeof meta.actorLabel === "string" ? { actorLabel: meta.actorLabel } : {}),
+          ...(actorLabel ? { actorLabel } : {}),
           ...(isCliEngine(meta.targetEngine) ? { targetEngine: meta.targetEngine } : {}),
-          ...(typeof meta.targetLabel === "string" ? { targetLabel: meta.targetLabel } : {}),
+          ...(targetLabel ? { targetLabel } : {}),
           ...(typeof meta.targetSessionKey === "string" && isCliKey(meta.targetSessionKey) ? { targetSessionKey: meta.targetSessionKey } : {}),
           ...(typeof meta.sourceSessionKey === "string" && isCliKey(meta.sourceSessionKey) ? { sourceSessionKey: meta.sourceSessionKey } : {}),
-          ...(typeof meta.role === "string" ? { role: meta.role } : {}),
+          ...(role ? { role } : {}),
+          ...(assignee ? { assignee } : {}),
+          ...(workerName ? { workerName } : {}),
+          ...(taskTitle ? { taskTitle } : {}),
+          ...(goal ? { goal } : {}),
           ...(outcome ? { outcome } : {}),
           ...(brief ? { brief } : {}),
+          ...(blocker ? { blocker } : {}),
+          ...(needsHelp ? { needsHelp } : {}),
           ...(findingCounts?.length ? { findingCounts } : {}),
           ...(cleanedBody ? { body: cleanedBody } : {}),
           ...(files?.length ? { files } : {}),
@@ -304,18 +361,35 @@ export function parseTeamCard(text: string): CliTeamCard | null {
       escalation: "异常升级",
       done: "交付摘要",
     };
-    const isReportLike = kind === "report" || kind === "review";
-    const summary = isReportLike
-      ? buildTeamReportBrief({ body: cleanedBody, isReview: kind === "review" })
+    const subtitle = subject?.trim();
+    const taskTitle = cleanTaskTitleFromSubtitle(subtitle);
+    const isDispatchLike = kind === "task" || kind === "followup";
+    const isReportLike = kind === "report" || kind === "review" || kind === "escalation";
+    const taskSummary = isDispatchLike ? buildTeamTaskBrief({ title: taskTitle ?? subtitle, body: cleanedBody }) : null;
+    const reportSummary = isReportLike && cleanedBody
+      ? buildTeamReportBrief({
+        body: cleanedBody,
+        isReview: kind === "review",
+        ...(kind === "escalation" ? { outcome: "failed" as const } : {}),
+      })
       : null;
+    const blockerInfo = isReportLike
+      ? extractTeamBlockerInfo({ body: cleanedBody, brief: reportSummary?.brief, kind })
+      : null;
+    const workerName = isReportLike && sender && sender !== "主会话" && sender !== "NexAgent" ? sender : undefined;
     return {
       kind,
       heading: `${sender} · ${typeLabel[kind]}`,
-      subtitle: subject?.trim(),
+      ...(subtitle ? { subtitle } : {}),
       actorLabel: sender,
-      ...(summary?.brief ? { brief: summary.brief } : {}),
-      ...(summary?.findingCounts.length ? { findingCounts: summary.findingCounts } : {}),
-      body: cleanedBody || undefined,
+      ...(workerName ? { workerName } : {}),
+      ...(taskTitle ? { taskTitle } : {}),
+      ...(kind === "task" && taskSummary?.goal ? { goal: taskSummary.goal } : {}),
+      ...(taskSummary?.brief ? { brief: taskSummary.brief } : reportSummary?.brief ? { brief: reportSummary.brief } : {}),
+      ...(blockerInfo?.blocker ? { blocker: blockerInfo.blocker } : {}),
+      ...(blockerInfo?.needsHelp ? { needsHelp: blockerInfo.needsHelp } : {}),
+      ...(reportSummary?.findingCounts.length ? { findingCounts: reportSummary.findingCounts } : {}),
+      ...(cleanedBody ? { body: cleanedBody } : {}),
     };
   }
 
@@ -334,6 +408,7 @@ export function parseTeamCard(text: string): CliTeamCard | null {
       kind: "task",
       heading: "主会话 · 已派发任务",
       subtitle: "通过 nex task 读取任务说明",
+      brief: "已派发新任务，工人通过 nex task 读取完整任务目标与说明。",
     };
   }
 

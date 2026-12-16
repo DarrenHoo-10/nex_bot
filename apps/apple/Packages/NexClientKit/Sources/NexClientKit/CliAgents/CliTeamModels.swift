@@ -91,9 +91,23 @@ public enum CliTeamBriefing {
         "p0": 0, "p1": 1, "p2": 2, "p3": 3, "high": 4, "medium": 5, "low": 6,
     ]
     private static let teamHeaderPattern = #"^\s*\[NexAgent team\]\s+From\s+[^\n]+(?:\r?\n)*"#
+    private static let teamWorkerRulesPattern = #"^\s*协作规则\s*[:：]\s*(?:\r?\n-\s[^\n]*)+(?:\r?\n)*"#
+    private static let teamPointerPattern = #"^\s*\[NexAgent\]\s+(?:The lead assigned you a task\.[\s\S]*|You have \d+ new team messages?\.[\s\S]*)$"#
     private static let teamFooterPattern = #"(?:\r?\n)+(?:如需跟进请运行|如果修改请运行|主控提示（|答复方式：|完成后请(?:再次)?运行|全部完成后运行)[^\n]*\s*$"#
     private static let reviewStopHeadingPattern = #"^(?:#{1,6}\s*|\*\*)?(?:验证范围|测试范围|测试情况|测试结果|复现环境|环境说明|验证记录|检查范围|详细过程|详细日志|verification(?:\s+scope)?|test(?:ing)?(?:\s+scope|\s+plan)?|environment)\b"#
     private static let reportStopHeadingPattern = #"^(?:#{1,6}\s*|\*\*)?(?:验证范围|详细日志|完整输出|修改细节|verification(?:\s+scope)?|detailed\s+logs?|raw\s+output)\b"#
+    private static let taskMetaLinePattern = #"^(?:任务|目录|工作目录|基线提交(?:（[^）]*）)?|工人代号|角色)\s*[:：]\s*[^\n]*$"#
+    private static let taskSpecHeadingPattern = #"^#{1,6}\s*(?:当前任务\s*[:：].*|任务说明|任务详情)\s*$"#
+    private static let taskGoalLinePattern = #"^(?:[-*•]\s*|\d+[.)、]\s*)?(?:\*\*)?(?:任务目标|目标|目的|goal|objective)\s*[:：]\s*(.+)$"#
+    private static let taskGoalHeadingPattern = #"^#{1,6}\s*(?:任务目标|目标|目的|goal|objective)\b"#
+    private static let taskActionPrefixPattern = #"^(?:\*\*)?(?:任务内容|要做什么|工作内容|执行内容|具体任务|修改要求|要求|摘要|简报|说明|scope|summary|tasks?)\s*[:：]\s*(.+)$"#
+    private static let taskStopHeadingPattern = #"^(?:#{1,6}\s*|\*\*)?(?:约束|限制|注意事项|输出要求|汇报要求|验证范围|验收标准|参考资料|背景细节|constraints?|notes?|references?)\b"#
+    private static let blockerLinePattern = #"^(?:[-*•]\s*|\d+[.)、]\s*)?(?:\*\*)?(?:阻塞原因|失败原因|异常原因|报错原因|卡点|阻塞|blocker|blocked(?:\s+by)?|failure(?:\s+reason)?)\s*[:：]\s*(.+)$"#
+    private static let blockerHeadingPattern = #"^#{1,6}\s*(?:阻塞原因|失败原因|异常原因|阻塞|卡点|blocker|blocked(?:\s+by)?)\b"#
+    private static let needsHelpLinePattern = #"^(?:[-*•]\s*|\d+[.)、]\s*)?(?:\*\*)?(?:需要协助|需协助|需要支持|需要确认|需要决策|需要主控|待确认|协助需求|请求协助|needs?(?:\s+help|\s+assistance|\s+input|\s+decision)?|help\s+needed|action\s+needed)\s*[:：]\s*(.+)$"#
+    private static let needsHelpHeadingPattern = #"^#{1,6}\s*(?:需要协助|需协助|需要支持|需要确认|需要决策|协助需求|needs?\s+help|help\s+needed|action\s+needed)\b"#
+    private static let blockerHintPattern = #"(?:阻塞|失败|无法|未能|超时|缺少|缺失|拒绝|不可达|报错|错误|异常|未通过|中断|停止|未汇报|待确认|blocked|failed|error|timeout|missing|denied|cannot)"#
+    private static let needsHelpHintPattern = #"(?:需要[^。！？\n]{0,16}(?:协助|确认|支持|决策|提供|授权)|请(?:确认|协助|提供|决定|处理)|等待[^。！？\n]{0,16}(?:确认|处理|回复)|needs?\s+(?:help|input|decision|approval)|please\s+(?:confirm|provide|approve))"#
     private static let findingLinePattern = #"^\s*(?:\d+[.)、]|[-*•])\s*(?:\*\*)?(?:\[(P[0-3]|critical|high|medium|low|阻塞|严重|高|中|低)\]|(P[0-3]|critical|high|medium|low)(?=(?:\*\*)?[\s:：\-–—）)\u4e00-\u9fff])|(阻塞|严重|高|中|低)(?=优先级|(?:\*\*)?[\s:：\-–—）)]))"#
     private static let conclusionLinePattern = #"^(?:\*\*)?(?:交付结论|审查结论|复审结论|总体结论|结论|摘要|简报|总结|summary|verdict|conclusion)\s*[:：]\s*(.+)$"#
 
@@ -113,10 +127,18 @@ public enum CliTeamBriefing {
         }
     }
 
-    /// Strips machine-directed `[NexAgent team] From ...` headers and LLM command-hint footers.
+    /// Returns true when `text` is only a machine-directed pointer line (`Run nex task` / `Run nex inbox`).
+    public static func isPointerLine(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let re = try? NSRegularExpression(pattern: teamPointerPattern) else { return false }
+        return re.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) != nil
+    }
+
+    /// Strips machine-directed `[NexAgent team] From ...` headers, worker-rules preambles, and LLM command-hint footers.
     public static func stripFraming(_ text: String) -> String {
         var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
         out = out.replacingOccurrences(of: teamHeaderPattern, with: "", options: .regularExpression)
+        out = out.replacingOccurrences(of: teamWorkerRulesPattern, with: "", options: .regularExpression)
         for _ in 0..<3 {
             let next = out.replacingOccurrences(of: teamFooterPattern, with: "", options: .regularExpression)
             if next == out { break }
@@ -295,6 +317,263 @@ public enum CliTeamBriefing {
             return String(text[..<r.upperBound]).trimmingCharacters(in: .whitespaces)
         }
         return text
+    }
+
+    private static func normalizeComparable(_ text: String) -> String {
+        stripMarkdownLine(text)
+            .replacingOccurrences(of: #"[。！？.!?；;：:]+$"#, with: "", options: .regularExpression)
+            .lowercased()
+    }
+
+    private static func matches(_ re: NSRegularExpression?, _ line: String) -> Bool {
+        guard let re else { return false }
+        return re.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+    }
+
+    private static func captureFirst(_ re: NSRegularExpression?, _ line: String) -> String? {
+        guard let re,
+              let m = re.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              m.numberOfRanges > 1,
+              let r = Range(m.range(at: 1), in: line) else { return nil }
+        let value = line[r].trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    /// Builds a concise task goal & action summary ("目标" + "内容") for dispatch and follow-up cards.
+    public static func buildTaskBrief(
+        title: String?,
+        goal explicitGoalInput: String?,
+        brief explicitBriefInput: String?,
+        body: String?
+    ) -> (goal: String?, brief: String) {
+        let cleanTitle = title.map(stripMarkdownLine) ?? ""
+        let cleanedBody: String = {
+            guard let body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isPointerLine(body) else { return "" }
+            return stripFraming(body)
+        }()
+        let explicitGoal = explicitGoalInput.map { clip(stripMarkdownLine(stripFraming($0)), max: 140) } ?? ""
+        let explicitBrief = explicitBriefInput.map(stripFraming) ?? ""
+
+        let metaRe = try? NSRegularExpression(pattern: taskMetaLinePattern)
+        let specRe = try? NSRegularExpression(pattern: taskSpecHeadingPattern)
+        let goalLineRe = try? NSRegularExpression(pattern: taskGoalLinePattern, options: .caseInsensitive)
+        let goalHeadRe = try? NSRegularExpression(pattern: taskGoalHeadingPattern, options: .caseInsensitive)
+        let actionRe = try? NSRegularExpression(pattern: taskActionPrefixPattern, options: .caseInsensitive)
+        let stopHeadRe = try? NSRegularExpression(pattern: taskStopHeadingPattern, options: .caseInsensitive)
+
+        var contentLines: [String] = []
+        var inCode = false
+        var pastLeadingMeta = false
+        for raw in cleanedBody.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") { inCode.toggle(); continue }
+            if inCode || trimmed.isEmpty { continue }
+            if !pastLeadingMeta && (matches(metaRe, trimmed) || matches(specRe, trimmed)) { continue }
+            pastLeadingMeta = true
+            contentLines.append(trimmed)
+        }
+
+        var goal = explicitGoal
+        var goalLineIndex = -1
+        if goal.isEmpty {
+            for (i, line) in contentLines.enumerated() {
+                if let inline = captureFirst(goalLineRe, line) {
+                    let extracted = stripMarkdownLine(inline)
+                    if !extracted.isEmpty {
+                        goal = clip(extracted, max: 140)
+                        goalLineIndex = i
+                        break
+                    }
+                }
+                if matches(goalHeadRe, line) {
+                    for j in (i + 1)..<contentLines.count {
+                        let candidate = contentLines[j]
+                        if candidate.range(of: #"^#{1,6}\s"#, options: .regularExpression) != nil { break }
+                        let clean = stripMarkdownLine(candidate.replacingOccurrences(of: #"^\s*(?:[-*•]|\d+[.)、])\s+"#, with: "", options: .regularExpression))
+                        if !clean.isEmpty {
+                            goal = clip(clean, max: 140)
+                            goalLineIndex = j
+                            break
+                        }
+                    }
+                    if !goal.isEmpty { break }
+                }
+            }
+        }
+        if goal.isEmpty && !cleanTitle.isEmpty {
+            goal = clip(cleanTitle, max: 120)
+        }
+
+        if !explicitBrief.isEmpty {
+            let lines = explicitBrief
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .prefix(4)
+            return (goal.nilIfEmpty, clip(lines.joined(separator: "\n"), max: 320))
+        }
+
+        let comparableGoal = goal.isEmpty ? "" : normalizeComparable(goal)
+        let comparableTitle = cleanTitle.isEmpty ? "" : normalizeComparable(cleanTitle)
+        var picked: [String] = []
+        var inGoalSection = false
+        let bulletPrefix = #"^\s*(?:[-*•]|\d+[.)、])\s+"#
+        for (i, line) in contentLines.enumerated() {
+            let isHeading = line.range(of: #"^#{1,6}\s"#, options: .regularExpression) != nil
+            if isHeading {
+                if matches(goalHeadRe, line) {
+                    inGoalSection = true
+                    continue
+                }
+                inGoalSection = false
+                if matches(stopHeadRe, line) {
+                    if !picked.isEmpty { break }
+                    continue
+                }
+                if !picked.isEmpty { break }
+                continue
+            }
+            if i == goalLineIndex || inGoalSection { continue }
+            if matches(stopHeadRe, line) {
+                if !picked.isEmpty { break }
+                continue
+            }
+            let clean = stripMarkdownLine(line)
+            if clean.isEmpty { continue }
+            let comparable = normalizeComparable(clean)
+            if !comparable.isEmpty && (comparable == comparableGoal || comparable == comparableTitle) { continue }
+
+            if line.range(of: bulletPrefix, options: .regularExpression) != nil {
+                let bulletBody = stripMarkdownLine(line.replacingOccurrences(of: bulletPrefix, with: "", options: .regularExpression))
+                if bulletBody.isEmpty { continue }
+                picked.append("- \(clip(firstSentenceOf(bulletBody), max: 95))")
+            } else {
+                let sentence = captureFirst(actionRe, clean) ?? clean
+                picked.append(clip(sentence, max: 140))
+            }
+            if picked.count >= 3 { break }
+        }
+
+        if picked.isEmpty, !contentLines.isEmpty {
+            for (idx, line) in contentLines.enumerated() {
+                if idx == goalLineIndex || line.range(of: #"^#{1,6}\s"#, options: .regularExpression) != nil { continue }
+                let clean = stripMarkdownLine(line)
+                if !clean.isEmpty && normalizeComparable(clean) != comparableGoal {
+                    let strippedBullet = stripMarkdownLine(line.replacingOccurrences(of: bulletPrefix, with: "", options: .regularExpression))
+                    picked.append(clip(strippedBullet, max: 160))
+                    break
+                }
+            }
+        }
+
+        return (goal.nilIfEmpty, clip(picked.joined(separator: "\n"), max: 280))
+    }
+
+    /// Extracts concise blocker reason ("阻塞原因") and assistance needed ("需要协助") for report/escalation cards.
+    public static func extractBlockerInfo(
+        blocker explicitBlocker: String?,
+        needsHelp explicitNeedsHelp: String?,
+        body: String?,
+        brief: String?,
+        kind: CliTeamCardKind?,
+        outcome: String?
+    ) -> (blocker: String?, needsHelp: String?) {
+        var blocker = explicitBlocker.map { clip(stripMarkdownLine(stripFraming($0)), max: 180) }?.nilIfEmpty
+        var needsHelp = explicitNeedsHelp.map { clip(stripMarkdownLine(stripFraming($0)), max: 180) }?.nilIfEmpty
+
+        let sources = [body, brief]
+            .compactMap { entry -> String? in
+                guard let entry, !entry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isPointerLine(entry) else { return nil }
+                return stripFraming(entry).nilIfEmpty
+            }
+
+        let blockerLineRe = try? NSRegularExpression(pattern: blockerLinePattern, options: .caseInsensitive)
+        let blockerHeadRe = try? NSRegularExpression(pattern: blockerHeadingPattern, options: .caseInsensitive)
+        let helpLineRe = try? NSRegularExpression(pattern: needsHelpLinePattern, options: .caseInsensitive)
+        let helpHeadRe = try? NSRegularExpression(pattern: needsHelpHeadingPattern, options: .caseInsensitive)
+        let blockerHintRe = try? NSRegularExpression(pattern: blockerHintPattern, options: .caseInsensitive)
+        let helpHintRe = try? NSRegularExpression(pattern: needsHelpHintPattern, options: .caseInsensitive)
+        let findRe = try? NSRegularExpression(pattern: findingLinePattern, options: .caseInsensitive)
+        let bulletPrefix = #"^\s*(?:[-*•]|\d+[.)、])\s+"#
+
+        func scanExplicit(_ text: String) {
+            var lines: [String] = []
+            var inCode = false
+            for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("```") { inCode.toggle(); continue }
+                if !inCode && !trimmed.isEmpty { lines.append(trimmed) }
+            }
+            for (i, line) in lines.enumerated() {
+                if blocker == nil {
+                    if let inline = captureFirst(blockerLineRe, line) {
+                        let clean = stripMarkdownLine(inline)
+                        if !clean.isEmpty { blocker = clip(clean, max: 180) }
+                    } else if matches(blockerHeadRe, line) {
+                        for j in (i + 1)..<lines.count {
+                            let candidate = lines[j]
+                            if candidate.range(of: #"^#{1,6}\s"#, options: .regularExpression) != nil { break }
+                            let clean = stripMarkdownLine(candidate.replacingOccurrences(of: bulletPrefix, with: "", options: .regularExpression))
+                            if !clean.isEmpty { blocker = clip(clean, max: 180); break }
+                        }
+                    }
+                }
+                if needsHelp == nil {
+                    if let inline = captureFirst(helpLineRe, line) {
+                        let clean = stripMarkdownLine(inline)
+                        if !clean.isEmpty { needsHelp = clip(clean, max: 180) }
+                    } else if matches(helpHeadRe, line) {
+                        for j in (i + 1)..<lines.count {
+                            let candidate = lines[j]
+                            if candidate.range(of: #"^#{1,6}\s"#, options: .regularExpression) != nil { break }
+                            let clean = stripMarkdownLine(candidate.replacingOccurrences(of: bulletPrefix, with: "", options: .regularExpression))
+                            if !clean.isEmpty { needsHelp = clip(clean, max: 180); break }
+                        }
+                    }
+                }
+                if blocker != nil && needsHelp != nil { break }
+            }
+        }
+
+        for src in sources {
+            scanExplicit(src)
+            if blocker != nil && needsHelp != nil { break }
+        }
+
+        let isBlockedOrFailed = outcome == "failed" || outcome == "blocked" || kind == .escalation
+        if isBlockedOrFailed && (blocker == nil || needsHelp == nil) {
+            var candidateLines: [String] = []
+            for src in sources {
+                var inCode = false
+                for raw in src.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+                    let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix("```") { inCode.toggle(); continue }
+                    if inCode || trimmed.isEmpty || trimmed.range(of: #"^#{1,6}\s"#, options: .regularExpression) != nil { continue }
+                    candidateLines.append(trimmed)
+                }
+            }
+            if blocker == nil {
+                let hint = candidateLines.first { !matches(helpLineRe, $0) && !matches(findRe, $0) && matches(blockerHintRe, $0) }
+                let fallback = hint ?? candidateLines.first { !matches(helpLineRe, $0) }
+                if let fallback {
+                    let clean = stripMarkdownLine(fallback.replacingOccurrences(of: bulletPrefix, with: "", options: .regularExpression))
+                    if !clean.isEmpty { blocker = clip(clean, max: 160) }
+                }
+            }
+            if needsHelp == nil {
+                let comparableBlocker = blocker.map(normalizeComparable) ?? ""
+                if let helpLine = candidateLines.first(where: { line in
+                    guard matches(helpHintRe, line) else { return false }
+                    let clean = stripMarkdownLine(line.replacingOccurrences(of: bulletPrefix, with: "", options: .regularExpression))
+                    return !clean.isEmpty && normalizeComparable(clean) != comparableBlocker
+                }) {
+                    let clean = stripMarkdownLine(helpLine.replacingOccurrences(of: bulletPrefix, with: "", options: .regularExpression))
+                    if !clean.isEmpty { needsHelp = clip(clean, max: 160) }
+                }
+            }
+        }
+
+        return (blocker, needsHelp)
     }
 }
 
@@ -646,8 +925,20 @@ public struct CliTeamCard: Sendable, Hashable {
     public var targetSessionKey: CliSessionKey?
     public var sourceSessionKey: CliSessionKey?
     public var role: String?
-    public var outcome: String? // "succeeded" | "failed"
+    /// Assigned worker name on dispatch / follow-up cards (e.g. "agy-1").
+    public var assignee: String? = nil
+    /// Reporting or escalating worker name (e.g. "codex-1").
+    public var workerName: String? = nil
+    /// Corresponding task title for both dispatch and report cards.
+    public var taskTitle: String? = nil
+    /// Concise task goal for dispatch cards.
+    public var goal: String? = nil
+    public var outcome: String? // "succeeded" | "failed" | "blocked"
     public var brief: String?
+    /// Blocker or failure reason highlighted on failed/blocked/escalation cards.
+    public var blocker: String? = nil
+    /// Assistance or decision needed from the lead/user when blocked or escalated.
+    public var needsHelp: String? = nil
     public var findingCounts: [CliTeamFindingCount] = []
     public var body: String?
     public var files: [String]
@@ -655,13 +946,59 @@ public struct CliTeamCard: Sendable, Hashable {
 
     public var jumpKey: CliSessionKey? { sourceSessionKey ?? targetSessionKey }
 
+    private static let subtitlePrefixPattern = #"^(?:跟进要求|补充说明|阻塞升级|提问|答复)\s*·\s*"#
+
+    private static func trimOptional(_ raw: Any?) -> String? {
+        guard let s = raw as? String else { return nil }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    private static func cleanTaskTitle(from subtitle: String?) -> String? {
+        guard let subtitle, !subtitle.isEmpty else { return nil }
+        return subtitle
+            .replacingOccurrences(of: subtitlePrefixPattern, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+    }
+
+    private static func inferAssignee(from heading: String) -> String? {
+        if let re = try? NSRegularExpression(pattern: #"→\s*([^·\n]+)"#),
+           let m = re.firstMatch(in: heading, range: NSRange(heading.startIndex..., in: heading)),
+           let r = Range(m.range(at: 1), in: heading) {
+            if let value = heading[r].trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty { return value }
+        }
+        if let re = try? NSRegularExpression(pattern: #"^派发给\s+([^·\n]+)"#),
+           let m = re.firstMatch(in: heading, range: NSRange(heading.startIndex..., in: heading)),
+           let r = Range(m.range(at: 1), in: heading) {
+            if let value = heading[r].trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty { return value }
+        }
+        return nil
+    }
+
+    private static func inferWorker(from heading: String) -> String? {
+        if heading.contains("→") { return nil }
+        guard let first = heading.split(separator: "·", maxSplits: 1).first else { return nil }
+        let head = first.trimmingCharacters(in: .whitespacesAndNewlines)
+        if head.isEmpty || head == "主会话" || head == "NexAgent" || head == "系统催促" || head.hasPrefix("协作通知") {
+            return nil
+        }
+        return head
+    }
+
     public static func parse(_ text: String) -> CliTeamCard? {
         if let envelope = matchEnvelope(text) { return envelope }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let plain = matchPlainHead(trimmed) { return plain }
         if let nudge = matchNudge(trimmed) { return nudge }
         if trimmed.range(of: #"^\[NexAgent\]\s+The lead assigned you a task\."#, options: .regularExpression) != nil {
-            return CliTeamCard(kind: .task, heading: "主会话 · 已派发任务", subtitle: "通过 nex task 读取任务说明", files: [], findings: [])
+            return CliTeamCard(
+                kind: .task,
+                heading: "主会话 · 已派发任务",
+                subtitle: "通过 nex task 读取任务说明",
+                brief: "已派发新任务，工人通过 nex task 读取完整任务目标与说明。",
+                files: [],
+                findings: []
+            )
         }
         if let regex = try? NSRegularExpression(pattern: #"^\[NexAgent\]\s+You have (\d+) new team messages?\."#),
            let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
@@ -698,10 +1035,17 @@ public struct CliTeamCard: Sendable, Hashable {
               let kind = CliTeamCardKind(rawValue: kindRaw),
               let heading = obj["heading"] as? String else { return nil }
         let trailingBody = text[bodyRange].trimmingCharacters(in: .whitespacesAndNewlines)
-        let metaBody = (obj["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawBody = !trailingBody.isEmpty ? trailingBody : (metaBody?.isEmpty == false ? metaBody : nil)
-        let cleanedBody = rawBody.map(CliTeamBriefing.stripFraming).flatMap { $0.isEmpty ? nil : $0 }
-        let subtitle = (obj["subtitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let metaBody = trimOptional(obj["body"])
+        let rawBody = !trailingBody.isEmpty ? trailingBody : metaBody
+        let isPointerBody = rawBody.map(CliTeamBriefing.isPointerLine) ?? false
+        let cleanedBody: String? = (rawBody != nil && !isPointerBody)
+            ? rawBody.map(CliTeamBriefing.stripFraming).flatMap { $0.nilIfEmpty }
+            : nil
+        let subtitle = trimOptional(obj["subtitle"])
+        let actorLabel = trimOptional(obj["actorLabel"])
+        let targetLabel = trimOptional(obj["targetLabel"])
+        let role = trimOptional(obj["role"])
+        let taskTitle = trimOptional(obj["taskTitle"]) ?? cleanTaskTitle(from: subtitle)
         let findings: [CliTeamFinding] = ((obj["findings"] as? [[String: Any]]) ?? []).compactMap { entry in
             guard let file = entry["file"] as? String, let issue = entry["issue"] as? String else { return nil }
             let sev = (entry["severity"] as? String) ?? "medium"
@@ -714,28 +1058,79 @@ public struct CliTeamCard: Sendable, Hashable {
             return s
         }
         let outcomeRaw = obj["outcome"] as? String
-        let outcome = (outcomeRaw == "succeeded" || outcomeRaw == "failed") ? outcomeRaw : nil
-        let explicitBrief = (obj["brief"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let outcome = (outcomeRaw == "succeeded" || outcomeRaw == "failed" || outcomeRaw == "blocked") ? outcomeRaw : nil
+        let explicitBrief = trimOptional(obj["brief"]) ?? trimOptional(obj["summary"])
+        let explicitGoal = trimOptional(obj["goal"])
+        let explicitBlocker = trimOptional(obj["blocker"])
+        let explicitNeedsHelp = trimOptional(obj["needsHelp"]) ?? trimOptional(obj["needs"])
         let metaCounts = parseFindingCounts(obj["findingCounts"])
-        let isReportLike = kind == .report || kind == .review
-        let summary = isReportLike
-            ? CliTeamBriefing.buildReportBrief(brief: explicitBrief, body: cleanedBody, findings: findings, isReview: kind == .review, outcome: outcome)
-            : nil
-        let findingCounts = metaCounts ?? summary?.findingCounts ?? []
-        let brief = summary?.brief.nilIfEmpty ?? explicitBrief
+
+        let isDispatchLike = kind == .task || kind == .followup
+        let isReportLike = kind == .report || kind == .review || kind == .escalation
+        let assignee = trimOptional(obj["assignee"])
+            ?? (isDispatchLike ? (targetLabel ?? trimOptional(obj["workerName"]) ?? inferAssignee(from: heading)) : nil)
+        let workerName = trimOptional(obj["workerName"])
+            ?? ((isReportLike || kind == .question) ? (actorLabel ?? inferWorker(from: heading)) : nil)
+
+        var goal = explicitGoal
+        var brief = explicitBrief
+        var findingCounts = metaCounts ?? []
+        var blocker = explicitBlocker
+        var needsHelp = explicitNeedsHelp
+
+        if isDispatchLike {
+            let taskSummary = CliTeamBriefing.buildTaskBrief(
+                title: taskTitle ?? subtitle,
+                goal: explicitGoal,
+                brief: explicitBrief,
+                body: cleanedBody
+            )
+            goal = kind == .task ? (taskSummary.goal ?? explicitGoal) : explicitGoal
+            brief = taskSummary.brief.nilIfEmpty ?? explicitBrief
+        } else if isReportLike {
+            let hasReportInput = explicitBrief != nil || cleanedBody != nil || !findings.isEmpty
+            let reportSummary = hasReportInput
+                ? CliTeamBriefing.buildReportBrief(
+                    brief: explicitBrief,
+                    body: cleanedBody,
+                    findings: findings,
+                    isReview: kind == .review,
+                    outcome: kind == .escalation ? "failed" : outcome
+                )
+                : nil
+            let blockerInfo = CliTeamBriefing.extractBlockerInfo(
+                blocker: explicitBlocker,
+                needsHelp: explicitNeedsHelp,
+                body: cleanedBody,
+                brief: reportSummary?.brief,
+                kind: kind,
+                outcome: outcome
+            )
+            findingCounts = metaCounts ?? reportSummary?.findingCounts ?? []
+            brief = reportSummary?.brief.nilIfEmpty ?? explicitBrief
+            blocker = blockerInfo.blocker
+            needsHelp = blockerInfo.needsHelp
+        }
+
         return CliTeamCard(
             kind: kind,
             heading: heading,
-            subtitle: subtitle?.isEmpty == false ? subtitle : nil,
+            subtitle: subtitle,
             actorEngine: (obj["actorEngine"] as? String).flatMap(CliEngine.init(rawValue:)),
-            actorLabel: obj["actorLabel"] as? String,
+            actorLabel: actorLabel,
             targetEngine: (obj["targetEngine"] as? String).flatMap(CliEngine.init(rawValue:)),
-            targetLabel: obj["targetLabel"] as? String,
+            targetLabel: targetLabel,
             targetSessionKey: validKey(obj["targetSessionKey"]),
             sourceSessionKey: validKey(obj["sourceSessionKey"]),
-            role: obj["role"] as? String,
+            role: role,
+            assignee: assignee,
+            workerName: workerName,
+            taskTitle: taskTitle,
+            goal: goal,
             outcome: outcome,
             brief: brief,
+            blocker: blocker,
+            needsHelp: needsHelp,
             findingCounts: findingCounts,
             body: cleanedBody,
             files: files,
@@ -753,7 +1148,7 @@ public struct CliTeamCard: Sendable, Hashable {
         let type = text[rType].lowercased()
         let subject = text[rSub].trimmingCharacters(in: .whitespacesAndNewlines)
         let rawBody = Range(m.range(at: 4), in: text).map { text[$0].trimmingCharacters(in: .whitespacesAndNewlines) }
-        let cleanedBody = rawBody.map(CliTeamBriefing.stripFraming).flatMap { $0.isEmpty ? nil : $0 }
+        let cleanedBody = rawBody.map(CliTeamBriefing.stripFraming).flatMap { $0.nilIfEmpty }
         let looksLikeReview = type == "report" && (
             subject.range(of: #"审|review"#, options: [.regularExpression, .caseInsensitive]) != nil ||
             !(cleanedBody.map { CliTeamBriefing.summarizeFindingCounts(fallbackText: $0) } ?? []).isEmpty
@@ -771,17 +1166,45 @@ public struct CliTeamCard: Sendable, Hashable {
             default: .report
             }
         }
-        let isReportLike = kind == .report || kind == .review
-        let summary = isReportLike
-            ? CliTeamBriefing.buildReportBrief(brief: nil, body: cleanedBody, findings: [], isReview: kind == .review, outcome: nil)
+        let subtitle = subject.nilIfEmpty
+        let taskTitle = cleanTaskTitle(from: subtitle)
+        let isDispatchLike = kind == .task || kind == .followup
+        let isReportLike = kind == .report || kind == .review || kind == .escalation
+        let taskSummary = isDispatchLike
+            ? CliTeamBriefing.buildTaskBrief(title: taskTitle ?? subtitle, goal: nil, brief: nil, body: cleanedBody)
             : nil
+        let reportSummary = (isReportLike && cleanedBody != nil)
+            ? CliTeamBriefing.buildReportBrief(
+                brief: nil,
+                body: cleanedBody,
+                findings: [],
+                isReview: kind == .review,
+                outcome: kind == .escalation ? "failed" : nil
+            )
+            : nil
+        let blockerInfo = isReportLike
+            ? CliTeamBriefing.extractBlockerInfo(
+                blocker: nil,
+                needsHelp: nil,
+                body: cleanedBody,
+                brief: reportSummary?.brief,
+                kind: kind,
+                outcome: nil
+            )
+            : nil
+        let workerName = (isReportLike && sender != "主会话" && sender != "NexAgent") ? sender : nil
         return CliTeamCard(
             kind: kind,
             heading: "\(sender) · \(kind.typeLabel)",
-            subtitle: subject.isEmpty ? nil : subject,
+            subtitle: subtitle,
             actorLabel: sender,
-            brief: summary?.brief.nilIfEmpty,
-            findingCounts: summary?.findingCounts ?? [],
+            workerName: workerName,
+            taskTitle: taskTitle,
+            goal: kind == .task ? taskSummary?.goal : nil,
+            brief: taskSummary?.brief.nilIfEmpty ?? reportSummary?.brief.nilIfEmpty,
+            blocker: blockerInfo?.blocker,
+            needsHelp: blockerInfo?.needsHelp,
+            findingCounts: reportSummary?.findingCounts ?? [],
             body: cleanedBody,
             files: [],
             findings: []

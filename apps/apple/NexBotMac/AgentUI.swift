@@ -28,6 +28,8 @@ final class AgentUI {
     var previewBotID: String?
     /// The message each agent's composer is quoting.
     var quotes: [String: QuoteDraft] = [:]
+    /// Long plain-text pastes (> 200 chars) held as cards above each agent's composer.
+    var pastedTextCards: [String: [PastedTextCard]] = [:]
     /// The background job whose details are open.
     var job: JobSheetItem?
     /// Keeps the hover actions (引用 / 复制) of every message visible; set by a DEBUG command for screenshots.
@@ -41,9 +43,16 @@ final class AgentUI {
     func editMemory(botID: String, existing: Memory? = nil) { memory = MemoryRequest(botID: botID, existing: existing) }
 
     var reader: (botID: String, target: ChatFileTarget)?
+    var pastedTextPreview: (botID: String, cardID: UUID)?
 
     func previewFile(_ path: String, botID: String) {
+        pastedTextPreview = nil
         reader = (botID, .path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path)))
+    }
+
+    func previewPastedText(_ cardID: UUID, botID: String) {
+        reader = nil
+        pastedTextPreview = (botID, cardID)
     }
 
     /// Opens a tool step: device.read with a summary previews that path; otherwise the call record, falling back to the step's own preview.

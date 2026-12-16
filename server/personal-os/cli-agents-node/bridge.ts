@@ -24,6 +24,7 @@ import {
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
   HERDR_CORE_VERSION,
+  isHiddenQueueCommand,
   MAX_ITEMS_PER_MESSAGE,
   MAX_SESSIONS,
   MAX_SEND_TEXT,
@@ -3556,7 +3557,9 @@ export class CliAgentBridge {
     const hc = await this.requireHc();
     try {
       const result = await hc.sendGuarded({ terminal: address, text: terminalText });
-      return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started: result.started === true };
+      // Local `/model` and `/effort` switches echo in the PTY without opening an LLM turn.
+      const started = !isHiddenQueueCommand(terminalText) && result.started === true;
+      return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started };
     } catch (error) {
       if ((error as { kind?: string }).kind === "hc_draft") throw new OpFailure("busy", "电脑上有人正在输入");
       if (hcErrorCode(error) === "stopped") this.scheduleRefresh();
