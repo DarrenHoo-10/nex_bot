@@ -119,6 +119,7 @@ targets:
         PRODUCT_NAME: NexBot
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_ENTITLEMENTS: NexBotiOS/NexBotiOS.entitlements
 schemes:
   NexBotMac:
     build: { targets: { NexBotMac: all } }

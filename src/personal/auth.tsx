@@ -1,10 +1,12 @@
 import { userErrorText } from "../lib/http-errors";
 import { BrandMark } from "./components/BrandMark";
-import { LogOut } from "lucide-react";
+import { LogOut, UserX } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, desktop } from "./api";
 import { clearLocalCache, purgeLocalCache } from "./local-content-cache";
-import { HomePage, registerUrl } from "./HomePage";
+import { HomePage } from "./HomePage";
+import { LoginMethods, SignupLink, type LoginSession } from "./LoginMethods";
+export type { LoginSession } from "./LoginMethods";
 
 interface IdentityStatus {
   authenticated: boolean; initialized: boolean; canInitialize: boolean; coreId: string;
@@ -13,20 +15,34 @@ interface IdentityStatus {
 const SESSION_CHECK_INTERVAL = 5 * 60_000;
 const FOREGROUND_CHECK_MIN_INTERVAL = 60_000;
 
-interface LoginTransaction { transactionId: string; bindingToken: string; stepId: string }
-export interface LoginSession { token: string; coreId: string; sessionId: string; expiresAt: number }
-const Account = createContext<{ status?: IdentityStatus; logout(): Promise<void> }>({ logout: async () => {} });
+const Account = createContext<{ status?: IdentityStatus; logout(): Promise<void>; deleteAccount(): Promise<void> }>({ logout: async () => {}, deleteAccount: async () => {} });
 export function useAccount() { return useContext(Account); }
 
-function LogoutConfirmation({ close, confirm }: { close(): void; confirm(): Promise<void> }) {
+type AccountExit = "logout" | "delete";
+const EXIT_COPY: Record<AccountExit, { title: string; detail: string; action: string; pending: string; failed: string }> = {
+  logout: { title: "退出当前账号？", detail: "退出后需要重新登录。你的聊天和助手会保留。", action: "退出登录", pending: "正在退出…", failed: "退出未完成，请重试" },
+  delete: { title: "注销账号？", detail: "注销后账号立即失效，所有数据将被删除且无法恢复。", action: "注销", pending: "正在注销…", failed: "注销未完成，请重试" },
+};
+
+function AccountExitConfirmation({ kind, close, confirm }: { kind: AccountExit; close(): void; confirm(): Promise<void> }) {
   const modal = useRef<HTMLDialogElement>(null), title = useId(), detail = useId();
   const [pending, setPending] = useState(false), [error, setError] = useState("");
+  const copy = EXIT_COPY[kind], deleting = kind === "delete";
   useEffect(() => { const dialog = modal.current!; dialog.dataset.dark = document.querySelector('.rk-workspace')?.getAttribute('data-dark') ?? "0"; dialog.showModal(); return () => dialog.close(); }, []);
   return <dialog ref={modal} className="account-logout-modal" aria-labelledby={title} aria-describedby={detail} onCancel={(event) => { event.preventDefault(); if (!pending) close(); }}>
-    <span className="logout-symbol"><LogOut size={23}/></span><h2 id={title}>退出当前账号？</h2><p id={detail}>退出后需要重新登录。你的聊天和助手会保留。</p>
+    <span className={deleting ? "logout-symbol is-danger" : "logout-symbol"}>{deleting ? <UserX size={23}/> : <LogOut size={23}/>}</span><h2 id={title}>{copy.title}</h2><p id={detail}>{copy.detail}</p>
     {error && <p className="login-error" role="alert">{error}</p>}
-    <div className="logout-actions"><button autoFocus disabled={pending} onClick={close}>取消</button><button className="primary" disabled={pending} onClick={() => { setPending(true); setError(""); void confirm().catch(() => { setError("退出未完成，请重试"); setPending(false); }); }}>{pending ? "正在退出…" : "退出登录"}</button></div>
+    {/* Core refuses to delete its owner account (403) with its own wording, shown as is. */}
+    <div className="logout-actions"><button autoFocus disabled={pending} onClick={close}>取消</button><button className={deleting ? "danger" : "primary"} disabled={pending} onClick={() => { setPending(true); setError(""); void confirm().catch((e: unknown) => { setError(deleting ? userErrorText(e, copy.failed) : copy.failed); setPending(false); }); }}>{pending ? copy.pending : copy.action}</button></div>
   </dialog>;
+}
+
+/** The last row of the account settings. */
+export function AccountDeletion() {
+  const { deleteAccount } = useContext(Account);
+  return <section className="preferences-section preferences-account-delete">
+    <button type="button" className="account-delete-button" onClick={() => void deleteAccount()}>注销账号</button>
+  </section>;
 }
 
 export function AccountControls() {
@@ -50,16 +66,6 @@ export function AccountControls() {
 }
 
 function isHomeRoute() { return !desktop && ["#home", "#top", "#features", "#platforms", "#start", "#login"].includes(window.location.hash); }
-function browserClientInstanceId(): string | undefined {
-  try {
-    const key = "nexbot.clientInstanceId";
-    const saved = localStorage.getItem(key);
-    if (saved) return saved;
-    const instanceId = crypto.randomUUID();
-    localStorage.setItem(key, instanceId);
-    return instanceId;
-  } catch { return undefined; }
-}
 
 export function LoginGate({ children }: { children: ReactNode }) {
   const [home, setHome] = useState(isHomeRoute);
@@ -68,8 +74,8 @@ export function LoginGate({ children }: { children: ReactNode }) {
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
-  const [status, setStatus] = useState<IdentityStatus>(), [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const [confirmLogout, setConfirmLogout] = useState(false);
+  const [status, setStatus] = useState<IdentityStatus>(), [loading, setLoading] = useState(true), [error, setError] = useState("");
+  const [confirmExit, setConfirmExit] = useState<AccountExit>();
   const [failedChecks, setFailedChecks] = useState(0);
   const generation = useRef(0);
   const checkedStatus = useRef<IdentityStatus | undefined>(undefined);
@@ -149,44 +155,41 @@ export function LoginGate({ children }: { children: ReactNode }) {
     }, interval);
     return () => clearInterval(timer);
   }, [refresh, status?.authenticated, failedChecks]);
-  async function logout() {
-    // Local access is revoked first by Core, even if upstream logout is down.
+  /** Logout and account deletion leave the same way: Core first, then this device's cache, then the login screen. */
+  async function leave(revoke: () => Promise<unknown>) {
     loggingOut.current = true;
     try {
       ++generation.current;
       checkInFlight.current = undefined;
-      await desktop?.stopDevice?.();
-      await api("auth/logout", {});
+      await revoke();
       await purgeLocalCache();
       if (desktop?.forgetLogin) { await desktop.forgetLogin(); return; }
       checkedStatus.current = undefined;
-      setConfirmLogout(false); setStatus(undefined); setError("");
+      setConfirmExit(undefined); setStatus(undefined); setError("");
       loggingOut.current = false; await refresh();
     }
     finally { loggingOut.current = false; }
   }
-  if (status?.authenticated) return <Account.Provider key={status.sessionId} value={{ status, logout: async () => { setConfirmLogout(true); } }}>
+  // Local access is revoked first by Core, even if upstream logout is down.
+  const logout = () => leave(async () => { await desktop?.stopDevice?.(); await api("auth/logout", {}); });
+  // Core has already revoked every session of the deleted account; logout only clears this browser's cookie.
+  const deleteAccount = () => leave(async () => { await api("account/delete", { confirm: "DELETE" }); await api("auth/logout", {}).catch(() => {}); });
+  /** Every sign-in method ends here with Core's login result, exactly as the password path always has. */
+  async function finish(session: LoginSession) {
+    await desktop?.rememberLogin?.(session);
+    if (!desktop) { history.replaceState(null, "", `${location.pathname}${location.search}#workspace`); setHome(false); }
+    ++generation.current;
+    checkInFlight.current = undefined;
+    await refresh();
+  }
+  if (status?.authenticated) return <Account.Provider key={status.sessionId} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); } }}>
     {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
     <div style={{ display: home ? "none" : "contents" }}>{children}</div>
     {home && <HomePage signedIn login={<section className="login-card"><BrandMark size={56}/><h1>NexBot</h1><a className="home-button is-primary" href="#workspace">进入工作台</a></section>}/>}
-    {confirmLogout && <LogoutConfirmation close={() => setConfirmLogout(false)} confirm={logout}/>}
+    {confirmExit && <AccountExitConfirmation key={confirmExit} kind={confirmExit} close={() => setConfirmExit(undefined)} confirm={confirmExit === "delete" ? deleteAccount : logout}/>}
   </Account.Provider>;
-  const card = <section className="login-card"><BrandMark size={56}/><h1>登录 NexBot</h1>{loading ? <p role="status">正在检查登录状态…</p> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button></> : <form className="login-form" onSubmit={(event) => {
-    event.preventDefault(); const form = event.currentTarget, data = new FormData(form); setBusy(true); setError("");
-    void (async () => {
-      try {
-        const transaction = await api<LoginTransaction>("auth/start", { account: data.get("email"), name: desktop?.mode === "client" ? "NexBot Client" : "网页浏览器", clientInstanceId: browserClientInstanceId() });
-        const session = await api<LoginSession>("auth/respond", { ...transaction, password: data.get("password") });
-        form.reset();
-        await desktop?.rememberLogin?.(session);
-        if (!desktop) { history.replaceState(null, "", `${location.pathname}${location.search}#workspace`); setHome(false); }
-        ++generation.current;
-        checkInFlight.current = undefined;
-        await refresh();
-      } catch (e) { setError(userErrorText(e, "登录失败，请重试")); const password = form.elements.namedItem("password") as HTMLInputElement; password.value = ""; }
-      finally { setBusy(false); }
-    })();
-  }}><label className="field">邮箱<input name="email" type="email" required maxLength={254} autoComplete="username" disabled={busy} placeholder="输入你的邮箱"/></label><label className="field">密码<input name="password" type="password" required maxLength={4096} autoComplete="current-password" disabled={busy} placeholder="输入密码"/></label><button className="primary" disabled={busy}>{busy ? "正在登录…" : "登录"}</button></form>}{error ? <p className="login-error" role="alert">{error}</p> : null}<div className="login-signup">没有账号？<a href={registerUrl} target="_blank" rel="noopener noreferrer" onClick={(event) => { if (desktop?.openExternal) { event.preventDefault(); void desktop.openExternal(event.currentTarget.href).catch(() => setError("无法打开注册页，请稍后重试")); } }}>去注册</a></div></section>;
+  const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
+  const card = <section className="login-card"><BrandMark size={56}/><h1>登录 NexBot</h1>{loading ? <><p role="status">正在检查登录状态…</p>{errorLine}<SignupLink setError={setError}/></> : !status?.initialized && !status?.canInitialize ? <><p>暂时无法登录，请稍后重试。</p><button onClick={() => void refresh()}>重新检查</button>{errorLine}<SignupLink setError={setError}/></> : <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish}/>}</section>;
   // Browsers get the public homepage; desktop and Android shells keep the bare login screen.
   if (!desktop) return loading && !status ? <main className="home-splash" aria-busy="true"><BrandMark size={48}/></main> : <HomePage login={card}/>;
   return <main className="login-screen">{card}</main>;

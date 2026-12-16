@@ -28,9 +28,19 @@ public final class AppModel {
     public var deviceName: String
     public let options: LaunchOptions
     public var appVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0" }
+    /// The sign-in methods the Core at ``origin`` offers (``loadLoginMethods()``); password only until it answers.
+    public private(set) var loginMethods = LoginMethods.passwordOnly
+    /// The code sent by ``sendSMSCode(phone:)``, answered with ``verifySMSCode(_:)``.
+    public private(set) var smsLogin: SMSLogin?
+    public private(set) var accountChoice: AccountChoice?
+    public private(set) var isSendingCode = false
+    /// A browser sign-in waits for the user to finish in the browser.
+    public private(set) var isWaitingForBrowser = false
 
     @ObservationIgnored private let service: LoginService
     @ObservationIgnored private var attempt: Task<Void, Never>?
+    @ObservationIgnored private var browserLogin: BrowserLogin?
+    @ObservationIgnored private var browserPollNow = false
     @ObservationIgnored private let launchError: String?
     @ObservationIgnored private let timing: SyncTiming
 
@@ -127,6 +137,172 @@ public final class AppModel {
         phase = .loggedOut(error: nil)
     }
 
+    /// 注销账号: Core disables the account at once and deletes its data in the background. On success the local login
+    /// is cleared like ``logout()`` (Core has already revoked every session); otherwise Core's error is thrown, e.g. for
+    /// the owner of this Core.
+    public func deleteAccount() async throws {
+        guard let store = workspace else { return }
+        try await store.client.deleteAccount()
+        await service.forget()
+        // No suspension from here on, so a caller can act (the Mac revokes its executor) before observers see the change.
+        // The event stream may already have ended the session (401); the content is cleared either way.
+        store.clearTodoDrafts()
+        store.clearContent(); store.stop(); workspace = nil; credential = nil
+        hasSavedLogin = false
+        phase = .loggedOut(error: nil)
+    }
+
+    // MARK: Phone, browser and Apple sign-in
+
+    /// Reads which sign-in methods the Core at ``origin`` offers. A failure keeps the current list (submitting then
+    /// reports the reason).
+    public func loadLoginMethods() async {
+        let target = loginOrigin
+        guard let methods = try? await service.loginMethods(origin: target), target == loginOrigin else { return }
+        loginMethods = methods
+    }
+
+    /// Phone sign-in, step 1: texts a code to `phone`. Returns true when it was sent.
+    @discardableResult
+    public func sendSMSCode(phone: String) async -> Bool {
+        guard !isSendingCode, !isLoggingIn else { return false }
+        isSendingCode = true; defer { isSendingCode = false }
+        do {
+            smsLogin = try await service.startSMS(origin: loginOrigin, name: loginName, phone: phone.trimmingCharacters(in: .whitespaces))
+            if case .loggedOut(let error?) = phase, !error.isEmpty { phase = .loggedOut(error: nil) }
+            return true
+        } catch {
+            fail(error)
+            return false
+        }
+    }
+
+    /// Phone sign-in, step 2: answers the code of ``smsLogin``. A wrong code can be corrected and sent again.
+    public func verifySMSCode(_ code: String) async {
+        guard let login = smsLogin, !isLoggingIn, !isSendingCode else { return }
+        isLoggingIn = true; defer { isLoggingIn = false }
+        do { accept(try await service.verifySMS(login, code: code.trimmingCharacters(in: .whitespaces))) } catch { fail(error) }
+    }
+
+    /// Forgets the sent code (another number or server).
+    public func cancelSMSLogin() { smsLogin = nil }
+
+    /// Browser sign-in (`provider` is `google`, or `apple` on macOS). `open` shows Core's authorize URL in the system browser and returns false
+    /// when it cannot. Core is then polled every `pollIntervalSeconds` until it hands over the session, answers 4xx
+    /// (failed, cancelled or expired), the transaction expires, or ``cancelBrowserLogin(error:)``. ``browserReturned()``
+    /// polls at once.
+    public func loginWithBrowser(provider: String, open: @MainActor (URL) -> Bool) async {
+        guard !isLoggingIn else { return }
+        isLoggingIn = true
+        defer { isLoggingIn = false; isWaitingForBrowser = false; browserLogin = nil }
+        let login: BrowserLogin
+        do { login = try await service.startBrowser(origin: loginOrigin, name: loginName, provider: provider) } catch { fail(error); return }
+        guard open(login.authorizeURL) else { fail(CoreError(kind: .unsupported, message: "无法打开浏览器，请重试")); return }
+        browserLogin = login; browserPollNow = false; isWaitingForBrowser = true
+        if case .loggedOut(let error?) = phase, !error.isEmpty { phase = .loggedOut(error: nil) }
+        let interval = login.pollInterval > 0 ? min(login.pollInterval, 30) : 2
+        let expires = Date(timeIntervalSince1970: login.pending.expiresAt / 1000)
+        let deadline = expires > Date() ? expires : Date().addingTimeInterval(600)
+        var next = Date().addingTimeInterval(interval)
+        while browserLogin == login {
+            if Date() >= deadline { fail(CoreError(kind: .unsupported, message: "登录已超时，请重试")); return }
+            if browserPollNow || Date() >= next {
+                browserPollNow = false
+                do {
+                    // A session that arrives after a cancel is still used: the user did sign in, and it is already saved.
+                    if let outcome = try await service.pollBrowser(login) {
+                        if case .chooseAccount = outcome, browserLogin != login { return }
+                        accept(outcome)
+                        return
+                    }
+                } catch {
+                    let e = CoreError.wrap(error)
+                    if e.isCancellation { return }
+                    // Core answered: failed, cancelled or expired. Network trouble keeps polling until the deadline.
+                    if let status = e.status, (400..<500).contains(status) { fail(e); return }
+                }
+                next = Date().addingTimeInterval(interval)
+            }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        }
+    }
+
+    /// The browser page sent the user back to NexBot: poll now rather than at the next interval.
+    public func browserReturned() { if browserLogin != nil { browserPollNow = true } }
+
+    /// Stops waiting for the browser (closed by the user, or it failed with `error`).
+    public func cancelBrowserLogin(error: String? = nil) {
+        guard browserLogin != nil else { return }
+        browserLogin = nil
+        if let error { phase = .loggedOut(error: error) }
+    }
+
+    /// Native Sign in with Apple. `authorize` shows the system sheet for the hashed nonce and returns the credential;
+    /// throwing ``CoreError/cancelled`` (the user closed the sheet) ends without an error.
+    public func loginWithApple(authorize: @MainActor (String) async throws -> AppleIDCredential) async {
+        guard !isLoggingIn else { return }
+        isLoggingIn = true; defer { isLoggingIn = false }
+        do {
+            let login = try await service.startApple(origin: loginOrigin, name: loginName)
+            let credential = try await authorize(login.hashedNonce)
+            accept(try await service.finishApple(login, credential: credential))
+        } catch {
+            if CoreError.wrap(error).isCancellation, phase != .connected { phase = .loggedOut(error: nil) } else { fail(error) }
+        }
+    }
+
+    private func accept(_ outcome: LoginOutcome) {
+        switch outcome {
+        case .connected(let connection): connect(connection)
+        case .chooseAccount(let choice):
+            guard case .loggedOut = phase else { return }
+            smsLogin = nil
+            accountChoice = choice
+            phase = .loggedOut(error: nil)
+        }
+    }
+
+    public func cancelAccountChoice() {
+        guard accountChoice != nil, !isLoggingIn else { return }
+        accountChoice = nil
+        phase = .loggedOut(error: nil)
+    }
+
+    /// A rejected password leaves the verified step intact. Only a session goes through connect(_:).
+    public func completeAccountChoice(_ decision: AccountDecision) async throws {
+        guard let choice = accountChoice, !isLoggingIn else { return }
+        guard Date().timeIntervalSince1970 * 1000 < choice.pending.expiresAt else {
+            accountChoice = nil
+            phase = .loggedOut(error: "验证已过期，请重新登录")
+            return
+        }
+        isLoggingIn = true; defer { isLoggingIn = false }
+        do {
+            connect(try await service.completeChoice(choice, decision: decision))
+        } catch {
+            let failure = CoreError.wrap(error)
+            if failure.status == 410 || failure.kind == .identityChanged {
+                accountChoice = nil
+                phase = .loggedOut(error: failure.status == 410 ? "验证已过期，请重新登录" : failure.message)
+            } else {
+                throw failure
+            }
+        }
+    }
+
+    private var loginOrigin: String { origin.trimmingCharacters(in: .whitespaces) }
+    private var loginName: String {
+        let name = deviceName.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? "我的设备" : name
+    }
+
+    /// Shows a login failure on the form (never over a connected workspace).
+    private func fail(_ error: Error) {
+        let e = CoreError.wrap(error)
+        guard !e.isCancellation, phase != .connected else { return }
+        phase = .loggedOut(error: e.message)
+    }
+
     /// iOS: pass `scenePhase == .active`. Returning reopens the stream and checks its sync revision.
     public func setForeground(_ active: Bool) {
         if active {
@@ -143,7 +319,7 @@ public final class AppModel {
             guard let self, self.workspace === store else { return }
             await self.sessionRefreshed(granted)
         }
-        workspace = store; credential = connection.credential; hasSavedLogin = true
+        workspace = store; credential = connection.credential; hasSavedLogin = true; smsLogin = nil; accountChoice = nil
         phase = .connected
         store.start()
     }

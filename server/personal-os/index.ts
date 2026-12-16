@@ -84,7 +84,7 @@ import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./st
 export interface AppOptions {
   /** Omit to use the Core configuration. An injected provider is caller-owned; null explicitly disables dictation. */
   dictationProvider?: DictationProvider | null;
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -94,7 +94,7 @@ export async function createPersonalApp(options: AppOptions) {
   const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
   const finance = new StockFinance(store, clients, options.stock ?? stockConnectionFromEnv());
   const downloads = new ClientDownloadsSource(options.clientDownloads), updates = new ClientUpdateSource(options.releaseMirror);
-  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin);
+  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin, { userServiceSecret: options.userServiceSecret });
   const localSession = (token: string) => token.startsWith("stock_") ? finance.locallyAllowed(token)
     : identity ? identity.locallyAllowed(token) : clients.authenticate(token);
   const authenticate = async (token: string) => {
@@ -739,7 +739,7 @@ export async function createPersonalApp(options: AppOptions) {
       Readable.fromWeb(found.response.body as import("node:stream/web").ReadableStream).on("error", () => response.destroy()).pipe(response);
       return;
     }
-    if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: ["password"] } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
+    if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: await identity.loginMethods() } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
     if (identity && url.pathname === "/api/auth/status" && request.method === "GET") { json(response, 200, await identity.status(token, bootstrap)); return; }
     if (identity && ["/api/auth/logout", "/api/client/logout"].includes(url.pathname) && request.method === "POST") {
       const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); }
@@ -758,9 +758,49 @@ export async function createPersonalApp(options: AppOptions) {
       if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
       throttleLogin(remoteAddress);
       const data = await body(request);
-      if (url.pathname.endsWith("/start")) { json(response, 200, identity.start(data, bootstrap)); return; }
-      const login = await identity.respond(data, bootstrap);
+      // The user center rate-limits logins per client; Core signs the address it saw.
+      if (url.pathname.endsWith("/start")) {
+        const client = { ip: remoteAddress };
+        json(response, 200, data.method === "sms" ? await identity.startSms(data, client) : data.method === "browser" ? await identity.startBrowser(data, requestOrigin) : data.method === "apple" ? await identity.startApple(data) : identity.start(data, bootstrap));
+        return;
+      }
+      const login = await identity.respondLogin(data, bootstrap, { ip: remoteAddress });
+      if ("status" in login) { json(response, 200, login); return; }
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
+    }
+    if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {
+      // Polling only reads a transaction this client holds the binding token for; it does not spend the login budget.
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
+      const result = await identity.pollBrowser(await body(request));
+      if ("pending" in result) { json(response, 202, { status: "pending" }); return; }
+      if ("status" in result.login) { json(response, 200, result.login); return; }
+      setCookie(response, result.login.token, requestOrigin, result.login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, result.login); return;
+    }
+    if (identity && url.pathname === "/api/auth/callback" && request.method === "GET") {
+      // Settings use a wake-up page only. The authenticated client must poll the
+      // user center and explicitly confirm; a browser URL cannot bind anything.
+      const binding = url.searchParams.has("binding");
+      const { ok, appReturn } = binding ? { ok: false, appReturn: url.searchParams.get("app") === "1" } : await identity.browserCallback(url.searchParams, { ip: remoteAddress });
+      const title = binding ? "返回 NexBot" : ok ? "授权完成" : "登录未完成";
+      const note = binding ? "请回到账号设置查看授权结果。" : ok ? "请返回 NexBot 继续。" : "请回到 NexBot 重新登录。";
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" });
+      response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${appReturn ? '<meta http-equiv="refresh" content="0;url=nexbot://auth/complete">' : ""}<title>${title} · NexBot</title><body style="font:16px system-ui;margin:80px auto;padding:24px;max-width:420px"><h1>${title}</h1><p>${note}</p>${appReturn ? '<p><a href="nexbot://auth/complete">返回 NexBot</a></p>' : ""}</body></html>`);
+      return;
+    }
+    if (identity && url.pathname.startsWith("/api/account/") && request.method === "POST" && url.pathname !== "/api/account/delete") {
+      const action = url.pathname.slice("/api/account/".length);
+      if (action !== "methods" && action !== "link/start" && action !== "link/poll" && action !== "link/confirm") throw new IdentityError(404, "未知账号操作");
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号绑定须使用 HTTPS Core 地址");
+      if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") throw new IdentityError(403, "无效的账号请求");
+      if (action === "link/start" || action === "link/confirm") throttleLogin(remoteAddress);
+      const result = await identity.accountAction(action, token, await body(request), requestOrigin, { ip: remoteAddress });
+      json(response, 200, result); return;
+    }
+    if (identity && url.pathname === "/api/account/delete" && request.method === "POST") {
+      if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
+      if ((await body(request)).confirm !== "DELETE") { json(response, 400, { error: "请确认注销" }); return; }
+      await identity.deleteAccount(token, { ip: remoteAddress });
+      response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 202, { status: "deleting" }); return;
     }
     if (url.pathname === "/api/client/login" && request.method === "POST") {
       if (identity) throw new IdentityError(410, "请使用 NexorAI 账号登录");

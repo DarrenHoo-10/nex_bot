@@ -1,15 +1,21 @@
 package com.nexorai.nexbot.sync
 
+import com.nexorai.nexbot.core.AccountChoice
 import com.nexorai.nexbot.core.ApprovalRow
 import com.nexorai.nexbot.core.BotRow
+import com.nexorai.nexbot.core.BrowserLoginTransaction
 import com.nexorai.nexbot.core.Copy
 import com.nexorai.nexbot.core.CoreClient
 import com.nexorai.nexbot.core.CoreException
 import com.nexorai.nexbot.core.CoreOrigin
 import com.nexorai.nexbot.core.CoreState
+import com.nexorai.nexbot.core.IdentityInfo
 import com.nexorai.nexbot.core.LiveFrame
+import com.nexorai.nexbot.core.LoginResult
+import com.nexorai.nexbot.core.LoginTransaction
 import com.nexorai.nexbot.core.MessageFeed
 import com.nexorai.nexbot.core.MessageRow
+import com.nexorai.nexbot.core.SessionInfo
 import com.nexorai.nexbot.core.StreamingText
 import com.nexorai.nexbot.core.SyncPolicy
 import com.nexorai.nexbot.core.SyncState
@@ -18,6 +24,8 @@ import com.nexorai.nexbot.core.UploadedAttachment
 import com.nexorai.nexbot.data.ConnectionStore
 import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
+import java.io.IOException
+import java.net.URI
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -28,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +45,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The phone's session and screen state.
@@ -60,8 +70,13 @@ class Repository(
     private val snapshotMinIntervalMs: Long = SyncPolicy.SNAPSHOT_MIN_INTERVAL_MS,
     private val tickMs: Long = SyncPolicy.SNAPSHOT_TICK_MS,
     private val backgroundGraceMs: Long = 60_000,
+    /** Opens a URL in the system browser (never a WebView); false when nothing could open it. */
+    private val openBrowser: (String) -> Boolean = { false },
 ) {
     enum class Phase { Starting, Login, Ready }
+
+    /** A login code sent to [account] through the Core typed as [origin]; another may be asked for at [resendAt]. */
+    data class SmsCode(val origin: String, val account: String, val resendAt: Long)
 
     data class UiState(
         val phase: Phase = Phase.Starting,
@@ -77,6 +92,14 @@ class Repository(
         val busy: Boolean = false,
         val error: String? = null,
         val notice: String? = null,
+        /** Sign-in methods of the Core typed as [loginMethodsFor] (`GET /api/client/identity`); empty until known. */
+        val loginMethods: List<String> = emptyList(),
+        val loginMethodsFor: String? = null,
+        val sms: SmsCode? = null,
+        /** The provider (`google`, `apple`) of a browser login waiting for its result. */
+        val browserLogin: String? = null,
+        /** Only the verified provider is public. The binding token stays in memory here. */
+        val choiceProvider: String? = null,
     ) {
         val selectedBot: BotRow? get() = bots.firstOrNull { it.id == selectedBotId }
 
@@ -123,6 +146,24 @@ class Repository(
     private var pendingBotId: String? = null
     private var pendingSend: Pair<Pair<String, String>, String>? = null
 
+    /** A Core that passed the identity checks for one sign-in method. */
+    private class Prepared(val origin: String, val core: CoreClient, val identity: IdentityInfo)
+
+    /** The open code transaction behind [UiState.sms]. */
+    private class PendingSms(val prepared: Prepared, val code: SmsCode, val transaction: LoginTransaction)
+
+    private var methodsJob: Job? = null
+    private var methodsOrigin: String? = null
+    private var pendingSms: PendingSms? = null
+    private class PendingChoice(val prepared: Prepared, val account: String, val step: AccountChoice)
+    private var pendingChoice: PendingChoice? = null
+    private var choiceExpiry: Job? = null
+    private var browserJob: Job? = null
+    /** Bumped by every browser start and cancel, so a cancelled poll cannot touch the screen. */
+    private var browserAttempt = 0
+    /** Polls a browser login now instead of at its next interval. */
+    private val browserWake = Channel<Unit>(Channel.CONFLATED)
+
     fun start() {
         if (started) return
         started = true
@@ -164,46 +205,282 @@ class Repository(
             _state.update { it.copy(error = "请输入密码") }
             return
         }
-        scope.launch {
-            _state.update { it.copy(busy = true, error = null) }
-            val parsed = CoreOrigin.parse(originInput)
-            if (parsed is CoreOrigin.Result.Invalid) {
-                _state.update { it.copy(busy = false, error = parsed.reason) }
+        runLogin {
+            val prepared = prepare(originInput, "password", "后端不支持密码登录")
+            val transaction = prepared.core.startLogin(account.trim(), deviceName(), store.clientInstanceId())
+            val session = prepared.core.respondLogin(transaction, password)
+            finishLogin(prepared, account.trim(), session)
+        }
+    }
+
+    /**
+     * Asks the Core typed as [originInput] which sign-in methods it offers. A
+     * failure leaves the list empty (the password form) and is retried when
+     * the app is next brought to the front.
+     */
+    fun loadLoginMethods(originInput: String) {
+        methodsOrigin = originInput
+        methodsJob?.cancel()
+        val parsed = CoreOrigin.parse(originInput)
+        if (parsed !is CoreOrigin.Result.Valid) {
+            _state.update { it.copy(loginMethods = emptyList(), loginMethodsFor = originInput) }
+            return
+        }
+        methodsJob = scope.launch {
+            val methods = try {
+                clientFactory(parsed.origin).identity().loginMethods
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
                 return@launch
             }
-            val origin = (parsed as CoreOrigin.Result.Valid).origin
-            val core = clientFactory(origin)
-            try {
-                val identity = core.identity()
-                check(identity.version == 1 && identity.coreId.isNotEmpty()) { "这台 Core 不支持客户端协议 v1" }
-                check(identity.loginRequired) { "这台 Core 没有启用账号登录" }
-                check(identity.initialized) { "后端尚未关联账号，请先在服务器运行 init" }
-                check("password" in identity.loginMethods) { "后端不支持密码登录" }
-                val transaction = core.startLogin(account.trim(), deviceName(), store.clientInstanceId())
-                val session = core.respondLogin(transaction, password)
-                check(session.coreId == identity.coreId) { "Core 身份在登录期间发生变化" }
-                core.useToken(session.token)
-                val saved = StoredConnection(
-                    origin = origin,
-                    publicCoreId = identity.coreId,
-                    name = deviceName(),
-                    account = account.trim(),
-                    token = session.token,
-                    sessionId = session.sessionId,
-                    expiresAt = session.expiresAt,
-                )
-                withContext(Dispatchers.IO) { store.save(saved) }
-                client = core
-                _state.update { it.copy(phase = Phase.Ready, connection = saved, busy = false, error = null, notice = null) }
-                enterReady()
-            } catch (cancelled: CancellationException) {
-                _state.update { it.copy(busy = false) }
-                throw cancelled
+            _state.update { it.copy(loginMethods = methods, loginMethodsFor = originInput) }
+        }
+    }
+
+    /** Requests a verification code. Only a verified account choice can start registration. */
+    fun sendSmsCode(originInput: String, phone: String) {
+        val account = phone.trim()
+        if (account.isEmpty()) {
+            _state.update { it.copy(error = "请输入手机号") }
+            return
+        }
+        runLogin {
+            val prepared = prepare(originInput, "sms", "后端不支持手机号登录")
+            val transaction = prepared.core.startSmsLogin(account, deviceName(), store.clientInstanceId())
+            check(transaction.challenge == "sms_otp") { "后端不支持手机号登录" }
+            val wait = transaction.resendAfterSeconds.takeIf { it > 0 } ?: DEFAULT_RESEND_SECONDS
+            val code = SmsCode(originInput, account, clock() + wait * 1_000L)
+            pendingSms = PendingSms(prepared, code, transaction)
+            _state.update { it.copy(busy = false, sms = code) }
+        }
+    }
+
+    /** A wrong code (401) keeps the transaction open, so the person can type it again. */
+    fun verifySmsCode(originInput: String, phone: String, code: String) {
+        val pending = pendingSms?.takeIf { it.code.origin == originInput && it.code.account == phone.trim() }
+        if (pending == null) {
+            _state.update { it.copy(error = "请先获取验证码") }
+            return
+        }
+        runLogin {
+            val result = pending.prepared.core.respondSmsLogin(pending.transaction, code.trim())
+            acceptVerified(pending.prepared, "phone", pending.code.account, result)
+        }
+    }
+
+    /**
+     * Opens [provider]'s login in the system browser and polls Core until it
+     * hands over the session, refuses, or the transaction expires. The page
+     * returns no credential; `nexbot://auth/complete` and coming back to the
+     * app only make the next poll happen now ([wakeBrowserLogin]).
+     */
+    fun startBrowserLogin(originInput: String, provider: String) {
+        if (browserJob?.isActive == true) return
+        val attempt = ++browserAttempt
+        browserJob = runLogin(isCurrent = { attempt == browserAttempt }) {
+            val prepared = prepare(originInput, "browser:$provider", "后端不支持该登录方式")
+            val browser = prepared.core.startBrowserLogin(provider, deviceName(), store.clientInstanceId())
+            val scheme = runCatching { URI(browser.authorizeUrl).scheme?.lowercase() }.getOrNull()
+            check(scheme == "https" || scheme == "http") { "登录地址无效" }
+            browserWake.tryReceive()
+            check(openBrowser(browser.authorizeUrl)) { "无法打开浏览器" }
+            _state.update { it.copy(busy = false, browserLogin = provider) }
+            // No account name comes back from the browser; the web workspace shows the profile from Core.
+            val result = pollBrowser(prepared, browser)
+            if (attempt == browserAttempt) acceptVerified(prepared, provider, "", result)
+        }
+    }
+
+    /** Stops waiting; Core drops an unclaimed result when the transaction expires. */
+    fun cancelBrowserLogin() {
+        browserAttempt++
+        browserJob?.cancel()
+        browserJob = null
+        _state.update { it.copy(busy = false, browserLogin = null) }
+    }
+
+    /** Back from the browser (`nexbot://auth/complete` or a manual switch): poll now. */
+    fun wakeBrowserLogin() {
+        if (browserJob?.isActive == true) browserWake.trySend(Unit)
+    }
+
+    /** Back in front on the login screen: poll a browser login now and retry a failed method lookup. */
+    private fun resumeLogin() {
+        expireChoiceIfNeeded()
+        wakeBrowserLogin()
+        val wanted = methodsOrigin ?: return
+        if (_state.value.loginMethodsFor != wanted && methodsJob?.isActive != true) loadLoginMethods(wanted)
+    }
+
+    /** Resolves [originInput] and checks that its Core offers [method]; a refusal throws its message. */
+    private suspend fun prepare(originInput: String, method: String, unsupported: String): Prepared {
+        val origin = when (val parsed = CoreOrigin.parse(originInput)) {
+            is CoreOrigin.Result.Invalid -> throw IllegalStateException(parsed.reason)
+            is CoreOrigin.Result.Valid -> parsed.origin
+        }
+        val core = clientFactory(origin)
+        val identity = core.identity()
+        check(identity.version == 1 && identity.coreId.isNotEmpty()) { "这台 Core 不支持客户端协议 v1" }
+        check(identity.loginRequired) { "这台 Core 没有启用账号登录" }
+        check(identity.initialized) { "后端尚未关联账号，请先在服务器运行 init" }
+        check(method in identity.loginMethods) { unsupported }
+        return Prepared(origin, core, identity)
+    }
+
+    /**
+     * Polls every `pollIntervalSeconds`, or at once when woken. 202 keeps
+     * waiting, a session or choice ends it, a 4xx is final and shown as Core worded it;
+     * a 5xx or a dropped network (common while switching apps) is polled again.
+     */
+    private suspend fun pollBrowser(prepared: Prepared, login: BrowserLoginTransaction): LoginResult {
+        val interval = login.pollIntervalSeconds.coerceIn(1, 30) * 1_000L
+        val window = (login.expiresAt - clock()).takeIf { it in 1L..BROWSER_LOGIN_MAX_MS } ?: BROWSER_LOGIN_MAX_MS
+        val deadline = clock() + window
+        var left = window
+        while (left > 0) {
+            withTimeoutOrNull(minOf(interval, left)) { browserWake.receive() }
+            val result = try {
+                prepared.core.pollLogin(login)
             } catch (failure: CoreException) {
-                _state.update { it.copy(busy = false, error = failure.message) }
-            } catch (failure: Exception) {
-                _state.update { it.copy(busy = false, error = failure.message ?: "无法连接 Core，请检查地址与网络") }
+                if (failure.status !in 500..599) throw failure
+                null
+            } catch (_: IOException) {
+                null
             }
+            if (result != null) return result
+            left = deadline - clock()
+        }
+        throw CoreException(0, "登录已超时，请重试")
+    }
+
+    private suspend fun acceptVerified(prepared: Prepared, provider: String, account: String, result: LoginResult) {
+        when (result) {
+            is SessionInfo -> finishLogin(prepared, account, result)
+            is AccountChoice -> {
+                check(result.provider == provider) { "登录方式不匹配，请重新登录" }
+                pendingSms = null
+                browserJob = null
+                if (result.expiresAt <= clock()) {
+                    _state.update { it.copy(busy = false, sms = null, browserLogin = null, error = CHOICE_EXPIRED) }
+                    return
+                }
+                val pending = PendingChoice(prepared, account, result)
+                pendingChoice = pending
+                _state.update {
+                    it.copy(busy = false, sms = null, browserLogin = null, notice = null, choiceProvider = provider)
+                }
+                choiceExpiry = scope.launch {
+                    delay(result.expiresAt - clock())
+                    if (pendingChoice === pending) expireChoiceIfNeeded()
+                }
+            }
+        }
+    }
+
+    fun linkAccount(email: String, password: String) {
+        val account = email.trim()
+        if (account.isEmpty() || password.isEmpty()) return
+        submitChoice(account) { it.prepared.core.linkAccount(it.step, account, password) }
+    }
+
+    fun registerAccount() {
+        submitChoice(null) { it.prepared.core.registerAccount(it.step) }
+    }
+
+    private fun submitChoice(account: String?, respond: suspend (PendingChoice) -> SessionInfo) {
+        val pending = pendingChoice ?: return
+        runLogin(choice = pending) {
+            val session = respond(pending)
+            finishLogin(pending.prepared, account ?: pending.account, session)
+        }
+    }
+
+    fun cancelAccountChoice() {
+        if (!_state.value.busy && pendingChoice != null) clearChoice(null)
+    }
+
+    // Let Core decide an in-flight submission. Recheck on failure and after a background pause.
+    private fun expireChoiceIfNeeded() {
+        val pending = pendingChoice ?: return
+        if (!_state.value.busy && clock() >= pending.step.expiresAt) clearChoice(CHOICE_EXPIRED)
+    }
+
+    private fun dropChoice() {
+        choiceExpiry?.cancel()
+        choiceExpiry = null
+        pendingChoice = null
+    }
+
+    private fun clearChoice(error: String?) {
+        dropChoice()
+        _state.update { it.copy(choiceProvider = null, busy = false, error = error) }
+    }
+
+    /** The one ending of every sign-in method: keep the session and open the workspace. */
+    private suspend fun finishLogin(prepared: Prepared, account: String, session: SessionInfo) {
+        check(session.token.isNotBlank() && session.sessionId.isNotBlank() && session.expiresAt > clock()) { "登录凭证无效或已过期，请重新登录" }
+        check(session.coreId == prepared.identity.coreId) { "Core 身份在登录期间发生变化" }
+        prepared.core.useToken(session.token)
+        val saved = StoredConnection(
+            origin = prepared.origin,
+            publicCoreId = prepared.identity.coreId,
+            name = deviceName(),
+            account = account,
+            token = session.token,
+            sessionId = session.sessionId,
+            expiresAt = session.expiresAt,
+        )
+        withContext(Dispatchers.IO) { store.save(saved) }
+        client = prepared.core
+        pendingSms = null
+        dropChoice()
+        _state.update {
+            it.copy(
+                phase = Phase.Ready,
+                connection = saved,
+                busy = false,
+                error = null,
+                notice = null,
+                sms = null,
+                browserLogin = null,
+                choiceProvider = null,
+            )
+        }
+        enterReady()
+    }
+
+    /** One login step with the screen busy; a refusal is shown as Core worded it. */
+    private fun runLogin(
+        isCurrent: () -> Boolean = { true },
+        choice: PendingChoice? = null,
+        block: suspend () -> Unit,
+    ): Job = scope.launch {
+        if (choice != null) expireChoiceIfNeeded()
+        if (_state.value.busy || pendingChoice !== choice || _state.value.browserLogin != null || !isCurrent()) return@launch
+        _state.update { it.copy(busy = true, error = null) }
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            if (isCurrent()) _state.update { it.copy(busy = false, browserLogin = null) }
+            throw cancelled
+        } catch (failure: CoreException) {
+            if (!isCurrent()) return@launch
+            // A bad password can also be 401. Keep the verified step for another attempt.
+            if (choice != null && (failure.status == 410 || failure.message.startsWith("登录事务") ||
+                    failure.message.contains("已过期") || failure.message.contains("已超时"))) {
+                clearChoice(failure.message)
+            } else {
+                _state.update { it.copy(busy = false, browserLogin = null, error = failure.message) }
+            }
+        } catch (failure: Exception) {
+            if (isCurrent()) {
+                _state.update {
+                    it.copy(busy = false, browserLogin = null, error = failure.message ?: "无法连接 Core，请检查地址与网络")
+                }
+            }
+        } finally {
+            if (choice != null) expireChoiceIfNeeded()
         }
     }
 
@@ -461,6 +738,7 @@ class Repository(
             if (_state.value.phase == Phase.Ready) {
                 if (streamJob?.isActive != true || lastStreamFrameAt?.let { SyncPolicy.isStale(clock(), it) } == true) startStream()
             }
+            if (_state.value.phase == Phase.Login) resumeLogin()
             return
         }
         backgroundJob?.cancel()
@@ -744,5 +1022,14 @@ class Repository(
         pollJob = null
         reloadJob = null
         backgroundJob = null
+    }
+
+    private companion object {
+        /** Used when Core does not say how long to wait before texting another code. */
+        const val DEFAULT_RESEND_SECONDS = 60
+        const val CHOICE_EXPIRED = "验证已过期，请重新登录"
+
+        /** The longest a browser login is polled when Core's expiry looks wrong (clock skew, missing). */
+        const val BROWSER_LOGIN_MAX_MS = 15 * 60_000L
     }
 }

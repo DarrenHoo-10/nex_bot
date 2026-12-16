@@ -48,6 +48,31 @@ body.login-host:not(.ready) { visibility: hidden; }
 .login-screen .spin { width: 16px; height: 16px; border: 2px solid rgba(53, 105, 232, 0.22); border-top-color: var(--login-blue); border-radius: 50%; animation: login-spin .8s linear infinite; }
 .login-screen.resuming #resuming { display: flex; }
 .login-screen.resuming form, .login-screen.resuming #retry, .login-screen.resuming .login-signup, .login-screen.resuming .login-registration-notice { display: none; }
+/* Login choices: phone or email, then browser sign-in. The web login carries the same rules in home.css. */
+.login-screen .login-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; margin: 0 0 22px; padding: 4px; border-radius: 12px; background: rgba(24, 52, 108, 0.06); }
+.login-screen .login-tabs button { height: 34px; padding: 0 12px; border: 0; border-radius: 9px; background: transparent; color: var(--login-muted); font-size: 13px; font-weight: 550; }
+.login-screen .login-tabs button[aria-pressed="true"] { background: var(--login-card); color: var(--login-ink); box-shadow: 0 1px 3px rgba(20, 42, 86, 0.12); }
+.login-screen .login-code { display: flex; gap: 8px; margin-top: 8px; }
+.login-screen .login-code input:not([type=hidden]) { flex: 1; min-width: 0; margin-top: 0; }
+.login-screen .login-code button { flex: none; height: 44px; padding: 0 14px; border: 1px solid var(--login-input-border); border-radius: 12px; background: var(--login-card); color: var(--login-blue); font-size: 13px; font-weight: 550; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.login-screen .login-code button:disabled { opacity: 1; color: var(--login-muted); cursor: default; }
+.login-screen .login-divider { display: flex; align-items: center; gap: 12px; margin: 22px 0 16px; color: var(--login-muted); font-size: 12px; }
+.login-screen .login-divider::before, .login-screen .login-divider::after { content: ""; flex: 1; height: 1px; background: var(--login-border); }
+.login-screen .login-providers { display: grid; gap: 10px; }
+.login-screen .login-provider { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; height: 44px; padding: 0 16px; border: 1px solid var(--login-input-border); border-radius: 12px; background: var(--login-card); color: var(--login-ink); font-size: 14px; font-weight: 550; }
+.login-screen .login-provider svg { width: 18px; height: 18px; flex: none; }
+.login-screen .login-provider:hover:not(:disabled), .login-screen .login-code button:hover:not(:disabled), .login-screen .login-waiting :is(button, a):hover { background: rgba(24, 52, 108, 0.04); }
+.login-screen .login-waiting { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 6px 0 2px; text-align: center; }
+.login-screen .login-waiting p { margin: 0; color: var(--login-ink); font-size: 14px; }
+.login-screen .login-waiting :is(button, a) { display: inline-flex; align-items: center; justify-content: center; min-width: 128px; height: 40px; padding: 0 16px; border: 1px solid var(--login-input-border); border-radius: 12px; background: var(--login-card); color: var(--login-blue); font-size: 13px; font-weight: 550; text-decoration: none; }
+/* The desktop connection page only. */
+.login-screen .sms-form { margin: 0; }
+.login-screen .choice-actions { display: grid; gap: 12px; }
+.login-screen .choice-actions p { margin: -12px 0 4px; color: var(--login-muted); line-height: 1.7; }
+.login-screen #verified-phone { padding: 12px 14px; border-radius: 12px; background: var(--login-bg); font-weight: 550; }
+.login-screen #account-choice .login-signup { gap: 20px; margin-top: 16px; }
+.login-screen .login-checking { margin: 0; color: var(--login-muted); font-size: 13px; }
+.login-screen.resuming :is(.login-checking, .login-tabs, .login-others, .login-waiting) { display: none; }
 @keyframes login-spin { to { transform: rotate(360deg); } }
 @media (prefers-color-scheme: dark) {
   body.login-host .login-screen {

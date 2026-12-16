@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { request as httpRequest, createServer } from "node:http";
 import { HindsightClient } from "./hindsight.ts";
@@ -19,7 +19,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const f of fixtures.splice(0)) { await f.app.close(); await f.provider.close(); if (path.dirname(f.root) === os.tmpdir() && path.basename(f.root).startsWith("nex-login-fixture-")) rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
-async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider"> = {}) {
+async function fixture(extra: Pick<AppOptions, "trustProxy" | "dictationProvider" | "userServiceSecret"> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "nex-login-fixture-")), provider = await startFakeIdentity(), key = randomBytes(32);
   provider.state.nexbotSessions = true;
   provider.state.maxAge = 120 * 86400;
@@ -337,4 +337,195 @@ describe("mandatory built-in account login", () => {
       expect(app.store.get("SELECT status FROM tasks WHERE id=?", task.body.taskId)!.status).toMatch(/cancelling|cancelled/);
     } finally { await fake.close(); }
   }, 30_000);
+});
+
+describe("phone login", () => {
+  const userServiceSecret = randomBytes(32), ownerPhone = "+8613800000000";
+  async function linked() {
+    const f = await fixture({ userServiceSecret });
+    f.provider.state.coreSecret = userServiceSecret;
+    f.provider.state.phoneSubjects.set(ownerPhone, "synthetic-owner-uid");
+    expect((await login(f.app, await bootstrap(f.app))).status).toBe(200);
+    return f;
+  }
+  const wrongCode = (code: string | undefined) => code === "000000" ? "111111" : "000000";
+
+  it("is offered only when Core shares a secret with the user center", async () => {
+    const plain = await fixture();
+    expect((await request(plain.app, "client/identity")).body).toMatchObject({ loginMethods: ["password"] });
+    expect((await request(plain.app, "auth/start", { method: "sms", account: "13800000000" })).status).toBe(503);
+    const phone = await fixture({ userServiceSecret });
+    phone.provider.state.coreSecret = userServiceSecret;
+    expect((await request(phone.app, "client/identity")).body).toMatchObject({ loginMethods: ["password", "sms"] });
+    // The offer follows the user center (cached for five minutes).
+    const all = await fixture({ userServiceSecret });
+    Object.assign(all.provider.state, { coreSecret: userServiceSecret, google: true, apple: true, appleNative: true });
+    expect((await request(all.app, "client/identity")).body).toMatchObject({ loginMethods: ["password", "sms", "browser:google", "browser:apple", "apple"] });
+  });
+  it("texts a code for the attested client, lets a mistyped code be retried, then spends the transaction", async () => {
+    const { app, provider } = await linked();
+    // Password logins carry the attested address too.
+    expect(provider.state.attestations).toContainEqual({ route: "/v1/nexbot/login", ip: "127.0.0.1" });
+    const start = await request(app, "auth/start", { method: "sms", account: "138 0000 0000", name: "手机" });
+    expect(start.status).toBe(200);
+    expect(start.body).toMatchObject({ challenge: "sms_otp", resendAfterSeconds: 60 });
+    expect(start.body.expiresAt - Date.now()).toBeGreaterThan(9 * 60_000);
+    expect(provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/sms/code", ip: "127.0.0.1" });
+    const code = provider.state.codes.get(ownerPhone);
+    expect((await request(app, "auth/respond", { ...start.body, code: "12345" })).status).toBe(400);
+    expect((await request(app, "auth/respond", { ...start.body, code: wrongCode(code) })).status).toBe(401);
+    const signedIn = await request(app, "auth/respond", { ...start.body, code });
+    expect(signedIn.status).toBe(200);
+    expect(provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/login/sms", ip: "127.0.0.1" });
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${signedIn.body.token}` })).status).toBe(200);
+    expect(app.store.get("SELECT status,secret_ref FROM login_transactions WHERE id=?", start.body.transactionId)).toMatchObject({ status: "consumed", secret_ref: null });
+    expect((await request(app, "auth/respond", { ...start.body, code })).status).toBe(401);
+  });
+  it("keeps the workspace untouched until the verified phone is attached with the old password", async () => {
+    const { app, provider } = await linked();
+    provider.state.phoneSubjects.clear();
+    const start = await request(app, "auth/start", { method: "sms", account: ownerPhone });
+    const verified = await request(app, "auth/respond", { ...start.body, code: provider.state.codes.get(ownerPhone) });
+    expect(verified.body).toMatchObject({ status: "choose_account", provider: "phone" });
+    expect(verified.body).not.toHaveProperty("ticket");
+    expect(verified.cookie).toBeUndefined();
+    expect(provider.state.phoneSubjects.size).toBe(0);
+    const link = { ...verified.body, choice: "link", email: "owner@example.test", password: " synthetic password " };
+    expect((await request(app, "auth/respond", { ...link, bindingToken: start.body.bindingToken })).status).toBe(401);
+    expect((await request(app, "auth/respond", { ...link, password: "wrong" })).status).toBe(400);
+    expect(provider.state.phoneSubjects.size).toBe(0);
+    const signedIn = await request(app, "auth/respond", link);
+    expect(signedIn.body.token).toBeTruthy();
+    expect(provider.state.phoneSubjects.get(ownerPhone)).toBe("synthetic-owner-uid");
+    expect((await request(app, "auth/respond", { ...link, choice: "register" })).status).toBe(401);
+  });
+  it("requires the original authenticated session, password and OTP for a settings binding", async () => {
+    const { app, provider } = await linked();
+    provider.state.phoneSubjects.clear();
+    const session = { Authorization: `Bearer ${(await login(app)).body.token}` };
+    const other = { Authorization: `Bearer ${(await login(app)).body.token}` };
+    const target = { provider: "phone", phone: ownerPhone };
+    expect((await request(app, "account/link/start", { ...target, password: "wrong" }, session)).status).toBe(400);
+    const start = await request(app, "account/link/start", { ...target, password: " synthetic password " }, session);
+    const proof = { ...start.body, code: provider.state.codes.get(ownerPhone) };
+    expect((await request(app, "account/link/confirm", proof, other)).status).toBe(410);
+    expect((await request(app, "account/link/confirm", { ...proof, code: "000000" }, session)).status).toBe(400);
+    expect((await request(app, "account/link/confirm", proof, session)).body).toMatchObject({ status: "linked" });
+    expect((await request(app, "account/methods", {}, session)).body).toMatchObject({ phone: "**** 0000" });
+    expect((await request(app, "account/link/confirm", proof, session)).status).toBe(410);
+  });
+  it("closes the transaction after five wrong codes without asking the user center again", async () => {
+    const { app, provider } = await linked();
+    const start = await request(app, "auth/start", { method: "sms", account: ownerPhone });
+    const code = provider.state.codes.get(ownerPhone), before = provider.state.smsLoginCount;
+    for (let attempt = 0; attempt < 5; attempt++) expect((await request(app, "auth/respond", { ...start.body, code: wrongCode(code) })).status).toBe(401);
+    expect((await request(app, "auth/respond", { ...start.body, code })).status).toBe(401);
+    expect(provider.state.smsLoginCount - before).toBe(5);
+    expect(app.store.get("SELECT status,secret_ref FROM login_transactions WHERE id=?", start.body.transactionId)).toMatchObject({ status: "denied", secret_ref: null });
+  });
+  it("reports user-center refusals and keeps another account out of a single-account Core", async () => {
+    const { app, provider } = await linked();
+    const region = await request(app, "auth/start", { method: "sms", account: "+852 9123 4567" });
+    expect(region.status).toBe(400);
+    expect(region.body).toMatchObject({ error: "目前仅支持中国大陆手机号" });
+    expect((await request(app, "auth/start", { method: "sms", account: "not a phone" })).status).toBe(400);
+    const stranger = await request(app, "auth/start", { method: "sms", account: "13900000000" });
+    const verified = await request(app, "auth/respond", { ...stranger.body, code: provider.state.codes.get("+8613900000000") });
+    expect(verified.body).toMatchObject({ status: "choose_account", provider: "phone" });
+    const refused = await request(app, "auth/respond", { ...verified.body, choice: "register" });
+    expect(refused.status).toBe(403);
+    expect([...provider.sessions.values()].filter((session) => session.subject.startsWith("synthetic-phone-")).every((session) => !session.active)).toBe(true);
+    provider.state.coreSecret = undefined;
+    const closed = await request(app, "auth/start", { method: "sms", account: ownerPhone });
+    expect(closed.status).toBe(503);
+    expect(closed.body).toMatchObject({ error: "手机号登录暂未开放" });
+  });
+});
+
+describe("browser and Apple sign-in", () => {
+  const userServiceSecret = randomBytes(32);
+  async function linked() {
+    const f = await fixture({ userServiceSecret });
+    Object.assign(f.provider.state, { coreSecret: userServiceSecret, google: true, apple: true, appleNative: true });
+    expect((await login(f.app, await bootstrap(f.app))).status).toBe(200);
+    return f;
+  }
+  async function poll(app: Awaited<ReturnType<typeof createPersonalApp>>, start: { body: { transactionId: string; bindingToken: string } }) {
+    return request(app, "auth/poll", { transactionId: start.body.transactionId, bindingToken: start.body.bindingToken });
+  }
+  /** Plays the system browser: user-center authorize page, then Core's callback. */
+  async function browse(authorizeUrl: string) {
+    const consent = await fetch(authorizeUrl, { redirect: "manual" });
+    const callback = await fetch(consent.headers.get("location")!, { redirect: "manual" });
+    return { status: callback.status, html: await callback.text(), headers: callback.headers };
+  }
+  it("completes Google sign-in through the browser and hands the session to the polling client once", async () => {
+    const { app, provider } = await linked();
+    const start = await request(app, "auth/start", { method: "browser", provider: "google", name: "浏览器" });
+    expect(start.status).toBe(200);
+    const body = start.body as unknown as { authorizeUrl: string; pollIntervalSeconds: number; expiresAt: number };
+    const authorize = new URL(body.authorizeUrl);
+    expect(authorize.origin + authorize.pathname).toBe(provider.origin + "/nexbot/authorize");
+    expect(authorize.searchParams.get("redirect_uri")).toBe(app.origin + "/api/auth/callback");
+    expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(authorize.searchParams.get("state")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(body.pollIntervalSeconds).toBeGreaterThan(0);
+    expect((await poll(app, start)).status).toBe(202);
+    const page = await browse(body.authorizeUrl);
+    expect(page.status).toBe(200);
+    expect(page.html).toContain("授权完成");
+    expect(page.html).not.toContain("nexbot://");
+    expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/token", ip: "127.0.0.1" });
+    const done = await poll(app, start);
+    expect(done.status).toBe(200);
+    expect(done.cookie).toMatch(/^nex=/);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${done.body.token}` })).status).toBe(200);
+    expect((await poll(app, start)).status).toBe(401);
+    // Reloading the callback page cannot redeem anything again.
+    expect((await browse(body.authorizeUrl)).html).toContain("登录未完成");
+  });
+  it("returns apps to the foreground, and ends cancelled or foreign sign-ins", async () => {
+    const { app, provider } = await linked();
+    const returning = await request(app, "auth/start", { method: "browser", provider: "apple", appReturn: true });
+    expect((await browse((returning.body as unknown as { authorizeUrl: string }).authorizeUrl)).html).toContain("nexbot://auth/complete");
+    provider.state.browserDeny = true;
+    const cancelled = await request(app, "auth/start", { method: "browser", provider: "google" });
+    expect((await browse((cancelled.body as unknown as { authorizeUrl: string }).authorizeUrl)).html).toContain("登录未完成");
+    expect((await poll(app, cancelled)).status).toBe(401);
+    provider.state.browserDeny = false; provider.state.browserSubject = "synthetic-other-uid";
+    const foreign = await request(app, "auth/start", { method: "browser", provider: "google" });
+    await browse((foreign.body as unknown as { authorizeUrl: string }).authorizeUrl);
+    expect((await poll(app, foreign)).status).toBe(403);
+    expect((await request(app, "auth/poll", { transactionId: foreign.body.transactionId, bindingToken: "forged" })).status).toBe(401);
+    expect((await request(app, "auth/start", { method: "browser", provider: "github" })).status).toBe(400);
+    provider.state.google = false;
+    const closed = await fixture({ userServiceSecret });
+    Object.assign(closed.provider.state, { coreSecret: userServiceSecret, nexbotSessions: true });
+    expect((await login(closed.app, await bootstrap(closed.app))).status).toBe(200);
+    expect((await request(closed.app, "auth/start", { method: "browser", provider: "google" })).status).toBe(503);
+  });
+  it("accepts a native Apple identity token only with the transaction's nonce, once", async () => {
+    const { app } = await linked();
+    const token = (sub: string, nonce: string) => ["header", Buffer.from(JSON.stringify({ sub, nonce: createHash("sha256").update(nonce).digest("hex") })).toString("base64url"), "signature"].join(".");
+    const start = await request(app, "auth/start", { method: "apple", name: "iPhone" });
+    expect(start.status).toBe(200);
+    const nonce = (start.body as unknown as { nonce: string; challenge: string }).nonce;
+    expect(start.body).toMatchObject({ challenge: "apple_id_token" });
+    const signedIn = await request(app, "auth/respond", { ...start.body, identityToken: token("synthetic-owner-uid", nonce), authorizationCode: "code", givenName: "合成" });
+    expect(signedIn.status).toBe(200);
+    expect((await request(app, "auth/respond", { ...start.body, identityToken: token("synthetic-owner-uid", nonce) })).status).toBe(401);
+    const other = await request(app, "auth/start", { method: "apple" });
+    expect((await request(app, "auth/respond", { ...other.body, identityToken: token("synthetic-owner-uid", "another nonce") })).status).toBe(401);
+    expect((await request(app, "auth/respond", { ...other.body, password: " synthetic password " })).status).toBe(401);
+  });
+  it("refuses to delete the owner's account on its own Core", async () => {
+    const { app, provider } = await linked();
+    const owner = await login(app);
+    const refused = await request(app, "account/delete", { confirm: "DELETE" }, { Authorization: `Bearer ${owner.body.token}` });
+    expect(refused.status).toBe(403);
+    expect(provider.state.deleteCount).toBe(0);
+    expect((await request(app, "account/delete", { confirm: "yes" }, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(400);
+    expect((await request(app, "state", undefined, { Authorization: `Bearer ${owner.body.token}` })).status).toBe(200);
+  });
 });

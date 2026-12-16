@@ -76,6 +76,17 @@ public struct CoreClient: Sendable {
         _ = try await post(path, body: body, as: Empty.self, timeout: timeout)
     }
 
+    /// POST that returns the 2xx status with the raw body, for endpoints whose success statuses differ
+    /// (`/api/auth/poll` answers 202 while pending). Non-2xx throws like ``post(_:body:as:timeout:)``.
+    func postForStatus<B: Encodable>(_ path: String, body: B, timeout: TimeInterval = 15) async throws -> (status: Int, data: Data) {
+        let r = try request(path, query: [], body: JSONEncoder().encode(body), method: "POST", timeout: timeout)
+        let data: Data, response: URLResponse
+        do { (data, response) = try await session.data(for: r, delegate: Self.refuser) } catch { throw CoreError.wrap(error) }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw Self.httpError(status: status, data: data) }
+        return (status, data)
+    }
+
     public func patch<T: Decodable & Sendable, B: Encodable>(_ path: String, body: B, as: T.Type = T.self, timeout: TimeInterval = 15) async throws -> T {
         try await send(request(path, query: [], body: JSONEncoder().encode(body), method: "PATCH", timeout: timeout), as: T.self)
     }
@@ -222,6 +233,9 @@ extension CoreClient {
     }
     public func clientSessions() async throws -> ClientSessionList { try await get("/api/clients") }
     public func authStatus() async throws -> AccountStatus { try await get("/api/auth/status") }
+    /// `POST /api/account/delete` (注销账号) with the current session. 202: the account is disabled at once and its data
+    /// deleted in the background; every session, this one included, is revoked. 403: the owner of this Core cannot delete it.
+    public func deleteAccount() async throws { try await post("/api/account/delete", body: AccountDeleteBody(), timeout: 40) }
     public func revoke(sessionID: String) async throws { try await post("/api/clients/revoke", body: RevokeBody(sessionId: sessionID)) }
     public func deleteDevice(deviceID: String?, sessionID: String?) async throws {
         try await post("/api/devices/delete", body: DeleteDeviceBody(deviceId: deviceID, sessionId: sessionID))

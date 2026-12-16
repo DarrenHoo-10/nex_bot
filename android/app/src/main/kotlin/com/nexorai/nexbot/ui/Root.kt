@@ -23,7 +23,18 @@ fun NexBotRoot(repository: Repository) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             when (state.phase) {
                 Repository.Phase.Starting -> StartingScreen()
-                Repository.Phase.Login -> ConnectScreen(state, repository::login)
+                Repository.Phase.Login -> ConnectScreen(
+                    state,
+                    onLogin = repository::login,
+                    onLoadMethods = repository::loadLoginMethods,
+                    onSendCode = repository::sendSmsCode,
+                    onVerifyCode = repository::verifySmsCode,
+                    onBrowserLogin = repository::startBrowserLogin,
+                    onCancelBrowser = repository::cancelBrowserLogin,
+                    onLinkAccount = repository::linkAccount,
+                    onRegisterAccount = repository::registerAccount,
+                    onCancelChoice = repository::cancelAccountChoice,
+                )
                 Repository.Phase.Ready -> WorkspaceScreen(state, repository)
             }
         }

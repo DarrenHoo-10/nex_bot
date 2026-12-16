@@ -59,15 +59,15 @@ function releaseNote(published?: string) {
 }
 
 const steps = [
-  { title: "注册账号", text: "使用邀请码注册 NexorAI 账号，邀请码由服务运营方提供。" },
+  { title: "登录或注册", text: "首次验证手机号、Google 或 Apple 账号后，可以绑定原邮箱账号，也可以注册新账号。" },
   { title: "连接模型", text: "在「设置 → 模型」填写服务地址和 API Key，获取模型列表。" },
   { title: "创建助手", text: "点击左上角「＋」，给助手起名字、写好职责，然后交给它第一件事。" },
 ];
 
 function external(href: string) { return href.startsWith("http") ? { target: "_blank", rel: "noopener noreferrer" } : {}; }
-/** Login lives in the hero; every "登录" link brings it into view and puts the cursor in the email field. */
+/** Login lives in the hero; every "登录" link brings it into view and puts the cursor in its first field. */
 function toLogin(event: MouseEvent) {
-  const card = document.getElementById("login"), email = card?.querySelector<HTMLInputElement>('input[name="email"]');
+  const card = document.getElementById("login"), email = card?.querySelector<HTMLInputElement>("input");
   if (!card) return;
   event.preventDefault();
   card.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });

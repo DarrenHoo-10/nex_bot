@@ -7,7 +7,7 @@ import type { TodoItem } from "../../shared/personal-todos";
 
 const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as { platform?: string; minimize?: ReturnType<typeof vi.fn> } | undefined }));
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: fixture.api, get desktop() { return fixture.desktop; } }));
-vi.mock("./auth", () => ({ useAccount: () => ({ status: {}, logout: vi.fn() }), AccountControls: () => null }));
+vi.mock("./auth", () => ({ useAccount: () => ({ status: {}, logout: vi.fn() }), AccountControls: () => null, AccountDeletion: () => null }));
 vi.mock("../../shared/html-preview", async (original) => {
   const actual = await original<typeof import("../../shared/html-preview")>();
   return { ...actual, htmlPreviewParts: vi.fn(actual.htmlPreviewParts) };

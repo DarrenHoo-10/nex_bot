@@ -1,6 +1,7 @@
 ﻿import { DailyPanelToggle } from "./todo/TodoSurfaces";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { AccountControls, useAccount } from "./auth";
+import { AccountControls, AccountDeletion, useAccount } from "./auth";
+import { AccountMethods } from "./AccountMethods";
 import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, Smartphone, Sparkles, UserRound, X } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
 import { api, type State } from "./api";
@@ -74,10 +75,12 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
         <section id={`${sectionId}-account`} hidden={category !== "account"} aria-label="账号与登录设备" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>账号与登录设备</h2></div>
           <AccountControls/>
+          {category === "account" && <AccountMethods/>}
           {state.todoSummary && <section className="preferences-section"><div className="preferences-section-heading"><h3>今日待办</h3></div>
             <DailyPanelToggle enabled={state.todoSummary.dailyPanelEnabled} refresh={refresh}/>
           </section>}
           <ClientSessions cursor={state.sync.cursor} run={run} setDialog={setDialog} closeDialog={closeDialog}/>
+          <AccountDeletion/>
         </section>
         <section id={`${sectionId}-model`} hidden={category !== "model"} aria-label="模型" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>模型</h2></div>

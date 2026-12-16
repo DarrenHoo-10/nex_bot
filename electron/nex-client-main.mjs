@@ -24,6 +24,12 @@ if (process.platform === "win32") app.setAppUserModelId("com.nexbot.client");
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
 let device, updater, tray, quitting = false, shuttingDown = false, installing = false;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false;
+// The phone-code and browser sign-ins opened by client:login-start; their binding tokens never leave this process.
+let pendingSms, pendingBrowser, pendingChoice, choiceTimer;
+function clearChoice() {
+  clearTimeout(choiceTimer);
+  pendingChoice = undefined;
+}
 let sensitiveClipboardTimer = null, sensitiveClipboardValue = "";
 function clearSensitiveClipboard() {
   if (sensitiveClipboardTimer) { clearTimeout(sensitiveClipboardTimer); sensitiveClipboardTimer = null; }
@@ -83,9 +89,73 @@ function clientInstanceId() {
   writeFileSync(clientInstanceFile, id, { mode: 0o600 });
   return id;
 }
+function webUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : undefined;
+  } catch { return undefined; }
+}
+/** What this client offers, in display order. Native `apple` belongs to the Apple apps only. */
+const CLIENT_LOGIN_METHODS = ["sms", "password", "browser:google", "browser:apple"];
+/** Core's `loginMethods` narrowed to the ones shown here; an old, unlinked or unreachable Core keeps email and password. */
+function shownLoginMethods(identity) {
+  const offered = identity?.version === 1 && identity.loginRequired === true && identity.initialized && Array.isArray(identity.loginMethods) ? identity.loginMethods : [];
+  const shown = CLIENT_LOGIN_METHODS.filter((method) => offered.includes(method));
+  return shown.length ? shown : ["password"];
+}
+/** The Core identity an account sign-in needs: protocol v1, HTTPS unless local, linked, and offering `method`. */
+async function accountIdentity(address, method, epoch) {
+  const identity = await request(address, "/api/client/identity");
+  if (epoch !== loginEpoch) throw cancelled;
+  if (identity.version !== 1 || !identity.coreId) throw new Error("Core 不支持客户端协议 v1");
+  const host = new URL(address).hostname;
+  const localFixture = ["127.0.0.1", "localhost", "[::1]"].includes(host) || (isIP(host) === 4 && /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host));
+  if (!address.startsWith("https:") && !localFixture) throw new Error("账号登录需要 HTTPS 后端地址，请为服务配置 HTTPS 连接");
+  if (identity.loginRequired !== true || !identity.loginMethods?.includes(method)) throw new Error(method === "password" ? "后端须启用 NexorAI 账号登录" : "该登录方式暂未开放");
+  if (!identity.initialized) throw new Error("后端尚未关联账号，请先在服务器运行 init 完成初始化");
+  return identity;
+}
+/**
+ * Polls a browser sign-in until the user center has returned to Core. A 4xx
+ * ends it (cancelled, expired or refused); a timeout, throttle, outage or
+ * network drop is retried until the transaction expires.
+ */
+async function awaitBrowserLogin(pending, epoch) {
+  const interval = Math.min(Math.max(Number(pending.pollIntervalSeconds) || 2, 1), 30) * 1000;
+  const deadline = Number(pending.expiresAt) || Date.now() + 10 * 60_000;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, interval));
+    if (epoch !== loginEpoch) throw cancelled;
+    if (Date.now() >= deadline) throw new Error("登录已超时，请重试");
+    let result;
+    try { result = await request(pending.address, "/api/auth/poll", { transactionId: pending.transactionId, bindingToken: pending.bindingToken }); }
+    catch (error) {
+      if (epoch !== loginEpoch) throw cancelled;
+      const status = error.status ?? 0;
+      if (status >= 400 && status < 500 && status !== 408 && status !== 429) throw error;
+      continue;
+    }
+    if (epoch !== loginEpoch) throw cancelled;
+    if (typeof result?.token === "string" || result?.status === "choose_account") return result;
+  }
+}
+// Core may issue fresh transaction credentials after verification. Only display data crosses IPC.
+function beginChoice(pending, result) {
+  const { provider, transactionId, bindingToken, stepId, expiresAt } = result;
+  if (provider !== pending.provider || ![transactionId, bindingToken, stepId].every((value) => typeof value === "string" && value.length) || !Number.isSafeInteger(expiresAt)) throw new Error("登录信息无效，请重新登录");
+  if (pending === pendingSms) pendingSms = undefined;
+  clearChoice();
+  const remaining = expiresAt - Date.now();
+  if (remaining <= 0) return { status: "expired" };
+  pendingChoice = { address: pending.address, coreId: pending.coreId, name: pending.name, account: pending.account, transactionId, bindingToken, stepId, expiresAt };
+  choiceTimer = setTimeout(clearChoice, remaining);
+  return { status: "choose_account", provider, expiresAt };
+}
 async function login(settings) {
+  const epoch = loginEpoch;
   await device?.stop();
-  const old = saved, epoch = loginEpoch;
+  if (epoch !== loginEpoch) throw cancelled;
+  const old = saved;
   const address = coreOrigin(settings.resume ? (saved?.origin || defaultOrigin) : (settings.origin || defaultOrigin));
   let session, identity;
   if (settings.resume) {
@@ -101,15 +171,47 @@ async function login(settings) {
     if (epoch !== loginEpoch) throw cancelled;
     if (session.coreId !== old.coreId || !session.authenticated) throw Object.assign(new Error("Core 身份或登录状态不匹配"), { status: 409 });
     saved = old;
-  } else {
-    identity = await request(address, "/api/client/identity");
+  } else if (["sms", "browser", "choice"].includes(settings.method)) {
+    const sms = settings.method === "sms", choosing = settings.method === "choice";
+    const pending = choosing ? pendingChoice : sms ? pendingSms : pendingBrowser;
+    if (choosing && (!pending || pending.expiresAt <= Date.now())) { clearChoice(); return { status: "expired" }; }
+    if (!pending || pending.address !== address || (sms && pending.account !== String(settings.phone ?? "").trim())) throw new Error(sms ? "请先获取验证码" : "登录已结束，请重试");
+    if (choosing) {
+      const { transactionId, bindingToken, stepId } = pending;
+      const { choice, email, password } = settings;
+      if (choice !== "link" && choice !== "register") throw new Error("请选择登录方式");
+      if (choice === "link" && (typeof email !== "string" || !email.trim() || typeof password !== "string" || !password)) throw new Error("请输入原账号邮箱和密码");
+      try {
+        session = await request(address, "/api/auth/respond", { transactionId, bindingToken, stepId, choice, ...(choice === "link" ? { email: email.trim(), password } : {}) });
+      } catch (error) {
+        if (epoch !== loginEpoch) throw cancelled;
+        // Wrong credentials also return 401. Keep this verified transaction for another attempt.
+        if (pending.expiresAt <= Date.now() || error.status === 410 || /登录事务.*(?:过期|失效)/.test(error.message)) {
+          clearChoice();
+          return { status: "expired" };
+        }
+        throw error;
+      }
+    } else if (sms) {
+      const code = String(settings.code ?? "");
+      if (!/^[0-9]{6}$/.test(code)) throw new Error("请输入 6 位验证码");
+      // A wrong code (401) may be retried on the same transaction; a new code means a new start.
+      session = await request(address, "/api/auth/respond", { transactionId: pending.transactionId, bindingToken: pending.bindingToken, stepId: pending.stepId, code });
+    } else {
+      try { session = await awaitBrowserLogin(pending, epoch); }
+      finally { if (pendingBrowser === pending) pendingBrowser = undefined; }
+    }
     if (epoch !== loginEpoch) throw cancelled;
-    if (identity.version !== 1 || !identity.coreId) throw new Error("Core 不支持客户端协议 v1");
-    const host = new URL(address).hostname;
-    const localFixture = ["127.0.0.1", "localhost", "[::1]"].includes(host) || (isIP(host) === 4 && /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host));
-    if (!address.startsWith("https:") && !localFixture) throw new Error("账号登录需要 HTTPS 后端地址，请为服务配置 HTTPS 连接");
-    if (identity.loginRequired !== true || !identity.loginMethods?.includes("password")) throw new Error("后端须启用 NexorAI 账号登录");
-    if (!identity.initialized) throw new Error("后端尚未关联账号，请先在服务器运行 init 完成初始化");
+    // The browser can finish with either a workspace or a choice in the desktop window.
+    if (settings.method === "browser") { if (tray?.isHidden()) tray.show(); else activateExistingWindow([window]); }
+    if (!choosing && session.status === "choose_account") return beginChoice(pending, session);
+    if (session.coreId !== pending.coreId) throw new Error("Core 身份在登录期间发生变化");
+    if (!session.token || !session.sessionId) throw new Error("登录信息无效，请重新登录");
+    clearChoice();
+    saved = { origin: address, account: pending.account, name: pending.name, token: session.token, coreId: session.coreId, sessionId: session.sessionId, expiresAt: session.expiresAt };
+    writeFileSync(credentials, safeStorage.encryptString(JSON.stringify(saved)), { mode: 0o600 });
+  } else {
+    identity = await accountIdentity(address, "password", epoch);
     const transaction = await request(address, "/api/auth/start", { account: settings.email, name: settings.name, clientInstanceId: clientInstanceId() });
     session = await request(address, "/api/auth/respond", { ...transaction, password: settings.password });
     if (epoch !== loginEpoch) throw cancelled;
@@ -123,6 +225,7 @@ async function login(settings) {
   origin = address;
   connectionError = "";
   resuming = false;
+  pendingSms = pendingBrowser = undefined;
   if (epoch !== loginEpoch) throw cancelled;
   await device?.start(saved);
   tray?.refresh();
@@ -296,8 +399,40 @@ else {
     ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resuming = false; void device?.stop(); });
     ipcMain.handle("client:connect", async (event, settings) => {
       validate(event, true); loginEpoch++; resuming = !!settings.resume;
-      try { await login(settings); } catch (error) { resuming = false; if (!error.cancelled) connectionError = error.message; throw error; }
+      if (settings.method !== "choice") clearChoice();
+      try { return await login(settings); } catch (error) { resuming = false; if (!error.cancelled) connectionError = error.message; throw error; }
     });
+    ipcMain.handle("client:login-methods", async (event, value) => {
+      validate(event, true);
+      try { return shownLoginMethods(await request(coreOrigin(value || defaultOrigin), "/api/client/identity")); } catch { return ["password"]; }
+    });
+    // Texts a login code or opens the system browser; client:connect then finishes the sign-in with the same method.
+    ipcMain.handle("client:login-start", async (event, settings) => {
+      validate(event, true);
+      const epoch = loginEpoch, method = settings?.method, provider = settings?.provider;
+      if (method !== "sms" && !(method === "browser" && (provider === "google" || provider === "apple"))) throw new Error("无效的登录方式");
+      const phone = method === "sms" ? String(settings.phone ?? "").trim() : undefined;
+      if (method === "sms" && (!phone || phone.length > 32)) throw new Error("请输入有效的手机号");
+      // A code already sent stays usable until a new one is sent, as on the web; a browser sign-in is replaced at once.
+      clearChoice();
+      if (method === "browser") pendingBrowser = undefined;
+      const address = coreOrigin(settings.origin || defaultOrigin);
+      const identity = await accountIdentity(address, method === "sms" ? "sms" : `browser:${provider}`, epoch);
+      const started = await request(address, "/api/auth/start", { method, ...(method === "sms" ? { account: phone } : { provider }), name: settings.name, clientInstanceId: clientInstanceId() });
+      if (epoch !== loginEpoch) throw cancelled;
+      const pending = { address, coreId: identity.coreId, name: String(settings.name), provider: method === "sms" ? "phone" : provider, transactionId: started.transactionId, bindingToken: started.bindingToken };
+      if (method === "sms") {
+        pendingSms = { ...pending, account: phone, stepId: started.stepId };
+        const resend = Number(started.resendAfterSeconds);
+        return { resendAfterSeconds: Number.isFinite(resend) && resend >= 0 ? Math.min(resend, 3600) : 60 };
+      }
+      const url = webUrl(started.authorizeUrl);
+      if (!url) throw new Error("登录地址无效，请重试");
+      pendingBrowser = { ...pending, expiresAt: started.expiresAt, pollIntervalSeconds: started.pollIntervalSeconds };
+      const opened = await shell.openExternal(url).then(() => true, () => false);
+      return { url, opened };
+    });
+    ipcMain.handle("client:cancel-login", (event) => { validate(event, true); loginEpoch++; pendingBrowser = undefined; clearChoice(); connectionError = ""; });
     ipcMain.handle("client:remember-login", async (event, loginSession) => {
       validate(event);
       if (!saved || !loginSession || loginSession.coreId !== saved.coreId || !/^[A-Za-z0-9_-]{43}$/.test(loginSession.token)) throw new Error("Invalid login session");
@@ -325,7 +460,7 @@ else {
       if (existsSync(credentials)) unlinkSync(credentials);
       await window.webContents.session.clearStorageData(); await window.loadURL(connectionPage);
     });
-    ipcMain.handle("client:external", async (event, value) => { validate(event); const url = new URL(value); if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid URL"); await shell.openExternal(url.href); });
+    ipcMain.handle("client:external", async (event, value) => { validate(event); const url = webUrl(value); if (!url) throw new Error("Invalid URL"); await shell.openExternal(url); });
     ipcMain.handle("client:open-path", async (event, value) => {
       validate(event);
       const file = await localFileTarget(value);
