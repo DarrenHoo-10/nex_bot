@@ -276,6 +276,7 @@ struct AgentSessionDetail: View {
     #endif
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
+    @State private var dismissedRequests: Set<String> = []
     @State private var detailVisible = false
     @State private var ownerPickerOpen = false
     @State private var queuedOwnerBot: Bot?
@@ -309,6 +310,39 @@ struct AgentSessionDetail: View {
         case .sending: launch.request.engine == .codex ? nil : "正在发送"
         case .sent: launch.request.engine == .codex ? nil : "等待回复"
         case .failed: launch.target == nil ? "未启动" : "发送失败"
+        }
+    }
+
+    private static let lapsedRetryText = "刚才的请求过期了，我没来得及处理。请重新发起。"
+
+    private func sendLapsedRetry(_ session: CliSession) {
+        let retryText = Self.lapsedRetryText
+        let entry = AgentPendingSend(
+            text: retryText,
+            localImages: [],
+            uploading: false,
+            queueSubmission: false,
+            knownQueueIDs: [],
+            known: Set(model.transcript(session.key).items.map(\.id))
+        )
+        pending.append(entry)
+        Task {
+            do {
+                var targetKey = session.key
+                if session.state == .stopped {
+                    targetKey = try await model.continueSession(session.key)
+                    if targetKey != session.key { onKeyChange(targetKey) }
+                }
+                _ = try await model.send(
+                    targetKey,
+                    text: retryText,
+                    clientMessageId: entry.id.uuidString,
+                    requestId: UUID().uuidString
+                )
+            } catch {
+                pending.removeAll { $0.id == entry.id }
+                ownerActionError = CliErrorText.text(for: error, fallback: "发送失败")
+            }
         }
     }
 
@@ -594,7 +628,12 @@ struct AgentSessionDetail: View {
             guard let launch, case .failed(let reason) = launch.phase else { return nil }
             return reason
         }()
-        let cards = model.shownCards(launch?.target ?? key)
+        let cards = model.shownCards(launch?.target ?? key).filter { !dismissedRequests.contains($0.view.id) }
+        let dismissLapsed: () -> Void = {
+            for record in cards where model.cardState(record) == .expired {
+                dismissedRequests.insert(record.view.id)
+            }
+        }
         let pendingCards = cards.filter { model.cardState($0) == .pending }
         let teamRuns = model.teamIndex.runsByLead[key] ?? []
         let workerBinding = model.teamIndex.workerBySession[key]
@@ -728,7 +767,14 @@ struct AgentSessionDetail: View {
                             AgentRequestCard(
                                 model: model,
                                 record: record,
-                                queueCount: model.cardState(record) == .pending ? pendingCards.count : 1
+                                queueCount: model.cardState(record) == .pending ? pendingCards.count : 1,
+                                onRetry: {
+                                    dismissLapsed()
+                                    sendLapsedRetry(session)
+                                },
+                                onDismiss: {
+                                    dismissedRequests.insert(record.view.id)
+                                }
                             )
                         }
                     }
@@ -797,6 +843,7 @@ struct AgentSessionDetail: View {
                     sideChatPrefill = text
                     openInspector(.sideChats)
                 } : nil,
+                onWillSend: dismissLapsed,
                 onKeyChange: { next in onKeyChange(next) }
             )
             .disabled(revision != nil)
@@ -3293,12 +3340,31 @@ private enum AgentToolKind {
     static func classify(_ name: String) -> Self {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower == "agentmessage" || lower == "agent_message" { return .message }
-        if lower.hasPrefix("mcp__") || lower.hasPrefix("mcp.") || lower.contains("mcp_") { return .mcp }
+        if lower.hasPrefix("mcp__") || lower.hasPrefix("mcp.") || lower.contains("mcp_") || lower.hasPrefix("connector.") { return .mcp }
         if lower.contains("bash") || lower.contains("shell") || lower.contains("exec") || lower.contains("terminal") || lower.contains("command") { return .shell }
         if lower.contains("edit") || lower.contains("write") || lower.contains("patch") || lower.contains("replace") || lower.contains("create") { return .edit }
-        if lower.contains("read") || lower.contains("view") || lower.contains("cat") || lower == "ls" || lower.contains("list") { return .read }
-        if lower.contains("grep") || lower.contains("glob") || lower.contains("search") || lower.contains("find") || lower.contains("web") || lower.contains("fetch") { return .search }
+        if lower.contains("read") || lower.contains("view") || lower.contains("cat") || lower == "ls" || lower.contains("list") || lower == "glob" { return .read }
+        if lower.contains("grep") || lower.contains("search") || lower.contains("find") || lower.contains("web") || lower.contains("fetch") || lower.contains("ripgrep") { return .search }
         return .other
+    }
+
+    var stepLabel: String {
+        switch self {
+        case .shell: "运行"
+        case .read: "读取"
+        case .edit: "编辑"
+        case .search: "搜索"
+        case .message: "消息"
+        case .think: "思考"
+        case .mcp, .other: ""
+        }
+    }
+
+    var isMonoChip: Bool {
+        switch self {
+        case .shell, .read, .edit, .search: true
+        case .mcp, .message, .think, .other: false
+        }
     }
 
     var symbol: String {
@@ -3483,26 +3549,30 @@ struct AgentExecutionDetails: View {
     }
 
     private func timestamp(_ item: CliItem) -> String {
-        Date(timeIntervalSince1970: Double(item.ts) / 1000).formatted(date: .omitted, time: .standard)
+        guard item.ts > 0 else { return "—" }
+        return Date(timeIntervalSince1970: Double(item.ts) / 1000).formatted(
+            .dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits)
+        )
     }
 
+    @ViewBuilder
     private func record(_ item: CliItem) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 7) {
-                Text(timestamp(item)).monospacedDigit()
-                if item.kind == .tool {
-                    Text(item.name).lineLimit(1).truncationMode(.middle)
-                    if item.status != .ok {
-                        Text(CliTranscript.toolStatusText(item.status))
-                            .foregroundStyle(item.status == .error ? Theme.danger : Theme.nexAgentAccent)
-                    }
-                }
-            }.font(.caption2).foregroundStyle(Theme.nexAgentMuted)
-            switch item.kind {
-            case .tool: AgentToolRow(item: item)
-            case .thinking: AgentThinkingRow(text: item.text)
-            default:
-                Text(verbatim: item.text).font(.system(size: 13)).lineSpacing(3).textSelection(.enabled)
+        let time = timestamp(item)
+        switch item.kind {
+        case .tool:
+            AgentToolRow(item: item, timeLabel: time)
+        case .thinking:
+            AgentThinkingRow(text: item.text, timeLabel: time)
+        default:
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(time)
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.nexAgentMuted)
+                Text(verbatim: item.text)
+                    .font(.system(size: 13))
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
                     .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentInk)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -3512,21 +3582,24 @@ struct AgentExecutionDetails: View {
 
 private struct AgentThinkingRow: View {
     let text: String
+    let timeLabel: String
     @State private var expanded = false
     var body: some View {
-        let preview = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        let preview = CliTranscript.toolSummary(text)
         VStack(alignment: .leading, spacing: 4) {
             Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "brain").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                    Text(expanded ? "思考过程" : (preview.isEmpty ? "思考过程" : preview))
+                    Text("思考").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
+                    Text(preview.isEmpty ? "思考过程" : preview)
                         .font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                     Spacer(minLength: 4)
+                    Text(timeLabel).font(.caption2).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentMuted.opacity(0.65))
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
-                .padding(.vertical, 2).contentShape(Rectangle())
+                .padding(.vertical, 3).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             if expanded {
@@ -3542,6 +3615,7 @@ private struct AgentThinkingRow: View {
 
 private struct AgentToolRow: View {
     let item: CliItem
+    let timeLabel: String
     @State private var open = false
     @Environment(\.agentOpenFile) private var openFile
 
@@ -3549,41 +3623,112 @@ private struct AgentToolRow: View {
 
     private func toggle() { withAnimation(.easeOut(duration: 0.15)) { open.toggle() } }
 
+    /// A TodoWrite / update_plan call reads as its count, not as raw JSON (ported from `stepChip` in `ExecutionDetails.tsx`).
+    private static func stepChip(_ line: String) -> String {
+        guard line.range(of: #"^\{"(todos|plan)":\["#, options: .regularExpression) != nil else { return line }
+        if let data = line.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rows = (obj["todos"] ?? obj["plan"]) as? [Any] {
+            return "\(rows.count) 项待办"
+        }
+        return "更新待办"
+    }
+
     private var chevron: some View {
         Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
             .foregroundStyle(Theme.nexAgentMuted.opacity(0.65))
             .rotationEffect(.degrees(open ? 90 : 0))
     }
 
+    @ViewBuilder
+    private var leadingMark: some View {
+        if item.status == .running {
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 13, height: 13)
+        } else {
+            Image(systemName: kind.symbol)
+                .font(.system(size: 11))
+                .foregroundStyle(item.status == .error ? Theme.danger : Theme.nexAgentMuted)
+                .frame(width: 13)
+        }
+    }
+
+    @ViewBuilder
+    private func trailingMeta(diffs: CliToolDiffResult?) -> some View {
+        if let diffs {
+            let added = diffs.files.reduce(0) { $0 + $1.added }
+            let removed = diffs.files.reduce(0) { $0 + $1.removed }
+            HStack(spacing: 4) {
+                Text("+\(added)").foregroundStyle(CodeBlockColors.add)
+                if removed > 0 {
+                    Text("−\(removed)").foregroundStyle(CodeBlockColors.del)
+                }
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .monospacedDigit()
+            .fixedSize()
+        }
+        if item.status == .error {
+            Text("失败").font(.caption2).foregroundStyle(Theme.danger).fixedSize()
+        } else if item.status == .running {
+            Text("运行中").font(.caption2).foregroundStyle(Theme.nexAgentAccent).fixedSize()
+        }
+        Text(timeLabel)
+            .font(.caption2)
+            .monospacedDigit()
+            .foregroundStyle(Theme.nexAgentMuted)
+            .fixedSize()
+        chevron
+    }
+
     var body: some View {
         let isMessage = kind == .message
-        let sender = item.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "协作者" : item.input
+        let trimmedInput = item.input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = trimmedInput.isEmpty ? "协作者" : trimmedInput
         let backgroundTitle = isMessage ? nil : CliTranscript.backgroundTaskTitle(item)
-        let lineText: String = {
+        let rawLine: String = {
             if isMessage {
                 let preview = CliTranscript.toolSummary(item.output ?? "")
                 return preview.isEmpty ? sender : "\(sender) · \(preview)"
             }
             if let backgroundTitle { return backgroundTitle }
-            let s = CliTranscript.toolSummary(item.input)
+            let s = CliTranscript.toolSummary(trimmedInput)
             return s.isEmpty ? item.name : s
         }()
+        let chipText = Self.stepChip(rawLine)
+        let actionLabel = kind.stepLabel.isEmpty ? item.name : kind.stepLabel
+        let diffs = kind == .edit ? CliToolEdits.toolDiffs(edits: item.edits, output: item.output) : nil
         // a read or edit names its file: the path opens the file viewer, the rest of the row toggles
         let lineFile = isMessage || backgroundTitle != nil || openFile == nil ? nil : AgentFileTools.file(tool: item.name, input: item.input)
         let inputFiles = isMessage || openFile == nil ? nil : AgentFileTools.files(tool: item.name, input: item.input)
+
         VStack(alignment: .leading, spacing: 4) {
             if let lineFile, let openFile {
                 HStack(spacing: 6) {
-                    Button { openFile.open(lineFile) } label: {
+                    Button(action: toggle) {
                         HStack(spacing: 6) {
-                            Image(systemName: kind.symbol).font(.system(size: 11))
-                                .foregroundStyle(item.status == .error ? Theme.danger : Theme.nexAgentMuted)
-                            Text(lineText).font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(Theme.nexAgentAccent)
-                                .lineLimit(1)
+                            leadingMark
+                            if !actionLabel.isEmpty {
+                                Text(actionLabel)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Theme.nexAgentInk)
+                                    .fixedSize()
+                            }
                         }
                         .padding(.vertical, 3)
                         .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { openFile.open(lineFile) } label: {
+                        Text(chipText)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(Theme.nexAgentAccent)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("打开 \(lineFile.path)")
@@ -3598,10 +3743,11 @@ private struct AgentToolRow: View {
                         }
                     }
                     #endif
+
                     Button(action: toggle) {
-                        HStack(spacing: 0) {
+                        HStack(spacing: 6) {
                             Spacer(minLength: 4)
-                            chevron
+                            trailingMeta(diffs: diffs)
                         }
                         .padding(.vertical, 3)
                         .contentShape(Rectangle())
@@ -3612,13 +3758,20 @@ private struct AgentToolRow: View {
             } else {
                 Button(action: toggle) {
                     HStack(spacing: 6) {
-                        Image(systemName: kind.symbol).font(.system(size: 11))
-                            .foregroundStyle(item.status == .error ? Theme.danger : Theme.nexAgentMuted)
-                        Text(lineText).font(isMessage ? .system(size: 12) : .system(size: 12, design: .monospaced))
+                        leadingMark
+                        if !actionLabel.isEmpty {
+                            Text(actionLabel)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.nexAgentInk)
+                                .fixedSize()
+                        }
+                        Text(chipText)
+                            .font(kind.isMonoChip ? .system(size: 11.5, design: .monospaced) : .system(size: 12))
                             .foregroundStyle(open ? Theme.nexAgentInk : Theme.nexAgentMuted)
                             .lineLimit(1)
+                            .truncationMode(kind == .read || kind == .edit ? .head : .tail)
                         Spacer(minLength: 4)
-                        chevron
+                        trailingMeta(diffs: diffs)
                     }
                     .padding(.vertical, 3)
                     .contentShape(Rectangle())
@@ -3628,8 +3781,11 @@ private struct AgentToolRow: View {
 
             if open {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(isMessage ? "来自 \(sender)" : kind.cardHeader).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.nexAgentMuted)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
+                    Text(isMessage ? "来自 \(sender)" : item.name)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
                     Divider().overlay(Theme.nexAgentBorder)
                     if isMessage {
                         if let output = item.output, !output.isEmpty {
@@ -3640,7 +3796,7 @@ private struct AgentToolRow: View {
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
-                            if !item.input.isEmpty {
+                            if !trimmedInput.isEmpty {
                                 Text(kind == .shell ? "命令" : "输入").font(.caption2).foregroundStyle(Theme.nexAgentMuted)
                                     .padding(.horizontal, 10).padding(.top, 6)
                             }
@@ -3668,12 +3824,24 @@ private struct AgentToolRow: View {
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(8)
-                            } else if !item.input.isEmpty {
-                                ToolCodeBlock(text: kind == .shell ? "$ " + item.input : item.input)
+                                .padding(.horizontal, 10).padding(.bottom, 4)
+                            } else if !trimmedInput.isEmpty {
+                                ToolCodeBlock(text: kind == .shell ? "$ " + trimmedInput : trimmedInput)
                                     .foregroundStyle(Theme.nexAgentInk)
                             }
-                            if let output = item.output, !output.isEmpty {
+                            if let diffs {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(Array(diffs.files.enumerated()), id: \.offset) { index, file in
+                                        DiffBlockView(
+                                            file: file,
+                                            note: diffs.clipped && index == diffs.files.count - 1 ? "内容较长，只显示了前一部分" : nil
+                                        )
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                            }
+                            if let output = item.output, !output.isEmpty, !(diffs != nil && TextDiff.looksLikePatch(output)) {
                                 Text("输出").font(.caption2).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 10)
                                 ToolCodeBlock(text: output)
                                     .foregroundStyle(Theme.nexAgentMuted)
@@ -3783,6 +3951,8 @@ struct AgentRequestCard: View {
     var queueCount = 1
     var isModal = false
     var onMinimize: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
     @State private var selection: CliRequestStore.Selection = [:]
     @State private var other: CliRequestStore.OtherAnswers = [:]
     @State private var step = 0
@@ -3800,6 +3970,8 @@ struct AgentRequestCard: View {
         Group {
             if (request.kind == .secretFill || request.kind == .secretReveal), let card = request.secret {
                 SecretCardPanel(card: card, client: model.currentClient, compact: true)
+            } else if state == .expired, let onRetry {
+                lapsedCard(onRetry: onRetry, onDismiss: onDismiss)
             } else if !open {
                 resolvedPill(state)
             } else if request.kind == .question {
@@ -3897,6 +4069,84 @@ struct AgentRequestCard: View {
         #endif
     }
 
+    private func lapsedCard(onRetry: @escaping () -> Void, onDismiss: (() -> Void)?) -> some View {
+        let isQuestion = request.kind == .question
+        let title: String = {
+            if isQuestion {
+                let joined = request.questions?.map(\.question).filter { !$0.isEmpty }.joined(separator: " / ") ?? ""
+                if !joined.isEmpty { return joined }
+                return request.summary.isEmpty ? "Agent 的提问" : request.summary
+            }
+            return "\(request.tool) · \(AgentToolKind.classify(request.tool).requestVerb)"
+        }()
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock")
+                    .font(.system(size: 12, weight: .medium))
+                Text("已过期 · Agent 没等到你的回复")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Theme.approval)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(Theme.approvalSoft)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .lineLimit(1)
+                if !isQuestion && !request.summary.isEmpty {
+                    Text(request.summary)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                if let onDismiss {
+                    Button("忽略", action: onDismiss)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .buttonStyle(.plain)
+                }
+                Button(action: onRetry) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("让它重试")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
+        }
+        .frame(maxWidth: 560, alignment: .leading)
+        .background(Theme.nexAgentSurface, in: shape)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Theme.nexAgentBorderStrong))
+        .shadow(color: Theme.shadowInk.opacity(0.06), radius: 10, y: 3)
+        .accessibilityLabel(isQuestion ? "已过期的提问" : "\(request.tool) 的权限请求已过期")
+    }
+
     private func resolvedPill(_ state: CliCardState) -> some View {
         let dotColor: Color = switch state {
         case .denied: Theme.danger
@@ -3929,14 +4179,23 @@ struct AgentRequestCard: View {
     }
 
     private var permissionIsland: some View {
+        let diffs = CliToolEdits.permissionDiffs(tool: request.tool, detail: request.detail)
         let showSummaryDetail = request.summary.count > 64
         let bodyContent = VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 4) {
-                Text(request.tool).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
-                Text("· \(AgentToolKind.classify(request.tool).requestVerb)").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                if !isModal { queueBadge }
+            if !isModal {
+                HStack(spacing: 4) {
+                    Text(request.tool).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
+                    Text("· \(AgentToolKind.classify(request.tool).requestVerb)").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                    queueBadge
+                }
             }
-            if !request.summary.isEmpty {
+            if let diffs, !diffs.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(diffs.enumerated()), id: \.offset) { _, file in
+                        DiffBlockView(file: file)
+                    }
+                }
+            } else if !request.summary.isEmpty {
                 HStack(alignment: .center, spacing: 8) {
                     Text(request.summary)
                         .font(.system(size: 12.5, design: .monospaced))
@@ -4418,6 +4677,7 @@ private struct AgentComposer: View {
     let editingRevision: Bool
     let onOpenNotes: () -> Void
     var onOpenInSide: ((String) -> Void)? = nil
+    var onWillSend: (() -> Void)? = nil
     let onKeyChange: (CliSessionKey) -> Void
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
@@ -5509,6 +5769,7 @@ private struct AgentComposer: View {
 
     private func send() async {
         guard canSend else { return }
+        onWillSend?()
         if let instructions = compactInstructions {
             await requestCompact(instructions: instructions)
             return

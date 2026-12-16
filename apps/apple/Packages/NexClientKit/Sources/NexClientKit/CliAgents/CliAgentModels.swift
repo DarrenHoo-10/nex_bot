@@ -275,6 +275,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var input: String
     public var status: CliToolStatus
     public var output: String?
+    public var edits: [CliToolEdit]?
     public var level: CliNoticeLevel
     public var replyPhase: String?
     public var phase: CliTurnPhase
@@ -283,15 +284,15 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var turnInfo: CliTurnInfo?
 
     public init(id: String, ts: Int, kind: CliItemKind, text: String = "", images: [String] = [], queued: Bool = false, name: String = "",
-                input: String = "", status: CliToolStatus = .running, output: String? = nil, level: CliNoticeLevel = .info, phase: CliTurnPhase = .started,
+                input: String = "", status: CliToolStatus = .running, output: String? = nil, edits: [CliToolEdit]? = nil, level: CliNoticeLevel = .info, phase: CliTurnPhase = .started,
                 taskEnd: CliTaskEnd? = nil, seq: Int? = nil, turnId: String? = nil, turnInfo: CliTurnInfo? = nil) {
         self.id = id; self.ts = ts; self.seq = seq; self.kind = kind; self.text = text; self.images = images; self.queued = queued; self.name = name
         self.turnId = turnId; self.turnInfo = turnInfo
         self.queuedByUser = nil
-        self.input = input; self.status = status; self.output = output; self.level = level; self.phase = phase; self.taskEnd = taskEnd
+        self.input = input; self.status = status; self.output = output; self.edits = edits; self.level = level; self.phase = phase; self.taskEnd = taskEnd
     }
 
-    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, images, queued, queuedByUser, name, input, status, output, level, phase, replyPhase, taskEnd, turnId, turnInfo }
+    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, images, queued, queuedByUser, name, input, status, output, edits, level, phase, replyPhase, taskEnd, turnId, turnInfo }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -301,7 +302,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
         turnId = try c.decodeIfPresent(String.self, forKey: .turnId)
         turnInfo = try c.decodeIfPresent(CliTurnInfo.self, forKey: .turnInfo)
         kind = try c.decode(CliItemKind.self, forKey: .kind)
-        text = ""; images = []; queued = false; queuedByUser = nil; name = ""; input = ""; status = .running; output = nil; level = .info; phase = .started; taskEnd = nil
+        text = ""; images = []; queued = false; queuedByUser = nil; name = ""; input = ""; status = .running; output = nil; edits = nil; level = .info; phase = .started; taskEnd = nil
         switch kind {
         case .user:
             text = try c.decode(String.self, forKey: .text)
@@ -323,6 +324,9 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
             input = try c.decode(String.self, forKey: .input)
             status = try c.decode(CliToolStatus.self, forKey: .status)
             output = try c.decodeIfPresent(String.self, forKey: .output)
+            if let rawEdits = try? c.decodeIfPresent(JSONValue.self, forKey: .edits) {
+                edits = CliToolEdits.parseToolEdits(rawEdits)
+            }
         case .notice:
             level = try c.decode(CliNoticeLevel.self, forKey: .level)
             text = try c.decode(String.self, forKey: .text)

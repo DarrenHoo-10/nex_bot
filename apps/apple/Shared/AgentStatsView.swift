@@ -713,6 +713,7 @@ private struct StatsDashboard: View {
     private func overviewContent(_ p: NexAgentPalette, data: CliStatsOverviewResponse) -> some View {
         if let summary = data.summary {
             metrics(p, summary: summary, primary: true)
+            AgentInsightCardsView(data: data, today: shanghaiToday, palette: p, compact: compactLayout)
             sectionCard(p, title: "用量趋势", trailing: {
                 Picker("用量趋势", selection: $showStructure) {
                     Text("总用量").tag(false)

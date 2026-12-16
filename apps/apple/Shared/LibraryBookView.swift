@@ -220,16 +220,6 @@ private struct LibraryReader: View {
                 }.frame(minWidth: 35, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain).help("文档来源").accessibilityLabel("文档来源").disabled(book.sourceIds.isEmpty)
-            Menu {
-                Picker("字号", selection: $font) {
-                    Text("小 · 15").tag(15)
-                    Text("中 · 16").tag(16)
-                    Text("大 · 18").tag(18)
-                }
-                Toggle("宽版", isOn: $wide)
-                LibraryAppearancePicker()
-            } label: { Text("Aa").font(.system(size: 17, weight: .medium)).frame(width: 35, height: 44) }
-            .libraryMenuStyle().accessibilityLabel("阅读设置").help("阅读设置")
             if !compact { Divider().frame(height: 18) }
             control("专注阅读", "arrow.up.left.and.arrow.down.right") { setFocus(true) }
         }

@@ -19,13 +19,27 @@ struct ConversationSearchRows: View {
                 Button { open(match) } label: { row(match) }
                     .buttonStyle(.plain)
                     .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)).plainRow()
-                    .accessibilityLabel("\(match.botName)：\(match.snippet)")
+                    .accessibilityLabel("\(match.botName)：\(SearchExcerpt.plain(match.snippet, query: search.query))")
             }
             if search.isLoading {
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text("正在搜索…").font(.footnote).foregroundStyle(Theme.muted) }
                     .frame(maxWidth: .infinity).padding(.vertical, 20).plainRow()
             } else if search.isEmpty {
-                Text("没有找到会话记录").font(.footnote).foregroundStyle(Theme.muted).frame(maxWidth: .infinity).padding(.vertical, 28).plainRow()
+                VStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 34, height: 34)
+                        .background(Theme.secondary, in: Circle())
+                        .accessibilityHidden(true)
+                    Text("没有找到会话记录")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.foreground)
+                    Text("换个关键词试试")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 28).plainRow()
             }
             if let error = search.error {
                 VStack(spacing: 8) {
@@ -54,10 +68,28 @@ struct ConversationSearchRows: View {
                 Spacer(minLength: 4)
                 if let at = match.createdAt { Text(TimeFormat.formatTime(at)).font(.caption2).foregroundStyle(Theme.muted) }
             }
-            Text(match.snippet).font(.footnote).foregroundStyle(Theme.muted).lineLimit(3).multilineTextAlignment(.leading)
+            Text(highlightedSnippet(match.snippet, query: search.query))
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .contentShape(Rectangle())
+    }
+
+    private func highlightedSnippet(_ snippet: String, query: String) -> AttributedString {
+        var result = AttributedString()
+        for segment in SearchExcerpt.segments(snippet: snippet, query: query) {
+            var part = AttributedString(segment.text)
+            if segment.isHit {
+                part.font = .footnote.weight(.semibold)
+                part.foregroundColor = Theme.foreground
+                part.backgroundColor = Theme.brandSoft
+            }
+            result.append(part)
+        }
+        return result
     }
 }

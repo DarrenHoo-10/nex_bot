@@ -97,9 +97,9 @@ struct SettingsModelView: View {
             Button { self.selected = nil } label: { Label("供应商", systemImage: "chevron.left").font(.subheadline) }
                 .buttonStyle(.plain).foregroundStyle(Theme.muted)
             if selected == "new" {
-                ProviderFormIOS(workspace: workspace, connection: nil, onDone: { self.selected = $0 }).padding(14).cardStyle()
+                ProviderFormIOS(workspace: workspace, connection: nil, onDone: { self.selected = $0 }).padding(14).cardStyle().id("form-new")
             } else if let connection = connections.first(where: { $0.id == selected }) {
-                ProviderFormIOS(workspace: workspace, connection: connection, onDone: { _ in }).padding(14).cardStyle().id("\(connection.id)-\(connection.version)")
+                ProviderFormIOS(workspace: workspace, connection: connection, onDone: { _ in }).padding(14).cardStyle().id("form-\(connection.id)")
                 if connection.configured { ProviderModelsIOS(workspace: workspace, connection: connection).padding(14).cardStyle().id("models-\(connection.id)") }
             } else {
                 Text("这个供应商已删除").foregroundStyle(Theme.muted)
@@ -133,22 +133,52 @@ struct SettingsModelView: View {
     }
 }
 
+private struct ProviderFieldNoteIOS: Equatable {
+    let text: String
+    let isError: Bool
+}
+
 /// Name, API format, base URL and key; for a saved provider also 启用, 设为默认 and 删除.
+/// A provider with a saved key folds its connection to a summary until 修改;
+/// pasted keys/addresses move to the right field, and errors show under the field.
 private struct ProviderFormIOS: View {
     let workspace: WorkspaceStore
     let connection: ModelConnection?
     let onDone: (String) -> Void
-    @State private var name = ""
-    @State private var provider = "openai"
-    @State private var endpoint = ""
+
+    @State private var name: String
+    @State private var provider: String
+    @State private var endpoint: String
     @State private var apiKey = ""
     @State private var showKey = false
     @State private var saving = false
     @State private var saved = false
     @State private var error: String?
     @State private var confirmRemove = false
+    @State private var editing: Bool
+    @State private var notes: [ProviderCredentialField: ProviderFieldNoteIOS] = [:]
+    @State private var programmatic: [ProviderCredentialField: String] = [:]
+    @FocusState private var focusedField: ProviderCredentialField?
 
-    private var valid: Bool { !name.trimmingCharacters(in: .whitespaces).isEmpty && !endpoint.trimmingCharacters(in: .whitespaces).isEmpty && (connection?.configured == true || !apiKey.isEmpty) }
+    init(workspace: WorkspaceStore, connection: ModelConnection?, onDone: @escaping (String) -> Void) {
+        self.workspace = workspace
+        self.connection = connection
+        self.onDone = onDone
+        _name = State(initialValue: connection?.name ?? "")
+        _provider = State(initialValue: connection?.provider ?? "openai")
+        _endpoint = State(initialValue: connection?.endpoint ?? "")
+        _editing = State(initialValue: connection?.configured != true)
+    }
+
+    private var folded: Bool { connection?.configured == true && !editing }
+
+    private var changed: Bool {
+        guard let connection else { return true }
+        return name != connection.name
+            || provider != connection.provider
+            || Self.trimTrailingSlashes(endpoint) != connection.endpoint
+            || !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -171,62 +201,348 @@ private struct ProviderFormIOS: View {
                     run { try await workspace.updateConnection(connection, defaultModel: model) }
                 })
                 Divider()
+                connectionSummary(connection)
             }
-            FormField(title: "名称") { TextField("例如：公司 API", text: edited($name)).autocorrectionDisabled() }
-            FormField(title: "Base URL") {
-                TextField("https://api.example.com/v1", text: edited($endpoint)).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("API 格式").font(.footnote.weight(.semibold))
-                Picker("API 格式", selection: edited($provider)) {
-                    Text("OpenAI 兼容").tag("openai")
-                    Text("Anthropic").tag("anthropic")
-                }
-                .pickerStyle(.segmented)
-            }
-            FormField(title: "API Key") {
-                HStack(spacing: 8) {
-                    Group {
-                        let placeholder = connection?.configured == true ? "留空保留已保存的 Key" : "输入 API Key"
-                        if showKey { TextField(placeholder, text: edited($apiKey)) } else { SecureField(placeholder, text: edited($apiKey)) }
+            if !folded {
+                VStack(alignment: .leading, spacing: 16) {
+                    credentialField(title: "名称", field: .name) {
+                        TextField("例如：公司 API", text: $name)
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: .name)
                     }
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.oneTimeCode)
-                    Button { showKey.toggle() } label: { Image(systemName: showKey ? "eye.slash" : "eye").foregroundStyle(Theme.muted) }
-                        .buttonStyle(.plain).accessibilityLabel(showKey ? "隐藏 API Key" : "显示 API Key")
+                    credentialField(title: "Base URL", field: .endpoint) {
+                        TextField("https://api.example.com/v1", text: $endpoint)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: .endpoint)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("API 格式").font(.footnote.weight(.semibold))
+                        Picker("API 格式", selection: Binding(
+                            get: { provider },
+                            set: { provider = $0; saved = false }
+                        )) {
+                            Text("OpenAI 兼容").tag("openai")
+                            Text("Anthropic").tag("anthropic")
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    credentialField(title: "API Key", field: .apiKey) {
+                        HStack(spacing: 8) {
+                            Group {
+                                let placeholder = connection?.configured == true ? "留空保留已保存的 Key" : "输入 API Key"
+                                if showKey { TextField(placeholder, text: $apiKey) } else { SecureField(placeholder, text: $apiKey) }
+                            }
+                            .font(.body.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .textContentType(.oneTimeCode)
+                            .focused($focusedField, equals: .apiKey)
+                            Button { showKey.toggle() } label: { Image(systemName: showKey ? "eye.slash" : "eye").foregroundStyle(Theme.muted) }
+                                .buttonStyle(.plain).accessibilityLabel(showKey ? "隐藏 API Key" : "显示 API Key")
+                        }
+                    }
+                    if let error { InlineBanner(text: error) }
+                    HStack(spacing: 10) {
+                        PrimaryButton(title: saving ? "保存中…" : connection == nil ? "添加" : "保存", busy: saving, brand: true) { save() }
+                            .disabled(!changed || saving)
+                        if connection?.configured == true {
+                            Button("取消", action: cancel)
+                                .buttonStyle(PillButtonStyle())
+                                .disabled(saving)
+                        } else if saved {
+                            savedIndicator
+                        }
+                    }
                 }
-            }
-            if let error { InlineBanner(text: error) }
-            HStack(spacing: 12) {
-                PrimaryButton(title: saving ? "保存中…" : connection == nil ? "添加" : "保存", busy: saving, brand: true) { save() }.disabled(!valid || saving)
-                if saved { Label("已保存", systemImage: "checkmark").font(.subheadline.weight(.medium)).foregroundStyle(Theme.success).fixedSize() }
+                .disabled(saving)
+                .transition(.opacity)
+            } else if let error {
+                InlineBanner(text: error)
             }
         }
-        .onAppear { name = connection?.name ?? ""; provider = connection?.provider ?? "openai"; endpoint = connection?.endpoint ?? "" }
+        .onChange(of: connection?.version) { _, _ in
+            guard let connection, !editing else { return }
+            syncFromConnection(connection)
+        }
+        .onChange(of: name) { _, newValue in
+            if consumeProgrammatic(.name, value: newValue) { return }
+            markEdited(.name)
+        }
+        .onChange(of: endpoint) { oldValue, newValue in
+            if consumeProgrammatic(.endpoint, value: newValue) { return }
+            handleEndpointChange(old: oldValue, new: newValue)
+        }
+        .onChange(of: apiKey) { oldValue, newValue in
+            if consumeProgrammatic(.apiKey, value: newValue) { return }
+            handleAPIKeyChange(old: oldValue, new: newValue)
+        }
+        .onChange(of: focusedField) { oldFocus, newFocus in
+            if oldFocus == .endpoint && newFocus != .endpoint {
+                let note = applyTidyEndpoint(endpoint)
+                if let note {
+                    notes[.endpoint] = ProviderFieldNoteIOS(text: note, isError: false)
+                }
+            }
+        }
         .confirmationDialog("删除供应商「\(connection?.name ?? "")」？", isPresented: $confirmRemove, titleVisibility: .visible) {
             Button("删除", role: .destructive) { if let connection { run { try await workspace.removeConnection(connection) } } }
         } message: { Text("它的 API Key 会被清除，正在用它的助手会改用默认供应商。") }
     }
 
-    private func edited(_ binding: Binding<String>) -> Binding<String> { Binding(get: { binding.wrappedValue }, set: { binding.wrappedValue = $0; saved = false }) }
+    private func connectionSummary(_ connection: ModelConnection) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("连接").font(.subheadline.weight(.semibold))
+                Spacer()
+                if saved { savedIndicator }
+                if folded {
+                    Button("修改") {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            editing = true
+                            saved = false
+                        }
+                        focusedField = .name
+                    }
+                    .buttonStyle(PillButtonStyle())
+                }
+            }
+            if folded {
+                VStack(alignment: .leading, spacing: 8) {
+                    summaryRow("名称", value: connection.name)
+                    summaryRow("Base URL", value: connection.endpoint)
+                    summaryRow("API 格式", value: CredentialShapes.formatDisplayName(connection.provider))
+                    summaryRow("API Key", value: "••••••••", mono: true)
+                }
+                .padding(.top, 2)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private func summaryRow(_ title: String, value: String, mono: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title)
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
+                .frame(width: 72, alignment: .leading)
+            Text(value)
+                .font(mono ? .footnote.monospaced() : .footnote)
+                .tracking(mono ? 1.2 : 0)
+                .foregroundStyle(Theme.foreground)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var savedIndicator: some View {
+        Label("已保存", systemImage: "checkmark")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(Theme.success)
+            .fixedSize()
+    }
+
+    private func credentialField<Content: View>(
+        title: String,
+        field: ProviderCredentialField,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let note = notes[field]
+        let isError = note?.isError == true
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.footnote.weight(.semibold))
+            content()
+                .padding(.horizontal, 12).padding(.vertical, 11)
+                .background(Theme.secondary, in: shape)
+                .overlay(shape.strokeBorder(isError ? Theme.danger.opacity(0.75) : .clear, lineWidth: 1.2))
+            if let note {
+                Text(note.text)
+                    .font(.caption)
+                    .foregroundStyle(note.isError ? Theme.danger : Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func setFieldProgrammatically(_ field: ProviderCredentialField, to value: String) {
+        switch field {
+        case .name:
+            guard name != value else { return }
+            programmatic[.name] = value
+            name = value
+        case .endpoint:
+            guard endpoint != value else { return }
+            programmatic[.endpoint] = value
+            endpoint = value
+        case .apiKey:
+            guard apiKey != value else { return }
+            programmatic[.apiKey] = value
+            apiKey = value
+        }
+    }
+
+    private func consumeProgrammatic(_ field: ProviderCredentialField, value: String) -> Bool {
+        if programmatic[field] == value {
+            programmatic.removeValue(forKey: field)
+            return true
+        }
+        programmatic.removeValue(forKey: field)
+        return false
+    }
+
+    private func syncFromConnection(_ connection: ModelConnection) {
+        setFieldProgrammatically(.name, to: connection.name)
+        provider = connection.provider
+        setFieldProgrammatically(.endpoint, to: connection.endpoint)
+    }
+
+    private func markEdited(_ field: ProviderCredentialField) {
+        saved = false
+        if notes[field] != nil {
+            notes.removeValue(forKey: field)
+        }
+    }
+
+    @discardableResult
+    private func applyTidyEndpoint(_ raw: String) -> String? {
+        let tidy = CredentialShapes.tidyEndpoint(raw, provider: provider)
+        if tidy.endpoint != endpoint {
+            setFieldProgrammatically(.endpoint, to: tidy.endpoint)
+            saved = false
+        }
+        if tidy.provider != provider {
+            provider = tidy.provider
+            saved = false
+        }
+        return tidy.note
+    }
+
+    private func handleEndpointChange(old: String, new: String) {
+        if CredentialShapes.isPasteLikeChange(old: old, new: new) {
+            let kind = CredentialShapes.providerKind(new)
+            if kind == .apiKey {
+                setFieldProgrammatically(.endpoint, to: old)
+                setFieldProgrammatically(.apiKey, to: new.trimmingCharacters(in: .whitespacesAndNewlines))
+                saved = false
+                notes.removeValue(forKey: .endpoint)
+                notes[.apiKey] = ProviderFieldNoteIOS(text: "这是 API Key，已移到这里", isError: false)
+                focusedField = .apiKey
+                return
+            }
+            if kind == .endpoint {
+                let tidied = applyTidyEndpoint(new)
+                saved = false
+                if let tidied {
+                    notes[.endpoint] = ProviderFieldNoteIOS(text: tidied, isError: false)
+                } else {
+                    notes.removeValue(forKey: .endpoint)
+                }
+                return
+            }
+        }
+        markEdited(.endpoint)
+    }
+
+    private func handleAPIKeyChange(old: String, new: String) {
+        if CredentialShapes.isPasteLikeChange(old: old, new: new),
+           CredentialShapes.providerKind(new) == .endpoint {
+            setFieldProgrammatically(.apiKey, to: old)
+            let tidied = applyTidyEndpoint(new)
+            saved = false
+            let message = ["这是地址，已移到这里", tidied].compactMap { $0 }.joined(separator: "；")
+            notes.removeValue(forKey: .apiKey)
+            notes[.endpoint] = ProviderFieldNoteIOS(text: message, isError: false)
+            focusedField = .endpoint
+            return
+        }
+        markEdited(.apiKey)
+    }
+
+    private func cancel() {
+        guard let connection else { return }
+        syncFromConnection(connection)
+        setFieldProgrammatically(.apiKey, to: "")
+        showKey = false
+        notes = [:]
+        error = nil
+        withAnimation(.easeOut(duration: 0.2)) {
+            editing = false
+        }
+    }
 
     private func run(_ body: @escaping () async throws -> Void) {
-        saving = true; error = nil
-        Task { defer { saving = false }; do { try await body() } catch { self.error = (error as? CoreError)?.message ?? error.localizedDescription } }
+        saving = true; error = nil; saved = false
+        Task { defer { saving = false }; do { try await body() } catch { self.error = coreMessage(error) } }
     }
 
     private func save() {
-        guard valid, !saving else { return }
-        let key = apiKey
-        saving = true; error = nil
+        guard !saving else { return }
+        let tidy = CredentialShapes.tidyEndpoint(endpoint, provider: provider)
+        var found: [ProviderCredentialField: ProviderFieldNoteIOS] = [:]
+        let pairs: [(ProviderCredentialField, String)] = [
+            (.name, name),
+            (.endpoint, tidy.endpoint),
+            (.apiKey, apiKey)
+        ]
+        for (field, value) in pairs {
+            if let problem = CredentialShapes.providerProblem(field, value, keySaved: connection?.configured == true) {
+                found[field] = ProviderFieldNoteIOS(text: problem, isError: true)
+            }
+        }
+        let firstError = [ProviderCredentialField.name, .endpoint, .apiKey].first { found[$0] != nil }
+        if let firstError {
+            notes = found
+            focusedField = firstError
+            return
+        }
+        notes = tidy.note.map { [.endpoint: ProviderFieldNoteIOS(text: $0, isError: false)] } ?? [:]
+        if tidy.endpoint != endpoint { setFieldProgrammatically(.endpoint, to: tidy.endpoint) }
+        if tidy.provider != provider { provider = tidy.provider }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyToSend = apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : apiKey
+        saving = true; error = nil; saved = false
         Task {
             defer { saving = false }
             do {
-                let id = try await workspace.saveConnection(id: connection?.id, version: connection?.version, name: name.trimmingCharacters(in: .whitespaces), provider: provider,
-                                                            endpoint: endpoint.trimmingCharacters(in: .whitespaces), apiKey: key, enabled: connection?.enabled)
-                apiKey = ""; showKey = false; saved = true
+                let id = try await workspace.saveConnection(
+                    id: connection?.id,
+                    version: connection?.version,
+                    name: trimmedName,
+                    provider: tidy.provider,
+                    endpoint: tidy.endpoint,
+                    apiKey: keyToSend,
+                    enabled: connection?.enabled
+                )
+                setFieldProgrammatically(.name, to: trimmedName)
+                setFieldProgrammatically(.apiKey, to: "")
+                showKey = false
+                notes = [:]
+                saved = true
+                withAnimation(.easeOut(duration: 0.2)) {
+                    editing = false
+                }
                 if connection == nil { onDone(id) }
-            } catch { self.error = (error as? CoreError)?.message ?? error.localizedDescription }
+            } catch {
+                let text = coreMessage(error)
+                if let field = CredentialShapes.providerErrorField(text) {
+                    notes = [field: ProviderFieldNoteIOS(text: text, isError: true)]
+                    focusedField = field
+                } else {
+                    self.error = text
+                }
+                saved = false
+            }
         }
+    }
+
+    private static func trimTrailingSlashes(_ value: String) -> String {
+        var result = value
+        while result.hasSuffix("/") { result.removeLast() }
+        return result
     }
 }
 
