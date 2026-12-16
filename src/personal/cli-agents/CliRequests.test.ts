@@ -359,6 +359,51 @@ describe("request cards in the workspace", () => {
     expect(container.querySelector(".cli-request.is-resolved")?.getAttribute("data-state")).toBe("answered");
   });
 
+  it("opens pending questions in a modal, puts '详情' outside long options, and preserves state across minimize/expand", async () => {
+    const longOption = "全端统一：手机端在页面最底部显示三 Tab；桌面端把三 Tab 放在左侧栏并支持收起与展开";
+    await open();
+    await push({
+      type: "requests",
+      key: KEY,
+      requests: [
+        questionRequest({
+          id: "q-modal",
+          questions: [
+            {
+              question: "桌面端布局希望怎么处理？",
+              options: [{ label: longOption }, { label: "保持不变" }],
+            },
+          ],
+        }),
+      ],
+    });
+    expect(container.querySelector(".na-request-modal-overlay")).not.toBeNull();
+    const detailBtn = container.querySelector<HTMLButtonElement>(".na-island-detail-btn");
+    expect(detailBtn).not.toBeNull();
+    // Detail button sits outside the selectable option label.
+    expect(detailBtn!.closest(".na-island-opt")).toBeNull();
+
+    await click(detailBtn);
+    const detailOverlay = container.querySelector(".na-request-detail-overlay")!;
+    expect(detailOverlay).not.toBeNull();
+    expect(detailOverlay.textContent).toContain(longOption);
+    // Single close button in detail header.
+    expect(detailOverlay.querySelectorAll('button[aria-label^="关闭"]')).toHaveLength(1);
+
+    await click(button("选择此项"));
+    expect(container.querySelector(".na-request-detail-overlay")).toBeNull();
+    expect(container.querySelector<HTMLInputElement>(".cli-request input")!.checked).toBe(true);
+
+    // Minimize modal to pill, then expand again: chosen option stays selected.
+    await click(button("收起"));
+    expect(container.querySelector(".na-request-modal-overlay")).toBeNull();
+    const pill = container.querySelector<HTMLButtonElement>(".na-request-minimized-pill")!;
+    expect(pill).not.toBeNull();
+    await click(pill);
+    expect(container.querySelector(".na-request-modal-overlay")).not.toBeNull();
+    expect(container.querySelector<HTMLInputElement>(".cli-request input")!.checked).toBe(true);
+  });
+
   it("expires a card whose time ran out", async () => {
     await open();
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });

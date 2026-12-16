@@ -33,3 +33,15 @@ CREATE TABLE user_preferences (
 ) STRICT;
 ${["INSERT", "UPDATE"].map((op) => `CREATE TRIGGER sync_user_preferences_${op} AFTER ${op} ON user_preferences BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`).join("\n")}
 `;
+
+export const todoAttachmentsSchema = `
+CREATE TABLE todo_attachments (
+ todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+ attachment_id TEXT NOT NULL,
+ sort_order INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL,
+ PRIMARY KEY (todo_id, attachment_id)
+) STRICT;
+CREATE INDEX todo_attachments_attachment ON todo_attachments(attachment_id);
+${["INSERT", "UPDATE", "DELETE"].map((op) => `CREATE TRIGGER sync_todo_attachments_${op} AFTER ${op} ON todo_attachments BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`).join("\n")}
+`;

@@ -3,6 +3,7 @@ import {cliImageId, cliImageReference, isVideoFileName} from "../../../shared/cl
 import {parseMessageMedia} from "../message-media";
 import {uploadAttachment} from "./api";
 import {localCacheScope, queueLocalCache} from "../local-content-cache";
+import type {PastedTextCard} from "../paste-cards";
 
 export interface PickedFile {id:string; file:File}
 export interface RestoredAttachment {
@@ -12,7 +13,7 @@ export interface RestoredAttachment {
   reference: string;
   previewUrl?: string;
 }
-export interface ComposerExtras {files:PickedFile[];restored:RestoredAttachment[];goal:string|null;skill?:string}
+export interface ComposerExtras {files:PickedFile[];restored:RestoredAttachment[];pastes:PastedTextCard[];goal:string|null;skill?:string}
 const extras=new Map<string,ComposerExtras>();
 const deliveredFiles=new WeakMap<File,{key:string;reference:string}>();
 const localImageURLs = new WeakMap<File, Promise<string>>();
@@ -48,11 +49,11 @@ export function getExtras(key:string):ComposerExtras {
   if(saved)return saved;
   let goal=null;
   try{goal=sessionStorage.getItem(goalKey(key))}catch{/* optional storage */}
-  return {files:[],restored:[],goal};
+  return {files:[],restored:[],pastes:[],goal};
 }
-export function saveExtras(key:string,value:{files:PickedFile[];restored?:RestoredAttachment[];goal:string|null;skill?:string}){
-  const normalized: ComposerExtras = { ...value, restored: value.restored ?? [] };
-  if(!normalized.files.length && !normalized.restored.length && !normalized.skill && normalized.goal===null)extras.delete(key);else extras.set(key,normalized);
+export function saveExtras(key:string,value:{files:PickedFile[];restored?:RestoredAttachment[];pastes?:PastedTextCard[];goal:string|null;skill?:string}){
+  const normalized: ComposerExtras = { ...value, restored: value.restored ?? [], pastes: value.pastes ?? [] };
+  if(!normalized.files.length && !normalized.restored.length && !normalized.pastes.length && !normalized.skill && normalized.goal===null)extras.delete(key);else extras.set(key,normalized);
   try{if(normalized.goal===null)sessionStorage.removeItem(goalKey(key));else sessionStorage.setItem(goalKey(key),normalized.goal)}catch{/* memory still works */}
 }
 /** The model and effort chosen for a session, kept in this browser. */

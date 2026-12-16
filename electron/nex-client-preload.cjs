@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld("nex", {
   checkUpdate: () => ipcRenderer.invoke("client:update-check"),
   installUpdate: () => ipcRenderer.invoke("client:update-install"),
   copySensitive: (text) => ipcRenderer.invoke("client:copy-sensitive", text),
+  showLinkContextMenu: (target) => ipcRenderer.invoke("client:link-context-menu", target),
   setContentProtection: (on) => ipcRenderer.invoke("client:content-protection", on),
   onUpdateState: (callback) => {
     if (typeof callback !== "function") return () => {};

@@ -260,7 +260,7 @@ export async function createPersonalApp(options: AppOptions) {
     otherChannelGroup: taskId => wecom.isGroupTask(taskId),
     profileAssets: options.uiDir ? { uiDir: options.uiDir, publicOrigin: options.publicOrigin } : options.feishu?.profileAssets,
     ownershipAllowed: options.feishu?.ownershipAllowed ?? ((appId: string) => finance.mayUseChannel(appId)),
-  });
+  }, files);
   feishu.vault = vault;
   runtime.externalChannel = taskId => wecom.isExternalTask(taskId) ? "wecom" : feishu.isExternalTask(taskId) ? "feishu" : undefined;
   agents.onProfileChanged = botId => feishu.queueProfile(botId);

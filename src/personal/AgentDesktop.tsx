@@ -12,6 +12,8 @@ import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
 import { ChatChart } from "./components/ChatChart";
 import { ChatFileReader } from "./components/ChatFileReader";
+import { PastedTextCards, PastedTextPreviewPane } from "./components/PastedTextCards";
+import { combineTextAndPasteCards, createPastedTextCard, insertPasteCardIntoText, isLongTextPaste, type PastedTextCard } from "./paste-cards";
 import { isChatFilePath } from "../../shared/chat-file-formats";
 import { parseFileRef, type FileRef } from "../../shared/cli-files";
 import { fileAwareUrlTransform, remarkFileRefs, remarkWindowsPaths } from "./markdown-file-refs";
@@ -41,7 +43,8 @@ import { PixelCompanions } from "./components/PixelCompanions";
 import { readCompanionsEnabled } from "./cli-agents/composer-telemetry";
 import { TodoWorkspace } from "./todo/TodoWorkspace";
 import { MemoryLibrary } from "./MemoryLibrary";
-import { WorkspaceAccount } from "./components/WorkspaceAccount";
+import { MePage } from "./components/MePage";
+import { WorkspaceTabs, type WorkspaceTab } from "./components/WorkspaceTabs";
 import { ContactSidebar, type AgentSidebarSlot } from "./components/ContactSidebar";
 import type { ConversationMatch } from "./components/ConversationSearch";
 import { MoreContent } from "./components/MoreContent";
@@ -115,7 +118,13 @@ function FileRefButton({ fileRef, code = false, children }: { fileRef: FileRef; 
   const openFile = useContext(FileOpenContext)!;
   const label = fileRef.line ? `${fileRef.path}:${fileRef.line}` : fileRef.path;
   return <button type="button" className={code ? "file-ref is-code" : "file-ref"} title={desktop?.openPath ? `打开 ${label}（Ctrl+点击用默认应用打开）` : `打开 ${label}`}
-    onClick={(event) => { event.preventDefault(); openFile(fileRef, event.ctrlKey || event.metaKey); }}>
+    onClick={(event) => { event.preventDefault(); openFile(fileRef, event.ctrlKey || event.metaKey); }}
+    onContextMenu={(event) => {
+      if (!desktop?.showLinkContextMenu || window.getSelection()?.toString()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void desktop.showLinkContextMenu(label);
+    }}>
     <InsideFileLink.Provider value={true}>{children}</InsideFileLink.Provider>
   </button>;
 }
@@ -312,12 +321,12 @@ export function AgentDesktop() {
   });
   const [settingsDetailOpen, setSettingsDetailOpen] = useState(() => page === "settings");
   const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
-  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library">("agent");
+  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library" | "me">("agent");
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const openSettings = (category?: SettingsCategory) => {
     const enteringFromOutside = page !== "settings";
     if (enteringFromOutside) {
-      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "todo" || page === "library" ? page : "agent");
+      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "me" ? "me" : page === "todo" || page === "library" ? page : "agent");
     }
     if (category) {
       setSettingsCategory(category);
@@ -373,10 +382,12 @@ export function AgentDesktop() {
   const topic = topics.find(item => item.conversationId === conversation);
   const [pinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("nexbot.pinnedAgents") || "[]") as string[]; } catch { return []; } });
   const [dark, setDark] = useState(() => localStorage.getItem("nexbot.dark") === "1");
-  const [sidebarOpen, setSidebarOpen] = useState(desktop?.platform === "android" && window.innerWidth <= 720);
+  const [sidebarOpen, setSidebarOpen] = useState(() => page === "agent" && !window.matchMedia("(min-width: 721px)").matches);
   const [rail, setRail] = useState(() => localStorage.getItem("nexbot.rail") !== "0"), [wide, setWide] = useState(() => window.matchMedia("(min-width: 721px)").matches);
+  const [navRailOpen, setNavRailOpen] = useState(() => localStorage.getItem("nexbot.navRail") !== "0");
   useEffect(() => { const query = window.matchMedia("(min-width: 721px)"), change = () => setWide(query.matches); query.addEventListener("change", change); return () => query.removeEventListener("change", change); }, []);
   const toggleRail = () => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; });
+  const toggleNavRail = () => setNavRailOpen((open) => { localStorage.setItem("nexbot.navRail", open ? "0" : "1"); return !open; });
   type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
@@ -455,11 +466,46 @@ export function AgentDesktop() {
     if (fileInput.current) fileInput.current.value = "";
   };
   uploadRef.current = upload;
+  const pasteDrafts = useRef(new Map<string, PastedTextCard[]>());
+  const [pasteCards, setPasteCards] = useState<PastedTextCard[]>([]);
+  const [pastePreview, setPastePreview] = useState<PastedTextCard | null>(null);
+  const setPastes = (target: string, next: PastedTextCard[]) => {
+    if (next.length) pasteDrafts.current.set(target, next);
+    else pasteDrafts.current.delete(target);
+    if (destination.current === target) setPasteCards(next);
+  };
   const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const files = mediaFilesFromClipboard(event.clipboardData);
-    if (!files.length) return;
+    if (files.length) {
+      event.preventDefault();
+      void upload(files);
+      return;
+    }
+    const pastedText = event.clipboardData?.getData("text/plain") ?? "";
+    if (!isLongTextPaste(pastedText)) return;
     event.preventDefault();
-    void upload(files);
+    const current = pasteDrafts.current.get(draftKey) ?? [];
+    setPastes(draftKey, [...current, createPastedTextCard(pastedText)]);
+  };
+  const expandPasteCard = (card: PastedTextCard) => {
+    const el = composerRef.current;
+    const currentText = drafts.current.get(draftKey) ?? draft;
+    const nextText = insertPasteCardIntoText(
+      currentText,
+      card.content,
+      document.activeElement === el ? el?.selectionStart : null,
+      document.activeElement === el ? el?.selectionEnd : null,
+    );
+    changeDraft(nextText);
+    const remaining = (pasteDrafts.current.get(draftKey) ?? []).filter((entry) => entry.id !== card.id);
+    setPastes(draftKey, remaining);
+    if (pastePreview?.id === card.id) setPastePreview(null);
+    composerRef.current?.focus();
+  };
+  const removePasteCard = (card: PastedTextCard) => {
+    const remaining = (pasteDrafts.current.get(draftKey) ?? []).filter((entry) => entry.id !== card.id);
+    setPastes(draftKey, remaining);
+    if (pastePreview?.id === card.id) setPastePreview(null);
   };
   const retryUpload = (item: PendingUpload) => {
     const controller = new AbortController();
@@ -621,6 +667,7 @@ export function AgentDesktop() {
       if (page === "todo" && todoBackRef.current?.()) return;
       if (page === "settings" && !wide && settingsDetailOpen && !settingsDirectOpen) { setSettingsDetailOpen(false); return; }
       if (page === "settings") { closeSettings(); return; }
+      if (page === "me") { void desktop?.minimize?.(); return; }
       if (page !== "agent") {
         if (!wide && sidebarOpen) {
           if (desktop?.platform === "android") {
@@ -1149,6 +1196,8 @@ export function AgentDesktop() {
       setMessages(cached?.messages ?? []);
       setStreaming([]); liveOffsets.current.clear();
       setDraft(drafts.current.get(draftKey) ?? "");
+      setPasteCards(pasteDrafts.current.get(draftKey) ?? []);
+      setPastePreview(null);
       setAttachments(attachmentDrafts.current.get(draftKey) ?? []);
       setPending(pendingDrafts.current.get(draftKey) ?? []);
       setDraftPreview(undefined);
@@ -1244,10 +1293,18 @@ export function AgentDesktop() {
     stickToBottom.current = !(targetTopic && Number(targetTopic.unread_count ?? 0) > 0);
   }, [conversation, stickToBottom]);
   const send = (event: FormEvent) => {
-    event.preventDefault(); const raw = draft.trim(), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
+    event.preventDefault(); const raw = combineTextAndPasteCards(draft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
-    if (replyJob) { sendJobReply(raw, target, replyJob); if (keepFocus) composerRef.current?.focus({ preventScroll: true }); return; }
+    if (replyJob) {
+      const savedPastes = pasteCards;
+      setPastes(draftKey, []);
+      setPastePreview(null);
+      sendJobReply(raw, target, replyJob);
+      if (savedPastes.length && !raw) setPastes(draftKey, savedPastes);
+      if (keepFocus) composerRef.current?.focus({ preventScroll: true });
+      return;
+    }
     const replyConversation = conversation ?? (focusedMessage ? topics.find(t => t.conversationId === rawMessages.find(m => m.id === focusedMessage)?.conversation_id)?.conversationId : undefined);
     const prefix = quote ? `> ${quote.author}：${quote.text.replace(/\s+/g, " ").slice(0, 140)}\n\n` : "";
     const content = prefix + raw, attachmentIds = attachments.map((file) => file.id), requestKey = JSON.stringify([draftKey, replyConversation, editInput, content, attachmentIds]);
@@ -1259,9 +1316,10 @@ export function AgentDesktop() {
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
     setShowScrollPill(false);
-    const savedDraft = draft, savedQuote = quote;
+    const savedDraft = draft, savedQuote = quote, savedPastes = pasteCards;
     drafts.current.delete(draftKey);
-    if (destination.current === draftKey) { setDraft(""); setQuote(undefined); }
+    pasteDrafts.current.delete(draftKey);
+    if (destination.current === draftKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setQuote(undefined); }
     if (keepFocus) composerRef.current?.focus({ preventScroll: true });
     setSendingBotId(target);
     const fileLinks = attachments.filter(file => !file.mediaKind).map(file => chatAttachmentReference(file.name, file.id));
@@ -1313,8 +1371,10 @@ export function AgentDesktop() {
           });
         }
         if (!drafts.current.has(draftKey)) drafts.current.set(draftKey, savedDraft);
+        if (savedPastes.length && !(pasteDrafts.current.get(draftKey)?.length)) pasteDrafts.current.set(draftKey, savedPastes);
         if (destination.current === draftKey) {
           setDraft((current) => current || savedDraft);
+          setPasteCards((current) => current.length ? current : savedPastes);
           setQuote((current) => current ?? savedQuote);
         }
         throw error;
@@ -1781,14 +1841,36 @@ export function AgentDesktop() {
       if (!wide) setDetail(false);
       return;
     }
+    if (target === "me") {
+      setPage("me");
+      setSidebarOpen(false);
+      if (!wide) setDetail(false);
+      return;
+    }
     if (target === "todo") setTodoTarget(undefined);
     if (target === "todo" || target === "library" || (target === "cli" && agentSection)) { setPage(target); setSidebarOpen(false); }
     else openSettings();
   };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
-  const accountFooter = <WorkspaceAccount userName={userDisplayName} connected={connected} dark={dark} settingsSelected={page === "settings"}
-    onSettings={() => navigate("settings")} onTheme={() => setDark((value) => !value)} onLogout={signOut}/>;
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateGroup={()=>openGroup()} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} accountFooter={showingAgentWorkspace && !wide ? null : accountFooter} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
+  const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
+  const agentWaiting = state.cliAgents?.waiting ?? 0;
+  const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
+    ? "me"
+    : showingAgentWorkspace
+      ? "agent"
+      : "bot";
+  const selectTab = (tab: WorkspaceTab) => {
+    if (tab === "bot") navigate("agent");
+    else if (tab === "agent") navigate("cli");
+    else navigate("me");
+  };
+  const railTabs = wide
+    ? <WorkspaceTabs active={activeTab} layout="rail" showAgent={agentSection} botUnread={botUnread} agentWaiting={agentWaiting} userName={userDisplayName} connected={connected} collapsed={!navRailOpen} onToggleCollapse={toggleNavRail} onSelect={selectTab}/>
+    : null;
+  const bottomTabs = !wide
+    ? <WorkspaceTabs active={activeTab} layout="bottom" showAgent={agentSection} botUnread={botUnread} agentWaiting={agentWaiting} userName={userDisplayName} connected={connected} onSelect={selectTab}/>
+    : null;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateGroup={()=>openGroup()} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={!wide && !showingAgentWorkspace ? bottomTabs : null} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
     {dialog === "create-bot" ? <CreateBotDialog onClose={closeDialog} onCreated={id => {
@@ -1797,7 +1879,8 @@ export function AgentDesktop() {
     select(id);
   }}/> : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
-  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", todo: "返回待办", library: "返回知识库" }[settingsReturnPage];
+  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
+  const hideSidebar = page === "library" || page === "me" || (page === "settings" && settingsReturnPage === "me");
   const settingsMain = page === "settings" ? <>
     <header>
       <div className="header-side">{!wide && settingsDetailOpen && !settingsDirectOpen
@@ -1817,19 +1900,29 @@ export function AgentDesktop() {
     <SettingsPage state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={settingsDetailOpen} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/>
   </> : undefined;
 
-  const cliWorkspace = (showingAgentWorkspace || visitedCliScope === workspaceScope) && <Suspense fallback={null}><CliAgentsWorkspace key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)} sidebar={renderSidebar} sidebarList={wide} directoryFooter={accountFooter} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
+  const cliWorkspace = (showingAgentWorkspace || visitedCliScope === workspaceScope) && <Suspense fallback={null}><CliAgentsWorkspace key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)} sidebar={renderSidebar} sidebarList={wide} directoryFooter={bottomTabs} onSwitchMode={() => navigate("agent")} onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings} bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))} onOpenTopic={openForkedTopic} overlay={dialogOverlay}/></Suspense>;
 
   const main = showingAgentWorkspace ? null
     : page === "groups" ? <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>
     : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
     : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
-    <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-file-open={preview && page === "agent" ? "1" : undefined} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
-    {page !== "library" && sidebarNode}
+    <div className={`app rk-workspace ${panelOpen ? "with-detail" : ""}`} data-file-open={preview && page === "agent" ? "1" : undefined} data-sidebar-hidden={hideSidebar ? "1" : undefined} data-left={railClosed ? "closed" : "open"} data-right={panelOpen ? "open" : "closed"} data-page={page} data-motion={motion ? "on" : "off"} data-theme="studio" data-dark={dark ? "1" : "0"}>
+    {!hideSidebar && sidebarNode}
 
     <main inert={!!preview && !wide}>
       {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} userName={userDisplayName}
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("memory")}/>
-        : page === "settings" ? settingsMain : <>
+        : page === "settings" ? settingsMain
+        : page === "me" ? <>
+          <header>
+            <div className="header-side"/>
+            <div className="contact-heading who"><strong>我的</strong></div>
+            <div className="header-actions"/>
+          </header>
+          {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
+          <MePage userName={userDisplayName} connected={connected} dark={dark} onSettings={() => openSettings()} onTheme={() => setDark((value) => !value)} onLogout={signOut}/>
+          {bottomTabs}
+        </> : <>
       <header>
         <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
         {page === "agent" && bot
@@ -1962,6 +2055,13 @@ export function AgentDesktop() {
                       <button type="button" className="attachment-file-remove" aria-label={`取消上传 ${item.file.name}`} onClick={() => removePending(item)}><X size={12}/></button>
                     </div>)}
             </div>}
+            <PastedTextCards
+              cards={pasteCards}
+              disabled={busy}
+              onInspect={(card) => setPastePreview(card)}
+              onExpand={expandPasteCard}
+              onRemove={removePasteCard}
+            />
             <textarea ref={composerRef} aria-label="发送给 Agent 的消息" placeholder={editInput ? "编辑排队消息…" : replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "Agent"} 发消息…`} value={draft} onChange={(e) => changeDraft(e.target.value)} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={pasteImages} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtIndex((i) => (i + 1) % matchingPeers.length); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtIndex((i) => (i - 1 + matchingPeers.length) % matchingPeers.length); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtDismissed(true); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={Math.min(5, Math.max(1, draft.split("\n").length))}/>
             <ComposerControls loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draft}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
@@ -1971,9 +2071,9 @@ export function AgentDesktop() {
                 change={changeDraft} error={setError} disabled={busy || !connected || !bot || !chatInView} activeChange={setDictating}
                 canSend={Boolean(state.config && bot && !modelSelection.saving && !uploading)}/>
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
-              {tasks.length > 0 && !draft.trim() && !attachments.length && !pending.length
+              {tasks.length > 0 && !draft.trim() && !pasteCards.length && !attachments.length && !pending.length
                 ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={busy || !connected || tasks.every((task) => task.status === "cancelling")} onClick={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}><Square size={14} fill="currentColor"/></button>
-                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !attachments.length) || !state.config || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
+                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !pasteCards.length && !attachments.length) || !state.config || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
             </ComposerControls>
           </form>
         </div>}
@@ -1982,6 +2082,7 @@ export function AgentDesktop() {
       </>}
     </main>
 
+    {pastePreview && page === "agent" && <PastedTextPreviewPane className="paste-drawer-side glass" card={pastePreview} onExpand={() => expandPasteCard(pastePreview)} onClose={() => setPastePreview(null)}/>}
     {preview && bot && page === "agent" && <ChatFileReader key={JSON.stringify([draftKey, preview, state.sync.privacyEpoch])} botId={botId} path={preview} mobile={!wide} close={closeFilePreview}
       copy={value => void copyText(`file:${preview}`, value)} copied={copiedId === `file:${preview}`}/>}
     {page === "agent" && bot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
@@ -2065,7 +2166,12 @@ export function AgentDesktop() {
     {draftPreview ? <ImageLightbox kind={draftPreview.kind} src={draftPreview.src} alt={draftPreview.label} deleteLabel={draftPreview.kind === "video" ? "移除视频" : "移除图片"} onClose={() => setDraftPreview(undefined)} onDelete={() => removeDraftImage(draftPreview.src)}/> : null}
     </div>
   </div>;
-  return <>{cliWorkspace}{main}</>;
+  return (
+    <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"}>
+      {railTabs}
+      <div className="nex-app-body">{cliWorkspace}{main}</div>
+    </div>
+  );
 }
 
 function A2AMarker({ direction, peer, bots, timestamp, select }: { direction: string; peer?: RecordRow; bots: RecordRow[]; timestamp: RecordRow[string]; select: (id: string) => void }) {

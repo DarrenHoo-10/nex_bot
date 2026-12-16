@@ -1292,7 +1292,55 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     return () => clearTimeout(timer);
   }, [editable.next]);
   const workingCommand = useMemo(() => (working ? liveWorkingCommand(itemsWithPending) : undefined), [working, itemsWithPending]);
-  const visibleRows = useMemo(() => rows.filter(row => row.kind !== "progress" || row.blocks.length > 0), [rows]);
+  const hadLiveGuideRef = useRef(false);
+  const prevActiveRef = useRef(active);
+  const [keptExpandedProgressIds, setKeptExpandedProgressIds] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    setKeptExpandedProgressIds(new Set());
+    hadLiveGuideRef.current = false;
+    prevActiveRef.current = active;
+  }, [sessionKey]);
+  useEffect(() => {
+    if (guides && guides.length > 0) {
+      hadLiveGuideRef.current = true;
+    }
+  }, [guides]);
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (wasActive && !active && hadLiveGuideRef.current) {
+      hadLiveGuideRef.current = false;
+      const tailProgressIds: string[] = [];
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i]!;
+        if (row.kind === "progress") tailProgressIds.push(row.id);
+        else if (row.kind === "user" && !row.id.startsWith("guide:") && tailProgressIds.length > 0) break;
+      }
+      if (tailProgressIds.length > 0) {
+        setKeptExpandedProgressIds((prev) => {
+          const next = new Set(prev);
+          for (const id of tailProgressIds) next.add(id);
+          return next;
+        });
+      }
+    }
+  }, [active, rows]);
+  const visibleRows = useMemo(() => {
+    const nonEmpty = rows.filter(row => row.kind !== "progress" || row.blocks.length > 0);
+    if (!compact || !active) return nonEmpty;
+    let lastUserIdx = -1;
+    for (let i = nonEmpty.length - 1; i >= 0; i--) {
+      if (nonEmpty[i]!.kind === "user") { lastUserIdx = i; break; }
+    }
+    const tailStart = lastUserIdx + 1;
+    const streamingTail = nonEmpty.slice(tailStart);
+    if (streamingTail.length === 0) return nonEmpty;
+    const latest = streamingTail[streamingTail.length - 1]!;
+    const trimmedLatest = latest.kind === "activity" && latest.items.length > 1
+      ? { ...latest, items: [latest.items[latest.items.length - 1]!] }
+      : latest;
+    return [...nonEmpty.slice(0, tailStart), trimmedLatest];
+  }, [rows, compact, active]);
 
   // PC in-session fuzzy search (Ctrl+F on Windows/Linux, Command+F on macOS)
   const [findOpen, setFindOpen] = useState(false);
@@ -1511,7 +1559,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (next && next.kind === "assistant" && heads.has(next.id)) continue;
       const showByline = !seenAssistant;
       seenAssistant = true;
-      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === row.id} onDetach={scroll.detach}>{() => row.blocks.map(block => renderBlock(block, true, false))}</MoreContent>;
+      const disclosure = <MoreContent key={row.id} durationMs={row.durationMs} defaultOpen={Boolean(row.expanded || keptExpandedProgressIds.has(row.id))} forceOpen={findOpen && activeFindMatch?.progressId === row.id} onDetach={scroll.detach}>{() => row.blocks.map(block => renderBlock(block, true, false))}</MoreContent>;
       renderedRows.push(showByline
         ? <div key={row.id} className="cli-msg is-assistant"><Byline engine={engine} ts={progressTimestamp(row.blocks)}/>{disclosure}</div>
         : disclosure);
@@ -1535,7 +1583,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (heads.has(row.id)) {
         const previous = visibleRows[i - 1];
         if (previous?.kind === "progress") {
-          attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs} forceOpen={findOpen && activeFindMatch?.progressId === previous.id} onDetach={scroll.detach}>{() => previous.blocks.map(block => renderBlock(block, true, false))}</MoreContent>;
+          attachedProgress = <MoreContent key={previous.id} durationMs={previous.durationMs} defaultOpen={Boolean(previous.expanded || keptExpandedProgressIds.has(previous.id))} forceOpen={findOpen && activeFindMatch?.progressId === previous.id} onDetach={scroll.detach}>{() => previous.blocks.map(block => renderBlock(block, true, false))}</MoreContent>;
         }
       }
       seenAssistant = true;

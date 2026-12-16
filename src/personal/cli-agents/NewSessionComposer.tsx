@@ -32,6 +32,7 @@ import { branchProblem, randomBranch, type LaunchRequest } from "./use-launches"
 import { BrandMark } from "../components/BrandMark";
 import { TokenActivityCalendar } from "./TokenActivityCalendar";
 import { BranchPickerField, NamedWorktreePanel, occupiedBranchLabel, sortNamedWorktreesByRecency } from "./WorktreePicker";
+import type { PastedTextCard } from "../paste-cards";
 
 export type NewSessionRequest = LaunchRequest;
 
@@ -50,9 +51,11 @@ export interface NewSessionComposerProps {
   streakDays?: number;
   /** Opens the usage statistics detail view filtered to the chosen calendar date (YYYY-MM-DD). */
   onOpenStatsDate?(date: string): void;
+  /** Opens a pasted long-text card in the right-side preview window. */
+  onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
 }
 
-export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recents, source, onLaunch, onShowDirectory, calendarDays, streakDays, onOpenStatsDate }: NewSessionComposerProps) {
+export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recents, source, onLaunch, onShowDirectory, calendarDays, streakDays, onOpenStatsDate, onInspectPaste }: NewSessionComposerProps) {
   const defaultDevice = devices.find((entry) => entry.id === initialDeviceId)
     ?? devices.find((entry) => !deviceBlocker(entry))
     ?? devices.find((entry) => entry.online)
@@ -386,7 +389,7 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, recen
             {reprobable ? <button type="button" className="na-new-probe" disabled={probing} onClick={() => void reprobe()}>{probing ? "正在检测…" : "重新检测"}</button> : null}
           </div> : null}
           <Composer key={draft.key} session={draft} features={features} launch={choice} onLaunch={setChoice}
-            starter={{ ready, onStart: start }} onSend={async () => undefined} onInterrupt={async () => undefined}/>
+            starter={{ ready, onStart: start }} onSend={async () => undefined} onInterrupt={async () => undefined} onInspectPaste={onInspectPaste}/>
         </div>
       </div>
     </section>

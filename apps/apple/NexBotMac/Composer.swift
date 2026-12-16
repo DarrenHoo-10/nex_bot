@@ -32,11 +32,15 @@ struct Composer: View {
     private var botID: String { conversation.botID }
     private var botName: String { bot?.name ?? "Agent" }
     private var quote: QuoteDraft? { agentUI.quotes[botID] }
+    private var pastedCards: [PastedTextCard] { agentUI.pastedTextCards[botID] ?? [] }
     private var hasModel: Bool { workspace.state?.config != nil }
-    private var canSend: Bool { !dictating && conversation.canSend && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil }
+    private var canSend: Bool {
+        let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !pastedCards.isEmpty)
+        return !dictating && hasBody && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil
+    }
     private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
     private var showStop: Bool {
-        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty
+        !tasks.isEmpty && conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversation.attachments.isEmpty && pastedCards.isEmpty
     }
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
@@ -79,6 +83,26 @@ struct Composer: View {
 
     private var field: some View {
         VStack(spacing: 4) {
+            if !pastedCards.isEmpty {
+                PastedTextCardStrip(
+                    cards: pastedCards,
+                    surface: .chat,
+                    selectedID: agentUI.pastedTextPreview?.botID == botID ? agentUI.pastedTextPreview?.cardID : nil,
+                    disabled: conversation.isSending,
+                    onPreview: { card in agentUI.previewPastedText(card.id, botID: botID) },
+                    onShowInInput: { card in
+                        conversation.draft = PastedTextCard.appendToDraft(conversation.draft, cardText: card.text)
+                        agentUI.pastedTextCards[botID]?.removeAll { $0.id == card.id }
+                        if agentUI.pastedTextPreview?.cardID == card.id { agentUI.pastedTextPreview = nil }
+                        focused = true
+                    },
+                    onRemove: { card in
+                        agentUI.pastedTextCards[botID]?.removeAll { $0.id == card.id }
+                        if agentUI.pastedTextPreview?.cardID == card.id { agentUI.pastedTextPreview = nil }
+                    }
+                )
+                .padding(.horizontal, 4).padding(.top, 2)
+            }
             if !conversation.attachments.isEmpty {
                 AttachmentChips(conversation: conversation, onOpenImage: onOpenImage, onOpenVideo: onOpenVideo)
                     .padding(.horizontal, 4).padding(.top, 2)
@@ -116,6 +140,11 @@ struct Composer: View {
     private var textInput: some View {
         ComposerTextEditor(text: $conversation.draft, focused: $focused, onPasteImage: { data, name in
             Task { await conversation.addAttachment(name: name, data: data) }
+        }, onPasteLongText: { longText in
+            var list = agentUI.pastedTextCards[botID] ?? []
+            list.append(PastedTextCard(text: longText))
+            agentUI.pastedTextCards[botID] = list
+            return true
         }, onContentHeight: { contentHeight = $0 }, onComposing: { composing = $0 }) { key in
             switch key {
             case 125: return moveMention(1) == .handled
@@ -384,13 +413,23 @@ struct Composer: View {
     private func send() {
         guard canSend else { return }
         let quoted = conversation.replyJob == nil ? quote : nil
+        let submittedCards = pastedCards
+        let submittedDraft = conversation.draft
         Task {
-            if let quoted {
-                let text = quoted.prefix + conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                let sent = conversation.draft
-                if await conversation.send(text: text) {
-                    if conversation.draft == sent { conversation.draft = "" }
-                    agentUI.quotes[botID] = nil
+            if quoted != nil || !submittedCards.isEmpty {
+                let body = PastedTextCard.combine(draft: submittedDraft, cards: submittedCards)
+                let text = (quoted?.prefix ?? "") + body
+                let preserveWS = !submittedCards.isEmpty
+                if await conversation.send(text: text, preserveWhitespace: preserveWS) {
+                    if conversation.draft == submittedDraft { conversation.draft = "" }
+                    if !submittedCards.isEmpty {
+                        let sentIds = Set(submittedCards.map(\.id))
+                        agentUI.pastedTextCards[botID]?.removeAll { sentIds.contains($0.id) }
+                        if let previewId = agentUI.pastedTextPreview?.cardID, sentIds.contains(previewId) {
+                            agentUI.pastedTextPreview = nil
+                        }
+                    }
+                    if quoted != nil { agentUI.quotes[botID] = nil }
                 }
             } else {
                 await conversation.send()

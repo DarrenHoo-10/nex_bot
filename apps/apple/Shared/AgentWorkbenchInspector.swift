@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import SwiftUI
 import NexClientKit
 
@@ -247,7 +250,8 @@ private struct AgentGitInfoPane: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(git.files, id: \.self) { file in
                                         // Git lists paths from the top of the working tree
-                                        Button { openFile?.open(CliFileRef(path: CliFileRefs.resolve(base: git.worktree ?? session.cwd, path: file))) } label: {
+                                        let resolvedPath = CliFileRefs.resolve(base: git.worktree ?? session.cwd, path: file)
+                                        Button { openFile?.open(CliFileRef(path: resolvedPath)) } label: {
                                             Text(file)
                                                 .font(.system(size: 11.5, design: .monospaced))
                                                 .foregroundStyle(Theme.nexAgentInk)
@@ -259,6 +263,16 @@ private struct AgentGitInfoPane: View {
                                         .buttonStyle(.plain)
                                         .disabled(openFile == nil)
                                         .help(file)
+                                        #if os(macOS)
+                                        .contextMenu {
+                                            Button {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(resolvedPath, forType: .string)
+                                            } label: {
+                                                Label("复制链接", systemImage: "link")
+                                            }
+                                        }
+                                        #endif
                                     }
                                 }
                                 .padding(.top, 4)
@@ -715,7 +729,10 @@ private struct AgentSideChatsPane: View {
             }
             if selectedSideKey == nil {
                 selectedSideKey = keys.first
-            } else if let current = selectedSideKey, current != awaitingNewSideKey, !keys.contains(current) {
+            } else if let current = selectedSideKey,
+                      current != awaitingNewSideKey,
+                      current != sendingKey,
+                      !keys.contains(current) {
                 selectedSideKey = keys.first
             }
         }
@@ -740,7 +757,7 @@ private struct AgentSideChatsPane: View {
     }
 
     private func sendSide(_ side: CliSession) async {
-        let targetKey = side.key
+        var targetKey = side.key
         let raw = drafts[targetKey] ?? ""
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, sendingKey == nil else { return }
@@ -751,13 +768,30 @@ private struct AgentSideChatsPane: View {
             ids = (text, UUID().uuidString, UUID().uuidString)
             pendingSendIds[targetKey] = ids
         }
+        let wasStopped = side.state == .stopped
         sendingKey = targetKey; error = ""
         defer { sendingKey = nil }
         do {
+            // Auto-continue a stopped side chat while keeping the side-chat pane open and pinned to the promoted key.
+            if wasStopped {
+                let nextKey = try await model.continueSession(targetKey)
+                if nextKey != targetKey {
+                    let oldKey = targetKey
+                    awaitingNewSideKey = nextKey
+                    selectedSideKey = nextKey
+                    if drafts[nextKey] == nil { drafts[nextKey] = drafts[oldKey] ?? raw }
+                    drafts[oldKey] = nil
+                    pendingSendIds[nextKey] = ids
+                    pendingSendIds[oldKey] = nil
+                    targetKey = nextKey
+                    sendingKey = nextKey
+                }
+            }
             let result = try await model.sendIdempotent(targetKey, text: text, clientMessageId: ids.clientMessageId, requestId: ids.requestId)
             if result.dispatched {
                 pendingSendIds[targetKey] = nil
                 if drafts[targetKey] == raw { drafts[targetKey] = "" }
+                selectedSideKey = targetKey
             } else {
                 pendingSendIds[targetKey] = nil
                 self.error = "发送结果待确认，可重试发送"
@@ -778,47 +812,149 @@ private struct AgentSideChatBody: View {
     @Binding var draft: String
     let sending: Bool
     let onSend: () -> Void
+    @State private var following = true
+
+    private var isActiveTurn: Bool {
+        side.online && (side.state == .running || side.state == .waiting)
+    }
+
+    private static func activeTurnStartIndex(in items: [CliItem]) -> Int {
+        for index in items.indices.reversed() {
+            let item = items[index]
+            if item.kind == .turn {
+                if item.phase == .started { return index }
+                return items.count
+            }
+        }
+        if let lastUser = items.lastIndex(where: { $0.kind == .user && !$0.queued && !$0.id.hasPrefix("guide:") }) {
+            return lastUser
+        }
+        return 0
+    }
+
+    private static func latestStreamingItem(in activeItems: ArraySlice<CliItem>) -> CliItem? {
+        for item in activeItems.reversed() {
+            switch item.kind {
+            case .user, .turn:
+                continue
+            case .assistant:
+                if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return item }
+            case .tool:
+                return item
+            case .thinking:
+                return item
+            case .notice:
+                if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return item }
+            }
+        }
+        return nil
+    }
+
+    private static func toolActivityLabel(_ item: CliItem) -> String {
+        let lower = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let verb: String
+        if lower.contains("bash") || lower.contains("shell") || lower.contains("exec") || lower.contains("terminal") || lower.contains("command") {
+            verb = "运行命令"
+        } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") || lower.contains("replace") || lower.contains("create") {
+            verb = "修改文件"
+        } else if lower.contains("read") || lower.contains("view") || lower.contains("cat") || lower == "ls" || lower.contains("list") {
+            verb = "读取文件"
+        } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") || lower.contains("find") || lower.contains("web") || lower.contains("fetch") {
+            verb = "搜索内容"
+        } else {
+            verb = item.name.isEmpty ? "执行工具" : item.name
+        }
+        let summary = CliTranscript.toolSummary(item.input)
+        return summary.isEmpty ? verb : "\(verb) · \(summary)"
+    }
+
+    private static func thinkingPreview(_ text: String) -> String {
+        for line in text.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return ""
+    }
 
     var body: some View {
         let all = model.transcript(side.key).items
-        let items = all.filter { $0.kind == .user || $0.kind == .assistant }
-        let blocks = CliTranscript.group(all)
-        let pages = AgentFileTools.pagesByReply(blocks, tails: CliTranscript.replyTails(blocks))
+        let activeStart = isActiveTurn ? Self.activeTurnStartIndex(in: all) : all.count
+        let completedItems = activeStart > 0 ? Array(all[..<activeStart]) : []
+        let activeTurnItems: ArraySlice<CliItem> = isActiveTurn && activeStart < all.count ? all[activeStart...] : []
+        let completedRows = CliTranscript.rows(completedItems, active: false)
+        let activeUsers = activeTurnItems.filter { $0.kind == .user }
+        let liveItem = isActiveTurn ? Self.latestStreamingItem(in: activeTurnItems) : nil
+        let completedBlocks = CliTranscript.group(completedItems)
+        let pages = AgentFileTools.pagesByReply(completedBlocks, tails: CliTranscript.replyTails(completedBlocks))
         let cards = model.shownCards(side.key)
+        let hasVisibleHistory = completedRows.contains { row in
+            switch row {
+            case .block(.user), .block(.assistant): return true
+            case .block(.notice(_, _, let text)): return !text.isEmpty
+            case .progress, .block(.activity): return false
+            }
+        }
+        let isEmpty = !hasVisibleHistory && activeUsers.isEmpty && liveItem == nil && !isActiveTurn
+        let scrollToken = "\(all.count)|\(all.last?.id ?? "")|\(all.last?.text.count ?? 0)|\(isActiveTurn)"
+
         VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if items.isEmpty {
-                        Text("侧聊已就绪，在这里提问不会干扰主会话。")
-                            .font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 12)
-                    } else {
-                        ForEach(items) { item in
-                            if item.kind == .user {
-                                HStack {
-                                    Spacer(minLength: 28)
-                                    Text(item.text)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(Theme.nexAgentInk)
-                                        .textSelection(.enabled)
-                                        .padding(.horizontal, 12).padding(.vertical, 8)
-                                        .background(Theme.nexAgentUserBubble, in: Bubble.user)
-                                        .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if isEmpty {
+                            Text("侧聊已就绪，在这里提问不会干扰主会话。")
+                                .font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 12)
+                        } else {
+                            ForEach(Array(completedRows.enumerated()), id: \.element.id) { index, row in
+                                switch row {
+                                case .block(.user(let item)):
+                                    sideUserBubble(item.text)
+                                case .block(.assistant(let item)):
+                                    sideAssistantCard(item: item, pages: pages[item.id], pending: false)
+                                case .block(.notice(_, let level, let text)) where !text.isEmpty:
+                                    Text(text)
+                                        .font(.caption)
+                                        .foregroundStyle(level == .error ? Theme.danger : Theme.nexAgentMuted)
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                case .progress(_, let blocks, let durationMs, _):
+                                    // Show standalone progress only when the turn ended without a final assistant reply.
+                                    let followedByAssistant: Bool = {
+                                        guard index + 1 < completedRows.count else { return false }
+                                        if case .block(.assistant) = completedRows[index + 1] { return true }
+                                        return false
+                                    }()
+                                    if !followedByAssistant, let fallback = blocks.last(where: {
+                                        if case .assistant = $0 { return true }
+                                        return false
+                                    }), case .assistant(let item) = fallback {
+                                        MoreContent(durationMs: durationMs) {
+                                            sideAssistantCard(item: item, pages: nil, pending: false)
+                                        }
+                                    }
+                                default:
+                                    EmptyView()
                                 }
-                            } else {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    AgentByline(engine: side.engine, ts: item.ts)
-                                    MarkdownText(source: item.text, fontSize: 13)
-                                    if let paths = pages[item.id] { AgentPageCards(paths: paths) }
-                                }
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                            }
+
+                            ForEach(activeUsers) { item in
+                                sideUserBubble(item.text)
+                            }
+
+                            if isActiveTurn {
+                                liveStreamingView(liveItem)
                             }
                         }
+                        Color.clear.frame(height: 1).id("side-bottom")
+                            .onAppear { following = true }
+                            .onDisappear { following = false }
                     }
+                    .padding(12)
                 }
-                .padding(12)
+                .defaultScrollAnchor(.bottom)
+                .onAppear { following = true; proxy.scrollTo("side-bottom", anchor: .bottom) }
+                .onChange(of: scrollToken) { _, _ in
+                    if following { proxy.scrollTo("side-bottom", anchor: .bottom) }
+                }
             }
 
             if !cards.isEmpty {
@@ -844,7 +980,7 @@ private struct AgentSideChatBody: View {
 
             Divider().overlay(Theme.nexAgentBorder)
             HStack(spacing: 6) {
-                TextField("在侧聊中提问…", text: $draft, axis: .vertical)
+                TextField(side.state == .stopped ? "输入消息以继续侧聊…" : "在侧聊中提问…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .lineLimit(1...4)
@@ -866,5 +1002,92 @@ private struct AgentSideChatBody: View {
         .agentFileLinks(model: model, key: side.key)
         .onAppear { model.openSession(side.key) }
         .onDisappear { model.closeSession(side.key) }
+    }
+
+    private func sideUserBubble(_ text: String) -> some View {
+        HStack {
+            Spacer(minLength: 28)
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.nexAgentInk)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Theme.nexAgentUserBubble, in: Bubble.user)
+                .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder))
+        }
+    }
+
+    private func sideAssistantCard(item: CliItem, pages: [String]?, pending: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                AgentByline(engine: side.engine, ts: item.ts)
+                if pending {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            MarkdownText(source: item.text, fontSize: 13, pending: pending)
+            if let pages, !pages.isEmpty { AgentPageCards(paths: pages) }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+    }
+
+    @ViewBuilder
+    private func liveStreamingView(_ item: CliItem?) -> some View {
+        if let item {
+            switch item.kind {
+            case .assistant:
+                sideAssistantCard(item: item, pages: nil, pending: true)
+            case .tool:
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.mini)
+                    Text(Self.toolActivityLabel(item))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+            case .thinking:
+                let preview = Self.thinkingPreview(item.text)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("正在思考…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentAccent)
+                    }
+                    if !preview.isEmpty {
+                        Text(preview)
+                            .font(.caption)
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+            case .notice:
+                Text(item.text)
+                    .font(.caption)
+                    .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentMuted)
+            case .user, .turn:
+                EmptyView()
+            }
+        } else {
+            HStack(spacing: 7) {
+                ProgressView().controlSize(.mini)
+                Text(side.state == .waiting ? "等待处理…" : "执行中…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.nexAgentMuted)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+        }
     }
 }

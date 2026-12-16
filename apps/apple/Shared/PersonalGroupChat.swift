@@ -39,6 +39,7 @@ struct NativeGroupPanel: View {
     @State private var busy = false
     @State private var mutation = NativeGroupMutation()
     @State private var errorText = ""
+    @State private var lastSendFailed = false
     @State private var loadError = ""
     @State private var revision = 0
     @State private var optimisticMessages: [(afterSeq: Int, message: NativeGroupMessage)] = []
@@ -93,7 +94,18 @@ struct NativeGroupPanel: View {
             } else if loadError.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if !errorText.isEmpty || !loadError.isEmpty { Text(errorText.isEmpty ? loadError : errorText).font(.footnote).foregroundStyle(.red).padding(8) }
+            if !errorText.isEmpty || !loadError.isEmpty {
+                HStack(spacing: 8) {
+                    Text(errorText.isEmpty ? loadError : errorText).font(.footnote).foregroundStyle(.red)
+                    if lastSendFailed && !errorText.isEmpty && !busy && canSubmitSend {
+                        Button("重试") { send() }
+                            .font(.footnote.weight(.medium))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.brand)
+                    }
+                }
+                .padding(8)
+            }
         }
         #if os(macOS)
         .frame(minWidth: 540, idealWidth: 680, minHeight: 480, idealHeight: 670)
@@ -345,23 +357,25 @@ struct NativeGroupPanel: View {
         submit(op, fields)
     }
 
+    private var canSubmitSend: Bool {
+        if assigning != nil { return !targets.isEmpty }
+        let hasBody = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        return hasBody && (!discussion || (!summarizer.isEmpty && !targets.isEmpty))
+    }
+
     private func submit(_ op: String, _ fields: GroupFields, clear: Bool = false, optimisticID: String? = nil) {
         guard !busy else { return }
         busy = true
         errorText = ""
+        lastSendFailed = false
         let submittedDraft = draft
         let body = mutation.body(op, fields.merging(["groupId": .string(groupID)]) { _, value in value })
-        if clear && optimisticID != nil {
-            draft = ""
-            targets = []; reply = nil; assigning = nil
-            discussion = false; summarizer = ""; attachments = []; before = nil
-        }
         Task {
             defer { busy = false }
             do {
                 _ = try await groupRequest(workspace, op, body, as: NativeGroupAck.self)
                 mutation = NativeGroupMutation()
-                if clear && optimisticID == nil {
+                if clear {
                     if draft == submittedDraft { draft = "" }
                     targets = []; reply = nil; assigning = nil
                     discussion = false; summarizer = ""; attachments = []; before = nil
@@ -370,8 +384,8 @@ struct NativeGroupPanel: View {
             } catch {
                 if let optimisticID {
                     optimisticMessages.removeAll { $0.message.id == optimisticID }
-                    if draft.isEmpty { draft = submittedDraft }
                 }
+                if clear { lastSendFailed = true }
                 errorText = CoreError.wrap(error).message
             }
         }

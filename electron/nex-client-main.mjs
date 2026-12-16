@@ -244,6 +244,31 @@ else {
     const bundledUi = path.join(resourceRoot, "client-ui");
     installLocalUi(window.webContents.session, existsSync(bundledUi) ? bundledUi : path.join(root, "ui"), () => origin);
     installClipboardImagePaste(window.webContents, clipboard, () => origin);
+    window.webContents.on("context-menu", (_event, params) => {
+      if (!params.isEditable && !params.linkURL && !params.selectionText) return;
+      const items = [];
+      if (params.linkURL) {
+        items.push({ label: "复制链接", click: () => clipboard.writeText(params.linkURL) });
+      }
+      if (params.isEditable) {
+        if (items.length) items.push({ type: "separator" });
+        items.push(
+          { label: "撤销", role: "undo", enabled: params.editFlags.canUndo },
+          { label: "重做", role: "redo", enabled: params.editFlags.canRedo },
+          { type: "separator" },
+          { label: "剪切", role: "cut", enabled: params.editFlags.canCut },
+          { label: "复制", role: "copy", enabled: params.editFlags.canCopy },
+          { label: "粘贴", role: "paste", enabled: params.editFlags.canPaste },
+          { type: "separator" },
+          { label: "全选", role: "selectAll", enabled: params.editFlags.canSelectAll },
+        );
+      } else if (params.selectionText) {
+        if (items.length) items.push({ type: "separator" });
+        items.push({ label: "复制", role: "copy", enabled: params.editFlags.canCopy });
+      }
+      if (!items.length) return;
+      Menu.buildFromTemplate(items).popup({ window, frame: params.frame });
+    });
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-attach-webview", (event) => event.preventDefault());
     window.webContents.on("will-navigate", (event, url) => { if (url !== connectionPage && (!origin || new URL(url).origin !== origin)) event.preventDefault(); });
@@ -346,6 +371,13 @@ else {
       if (sensitiveClipboardTimer) clearTimeout(sensitiveClipboardTimer);
       sensitiveClipboardTimer = setTimeout(() => { clearSensitiveClipboard(); }, 30_000);
       sensitiveClipboardTimer.unref?.();
+    });
+    ipcMain.handle("client:link-context-menu", (event, target) => {
+      validate(event);
+      if (typeof target !== "string" || !target.trim() || target.length > 8192) return;
+      Menu.buildFromTemplate([
+        { label: "复制链接", click: () => clipboard.writeText(target) },
+      ]).popup({ window, frame: event.senderFrame ?? undefined });
     });
     ipcMain.handle("client:content-protection", (event, on) => {
       validate(event);

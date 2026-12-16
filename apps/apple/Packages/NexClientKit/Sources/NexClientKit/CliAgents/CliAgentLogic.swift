@@ -357,12 +357,12 @@ public enum CliBlock: Sendable, Hashable, Identifiable {
 
 public enum CliTranscriptRow: Identifiable {
     case block(CliBlock)
-    case progress(id: String, blocks: [CliBlock], durationMs: Int? = nil)
+    case progress(id: String, blocks: [CliBlock], durationMs: Int? = nil, expandedByDefault: Bool = false)
 
     public var id: String {
         switch self {
         case .block(let block): block.id
-        case .progress(let id, _, _): id
+        case .progress(let id, _, _, _): id
         }
     }
 }
@@ -478,6 +478,20 @@ public enum CliTranscript {
         var marked = false
         var turnStart = 0
         func flush(closed: Bool, aborted: Bool = false, turnEnd: Int = 0) {
+            let hasGuide: Bool = {
+                var seenAgent = false
+                var nonQueuedUsers = 0
+                for item in pending {
+                    if item.id.hasPrefix("guide:") || item.id.hasPrefix("after-guide:") { return true }
+                    if item.kind == .user && !item.queued {
+                        nonQueuedUsers += 1
+                        if seenAgent || nonQueuedUsers > 1 { return true }
+                    } else if item.kind == .assistant || item.kind == .thinking || item.kind == .tool {
+                        seenAgent = true
+                    }
+                }
+                return false
+            }()
             let blocks = group(pending)
             let openedAt = turnStart
             pending.removeAll(keepingCapacity: true)
@@ -507,7 +521,7 @@ public enum CliTranscript {
                 else { endTs = bounds.last }
                 let startTs = anchorTs > 0 && anchorTs <= endTs ? anchorTs : bounds.first
                 let durationMs = startTs > 0 && endTs > startTs ? endTs - startTs : nil
-                rows.append(.progress(id: "progress:" + last.id, blocks: progress, durationMs: durationMs))
+                rows.append(.progress(id: "progress:" + last.id, blocks: progress, durationMs: durationMs, expandedByDefault: hasGuide))
                 progress.removeAll(keepingCapacity: true)
             }
             for block in blocks {

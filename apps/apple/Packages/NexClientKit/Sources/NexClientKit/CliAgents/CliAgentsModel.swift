@@ -617,11 +617,12 @@ public final class CliAgentsModel {
 
     // MARK: Actions (each throws a CoreError; `CliErrorText.text(for:)` is the line to show)
 
-    @discardableResult public func send(_ key: CliSessionKey, text: String, revisesMessageId: String? = nil) async throws -> CliSendResult? {
+    @discardableResult public func send(_ key: CliSessionKey, text: String, revisesMessageId: String? = nil, clientMessageId: String? = nil, requestId: String? = nil, preserveWhitespace: Bool = false) async throws -> CliSendResult? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        guard trimmed.utf8.count <= CoreClient.cliMaxSendBytes else { throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large") }
-        return try await clientProvider().cliSend(key: key, text: trimmed, revisesMessageId: revisesMessageId)
+        let payload = preserveWhitespace ? text : trimmed
+        guard payload.utf8.count <= CoreClient.cliMaxSendBytes else { throw CoreError(kind: .http, message: CliErrorText.byCode["too_large"] ?? "内容太长", status: 400, code: "too_large") }
+        return try await clientProvider().cliSend(key: key, text: payload, revisesMessageId: revisesMessageId, clientMessageId: clientMessageId, requestId: requestId)
     }
 
     public func steer(_ key: CliSessionKey, text: String, questionId: String? = nil, interruptWaiting: Bool = false) async throws -> String? {
@@ -644,15 +645,16 @@ public final class CliAgentsModel {
         try await clientProvider().cliResumeQueue(key: key)
     }
 
-    public func enqueue(_ key: CliSessionKey, text: String) async throws {
-        try await clientProvider().cliEnqueue(key: key, text: text)
+    public func enqueue(_ key: CliSessionKey, text: String, clientMessageId: String? = nil, requestId: String? = nil) async throws {
+        try await clientProvider().cliEnqueue(key: key, text: text, clientMessageId: clientMessageId, requestId: requestId)
     }
 
-    public func imageMessage(_ key: CliSessionKey, text: String, images: [CliImageUpload]) async throws -> String {
+    public func imageMessage(_ key: CliSessionKey, text: String, images: [CliImageUpload], preserveWhitespace: Bool = false) async throws -> String {
         guard images.count <= ChatAttachment.maxCount else {
             throw CoreError(kind: .http, message: images.contains(where: \.isVideo) ? "最多添加 5 个图片或视频" : "最多添加 5 张图片", status: 400)
         }
-        let caption = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let caption = trimmed.isEmpty ? "" : (preserveWhitespace ? text : trimmed)
         guard !images.isEmpty else { return caption }
         let client = clientProvider()
         let links = try await withThrowingTaskGroup(of: (Int, String).self) { group in
@@ -838,8 +840,10 @@ public final class CliAgentsModel {
                 await refresh()
             }
             try Task.checkCancellation()
-            let text = request.message.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let target, !text.isEmpty || !request.images.isEmpty {
+            let trimmedMessage = request.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preserveLaunchWhitespace = request.message.contains("\n")
+            let text = trimmedMessage.isEmpty ? "" : (preserveLaunchWhitespace ? request.message : trimmedMessage)
+            if let target, !trimmedMessage.isEmpty || !request.images.isEmpty {
                 updateLaunch(id) { $0.phase = .sending }
                 echoes[target] = CliLaunchEcho(text: CliLaunches.messagePreview(text, images: request.images),
                                                localImages: request.images.filter { !$0.isVideo })
@@ -849,7 +853,7 @@ public final class CliAgentsModel {
                 while true {
                     do {
                         if outgoing == nil {
-                            outgoing = try await imageMessage(target, text: text, images: request.images)
+                            outgoing = try await imageMessage(target, text: text, images: request.images, preserveWhitespace: preserveLaunchWhitespace)
                             updateLaunch(id) { $0.preparedMessage = outgoing }
                         }
                         try Task.checkCancellation()

@@ -1,0 +1,432 @@
+/* Independent modal / bottom-sheet presentation for NexAgent permission & question requests.
+   Uses existing --na-* skin tokens so light/dark/warm-stone/atelier skins match automatically. */
+
+.na-stage .cli-app :is(.na-request-modal-overlay, .na-request-detail-overlay, .na-request-minimized-pill, .na-island-opt, .na-island-detail-btn, .na-island-other-trigger, .na-request-collapse-btn, .na-request-detail-close) {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.workspace-tabs :is(button, .workspace-tab),
+.workspace-rail-collapse,
+.workspace-rail-expand {
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---------- Modal / Bottom-Sheet Overlay ---------- */
+.na-stage .cli-app .cli-requests.cli-request-modal-host {
+  max-height: none;
+  overflow: visible;
+  padding: 0;
+}
+
+.na-stage .cli-app .cli-requests.cli-request-modal-host:has(.na-request-minimized-pill) {
+  padding: 6px 0 4px;
+}
+
+.na-stage .cli-app .na-request-modal-overlay {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: calc(var(--nex-vh, 1dvh) * 100);
+  z-index: 80;
+  background: rgba(15, 22, 18, 0.42);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  transition: height 220ms cubic-bezier(.22, .85, .36, 1);
+}
+
+.na-stage .cli-app[data-dark="1"] .na-request-modal-overlay {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.na-stage .cli-app .cli-request.na-island.is-modal {
+  width: 100%;
+  max-width: 560px;
+  max-height: min(620px, calc(100% - 24px));
+  padding: 0;
+  gap: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 20px;
+  border: 1px solid var(--na-line-strong);
+  background: var(--na-paper);
+  color: var(--na-ink);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.22);
+}
+
+.na-stage .cli-app .na-request-grabber {
+  display: none;
+}
+
+/* Fixed Modal Header */
+.na-stage .cli-app .na-request-modal-head {
+  flex: none;
+  padding: 13px 16px 11px;
+  border-bottom: 1px solid var(--na-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.na-stage .cli-app .na-request-modal-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.na-stage .cli-app .na-request-modal-title {
+  font-size: 13.5px;
+  font-weight: 620;
+  color: var(--na-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.na-stage .cli-app .na-request-collapse-btn {
+  flex: none;
+  border: 0;
+  border-radius: 9px;
+  padding: 5px 10px;
+  background: var(--na-inset);
+  color: var(--na-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.na-stage .cli-app .na-request-collapse-btn:hover {
+  background: var(--na-hover);
+  color: var(--na-ink);
+}
+
+/* Scrollable Modal Body */
+.na-stage .cli-app .na-request-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Option Card (left) + Outside Independent "详情" Button (right) */
+.na-stage .cli-app .na-island-opt-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+.na-stage .cli-app .na-island-opt-row > .cli-choice.na-island-opt {
+  flex: 1 1 auto;
+  min-width: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.na-stage .cli-app .na-island-detail-btn {
+  flex: none;
+  min-width: 50px;
+  padding: 0 11px;
+  border: 1px solid var(--na-line);
+  border-radius: 14px;
+  background: var(--na-inset);
+  color: var(--na-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+
+.na-stage .cli-app .na-island-detail-btn:hover {
+  border-color: var(--na-accent);
+  color: var(--na-accent);
+  background: var(--na-soft);
+}
+
+.na-stage .cli-app .na-island-detail-btn:focus-visible,
+.na-stage .cli-app .na-request-collapse-btn:focus-visible,
+.na-stage .cli-app .na-request-detail-close:focus-visible {
+  outline: 2px solid var(--na-accent);
+  outline-offset: 2px;
+}
+
+/* Permission Modal Body */
+.na-stage .cli-app .na-island-perm-cmd-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+.na-stage .cli-app .na-island-perm-cmd-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 11px 12px;
+  border-radius: 14px;
+  background: var(--na-inset);
+  border: 1px solid var(--na-line);
+}
+
+.na-stage .cli-app .na-island-perm-cmd-box .na-island-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Smooth "其他" custom input box */
+.na-stage .cli-app .cli-request.is-modal .na-island-other-field {
+  padding-left: 0;
+}
+
+.na-stage .cli-app .cli-request.is-modal .na-island-other-input {
+  padding: 9px 12px;
+  font-size: 13.5px;
+}
+
+/* Fixed Modal Footer (replaces sticky negative margin) */
+.na-stage .cli-app .na-request-modal-foot {
+  flex: none;
+  position: static;
+  margin: 0;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--na-line);
+  background: var(--na-paper);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.na-stage .cli-app .na-request-modal-foot-hint {
+  font-size: 12px;
+  color: var(--na-muted);
+}
+
+/* ---------- Secondary Detail Sub-Modal (Single Top-Right Close Button) ---------- */
+.na-stage .cli-app .na-request-detail-overlay {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: calc(var(--nex-vh, 1dvh) * 100);
+  z-index: 95;
+  background: rgba(10, 16, 13, 0.52);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  box-sizing: border-box;
+}
+
+.na-stage .cli-app .na-request-detail-card {
+  width: 100%;
+  max-width: 460px;
+  max-height: min(76%, 540px);
+  border-radius: 18px;
+  border: 1px solid var(--na-line-strong);
+  background: var(--na-paper);
+  color: var(--na-ink);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.na-stage .cli-app .na-request-detail-head {
+  flex: none;
+  padding: 13px 14px 13px 16px;
+  border-bottom: 1px solid var(--na-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.na-stage .cli-app .na-request-detail-head strong {
+  font-size: 14px;
+  font-weight: 620;
+  color: var(--na-ink);
+}
+
+.na-stage .cli-app .na-request-detail-close {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--na-inset);
+  color: var(--na-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.na-stage .cli-app .na-request-detail-close:hover {
+  background: var(--na-hover);
+  color: var(--na-ink);
+}
+
+.na-stage .cli-app .na-request-detail-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--na-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.na-stage .cli-app .na-request-detail-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--na-muted);
+}
+
+.na-stage .cli-app .na-request-detail-code {
+  margin: 0;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--na-inset);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--na-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.na-stage .cli-app .na-request-detail-foot {
+  flex: none;
+  padding: 10px 16px 14px;
+  border-top: 1px solid var(--na-line);
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ---------- Minimized Pending Trigger Pill (Above Composer) ---------- */
+.na-stage .cli-app .na-request-minimized-pill {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, #d99a2b 52%, var(--na-line));
+  background: var(--na-paper);
+  color: var(--na-ink);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  box-shadow: 0 4px 14px rgba(10, 32, 24, 0.06);
+  transition: background-color 140ms ease;
+}
+
+.na-stage .cli-app .na-request-minimized-pill:hover {
+  background: var(--na-inset);
+}
+
+.na-stage .cli-app .na-request-minimized-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #d99a2b;
+  flex: none;
+}
+
+.na-stage .cli-app .na-request-minimized-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+}
+
+.na-stage .cli-app .na-request-minimized-cta {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: var(--na-accent-solid);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* ---------- Mobile Bottom Sheet (<= 720px) ---------- */
+@media (max-width: 720px) {
+  .na-stage .cli-app .na-request-modal-overlay {
+    justify-content: flex-end;
+    padding: 0;
+  }
+
+  .na-stage .cli-app .cli-request.na-island.is-modal {
+    max-width: 100%;
+    max-height: calc(100% - 40px);
+    border-radius: 22px 22px 0 0;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.18);
+  }
+
+  .na-stage .cli-app .na-request-grabber {
+    display: block;
+    width: 36px;
+    height: 4px;
+    border-radius: 9999px;
+    background: var(--na-line-strong);
+    margin: 8px auto 0;
+    flex: none;
+  }
+
+  .na-stage .cli-app .na-request-modal-head {
+    padding: 10px 14px 10px;
+  }
+
+  .na-stage .cli-app .na-request-modal-body {
+    padding: 12px 14px 14px;
+  }
+
+  .na-stage .cli-app .na-request-modal-foot {
+    padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+}

@@ -53,6 +53,25 @@ public struct TodoStep: Codable, Sendable, Hashable {
     public var done: Bool
     public init(text: String, done: Bool = false) { self.text = text; self.done = done }
 }
+public struct TodoAttachment: Codable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var mime: String
+    public var size: Int
+    public var url: String
+    public var previewUrl: String
+
+    public init(id: String, name: String, mime: String, size: Int, url: String, previewUrl: String) {
+        self.id = id
+        self.name = name
+        self.mime = mime
+        self.size = size
+        self.url = url
+        self.previewUrl = previewUrl
+    }
+
+    public var isImage: Bool { mime.lowercased().hasPrefix("image/") }
+}
 public struct TodoItem: Codable, Sendable, Identifiable, Hashable {
     public var id: String
     public var title: String
@@ -63,17 +82,44 @@ public struct TodoItem: Codable, Sendable, Identifiable, Hashable {
     public var status: String
     public var version: Int
     public var steps: [TodoStep]
+    public var attachments: [TodoAttachment]
     public var taskId: String?
     public var taskStatus: String?
     public var result: String
     public var log: [String]
     public var createdAt: Double
     public var updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, description, owner, date, priority, status, version, steps, attachments, taskId, taskStatus, result, log, createdAt, updatedAt
+    }
+
     public init(date: String = TodoDates.key(Date())) {
         id = UUID().uuidString; title = ""; description = ""; owner = "me"; self.date = date
-        priority = "普通"; status = "todo"; version = 0; steps = []; result = ""; log = []
+        priority = "普通"; status = "todo"; version = 0; steps = []; attachments = []; result = ""; log = []
         createdAt = 0; updatedAt = 0
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        description = try c.decode(String.self, forKey: .description)
+        owner = try c.decode(String.self, forKey: .owner)
+        date = try c.decode(String.self, forKey: .date)
+        priority = try c.decode(String.self, forKey: .priority)
+        status = try c.decode(String.self, forKey: .status)
+        version = try c.decode(Int.self, forKey: .version)
+        steps = try c.decode([TodoStep].self, forKey: .steps)
+        attachments = try c.decodeIfPresent([TodoAttachment].self, forKey: .attachments) ?? []
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
+        taskStatus = try c.decodeIfPresent(String.self, forKey: .taskStatus)
+        result = try c.decode(String.self, forKey: .result)
+        log = try c.decode([String].self, forKey: .log)
+        createdAt = try c.decode(Double.self, forKey: .createdAt)
+        updatedAt = try c.decode(Double.self, forKey: .updatedAt)
+    }
+
     public var statusTitle: String {
         switch status { case "running": "进行中"; case "review": "待验收"; case "done": "已完成"; default: "未开始" }
     }
@@ -93,8 +139,10 @@ public struct TodoItem: Codable, Sendable, Identifiable, Hashable {
     public func matches(_ filter: String) -> Bool { filter == "all" || (filter == "running" ? ["running", "review"].contains(status) : status == filter) }
 }
 /// The list model retains Core's string date. Only saves translate the inbox to JSON null.
+/// `attachmentIds` is omitted when nil so partial edits preserve existing attachments on Core.
 struct TodoSaveRequest: Encodable {
     let item: TodoItem
+    var attachmentIds: [String]? = nil
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
@@ -107,6 +155,9 @@ struct TodoSaveRequest: Encodable {
         try c.encode(item.steps, forKey: .init("steps"))
         let date: String? = item.date.isEmpty ? nil : item.date
         try c.encode(date, forKey: .init("date"))
+        if let attachmentIds {
+            try c.encode(attachmentIds, forKey: .init("attachmentIds"))
+        }
     }
 }
 

@@ -391,7 +391,7 @@ export function groupItems(items: readonly CliItem[]): Block[] {
   return blocks;
 }
 
-export type TranscriptRow = Block | { kind: "progress"; id: string; blocks: Block[]; durationMs?: number };
+export type TranscriptRow = Block | { kind: "progress"; id: string; blocks: Block[]; durationMs?: number; expanded?: boolean };
 
 function blockTsBounds(blocks: readonly Block[]): { first: number; last: number } {
   let first = 0, last = 0;
@@ -424,6 +424,16 @@ export function transcriptRows(items: readonly CliItem[], active: boolean): Tran
     const interrupted = aborted || (last?.kind === "notice" && last.level === "error");
     const explicit = blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
     const tail = [...blocks].reverse().find(block => block.kind === "activity" || (block.kind === "assistant" && block.item.replyPhase !== "artifact"));
+    let userCount = 0;
+    let hasGuide = false;
+    for (const block of blocks) {
+      if (block.kind === "user") {
+        userCount++;
+        if (block.id.startsWith("guide:") || userCount > 1) hasGuide = true;
+      } else if (block.kind === "assistant" && block.id.startsWith("after-guide:")) {
+        hasGuide = true;
+      }
+    }
     let progress: Block[] = [];
     let anchorTs = openedAt > 0 ? openedAt : 0;
     function emitProgress(next?: Block) {
@@ -432,7 +442,7 @@ export function transcriptRows(items: readonly CliItem[], active: boolean): Tran
       const endTs = next?.kind === "assistant" && next.item.ts > 0 ? next.item.ts : (turnEnd > 0 ? turnEnd : bounds.last);
       const startTs = anchorTs > 0 && anchorTs <= endTs ? anchorTs : bounds.first;
       const durationMs = startTs > 0 && endTs > startTs ? endTs - startTs : undefined;
-      rows.push({ kind: "progress", id: "progress:" + progress[progress.length - 1].id, blocks: progress, ...(durationMs ? { durationMs } : {}) });
+      rows.push({ kind: "progress", id: "progress:" + progress[progress.length - 1].id, blocks: progress, ...(durationMs ? { durationMs } : {}), ...(hasGuide ? { expanded: true } : {}) });
       progress = [];
     }
     for (const block of blocks) {

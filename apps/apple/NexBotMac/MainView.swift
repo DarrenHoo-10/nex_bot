@@ -8,8 +8,6 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
-    @Environment(\.colorScheme) private var scheme
-    @AppStorage(AppearanceOverride.key) private var appearance = "system"
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
@@ -26,8 +24,16 @@ struct MainView: View {
         ui.page == .conversation && ui.inspectorVisible && workspace.selectedBotID.map { workspace.bot($0) != nil } == true
     }
 
+    private var totalBotUnread: Int {
+        workspace.bots.reduce(0) { $0 + max(0, $1.unreadCount) }
+    }
+
+    private var agentWaitingCount: Int {
+        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
+    }
+
     @ViewBuilder private var contactRail: some View {
-        if ui.page != .library {
+        if ui.page != .library && ui.page != .me {
             ZStack(alignment: .trailing) {
                 ContactsList(workspace: workspace, agents: agents)
                     .frame(width: ui.railOpen ? (ui.agentsVisible ? ui.agentRailWidth : 252) : 74)
@@ -86,7 +92,25 @@ struct MainView: View {
         let _ = nexAgentSkinRaw
         let reader = AgentUI.shared.reader
         let reading = reader != nil && reader?.botID == workspace.selectedBotID && ui.page == .conversation && workspace.state != nil
+        let pastedPreview = AgentUI.shared.pastedTextPreview
+        let previewingCard: PastedTextCard? = {
+            guard !reading, let pastedPreview, pastedPreview.botID == workspace.selectedBotID,
+                  ui.page == .conversation, workspace.state != nil else { return nil }
+            return AgentUI.shared.pastedTextCards[pastedPreview.botID]?.first { $0.id == pastedPreview.cardID }
+        }()
+        let hasRightDrawer = reading || previewingCard != nil
         HStack(spacing: 0) {
+            if ui.navRailOpen {
+                WorkspaceNavRail(
+                    active: ui.rootTab,
+                    botUnread: totalBotUnread,
+                    agentWaiting: agentWaitingCount,
+                    initial: workspace.account?.initial ?? "N",
+                    connected: workspace.connection == .connected,
+                    onCollapse: { ui.navRailOpen = false },
+                    onSelect: { ui.selectTab($0) }
+                )
+            }
             contactRail
             VStack(spacing: 0) {
                 UpdateBanner()
@@ -100,16 +124,18 @@ struct MainView: View {
                             .padding(.top, 28).background(Theme.card)
                     case .agents:
                         AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                    case .me:
+                        MacMeView(workspace: workspace)
                     case .conversation:
                         if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                             if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                            else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !reading || windowWidth >= 1380).id(id) }
+                            else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: !hasRightDrawer || windowWidth >= 1380).id(id) }
                         } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
                         else { EmptyChat(noAgents: false) }
                     }
                 }
             }
-            .frame(minWidth: reading ? 200 : 340, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: hasRightDrawer ? 200 : 340, maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 if ui.agentsVisible {
                     Theme.nexAgentCanvas.ignoresSafeArea()
@@ -121,8 +147,25 @@ struct MainView: View {
                     .frame(width: min(560, max(248, windowWidth * 0.32)))
                     .padding(.top, 28)
                     .overlay(alignment: .leading) { Divider() }
+            } else if let previewingCard, let botID = pastedPreview?.botID {
+                PastedTextPreviewPane(
+                    card: previewingCard,
+                    surface: .chat,
+                    onShowInInput: {
+                        let conv = workspace.conversation(for: botID)
+                        conv.draft = PastedTextCard.appendToDraft(conv.draft, cardText: previewingCard.text)
+                        AgentUI.shared.pastedTextCards[botID]?.removeAll { $0.id == previewingCard.id }
+                        AgentUI.shared.pastedTextPreview = nil
+                        ui.composerFocusTick += 1
+                    },
+                    onClose: { AgentUI.shared.pastedTextPreview = nil }
+                )
+                .id(previewingCard.id)
+                .frame(width: min(520, max(280, windowWidth * 0.32)))
+                .padding(.top, 28)
+                .overlay(alignment: .leading) { Divider() }
             }
-            if panelOpen, !reading || windowWidth >= 1380, let id = workspace.selectedBotID {
+            if panelOpen, !hasRightDrawer || windowWidth >= 1380, let id = workspace.selectedBotID {
                 InspectorView(workspace: workspace, botID: id)
                     .frame(width: 296)
                     .background {
@@ -138,6 +181,17 @@ struct MainView: View {
             }
         }
         .background { WorkspaceSurface(kind: ui.agentsVisible ? .nexAgent : .stage) }
+        .overlay(alignment: .leading) {
+            if !ui.navRailOpen {
+                WorkspaceNavRailExpandHandle(
+                    agentSurface: ui.agentsVisible,
+                    botUnread: ui.rootTab != .bot ? totalBotUnread : 0,
+                    agentWaiting: ui.rootTab != .agent ? agentWaitingCount : 0,
+                    onExpand: { ui.navRailOpen = true }
+                )
+            }
+        }
+        .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.28), value: ui.navRailOpen)
         .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: ui.railOpen)
         .animation(.timingCurve(0.3, 0.7, 0.2, 1, duration: 0.36), value: panelOpen)
         .ignoresSafeArea(.container, edges: .top)
@@ -148,8 +202,6 @@ struct MainView: View {
         .onChange(of: ui.page == .todos) { _, visible in
             if !visible { selectedTodo = nil }
         }
-        .overlay { if ui.accountMenuOpen { accountMenuLayer } }
-        .animation(.easeOut(duration: 0.15), value: ui.accountMenuOpen)
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
             AppUpdater.shared.stop()
             await device.stop(revoke: true)
@@ -192,6 +244,7 @@ struct MainView: View {
                 if ui.page == .library { ui.page = .conversation }
             }
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             AppUpdater.shared.stop()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
@@ -199,15 +252,20 @@ struct MainView: View {
             if ui.agentsVisible || agents.notificationsOn { agents.reconnect() }
         }
         .onChange(of: ui.page == .conversation, initial: true) { _, visible in
-            if !visible { AgentUI.shared.reader = nil }
+            if !visible {
+                AgentUI.shared.reader = nil
+                AgentUI.shared.pastedTextPreview = nil
+            }
             workspace.setChatVisible(visible)
         }
         .onChange(of: workspace.selectedBotID) { _, next in
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             if let next { preferences.selectedAgentID = next }
         }
         .onChange(of: workspace.contentCacheScope) { old, new in
             AgentUI.shared.reader = nil
+            AgentUI.shared.pastedTextPreview = nil
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
         .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }
@@ -223,21 +281,6 @@ struct MainView: View {
                 agents.reconnect(force: true)
             }
         }
-    }
-
-    /// Click-away layer plus the account menu card above the account button, as in the web sidebar.
-    private var accountMenuLayer: some View {
-        ZStack(alignment: .bottomLeading) {
-            Color.clear.contentShape(Rectangle()).onTapGesture { ui.accountMenuOpen = false }
-            AccountMenu(dark: scheme == .dark,
-                        openSettings: { ui.openSettings() },
-                        toggleDark: { appearance = scheme == .dark ? "light" : "dark"; ui.accountMenuOpen = false },
-                        logout: { ui.accountMenuOpen = false; ui.logoutConfirmOpen = true })
-                .frame(width: 236)
-                .padding(.leading, ui.railOpen ? 16 : 12).padding(.bottom, 68)
-                .transition(.opacity.combined(with: .offset(y: 6)))
-        }
-        .onExitCommand { ui.accountMenuOpen = false }
     }
 }
 
@@ -309,7 +352,14 @@ func message(of error: Error) -> String {
                       let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
                       let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { mbLog("snapshot ERR no image"); break }
                 do { try png.write(to: URL(fileURLWithPath: arg)); mbLog("snapshot \(arg) \(image.width)x\(image.height)") } catch { mbLog("snapshot ERR \(error)") }
-            case "accountmenu": ui.accountMenuOpen.toggle()
+            case "accountmenu": ui.selectTab(.me)
+            case "tab":
+                switch arg {
+                case "bot": ui.selectTab(.bot)
+                case "agent": ui.selectTab(.agent)
+                case "me": ui.selectTab(.me)
+                default: break
+                }
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":

@@ -29,9 +29,12 @@ import {
 import {
   DEFAULT_TEAM_SETTINGS,
   buildTeamReportBrief,
+  buildTeamTaskBrief,
+  extractTeamBlockerInfo,
   isRunLive,
   isWorkerVisible,
   parseTeamSettings,
+  type CliTeamCardKind,
   type CliTeamDeviceConfig,
   type CliTeamFinding,
   type CliTeamFindingCount,
@@ -147,6 +150,8 @@ interface PlannedLaunchSpec {
   permissions?: CliPermissionMode;
   model?: string;
   effort?: string;
+  goal?: string;
+  brief?: string;
 }
 
 interface StoredTaskResult {
@@ -321,7 +326,14 @@ export class CliAgentTeamScheduler {
           type: "escalation",
           subject: `${String(row.name)} 启动结果待确认`,
           body: `Core 在启动工人 ${String(row.name)} 期间重启，启动结果未知。设备重连后会自动核对；也可以运行 \`nex status\` 查看状态，或用 \`nex stop ${String(row.name)}\` 清理。`,
-          payload: { cardKind: "escalation", workerName: String(row.name) },
+          payload: {
+            cardKind: "escalation",
+            workerName: String(row.name),
+            actorLabel: String(row.name),
+            brief: `工人 ${String(row.name)} 在 Core 重启期间启动，结果待确认。`,
+            blocker: "Core 重启期间启动工人，启动结果未知",
+            needsHelp: "等待设备重连核对，或检查状态后决定是否停止重派",
+          },
         });
       }
     }
@@ -1026,6 +1038,8 @@ export class CliAgentTeamScheduler {
     const afterNames = parseStringList(args.after, 20);
     const requestedModel = asStr(args.model, 200).trim() || undefined;
     const effort = asStr(args.effort, 32).trim() || undefined;
+    const explicitGoal = asStr(args.goal, 400).trim() || undefined;
+    const explicitBrief = asStr(args.brief ?? args.summary, 2000).trim() || undefined;
 
     if (effort && !isCliEffort(engine, effort)) return { ok: false, error: `${ENGINE_DISPLAY[engine]} 不支持推理强度：${effort}` };
 
@@ -1097,6 +1111,8 @@ export class CliAgentTeamScheduler {
       permissions: effectivePermissions,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      ...(explicitGoal ? { goal: explicitGoal } : {}),
+      ...(explicitBrief ? { brief: explicitBrief } : {}),
     };
     const workerId = id();
     const taskId = id();
@@ -1276,7 +1292,15 @@ export class CliAgentTeamScheduler {
           type: "escalation",
           subject: `${String(worker.name)} 启动失败`,
           body: `恢复/触发就绪任务「${String(task.title)}」(${String(worker.name)}) 失败：${launched.error}`,
-          payload: { cardKind: "escalation", workerName: String(worker.name) },
+          payload: {
+            cardKind: "escalation",
+            workerName: String(worker.name),
+            actorLabel: String(worker.name),
+            taskTitle: String(task.title),
+            brief: `工人 ${String(worker.name)} 启动失败：${launched.error}`,
+            blocker: launched.error,
+            needsHelp: "检查工人环境或重新派发任务",
+          },
         });
         this.scheduleDeliveryScan();
       }
@@ -1510,6 +1534,12 @@ export class CliAgentTeamScheduler {
       }
 
       const leadEngine = this.hub.session(leadKey)?.engine;
+      const taskBrief = buildTeamTaskBrief({
+        title: String(task.title),
+        goal: launchSpec.goal,
+        brief: launchSpec.brief,
+        body: spec,
+      });
       this.store.transaction(() => {
         this.store.run(
           "UPDATE cli_team_workers SET session_key=?, cwd=?, base_ref=?, status='active', updated_at=? WHERE id=?",
@@ -1532,11 +1562,15 @@ export class CliAgentTeamScheduler {
           payload: {
             cardKind: "task",
             taskTitle: String(task.title),
+            assignee: workerName,
+            workerName,
+            targetLabel: workerName,
             role: worker.role ? String(worker.role) : undefined,
+            ...(taskBrief.goal ? { goal: taskBrief.goal } : {}),
+            ...(taskBrief.brief ? { brief: taskBrief.brief } : {}),
             actorEngine: leadEngine,
             targetEngine: launchSpec.engine,
             targetSessionKey: started.key,
-            workerName,
             cwd: finalCwd,
             baseRef: baseRef ?? undefined,
           },
@@ -1724,21 +1758,32 @@ export class CliAgentTeamScheduler {
     }
 
     const leadEngine = this.hub.session(leadKey)?.engine;
+    const taskTitle = String(worker.title || workerName);
+    const followUpBrief = buildTeamTaskBrief({
+      title: taskTitle,
+      goal: asStr(args.goal, 400).trim() || undefined,
+      brief: asStr(args.brief ?? args.summary, 2000).trim() || undefined,
+      body,
+    });
     const mailId = this.enqueueMail({
       runId,
       sender: "lead",
       recipient: `worker:${workerId}`,
       type: "message",
-      subject: needsFollowUp ? `跟进要求 · ${String(worker.title || workerName)}` : `补充说明 · ${String(worker.title || workerName)}`,
+      subject: needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`,
       body,
       payload: {
         cardKind: "followup",
-        taskTitle: String(worker.title || workerName),
+        taskTitle,
+        assignee: workerName,
+        workerName,
+        targetLabel: workerName,
         role: worker.role ? String(worker.role) : undefined,
+        ...(followUpBrief.goal ? { goal: followUpBrief.goal } : {}),
+        ...(followUpBrief.brief ? { brief: followUpBrief.brief } : {}),
         actorEngine: leadEngine,
         targetEngine: String(worker.engine),
         targetSessionKey: String(worker.session_key),
-        workerName,
       },
     });
     this.store.audit("team.send", "cli_team_worker", workerId, { actor: `team:${runId}:lead`, runId, workerName, followUp });
@@ -2008,8 +2053,10 @@ export class CliAgentTeamScheduler {
       return { ok: false, error: "缺少或无效的 `--outcome`（必须为 `succeeded` 或 `failed`）" };
     }
     const outcome = rawOutcome as "succeeded" | "failed";
-    const rawBrief = asStr(args.brief, 2000).trim();
-    const body = asStr(args.body ?? args.text ?? args.brief, 64_000).trim();
+    const rawBrief = asStr(args.brief ?? args.summary, 2000).trim();
+    const rawBlocker = asStr(args.blocker ?? args.reason, 600).trim() || undefined;
+    const rawNeedsHelp = asStr(args.needsHelp ?? args.needs, 600).trim() || undefined;
+    const body = asStr(args.body ?? args.text ?? args.brief ?? args.summary, 64_000).trim();
     if (!body) return { ok: false, error: "缺少汇报内容，请使用 `--file <路径>`、`--brief` 或 `--text`" };
     const files = parseStringList(args.files, 100);
     const findings = parseFindings(args.findings);
@@ -2029,6 +2076,7 @@ export class CliAgentTeamScheduler {
 
     const taskId = String(dispatch.task_id);
     const task = this.store.get("SELECT * FROM cli_team_tasks WHERE id=?", taskId);
+    const taskTitle = String(worker.title || task?.title || worker.name);
     const ts = this.clock();
     const isReview =
       findings.length > 0 ||
@@ -2039,6 +2087,14 @@ export class CliAgentTeamScheduler {
       body,
       findings,
       isReview,
+      outcome,
+    });
+    const blockerInfo = extractTeamBlockerInfo({
+      blocker: rawBlocker,
+      needsHelp: rawNeedsHelp,
+      body,
+      brief,
+      kind: isReview ? "review" : "report",
       outcome,
     });
     const summary = brief || firstLine(body, 220);
@@ -2077,17 +2133,21 @@ export class CliAgentTeamScheduler {
         sender: `worker:${workerId}`,
         recipient: "lead",
         type: "report",
-        subject: `${String(worker.title || task?.title || worker.name)}`,
+        subject: taskTitle,
         body,
         payload: {
           cardKind: isReview ? "review" : "report",
           outcome,
           actorEngine: String(worker.engine),
+          actorLabel: String(worker.name),
           sourceSessionKey: worker.session_key ? String(worker.session_key) : undefined,
           workerId,
           workerName: String(worker.name),
+          taskTitle,
           role: worker.role ? String(worker.role) : undefined,
           ...(brief ? { brief } : {}),
+          ...(blockerInfo.blocker ? { blocker: blockerInfo.blocker } : {}),
+          ...(blockerInfo.needsHelp ? { needsHelp: blockerInfo.needsHelp } : {}),
           ...(findingCounts.length ? { findingCounts } : {}),
           ...(files.length ? { files } : {}),
           ...(findings.length ? { findings } : {}),
@@ -2122,25 +2182,43 @@ export class CliAgentTeamScheduler {
     const workerId = String(worker.id);
     const body = asStr(args.body ?? args.text, 32_000).trim();
     if (!body) return { ok: false, error: "缺少升级说明：`nex escalate --file <路径>` 或 `--text`" };
+    const rawBrief = asStr(args.brief ?? args.summary, 2000).trim() || undefined;
+    const rawBlocker = asStr(args.blocker ?? args.reason, 600).trim() || undefined;
+    const rawNeedsHelp = asStr(args.needsHelp ?? args.needs, 600).trim() || undefined;
 
     this.enforceMailRateLimit(run);
     this.clearNudge(workerId);
     this.clearStopped(workerId);
     this.recordWorkerAction(workerId, worker.session_key ? String(worker.session_key) : null);
 
+    const taskTitle = String(worker.title || worker.name);
+    const { brief } = buildTeamReportBrief({ brief: rawBrief, body, outcome: "failed" });
+    const blockerInfo = extractTeamBlockerInfo({
+      blocker: rawBlocker,
+      needsHelp: rawNeedsHelp,
+      body,
+      brief,
+      kind: "escalation",
+    });
+
     const mailId = this.enqueueMail({
       runId,
       sender: `worker:${workerId}`,
       recipient: "lead",
       type: "escalation",
-      subject: `阻塞升级 · ${String(worker.title || worker.name)}`,
+      subject: `阻塞升级 · ${taskTitle}`,
       body,
       payload: {
         cardKind: "escalation",
         actorEngine: String(worker.engine),
+        actorLabel: String(worker.name),
         sourceSessionKey: worker.session_key ? String(worker.session_key) : undefined,
         workerName: String(worker.name),
+        taskTitle,
         role: worker.role ? String(worker.role) : undefined,
+        ...(brief ? { brief } : {}),
+        ...(blockerInfo.blocker ? { blocker: blockerInfo.blocker } : {}),
+        ...(blockerInfo.needsHelp ? { needsHelp: blockerInfo.needsHelp } : {}),
       },
     });
     this.store.audit("team.escalate", "cli_team_worker", workerId, { actor: `team:${runId}:${String(worker.name)}`, mailId });
@@ -2206,7 +2284,15 @@ export class CliAgentTeamScheduler {
             type: "escalation",
             subject: `${depTargetName} 已阻塞（依赖 ${current.name} 未成功）`,
             body: `依赖工人 ${current.name} 以 ${current.reason} 结束，下游任务「${String(task.title)}」(${depTargetName}) 已标记为 blocked，未自动启动。`,
-            payload: { cardKind: "escalation", workerName: depTargetName },
+            payload: {
+              cardKind: "escalation",
+              workerName: depTargetName,
+              actorLabel: depTargetName,
+              taskTitle: String(task.title),
+              brief: `下游任务「${String(task.title)}」已阻塞，未自动启动。`,
+              blocker: `上游依赖工人 ${current.name} 未成功（${current.reason}）`,
+              needsHelp: "先处理上游失败任务，再决定是否重新派发",
+            },
           });
           if (workerId && !visited.has(depTargetName)) {
             visited.add(depTargetName);
@@ -2752,32 +2838,64 @@ export class CliAgentTeamScheduler {
 
     // First task to a worker (design §7.5)
     if (!isLead && type === "task") {
-      if (session.engine === "agy" || session.sendVia === "acp") {
-        const cardMeta = {
+      const canSendStructuredTask =
+        session.engine === "agy" ||
+        session.sendVia === "acp" ||
+        session.sendVia === "inbox" ||
+        session.sendVia === "daemon";
+      if (canSendStructuredTask) {
+        const assignee = typeof payload.assignee === "string" && payload.assignee.trim()
+          ? payload.assignee.trim()
+          : typeof payload.workerName === "string" && payload.workerName.trim()
+            ? payload.workerName.trim()
+            : ENGINE_DISPLAY[session.engine];
+        const taskTitle = typeof payload.taskTitle === "string" && payload.taskTitle.trim()
+          ? payload.taskTitle.trim()
+          : String(first.subject);
+        const taskBrief = buildTeamTaskBrief({
+          title: taskTitle,
+          goal: typeof payload.goal === "string" ? payload.goal : undefined,
+          brief: typeof payload.brief === "string" ? payload.brief : undefined,
+          body,
+        });
+        const cardMeta: Record<string, unknown> = {
           kind: "task",
-          heading: `主会话 → ${ENGINE_DISPLAY[session.engine]}${payload.role ? ` · ${String(payload.role)}` : ""}`,
-          subtitle: String(first.subject),
+          heading: `主会话 → ${assignee}${payload.role ? ` · ${String(payload.role)}` : ""}`,
+          subtitle: taskTitle,
           actorEngine: payload.actorEngine,
+          actorLabel: "主会话",
           targetEngine: session.engine,
+          targetLabel: assignee,
+          assignee,
+          workerName: assignee,
+          taskTitle,
           targetSessionKey: session.key,
           ...(payload.role ? { role: String(payload.role) } : {}),
+          ...(taskBrief.goal ? { goal: taskBrief.goal } : {}),
+          ...(taskBrief.brief ? { brief: taskBrief.brief } : {}),
         };
         const fullBody = [
           WORKER_RULES,
           "",
-          `任务：${String(first.subject)}`,
+          `任务：${taskTitle}`,
           payload.cwd ? `目录：${String(payload.cwd)}` : "",
           payload.baseRef ? `基线提交：${String(payload.baseRef)}` : "",
           "",
           body,
         ].filter(Boolean).join("\n");
+        const maxBytes = session.engine === "agy" || session.sendVia === "acp" ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
         const fullText = buildTeamEnvelope(cardMeta, fullBody);
-        // Never exceed the device send limit (MAX_SEND_TEXT = 32 KiB); oversized tasks stay in the ledger for `nex task`.
-        if (utf8ByteLength(fullText) <= MAX_SEND_TEXT) {
+        // Never exceed the channel send limit; oversized tasks stay in the ledger for `nex task`
+        // while keeping the compact card envelope so clients still render a rich dispatch card with summary.
+        if (utf8ByteLength(fullText) <= maxBytes) {
           return { text: fullText, coalesceAll: false };
         }
+        const pointerText = buildTeamEnvelope(cardMeta, WORKER_TERMINAL_TASK_LINE);
+        if (utf8ByteLength(pointerText) <= maxBytes) {
+          return { text: pointerText, coalesceAll: false };
+        }
       }
-      // Terminal workers (Claude, Codex) or oversized AGY tasks: fixed 1-line constant pointer.
+      // Terminal PTY workers (Claude, Codex with sendVia="terminal"): fixed 1-line constant pointer.
       return { text: WORKER_TERMINAL_TASK_LINE, coalesceAll: false };
     }
 
@@ -2792,42 +2910,95 @@ export class CliAgentTeamScheduler {
 
     if (this.supportsStructuredChannel(session, isLead, workerRow)) {
       const senderLabel = this.senderLabel(runId, String(first.sender));
-      const cardKind = typeof payload.cardKind === "string" ? payload.cardKind : (type === "message" ? "followup" : type === "notice" ? "nudge" : type);
+      const cardKind = (typeof payload.cardKind === "string"
+        ? payload.cardKind
+        : (type === "message" ? "followup" : type === "notice" ? "nudge" : type)) as CliTeamCardKind;
+      const workerName = typeof payload.workerName === "string" && payload.workerName.trim()
+        ? payload.workerName.trim()
+        : (isLead && senderLabel !== "NexAgent" ? senderLabel : (workerRow?.name ? String(workerRow.name) : undefined));
+      const assignee = typeof payload.assignee === "string" && payload.assignee.trim()
+        ? payload.assignee.trim()
+        : (!isLead ? (workerName ?? ENGINE_DISPLAY[session.engine]) : undefined);
+      const taskTitle = typeof payload.taskTitle === "string" && payload.taskTitle.trim()
+        ? payload.taskTitle.trim()
+        : String(first.subject);
+      const outcome = payload.outcome === "succeeded" || payload.outcome === "failed" ? payload.outcome : undefined;
+      const files = Array.isArray(payload.files) ? (payload.files as string[]) : [];
+      const findings = Array.isArray(payload.findings) ? (payload.findings as CliTeamFinding[]) : [];
+
+      let brief = typeof payload.brief === "string" && payload.brief.trim() ? payload.brief.trim() : undefined;
+      let goal = typeof payload.goal === "string" && payload.goal.trim() ? payload.goal.trim() : undefined;
+      let blocker = typeof payload.blocker === "string" && payload.blocker.trim() ? payload.blocker.trim() : undefined;
+      let needsHelp = typeof payload.needsHelp === "string" && payload.needsHelp.trim() ? payload.needsHelp.trim() : undefined;
+      let findingCounts = Array.isArray(payload.findingCounts) && payload.findingCounts.length
+        ? (payload.findingCounts as CliTeamFindingCount[])
+        : undefined;
+
+      if (cardKind === "task" || cardKind === "followup") {
+        const computed = buildTeamTaskBrief({ title: taskTitle, goal, brief, body });
+        if (!goal && computed.goal) goal = computed.goal;
+        if (!brief && computed.brief) brief = computed.brief;
+      } else if (cardKind === "report" || cardKind === "review" || cardKind === "escalation") {
+        if (!brief || (!findingCounts && cardKind === "review")) {
+          const computed = buildTeamReportBrief({
+            brief,
+            body,
+            findings: findings.length ? findings : undefined,
+            isReview: cardKind === "review",
+            outcome: cardKind === "escalation" ? "failed" : outcome,
+          });
+          if (!brief && computed.brief) brief = computed.brief;
+          if (!findingCounts && computed.findingCounts.length) findingCounts = computed.findingCounts;
+        }
+        if (!blocker || !needsHelp) {
+          const info = extractTeamBlockerInfo({ blocker, needsHelp, body, brief, kind: cardKind, outcome });
+          if (!blocker && info.blocker) blocker = info.blocker;
+          if (!needsHelp && info.needsHelp) needsHelp = info.needsHelp;
+        }
+      }
+
       const heading = isLead
-        ? `${senderLabel}${payload.role ? ` · ${String(payload.role)}` : ""}`
-        : `主会话 → ${ENGINE_DISPLAY[session.engine]}${payload.role ? ` · ${String(payload.role)}` : ""}`;
+        ? `${workerName ?? senderLabel}${payload.role ? ` · ${String(payload.role)}` : ""}`
+        : `主会话 → ${assignee ?? ENGINE_DISPLAY[session.engine]}${payload.role ? ` · ${String(payload.role)}` : ""}`;
       const cardMeta: Record<string, unknown> = {
         kind: cardKind,
         heading,
         subtitle: String(first.subject),
         ...(payload.actorEngine ? { actorEngine: payload.actorEngine } : {}),
+        actorLabel: typeof payload.actorLabel === "string" && payload.actorLabel.trim()
+          ? payload.actorLabel.trim()
+          : (isLead ? (workerName ?? senderLabel) : "主会话"),
         ...(payload.targetEngine ? { targetEngine: payload.targetEngine } : {}),
+        ...(assignee ? { targetLabel: assignee, assignee } : {}),
+        ...(workerName ? { workerName } : {}),
+        ...(taskTitle ? { taskTitle } : {}),
         ...(payload.sourceSessionKey ? { sourceSessionKey: payload.sourceSessionKey } : {}),
         ...(payload.targetSessionKey ? { targetSessionKey: payload.targetSessionKey } : {}),
         ...(payload.role ? { role: payload.role } : {}),
-        ...(payload.outcome ? { outcome: payload.outcome } : {}),
-        ...(typeof payload.brief === "string" && payload.brief.trim() ? { brief: payload.brief.trim() } : {}),
-        ...(Array.isArray(payload.findingCounts) && payload.findingCounts.length ? { findingCounts: payload.findingCounts } : {}),
-        ...(Array.isArray(payload.files) && payload.files.length ? { files: payload.files } : {}),
-        ...(Array.isArray(payload.findings) && payload.findings.length ? { findings: payload.findings } : {}),
+        ...(goal ? { goal } : {}),
+        ...(outcome ? { outcome } : {}),
+        ...(brief ? { brief } : {}),
+        ...(blocker ? { blocker } : {}),
+        ...(needsHelp ? { needsHelp } : {}),
+        ...(findingCounts?.length ? { findingCounts } : {}),
+        ...(files.length ? { files } : {}),
+        ...(findings.length ? { findings } : {}),
       };
       const leadExtra: string[] = [];
       if (isLead && type === "report") {
-        const files = Array.isArray(payload.files) ? (payload.files as string[]) : [];
-        const findings = Array.isArray(payload.findings) ? (payload.findings as CliTeamFinding[]) : [];
         if (files.length) leadExtra.push(`涉及文件：${files.join(", ")}`);
         if (findings.length) {
           leadExtra.push("审查问题：\n" + findings.map((f) => `  - [${f.severity}] ${f.file}${f.line ? `:${f.line}` : ""} ${f.issue}`).join("\n"));
         }
       }
-      const workerName = typeof payload.workerName === "string" ? payload.workerName : senderLabel;
+      const footerWorkerName = workerName ?? senderLabel;
       const workerId = typeof payload.workerId === "string"
         ? payload.workerId
         : (String(first.sender).startsWith("worker:") ? String(first.sender).slice("worker:".length) : "");
       const footer = type === "question"
         ? `\n\n答复方式：\`nex reply ${String(first.id)} --text "<你的答复>"\``
         : isLead && type === "report"
-          ? this.leadReportFooter(runId, workerId, workerName, cardKind === "review")
+          ? this.leadReportFooter(runId, workerId, footerWorkerName, cardKind === "review")
           : !isLead && type === "message"
             ? WORKER_FOLLOWUP_FOOTER
             : "";
@@ -2836,6 +3007,19 @@ export class CliAgentTeamScheduler {
       const maxBytes = session.engine === "agy" || session.sendVia === "acp" ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
       if (utf8ByteLength(fullText) <= maxBytes) {
         return { text: fullText, coalesceAll: false };
+      }
+      // Oversized structured message: deliver compact card envelope + 1-line `nex inbox` pointer
+      // so the transcript still renders a summary card while the receiving agent reads full body via `nex inbox`.
+      const count = mails.length;
+      const pointerLine = `[NexAgent] You have ${count} new team message${count === 1 ? "" : "s"}. Run \`nex inbox\`.`;
+      const compactMeta: Record<string, unknown> = {
+        ...cardMeta,
+        ...(files.length > 6 ? { files: files.slice(0, 6) } : {}),
+      };
+      delete compactMeta.findings;
+      const compactText = buildTeamEnvelope(compactMeta, pointerLine);
+      if (utf8ByteLength(compactText) <= maxBytes) {
+        return { text: compactText, coalesceAll: true };
       }
     }
 
@@ -2907,7 +3091,7 @@ export class CliAgentTeamScheduler {
       `SELECT d.id AS dispatch_id, d.task_id, d.worker_id, d.status AS dispatch_status, d.failures,
               w.run_id, w.name AS worker_name, w.status AS worker_status, w.session_key AS worker_session_key,
               w.workbench_id, w.cwd AS worker_cwd, w.base_ref AS worker_base_ref, w.role AS worker_role, w.engine AS worker_engine,
-              t.title AS task_title, t.spec AS task_spec, t.status AS task_status,
+              t.title AS task_title, t.spec AS task_spec, t.launch_json AS task_launch_json, t.status AS task_status,
               r.lead_key, r.status AS run_status, r.device_id
        FROM cli_team_dispatches d
        JOIN cli_team_workers w ON w.id = d.worker_id
@@ -2970,6 +3154,13 @@ export class CliAgentTeamScheduler {
           `worker:${workerId}`,
         );
         if (!existingTaskMail) {
+          const parsedLaunch = this.parseJson<Partial<PlannedLaunchSpec>>(row.task_launch_json);
+          const taskBrief = buildTeamTaskBrief({
+            title: String(row.task_title),
+            goal: typeof parsedLaunch?.goal === "string" ? parsedLaunch.goal : undefined,
+            brief: typeof parsedLaunch?.brief === "string" ? parsedLaunch.brief : undefined,
+            body: spec,
+          });
           this.enqueueMail({
             runId,
             sender: "lead",
@@ -2980,11 +3171,15 @@ export class CliAgentTeamScheduler {
             payload: {
               cardKind: "task",
               taskTitle: String(row.task_title),
+              assignee: workerName,
+              workerName,
+              targetLabel: workerName,
               role: row.worker_role ? String(row.worker_role) : undefined,
+              ...(taskBrief.goal ? { goal: taskBrief.goal } : {}),
+              ...(taskBrief.brief ? { brief: taskBrief.brief } : {}),
               actorEngine: leadEngine,
               targetEngine: String(row.worker_engine),
               targetSessionKey: sessionKey,
-              workerName,
               cwd: finalCwd,
               baseRef: row.worker_base_ref ? String(row.worker_base_ref) : undefined,
             },
@@ -3022,7 +3217,15 @@ export class CliAgentTeamScheduler {
           type: "escalation",
           subject: `${workerName} 启动失败`,
           body: `工人 ${workerName} 的延迟启动回执显示失败（${errorCode ?? "unknown"}），任务已记为 failed。`,
-          payload: { cardKind: "escalation", workerName },
+          payload: {
+            cardKind: "escalation",
+            workerName,
+            actorLabel: workerName,
+            taskTitle: String(row.task_title),
+            brief: `工人 ${workerName} 延迟启动失败（${errorCode ?? "unknown"}）。`,
+            blocker: `延迟启动回执失败（${errorCode ?? "unknown"}）`,
+            needsHelp: "检查设备状态或改派其他工人",
+          },
         });
         this.applyWorkerSettledTx(runId, workerName, "failed");
       });
@@ -3103,9 +3306,14 @@ export class CliAgentTeamScheduler {
         payload: {
           cardKind: "escalation",
           actorEngine: String(worker.engine),
+          actorLabel: String(worker.name),
           sourceSessionKey: sessionKey,
           workerName: String(worker.name),
+          taskTitle: String(worker.title || worker.name),
           role: worker.role ? String(worker.role) : undefined,
+          brief: `工人 ${String(worker.name)} 停下且经催促后仍未提交汇报。`,
+          blocker: "工人经催促后仍未调用 nex report",
+          needsHelp: "查看工人会话进展，决定继续跟进或停止工人",
         },
       });
       this.notifyRun(runId);
@@ -3176,7 +3384,17 @@ export class CliAgentTeamScheduler {
         type: "escalation",
         subject: `${String(worker.name)} 会话已意外停止`,
         body: `工人 ${String(worker.name)} 的会话在汇报前停止，本次指派已记为 failed。`,
-        payload: { cardKind: "escalation", actorEngine: String(worker.engine), sourceSessionKey: sessionKey, workerName: String(worker.name) },
+        payload: {
+          cardKind: "escalation",
+          actorEngine: String(worker.engine),
+          actorLabel: String(worker.name),
+          sourceSessionKey: sessionKey,
+          workerName: String(worker.name),
+          taskTitle: String(worker.title || worker.name),
+          brief: `工人 ${String(worker.name)} 的会话在汇报前意外停止。`,
+          blocker: "工人会话在汇报前意外停止",
+          needsHelp: "检查会话记录，决定重新派发或停止工人",
+        },
       });
       this.applyWorkerSettledTx(runId, String(worker.name), "failed");
     });
@@ -3408,6 +3626,8 @@ export class CliAgentTeamScheduler {
       ...(permissions ? { permissions } : {}),
       ...(parsed?.model ? { model: parsed.model } : worker.model ? { model: String(worker.model) } : {}),
       ...(parsed?.effort ? { effort: parsed.effort } : worker.effort ? { effort: String(worker.effort) } : {}),
+      ...(typeof parsed?.goal === "string" && parsed.goal.trim() ? { goal: parsed.goal.trim() } : {}),
+      ...(typeof parsed?.brief === "string" && parsed.brief.trim() ? { brief: parsed.brief.trim() } : {}),
     };
   }
 

@@ -148,15 +148,39 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(items[3].output, "Coordination update")
         let rows = CliTranscript.rows(items, active: false)
         XCTAssertEqual(rows.count, 4)
-        guard case .progress(_, let progressBlocks, _) = rows[1],
+        guard case .progress(_, let progressBlocks, _, let expandedByDefault) = rows[1],
               case .activity(_, let activityItems) = progressBlocks.first else {
             return XCTFail("expected peer messages to fold into progress activity")
         }
+        XCTAssertFalse(expandedByDefault)
         XCTAssertEqual(activityItems.map(\.id), ["t1", "q-agent", "q-cross"])
     }
 
+    func testGuidedTurnProgressStartsExpandedByDefault() throws {
+        let items = try decode([CliItem].self, [
+            ["kind": "user", "id": "u1", "ts": 1000, "text": "开始检查"],
+            ["kind": "tool", "id": "t1", "ts": 2000, "name": "Bash", "input": "ls", "status": "ok"],
+            ["kind": "user", "id": "guide:g1", "ts": 3000, "text": "顺便看下测试"],
+            ["kind": "tool", "id": "t2", "ts": 4000, "name": "Bash", "input": "pnpm test", "status": "ok"],
+            ["kind": "assistant", "id": "a1", "ts": 5000, "text": "检查完毕"],
+        ])
+        let rows = CliTranscript.rows(items, active: false)
+        let progressFlags = rows.compactMap { row -> Bool? in
+            if case .progress(_, _, _, let expanded) = row { return expanded }
+            return nil
+        }
+        XCTAssertEqual(progressFlags, [true, true])
+    }
+
     func testHTTPStatusWordingWithoutServerText() {
-        XCTAssertEqual(CoreClient.httpError(status: 502, data: Data("<html><h1>502 Bad Gateway</h1></html>".utf8)).message, "服务暂时不可用，可能正在更新，请稍后重试")
+        let badGateway = CoreClient.httpError(status: 502, data: Data("<html><h1>502 Bad Gateway</h1></html>".utf8), requestID: "req-502")
+        XCTAssertEqual(badGateway.message, "网关连接异常（502），请稍后重试")
+        XCTAssertEqual(badGateway.status, 502)
+        XCTAssertEqual(badGateway.requestID, "req-502")
+        let unavailable = CoreClient.httpError(status: 503, data: Data("<html><h1>503 Service Unavailable</h1></html>".utf8), requestID: "req-503")
+        XCTAssertEqual(unavailable.message, "服务暂时不可用（503），可能正在更新，请稍后重试")
+        XCTAssertEqual(unavailable.status, 503)
+        XCTAssertEqual(unavailable.requestID, "req-503")
         XCTAssertEqual(CoreClient.httpError(status: 400, data: Data(#"{"error":"名称不能为空"}"#.utf8)).message, "名称不能为空")
     }
 

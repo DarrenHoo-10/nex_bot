@@ -233,9 +233,13 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
       return {};
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-settings" })); });
-    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
+    expect(container.querySelector(".workspace-tabs-bottom")).toBeTruthy();
+    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-bottom [data-tab="me"]')!.click(); });
+    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
+    expect(container.querySelector(".workspace-tabs-bottom")).toBeTruthy();
+    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
+    expect(container.querySelector(".workspace-tabs-bottom")).toBeNull();
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
     expect(container.querySelector('button[aria-label="返回设置"]')).toBeNull();
@@ -250,6 +254,10 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     await act(async () => { backBtn.click(); });
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
+
+    await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
+    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
+    expect(container.querySelector(".workspace-tabs-bottom")).toBeTruthy();
   } finally {
     window.matchMedia = originalMatchMedia;
   }
@@ -1094,15 +1102,14 @@ it("scrolls to the latest message by default when there are no unread messages, 
     expect(container.querySelector('[data-unread-target="true"]')).toBeNull();
     expect(transcriptTop()).toBe(400);
 
-    // Open Settings and return to the same assistant: the newly mounted transcript must jump to bottom again.
-    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
-    const settingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
+    // Open Settings via the Me tab and return to the Bot tab: the newly mounted transcript must jump to bottom again.
+    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-rail [data-tab="me"]')!.click(); });
+    const settingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { settingsBtn.click(); });
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
-    expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeTruthy();
-    expect(container.querySelector(".contact-sidebar .agent-session-groups")).toBeNull();
+    expect(container.querySelector(".contact-sidebar")).toBeNull();
 
-    await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-rail [data-tab="bot"]')!.click(); });
     expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
     expect(transcriptTop()).toBe(400);
   } finally {
@@ -1141,9 +1148,12 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
       headers: { "Content-Type": "application/json" },
     }),
   );
-  const openSettingsFromMenu = async () => {
-    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click(); });
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>('.account-menu [role="menuitem"]')].find((el) => el.textContent === "设置")!;
+  const clickTab = async (tab: "bot" | "agent" | "me") => {
+    await act(async () => { container.querySelector<HTMLButtonElement>(`.workspace-tabs-rail [data-tab="${tab}"]`)!.click(); });
+  };
+  const openSettingsFromMe = async () => {
+    await clickTab("me");
+    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
   };
   try {
@@ -1156,50 +1166,35 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "nexagent-settings-return" })); });
 
-    // Switch into NexAgent mode and let the session snapshot populate the left sidebar.
-    await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    // Switch into NexAgent mode via the Agent tab and let the session snapshot populate the left sidebar.
+    expect(container.querySelector(".mode-switcher-button")).toBeNull();
+    await clickTab("agent");
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
 
     const directoryReads = () => fetchSpy.mock.calls.filter(([url]) => url === "/api/cli-agents").length;
     expect(directoryReads()).toBe(1);
-    await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    await clickTab("bot");
     expect(container.querySelector('[data-page="cli"]')).toBeNull();
-    await act(async () => { container.querySelector<HTMLButtonElement>(".mode-switcher-button")!.click(); });
+    await clickTab("agent");
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     expect(directoryReads()).toBe(1);
 
-    // Open Settings from NexAgent's account menu: left sidebar must remain NexAgent's session list.
-    await openSettingsFromMenu();
+    // Open Me tab and Settings: Me hides the contact sidebar and Settings returns cleanly to Me.
+    await openSettingsFromMe();
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
     expect(container.querySelector(".preferences-page")).toBeTruthy();
-    expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
-    expect(container.querySelector('.contact-sidebar [data-agent="agent"]')).toBeNull();
-    expect(container.querySelector(".mode-switcher-button")?.getAttribute("aria-label")).toBe("切换到 NexBot");
-    expect(container.querySelector(".agent-session-groups .cli-row.is-selected")).toBeNull();
-    const exitBtn = container.querySelector<HTMLButtonElement>(".settings-exit-button")!;
-    expect(exitBtn.getAttribute("aria-label")).toBe("返回 NexAgent");
-
-    // Picking a session from the left NexAgent list leaves Settings and opens that session.
-    const sessionBtn = [...container.querySelectorAll<HTMLButtonElement>(".agent-session-groups .cli-row-main")].find((el) => el.textContent?.includes("修复登录"))!;
-    await act(async () => { sessionBtn.click(); });
-    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
-    expect(container.querySelector(".preferences-page")).toBeNull();
-    expect(container.querySelector(".agent-session-groups .cli-row.is-selected")?.textContent).toContain("修复登录");
-
-    // Clicking 新建会话 from the left NexAgent list while Settings is open leaves Settings and opens the composer.
-    await openSettingsFromMenu();
-    expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
-    await act(async () => { container.querySelector<HTMLButtonElement>(".agent-session-groups .na-new-session")!.click(); });
-    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
-    expect(container.querySelector(".na-new")).toBeTruthy();
-
-    // Returning from Settings via 返回 NexAgent restores NexAgent instead of falling back to NexBot.
-    await openSettingsFromMenu();
+    expect(container.querySelector(".contact-sidebar")).toBeNull();
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
+    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
+    expect(container.querySelector(".me-page")).toBeTruthy();
+
+    // Switching back to the Agent tab restores NexAgent cleanly without refetching the directory.
+    await clickTab("agent");
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
     expect(container.querySelector('[data-page="agent"]')).toBeNull();
+    expect(directoryReads()).toBe(1);
   } finally {
     fetchSpy.mockRestore();
   }
@@ -1412,8 +1407,8 @@ describe("Web todo surfaces", () => {
       await click(container.querySelector<HTMLButtonElement>(`.period-switch [aria-label="${view}"]`)!);
       expect(container.querySelector(".unscheduled-tray")?.textContent).toContain("收件箱条目");
     }
-    await click(container.querySelector<HTMLButtonElement>(".workspace-account-name")!);
-    await click(button(container.querySelector(".account-menu")!, "设置"));
+    await click(container.querySelector<HTMLButtonElement>('.workspace-tabs-rail [data-tab="me"]')!);
+    await click(button(container.querySelector(".me-menu-card")!, "设置"));
     const preference = container.querySelector<HTMLInputElement>(".preferences-page .todo-preference input")!;
     expect(preference.closest("label")?.textContent).toBe("每天首次打开时显示");
     expect(preference.checked).toBe(false);

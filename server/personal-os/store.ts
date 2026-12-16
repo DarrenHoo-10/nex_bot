@@ -23,7 +23,7 @@ import { clipTokens, tokens } from "./token-estimate.ts";
 import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
-import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
+import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
@@ -857,6 +857,10 @@ CREATE TABLE personal_connector_deliveries (
     if (!this.get("SELECT version FROM schema_migrations WHERE version=93")) this.transaction(() => {
       this.db.exec(memoryLibrarySchema);
       this.insert("schema_migrations", { version: 93, checksum: hash(memoryLibrarySchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=94")) this.transaction(() => {
+      this.db.exec(todoAttachmentsSchema);
+      this.insert("schema_migrations", { version: 94, checksum: hash(todoAttachmentsSchema), applied_at: now() });
     });
     this.db.exec("PRAGMA secure_delete=ON;");
   }

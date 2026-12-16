@@ -3,7 +3,6 @@ import { AssistantActions } from "./AssistantActions";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BookOpen, ListTodo, PanelLeftClose, PanelLeftOpen, Plus, Search, X } from "lucide-react";
 import { BrandMark } from "./BrandMark";
-import { ModeSwitcher } from "./ModeSwitcher";
 import { companionState } from "../avatars/appearance";
 import { AgentAvatar as Avatar } from "./AgentAvatar";
 import { agentModeAvailable, busyJob, desktop, str, taskPhrase, type State } from "../api";
@@ -14,7 +13,7 @@ import { ConversationSearch, type ConversationMatch } from "./ConversationSearch
 interface Props {
   onAction:(id:string,action:"delete"|"reset_memory")=>void;
   state: State; selectedId: string; page: string; search: string; pinned: string[];
-  accountFooter: ReactNode; userName: string; connected: boolean; open: boolean; collapsed: boolean;
+  bottomBar?: ReactNode; userName: string; connected: boolean; open: boolean; collapsed: boolean;
   onSearch(value: string): void; onSelect(id: string): void; onPage(page: string): void;
   onSearchResult(match: ConversationMatch): void;
   groupId?: string; onGroup?(id: string, seq?: number): void; onCreateGroup?(): void;
@@ -37,16 +36,14 @@ export function ContactSidebar(props: Props) {
   const [createOpen, setCreateOpen] = useState(false);
   const contacts = state.bots;
   const summary = state.todoSummary;
-  const waiting = state.cliAgents?.waiting ?? 0;
   const agentMode = modes && (page === "cli" || Boolean(props.agent));
   const create = agentMode && props.agent ? { label: "新建会话", run: props.agent.onCreate } : { label: props.onCreateGroup ? "添加联系人" : "添加 Agent", run: props.onCreateGroup ? () => setCreateOpen(v => !v) : props.onCreate };
   const groups = [{ title: "置顶", items: contacts.filter((bot) => pinned.includes(str(bot.id))) }, { title: "我的 Agent", items: contacts.filter((bot) => !pinned.includes(str(bot.id))) }];
   return <>
     {props.open && <button className="sidebar-scrim" aria-label="关闭联系人列表" onClick={props.onClose}/>}
     <aside className={`contact-sidebar glass ${props.open ? "is-open" : ""}`} data-collapsed={collapsed || undefined} aria-label="联系人与导航">
-      <div className="workspace-brand">{collapsed ? null : <>{modes ? <ModeSwitcher mode={agentMode ? "agent" : "bot"} waiting={waiting} onMode={(mode) => props.onPage(mode === "agent" ? "cli" : "agent")}/> : desktop ? <><BrandMark size={30}/><strong>NexBot</strong></> : <a className="workspace-home-link" href="#home" aria-label="NexBot 首页" title="返回首页"><BrandMark size={30}/><strong>NexBot</strong></a>}<button className="icon-button sidebar-dismiss" aria-label="收起联系人列表" onClick={props.onClose}><PanelLeftClose size={17}/></button>{/* NexAgent's list has its own 新建会话 button */}{agentMode && props.agent?.list ? null : <button className="icon-button" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={19}/></button>}</>}<button type="button" className="icon-button rail-toggle" aria-label={collapsed ? "展开左栏" : "收起左栏"} title={collapsed ? "展开左栏" : "收起左栏"} aria-expanded={!collapsed} onClick={props.onToggle}>{collapsed ? <PanelLeftOpen size={17}/> : <PanelLeftClose size={17}/>}</button></div>
+      <div className="workspace-brand">{collapsed ? null : <>{agentMode ? <div className="workspace-brand-title"><BrandMark size={26} agent/><strong>NexAgent</strong></div> : desktop ? <div className="workspace-brand-title"><BrandMark size={26}/><strong>NexBot</strong></div> : <a className="workspace-home-link" href="#home" aria-label="NexBot 首页" title="返回首页"><BrandMark size={26}/><strong>NexBot</strong></a>}<button className="icon-button sidebar-dismiss" aria-label="收起联系人列表" onClick={props.onClose}><PanelLeftClose size={17}/></button>{/* NexAgent's list has its own 新建会话 button */}{agentMode && props.agent?.list ? null : <button className="icon-button" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={19}/></button>}</>}<button type="button" className="icon-button rail-toggle" aria-label={collapsed ? "展开左栏" : "收起左栏"} title={collapsed ? "展开左栏" : "收起左栏"} aria-expanded={!collapsed} onClick={props.onToggle}>{collapsed ? <PanelLeftOpen size={17}/> : <PanelLeftClose size={17}/>}</button></div>
       {createOpen && !agentMode && <div className="group-create-menu"><button onClick={()=>{setCreateOpen(false);props.onCreate();}}>创建助手</button><button onClick={()=>{setCreateOpen(false);props.onCreateGroup?.();}}>新建群组</button></div>}
-      {collapsed && modes ? <button type="button" className={`contact-item todo-entry cli-entry`} data-unread={(!agentMode && waiting > 0) || undefined} aria-label={agentMode ? "切换到 NexBot" : waiting > 0 ? `切换到 NexAgent，${waiting} 个等你处理` : "切换到 NexAgent"} title={agentMode ? "切换到 NexBot" : "切换到 NexAgent"} onClick={() => props.onPage(agentMode ? "agent" : "cli")}><BrandMark size={22} agent={!agentMode}/>{!agentMode && waiting > 0 && <span className="contact-unread" data-testid="cli-waiting">{waiting}</span>}</button> : null}
       {agentMode ? <>
       {collapsed ? null : <div className="contact-groups agent-session-groups">{props.agent?.list}</div>}
       </> : <>
@@ -70,7 +67,7 @@ export function ContactSidebar(props: Props) {
       </div>
       </>}
       {collapsed ? <button type="button" className="icon-button dock-add" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={19}/></button> : null}
-      {props.accountFooter}
+      {props.bottomBar}
     </aside>
   </>;
 }

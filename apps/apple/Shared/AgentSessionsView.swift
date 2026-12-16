@@ -118,12 +118,12 @@ struct AgentSessionsView: View {
         let canViewTimeline = workspace.state?.workspaceAdmin == true
         return AgentSessionList(
             model: model,
-            selected: composing == nil ? model.selectedKey : nil,
-            onSelect: { key in composing = nil; onSelect(key) },
-            onCreate: { composing = AgentNewTarget(session: model.selected) },
-            onNew: { composing = AgentNewTarget(deviceId: $0, cwd: $1) },
-            onTimeline: canViewTimeline ? { timelineOpen = true } : nil,
-            timelineSelected: canViewTimeline && timelineOpen
+            selected: composing == nil && !(canViewTimeline && timelineOpen) ? model.selectedKey : nil,
+            onSelect: { key in timelineOpen = false; composing = nil; onSelect(key) },
+            onCreate: { timelineOpen = false; pushed = nil; composing = AgentNewTarget(session: model.selected) },
+            onNew: { timelineOpen = false; pushed = nil; composing = AgentNewTarget(deviceId: $0, cwd: $1) },
+            onTimeline: canViewTimeline ? { composing = nil; pushed = nil; timelineOpen = true } : nil,
+            timelineSelected: canViewTimeline && timelineOpen && composing == nil
         )
     }
     #endif

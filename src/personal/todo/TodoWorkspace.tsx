@@ -1,4 +1,6 @@
 import { todoStatusLabels as labels } from "./TodoSurfaces";
+import { TodoAttachmentLightbox, TodoAttachmentsSection } from "./TodoAttachments";
+import "./todo-attachments.css";
 import { editableDate, moveResultText, newTodo, todoListRevision, useTodoCache, useTodoSnapshot, type TodoAction, type TodoCache } from "./todo-api";
 import {
   useEffect,
@@ -19,6 +21,7 @@ import {
   CircleCheck,
   FileText,
   Flag,
+  Image as ImageIcon,
   ListTodo,
   Loader2,
   PanelLeftOpen,
@@ -177,9 +180,11 @@ function TodoCalendar({
   type ModalKind = "new" | "edit" | "result" | "revise" | "delete" | null;
   const [modal, setModalState] = useState<ModalKind>(null),
     [editing, setEditing] = useState<Item | null>(null),
-    [newId, setNewId] = useState(crypto.randomUUID());
+    [newId, setNewId] = useState(crypto.randomUUID()),
+    [lightboxId, setLightboxId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const task = items.find((x) => x.id === selected);
+  const taskImages = (task?.attachments ?? []).filter((a) => a.mime.startsWith("image/"));
   const setModal = (value: ModalKind) => {
     if (busy) return;
     if (value === "edit") setEditing(task ?? null);
@@ -187,20 +192,27 @@ function TodoCalendar({
     setModalState(value);
   };
   useEffect(() => {
+    setLightboxId(null);
+  }, [selected]);
+  useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(""), 3000);
     return () => clearTimeout(timer);
   }, [toast]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !modal) setSelected(null);
+      if (e.key === "Escape" && !modal && !lightboxId) setSelected(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [modal]);
+  }, [modal, lightboxId]);
   useEffect(() => {
     if (!backRef) return;
     backRef.current = () => {
+      if (lightboxId) {
+        setLightboxId(null);
+        return true;
+      }
       if (modal) {
         setModalState(null);
         return true;
@@ -214,7 +226,7 @@ function TodoCalendar({
     return () => {
       backRef.current = undefined;
     };
-  }, [backRef, modal, selected]);
+  }, [backRef, lightboxId, modal, selected]);
   const save = async (fields: object, message = "已保存待办") => {
     const saved = await cache.save(fields);
     if (saved) setToast(message);
@@ -383,6 +395,12 @@ function TodoCalendar({
               <span>
                 <ListTodo size={12} />
                 {item.steps.filter((s) => s.done).length}/{item.steps.length}
+              </span>
+            )}
+            {item.attachments && item.attachments.length > 0 && (
+              <span>
+                <ImageIcon size={12} />
+                {item.attachments.length}
               </span>
             )}
           </span>
@@ -928,6 +946,12 @@ function TodoCalendar({
                 </div>
                 <p>{task.description || "还没有添加说明"}</p>
               </section>
+              {task.attachments && task.attachments.length > 0 && (
+                <TodoAttachmentsSection
+                  attachments={task.attachments}
+                  onOpenImage={setLightboxId}
+                />
+              )}
               {task.steps.length > 0 && (
                 <section className="todo-checklist">
                   <div className="todo-section-title">
@@ -1312,6 +1336,14 @@ function TodoCalendar({
               </button>
             </div>
           </Modal>
+        )}
+        {lightboxId && taskImages.length > 0 && (
+          <TodoAttachmentLightbox
+            images={taskImages}
+            activeId={lightboxId}
+            onSelect={setLightboxId}
+            onClose={() => setLightboxId(null)}
+          />
         )}
         {overlay}
       </div>

@@ -11,11 +11,23 @@ public struct CoreError: Error, LocalizedError, Sendable, Equatable {
     public var code: String?
     /// Underlying `URLError.Code`, when `kind == .network` came from `URLSession`.
     public var urlErrorCode: URLError.Code?
+    /// Server-assigned `X-Request-Id` header (or JSON `requestId`) for tracing failed requests.
+    public var requestID: String?
 
-    public init(kind: Kind, message: String, status: Int? = nil, code: String? = nil, urlErrorCode: URLError.Code? = nil) {
-        self.kind = kind; self.message = message; self.status = status; self.code = code; self.urlErrorCode = urlErrorCode
+    public init(kind: Kind, message: String, status: Int? = nil, code: String? = nil, urlErrorCode: URLError.Code? = nil, requestID: String? = nil) {
+        self.kind = kind; self.message = message; self.status = status; self.code = code; self.urlErrorCode = urlErrorCode; self.requestID = requestID
     }
     public var errorDescription: String? { message }
+
+    /// Concise structured diagnostic string (status, requestID, code, urlErrorCode) for client logs.
+    public var diagnosticSummary: String {
+        var parts = ["kind=\(kind)"]
+        if let status { parts.append("status=\(status)") }
+        if let requestID, !requestID.isEmpty { parts.append("requestId=\(requestID)") }
+        if let code, !code.isEmpty { parts.append("code=\(code)") }
+        if let urlErrorCode { parts.append("urlError=\(urlErrorCode.rawValue)") }
+        return parts.joined(separator: " ")
+    }
 
     public static func invalidOrigin(_ message: String) -> CoreError { .init(kind: .invalidOrigin, message: message) }
     public static let cancelled = CoreError(kind: .cancelled, message: "已取消")
@@ -82,7 +94,8 @@ public struct CoreError: Error, LocalizedError, Sendable, Equatable {
         case 408, 504: return "服务响应超时，结果待确认，请重试"
         case 413: return "内容太大，无法发送"
         case 429: return "请求太频繁，请稍后再试"
-        case 502, 503: return "服务暂时不可用，可能正在更新，请稍后重试"
+        case 502: return "网关连接异常（502），请稍后重试"
+        case 503: return "服务暂时不可用（503），可能正在更新，请稍后重试"
         case 500...: return "服务出错了，请稍后重试"
         default: return "请求失败，请稍后重试"
         }

@@ -26,6 +26,7 @@ import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
 import { TeamPanel } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
 import type { BackStep } from "../android-back";
+import type { PastedTextCard } from "../paste-cards";
 
 export interface SessionPaneProps {
   session: CliSessionView;
@@ -77,12 +78,14 @@ export interface SessionPaneProps {
   companionsEnabled?: boolean;
   /** Keep the composer focused when opening right after a new-session send. */
   autoFocusComposer?: boolean;
+  /** Opens a pasted long-text card in the right-side preview window. */
+  onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, sideCount = 0, compact, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -166,6 +169,11 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const visibleCards = pendingCards.length > 0
     ? [pendingCards[0]!, ...cards.filter((record) => cardState(record, now) !== "pending" && record.view.kind === "secret-reveal")]
     : cards;
+  const isModalRequest = (record: RequestRecord) =>
+    cardState(record, now) === "pending" && record.view.kind !== "secret-fill" && record.view.kind !== "secret-reveal";
+  const activeModalCard = visibleCards.find(isModalRequest);
+  const inlineCards = visibleCards.filter((record) => record !== activeModalCard);
+  const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
   const seenRequests = useRef(new Set<string>());
@@ -350,7 +358,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const deliveryLabel = uploadPreview ? "正在上传附件" : "";
   const progress = startFailure || deliveryLabel ? "" : session.online && session.state === "running" ? "执行中" : awaitingActive ? (awaiting?.resuming ? "正在恢复会话" : "等待回复") : "";
   const progressLabel = progress && session.engine === "codex" ? "输出中" : progress;
-  const working = useMemo(() => progressLabel && !compact ? { label: progressLabel } : undefined, [progressLabel, compact]);
+  const working = useMemo(() => progressLabel ? { label: progressLabel } : undefined, [progressLabel]);
   const guidedSet = useMemo(() => new Set(guides.map((guide) => guide.id)), [guides]);
   const pendingForTranscript = useMemo(
     () => [
@@ -397,7 +405,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     }
     noteTurnSend();
     // the message and the dots show before any request leaves
-    if (!compact) setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
+    setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
     setScrollPinNonce((n) => n + 1);
     try { return await deliver(text, known, delivery, echoId); }
@@ -599,9 +607,9 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           </div>
         </div>
       ) : null}
-      {visibleCards.length && onAnswer ? (
+      {inlineCards.length && onAnswer ? (
         <div className="cli-requests" role="region" aria-label="等你处理的请求">
-          {visibleCards.map((record) => (
+          {inlineCards.map((record) => (
             <RequestCard
               key={record.view.id}
               record={record}
@@ -610,6 +618,20 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
               queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
             />
           ))}
+        </div>
+      ) : null}
+      {activeModalCard && onAnswer ? (
+        <div className="cli-requests cli-request-modal-host" role="region" aria-label="等你处理的请求">
+          <RequestCard
+            key={activeModalCard.view.id}
+            record={activeModalCard}
+            now={now}
+            onAnswer={onAnswer}
+            queueCount={pendingCards.length}
+            minimized={minimizedRequestId === activeModalCard.view.id}
+            onMinimize={() => setMinimizedRequestId(activeModalCard.view.id)}
+            onExpand={() => setMinimizedRequestId(null)}
+          />
         </div>
       ) : null}
       {/* measured against the conversation and the request cards together, so a request does not squeeze it */}
@@ -637,6 +659,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
         companionsEnabled={companionsEnabled}
         autoFocus={autoFocusComposer}
         celebrateNonce={celebrateNonce}
+        onInspectPaste={onInspectPaste}
       />
       {failure && !compact ? <ModelFailureDialog reason={failure} onClose={() => setFailure(null)}/> : null}
     </section>
