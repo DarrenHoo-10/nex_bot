@@ -15,6 +15,13 @@ struct AgentTeamPanel: View {
     let onResume: (String) async throws -> Void
     let onCancel: (String) async throws -> Void
     let onStopWorker: (String, String) async throws -> Void
+    var onPeekSession: ((CliSessionKey) -> Void)? = nil
+    var onOpenSideSession: ((CliSessionKey) -> Void)? = nil
+    // Callers may pass actions; otherwise the Agent area injects them (AgentPinnedSessions.swift).
+    @Environment(\.agentPeekSession) private var envPeek
+    @Environment(\.agentPinSession) private var envPin
+    private var peekAction: ((CliSessionKey) -> Void)? { onPeekSession ?? envPeek.map { action in { key in action(key) } } }
+    private var pinAction: ((CliSessionKey) -> Void)? { onOpenSideSession ?? envPin.map { action in { key in action(key) } } }
 
     @State private var busyKey: String?
     @State private var confirmCancel = false
@@ -23,12 +30,29 @@ struct AgentTeamPanel: View {
     @State private var error = ""
 
     private var activeRun: CliTeamRunView? { runs.first { $0.status.isLive } }
-    private var activeWorkers: [CliTeamWorkerView] { activeRun?.visibleWorkers ?? [] }
+    private func panelWorkers(of run: CliTeamRunView) -> [CliTeamWorkerView] {
+        run.workers.filter { $0.isVisible || $0.status == .failed }
+    }
+    private var activeWorkers: [CliTeamWorkerView] { activeRun.map(panelWorkers) ?? [] }
     private var historyRuns: [(run: CliTeamRunView, workers: [CliTeamWorkerView])] {
         runs
             .filter { $0.id != activeRun?.id }
-            .map { ($0, $0.visibleWorkers) }
+            .map { ($0, panelWorkers(of: $0)) }
             .filter { !$0.1.isEmpty }
+    }
+    private var hasWorkerMenuActions: Bool {
+        if peekAction != nil { return true }
+        #if os(macOS)
+        if pinAction != nil { return true }
+        #endif
+        return false
+    }
+    private func failureReason(for worker: CliTeamWorkerView) -> String? {
+        guard worker.status == .failed else { return nil }
+        if let summary = worker.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return summary
+        }
+        return worker.sessionKey == nil ? "启动失败" : "已失败"
     }
 
     var body: some View {
@@ -231,12 +255,37 @@ struct AgentTeamPanel: View {
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .lineLimit(1)
+                        if let reason = failureReason(for: worker) {
+                            Text(reason)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.danger)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(worker.sessionKey == nil)
+
+            if let sessionKey = worker.sessionKey, hasWorkerMenuActions {
+                Menu {
+                    workerMenuItems(for: sessionKey)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                #endif
+                .accessibilityLabel("工人操作")
+            }
 
             if canStop {
                 Button {
@@ -252,13 +301,38 @@ struct AgentTeamPanel: View {
                 .disabled(busyKey != nil)
                 .help(stopping ? "停止中…" : "停止工人")
                 .accessibilityLabel("停止 \(worker.title)")
-            } else {
+            } else if worker.sessionKey != nil {
                 Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.6))
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(active ? Theme.nexAgentSoft : Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(active ? Theme.nexAgentAccent.opacity(0.45) : Theme.nexAgentBorder))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(active ? Theme.nexAgentAccent.opacity(0.45) : (worker.status == .failed ? Theme.danger.opacity(0.35) : Theme.nexAgentBorder))
+        )
+        .modifier(WorkerRowContextMenu(
+            sessionKey: worker.sessionKey,
+            enabled: hasWorkerMenuActions,
+            onPeekSession: peekAction,
+            onOpenSideSession: pinAction
+        ))
+    }
+
+    @ViewBuilder
+    private func workerMenuItems(for sessionKey: CliSessionKey) -> some View {
+        if let peekAction {
+            Button { peekAction(sessionKey) } label: {
+                Label("速览", systemImage: "eye")
+            }
+        }
+        #if os(macOS)
+        if let pinAction {
+            Button { pinAction(sessionKey) } label: {
+                Label("在右侧打开", systemImage: "sidebar.right")
+            }
+        }
+        #endif
     }
 
     private func alertRow(_ text: String) -> some View {
@@ -281,6 +355,35 @@ struct AgentTeamPanel: View {
                 self.error = CliErrorText.text(for: error, fallback: "操作失败")
             }
             busyKey = nil
+        }
+    }
+}
+
+private struct WorkerRowContextMenu: ViewModifier {
+    let sessionKey: CliSessionKey?
+    let enabled: Bool
+    let onPeekSession: ((CliSessionKey) -> Void)?
+    let onOpenSideSession: ((CliSessionKey) -> Void)?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled, let sessionKey {
+            content.contextMenu {
+                if let onPeekSession {
+                    Button { onPeekSession(sessionKey) } label: {
+                        Label("速览", systemImage: "eye")
+                    }
+                }
+                #if os(macOS)
+                if let onOpenSideSession {
+                    Button { onOpenSideSession(sessionKey) } label: {
+                        Label("在右侧打开", systemImage: "sidebar.right")
+                    }
+                }
+                #endif
+            }
+        } else {
+            content
         }
     }
 }

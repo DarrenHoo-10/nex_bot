@@ -63,6 +63,17 @@ public final class CliAgentsModel {
     public private(set) var teamIndex: CliTeamIndex = .empty
     /// Latest `attention` push from Core; nil until received or after disconnect/reconnect/account switch.
     public private(set) var attention: CliAttentionSnapshot?
+    /// Latest `GET /api/cli-agents/board` snapshot; nil until loaded or after disconnect/reconnect/account switch.
+    public private(set) var board: CliBoard?
+    /// Error text from the latest `refreshBoard()` failure, if any.
+    public private(set) var boardError: String?
+    /// Set by the task board view on appear/disappear to drive immediate load, 0.5s debounced updates, and 15s polling.
+    public var boardVisible = false {
+        didSet {
+            guard boardVisible != oldValue else { return }
+            updateBoardSync()
+        }
+    }
     /// Deduplicated session keys currently visible in the session list, for keyboard stepping.
     @ObservationIgnored public var visibleSessionKeys: [CliSessionKey] = []
     @ObservationIgnored private var seenTracker = CliAttentionSeenTracker()
@@ -121,6 +132,13 @@ public final class CliAgentsModel {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var workbenchGeneration = 0
     @ObservationIgnored private var teamGeneration = 0
+    @ObservationIgnored private var boardGeneration = 0
+    @ObservationIgnored private var boardRequest = 0
+    @ObservationIgnored private var boardDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var boardPollTask: Task<Void, Never>?
+    @ObservationIgnored var boardDebounceDuration: Duration = .milliseconds(500)
+    @ObservationIgnored var boardPollInterval: Duration = .seconds(15)
+    @ObservationIgnored var boardSleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     @ObservationIgnored private var snapshotRequest = 0
     @ObservationIgnored private var started = false
     @ObservationIgnored private var opened = false
@@ -266,6 +284,10 @@ public final class CliAgentsModel {
         let visible = sessions.filter { !isDeleted($0) && !isArchived($0) && !isSideSession($0) }
         return CliSessions.waitingCount(visible, asked: Set(pendingCounts.keys))
     }
+    /// Sidebar badge count for the 「任务」 entry, derived from existing `attention` and `teams` without fetching board.
+    public var openTaskCount: Int {
+        CliBoard.openBadgeCount(attention: attention, teams: teams)
+    }
     public var selected: CliSession? { selectedKey.flatMap { key in displaySessions.first { $0.key == key && !isDeleted($0) } } }
     public func device(_ id: String) -> CliDevice? { devices.first { $0.id == id } }
     /// The cards of a session: open ones and the ones closed lately, oldest first.
@@ -300,6 +322,7 @@ public final class CliAgentsModel {
         let stream = streamFactory?(self) ?? CliAgentStream(requestProvider: { [weak self] in await self?.streamRequest() })
         self.stream = stream
         attention = nil
+        clearBoard()
         streamRevision += 1
         opened = false
         eventTask = Task { [weak self] in
@@ -351,6 +374,7 @@ public final class CliAgentsModel {
         if let stream { Task { await stream.stop() } }
         stream = nil
         attention = nil
+        clearBoard()
         link = .idle
     }
 
@@ -371,6 +395,7 @@ public final class CliAgentsModel {
         deletedKeys.removeAll(); pendingRemovals.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
         attention = nil
+        clearBoard()
         seenGeneration &+= 1
         seenTracker.reset()
         visibleSessionKeys = []
@@ -384,7 +409,10 @@ public final class CliAgentsModel {
     /// with the fresh token while preserving all list and session subscriptions.
     public func reconnect(force: Bool = false) {
         guard let stream else { start(); return }
-        if force { attention = nil }
+        if force {
+            attention = nil
+            clearBoard()
+        }
         Task {
             let status = await stream.currentStatus()
             guard authorized, self.stream === stream else { return }
@@ -477,6 +505,85 @@ public final class CliAgentsModel {
     }
 
     public func refreshWorkbench() async { await refresh() }
+
+    // MARK: Task Board
+
+    public func refreshBoard() async {
+        guard authorized else { return }
+        boardRequest += 1
+        let req = boardRequest
+        let gen = boardGeneration
+        if board == nil { boardError = nil }
+        do {
+            let next = try await clientProvider().board()
+            guard authorized, gen == boardGeneration, req == boardRequest else { return }
+            if board != next { board = next }
+            if boardError != nil { boardError = nil }
+        } catch {
+            guard !Task.isCancelled, authorized, gen == boardGeneration, req == boardRequest else { return }
+            let coreErr = CoreError.wrap(error)
+            if coreErr.status == 404 {
+                boardError = "当前 Core 版本过旧，升级后可查看任务总览"
+            } else {
+                boardError = CliErrorText.text(for: error, fallback: "读取失败")
+            }
+        }
+    }
+
+    private func updateBoardSync() {
+        if boardVisible {
+            startBoardSync()
+        } else {
+            stopBoardSync()
+        }
+    }
+
+    private func startBoardSync() {
+        guard boardVisible, authorized else { return }
+        boardDebounceTask?.cancel(); boardDebounceTask = nil
+        boardPollTask?.cancel()
+        let gen = boardGeneration
+        let interval = boardPollInterval
+        let sleep = boardSleep
+        boardPollTask = Task { [weak self] in
+            if let self, self.boardVisible, self.boardGeneration == gen {
+                await self.refreshBoard()
+            } else {
+                return
+            }
+            while !Task.isCancelled {
+                do { try await sleep(interval) } catch { return }
+                guard !Task.isCancelled, let self, self.boardVisible, self.boardGeneration == gen else { return }
+                await self.refreshBoard()
+            }
+        }
+    }
+
+    private func stopBoardSync() {
+        boardDebounceTask?.cancel(); boardDebounceTask = nil
+        boardPollTask?.cancel(); boardPollTask = nil
+    }
+
+    private func scheduleBoardRefresh() {
+        guard boardVisible, authorized else { return }
+        boardDebounceTask?.cancel()
+        let gen = boardGeneration
+        let delay = boardDebounceDuration
+        let sleep = boardSleep
+        boardDebounceTask = Task { [weak self] in
+            do { try await sleep(delay) } catch { return }
+            guard !Task.isCancelled, let self, self.boardVisible, self.boardGeneration == gen else { return }
+            self.boardDebounceTask = nil
+            await self.refreshBoard()
+        }
+    }
+
+    private func clearBoard() {
+        boardGeneration &+= 1
+        stopBoardSync()
+        board = nil
+        boardError = nil
+    }
 
     // MARK: Attention & owner links
 
@@ -1662,7 +1769,10 @@ public final class CliAgentsModel {
         case .status(let status):
             fragments.removeAll()
             listBatch = nil
-            if status != .open { attention = nil }
+            if status != .open {
+                attention = nil
+                clearBoard()
+            }
             link = status
             if status == .open {
                 // Only HTTP carries deletedKeys. The first connection already has a snapshot in flight.
@@ -1672,6 +1782,9 @@ public final class CliAgentsModel {
                         guard let self, self.streamRevision == revision, self.connected else { return }
                         await self.refresh()
                     }
+                }
+                if boardVisible, boardPollTask == nil {
+                    startBoardSync()
                 }
                 opened = true
             } else if case .closed(let code) = status, code == CliAgentStream.unauthorizedCode {
@@ -1708,6 +1821,7 @@ public final class CliAgentsModel {
         case .team(let runs, let run):
             if let runs { setTeams(runs) }
             else if let run { mergeTeamRun(run) }
+            scheduleBoardRefresh()
         case .listFragment(let devices, let sessions):
             // The selected session may be in a later frame; publishing the first chunk would unmount it.
             if let devices {
@@ -1819,6 +1933,7 @@ public final class CliAgentsModel {
         case .attention(let views, let needsYou, let unread):
             let next = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
             if attention != next { attention = next }
+            scheduleBoardRefresh()
         case .summary, .pong, .termOpened, .termSize, .termClosed, .error:
             break
         }

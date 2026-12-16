@@ -63,6 +63,7 @@ final class UIState {
     }
     func toggleMode() { page = agentsVisible ? .conversation : .agents }
     var agentTimeline = false
+    var agentBoard = false
     /// The open NexAgent new-session composer target, shared between the left rail and detail pane.
     var agentComposing: AgentNewTarget?
     /// Both modes reuse the saved NexAgent width. Window constraints only affect the rendered width.

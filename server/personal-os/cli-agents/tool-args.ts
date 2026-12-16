@@ -1,6 +1,6 @@
 // Argument rules for the cli.* broker tools. Kept free of the hub so the policy
 // module can validate a call without pulling the session machinery in.
-import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
+import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
 
 export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.assign"] as const;
 export type CliToolAction = (typeof CLI_TOOL_ACTIONS)[number];
@@ -35,6 +35,15 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
     device();
     if (!CLI_ENGINES.includes(args.engine as CliEngine)) throw new Error("engine 须为 claude 或 codex");
     if (!isAbsoluteCwd(args.cwd)) throw new Error("cwd 须为绝对路径");
+    if (args.worktree !== undefined && typeof args.worktree !== "boolean") throw new Error("worktree 须为布尔值");
+    if (args.branch !== undefined) {
+      if (args.worktree !== true) throw new Error("branch 须与 worktree: true 一起传");
+      if (!isCliBranchName(args.branch) || !isSafeCliArg(args.branch)) throw new Error("branch 分支名不合法");
+    }
+    if (args.baseBranch !== undefined) {
+      if (args.worktree !== true) throw new Error("baseBranch 须与 worktree: true 一起传");
+      if (!isCliBranchName(args.baseBranch) || !isSafeCliArg(args.baseBranch)) throw new Error("baseBranch 基准分支名不合法");
+    }
   } else if (action === "cli.assign") {
     if (typeof args.botId !== "string" || !args.botId.trim() || args.botId.length > 100) throw new Error("botId 无效，请用 agent.directory 返回的 ID");
     if (args.key !== undefined) {
@@ -64,6 +73,7 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
           throw new Error(`doneWhen 最多 ${DISPATCH_DONE_WHEN_MAX} 条，每条是不超过 ${DISPATCH_DONE_WHEN_ITEM_MAX} 字的非空文字`);
         }
       }
+      if (args.shareDir !== undefined && typeof args.shareDir !== "boolean") throw new Error("shareDir 须为布尔值");
     }
   }
 }

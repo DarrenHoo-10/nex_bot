@@ -15,7 +15,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...api }));
 
-import { useSideChats, type SideChatHost } from "./use-side-chats";
+import { PINNED_SESSIONS_KEY, useSideChats, type SideChatHost, type SideChatOptions } from "./use-side-chats";
 
 const parent = session();
 type Chats = ReturnType<typeof useSideChats>;
@@ -23,20 +23,21 @@ let latest: Chats;
 let root: Root;
 let container: HTMLDivElement;
 
-function Harness(props: { sessions: ReturnType<typeof session>[]; host: SideChatHost }) {
-  latest = useSideChats(parent.key, props.sessions, props.host);
+function Harness(props: { parent?: ReturnType<typeof session>["key"] | null; sessions: ReturnType<typeof session>[]; host: SideChatHost; options?: SideChatOptions }) {
+  latest = useSideChats(props.parent === undefined ? parent.key : props.parent, props.sessions, props.host, props.options);
   return null;
 }
 
 const emptyHost = () => ({ meta: new Map<string, never>() as SideChatHost["meta"], refresh: vi.fn() });
-async function mount(host: SideChatHost, sessions = [parent]) {
-  await act(async () => { root.render(createElement(Harness, { sessions, host })); });
+async function mount(host: SideChatHost, sessions = [parent], extra?: { parent?: ReturnType<typeof session>["key"] | null; options?: SideChatOptions }) {
+  await act(async () => { root.render(createElement(Harness, { sessions, host, ...extra })); });
 }
 const open = (quote = "竞态条件", fresh = false) => act(async () => { await latest.open(parent, quote, "m1", fresh); });
 const send = (text: string) => act(async () => { await latest.send(latest.draft!, text); });
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.clear();
   for (const mock of Object.values(api)) mock.mockReset();
   api.branchSession.mockResolvedValue({ id: "row-side", parentId: "row-main", version: 1 });
   api.startSession.mockResolvedValue({ key: "dev1:claude:side1" });
@@ -216,5 +217,108 @@ describe("drafts and tabs", () => {
     await act(async () => { root.render(createElement(() => { latest = useSideChats(parent.key, [parent]); return null; })); });
     await open();
     expect(latest.tabs).toEqual([]);
+  });
+});
+
+describe("pinned sessions", () => {
+  const s2 = session({ nativeId: "s2", title: "二号任务" });
+  const s3 = session({ nativeId: "s3", title: "三号任务" });
+  const s4 = session({ nativeId: "s4", title: "四号任务" });
+  const s5 = session({ nativeId: "s5", title: "五号任务" });
+
+  it("pins globally across main-session switches, orders before side chats, and unpins on close", async () => {
+    const side = session({ nativeId: "side1", title: "侧聊", sideOf: parent.nativeId });
+    const all = [parent, side, s2, s3];
+    await mount(emptyHost(), all);
+
+    await act(async () => { latest.pin(s2.key); });
+    expect(latest.selected?.pinned).toBe(s2.key);
+    expect(latest.session?.key).toBe(s2.key);
+    expect(latest.tabs.map((tab) => tab.title)).toEqual(["二号任务", "侧聊"]);
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([s2.key]);
+
+    // Switching the main session keeps the pinned tab open and selected.
+    await mount(emptyHost(), all, { parent: s3.key });
+    expect(latest.tabs.map((tab) => tab.pinned)).toEqual([s2.key]);
+    expect(latest.selected?.pinned).toBe(s2.key);
+    expect(latest.session?.key).toBe(s2.key);
+
+    // Closing the pinned tab unpins it and updates localStorage.
+    await act(async () => { latest.close(latest.selected!.id); });
+    expect(latest.tabs).toEqual([]);
+    expect(latest.selected).toBeUndefined();
+    expect(localStorage.getItem(PINNED_SESSIONS_KEY)).toBeNull();
+  });
+
+  it("caps pinned tabs at 3 by replacing the earliest, and deduplicates re-pins", async () => {
+    const all = [parent, s2, s3, s4, s5];
+    await mount(emptyHost(), all);
+
+    await act(async () => { latest.pin(s2.key); });
+    await act(async () => { latest.pin(s3.key); });
+    await act(async () => { latest.pin(s4.key); });
+    expect(latest.pinned).toEqual([s2.key, s3.key, s4.key]);
+
+    // Re-pinning an existing one selects it without changing order or evicting.
+    await act(async () => { latest.pin(s3.key); });
+    expect(latest.pinned).toEqual([s2.key, s3.key, s4.key]);
+    expect(latest.selected?.pinned).toBe(s3.key);
+
+    // Pinning a 4th replaces the earliest (s2).
+    await act(async () => { latest.pin(s5.key); });
+    expect(latest.pinned).toEqual([s3.key, s4.key, s5.key]);
+    expect(latest.selected?.pinned).toBe(s5.key);
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([s3.key, s4.key, s5.key]);
+  });
+
+  it("restores persisted pins, drops missing sessions once loaded, and waits while unloaded", async () => {
+    localStorage.setItem(PINNED_SESSIONS_KEY, JSON.stringify([s2.key, "dev1:claude:gone", "bad-key", s3.key]));
+
+    // Before the snapshot loads, persisted pins are preserved without wiping storage.
+    await mount(emptyHost(), [], { options: { sessionsLoaded: false } });
+    expect(latest.tabs).toEqual([]);
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([s2.key, "dev1:claude:gone", "bad-key", s3.key]);
+
+    // Once sessions load, missing sessions are discarded from state and storage.
+    await mount(emptyHost(), [parent, s2, s3], { options: { sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([s2.key, s3.key]);
+    expect(latest.tabs.map((tab) => tab.pinned)).toEqual([s2.key, s3.key]);
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([s2.key, s3.key]);
+  });
+
+  it("hides a pinned tab while its session is active in the main pane, and hides all when disabled", async () => {
+    const all = [parent, s2, s3];
+    await mount(emptyHost(), all);
+    await act(async () => { latest.pin(s2.key); });
+    await act(async () => { latest.pin(s3.key); });
+    expect(latest.tabs.map((tab) => tab.pinned)).toEqual([s2.key, s3.key]);
+
+    // Opening s3 in the main pane hides s3's pinned tab without removing it from storage.
+    await mount(emptyHost(), all, { parent: s3.key });
+    expect(latest.tabs.map((tab) => tab.pinned)).toEqual([s2.key]);
+    expect(latest.selected).toBeUndefined();
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([s2.key, s3.key]);
+
+    // Returning to parent shows both again and restores selection on s3.
+    await mount(emptyHost(), all, { parent: parent.key });
+    expect(latest.tabs.map((tab) => tab.pinned)).toEqual([s2.key, s3.key]);
+    expect(latest.selected?.pinned).toBe(s3.key);
+
+    // On narrow viewports (pinnedEnabled: false), pinned tabs are hidden without clearing storage.
+    await mount(emptyHost(), all, { parent: parent.key, options: { pinnedEnabled: false } });
+    expect(latest.tabs).toEqual([]);
+    expect(latest.selected).toBeUndefined();
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([s2.key, s3.key]);
+  });
+
+  it("follows a pinned session key promotion via changeSession", async () => {
+    const promoted = session({ nativeId: "s2-new", title: "二号任务" });
+    await mount(emptyHost(), [parent, s2, promoted]);
+    await act(async () => { latest.pin(s2.key); });
+    await act(async () => { latest.changeSession(promoted.key); });
+    expect(latest.pinned).toEqual([promoted.key]);
+    expect(latest.selected?.pinned).toBe(promoted.key);
+    expect(latest.session?.key).toBe(promoted.key);
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([promoted.key]);
   });
 });

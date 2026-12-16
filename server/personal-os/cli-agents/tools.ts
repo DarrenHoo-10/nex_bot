@@ -3,9 +3,10 @@
 // same device checks, operation records and audit rows as the web client apply.
 // Which Agent may drive which session, and the dispatches a titled cli.send opens,
 // are decided in bot-links.ts.
+import { createHash } from "node:crypto";
 import { CLI_ERROR_TEXT, type CliItem } from "../../../shared/cli-agents.ts";
 import type { Row } from "../store.ts";
-import { hasDotSegment, normalizeCwd, type BotLinks } from "./bot-links.ts";
+import { hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR, type BotLinks } from "./bot-links.ts";
 import type { CliInputGuard } from "./attention.ts";
 import { CliOpError, type CliAgentHub } from "./hub.ts";
 import { isCliToolAction, validateCliToolArgs } from "./tool-args.ts";
@@ -54,12 +55,50 @@ export function readView(page: { items: CliItem[]; more: boolean }) {
   return { items, more, ...(more && first ? { before: first.id } : {}), ...(droppedByTotal ? { truncated: true } : {}) };
 }
 
-export interface CliToolStore { audit(action: string, targetType: string, targetId: string, detail: Record<string, unknown>): unknown }
+export interface CliToolStore {
+  audit(action: string, targetType: string, targetId: string, detail: Record<string, unknown>): unknown;
+  get?(sql: string, ...params: unknown[]): Row | undefined;
+}
+
+const WORKTREE_REQUEST_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+
+/** Deterministic requestId derived from the tool call id, matching DeviceGit.worktree's /^[A-Za-z0-9-]{8,64}$/. */
+export function cliWorktreeRequestId(callId: string): string {
+  const trimmed = callId.trim();
+  if (WORKTREE_REQUEST_ID_RE.test(trimmed)) return trimmed;
+  return `cli-${createHash("sha256").update(trimmed).digest("hex").slice(0, 24)}`;
+}
+
+function branchSlug(value: string): string {
+  const clean = value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+  return clean || "work";
+}
+
+/** Deterministic default branch `bot/<slug>-<6>` so retries with the same call id keep the same startWorktree fingerprint. */
+function defaultWorktreeBranch(store: CliToolStore, call: Row, requestId: string): string {
+  let label = "";
+  const conversationId = typeof call.conversation_id === "string" ? call.conversation_id : "";
+  const taskId = typeof call.task_id === "string" ? call.task_id : "";
+  if (store.get) {
+    if (conversationId) {
+      const job = store.get("SELECT title FROM agent_jobs WHERE conversation_id=?", conversationId);
+      if (typeof job?.title === "string" && job.title.trim()) label = job.title.trim();
+    }
+    if (!label && taskId) {
+      const task = store.get("SELECT objective FROM tasks WHERE id=?", taskId);
+      if (typeof task?.objective === "string" && task.objective.trim()) label = task.objective.trim();
+    }
+  }
+  const suffix = createHash("sha256").update(requestId).digest("hex").slice(0, 6);
+  return `bot/${branchSlug(label)}-${suffix}`;
+}
 
 function failure(error: unknown, mutating: boolean) {
   if (error instanceof CliOpError) {
     const hint = error.code === "unknown" && mutating ? "，操作可能已经生效，不要重发，先用 cli.read 查看" : "";
-    return { error: CLI_ERROR_TEXT[error.code] + hint, code: error.code };
+    const own = error.message.trim();
+    const message = error.code !== "unknown" && own && own !== error.code ? own : CLI_ERROR_TEXT[error.code];
+    return { error: message + hint, code: error.code };
   }
   throw error;
 }
@@ -101,10 +140,20 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         if (hasDotSegment(rawCwd)) throw new Error("目录不能包含 . 或 .. 段");
         const cwd = normalizeCwd(rawCwd);
         links?.checkStart(botId, deviceId, cwd);
+        if (args.worktree === true) {
+          const baseBranch = typeof args.baseBranch === "string" ? args.baseBranch : undefined;
+          if (baseBranch) hub.requireFeature(deviceId, "gitBranch");
+          const requestId = cliWorktreeRequestId(String(call.id ?? ""));
+          const branch = typeof args.branch === "string" ? args.branch : defaultWorktreeBranch(store, call, requestId);
+          store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}) });
+          const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, {}, baseBranch);
+          links?.link(botId, started.key, "started");
+          return { started: true, key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}), branch };
+        }
         store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd });
         const started = await hub.start(actor, deviceId, engine, cwd);
         links?.link(botId, started.key, "started");
-        return { started: true, key: started.key };
+        return { started: true, key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}) };
       }
       if (action === "cli.assign") {
         if (!links) throw new Error("能力尚未配置");
@@ -118,7 +167,11 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
       if (action === "cli.review") {
         if (!links) throw new Error("能力尚未配置");
         const verdict = String(args.verdict);
-        if (verdict === "rework") await guard?.wait(key);
+        if (verdict === "rework") {
+          links.checkWrite(botId, key);
+          if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
+          await guard?.wait(key);
+        }
         const reviewed = await links.review(call, args, (body) => hub.send(actor, key, body));
         store.audit("cli.review", "cli_session", key, { ...detail, verdict, ...(typeof args.text === "string" ? { length: args.text.length } : {}) });
         return reviewed;
@@ -126,10 +179,15 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
       if (action === "cli.send") {
         const body = String(args.text);
         links?.checkWrite(botId, key);
+        if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
         await guard?.wait(key);
-        // length only: what the assistant typed into the session is never stored in the audit log
-        store.audit("cli.send", "cli_session", key, { ...detail, length: body.length, ...(typeof args.title === "string" ? { dispatch: true } : {}) });
-        if (links) return await links.send(call, key, args, () => hub.send(actor, key, body));
+        if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
+        const auditSend = () => {
+          // length only: what the assistant typed into the session is never stored in the audit log
+          store.audit("cli.send", "cli_session", key, { ...detail, length: body.length, ...(typeof args.title === "string" ? { dispatch: true } : {}) });
+        };
+        if (links) return await links.send(call, key, args, () => { auditSend(); return hub.send(actor, key, body); });
+        auditSend();
         await hub.send(actor, key, body);
         return { sent: true, key };
       }

@@ -51,6 +51,8 @@ import {
   type CliTeamRunView,
   type CliTeamSettings,
 } from "./team";
+import { parseBoard } from "./board";
+import type { CliBoard } from "../../../shared/cli-board";
 import type {
   CliStatsActivityResponse,
   CliStatsModelsResponse,
@@ -79,6 +81,10 @@ export function fetchSessionSummary(key: string, signal: AbortSignal) {
 
 export function fetchTimeline(from: number, to: number, signal: AbortSignal) {
   return call<import("../../../shared/cli-timeline").CliTimeline>(`/timeline?from=${from}&to=${to}`, undefined, "GET", signal);
+}
+
+export async function fetchBoard(signal?: AbortSignal): Promise<CliBoard> {
+  return parseBoard(await call<unknown>("/board", undefined, "GET", signal));
 }
 
 export class CliApiError extends Error {

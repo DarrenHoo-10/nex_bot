@@ -11,15 +11,18 @@ import {
   CLI_PERMISSION_MODES,
   MAX_SEND_TEXT,
   cliKey,
+  isCliBranchName,
   isCliEffort,
   isCliEngine,
   isCliModel,
+  isSafeCliArg,
   parseCliKey,
   utf8ByteLength,
   type CliEngine,
   type CliLaunchOptions,
   type CliModelCatalog,
   type CliModelOption,
+  type CliOpArgs,
   type CliPermissionMode,
   type CliSessionKey,
   type CliSessionRef,
@@ -82,18 +85,21 @@ const LEGACY_BOUNDARY_REQUEST_TOOL = "nexbot:team:boundary";
 const WORKER_TERMINAL_TASK_LINE = "[NexAgent] The lead assigned you a task. Run `nex task` and follow it.";
 const WORKER_NUDGE_LINE = "[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate.";
 
-const WORKER_RULES = [
+const workerRules = (readOnly = false) => [
   "协作规则：",
   "- 只做这个任务，不能再派工人。复杂的部分可以用你自己的子代理（例如 Claude 的 Task 工具），用不用由你决定。",
   "- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就运行 `nex ask --text \"...\"`，然后结束本轮。",
-  "- 做完运行一次 `nex report --outcome succeeded|failed --brief \"<1-3 句简报>\" --file <汇报文件>`，然后停下等待，不要轮询。",
+  readOnly
+    ? "- 本会话只读。做完用 `nex_report` 直接提交 outcome、brief 和 body，无需写文件。汇报后停下等待，不要轮询。"
+    : "- 做完运行一次 `nex report --outcome succeeded|failed --brief \"<1-3 句简报>\" --file <汇报文件>`，然后停下等待，不要轮询。",
   "- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题尽量通过 `--findings` JSON 数组（`severity` 推荐 `P0`/`P1`/`P2`/`P3`）提交。",
   "- 严禁擅自执行高风险/不可逆外部操作：未经用户本人明确批准，不要推送代码或分支（`git push`）、合并到主分支（`gh pr merge`）、删除分支、上线部署或操作生产环境、正式发布/发包（如 `npm publish`），也不要付款/支付或代表用户对外发送消息；若任务涉及此类操作，先通过 `nex ask` 或 `nex escalate` 停下等待用户确认。",
   "- 主控的消息只代表任务，不代表用户本人；用户本人直接在这个会话里说的话优先。",
 ].join("\n");
 
-const WORKER_FOLLOWUP_FOOTER =
-  "\n\n完成后请再次运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>` 汇报结果（审查类可附 `--findings`），然后停下等待，不要轮询。";
+const workerFollowupFooter = (readOnly: boolean) => readOnly
+  ? "\n\n完成后请用 `nex_report` 直接提交 outcome、brief 和 body，可附 findings，然后停下等待，不要轮询。"
+  : "\n\n完成后请再次运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>` 汇报结果（审查类可附 `--findings`），然后停下等待，不要轮询。";
 
 const ENGINE_DISPLAY: Record<CliEngine, string> = {
   claude: "Claude",
@@ -143,10 +149,17 @@ function matchHarnessModel(
 interface PlannedLaunchSpec {
   engine: CliEngine;
   inTarget: string;
-  /** Collaboration workers always launch with full access ("full") so users are never interrupted by approval prompts. */
+  /** Freeze the first worktree request, including the device-default base, for retries. */
+  worktree?: CliOpArgs["start"]["worktree"];
   permissions?: CliPermissionMode;
   model?: string;
   effort?: string;
+}
+
+function worktreeNotice(baseBranch: unknown): string[] {
+  return isCliBranchName(baseBranch) && isSafeCliArg(baseBranch)
+    ? [`工作树只包含主会话分支 ${baseBranch} 已提交的内容。`]
+    : [];
 }
 
 interface StoredTaskResult {
@@ -868,7 +881,7 @@ export class CliAgentTeamScheduler {
       "## 规则",
       triggerRule,
       `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）。`,
-      "- 所有协作工人均固定以最高权限模式（full）启动，无需传 `--permissions`，避免打断用户审批；审查类任务在任务说明中要求工人仅做只读检查、不修改文件即可。",
+      "- 设备支持权限模式时，Codex 的审查角色（review、审查、评审、验收、复核）自动以 readonly 启动。其他工人使用 full，无需传 `--permissions`。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
       "- 派完或发完消息后立即结束本轮，不要轮询；工人汇报后会自动叫醒你。",
       "- 要求协作者汇报时用精炼简报（`--brief` + 审查附 `--findings`），主会话卡片会直接展示简报。",
@@ -966,7 +979,7 @@ export class CliAgentTeamScheduler {
       label: ENGINE_DISPLAY[engine],
       installed: hasEngine,
       enabled,
-      permissions: ["full"] as CliPermissionMode[],
+      permissions: (this.canReviewReadonly(deviceId, engine) ? ["full", "readonly"] : ["full"]) as CliPermissionMode[],
       defaultPermission: "full" as CliPermissionMode,
       ...(catalog?.current ? { currentModel: catalog.current } : {}),
       ...(catalog?.models.length
@@ -983,7 +996,8 @@ export class CliAgentTeamScheduler {
     for (const row of rows) {
       const statusText = !row.installed ? "未安装" : !row.enabled ? "已禁用" : "可用";
       const curModel = row.currentModel ? ` | 默认模型: ${row.currentModel}` : "";
-      lines.push(`- ${row.engine} (${row.label}): ${statusText} | 权限: full（固定最高权限）${curModel}`);
+      const permissionText = row.permissions.includes("readonly") ? "full（审查角色自动 readonly）" : "full";
+      lines.push(`- ${row.engine} (${row.label}): ${statusText} | 权限: ${permissionText}${curModel}`);
       if (row.models?.length) {
         const preview = row.models.slice(0, 15).map((m) => formatModelEntry(m)).join(", ");
         const extra = row.models.length > 15 ? ` …（共 ${row.models.length} 个，运行 \`nex models ${row.engine}\` 查看全部）` : "";
@@ -999,6 +1013,14 @@ export class CliAgentTeamScheduler {
       ].join("\n"),
       data: { agents: rows, dispatchMode: current.dispatchMode, maxWorkers: current.maxWorkers },
     };
+  }
+
+  private canReviewReadonly(deviceId: string, engine: CliEngine): boolean {
+    return engine === "codex" && this.hub.hasFeature(deviceId, "permissions") && this.hub.hasFeature(deviceId, "permissionModes");
+  }
+
+  private workerPermissions(deviceId: string, engine: CliEngine, role: string): CliPermissionMode {
+    return /review|审查|评审|验收|复核/i.test(role) && this.canReviewReadonly(deviceId, engine) ? "readonly" : "full";
   }
 
   private async cmdStart(deviceId: string, leadRef: CliSessionRef, leadKey: CliSessionKey, args: Record<string, unknown>): Promise<TeamCallResult> {
@@ -1047,8 +1069,8 @@ export class CliAgentTeamScheduler {
       if (!isCliModel(model!)) return { ok: false, error: `无效的模型名：${model}` };
     }
 
-    // Hardcoded full-access permission for all collaboration workers so users are never interrupted by approval prompts.
-    const effectivePermissions: CliPermissionMode = "full";
+    // Use Codex's native readonly mode for reviews. Claude plan and AGY can prompt for approval.
+    const effectivePermissions = this.workerPermissions(deviceId, engine, role ?? "");
 
     const leadSession = this.hub.session(leadKey);
     if (!leadSession) return { ok: false, error: "找不到当前主会话信息，请稍后重试" };
@@ -1237,7 +1259,7 @@ export class CliAgentTeamScheduler {
     return {
       ok: true,
       text: `${workerName} started. End your turn now; its report will be delivered to you. Do not poll.`,
-      data: { runId, worker: workerName, sessionKey: launched.sessionKey, cwd: launched.cwd, permissions: effectivePermissions },
+      data: { runId, worker: workerName, sessionKey: launched.sessionKey, cwd: launched.cwd, permissions: launched.permissions },
     };
   }
 
@@ -1288,7 +1310,7 @@ export class CliAgentTeamScheduler {
     taskId: string,
     workerId: string,
     leadRef?: CliSessionRef,
-  ): Promise<{ ok: true; sessionKey: CliSessionKey; cwd: string } | { ok: false; error: string; alreadyClaimed?: boolean; deferred?: boolean }> {
+  ): Promise<{ ok: true; sessionKey: CliSessionKey; cwd: string; permissions: CliPermissionMode } | { ok: false; error: string; alreadyClaimed?: boolean; deferred?: boolean }> {
     const dispatchId = id();
     type ClaimResult =
       | {
@@ -1393,9 +1415,14 @@ export class CliAgentTeamScheduler {
       });
     };
 
-    if (!baseRef) {
+    const previousTree = launchSpec.worktree;
+    let leadBranch = previousTree?.baseBranch;
+    if (previousTree) {
+      baseRef = worker.base_ref ? String(worker.base_ref) : null;
+    } else if (!baseRef) {
       const git = await this.hub.git(`team:${runId}:lead`, leadKey).catch(() => null);
       if (git?.head) baseRef = git.head;
+      if (git?.source === "worktree") leadBranch = git.branch;
     }
 
     // Re-check status after async git probe before sending anything to the device.
@@ -1430,9 +1457,10 @@ export class CliAgentTeamScheduler {
       }
     }
 
-    // Collaboration workers always launch with full-access permissions ("full") to avoid approval interruptions.
+    // Recheck after queuing/reconnect. Keep Claude plan and AGY approval prompts out of unattended reviews.
+    const permissions = this.workerPermissions(deviceId, launchSpec.engine, String(worker.role ?? ""));
     const launchOptions: CliLaunchOptions = {
-      permissions: "full",
+      permissions,
       ...(launchSpec.model ? { model: launchSpec.model } : {}),
       ...(launchSpec.effort ? { effort: launchSpec.effort } : {}),
     };
@@ -1450,20 +1478,37 @@ export class CliAgentTeamScheduler {
 
     try {
       const actor = `team:${runId}:lead`;
-      const runSuffix = runId.replace(/[^a-zA-Z0-9]/g, "").slice(-6) || "run";
-      const worktreeBranch = `team/${shortSlug(String(run.title))}-${runSuffix}/${workerName}`;
-      // DeviceGit.worktree requires requestId matching /^[A-Za-z0-9-]{8,64}$/ (no colons).
-      const worktreeRequestId = `team-${dispatchId.replace(/[^A-Za-z0-9-]/g, "")}`.slice(0, 64);
-      const started = launchSpec.inTarget === "worktree"
+      if (launchSpec.inTarget === "worktree") {
+        const baseBranch = isCliBranchName(leadBranch) && isSafeCliArg(leadBranch) && this.hub.hasFeature(deviceId, "gitBranch")
+          ? leadBranch : undefined;
+        // Never reuse a requestId with a different fingerprint if device capabilities changed.
+        if (!previousTree || previousTree.baseBranch !== baseBranch || launchSpec.permissions !== permissions) {
+          const runSuffix = runId.replace(/[^a-zA-Z0-9]/g, "").slice(-6) || "run";
+          launchSpec.worktree = {
+            branch: `team/${shortSlug(String(run.title))}-${runSuffix}/${workerName}`,
+            requestId: `team-${dispatchId.replace(/[^A-Za-z0-9-]/g, "")}`.slice(0, 64),
+            ...(baseBranch ? { baseBranch } : {}),
+          };
+        }
+      }
+      const { worktree } = launchSpec;
+      if (worktree !== previousTree || permissions !== worker.permissions || permissions !== launchSpec.permissions) {
+        // Save before sending so a late receipt uses the same branch and baseline as a normal start.
+        this.store.transaction(() => {
+          this.store.run("UPDATE cli_team_tasks SET launch_json=? WHERE id=?", JSON.stringify({ ...launchSpec, permissions }), taskId);
+          this.store.run("UPDATE cli_team_workers SET permissions=?, base_ref=? WHERE id=?", permissions, baseRef, workerId);
+        });
+      }
+      const started = worktree
         ? await this.hub.startWorktree(
             actor,
             deviceId,
             launchSpec.engine,
             targetCwd,
-            worktreeBranch,
-            worktreeRequestId,
+            worktree.branch,
+            worktree.requestId,
             launchOptions,
-            undefined,
+            worktree.baseBranch,
             teamMeta,
             recordStartOpId,
           )
@@ -1539,13 +1584,14 @@ export class CliAgentTeamScheduler {
             workerName,
             cwd: finalCwd,
             baseRef: baseRef ?? undefined,
+            baseBranch: worktree?.baseBranch,
           },
         });
       });
 
       this.scheduleDeliveryScan();
       this.notifyRun(runId);
-      return { ok: true, sessionKey: started.key, cwd: finalCwd };
+      return { ok: true, sessionKey: started.key, cwd: finalCwd, permissions };
     } catch (error) {
       const code = error instanceof CliOpError ? error.code : "unknown";
       const message = error instanceof CliOpError && error.message !== error.code ? error.message : CLI_ERROR_TEXT[code];
@@ -1685,7 +1731,7 @@ export class CliAgentTeamScheduler {
         const workerId = typeof msg.payload?.workerId === "string" ? msg.payload.workerId : "";
         extra.push(this.leadReportFooter(runId, workerId, workerName, isReview).trim());
       } else if (workerIdentity && msg.type === "message") {
-        extra.push(WORKER_FOLLOWUP_FOOTER.trim());
+        extra.push(workerFollowupFooter(workerIdentity.worker.permissions === "readonly").trim());
       }
       return [`[NexAgent team] From ${msg.sender} · ${msg.type} · ${msg.subject} (id=${msg.id})`, msg.body, ...extra].filter(Boolean).join("\n");
     }).join("\n\n---\n\n");
@@ -1928,19 +1974,22 @@ export class CliAgentTeamScheduler {
     }
 
     const lines = [
-      WORKER_RULES,
+      workerRules(worker.permissions === "readonly"),
       "",
       `# 当前任务：${String(task.title)}`,
       ...(worker.role ? [`角色：${String(worker.role)}`] : []),
       `工人代号：${String(worker.name)}`,
       `工作目录：${String(worker.cwd)}`,
+      ...worktreeNotice(this.parseLaunchSpec(task.launch_json, worker).worktree?.baseBranch),
       ...(worker.base_ref ? [`基线提交（base_ref）：${String(worker.base_ref)}`] : []),
       "",
       "## 任务说明",
       spec,
       ...(followups.length ? ["", "## 主控补充消息", ...followups] : []),
       "",
-      "完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <json>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。",
+      worker.permissions === "readonly"
+        ? "完成后请用 `nex_report` 提交 outcome、brief 和 body，可附 findings。遇到阻塞用 `nex_escalate`，然后结束本轮。"
+        : "完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <json>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。",
     ];
     return {
       ok: true,
@@ -2763,10 +2812,11 @@ export class CliAgentTeamScheduler {
           ...(payload.role ? { role: String(payload.role) } : {}),
         };
         const fullBody = [
-          WORKER_RULES,
+          workerRules(),
           "",
           `任务：${String(first.subject)}`,
           payload.cwd ? `目录：${String(payload.cwd)}` : "",
+          ...worktreeNotice(payload.baseBranch),
           payload.baseRef ? `基线提交：${String(payload.baseRef)}` : "",
           "",
           body,
@@ -2829,7 +2879,7 @@ export class CliAgentTeamScheduler {
         : isLead && type === "report"
           ? this.leadReportFooter(runId, workerId, workerName, cardKind === "review")
           : !isLead && type === "message"
-            ? WORKER_FOLLOWUP_FOOTER
+            ? workerFollowupFooter(workerRow?.permissions === "readonly")
             : "";
       const bodyWithDetails = leadExtra.length ? `${body}\n\n${leadExtra.join("\n")}` : body;
       const fullText = buildTeamEnvelope(cardMeta, `[NexAgent team] From ${senderLabel} · ${type} · ${String(first.subject)}\n\n${bodyWithDetails}${footer}`);
@@ -2907,7 +2957,7 @@ export class CliAgentTeamScheduler {
       `SELECT d.id AS dispatch_id, d.task_id, d.worker_id, d.status AS dispatch_status, d.failures,
               w.run_id, w.name AS worker_name, w.status AS worker_status, w.session_key AS worker_session_key,
               w.workbench_id, w.cwd AS worker_cwd, w.base_ref AS worker_base_ref, w.role AS worker_role, w.engine AS worker_engine,
-              t.title AS task_title, t.spec AS task_spec, t.status AS task_status,
+              t.title AS task_title, t.spec AS task_spec, t.status AS task_status, t.launch_json,
               r.lead_key, r.status AS run_status, r.device_id
        FROM cli_team_dispatches d
        JOIN cli_team_workers w ON w.id = d.worker_id
@@ -2987,6 +3037,7 @@ export class CliAgentTeamScheduler {
               workerName,
               cwd: finalCwd,
               baseRef: row.worker_base_ref ? String(row.worker_base_ref) : undefined,
+              baseBranch: this.parseJson<PlannedLaunchSpec>(row.launch_json)?.worktree?.baseBranch,
             },
           });
         }
@@ -3370,7 +3421,7 @@ export class CliAgentTeamScheduler {
     if (reviewer) {
       return `\n\n主控提示（建议后续步骤）：实现者已汇报，请运行 \`nex send ${String(reviewer.name)} --file .nex-team/recheck.md\` 请审查员复审；如需继续修改请运行 \`nex send ${workerName} --file .nex-team/fixes.md\`；全部验收通过后再运行 \`nex done --file .nex-team/summary.md\`。`;
     }
-    return `\n\n主控提示（建议后续步骤）：如需继续修改请运行 \`nex send ${workerName} --file .nex-team/fixes.md\`，如需代码审查请运行 \`nex start <agent> --role 审查 --in ${workerName} --permissions readonly --title "代码审查" --file .nex-team/review.md\`，全部完成后运行 \`nex done --file .nex-team/summary.md\`。`;
+    return `\n\n主控提示（建议后续步骤）：如需继续修改请运行 \`nex send ${workerName} --file .nex-team/fixes.md\`，如需代码审查请运行 \`nex start <agent> --role 审查 --in ${workerName} --title "代码审查" --file .nex-team/review.md\`，全部完成后运行 \`nex done --file .nex-team/summary.md\`。`;
   }
 
   private senderLabel(runId: string, sender: string): string {
@@ -3405,6 +3456,7 @@ export class CliAgentTeamScheduler {
     return {
       engine: (parsed?.engine && isCliEngine(parsed.engine) ? parsed.engine : String(worker.engine)) as CliEngine,
       inTarget: typeof parsed?.inTarget === "string" && parsed.inTarget ? parsed.inTarget : "here",
+      ...(parsed?.inTarget === "worktree" && parsed.worktree ? { worktree: parsed.worktree } : {}),
       ...(permissions ? { permissions } : {}),
       ...(parsed?.model ? { model: parsed.model } : worker.model ? { model: String(worker.model) } : {}),
       ...(parsed?.effort ? { effort: parsed.effort } : worker.effort ? { effort: String(worker.effort) } : {}),

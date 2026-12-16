@@ -632,6 +632,11 @@ extension CoreClient {
         raw.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)?.replacingOccurrences(of: "/", with: "%2F") ?? raw
     }
 
+    /// `GET /api/cli-agents/board`: Bot dispatches and collaboration runs for the task overview.
+    public func board() async throws -> CliBoard {
+        try await get(Self.cliBase + "/board", timeout: 30)
+    }
+
     public func cliTeams(lead: CliSessionKey? = nil) async throws -> [CliTeamRunView] {
         struct Body: Decodable, Sendable { let runs: LossyList<CliTeamRunView>? }
         let query: [(String, String)] = lead.map { [("lead", $0)] } ?? []

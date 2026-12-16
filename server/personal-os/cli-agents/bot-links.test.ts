@@ -14,7 +14,7 @@ import { CoreStore, hash } from "../store.ts";
 import { directory } from "../policy.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
 import type { CliItem } from "../../../shared/cli-agents.ts";
-import { BotLinks, cwdWithin, dispatchWakeText, hasDotSegment, normalizeCwd } from "./bot-links.ts";
+import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchWakeText, hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR } from "./bot-links.ts";
 import { CliOpError } from "./hub.ts";
 import { validateCliToolArgs } from "./tool-args.ts";
 
@@ -36,7 +36,7 @@ async function until<T>(read: () => T | undefined | null | false, what = "condit
 }
 
 let seq = 0, started = 0, itemNo = 0;
-const wire = (nativeId: string, cwd: string, state: "idle" | "running" = "idle") => ({ engine: "claude", nativeId, configDir: "/cfg", cwd, title: "title " + nativeId, state, lastActivityAt: 1000 + (++seq) });
+const wire = (nativeId: string, cwd: string, state: "idle" | "running" | "waiting" = "idle", title = "title " + nativeId) => ({ engine: "claude", nativeId, configDir: "/cfg", cwd, title, state, lastActivityAt: 1000 + (++seq) });
 
 interface Device {
   id: string;
@@ -672,7 +672,8 @@ describe("review fixes", () => {
     expect(f.dispatch(String(bSub.dispatchId))?.status).toBe("running");
 
     // 1b. unlink on a project-only session keeps the owner's dispatch alive (#13).
-    const projDispatch = await L.send(caller(a), k1, { text: "改前端", title: "项目单" }, deliver);
+    // shareDir: true because bSub on child /w/app/api is still running in this ownership-reconciliation test.
+    const projDispatch = await L.send(caller(a), k1, { text: "改前端", title: "项目单", shareDir: true }, deliver);
     expect(f.app.store.get("SELECT session_key FROM bot_cli_sessions WHERE session_key=?", k1)).toBeUndefined();
     L.unlink(k1);
     expect(f.dispatch(String(projDispatch.dispatchId))?.status).toBe("running");
@@ -697,7 +698,7 @@ describe("review fixes", () => {
     expect(f.dispatch(ghostId)?.status).toBe("running");
 
     // 1f. removeProject cancels the removed project owner's active dispatch (including needs_user).
-    const remDispatch = await L.send(caller(b), k1, { text: "继续", title: "移除前单" }, deliver);
+    const remDispatch = await L.send(caller(b), k1, { text: "继续", title: "移除前单", shareDir: true }, deliver);
     f.app.store.run("UPDATE bot_cli_dispatches SET status='needs_user',question='问' WHERE id=?", String(remDispatch.dispatchId));
     L.removeProject(pa);
     expect(f.dispatch(String(remDispatch.dispatchId))?.status).toBe("cancelled");
@@ -1139,5 +1140,273 @@ describe("review fixes", () => {
     await f.job(a, "review-audit-ok");
     expect(f.result("a-review-ok")).toMatchObject({ reviewed: true, status: "accepted" });
     expect(f.app.store.all("SELECT id FROM audit_records WHERE action='cli.review'")).toHaveLength(1);
+  }, 60_000);
+});
+
+describe("scheduling fixes and directory isolation", () => {
+  it("defers dispatch collection during active/paused team runs, guards collect race, skips in recover, and collects on team finish/cancel", async () => {
+    const f = await fixture();
+    f.app.botLinks.close();
+    const d1 = await f.connect("机器一", [
+      wire("s1", "/w/a", "idle"),
+      wire("s2", "/w/b", "idle"),
+      wire("s3", "/w/c", "idle"),
+      wire("s4", "/w/d", "idle"),
+      wire("s5", "/w/e", "idle"),
+      wire("s6", "/w/f", "idle"),
+    ]);
+    const a = f.bot("甲");
+    const hooks = {
+      systemInput: (botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId?: string, display?: string) =>
+        f.app.agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
+      mainConversation: (botId: string) => f.app.agents.mainConversation(botId),
+      publish: (botId: string, content: string, sourceKey: string) => { f.app.agents.publish(botId, "system", "activity", content, sourceKey); },
+      changed: () => f.app.changed(),
+    };
+    const fast = new BotLinks(f.app.store, f.app.cliHub, hooks, 30, 80);
+    cleanups.push(() => fast.close());
+    const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
+    const deliver = async () => undefined;
+    const insertRun = (runId: string, leadKey: string, status: "active" | "paused" | "finished" | "cancelled", opts: { summary?: string; createdAt?: number; finishedAt?: number | null } = {}) => {
+      const ts = opts.createdAt ?? Date.now();
+      f.app.store.insert("cli_team_runs", {
+        id: runId, lead_key: leadKey, device_id: d1.id, title: "协作 " + runId, cwd: "/w",
+        limits_json: "{}", status, limit_hit: null,
+        summary: opts.summary ? f.app.store.encrypt(opts.summary) : null,
+        created_at: ts, updated_at: opts.finishedAt ?? ts, finished_at: opts.finishedAt ?? null,
+      });
+    };
+    const teamEvent = (runId: string, leadKey: string, status: "finished" | "cancelled", summary?: string) => ({
+      run: {
+        id: runId, leadKey: leadKey as `${string}:claude:${string}`, title: "协作 " + runId,
+        status, limit: 3, ...(summary ? { summary } : {}), workers: [], createdAt: Date.now(), updatedAt: Date.now(), finishedAt: Date.now(),
+      },
+    });
+
+    // 1. Active/paused team run suppresses turn-end collection and recover(); finishing while lead is idle collects immediately with summary.
+    const k1 = d1.key("s1");
+    const d1Res = await fast.send(caller(a), k1, { text: "并行重构", title: "重构一" }, deliver);
+    const id1 = String(d1Res.dispatchId);
+    insertRun("run-1", k1, "active");
+    d1.replies["claude:s1"] = "主会话最后回复";
+    d1.turn("s1", 1);
+    await wait(100);
+    expect(f.dispatch(id1)?.status).toBe("running");
+
+    f.app.store.run("UPDATE cli_team_runs SET status='paused',updated_at=? WHERE id=?", Date.now(), "run-1");
+    fast.recover();
+    await wait(100);
+    expect(f.dispatch(id1)?.status).toBe("running");
+
+    f.fake.scripts.push(f.say("收到一"));
+    const finAt = Date.now();
+    f.app.store.run("UPDATE cli_team_runs SET status='finished',summary=?,updated_at=?,finished_at=? WHERE id=?", f.app.store.encrypt("三个模块都已完成"), finAt, finAt, "run-1");
+    f.app.cliHub.notifyTeam(teamEvent("run-1", k1, "finished", "三个模块都已完成"));
+    await until(() => f.dispatch(id1)?.status === "reviewing", "s1 reviewing after team finish");
+    expect(f.dispatch(id1)?.result_text).toBe("主会话最后回复\n\n协作总结：三个模块都已完成");
+    await f.idle(a);
+
+    // 2. Team finishes while lead is still running (even when an earlier post-dispatch turn exists) -> waits for lead's turn end before collecting.
+    const k2 = d1.key("s2");
+    const d2Res = await fast.send(caller(a), k2, { text: "继续", title: "运行中单" }, deliver);
+    const id2 = String(d2Res.dispatchId);
+    insertRun("run-2", k2, "active");
+    d1.replies["claude:s2"] = "已启动协作";
+    d1.turn("s2", 1);
+    await until(() => f.app.cliHub.lastTurn(k2)?.turn === 1, "s2 turn 1");
+    // Lead starts its wrap-up turn and calls `nex done` while still running.
+    d1.send({ type: "cli.sessions", full: false, removes: [], seq: ++seq, upserts: [wire("s2", "/w/b", "running")] });
+    await until(() => f.app.cliHub.session(k2)?.state === "running", "s2 running");
+    const fin2 = Date.now();
+    f.app.store.run("UPDATE cli_team_runs SET status='finished',summary=?,updated_at=?,finished_at=? WHERE id=?", f.app.store.encrypt("工人交付完毕"), fin2, fin2, "run-2");
+    f.app.cliHub.notifyTeam(teamEvent("run-2", k2, "finished", "工人交付完毕"));
+    await wait(100);
+    expect(f.dispatch(id2)?.status).toBe("running");
+
+    f.fake.scripts.push(f.say("收到二"));
+    d1.replies["claude:s2"] = "主会话总结完毕";
+    d1.send({ type: "cli.sessions", full: false, removes: [], seq: ++seq, upserts: [wire("s2", "/w/b", "idle")] });
+    d1.turn("s2", 2);
+    await until(() => f.dispatch(id2)?.status === "reviewing", "s2 reviewing after turn end");
+    expect(f.dispatch(id2)?.result_text).toBe("主会话总结完毕\n\n协作总结：工人交付完毕");
+    await f.idle(a);
+
+    // 3. Team cancelled while lead is idle -> collects immediately with cancel prefix.
+    const k3 = d1.key("s3");
+    const d3Res = await fast.send(caller(a), k3, { text: "拆任务", title: "取消单" }, deliver);
+    const id3 = String(d3Res.dispatchId);
+    insertRun("run-3", k3, "active");
+    d1.replies["claude:s3"] = "已派发工人";
+    d1.turn("s3", 1);
+    await wait(100);
+    expect(f.dispatch(id3)?.status).toBe("running");
+
+    f.fake.scripts.push(f.say("收到三"));
+    const cancelAt = Date.now();
+    f.app.store.run("UPDATE cli_team_runs SET status='cancelled',updated_at=?,finished_at=? WHERE id=?", cancelAt, cancelAt, "run-3");
+    f.app.cliHub.notifyTeam(teamEvent("run-3", k3, "cancelled"));
+    await until(() => f.dispatch(id3)?.status === "reviewing", "s3 reviewing after team cancel");
+    expect(f.dispatch(id3)?.result_text).toBe("（协作已取消）\n已派发工人");
+    await f.idle(a);
+
+    // 4. Anti-race recheck in collect(): team run becomes active during async hub.items read -> does not write reviewing.
+    const k4 = d1.key("s4");
+    const d4Res = await fast.send(caller(a), k4, { text: "竞态", title: "竞态单" }, deliver);
+    const id4 = String(d4Res.dispatchId);
+    const origItems = f.app.cliHub.items.bind(f.app.cliHub);
+    const itemsSpy = vi.spyOn(f.app.cliHub, "items").mockImplementation(async (...args) => {
+      if (args[1] === k4 && !f.app.store.get("SELECT 1 FROM cli_team_runs WHERE id='run-4'")) {
+        insertRun("run-4", k4, "active");
+      }
+      return origItems(...args);
+    });
+    try {
+      d1.replies["claude:s4"] = "竞态回复";
+      d1.turn("s4", 1);
+      await wait(120);
+      expect(f.dispatch(id4)?.status).toBe("running");
+    } finally {
+      itemsSpy.mockRestore();
+    }
+
+    // 5. Combined reply + team summary respects DISPATCH_RESULT_MAX while preserving the summary label,
+    //    and a pre-dispatch old team run does not leak onto a later dispatch.
+    const k5 = d1.key("s5");
+    const d5Res = await fast.send(caller(a), k5, { text: "长回复", title: "截断单" }, deliver);
+    const id5 = String(d5Res.dispatchId);
+    const longEnd = Date.now();
+    insertRun("run-5", k5, "finished", { summary: "关键协作结论", createdAt: longEnd, finishedAt: longEnd });
+    f.fake.scripts.push(f.say("收到五"));
+    d1.replies["claude:s5"] = "长".repeat(DISPATCH_RESULT_MAX + 500);
+    d1.turn("s5", 1);
+    await until(() => f.dispatch(id5)?.status === "reviewing", "s5 reviewing");
+    const text5 = String(f.dispatch(id5)?.result_text);
+    expect(text5.length).toBeLessThanOrEqual(DISPATCH_RESULT_MAX);
+    expect(text5).toContain("协作总结：关键协作结论");
+    await f.idle(a);
+
+    const k6 = d1.key("s6");
+    insertRun("run-old", k6, "finished", { summary: "旧协作总结", createdAt: Date.now() - 10_000, finishedAt: Date.now() - 5_000 });
+    const d6Res = await fast.send(caller(a), k6, { text: "普通活", title: "无协作单" }, deliver);
+    const id6 = String(d6Res.dispatchId);
+    f.fake.scripts.push(f.say("收到六"));
+    d1.replies["claude:s6"] = "普通完成";
+    d1.turn("s6", 1);
+    await until(() => f.dispatch(id6)?.status === "reviewing", "s6 reviewing");
+    expect(f.dispatch(id6)?.result_text).toBe("普通完成");
+    await f.idle(a);
+
+    // 6. close() unsubscribes from hub.onTeam.
+    fast.close();
+    const afterClose = Date.now();
+    f.app.store.run("UPDATE cli_team_runs SET status='cancelled',updated_at=?,finished_at=? WHERE id=?", afterClose, afterClose, "run-4");
+    f.app.cliHub.notifyTeam(teamEvent("run-4", k4, "cancelled"));
+    await wait(80);
+    expect(f.dispatch(id4)?.status).toBe("running");
+  }, 90_000);
+
+  it("refuses Bot cli.send (titled/untitled) and cli.review rework when session state is waiting, while allowing accepted/needs_user", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [
+      wire("s1", "/w/wait-a", "waiting"),
+      wire("s2", "/w/wait-b", "idle"),
+      wire("s3", "/w/wait-c", "idle"),
+    ]);
+    const a = f.bot("甲");
+    const [k1, k2, k3] = [d1.key("s1"), d1.key("s2"), d1.key("s3")];
+    const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
+    const deliver = async () => undefined;
+
+    await expect(f.links.send(caller(a), k1, { text: "干活", title: "等待单" }, deliver)).rejects.toThrow(WAITING_SESSION_ERROR);
+    await expect(f.links.send(caller(a), k1, { text: "补充" }, deliver)).rejects.toThrow(WAITING_SESSION_ERROR);
+
+    // End-to-end through broker tool: both titled and untitled cli.send fail with no device send or audit row.
+    f.fake.scripts.push(
+      f.tool("wait-send-titled", { action: "cli.send", key: k1, text: "干活", title: "新派活" }),
+      f.tool("wait-send-plain", { action: "cli.send", key: k1, text: "补充说明" }),
+      f.say("请先处理"),
+    );
+    await f.job(a, "wait-send-job");
+    expect(f.result("wait-send-titled").error).toContain("Agent 区处理");
+    expect(f.result("wait-send-plain").error).toContain("Agent 区处理");
+    expect(d1.ops("send")).toHaveLength(0);
+    expect(f.app.store.all("SELECT id FROM audit_records WHERE action='cli.send'")).toHaveLength(0);
+
+    // Reviewing dispatch on a session that became waiting: rework is refused, accepted and needs_user still succeed.
+    const r2 = await f.links.send(caller(a), k2, { text: "做二", title: "审二" }, deliver);
+    f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=? WHERE id=?", Date.now(), String(r2.dispatchId));
+    d1.send({ type: "cli.sessions", full: false, removes: [], seq: ++seq, upserts: [wire("s2", "/w/wait-b", "waiting")] });
+    await until(() => f.app.cliHub.session(k2)?.state === "waiting", "s2 waiting");
+
+    await expect(f.links.review(caller(a), { key: k2, verdict: "rework", text: "补一下" }, deliver)).rejects.toThrow(WAITING_SESSION_ERROR);
+    expect(f.dispatch(String(r2.dispatchId))).toMatchObject({ status: "reviewing", rework_count: 0 });
+    expect(await f.links.review(caller(a), { key: k2, verdict: "needs_user", text: "要继续吗？" }, deliver)).toMatchObject({ status: "needs_user" });
+
+    const r3 = await f.links.send(caller(a), k3, { text: "做三", title: "审三" }, deliver);
+    f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=? WHERE id=?", Date.now(), String(r3.dispatchId));
+    d1.send({ type: "cli.sessions", full: false, removes: [], seq: ++seq, upserts: [wire("s3", "/w/wait-c", "waiting")] });
+    await until(() => f.app.cliHub.session(k3)?.state === "waiting", "s3 waiting");
+    expect(await f.links.review(caller(a), { key: k3, verdict: "accepted" }, deliver)).toMatchObject({ status: "accepted" });
+  }, 60_000);
+
+  it("blocks overlapping directory dispatches on the same device unless shareDir:true, and allows sibling/worktree/other-device sessions", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [
+      wire("s1", "/w/app", "idle", "主仓会话"),
+      wire("s2", "/w/app/", "idle", "同目录会话"),
+      wire("s3", "/w/app/api", "idle", "子目录会话"),
+      wire("s4", "/w", "idle", "父目录会话"),
+      wire("s5", "/w/apple", "idle", "无关前缀"),
+      wire("s6", "/w/.nexbot-worktrees/app/bot-fix-123456", "idle", "工作树会话"),
+    ]);
+    const d2 = await f.connect("机器二", [wire("s1", "/w/app", "idle", "另一台机器")]);
+    const a = f.bot("甲"), b = f.bot("乙");
+    const L = f.links;
+    const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
+    const deliver = async () => undefined;
+
+    const first = await L.send(caller(a), d1.key("s1"), { text: "修登录", title: "修登录" }, deliver);
+    const id1 = String(first.dispatchId);
+
+    // Same, child, and parent directories on the same device are refused with full conflict info.
+    for (const conflictKey of [d1.key("s2"), d1.key("s3"), d1.key("s4")]) {
+      let err = "";
+      try {
+        await L.send(caller(b), conflictKey, { text: "顺手改", title: "并行单" }, deliver);
+      } catch (e) {
+        err = e instanceof Error ? e.message : String(e);
+      }
+      expect(err).toContain("修登录");
+      expect(err).toContain("甲");
+      expect(err).toContain("主仓会话");
+      expect(err).toContain("cli.start");
+      expect(err).toContain("worktree:true");
+      expect(err).toContain("shareDir: true");
+    }
+
+    // Untitled send is not blocked by directory occupancy.
+    expect(await L.send(caller(b), d1.key("s3"), { text: "只读看一眼" }, deliver)).toEqual({ sent: true, key: d1.key("s3") });
+
+    // Sibling prefix, worktree outside repo, and same path on another device are allowed.
+    expect(await L.send(caller(b), d1.key("s5"), { text: "改apple", title: "前缀单" }, deliver)).toMatchObject({ sent: true });
+    expect(await L.send(caller(b), d1.key("s6"), { text: "工作树干活", title: "工作树单" }, deliver)).toMatchObject({ sent: true });
+    expect(await L.send(caller(b), d2.key("s1"), { text: "二号机", title: "跨设备单" }, deliver)).toMatchObject({ sent: true });
+
+    // shareDir: true bypasses the check (also works end-to-end through broker tool).
+    f.fake.scripts.push(
+      f.tool("share-dir-send", { action: "cli.send", key: d1.key("s2"), text: "只读核对", title: "共享目录单", shareDir: true }),
+      f.say("已派出"),
+    );
+    await f.job(b, "share-dir-job");
+    expect(f.result("share-dir-send")).toMatchObject({ sent: true, key: d1.key("s2"), dispatchId: expect.any(String) });
+    const sharedId = String(f.result("share-dir-send").dispatchId);
+    f.app.store.run("UPDATE bot_cli_dispatches SET status='accepted' WHERE id=?", sharedId);
+
+    // Reviewing dispatch still occupies the directory; accepted/needs_user releases it.
+    f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=? WHERE id=?", Date.now(), id1);
+    await expect(L.send(caller(b), d1.key("s3"), { text: "再试", title: "待验收冲突" }, deliver)).rejects.toThrow("待验收");
+
+    f.app.store.run("UPDATE bot_cli_dispatches SET status='needs_user',question='问' WHERE id=?", id1);
+    expect(await L.send(caller(b), d1.key("s3"), { text: "放行", title: "释放后单" }, deliver)).toMatchObject({ sent: true });
   }, 60_000);
 });

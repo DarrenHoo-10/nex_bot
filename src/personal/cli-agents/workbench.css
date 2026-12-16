@@ -452,7 +452,7 @@
 
 .na-stage .cli-app button.na-section-head{width:100%;gap:5px;justify-content:flex-start;min-height:26px;border:0;border-radius:6px;background:transparent;cursor:pointer;text-align:left}
 .na-stage .cli-app button.na-section-head:hover{background:var(--na-hover);color:var(--na-ink)}
-.na-stage .cli-app button.na-section-head small{margin-left:auto}
+.na-stage .cli-app button.na-section-head small{margin-left:auto;color:inherit}
 .na-stage .cli-app .na-active:has(.na-section-head[aria-expanded="false"]){padding-bottom:4px}
 .na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#2f9e5f}.na-dot[data-tone="waiting"]{background:#d68a12}
 .na-attention-heading{display:flex;align-items:center;min-width:0}

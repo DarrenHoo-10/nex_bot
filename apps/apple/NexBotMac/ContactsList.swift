@@ -29,12 +29,14 @@ struct ContactsList: View {
                 let canViewTimeline = workspace.state?.workspaceAdmin == true
                 AgentSessionList(
                     model: agents,
-                    selected: ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline) ? agents.selectedKey : nil,
-                    onSelect: { key in ui.agentTimeline = false; ui.agentComposing = nil; agents.select(key) },
-                    onCreate: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(session: agents.selected) },
-                    onNew: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
-                    onTimeline: canViewTimeline ? { ui.agentComposing = nil; ui.agentTimeline = true } : nil,
-                    timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil
+                    selected: ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline) && !ui.agentBoard ? agents.selectedKey : nil,
+                    onSelect: { key in ui.agentTimeline = false; ui.agentBoard = false; ui.agentComposing = nil; agents.select(key) },
+                    onCreate: { ui.agentTimeline = false; ui.agentBoard = false; ui.agentComposing = AgentNewTarget(session: agents.selected) },
+                    onNew: { ui.agentTimeline = false; ui.agentBoard = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
+                    onTimeline: canViewTimeline ? { ui.agentComposing = nil; ui.agentBoard = false; ui.agentTimeline = true } : nil,
+                    timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil,
+                    onBoard: { ui.agentComposing = nil; ui.agentTimeline = false; ui.agentBoard = true },
+                    boardSelected: ui.agentBoard && ui.agentComposing == nil
                 )
             } else {
                 searchField

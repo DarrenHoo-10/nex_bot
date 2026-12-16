@@ -2,7 +2,7 @@
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
+import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, SquareTerminal, Plus, X, FileText, CodeXml } from "lucide-react";
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readNexAgentSkin, writeNexAgentSkin, type NexAgentSkinId } from "./skins";
@@ -34,7 +34,12 @@ import { EchoMessage } from "./TranscriptView";
 import { useSideChats } from "./use-side-chats";
 import { TerminalView } from "./TerminalView";
 import { SessionPane } from "./SessionPane";
+import { SessionPeek } from "./SessionPeek";
+import { CliSessionActionsContext, type CliSessionActions } from "./session-actions";
+import { TaskBoard } from "./TaskBoard";
+import { SupervisionPanel } from "./SupervisionPanel";
 import { FileTab } from "./FileTab";
+import { activeWorkingWorkers, isRunLive } from "./team";
 import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
 import { resolveFileRef } from "../../../shared/cli-files";
 import { CliStream } from "./stream";
@@ -45,8 +50,38 @@ const SIDE_WIDTH_KEY = "nexagent.sideWidth";
 const OPEN_PANE_KEY = "nexbot.cliOpenPane";
 /** The right panel and the conversation never get narrower than these while dragging. */
 const SIDE_MIN = 320, CONVERSATION_MIN = 360;
+const PIN_MIN_WIDTH = 1024, SPACE_PEEK_MIN_WIDTH = 721;
 
-type Selection = CliSessionKey | "timeline" | null;
+export { CliSessionActionsContext, useCliSessionActions, type CliSessionActions } from "./session-actions";
+
+function matchesMinWidth(minWidth: number): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof window.matchMedia === "function") {
+    try {
+      if (window.matchMedia(`(min-width: ${minWidth}px)`).matches === false) return false;
+    } catch { /* fall through */ }
+  }
+  return window.innerWidth >= minWidth;
+}
+
+function useMinWidth(minWidth: number): boolean {
+  const [matches, setMatches] = useState(() => matchesMinWidth(minWidth));
+  useEffect(() => {
+    const update = () => setMatches(matchesMinWidth(minWidth));
+    const mq = typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia(`(min-width: ${minWidth}px)`)
+      : null;
+    mq?.addEventListener?.("change", update);
+    window.addEventListener("resize", update);
+    return () => {
+      mq?.removeEventListener?.("change", update);
+      window.removeEventListener("resize", update);
+    };
+  }, [minWidth]);
+  return matches;
+}
+
+type Selection = CliSessionKey | "timeline" | "tasks" | null;
 function readOpenPaneKey(): CliSessionKey | null {
   try {
     const raw = sessionStorage.getItem(OPEN_PANE_KEY);
@@ -239,7 +274,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   useEffect(() => {
     if (!canViewTimeline && selection === "timeline") setSelectedKey(null);
   }, [canViewTimeline, selection]);
-  const selectedKey = selection === "timeline" || (selection && pendingRemoval.has(selection)) ? null : selection;
+  const selectedKey = selection === "timeline" || selection === "tasks" || (selection && pendingRemoval.has(selection)) ? null : selection;
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
   const launcher = useLaunches(
@@ -253,10 +288,18 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
+  const [peek, setPeek] = useState<{ key: CliSessionKey; anchor: HTMLElement | null } | null>(null);
+  const openPeek = useCallback((key: CliSessionKey, anchor: HTMLElement | null = null) => {
+    setPeek(current => current?.key === key ? null : { key, anchor });
+  }, []);
+  const closePeek = useCallback(() => setPeek(null), []);
+  const canPin = useMinWidth(PIN_MIN_WIDTH);
+  const canSpacePeek = useMinWidth(SPACE_PEEK_MIN_WIDTH);
 
   const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false) => {
     didSelect.current=true;
     setCreating(null);
+    setPeek(null);
     setAutoFocusKey(keepComposerFocus ? key : null);
     setSelectedKey(key);
     if (key) setMobileView("pane");
@@ -336,7 +379,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   devicesRef.current = devices;
   const dirSource = useCallback((deviceId: string) => apiDirectorySource(deviceId, () => devicesRef.current.find((device) => device.id === deviceId)?.cliAgents?.features), []);
   const recentFor = useCallback((deviceId: string) => recentCwds(sessions, deviceId), [sessions]);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings]);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings]);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -350,7 +393,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   const selected = sessions.find(s => s.key===selectedKey && !review?.records[s.key]?.deleted && !review?.records[s.key]?.archived && review?.records[s.key]?.kind!=="side" && (review || (listMeta.get(s.key)?.kind!=="side" && !s.sideOf))) ?? null;
   // a session being started opens as itself; the computer starts it in the background
   const paneSession = launching ? launchRow(launching) : selected;
-  const emptyPane = !paneSession && !creating && selection !== "timeline";
+  const emptyPane = !paneSession && !creating && selection !== "timeline" && selection !== "tasks";
   useEffect(() => {
     if (!sidebarList && mobileView === "pane" && loaded && emptyPane) setMobileView("list");
   }, [sidebarList, mobileView, loaded, emptyPane]);
@@ -358,8 +401,34 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
   };
-  const sideHost = useMemo(() => review ? undefined : { meta: listMeta, refresh: reload }, [review, listMeta, reload]);
-  const sideChats=useSideChats(selectedKey,sessions,sideHost);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const sessionDisplayTitle = useCallback((key: CliSessionKey) => {
+    const entry = sessionsRef.current.find(s => s.key === key);
+    if (!entry) return listMeta.get(key)?.title || "会话";
+    return listTitle(entry, listMeta.get(key)?.title, teams.index.workerBySession.get(key)?.worker.title);
+  }, [listMeta, teams.index.workerBySession]);
+  const sideHost = useMemo(() => review ? undefined : { meta: listMeta, title: sessionDisplayTitle, refresh: reload }, [review, listMeta, sessionDisplayTitle, reload]);
+  const sideChats = useSideChats(selectedKey, sessions, sideHost, {
+    pinnedEnabled: canPin,
+    sessionsLoaded: loaded && !error,
+  });
+  const pinSession = useCallback((key: CliSessionKey) => {
+    if (!canPin) return;
+    setCreating(null);
+    setPeek(null);
+    onExitSettings?.();
+    sideChats.pin(key);
+  }, [canPin, onExitSettings, sideChats.pin]);
+  const pin = canPin ? pinSession : undefined;
+  const sessionActions = useMemo<CliSessionActions>(() => ({ pin, openPeek, closePeek }), [pin, openPeek, closePeek]);
+  // the 「任务」 entry counts open dispatches and live collaborations from data already on hand, without reading the board
+  const openTaskCount = useMemo(() => {
+    let count = 0;
+    for (const view of attention?.byKey.values() ?? []) if (view.dispatch) count += 1;
+    for (const run of teams.index.activeRunByLead.values()) if (isRunLive(run.status)) count += 1;
+    return count;
+  }, [attention, teams.index.activeRunByLead]);
   const windowsChrome = desktop?.platform === "win32";
   const openFloat = windowsChrome && !review ? desktop?.openFloat : undefined;
   const [collapsedTabId, setCollapsedTabId] = useState<string>();
@@ -368,7 +437,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   const [executionHost, setExecutionHost] = useState<HTMLDivElement | null>(null);
   const mobileExecution = !!sideChats.execution && !sidebarList;
   function collapseSide() {
-    if (windowsChrome || (sideChats.execution && !mobileExecution)) setCollapsedTabId(sideChats.selected?.id);
+    if (windowsChrome || sideChats.selected?.pinned || (sideChats.execution && !mobileExecution)) setCollapsedTabId(sideChats.selected?.id);
     sideChats.select(mobileExecution ? sideChats.execution?.source ?? null : null);
   }
   const activeTab = useRef<HTMLDivElement>(null);
@@ -380,8 +449,6 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     : (entry.engine==="claude" || entry.engine==="codex" || entry.engine==="zcode" || entry.engine==="agy") && entry.online && !!devices.find(d => d.id===entry.deviceId)?.cliAgents?.engines.includes(entry.engine);
   const {draft:sideDraft,session:side,file:sideFile}=sideChats;
   const localDeviceId=useLocalDeviceId();
-  const sessionsRef = useRef(sessions);
-  sessionsRef.current = sessions;
   const localDeviceIdRef = useRef(localDeviceId);
   localDeviceIdRef.current = localDeviceId;
   const openFileTab=sideChats.openFile;
@@ -493,6 +560,10 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   // list, the list's search or archive, and last the app goes to the background.
   const listBack = useRef<(() => boolean) | null>(null) as BackStep, paneBack = useRef<(() => boolean) | null>(null) as BackStep;
   const showingSettings = Boolean(settingsView);
+  const peekSession = peek ? sessions.find(s => s.key === peek.key) ?? null : null;
+  useEffect(() => {
+    if (peek && (!active || showingSettings || !peekSession)) setPeek(null);
+  }, [peek, active, showingSettings, peekSession]);
   const paneAttention = paneSession ? attention?.byKey.get(paneSession.key) : undefined;
   const paneVisible = active && !showingSettings && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected));
   useSeen(paneVisible ? paneAttention : undefined);
@@ -503,6 +574,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     const back = () => {
       if (showingSettings) return;
       if (closeTopLayer()) return;
+      if (peek) { setPeek(null); return; }
       if (forking) { setForking(null); return; }
       if (sideChats.selected) { collapseSide(); return; }
       if (paneBack.current?.()) return;
@@ -512,7 +584,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [active, showingSettings, forking, sideChats, sidebarList, mobileView]);
+  }, [active, showingSettings, peek, forking, sideChats, sidebarList, mobileView]);
 
   if (!active) return null;
 
@@ -530,6 +602,8 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
         selectedKey={showingSettings ? null : selectedKey}
         timeline={review || !canViewTimeline ? undefined : { open: () => { didSelect.current = true; setCreating(null); setSelectedKey("timeline"); setMobileView("pane"); onExitSettings?.(); },
           waiting: sessions.filter(s => s.online && !s.hidden && s.state === "waiting").length, selected: !showingSettings && selection === "timeline" && !creating }}
+        tasks={review ? undefined : { open: () => { didSelect.current = true; setCreating(null); setPeek(null); setSelectedKey("tasks"); setMobileView("pane"); onExitSettings?.(); },
+          count: openTaskCount, selected: !showingSettings && selection === "tasks" && !creating }}
         pending={pending}
         workbench={review ? undefined : listMeta}
         teams={teams.index}
@@ -545,6 +619,9 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
           remove: async (session, row) => { await runWorkbenchAction("delete", session, { row }); },
         }}
         onSelect={select}
+        onPeek={openPeek}
+        onPin={pin}
+        canSpacePeek={canSpacePeek}
         reloadSessions={reload}
         onNew={(deviceId, cwd) => create({ deviceId, cwd })}
         onHideProjectSessions={async (_device, projectSessions, hidden) => { await hideMany(projectSessions, hidden); }}
@@ -558,7 +635,9 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
   // the list is rendered in exactly one place: the app sidebar on wide screens, its own column otherwise
   const sidebarNode = typeof sidebar === "function" ? sidebar({ list: slotted ? list : null, onCreate: openComposer }) : sidebar;
   const showDirectoryHeader = !showingSettings && !sidebarList && mobileView === "list";
+  const showSide = Boolean(sideChats.selected && !creating && (selected || sideChats.selected.pinned));
   return (
+    <CliSessionActionsContext.Provider value={sessionActions}>
     <div className="workspace-stage na-stage" data-na-skin={skin} data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
       <WorkspaceFrame className="cli-app" data-dark={dark ? "1" : "0"} data-theme="studio"
         sidebar={sidebarNode} collapsed={collapsed} resizable={slotted} data-right="closed" data-page={showingSettings ? "settings" : "cli"}
@@ -570,8 +649,8 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
           </header>}
           <CliFileOpenContext.Provider value={openFile}>
           <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
-          <div className="cli-body" ref={bodyRef} data-side={sideChats.selected?(sideFile?"file":"open"):undefined}
-            data-side-sized={sideChats.selected && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
+          <div className="cli-body" ref={bodyRef} data-side={showSide?(sideFile?"file":"open"):undefined}
+            data-side-sized={showSide && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
             {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded}>{list}</aside>}
             <div className="cli-content glass" inert={mobileExecution}>
@@ -592,6 +671,9 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                     select(launcher.launch(request).key, keepFocus);
                   }}
                 />
+              ) : !review && selection === "tasks" ? (
+                <TaskBoard stream={stream} sessions={sessions} titleOf={sessionDisplayTitle} onSelect={select}
+                  onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>} />
               ) : canViewTimeline && selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : paneSession ? (() => {
@@ -615,7 +697,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                   onTerminalOpen={sideChats.openTerminal}
                   onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
                   onSideRestore={collapsedTab ? () => sideChats.select(collapsedTab.id) : undefined}
-                  sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.terminalId && t.id!==sideChats.executionId).length}
+                  sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.terminalId && t.id!==sideChats.executionId && !t.pinned).length}
                   stream={stream}
                   onKeyChange={(next) => replaceSelection(paneSession.key, next)}
                   onOpenFloat={openFloat && !launching && !isLaunchKey(paneSession.key) && !paneSession.hidden && !paneSession.archived && !listMeta.get(paneSession.key)?.archived
@@ -658,7 +740,7 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                 <div className="cli-placeholder" role="status">{reading && !collapsed ? null : reading ?? "选择一个会话"}</div>
               )}
             </div>
-            {sideChats.selected && selected && !creating && <aside className="na-side" data-execution={mobileExecution ? "page" : sideChats.execution ? "tab" : undefined} aria-label={mobileExecution ? "执行详情" : "右侧工作区"}>
+            {showSide && <aside className="na-side" data-execution={mobileExecution ? "page" : sideChats.execution ? "tab" : undefined} aria-label={mobileExecution ? "执行详情" : "右侧工作区"}>
               <div className="na-side-resize" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度" title="拖动调整宽度，双击恢复" tabIndex={0}
                 onPointerDown={e=>{if(e.button!==0)return;e.currentTarget.setPointerCapture(e.pointerId);e.preventDefault();setResizing(true)}}
                 onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeSide(e.clientX)}}
@@ -686,27 +768,59 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
                 {sideChats.tabs.map(t => {
                   const active = t.id === sideChats.selected?.id;
                   const terminal = t.id === sideChats.terminalId;
-                  return <div key={t.id} ref={active ? activeTab : undefined} className="na-chat-tab" data-active={active}>
+                  return <div key={t.id} ref={active ? activeTab : undefined} className="na-chat-tab" data-active={active} data-pinned={t.pinned ? "1" : undefined}>
                     <button role="tab" tabIndex={active ? 0 : -1} aria-selected={active} onClick={() => sideChats.select(t.id)} title={t.title}>
-                      {terminal ? <SquareTerminal size={14}/> : t.id === sideChats.executionId ? <ListTree size={14}/> : "page" in t && t.page ? <CodeXml size={13}/> : "file" in t ? <FileText size={13}/> : <MessageSquare size={13}/>}
+                      {terminal ? <SquareTerminal size={14}/> : t.id === sideChats.executionId ? <ListTree size={14}/> : t.pinned ? <Pin size={13}/> : t.page ? <CodeXml size={13}/> : t.file ? <FileText size={13}/> : <MessageSquare size={13}/>}
                       <span>{t.title}</span>
                     </button>
-                    <button aria-label={terminal ? "关闭远程终端" : "关闭标签：" + t.title} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
+                    <button aria-label={terminal ? "关闭远程终端" : t.pinned ? "取消固定：" + t.title : "关闭标签：" + t.title} title={t.pinned ? "取消固定" : undefined} disabled={t.id === sideDraft?.id && sideDraft.busy} onClick={() => sideChats.close(t.id)}><X size={12}/></button>
                   </div>;
                 })}
-              </div>{canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
+              </div>{selected && canSide(selected) && <button aria-label="新建侧边聊天" title="新建侧边聊天" onClick={()=>void sideChats.open(selected,"","",true)}><Plus size={15}/></button>}
               <button type="button" className="na-side-hide" aria-label={windowsChrome || terminalActive || sideChats.execution ? "收起侧边栏" : "关闭侧边会话"}
                 title="收起侧边栏" aria-expanded={windowsChrome || undefined} onClick={collapseSide}>
                 {windowsChrome ? <PanelRightClose size={17}/> : <PanelLeftOpen size={15}/>}
               </button></header>}
               {sideChats.execution && <div className="na-execution-host" ref={setExecutionHost} />}
-              {terminalMounted ? <TerminalView key={selected.key} sessionKey={selected.key} stream={stream} connected={status==="open"} dark={dark} hidden={!terminalActive}/> : null}
+              {selected && terminalMounted ? <TerminalView key={selected.key} sessionKey={selected.key} stream={stream} connected={status==="open"} dark={dark} hidden={!terminalActive}/> : null}
               {!terminalActive && (sideFile ? <FileTab key={sideFile.id} target={sideFile} session={sessions.find(s=>s.key===sideFile.key)}
                   deviceName={devices.find(d=>d.id===sessions.find(s=>s.key===sideFile.key)?.deviceId)?.name}
                   local={!!localDeviceId && sessions.find(s=>s.key===sideFile.key)?.deviceId===localDeviceId}
                   onOpenFile={(key,ref,external,base)=>external?openFile(key,base?{...ref,path:resolveFileRef(base,ref.path)}:ref,true):sideChats.openFile(key,ref,base)}
                   onTitle={title=>sideChats.titleFile(sideFile.id,title)}/>
-                : side ? <SessionPane key={side.key} session={side} stream={stream} compact workspaceTelemetry={workspaceTelemetry} onBranchReply={canForkCliSession(side, devices.find(d => d.id===side.deviceId)) ? () => forkCliSession(side) : undefined} features={devices.find(d => d.id===side.deviceId)?.cliAgents?.features} onSideOpen={canSide(side)?(q,m)=>sideChats.open(side,q,m):undefined} onBack={()=>sideChats.select(null)} onKeyChange={sideChats.changeSession} requests={requests.store.get(side.key)} now={requests.now} onAnswer={(id,d,a,al)=>answer(side.key,id,d,a,al)}/>
+                : side ? (() => {
+                  const isPinned = Boolean(sideChats.selected?.pinned);
+                  const sideDevice = devices.find(d => d.id === side.deviceId);
+                  const sideWorker = teams.index.workerBySession.get(side.key);
+                  return (
+                    <SessionPane
+                      key={logicalPaneKey(side.key)}
+                      session={side}
+                      device={sideDevice}
+                      attention={isPinned ? attention?.byKey.get(side.key) : undefined}
+                      bots={isPinned ? bots : undefined}
+                      onOpenBot={isPinned ? onOpenBot : undefined}
+                      onChangeOwner={isPinned ? changeOwner : undefined}
+                      title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
+                      stream={stream}
+                      compact
+                      workspaceTelemetry={workspaceTelemetry}
+                      companionsEnabled={companionsEnabled}
+                      onBranchReply={canForkCliSession(side, sideDevice) ? () => forkCliSession(side) : undefined}
+                      features={sideDevice?.cliAgents?.features}
+                      onSideOpen={!isPinned && canSide(side) ? (q, m) => sideChats.open(side, q, m) : undefined}
+                      onSelectSession={select}
+                      onBack={() => sideChats.select(null)}
+                      onKeyChange={(next) => {
+                        if (next !== side.key) paneKeyAliases.current.set(next, paneKeyAliases.current.get(side.key) ?? side.key);
+                        sideChats.changeSession(next);
+                      }}
+                      requests={requests.store.get(side.key)}
+                      now={requests.now}
+                      onAnswer={(id, d, a, al) => answer(side.key, id, d, a, al)}
+                    />
+                  );
+                })()
                 : sideDraft && <SideDraftComposer key={sideDraft.id} session={sideDraft.source} features={devices.find(d => d.id===sideDraft.source.deviceId)?.cliAgents?.features}
                   draft={{...sideDraft,busy:sideDraft.busy||sideDraft.sent,configure:(model,effort)=>sideChats.patch(sideDraft.id,{model,effort})}}
                   onSend={text=>sideChats.send(sideDraft,text)} onInterrupt={async()=>{}}/>)}
@@ -740,7 +854,32 @@ function Workspace({ active = true, sidebar, sidebarList = true, directoryFooter
       {reassign && <ConfirmDialog open title="改由…负责"
         description={`当前派活会被取消，改由 ${reassign.bot.name} 负责？`}
         onClose={() => setReassign(null)} onConfirm={() => saveOwner(reassign.key, reassign.bot)}/>}
+      {!showingSettings && peek && peekSession ? (() => {
+        const peekRun = teams.index.activeRunByLead.get(peekSession.key);
+        const peekTeamCounts = peekRun && isRunLive(peekRun.status)
+          ? activeWorkingWorkers(peekRun, new Map(sessions.map(entry => [entry.key, entry])), pending)
+          : null;
+        const peekCanPin = canPin && !peekSession.archived && !peekSession.hidden && !listMeta.get(peekSession.key)?.archived;
+        return (
+          <SessionPeek
+            session={peekSession}
+            title={sessionDisplayTitle(peekSession.key)}
+            anchor={peek.anchor}
+            stream={stream}
+            attention={attention?.byKey.get(peekSession.key)}
+            bots={bots}
+            requests={requests.store.get(peekSession.key)}
+            now={requests.now}
+            teamCounts={peekTeamCounts}
+            dark={dark}
+            onOpen={select}
+            onPin={peekCanPin ? pinSession : undefined}
+            onClose={closePeek}
+          />
+        );
+      })() : null}
       {overlay}
     </div>
+    </CliSessionActionsContext.Provider>
   );
 }

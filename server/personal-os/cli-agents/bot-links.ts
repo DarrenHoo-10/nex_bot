@@ -14,6 +14,7 @@ import {
   type CliAttentionOwner,
   type CliItem,
   type CliSessionView,
+  type ServerMessage,
 } from "../../../shared/cli-agents.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { IdentityError } from "../identity-provider.ts";
@@ -34,6 +35,8 @@ const STALE_TURN_MS = 120_000;
 const PROJECT_LABEL_MAX = 80;
 const ACTIVE = "('running','reviewing','needs_user')";
 const ACTOR = "bot-links";
+/** Refusal shown to Agents when a session waits for a user permission or question. */
+export const WAITING_SESSION_ERROR = "该会话正在等待用户处理授权或提问，请先让用户在 Agent 区处理后再继续";
 
 export type LinkOrigin = "started" | "linked" | "assigned";
 export type SessionOwner = { botId: string; origin: LinkOrigin | "project"; projectId?: string };
@@ -143,6 +146,7 @@ export class BotLinks {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly seen = new Map<string, { turn: number; endedAt: number }>();
   private readonly off: () => void;
+  private readonly offTeam: () => void;
   private readonly sweep: ReturnType<typeof setInterval>;
   private closed = false;
 
@@ -154,6 +158,7 @@ export class BotLinks {
     private readonly recheckMs = TURN_RECHECK_MS,
   ) {
     this.off = hub.onTurnEnd((event) => this.onTurn(event));
+    this.offTeam = hub.onTeam((message) => this.onTeam(message));
     // Deliveries postponed for a busy conversation also go out when the runtime becomes idle (index.ts).
     this.sweep = setInterval(() => this.drain(), 60_000);
     this.sweep.unref?.();
@@ -170,6 +175,7 @@ export class BotLinks {
   close() {
     this.closed = true;
     this.off();
+    this.offTeam();
     clearInterval(this.sweep);
     for (const handle of this.timers.values()) clearTimeout(handle);
     this.timers.clear();
@@ -556,6 +562,38 @@ export class BotLinks {
     return this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status IN ('running','reviewing') ORDER BY created_at DESC LIMIT 1", key);
   }
 
+  private assertNotWaiting(key: string) {
+    if (this.hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
+  }
+
+  /** Refuses opening a dispatch when another session on the same device holds a running/reviewing dispatch in an overlapping directory. */
+  private checkDirOccupancy(key: string) {
+    const session = this.hub.session(key);
+    if (!session?.cwd) return;
+    const targetCwd = normalizeCwd(session.cwd);
+    const rows = this.store.all(
+      `SELECT d.bot_id,d.session_key,d.title,d.status
+       FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
+       WHERE b.workspace_id=? AND b.owner_user_id=? AND d.session_key!=? AND d.status IN ('running','reviewing')
+       ORDER BY d.created_at DESC, d.rowid DESC`,
+      this.store.workspace, this.store.owner, key,
+    );
+    for (const row of rows) {
+      const otherKey = String(row.session_key);
+      const other = this.hub.session(otherKey);
+      if (!other || other.deviceId !== session.deviceId || !other.cwd) continue;
+      const otherCwd = normalizeCwd(other.cwd);
+      if (!cwdWithin(targetCwd, otherCwd) && !cwdWithin(otherCwd, targetCwd)) continue;
+      const botName = this.name(String(row.bot_id));
+      const sessionTitle = other.title.trim() || otherKey;
+      const statusLabel = row.status === "reviewing" ? "待验收" : "进行中";
+      throw new Error(
+        `目录已被占用：${botName} 在会话「${sessionTitle}」上有${statusLabel}的派活「${String(row.title)}」。` +
+        "建议用 cli.start 带 worktree:true 开隔离会话，或等该单验收后再派；确认只读或互不冲突可传 shareDir: true 跳过。",
+      );
+    }
+  }
+
   private restore(row: Row, expected: { afterTurn: number; sentAt: number }) {
     this.store.run("UPDATE bot_cli_dispatches SET status=?,rework_count=?,after_turn=?,base_turn=?,base_ended_at=?,sent_at=?,question=?,updated_at=? WHERE id=? AND status='running' AND after_turn=? AND sent_at=?",
       row.status, row.rework_count, row.after_turn, row.base_turn, row.base_ended_at, row.sent_at, row.question, now(), row.id, expected.afterTurn, expected.sentAt);
@@ -564,6 +602,7 @@ export class BotLinks {
   /** cli.send by an Agent. `deliver` puts the text into the session (hub.send). */
   async send(call: Row, key: string, args: Record<string, unknown>, deliver: () => Promise<unknown>): Promise<Record<string, unknown>> {
     const botId = String(call.bot_id);
+    this.assertNotWaiting(key);
     const title = typeof args.title === "string" ? args.title.trim() : "";
     const definite = (error: unknown) => !(error instanceof CliOpError && error.code === "unknown");
     if (title) {
@@ -575,6 +614,7 @@ export class BotLinks {
       this.store.transaction(() => {
         const active = this.activeDispatch(key);
         if (active) throw new Error(`该会话已有进行中的派活「${String(active.title)}」，同一会话同时只能有一单；补充说明请不带 title 发送`);
+        if (args.shareDir !== true) this.checkDirOccupancy(key);
         if (!this.ownerOf(key)) {
           this.store.run("INSERT INTO bot_cli_sessions(session_key,workspace_id,owner_user_id,bot_id,origin,created_at) VALUES(?,?,?,?,'linked',?) ON CONFLICT(session_key) DO NOTHING", key, this.store.workspace, this.store.owner, botId, now());
           linked = true;
@@ -646,6 +686,7 @@ export class BotLinks {
     }
     const text = String(args.text ?? "").trim();
     if (verdict === "rework") {
+      this.assertNotWaiting(key);
       if (Number(row.rework_count) >= REWORK_MAX) throw new Error(`返工已达 ${REWORK_MAX} 次，请用 needs_user 交给用户`);
       const sentAt = Math.max(at, Number(row.sent_at) + 1);
       const base = this.turnBase(key);
@@ -708,12 +749,88 @@ export class BotLinks {
     return after === base + 1 && event.turn === after && event.endedAt + STALE_TURN_MS >= Number(row.sent_at);
   }
 
+  private hasActiveTeamRun(key: string): boolean {
+    return Boolean(this.store.get(
+      "SELECT 1 FROM cli_team_runs WHERE lead_key=? AND status IN ('active','paused') LIMIT 1",
+      key,
+    ));
+  }
+
+  private latestEndedTeamRun(key: string, since: number): Row | undefined {
+    return this.store.get(
+      `SELECT id,status,summary,finished_at,updated_at FROM cli_team_runs
+       WHERE lead_key=? AND status IN ('finished','cancelled') AND COALESCE(finished_at,updated_at)>=?
+       ORDER BY COALESCE(finished_at,updated_at) DESC, created_at DESC, rowid DESC
+       LIMIT 1`,
+      key, since,
+    );
+  }
+
+  private decryptTeamSummary(raw: unknown): string {
+    if (typeof raw !== "string" || !raw) return "";
+    try { return this.store.decrypt(raw).trim(); }
+    catch { return ""; }
+  }
+
+  private formatCollectedResult(reply: string, teamRun?: Row): string {
+    const body = reply.trim();
+    if (!teamRun) return cut(body, DISPATCH_RESULT_MAX);
+    if (teamRun.status === "cancelled") {
+      const prefix = "（协作已取消）";
+      return cut(body ? `${prefix}\n${body}` : prefix, DISPATCH_RESULT_MAX);
+    }
+    if (teamRun.status === "finished") {
+      const summary = this.decryptTeamSummary(teamRun.summary);
+      if (!summary) return cut(body, DISPATCH_RESULT_MAX);
+      if (!body) return cut(`协作总结：${summary}`, DISPATCH_RESULT_MAX);
+      const suffix = `\n\n协作总结：${summary}`;
+      if (body.length + suffix.length <= DISPATCH_RESULT_MAX) return body + suffix;
+      // Preserve at least half the budget for the team summary when the lead's last reply is long.
+      const suffixBudget = Math.min(suffix.length, Math.max(Math.floor(DISPATCH_RESULT_MAX / 2), DISPATCH_RESULT_MAX - body.length));
+      const bodyBudget = Math.max(0, DISPATCH_RESULT_MAX - suffixBudget);
+      return cut(body, bodyBudget) + cut(suffix, suffixBudget);
+    }
+    return cut(body, DISPATCH_RESULT_MAX);
+  }
+
+  private onTeam(message: ServerMessage) {
+    if (this.closed || message.type !== "cli.team") return;
+    const runs = message.run ? [message.run] : (message.runs ?? []);
+    const checked = new Set<string>();
+    for (const run of runs) {
+      if (run.status !== "finished" && run.status !== "cancelled") continue;
+      const key = run.leadKey;
+      if (checked.has(key)) continue;
+      checked.add(key);
+      this.onTeamEnded(key);
+    }
+  }
+
+  private onTeamEnded(key: string) {
+    if (this.closed || this.hasActiveTeamRun(key)) return;
+    const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status='running'", key);
+    if (!row) return;
+    const state = this.hub.session(key)?.state;
+    // Lead is still mid-turn (or waiting on a prompt); wait for that turn to end instead of collecting early.
+    if (state === "running" || state === "waiting") return;
+    const last = this.hub.lastTurn(key);
+    if (!last) return;
+    if (this.counts(row, last)) {
+      const dispatchId = String(row.id);
+      this.clearTimer(dispatchId);
+      const expected = { afterTurn: Number(row.after_turn), sentAt: Number(row.sent_at) };
+      void this.collect(dispatchId, last, expected).catch((error) => console.warn("Dispatch result will be read again on the next turn end:", error instanceof Error ? error.message : error));
+      return;
+    }
+    if (this.shouldRecheck(row, last)) this.scheduleRecheck(row, last);
+  }
+
   private onTurn(event: CliTurnEvent) {
     if (this.closed) return;
     const previous = this.seen.get(event.key);
     this.seen.set(event.key, { turn: event.turn, endedAt: event.endedAt });
     const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status='running'", event.key);
-    if (!row) return;
+    if (!row || this.hasActiveTeamRun(event.key)) return;
     // The computer restarted and counts turns from 1 again: the first turn it reports is a new one.
     const restarted = !!previous && event.turn <= previous.turn && event.endedAt > previous.endedAt;
     if (this.counts(row, event, restarted)) { this.schedule(row, event); return; }
@@ -726,7 +843,7 @@ export class BotLinks {
     const expected = { afterTurn: Number(row.after_turn), sentAt: Number(row.sent_at) };
     const handle = setTimeout(() => {
       this.timers.delete(dispatchId);
-      if (this.closed) return;
+      if (this.closed || this.hasActiveTeamRun(event.key)) return;
       const current = this.hub.lastTurn(event.key);
       if (!current || current.turn !== event.turn || current.endedAt !== event.endedAt) return;
       if (this.hub.session(event.key)?.state === "running") return;
@@ -764,16 +881,20 @@ export class BotLinks {
     const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE id=? AND status='running'", dispatchId);
     // A follow-up sent while the reply settled waits for its own turn.
     if (!row || Number(row.after_turn) !== expected.afterTurn || Number(row.sent_at) !== expected.sentAt) return;
+    if (this.hasActiveTeamRun(event.key)) return;
     const cached = this.lastReply(this.hub.recentItems(event.key, 50));
     let reply = cached.reply;
     if (!reply || !cached.sawUser) {
       try { reply = this.lastReply([...(await this.hub.items(ACTOR, event.key)).items].reverse()).reply; }
       catch { /* the computer is unreachable: review with what the cache had */ }
     }
-    if (this.closed) return;
+    // Re-check after async read in case a collaboration run became active meanwhile.
+    if (this.closed || this.hasActiveTeamRun(event.key)) return;
+    const teamRun = this.latestEndedTeamRun(event.key, expected.sentAt);
+    const resultText = this.formatCollectedResult(reply, teamRun);
     const changed = this.store.run(`UPDATE bot_cli_dispatches SET status='reviewing',result_turn=?,result_reason=?,result_error=?,result_text=?,delivered_at=NULL,updated_at=?
       WHERE id=? AND status='running' AND after_turn=? AND sent_at=?`,
-    event.turn, event.reason, event.error === undefined ? null : cut(event.error, CLI_LIMITS.turnError), cut(reply.trim(), DISPATCH_RESULT_MAX), now(), dispatchId, expected.afterTurn, expected.sentAt).changes;
+    event.turn, event.reason, event.error === undefined ? null : cut(event.error, CLI_LIMITS.turnError), resultText, now(), dispatchId, expected.afterTurn, expected.sentAt).changes;
     if (!changed) return;
     this.hooks.changed();
     this.drain();
@@ -783,7 +904,9 @@ export class BotLinks {
   recover() {
     if (this.closed) return;
     for (const row of this.store.all("SELECT * FROM bot_cli_dispatches WHERE status='running'")) {
-      const last = this.hub.lastTurn(String(row.session_key));
+      const key = String(row.session_key);
+      if (this.hasActiveTeamRun(key)) continue;
+      const last = this.hub.lastTurn(key);
       if (!last) continue;
       if (this.counts(row, last)) this.schedule(row, last);
       else if (this.shouldRecheck(row, last)) this.scheduleRecheck(row, last);

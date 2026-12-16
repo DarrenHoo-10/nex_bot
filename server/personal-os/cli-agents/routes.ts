@@ -48,6 +48,7 @@ import {
   type TokenDanceClient,
 } from "./tokendance-client.ts";
 
+import { readBoard } from "./board.ts";
 import { readTimeline, timelineRange } from "./timeline.ts";
 
 export interface CliRouteRequest {
@@ -161,6 +162,7 @@ export class CliAgentRoutes {
           case "/api/cli-agents/requests": return this.requests(request);
           case "/api/cli-agents/queue": return this.queue(request);
           case "/api/cli-agents/supervision": return this.supervision();
+          case "/api/cli-agents/board": return { status: 200, body: readBoard(this.store) };
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
           case "/api/cli-agents/sessions/git": return await this.gitInfo(request);
@@ -1171,6 +1173,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/requests",
   "/api/cli-agents/queue",
   "/api/cli-agents/supervision",
+  "/api/cli-agents/board",
   "/api/cli-agents/teams",
   "/api/cli-agents/team-settings",
   "/api/cli-agents/sessions/git",

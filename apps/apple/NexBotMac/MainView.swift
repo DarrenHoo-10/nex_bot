@@ -14,6 +14,8 @@ struct MainView: View {
     @State private var resizeCursorPushed = false
     @State private var selectedTodo: String?
     @State private var mainBotOpened = false
+    @State private var pinnedSessions = AgentPinnedSessionsStore()
+    @State private var externalPeek: AgentPeekTarget?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let inspectorWidth: CGFloat = 296
 
@@ -34,6 +36,33 @@ struct MainView: View {
         // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
         let summary = workspace.state?.cliAgents
         return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+    }
+
+    private var existingAgentSessionKeys: Set<CliSessionKey> {
+        Set(
+            agents.displaySessions
+                .filter { !agents.isDeleted($0) && !agents.isSideSession($0) && !CliLaunches.isLaunchKey($0.key) }
+                .map(\.key)
+        )
+    }
+
+    private var mainAgentSessionKey: CliSessionKey? {
+        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        return (ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline)) ? agents.selectedKey : nil
+    }
+
+    private var visiblePinnedSessions: [CliSessionKey] {
+        guard ui.page == .agents, agents.loaded else { return [] }
+        return pinnedSessions.visible(excluding: mainAgentSessionKey, existing: existingAgentSessionKeys)
+    }
+
+    private var agentMultiActions: AgentSessionMultiActions {
+        AgentSessionMultiActions(
+            peek: { key in externalPeek = AgentPeekTarget(key: key) },
+            pinRight: { key in pinnedSessions.pin(key) },
+            isPinned: { key in pinnedSessions.contains(key) },
+            unpin: { key in pinnedSessions.unpin(key) }
+        )
     }
 
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
@@ -99,13 +128,17 @@ struct MainView: View {
     private func columns(windowWidth: CGFloat, topInset: CGFloat) -> some View {
         let reader = AgentUI.shared.reader
         let reading = reader != nil && reader?.botID == workspace.selectedBotID && ui.page == .conversation && workspace.state != nil
+        let showPinnedPane = !visiblePinnedSessions.isEmpty
         let navRailWidth: CGFloat = ui.navRailOpen ? 64 : 0
         let contentWidth = max(320, windowWidth - navRailWidth)
         let readerWidth = min(560, max(248, contentWidth * 0.32))
+        let pinnedWidth = min(540, max(320, contentWidth * 0.38))
         let allowsInspector = !reading || contentWidth >= 1380
         // Reserve space for the inspector even in NexAgent so switching modes keeps the divider fixed.
         let reserved = ui.inspectorVisible ? inspectorWidth : 0
-        let required = reading ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
+        let required = showPinnedPane
+            ? max(340 + reserved, 260 + pinnedWidth)
+            : reading ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
         let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, contentWidth - required))
         return HStack(spacing: 0) {
             if ui.navRailOpen {
@@ -130,7 +163,7 @@ struct MainView: View {
                         MemoryLibraryView(workspace: workspace) { ui.page = .conversation }
                             .background(Theme.card)
                     case .agents:
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
                     case .me:
                         MacMeView(workspace: workspace)
                     case .conversation:
@@ -174,7 +207,31 @@ struct MainView: View {
                     }
                     .transition(.opacity)
             }
+            if showPinnedPane {
+                AgentPinnedSessionsPane(
+                    model: agents,
+                    workspace: workspace,
+                    store: pinnedSessions,
+                    mainSessionKey: mainAgentSessionKey,
+                    existingKeys: existingAgentSessionKeys,
+                    openAssistant: { id in ui.page = .conversation; workspace.select(id) },
+                    openInMain: { key in
+                        ui.page = .agents
+                        ui.agentTimeline = false
+                        ui.agentComposing = nil
+                        agents.select(key)
+                    }
+                )
+                .frame(width: pinnedWidth)
+                .padding(.top, topInset)
+                .background { Theme.nexAgentCanvas.ignoresSafeArea() }
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.nexAgentBorder).frame(width: 1)
+                }
+                .transition(.opacity)
+            }
         }
+        .agentMultiSessionActions(agentMultiActions)
     }
 
     var body: some View {
@@ -198,6 +255,30 @@ struct MainView: View {
         .animation(motion, value: ui.navRailOpen)
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
+        .animation(motion, value: !visiblePinnedSessions.isEmpty)
+        .onChange(of: agents.loaded, initial: true) { _, loaded in
+            if loaded { pinnedSessions.prune(existing: existingAgentSessionKeys) }
+        }
+        .onChange(of: existingAgentSessionKeys) { _, keys in
+            if agents.loaded { pinnedSessions.prune(existing: keys) }
+        }
+        .sheet(item: $externalPeek) { target in
+            AgentSessionPeekSheet(
+                model: agents,
+                bots: workspace.state?.bots ?? [],
+                key: target.key,
+                pinDisabled: target.key == mainAgentSessionKey,
+                onOpen: {
+                    ui.page = .agents
+                    ui.agentTimeline = false
+                    ui.agentComposing = nil
+                    agents.select(target.key)
+                },
+                onPinRight: {
+                    pinnedSessions.pin(target.key)
+                }
+            )
+        }
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
             mainBotOpened = true
             selectedTodo = id
@@ -234,6 +315,7 @@ struct MainView: View {
                 mainBotOpened = true
                 ui.page = .agents
                 ui.agentTimeline = false
+                ui.agentBoard = false
                 ui.agentComposing = nil
                 agents.start()
                 agents.select(key)

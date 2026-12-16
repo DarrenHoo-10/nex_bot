@@ -1,0 +1,380 @@
+// Read-only task overview ("任务总览") for the Agent area: aggregates Bot dispatches
+// (`bot_cli_dispatches`) and multi-agent collaboration runs (`cli_team_*`) into one snapshot.
+import { CLI_ERROR_TEXT, isCliErrorCode, type CliSessionKey } from "../../../shared/cli-agents.ts";
+import {
+  BOARD_MAX_DISPATCHES,
+  BOARD_MAX_RUNS,
+  BOARD_NOTE_MAX,
+  BOARD_RECENT_MS,
+  type CliBoard,
+  type CliBoardDispatch,
+  type CliBoardDispatchStatus,
+  type CliBoardRun,
+  type CliBoardTask,
+  type CliBoardTaskStatus,
+} from "../../../shared/cli-board.ts";
+import type { CliTeamRunStatus } from "../../../shared/cli-team.ts";
+import type { CoreStore, Row } from "../store.ts";
+
+interface WorkerInfo {
+  id: string;
+  name: string;
+  sessionKey: CliSessionKey | null;
+  role?: string;
+}
+
+interface TaskMeta {
+  id: string;
+  row: Row;
+  title: string;
+  status: CliBoardTaskStatus;
+  worker?: WorkerInfo;
+  rawAfter: string[];
+}
+
+function clipNote(value: string | undefined, max = BOARD_NOTE_MAX): string | undefined {
+  if (!value) return undefined;
+  const clean = value.trim();
+  if (!clean) return undefined;
+  if (clean.length <= max) return clean;
+  let end = max - 1;
+  const code = clean.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return `${clean.slice(0, end).trimEnd()}…`;
+}
+
+function parseStringArray(raw: unknown): string[] {
+  if (typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function decryptText(store: CoreStore, raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw) return undefined;
+  try {
+    const text = store.decrypt(raw).trim();
+    return text || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Extracts the concise summary from `cli_team_tasks.result` (encrypted JSON `StoredTaskResult`, or encrypted plain text). */
+function extractResultSummary(store: CoreStore, raw: unknown): string | undefined {
+  const plain = decryptText(store, raw);
+  if (!plain) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(plain);
+    if (typeof parsed === "string") return parsed.trim() || undefined;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      for (const field of ["brief", "summary", "body"] as const) {
+        const value = rec[field];
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+      return undefined;
+    }
+    return undefined;
+  } catch {
+    return plain;
+  }
+}
+
+function formatTitles(titles: readonly string[]): string {
+  return titles.map((title) => `「${title}」`).join("、");
+}
+
+function failedTaskNote(
+  store: CoreStore,
+  taskId: string,
+  resultRaw: unknown,
+  sessionKey: CliSessionKey | null,
+): string | undefined {
+  const reported = extractResultSummary(store, resultRaw);
+  if (reported) return clipNote(reported);
+
+  const dispatch = store.get(
+    `SELECT d.status, d.failures, o.error_code
+     FROM cli_team_dispatches d
+     LEFT JOIN cli_agent_ops o ON o.id = d.start_op_id
+     WHERE d.task_id=?
+     ORDER BY d.created_at DESC, d.rowid DESC
+     LIMIT 1`,
+    taskId,
+  );
+  if (!dispatch) return undefined;
+
+  const failures = Number(dispatch.failures ?? 0);
+  const status = String(dispatch.status);
+  const errorCode = typeof dispatch.error_code === "string" ? dispatch.error_code.trim() : "";
+  if (errorCode) {
+    const detail = isCliErrorCode(errorCode) ? CLI_ERROR_TEXT[errorCode] : errorCode;
+    return clipNote(failures > 1 ? `启动失败（${detail}，失败 ${failures} 次）` : `启动失败（${detail}）`);
+  }
+  if (failures > 0) {
+    return clipNote(failures > 1 ? `启动失败（失败 ${failures} 次）` : "启动失败");
+  }
+  if (status === "failed") {
+    return clipNote(sessionKey ? "会话意外停止" : "启动失败");
+  }
+  if (status === "unknown") return "启动结果未知";
+  if (status === "stopped") return "工人已停止";
+  return undefined;
+}
+
+function blockedTaskNote(
+  meta: TaskMeta,
+  resolveDep: (dep: string) => TaskMeta | undefined,
+): string | undefined {
+  const direct: TaskMeta[] = [];
+  const seenDirect = new Set<string>();
+  for (const dep of meta.rawAfter) {
+    const upstream = resolveDep(dep);
+    if (upstream && !seenDirect.has(upstream.id)) {
+      seenDirect.add(upstream.id);
+      direct.push(upstream);
+    }
+  }
+
+  const directFailed = direct.filter((item) => item.status === "failed");
+  if (directFailed.length) {
+    return clipNote(`前置任务${formatTitles(directFailed.map((item) => item.title))}失败`);
+  }
+  const directCancelled = direct.filter((item) => item.status === "cancelled");
+  if (directCancelled.length) {
+    return clipNote(`前置任务${formatTitles(directCancelled.map((item) => item.title))}已取消`);
+  }
+  const directBlocked = direct.filter((item) => item.status === "blocked");
+  if (directBlocked.length) {
+    // Walk transitive blocked dependencies to surface the root failed/cancelled predecessor.
+    const visited = new Set<string>([meta.id]);
+    const queue = [...directBlocked];
+    const rootFailed: TaskMeta[] = [];
+    const rootCancelled: TaskMeta[] = [];
+    const seenRoot = new Set<string>();
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (visited.has(current.id)) continue;
+      visited.add(current.id);
+      for (const dep of current.rawAfter) {
+        const upstream = resolveDep(dep);
+        if (!upstream || visited.has(upstream.id)) continue;
+        if (upstream.status === "failed") {
+          if (!seenRoot.has(upstream.id)) {
+            seenRoot.add(upstream.id);
+            rootFailed.push(upstream);
+          }
+        } else if (upstream.status === "cancelled") {
+          if (!seenRoot.has(upstream.id)) {
+            seenRoot.add(upstream.id);
+            rootCancelled.push(upstream);
+          }
+        } else if (upstream.status === "blocked") {
+          queue.push(upstream);
+        }
+      }
+    }
+    if (rootFailed.length) {
+      return clipNote(`前置任务${formatTitles(rootFailed.map((item) => item.title))}失败`);
+    }
+    if (rootCancelled.length) {
+      return clipNote(`前置任务${formatTitles(rootCancelled.map((item) => item.title))}已取消`);
+    }
+    return clipNote(`前置任务${formatTitles(directBlocked.map((item) => item.title))}已阻塞`);
+  }
+  if (meta.rawAfter.length) {
+    return clipNote(`前置任务${formatTitles(meta.rawAfter)}未完成`);
+  }
+  return "前置任务未完成";
+}
+
+function readDispatches(store: CoreStore, cutoff: number): CliBoardDispatch[] {
+  const rows = store.all(
+    `SELECT d.id, d.bot_id, b.name AS bot_name, d.session_key, d.title, d.done_when_json,
+            d.status, d.rework_count, d.question, d.created_at, d.updated_at,
+            (SELECT r.id FROM cli_team_runs r
+             WHERE r.lead_key = d.session_key
+               AND (r.status IN ('active','paused') OR COALESCE(r.finished_at, r.updated_at) >= d.created_at)
+               AND (d.status IN ('running','reviewing','needs_user') OR r.created_at <= d.updated_at)
+             ORDER BY r.created_at DESC, r.rowid DESC
+             LIMIT 1) AS team_run_id
+     FROM bot_cli_dispatches d
+     JOIN bots b ON b.id = d.bot_id
+     WHERE b.workspace_id = ? AND b.owner_user_id = ?
+       AND (d.status IN ('running','reviewing','needs_user')
+            OR (d.status IN ('accepted','cancelled') AND d.updated_at >= ?))
+     ORDER BY CASE d.status
+                WHEN 'needs_user' THEN 0
+                WHEN 'reviewing' THEN 1
+                WHEN 'running' THEN 2
+                ELSE 3
+              END ASC,
+              d.updated_at DESC,
+              d.created_at DESC,
+              d.rowid DESC
+     LIMIT ?`,
+    store.workspace,
+    store.owner,
+    cutoff,
+    BOARD_MAX_DISPATCHES,
+  );
+
+  return rows.map((row) => {
+    const status = String(row.status) as CliBoardDispatchStatus;
+    const question = status === "needs_user" && typeof row.question === "string" && row.question.trim().length > 0
+      ? row.question
+      : undefined;
+    const teamRunId = typeof row.team_run_id === "string" && row.team_run_id ? row.team_run_id : undefined;
+    return {
+      id: String(row.id),
+      botId: String(row.bot_id),
+      botName: String(row.bot_name),
+      sessionKey: String(row.session_key) as CliSessionKey,
+      title: String(row.title),
+      status,
+      reworkCount: Number(row.rework_count ?? 0),
+      doneWhen: parseStringArray(row.done_when_json),
+      ...(question !== undefined ? { question } : {}),
+      ...(teamRunId !== undefined ? { teamRunId } : {}),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  });
+}
+
+function readRunTasks(store: CoreStore, runId: string): CliBoardTask[] {
+  const workerRows = store.all(
+    "SELECT id, name, session_key, role FROM cli_team_workers WHERE run_id=? ORDER BY created_at ASC, rowid ASC",
+    runId,
+  );
+  const workerById = new Map<string, WorkerInfo>();
+  for (const row of workerRows) {
+    const workerId = String(row.id);
+    const role = typeof row.role === "string" && row.role.trim() ? row.role.trim() : undefined;
+    workerById.set(workerId, {
+      id: workerId,
+      name: String(row.name),
+      sessionKey: typeof row.session_key === "string" && row.session_key ? row.session_key as CliSessionKey : null,
+      ...(role ? { role } : {}),
+    });
+  }
+
+  const taskRows = store.all(
+    `SELECT id, worker_id, role, title, after_json, status, rounds, result, created_at, updated_at
+     FROM cli_team_tasks
+     WHERE run_id=?
+     ORDER BY created_at ASC, rowid ASC`,
+    runId,
+  );
+
+  const metas: TaskMeta[] = [];
+  const taskById = new Map<string, TaskMeta>();
+  // `team.ts` writes worker names into `after_json`; map worker names to their latest task in the run.
+  const taskByWorkerName = new Map<string, TaskMeta>();
+  for (const row of taskRows) {
+    const taskId = String(row.id);
+    const worker = typeof row.worker_id === "string" ? workerById.get(row.worker_id) : undefined;
+    const rawAfter = parseStringArray(row.after_json).map((item) => item.trim()).filter(Boolean);
+    const meta: TaskMeta = {
+      id: taskId,
+      row,
+      title: String(row.title),
+      status: String(row.status) as CliBoardTaskStatus,
+      ...(worker ? { worker } : {}),
+      rawAfter,
+    };
+    metas.push(meta);
+    taskById.set(taskId, meta);
+    if (worker) taskByWorkerName.set(worker.name, meta);
+  }
+
+  const resolveDep = (dep: string): TaskMeta | undefined => taskById.get(dep) ?? taskByWorkerName.get(dep);
+
+  return metas.map((meta) => {
+    const { row, worker, status } = meta;
+    const role = typeof row.role === "string" && row.role.trim()
+      ? row.role.trim()
+      : worker?.role;
+    const sessionKey = worker?.sessionKey ?? null;
+
+    const after: string[] = [];
+    const seenAfter = new Set<string>();
+    for (const dep of meta.rawAfter) {
+      const resolved = resolveDep(dep)?.id ?? dep;
+      if (seenAfter.has(resolved)) continue;
+      seenAfter.add(resolved);
+      after.push(resolved);
+    }
+
+    let note: string | undefined;
+    if (status === "succeeded") {
+      note = clipNote(extractResultSummary(store, row.result));
+    } else if (status === "failed") {
+      note = failedTaskNote(store, meta.id, row.result, sessionKey);
+    } else if (status === "blocked") {
+      note = blockedTaskNote(meta, resolveDep);
+    }
+
+    return {
+      id: meta.id,
+      title: meta.title,
+      ...(role ? { role } : {}),
+      status,
+      ...(worker ? { workerName: worker.name } : {}),
+      sessionKey,
+      after,
+      ...(note ? { note } : {}),
+      rounds: Number(row.rounds ?? 0),
+      updatedAt: Number(row.updated_at),
+    };
+  });
+}
+
+function readRuns(store: CoreStore, cutoff: number): CliBoardRun[] {
+  const rows = store.all(
+    `SELECT r.id, r.lead_key, r.title, r.status, r.summary, r.created_at, r.updated_at, r.finished_at,
+            (SELECT COUNT(*) FROM cli_team_mail m WHERE m.run_id = r.id AND m.status = 'held') AS held_count
+     FROM cli_team_runs r
+     WHERE r.status IN ('active','paused')
+        OR (r.status IN ('finished','cancelled') AND COALESCE(r.finished_at, r.updated_at) >= ?)
+     ORDER BY CASE WHEN r.status IN ('active','paused') THEN 0 ELSE 1 END ASC,
+              r.updated_at DESC,
+              r.created_at DESC,
+              r.rowid DESC
+     LIMIT ?`,
+    cutoff,
+    BOARD_MAX_RUNS,
+  );
+
+  return rows.map((row) => {
+    const runId = String(row.id);
+    const heldCount = Number(row.held_count ?? 0);
+    const summary = decryptText(store, row.summary);
+    return {
+      id: runId,
+      leadKey: String(row.lead_key) as CliSessionKey,
+      title: String(row.title),
+      status: String(row.status) as CliTeamRunStatus,
+      ...(summary ? { summary } : {}),
+      ...(heldCount > 0 ? { heldCount } : {}),
+      tasks: readRunTasks(store, runId),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      ...(row.finished_at !== null && row.finished_at !== undefined ? { finishedAt: Number(row.finished_at) } : {}),
+    };
+  });
+}
+
+/** Reads the Agent-area task overview snapshot without writing to the store or contacting devices. */
+export function readBoard(store: CoreStore, at = Date.now()): CliBoard {
+  const cutoff = at - BOARD_RECENT_MS;
+  return {
+    dispatches: readDispatches(store, cutoff),
+    runs: readRuns(store, cutoff),
+    at,
+  };
+}
