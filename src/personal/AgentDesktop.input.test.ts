@@ -510,6 +510,48 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(composer().value).toBe("保留的草稿");
   });
 
+  it("shows modelStatus banner copy per reason, disables send until ready, and clears automatically on state push", async () => {
+    await type("准备发送");
+    const sendButton = () => container.querySelector<HTMLButtonElement>('button[aria-label="发送消息"]')!;
+    const noticeDiv = () => container.querySelector<HTMLDivElement>(".model-chooser-notice > div");
+    const noticeButton = () => container.querySelector<HTMLButtonElement>(".model-chooser-notice > div > button");
+
+    // no_provider
+    state = { ...state, config: undefined, modelStatus: { agent: { ready: false, reason: "no_provider" } }, modelStatusDefault: { ready: false, reason: "no_provider" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("连接模型后，Agent 就能开始工作。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
+    expect(sendButton().disabled).toBe(true);
+
+    // no_key (even when legacy state.config exists)
+    state = { ...state, config: { id: "default", default_model: "" }, modelStatus: { agent: { ready: false, reason: "no_key", provider: "OpenAI" } }, modelStatusDefault: { ready: false, reason: "no_key", provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("「OpenAI」还没有保存 API Key。");
+    expect(noticeButton()?.textContent).toBe("去填写");
+    expect(sendButton().disabled).toBe(true);
+
+    // no_model (even when legacy state.config exists) and button still opens ProviderSettings
+    state = { ...state, config: { id: "default", default_model: "" }, modelStatus: { agent: { ready: false, reason: "no_model", provider: "OpenAI" } }, modelStatusDefault: { ready: false, reason: "no_model", provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("还差一步：为「OpenAI」选择默认模型。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
+    expect(sendButton().disabled).toBe(true);
+    await act(async () => { noticeButton()!.click(); });
+    expect(container.querySelector(".model-chooser-notice [data-provider-settings]")).not.toBeNull();
+
+    // ready via state push hides banner automatically and enables send
+    state = { ...state, config: { id: "default", default_model: "gpt-4o" }, modelStatus: { agent: { ready: true, provider: "OpenAI" } }, modelStatusDefault: { ready: true, provider: "OpenAI" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(container.querySelector(".model-chooser-notice")).toBeNull();
+    expect(sendButton().disabled).toBe(false);
+
+    // Without any bots, falls back to modelStatusDefault
+    state = { ...state, bots: [], modelStatus: {}, modelStatusDefault: { ready: false, reason: "no_model", provider: "默认供应商" } };
+    await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    expect(noticeDiv()?.textContent).toContain("还差一步：为「默认供应商」选择默认模型。");
+    expect(noticeButton()?.textContent).toBe("选择模型");
+  });
+
   it("does not submit an IME confirmation or Shift+Enter, and sends after the 150ms guard", async () => {
     vi.spyOn(Date, "now").mockReturnValue(2_000);
     await type("中文消息");

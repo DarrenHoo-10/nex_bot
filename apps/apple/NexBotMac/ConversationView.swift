@@ -38,6 +38,9 @@ struct ConversationView: View {
 
     private var conversation: ConversationStore { workspace.conversation(for: botID) }
     private var bot: Bot? { workspace.bot(botID) }
+    private var modelBanner: ModelBanner? {
+        workspace.state.flatMap { ToolLabels.modelBanner(for: $0.resolvedModelStatus(forBotID: botID)) }
+    }
     private var isActive: Bool { activeState == .key && scenePhase == .active }
     private var isMainChatActive: Bool { isActive && openTopicID == nil }
     private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
@@ -51,7 +54,7 @@ struct ConversationView: View {
         let conv = conversation
         VStack(spacing: 0) {
             header
-            if workspace.state != nil && workspace.state?.config == nil { noModelBanner }
+            if let banner = modelBanner { noModelBanner(banner) }
             if let topicID = openTopicID {
                 FinanceTopicsView(
                     workspace: workspace,
@@ -92,6 +95,7 @@ struct ConversationView: View {
         .overlay { if dropTargeted { dropHighlight } }
         .onChange(of: botID) { messageSelection = nil }
         .onChange(of: openTopicID) { messageSelection = nil }
+        .onChange(of: modelBanner) { _, next in if next == nil { modelChooserOpen = false } }
         .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
         .overlay { if let videoPreview { ChatVideoViewer(preview: videoPreview) { self.videoPreview = nil } } }
         .dropDestination(for: URL.self) { urls, _ in
@@ -158,12 +162,12 @@ struct ConversationView: View {
         .workspaceHeaderRow()
     }
 
-    private var noModelBanner: some View {
+    private func noModelBanner(_ banner: ModelBanner) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Text(ToolLabels.noModelBanner).font(Theme.font(12)).foregroundStyle(Theme.foreground)
+                Text(banner.message).font(Theme.font(12)).foregroundStyle(Theme.foreground)
                 Button { modelChooserOpen.toggle() } label: {
-                    Text("选择模型").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.primaryForeground)
+                    Text(banner.actionLabel).font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.primaryForeground)
                         .padding(.horizontal, 10).frame(height: 24)
                         .background(Theme.primary, in: RoundedRectangle(cornerRadius: 7, style: .continuous)).contentShape(Rectangle())
                 }

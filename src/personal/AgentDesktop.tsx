@@ -26,7 +26,7 @@ import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
 import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
-import { agentModeAvailable, api, desktop, jobStageLabels, modelName, openJob, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
+import { agentModeAvailable, api, desktop, jobStageLabels, modelName, modelStatusBanner, openJob, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache } from "./local-content-cache";
@@ -647,6 +647,12 @@ export function AgentDesktop() {
   const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
   const imeEndedAt = useRef(0);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
+  const currentModelStatus = state ? resolveModelStatus(state, bot ? str(bot.id) : undefined) : undefined;
+  const modelReady = currentModelStatus?.ready ?? false;
+  const modelBanner = currentModelStatus ? modelStatusBanner(currentModelStatus) : null;
+  useEffect(() => {
+    if (modelReady) setModelChooserOpen(false);
+  }, [modelReady]);
   const [quote, setQuote] = useState<{ author: string; text: string }>(), [copiedId, setCopiedId] = useState(""), [exported, setExported] = useState(false);
   // A reply to a background job goes straight to that job, not to the main chat.
   const [replyJob, setReplyJob] = useState<{ id: string; title: string }>(), [jobView, setJobView] = useState<string>();
@@ -664,7 +670,7 @@ export function AgentDesktop() {
   const prevChatVisible = useRef(false);
   const [chatEntrySeq, setChatEntrySeq] = useState(0);
   const section = page === "settings" || page === "library" ? page : page === "cli" ? "sessions" : page === "todo" || jobView ? "tasks"
-    : (detail && tab === "settings") || modelChooserOpen ? "chat-settings" : detail ? "work" : "chat";
+    : (detail && tab === "settings") || (modelChooserOpen && !modelReady) ? "chat-settings" : detail ? "work" : "chat";
   const sectionRef = useRef(section);
   sectionRef.current = section;
   const publishedSync = useRef<State["sync"] | undefined>(undefined);
@@ -2167,7 +2173,7 @@ export function AgentDesktop() {
           : null}
       {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
       {page === "agent" && modelSelection.error ? <div role="alert" className="error-banner">{modelSelection.error}<button onClick={modelSelection.dismissError} aria-label="关闭模型错误"><X size={16}/></button></div> : null}
-      {!state.config ? <div className="notice model-chooser-notice"><div>连接模型后，Agent 就能开始工作。<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>选择模型</button></div>{modelChooserOpen && <ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/>}</div> : null}
+      {modelBanner ? <div className="notice model-chooser-notice"><div>{modelBanner.message}<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>{modelBanner.actionLabel}</button></div>{modelChooserOpen && <ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/>}</div> : null}
 
       {page === "agent" && !bot ? <div className="welcome">
         <BrandMark size={64}/>
@@ -2293,11 +2299,11 @@ export function AgentDesktop() {
                 activityKey: JSON.stringify([rawMessages.at(-1)?.id, tasks.map(task => [task.id, task.status])]) }}>
               <DictationButton key={JSON.stringify([draftKey, editInput, replyJob?.id, state.sync.privacyEpoch])} field={composerRef}
                 change={changeDraft} error={setError} disabled={busy || !connected || !bot || !chatInView} activeChange={setDictating}
-                canSend={Boolean(state.config && bot && !modelSelection.saving && !uploading)}/>
+                canSend={Boolean(modelReady && bot && !modelSelection.saving && !uploading)}/>
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
               {tasks.length > 0 && !draft.trim() && !pasteCards.length && !attachments.length && !pending.length
                 ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={busy || !connected || tasks.every((task) => task.status === "cancelling")} onClick={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}><Square size={12} fill="currentColor" strokeWidth={0}/></button>
-                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !pasteCards.length && !attachments.length) || !state.config || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
+                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !pasteCards.length && !attachments.length) || !modelReady || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
             </ComposerControls>
           </form>
         </div>}

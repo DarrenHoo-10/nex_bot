@@ -93,7 +93,9 @@ struct ChatView: View {
         workspace.connection == .connected && conversation.streaming.isEmpty && approvals.isEmpty && livePlans.isEmpty
             && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
     }
-    private var hasModel: Bool { workspace.state?.config != nil }
+    private var modelBanner: ModelBanner? {
+        workspace.state.flatMap { ToolLabels.modelBanner(for: $0.resolvedModelStatus(forBotID: botID)) }
+    }
     private var firstPeer: Bot? { workspace.bots.first { $0.id != botID } }
     private var memorySignature: [String: String] {
         Dictionary(uniqueKeysWithValues: (workspace.state?.memories(botID: botID) ?? []).map { ($0.id, "\($0.version):\($0.updatedAt?.timeIntervalSince1970 ?? 0)") })
@@ -178,6 +180,9 @@ struct ChatView: View {
         .onChange(of: activeSheetPrompt) { _, _ in
             sheetError = nil
         }
+        .onChange(of: modelBanner) { _, next in
+            if next == nil { modelChooserOpen = false }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
@@ -237,7 +242,7 @@ struct ChatView: View {
     private var topInsetBar: some View {
         VStack(spacing: 0) {
             if let notice = workspace.notice { NoticeBanner(text: notice) }
-            if workspace.state != nil && !hasModel { noModelBanner }
+            if let banner = modelBanner { noModelBanner(banner) }
             if let title = memoryNotice { memoryPill(title) }
         }
     }
@@ -725,13 +730,13 @@ struct ChatView: View {
 
     // MARK: Banners
 
-    private var noModelBanner: some View {
+    private func noModelBanner(_ banner: ModelBanner) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.circle").foregroundStyle(Theme.approval)
-                Text(ToolLabels.noModelBanner).font(.footnote).lineLimit(2)
+                Text(banner.message).font(.footnote).lineLimit(2)
                 Spacer(minLength: 4)
-                Button("选择模型") { modelChooserOpen.toggle() }.buttonStyle(PillButtonStyle(primary: true))
+                Button(banner.actionLabel) { modelChooserOpen.toggle() }.buttonStyle(PillButtonStyle(primary: true))
             }
             if modelChooserOpen {
                 ScrollView { SettingsModelView(workspace: workspace, form: modelForm).padding(14) }

@@ -175,6 +175,10 @@ public struct WorkspaceState: Codable, Sendable {
     public var usage: [Usage]
     /// Nil until a model is configured.
     public var config: ModelConfig?
+    /// Per-bot model readiness from `/api/state` (`modelStatus`). Nil on older Cores.
+    public var modelStatus: [String: ModelStatus]?
+    /// Default model readiness when there is no bot (`modelStatusDefault`). Nil on older Cores.
+    public var modelStatusDefault: ModelStatus?
     public var node: NodeState?
     public var memoryEngine: MemoryEngineStatus?
     public var memoryPlugin: MemoryPluginState?
@@ -193,7 +197,7 @@ public struct WorkspaceState: Codable, Sendable {
     /// `imageModelSelection`: the models offered for image generation (always a list; OpenAI-compatible connections only).
     public var imageModelSelection: ModelVisibility = ModelVisibility(models: [])
 
-    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, wecom: WecomState? = nil, jobs: [Job] = [], plans: [NexBotPlan] = []) {
+    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, wecom: WecomState? = nil, jobs: [Job] = [], plans: [NexBotPlan] = [], modelStatus: [String: ModelStatus]? = nil, modelStatusDefault: ModelStatus? = nil) {
         self.sync = sync; self.bots = bots; self.approvals = approvals; self.tasks = tasks; self.conversations = conversations
         self.routines = routines; self.occurrences = occurrences; self.devices = devices; self.delegations = delegations; self.onlineDevices = onlineDevices
         self.connectors = connectors; self.memories = memories; self.journal = journal; self.usage = usage; self.config = config; self.node = node
@@ -202,6 +206,8 @@ public struct WorkspaceState: Codable, Sendable {
         self.wecom = wecom
         self.jobs = jobs
         self.plans = plans
+        self.modelStatus = modelStatus
+        self.modelStatusDefault = modelStatusDefault
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -228,6 +234,8 @@ public struct WorkspaceState: Codable, Sendable {
         feishu = object("feishu").map(FeishuState.init)
         journal = rows("journal").map(JournalEntry.init); usage = rows("usage").map(Usage.init)
         config = object("config").map(ModelConfig.init); node = object("node").map(NodeState.init)
+        modelStatus = try? c.decodeIfPresent([String: ModelStatus].self, forKey: .init("modelStatus"))
+        modelStatusDefault = try? c.decodeIfPresent(ModelStatus.self, forKey: .init("modelStatusDefault"))
         memoryEngine = object("memoryEngine").map(MemoryEngineStatus.init); memoryPlugin = object("memoryPlugin").map(MemoryPluginState.init)
         directory = rows("directory")
         hostDeviceID = c.lenient(.init("hostDeviceId"))?.stringValue

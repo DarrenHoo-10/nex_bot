@@ -33,7 +33,7 @@ struct Composer: View {
     private var botName: String { bot?.name ?? "Agent" }
     private var quote: QuoteDraft? { agentUI.quotes[botID] }
     private var pastedCards: [PastedTextCard] { agentUI.pastedTextCards[botID] ?? [] }
-    private var hasModel: Bool { workspace.state?.config != nil }
+    private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
     private var canSend: Bool {
         let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !pastedCards.isEmpty)
         return !dictating && hasBody && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil

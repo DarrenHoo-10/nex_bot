@@ -56,7 +56,7 @@ struct ComposerView: View {
     @State private var revokingRule = false
     @FocusState private var composerFocused: Bool
 
-    private var hasModel: Bool { workspace.state?.config != nil }
+    private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
     private var canSend: Bool {
         let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !textCards.isEmpty)
         return !dictating && hasBody && hasModel && !workspace.isSavingAgentModel(botID)

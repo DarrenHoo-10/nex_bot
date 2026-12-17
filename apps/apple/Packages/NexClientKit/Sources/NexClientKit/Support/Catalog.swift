@@ -185,4 +185,19 @@ extension ToolLabels {
     /// Banner texts shared by both apps.
     public static let noModelBanner = "连接模型后，Agent 就能开始工作。"
     public static let offlineBanner = "Core 连接中断，正在重新同步…"
+
+    /// Banner text and action label for an unready model status; nil when ready.
+    public static func modelBanner(for status: ModelStatus) -> ModelBanner? {
+        guard !status.ready else { return nil }
+        let trimmed = status.provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let provider = trimmed.isEmpty ? "当前供应商" : trimmed
+        switch status.reason {
+        case .noKey:
+            return ModelBanner(message: "「\(provider)」还没有保存 API Key。", actionLabel: "去填写")
+        case .noModel:
+            return ModelBanner(message: "还差一步：为「\(provider)」选择默认模型。", actionLabel: "选择模型")
+        case .noProvider, nil:
+            return ModelBanner(message: noModelBanner, actionLabel: "选择模型")
+        }
+    }
 }

@@ -37,7 +37,7 @@ async function fixture() {
     if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
     return body;
   };
-  const state = () => request<{ config: Record<string, unknown>; connections: Array<Record<string, any>>; bots: Array<Record<string, any>> }>('state');
+  const state = () => request<{ config?: Record<string, unknown>; connections: Array<Record<string, any>>; bots: Array<Record<string, any>>; modelStatus: Record<string, { ready: boolean; reason?: string; provider?: string }>; modelStatusDefault: { ready: boolean; reason?: string; provider?: string } }>('state');
   return { root, app, first, second, request, state, get app_() { return entry.app!; }, async reopen() { await entry.app!.close(); return open(); } };
 }
 const wait = async (done: () => boolean, ms = 15000) => { const end = Date.now() + ms; while (!done()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(resolve => setTimeout(resolve, 25)); } };
@@ -186,5 +186,64 @@ describe('Model providers (供应商)', () => {
     expect(resolveReasoning('medium', ['low', 'high'])).toBe('low');
     expect(resolveReasoning('max', ['low', 'high'])).toBe('high');
     expect(resolveReasoning('xhigh', ['low', 'medium', 'high', 'xhigh', 'max'])).toBe('xhigh');
+  });
+
+  it('reports unified modelStatus and modelStatusDefault across no_provider, no_key, no_model and ready', async () => {
+    const f = await fixture();
+    // 1. no_provider (before any bot exists, and after creating bots)
+    let snapshot = await f.state();
+    expect(snapshot.modelStatus).toEqual({});
+    expect(snapshot.modelStatusDefault).toEqual({ ready: false, reason: 'no_provider' });
+    expect(() => f.app.store.modelConfig()).toThrow('请先在设置中配置 API Key 和模型');
+
+    const botA = f.app.store.createBot('助手A');
+    const botB = f.app.store.createBot('助手B');
+    snapshot = await f.state();
+    expect(snapshot.modelStatus[botA]).toEqual({ ready: false, reason: 'no_provider' });
+    expect(snapshot.modelStatus[botB]).toEqual({ ready: false, reason: 'no_provider' });
+
+    // 2. no_model: provider saved with key, but no default model chosen yet
+    await f.request('connections/save', { name: '主供应商', provider: 'openai', endpoint: f.first.origin + '/v1', apiKey: 'synthetic-first', defaultModel: '' });
+    snapshot = await f.state();
+    expect(snapshot.config).toBeTruthy();
+    expect(snapshot.modelStatusDefault).toEqual({ ready: false, reason: 'no_model', provider: '主供应商' });
+    expect(snapshot.modelStatus[botA]).toEqual({ ready: false, reason: 'no_model', provider: '主供应商' });
+    expect(snapshot.modelStatus[botB]).toEqual({ ready: false, reason: 'no_model', provider: '主供应商' });
+    expect(() => f.app.store.modelConfig(botA)).toThrow('请先为「主供应商」选择模型');
+
+    // Selecting a model for botA makes only botA ready while botB and default remain no_model
+    await f.request('bots/model', { id: botA, connectionId: 'default', model: 'first-model', version: 0 });
+    snapshot = await f.state();
+    expect(snapshot.modelStatus[botA]).toEqual({ ready: true, provider: '主供应商' });
+    expect(snapshot.modelStatus[botB]).toEqual({ ready: false, reason: 'no_model', provider: '主供应商' });
+    expect(snapshot.modelStatusDefault).toEqual({ ready: false, reason: 'no_model', provider: '主供应商' });
+    expect(f.app.store.modelConfig(botA).model).toBe('first-model');
+
+    // 3. no_key: provider exists and has default model, but its secret is missing
+    const defaultVersion = snapshot.connections.find(c => c.id === 'default')!.version;
+    await f.request('connections/save', { id: 'default', version: defaultVersion, name: '主供应商', provider: 'openai', endpoint: f.first.origin + '/v1', defaultModel: 'first-default' });
+    f.app.store.run("DELETE FROM secrets WHERE id='model-key'");
+    snapshot = await f.state();
+    expect(snapshot.modelStatusDefault).toEqual({ ready: false, reason: 'no_key', provider: '主供应商' });
+    expect(snapshot.modelStatus[botA]).toEqual({ ready: false, reason: 'no_key', provider: '主供应商' });
+    expect(snapshot.modelStatus[botB]).toEqual({ ready: false, reason: 'no_key', provider: '主供应商' });
+    expect(() => f.app.store.modelConfig(botA)).toThrow('请先在设置中配置 API Key 和模型');
+
+    // 4. ready: saving the key back makes default and all bots ready
+    const afterMissingKeyVersion = snapshot.connections.find(c => c.id === 'default')!.version;
+    await f.request('connections/save', { id: 'default', version: afterMissingKeyVersion, name: '主供应商', provider: 'openai', endpoint: f.first.origin + '/v1', apiKey: 'synthetic-first', defaultModel: 'first-default' });
+    snapshot = await f.state();
+    expect(snapshot.modelStatusDefault).toEqual({ ready: true, provider: '主供应商' });
+    expect(snapshot.modelStatus[botA]).toEqual({ ready: true, provider: '主供应商' });
+    expect(snapshot.modelStatus[botB]).toEqual({ ready: true, provider: '主供应商' });
+    expect(f.app.store.modelConfig(botB).model).toBe('first-default');
+
+    // Per-bot provider difference: botB uses a second provider without a default model
+    const { id: second } = await f.request<{ id: string }>('connections/save', { name: '备用供应商', provider: 'anthropic', endpoint: f.second.origin, apiKey: 'synthetic-second', defaultModel: '' });
+    f.app.store.run('UPDATE bots SET model_connection_id=? WHERE id=?', second, botB);
+    snapshot = await f.state();
+    expect(snapshot.modelStatus[botA]).toEqual({ ready: true, provider: '主供应商' });
+    expect(snapshot.modelStatus[botB]).toEqual({ ready: false, reason: 'no_model', provider: '备用供应商' });
+    expect(snapshot.modelStatusDefault).toEqual({ ready: true, provider: '主供应商' });
   });
 });
