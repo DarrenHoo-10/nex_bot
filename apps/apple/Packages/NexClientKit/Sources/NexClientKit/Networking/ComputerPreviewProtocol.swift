@@ -261,9 +261,12 @@ public struct ComputerViewerFrame: Sendable, Equatable {
         self.jpeg = jpeg
     }
 
-    /// Decodes a binary WebSocket message. Returns nil if too short (<= 17 bytes) or if the first byte is not `0x21`.
+    /// Decodes a binary WebSocket message. Returns nil if too short (<= 17 bytes),
+    /// if the JPEG payload exceeds `ComputerPreviewProtocol.maxJpegBytes`, if `capturedAt` is non-finite,
+    /// or if the first byte is not `0x21`.
     public static func decode(_ data: Data) -> ComputerViewerFrame? {
-        guard data.count > headerBytes else { return nil }
+        let payloadBytes = data.count - headerBytes
+        guard payloadBytes > 0, payloadBytes <= ComputerPreviewProtocol.maxJpegBytes else { return nil }
         let header = [UInt8](data.prefix(headerBytes))
         guard header[0] == kind else { return nil }
         let seq = UInt32(header[1])
@@ -277,6 +280,7 @@ public struct ComputerViewerFrame: Sendable, Equatable {
             tsBits |= UInt64(header[9 + i]) << (UInt64(i) * 8)
         }
         let capturedAt = Double(bitPattern: tsBits)
+        guard capturedAt.isFinite else { return nil }
         let jpeg = Data(data.dropFirst(headerBytes))
         return ComputerViewerFrame(seq: seq, width: width, height: height, capturedAt: capturedAt, jpeg: jpeg)
     }

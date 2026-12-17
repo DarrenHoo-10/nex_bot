@@ -1536,7 +1536,7 @@ export function AgentDesktop() {
   };
   // The chat's working state and its stop key follow the main chat only: background jobs, routines and delegated children have their own.
   const tasks = state?.tasks.filter((t) => t.bot_id === botId && t.origin === "owner" && !terminal.includes(str(t.status)) && (!topicMode || (conversation ? topic?.activeTask?.id === t.id : !topics.some(item => item.activeTask?.id === t.id)))) ?? [];
-  const activeComputerTask = desktop?.platform !== "android" && isComputerPreviewSupported() ? findActiveComputerTask(tasks, state?.devices) : undefined;
+  const activeComputerTask = desktop?.platform !== "android" && isComputerPreviewSupported() ? findActiveComputerTask(state?.tasks ?? [], state?.devices, botId) : undefined;
   const botJobs = state?.jobs?.filter((job) => job.botId === botId) ?? [], openJobs = botJobs.filter(openJob);
   const workspaceJobs = state?.jobs;
   const jobById = useMemo(() => new Map((workspaceJobs ?? []).map((job) => [job.id, job])), [workspaceJobs]);

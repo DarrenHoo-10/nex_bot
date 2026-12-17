@@ -1,5 +1,7 @@
 import {
   COMPUTER_STREAM_PATH,
+  PREVIEW_MAX_JPEG_BYTES,
+  VIEWER_FRAME_HEADER_BYTES,
   decodeViewerFrame,
   parseComputerPointer,
   type ComputerPreviewPauseReason,
@@ -285,10 +287,11 @@ export class ComputerPreviewStream {
           ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
           : null;
     if (!bytes) return;
+    const jpegBytes = bytes.byteLength - VIEWER_FRAME_HEADER_BYTES;
+    if (jpegBytes <= 0 || jpegBytes > PREVIEW_MAX_JPEG_BYTES) return;
     const frame = decodeViewerFrame(bytes);
-    if (frame) {
-      this.emit({ type: "frame", frame });
-    }
+    if (!frame || !Number.isFinite(frame.capturedAt) || frame.jpeg.byteLength > PREVIEW_MAX_JPEG_BYTES) return;
+    this.emit({ type: "frame", frame });
   }
 
   private handleDrop(code: number): void {

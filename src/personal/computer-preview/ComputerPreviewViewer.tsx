@@ -18,7 +18,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { PREVIEW_POINTER_MARK_MS, type ViewerFrame } from "../../../shared/computer-preview";
+import { PREVIEW_MAX_JPEG_BYTES, PREVIEW_POINTER_MARK_MS, type ViewerFrame } from "../../../shared/computer-preview";
 import { api } from "../api";
 import {
   activePointerMark,
@@ -30,6 +30,7 @@ import {
   shouldDimPreviewFrame,
   statusPillSpec,
   windowSubtitle,
+  type ComputerPreviewAction,
   type ComputerPreviewState,
   type ComputerPreviewStepStatus,
   type PlaceholderIconKind,
@@ -372,15 +373,19 @@ export function ComputerPreviewViewer({
   const [delayed, setDelayed] = useState(false);
   const [stopError, setStopError] = useState("");
 
-  const stateRef = useRef(state);
-  stateRef.current = state;
+  const stateRef = useRef<ComputerPreviewState>(state);
+  const dispatchState = useCallback((action: ComputerPreviewAction) => {
+    stateRef.current = reduceComputerPreviewState(stateRef.current, action);
+    dispatch(action);
+  }, []);
 
   // 仅保留最新帧的离线解码控制与 blob URL 生命周期管理
   const ownedBlobUrlsRef = useRef(new Set<string>());
   const staleBlobUrlsRef = useRef(new Set<string>());
   const displayedUrlRef = useRef<string | undefined>(undefined);
-  const decodingRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
-  const pendingFrameRef = useRef<ViewerFrame | null>(null);
+  const decodeEpochRef = useRef(0);
+  const decodingRef = useRef<{ url: string; img: HTMLImageElement; epoch: number; deviceId?: string } | null>(null);
+  const pendingFrameRef = useRef<{ frame: ViewerFrame; epoch: number; deviceId?: string } | null>(null);
   const disposedRef = useRef(false);
 
   const revokeUrl = useCallback((url: string) => {
@@ -396,9 +401,33 @@ export function ComputerPreviewViewer({
     }
   }, [revokeUrl]);
 
+  const cancelInFlightDecode = useCallback(() => {
+    decodeEpochRef.current += 1;
+    pendingFrameRef.current = null;
+    if (decodingRef.current) {
+      const { img, url } = decodingRef.current;
+      img.onload = null;
+      img.onerror = null;
+      decodingRef.current = null;
+      revokeUrl(url);
+    }
+  }, [revokeUrl]);
+
+  const clearDisplayedFrame = useCallback(() => {
+    cancelInFlightDecode();
+    displayedUrlRef.current = undefined;
+    for (const url of Array.from(ownedBlobUrlsRef.current)) {
+      URL.revokeObjectURL(url);
+    }
+    ownedBlobUrlsRef.current.clear();
+    staleBlobUrlsRef.current.clear();
+    setFrameUrl(undefined);
+  }, [cancelInFlightDecode]);
+
   const startDecode = useCallback(
-    (frame: ViewerFrame) => {
-      if (disposedRef.current) return;
+    (frame: ViewerFrame, expectedDeviceId: string | undefined, epoch: number) => {
+      if (disposedRef.current || decodeEpochRef.current !== epoch) return;
+      if (frame.jpeg.byteLength === 0 || frame.jpeg.byteLength > PREVIEW_MAX_JPEG_BYTES) return;
       const bytes = new Uint8Array(frame.jpeg.byteLength);
       bytes.set(frame.jpeg);
       const blob = new Blob([bytes], { type: "image/jpeg" });
@@ -406,22 +435,32 @@ export function ComputerPreviewViewer({
       ownedBlobUrlsRef.current.add(url);
 
       const img = new Image();
-      decodingRef.current = { url, img };
+      decodingRef.current = { url, img, epoch, deviceId: expectedDeviceId };
 
       const finish = (ok: boolean) => {
-        if (disposedRef.current || decodingRef.current?.url !== url) {
+        if (disposedRef.current || decodingRef.current?.url !== url || decodeEpochRef.current !== epoch) {
           revokeUrl(url);
           return;
         }
         decodingRef.current = null;
-        if (ok) {
+        const canDisplay =
+          ok &&
+          stateRef.current.viewerStatus === "live" &&
+          stateRef.current.deviceId === expectedDeviceId;
+        if (canDisplay) {
           const previous = displayedUrlRef.current;
           displayedUrlRef.current = url;
           if (previous && previous !== url) {
             staleBlobUrlsRef.current.add(previous);
           }
           setFrameUrl(url);
-          dispatch({ type: "frame", frame, now: Date.now() });
+          dispatchState({
+            type: "frame",
+            frame,
+            expectedDeviceId,
+            checkDevice: true,
+            now: Date.now(),
+          });
           setDelayed(false);
         } else {
           revokeUrl(url);
@@ -429,7 +468,14 @@ export function ComputerPreviewViewer({
         const next = pendingFrameRef.current;
         if (next) {
           pendingFrameRef.current = null;
-          startDecode(next);
+          if (
+            !disposedRef.current &&
+            next.epoch === decodeEpochRef.current &&
+            stateRef.current.viewerStatus === "live" &&
+            stateRef.current.deviceId === next.deviceId
+          ) {
+            startDecode(next.frame, next.deviceId, next.epoch);
+          }
         }
       };
 
@@ -437,27 +483,32 @@ export function ComputerPreviewViewer({
       img.onerror = () => finish(false);
       img.src = url;
     },
-    [revokeUrl],
+    [dispatchState, revokeUrl],
   );
 
   const enqueueFrame = useCallback(
     (frame: ViewerFrame) => {
       if (disposedRef.current) return;
+      if (stateRef.current.viewerStatus !== "live") return;
+      if (frame.jpeg.byteLength === 0 || frame.jpeg.byteLength > PREVIEW_MAX_JPEG_BYTES) return;
       // 收到二进制帧即刷新活跃时间，避免解码耗时触发误报「画面延迟」
-      dispatch({ type: "activity", now: Date.now() });
+      dispatchState({ type: "activity", now: Date.now() });
       setDelayed(false);
+      const expectedDeviceId = stateRef.current.deviceId;
+      const epoch = decodeEpochRef.current;
       if (decodingRef.current) {
         // 解码进行中只保留最新一帧，直接丢弃中间帧
-        pendingFrameRef.current = frame;
+        pendingFrameRef.current = { frame, epoch, deviceId: expectedDeviceId };
         return;
       }
-      startDecode(frame);
+      startDecode(frame, expectedDeviceId, epoch);
     },
-    [startDecode],
+    [dispatchState, startDecode],
   );
 
   const cleanupResources = useCallback(() => {
     disposedRef.current = true;
+    decodeEpochRef.current += 1;
     pendingFrameRef.current = null;
     if (decodingRef.current) {
       decodingRef.current.img.onload = null;
@@ -476,44 +527,123 @@ export function ComputerPreviewViewer({
 
   useEffect(() => {
     disposedRef.current = false;
-    const stream = new ComputerPreviewStream({
-      taskId,
-      createSocket,
-    });
-    streamRef.current = stream;
+    let unsubscribe: (() => void) | null = null;
+    let delayTicker: number | undefined;
 
-    const unsubscribe = stream.on((event) => {
-      const at = Date.now();
-      switch (event.type) {
-        case "link":
-          dispatch({ type: "link", phase: event.phase, code: event.code, now: at });
-          break;
-        case "message":
-          dispatch({ type: "message", message: event.message, now: at });
-          if (event.message.type === "tick") {
-            setDelayed(false);
-          }
-          break;
-        case "frame":
-          enqueueFrame(event.frame);
-          break;
+    const isPageHidden = () =>
+      typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden");
+
+    const stopActiveStream = (markIdle: boolean) => {
+      if (delayTicker !== undefined) {
+        window.clearInterval(delayTicker);
+        delayTicker = undefined;
       }
-    });
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      const active = streamRef.current;
+      streamRef.current = null;
+      if (active) {
+        active.stop();
+      }
+      cancelInFlightDecode();
+      if (markIdle && !isPreviewEnded(stateRef.current)) {
+        dispatchState({ type: "link", phase: "idle", now: Date.now() });
+        setDelayed(false);
+      }
+    };
 
-    stream.start();
+    const startActiveStream = () => {
+      if (disposedRef.current || streamRef.current || isPreviewEnded(stateRef.current)) return;
+      const stream = new ComputerPreviewStream({
+        taskId,
+        createSocket,
+      });
+      streamRef.current = stream;
 
-    const delayTicker = window.setInterval(() => {
-      setDelayed(isPreviewDelayed(stateRef.current, Date.now()));
-    }, 1_000);
+      unsubscribe = stream.on((event) => {
+        const at = Date.now();
+        switch (event.type) {
+          case "link":
+            dispatchState({ type: "link", phase: event.phase, code: event.code, now: at });
+            if (isPreviewEnded(stateRef.current)) {
+              setStopError("");
+              setDelayed(false);
+              cancelInFlightDecode();
+            }
+            break;
+          case "message": {
+            let clearsFrame = false;
+            let cancelsDecode = false;
+            if (event.message.type === "state") {
+              const incomingDeviceId =
+                event.message.deviceId && event.message.deviceId.length > 0
+                  ? event.message.deviceId
+                  : undefined;
+              const deviceChanged = Boolean(
+                incomingDeviceId && stateRef.current.deviceId && incomingDeviceId !== stateRef.current.deviceId,
+              );
+              clearsFrame =
+                deviceChanged ||
+                event.message.status === "waiting" ||
+                event.message.status === "unsupported";
+              cancelsDecode =
+                clearsFrame ||
+                event.message.status === "paused" ||
+                event.message.status === "ended";
+            }
+            dispatchState({ type: "message", message: event.message, now: at });
+            if (clearsFrame) {
+              clearDisplayedFrame();
+            } else if (cancelsDecode) {
+              cancelInFlightDecode();
+            }
+            if (isPreviewEnded(stateRef.current)) {
+              setStopError("");
+              setDelayed(false);
+            } else if (event.message.type === "tick") {
+              setDelayed(false);
+            }
+            break;
+          }
+          case "frame":
+            enqueueFrame(event.frame);
+            break;
+        }
+      });
+
+      stream.start();
+
+      delayTicker = window.setInterval(() => {
+        setDelayed(isPreviewDelayed(stateRef.current, Date.now()));
+      }, 1_000);
+    };
+
+    const onVisibilityChange = () => {
+      if (disposedRef.current) return;
+      if (isPageHidden()) {
+        stopActiveStream(true);
+      } else {
+        startActiveStream();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (!isPageHidden()) {
+      startActiveStream();
+    }
 
     return () => {
-      window.clearInterval(delayTicker);
-      unsubscribe();
-      stream.stop();
-      streamRef.current = null;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      stopActiveStream(false);
       cleanupResources();
     };
-  }, [taskId, createSocket, enqueueFrame, cleanupResources]);
+  }, [taskId, createSocket, enqueueFrame, cancelInFlightDecode, clearDisplayedFrame, cleanupResources, dispatchState]);
 
   // 点击标记按契约时长 PREVIEW_POINTER_MARK_MS 到期自动清除
   const pointerCallId = state.pointerMark?.callId;
@@ -522,10 +652,10 @@ export function ComputerPreviewViewer({
     if (!pointerCallId || pointerReceivedAt === undefined) return;
     const remaining = Math.max(0, PREVIEW_POINTER_MARK_MS - (Date.now() - pointerReceivedAt));
     const timer = window.setTimeout(() => {
-      dispatch({ type: "clear_pointer_mark", callId: pointerCallId });
+      dispatchState({ type: "clear_pointer_mark", callId: pointerCallId });
     }, remaining);
     return () => window.clearTimeout(timer);
-  }, [pointerCallId, pointerReceivedAt]);
+  }, [dispatchState, pointerCallId, pointerReceivedAt]);
 
   useEffect(() => {
     setDelayed(isPreviewDelayed(state, Date.now()));
@@ -540,15 +670,15 @@ export function ComputerPreviewViewer({
   const handleStop = useCallback(() => {
     if (stateRef.current.viewerStatus === "ended" || stateRef.current.isStopping) return;
     setStopError("");
-    dispatch({ type: "stopping", stopping: true });
+    dispatchState({ type: "stopping", stopping: true });
     const cancel = onCancelTask ?? ((id: string) => api("cancel", { taskId: id }));
     void cancel(taskId).catch((error: unknown) => {
       if (disposedRef.current || stateRef.current.viewerStatus === "ended") return;
-      dispatch({ type: "stopping", stopping: false });
+      dispatchState({ type: "stopping", stopping: false });
       const message = error instanceof Error && error.message.trim() ? error.message : "停止失败，请重试";
       setStopError(message);
     });
-  }, [onCancelTask, taskId]);
+  }, [dispatchState, onCancelTask, taskId]);
 
   const visiblePointer = activePointerMark(state, Date.now());
 

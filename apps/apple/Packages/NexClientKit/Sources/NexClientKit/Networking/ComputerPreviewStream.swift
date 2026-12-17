@@ -49,8 +49,12 @@ public struct ComputerPreviewState: Sendable, Equatable {
     /// Last `capturedAt` reported by the device (ms or s as sent by Core).
     public var lastCapturedAt: Double?
     public var isStopping = false
+    /// Most recent error returned by `/api/cancel`, cleared when retrying, reconnecting, or ending.
+    public var stopError: String?
     /// Most recent click/pointer marker from a finished live step, timestamped in local seconds.
     public var pointerMark: ComputerPointerMark?
+    /// True after disconnecting or entering reconnect once a status was already known, until the server sends fresh state/media.
+    public var awaitingResync = false
 
     public init(
         taskId: String,
@@ -65,7 +69,9 @@ public struct ComputerPreviewState: Sendable, Equatable {
         hasFrame: Bool = false,
         lastActivityAt: Double? = nil,
         isStopping: Bool = false,
-        pointerMark: ComputerPointerMark? = nil
+        stopError: String? = nil,
+        pointerMark: ComputerPointerMark? = nil,
+        awaitingResync: Bool = false
     ) {
         self.taskId = taskId
         self.deviceId = deviceId
@@ -79,7 +85,9 @@ public struct ComputerPreviewState: Sendable, Equatable {
         self.hasFrame = hasFrame
         self.lastActivityAt = lastActivityAt
         self.isStopping = isStopping
+        self.stopError = stopError
         self.pointerMark = pointerMark
+        self.awaitingResync = awaitingResync
     }
 
     public var latestStep: ComputerViewerStep? { steps.first }
@@ -87,6 +95,29 @@ public struct ComputerPreviewState: Sendable, Equatable {
     public var pauseReason: ComputerPreviewPauseReason? { reason.flatMap(ComputerPreviewPauseReason.init(rawValue:)) }
     public var endReason: ComputerViewerEndReason? { reason.flatMap(ComputerViewerEndReason.init(rawValue:)) }
     public var isEnded: Bool { viewerStatus == .ended }
+    public var hasStopError: Bool { !(stopError?.isEmpty ?? true) }
+    /// True when landscape auto-hide must stay suspended so ended / stopping / stop-error controls remain visible.
+    public var keepsChromePinned: Bool { isEnded || isStopping || hasStopError }
+
+    /// True while the status pill should show spinning "重连中" instead of a stale status (such as "实时").
+    public var showsReconnectingStatus: Bool {
+        guard !isEnded else { return false }
+        if linkPhase == .reconnecting { return true }
+        if viewerStatus != nil, linkPhase == .idle || linkPhase == .connecting || awaitingResync {
+            return true
+        }
+        return false
+    }
+
+    /// True when no server state has arrived yet and the link is establishing or retrying.
+    public var isInitialConnecting: Bool {
+        viewerStatus == nil && (linkPhase == .connecting || linkPhase == .reconnecting)
+    }
+
+    /// True when a frame decoded asynchronously for `deviceID` is still valid to display.
+    public func canAcceptDecodedFrame(deviceID: String?) -> Bool {
+        viewerStatus == .live && self.deviceId == deviceID
+    }
 
     public var shouldReconnect: Bool {
         if viewerStatus == .ended { return false }
@@ -110,9 +141,9 @@ public struct ComputerPreviewState: Sendable, Equatable {
         return now - lastActivityAt >= Self.stallThreshold
     }
 
-    /// True while `pointerMark` is set and `now` lies within `[receivedAt, receivedAt + pointerMarkDuration)`.
+    /// True while `pointerMark` is set on a live stream and `now` lies within `[receivedAt, receivedAt + pointerMarkDuration)`.
     public func isPointerMarkVisible(now: Double) -> Bool {
-        guard let mark = pointerMark else { return false }
+        guard viewerStatus == .live, let mark = pointerMark else { return false }
         return now >= mark.receivedAt && now < mark.receivedAt + Self.pointerMarkDuration
     }
 
@@ -123,9 +154,15 @@ public struct ComputerPreviewState: Sendable, Equatable {
             viewerStatus = .ended
             reason = ComputerViewerEndReason.sessionLost.rawValue
             isStopping = false
+            stopError = nil
             pointerMark = nil
+            awaitingResync = false
+            return
         }
-        if next == .open, viewerStatus == .live, lastActivityAt == nil {
+        if !isEnded, viewerStatus != nil, next == .idle || next == .reconnecting {
+            awaitingResync = true
+        }
+        if next == .open, viewerStatus == .live {
             lastActivityAt = now
         }
     }
@@ -134,32 +171,57 @@ public struct ComputerPreviewState: Sendable, Equatable {
         switch message {
         case .state(let state):
             let previousStatus = viewerStatus
+            let wasAwaitingResync = awaitingResync
+            let incomingDeviceId = state.deviceId.flatMap { $0.isEmpty ? nil : $0 }
+            let incomingDeviceName = state.deviceName.flatMap { $0.isEmpty ? nil : $0 }
+            let deviceChanged = incomingDeviceId != nil && deviceId != nil && incomingDeviceId != deviceId
+            let shouldResetMedia = deviceChanged || state.status == .waiting || state.status == .unsupported
+
             viewerStatus = state.status
             reason = state.reason
-            if let id = state.deviceId, !id.isEmpty { deviceId = id }
-            if let name = state.deviceName, !name.isEmpty { deviceName = name }
+            awaitingResync = false
+
+            if let id = incomingDeviceId {
+                deviceId = id
+            }
+            if deviceChanged {
+                deviceName = incomingDeviceName
+            } else if let name = incomingDeviceName {
+                deviceName = name
+            }
+
+            if shouldResetMedia {
+                hasFrame = false
+                lastFrameSeq = nil
+                frameWidth = nil
+                frameHeight = nil
+            }
+
             if state.status == .live {
                 app = state.app
                 title = state.title
-                if previousStatus != .live || lastActivityAt == nil {
+                if previousStatus != .live || deviceChanged || wasAwaitingResync || lastActivityAt == nil {
                     lastActivityAt = now
                 }
+            } else if shouldResetMedia {
+                app = nil
+                title = nil
+                lastActivityAt = nil
             } else {
                 if let a = state.app { app = a }
                 if let t = state.title { title = t }
             }
+
             if state.status == .ended {
                 isStopping = false
+                stopError = nil
             }
-            switch state.status {
-            case .ended, .paused, .unsupported:
+            if deviceChanged || state.status != .live {
                 pointerMark = nil
-            case .live, .waiting:
-                break
             }
         case .step(let step):
             upsertStep(step)
-            if step.status == .done, let pointer = step.pointer, pointer.isValid {
+            if viewerStatus == .live, step.status == .done, let pointer = step.pointer, pointer.isValid {
                 pointerMark = ComputerPointerMark(
                     x: pointer.x,
                     y: pointer.y,
@@ -168,6 +230,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
                 )
             }
         case .tick(let capturedAt):
+            awaitingResync = false
             lastActivityAt = now
             lastCapturedAt = capturedAt
         case .pong:
@@ -176,15 +239,14 @@ public struct ComputerPreviewState: Sendable, Equatable {
     }
 
     public mutating func apply(frame: ComputerViewerFrame, now: Double) {
+        guard viewerStatus == .live else { return }
+        awaitingResync = false
         hasFrame = true
         lastFrameSeq = frame.seq
         frameWidth = Int(frame.width)
         frameHeight = Int(frame.height)
         lastActivityAt = now
         lastCapturedAt = frame.capturedAt
-        if viewerStatus == nil || viewerStatus == .waiting {
-            viewerStatus = .live
-        }
     }
 
     private mutating func upsertStep(_ step: ComputerViewerStep) {
@@ -222,6 +284,14 @@ public actor ComputerPreviewStream {
     public static let silenceLimit = 35.0
     public static let unauthorizedCode = 4401
 
+    private static let clockOrigin = ContinuousClock.now
+
+    /// Monotonic timestamp in seconds backed by `ContinuousClock`, immune to wall-clock adjustments.
+    public static func monotonicNow() -> Double {
+        let elapsed = clockOrigin.duration(to: .now)
+        return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+    }
+
     /// Reconnect delay for 0-based `attempt`: 0.5 s doubling up to 5 s (plus up to 15% jitter, clamped to 0.5...5 s).
     public static func reconnectDelay(attempt: Int, random: Double = 0) -> Double {
         let base = min(5.0, 0.5 * pow(2.0, Double(max(0, min(attempt, 10)))))
@@ -244,7 +314,6 @@ public actor ComputerPreviewStream {
     private var generation = 0
     private var attempt = 0
     private var lastRx = 0.0
-    private var rxCount: UInt64 = 0
     private var endedByServer = false
 
     public init(
@@ -253,7 +322,7 @@ public actor ComputerPreviewStream {
         shouldReconnect: @escaping ActiveChecker = { true },
         sleep: @escaping Sleeper = { try await Task.sleep(for: .seconds($0)) },
         random: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
-        now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }
+        now: @escaping @Sendable () -> Double = { ComputerPreviewStream.monotonicNow() }
     ) {
         let pair = AsyncStream<Event>.makeStream(bufferingPolicy: .unbounded)
         events = pair.stream
@@ -329,11 +398,14 @@ public actor ComputerPreviewStream {
             if !failed {
                 everOpened = true
                 lastRx = now()
-                rxCount &+= 1
                 setPhase(.open)
                 let pinger = Task { await self.pingLoop(socket: socket, generation: mine) }
+                let silenceWatcher = Task { await self.silenceLoop(socket: socket, generation: mine) }
+                defer {
+                    pinger.cancel()
+                    silenceWatcher.cancel()
+                }
                 await receiveLoop(socket: socket, generation: mine)
-                pinger.cancel()
             }
             let code = socket.closeCode
             socket.cancel()
@@ -366,30 +438,32 @@ public actor ComputerPreviewStream {
             do { message = try await socket.receive() } catch { return }
             guard generation == mine else { return }
             lastRx = now()
-            rxCount &+= 1
             attempt = 0
             if handle(message) { return }
         }
     }
 
     private func pingLoop(socket: any CliSocket, generation mine: Int) async {
-        var awaitingPong: (sentAt: Double, rxSnapshot: UInt64)?
         while !Task.isCancelled, generation == mine {
             do { try await sleep(Self.pingInterval) } catch { return }
-            guard !Task.isCancelled, generation == mine, phase == .open, !endedByServer else { return }
-            let at = now()
-            if let pending = awaitingPong {
-                if rxCount > pending.rxSnapshot {
-                    awaitingPong = nil
-                } else if at - pending.sentAt > Self.silenceLimit {
-                    socket.cancel()
-                    return
-                }
-            }
-            if awaitingPong == nil {
-                awaitingPong = (at, rxCount)
-            }
+            guard !Task.isCancelled, generation == mine, phase == .open, !endedByServer, self.socket === socket else { return }
             socket.send(.text(ComputerPreviewProtocol.pingMessage))
+        }
+    }
+
+    private func silenceLoop(socket: any CliSocket, generation mine: Int) async {
+        while !Task.isCancelled, generation == mine, phase == .open, !endedByServer, self.socket === socket {
+            let remaining = Self.silenceLimit - (now() - lastRx)
+            if remaining <= 0 {
+                socket.cancel()
+                return
+            }
+            do { try await sleep(remaining) } catch { return }
+            guard !Task.isCancelled, generation == mine, phase == .open, !endedByServer, self.socket === socket else { return }
+            if now() - lastRx >= Self.silenceLimit {
+                socket.cancel()
+                return
+            }
         }
     }
 

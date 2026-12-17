@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { COMPUTER_STREAM_PATH, encodeViewerFrame } from "../../../shared/computer-preview";
+import { COMPUTER_STREAM_PATH, PREVIEW_MAX_JPEG_BYTES, encodeViewerFrame } from "../../../shared/computer-preview";
 import { CLOSE_UNAUTHORIZED } from "./state";
 import {
   ComputerPreviewStream,
@@ -251,6 +251,47 @@ describe("binary frame decoding and message filtering", () => {
     expect(frames[0]!.frame.width).toBe(640);
     expect(frames[0]!.frame.height).toBe(420);
     expect([...frames[0]!.frame.jpeg]).toEqual([...jpeg]);
+  });
+
+  it("enforces PREVIEW_MAX_JPEG_BYTES (1.5 MB) and drops oversized or non-finite frames", () => {
+    stream.start();
+    last().open();
+
+    // 刚好等于 PREVIEW_MAX_JPEG_BYTES 的帧允许通过
+    const exactFrame = encodeViewerFrame({
+      seq: 10,
+      width: 960,
+      height: 600,
+      capturedAt: 1_797_392_565_500,
+      jpeg: new Uint8Array(PREVIEW_MAX_JPEG_BYTES),
+    });
+    // 超出 1 字节的帧必须被直接丢弃
+    const oversizedFrame = encodeViewerFrame({
+      seq: 11,
+      width: 960,
+      height: 600,
+      capturedAt: 1_797_392_565_600,
+      jpeg: new Uint8Array(PREVIEW_MAX_JPEG_BYTES + 1),
+    });
+    // 非有限时间戳的帧必须被丢弃
+    const nanTsFrame = encodeViewerFrame({
+      seq: 12,
+      width: 640,
+      height: 420,
+      capturedAt: Number.NaN,
+      jpeg: new Uint8Array([0xff, 0xd8]),
+    });
+
+    last().receive(oversizedFrame);
+    last().receive(nanTsFrame);
+    last().receive(exactFrame);
+
+    const frames = events.filter(
+      (event): event is Extract<ComputerPreviewStreamEvent, { type: "frame" }> => event.type === "frame",
+    );
+    expect(frames).toHaveLength(1);
+    expect(frames[0]!.frame.seq).toBe(10);
+    expect(frames[0]!.frame.jpeg.byteLength).toBe(PREVIEW_MAX_JPEG_BYTES);
   });
 
   it("ignores unknown or malformed JSON messages and normalizes step fields", () => {

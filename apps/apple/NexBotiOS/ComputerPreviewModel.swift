@@ -55,73 +55,13 @@ enum ComputerPreviewDemoPreset: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-/// Off-main-thread JPEG decoder that keeps only the latest incoming frame and drops stale ones before display.
-private final class LatestFrameDecoder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pending: (generation: UInt64, frame: ComputerViewerFrame)?
-    private var latestGeneration: UInt64 = 0
-    private var running = false
-    private var cancelled = false
-    private let onDecoded: @Sendable (UIImage, ComputerViewerFrame, UInt64) -> Void
-
-    init(onDecoded: @escaping @Sendable (UIImage, ComputerViewerFrame, UInt64) -> Void) {
-        self.onDecoded = onDecoded
-    }
-
-    func enqueue(_ frame: ComputerViewerFrame) {
-        let shouldStart: Bool = lock.withLock {
-            guard !cancelled else { return false }
-            latestGeneration &+= 1
-            pending = (latestGeneration, frame)
-            if running { return false }
-            running = true
-            return true
-        }
-        if shouldStart {
-            Task.detached(priority: .userInitiated) { [weak self] in
-                self?.drainLoop()
-            }
-        }
-    }
-
-    func isCurrent(_ generation: UInt64) -> Bool {
-        lock.withLock { !cancelled && latestGeneration == generation }
-    }
-
-    func cancel() {
-        lock.withLock {
-            cancelled = true
-            pending = nil
-            latestGeneration &+= 1
-        }
-    }
-
-    private func drainLoop() {
-        while true {
-            let next: (generation: UInt64, frame: ComputerViewerFrame)? = lock.withLock {
-                guard !cancelled, let item = pending else {
-                    running = false
-                    return nil
-                }
-                pending = nil
-                return item
-            }
-            guard let item = next else { return }
-            guard let raw = UIImage(data: item.frame.jpeg) else { continue }
-            let decoded = raw.preparingForDisplay() ?? raw
-            guard isCurrent(item.generation) else { continue }
-            onDecoded(decoded, item.frame, item.generation)
-        }
-    }
-}
-
 /// Drives the full-screen computer-preview viewer from either a live `ComputerPreviewStream` or a local demo preset.
 @MainActor @Observable
 final class ComputerPreviewModel {
     private(set) var state: ComputerPreviewState
     private(set) var frameImage: UIImage?
     private(set) var isDelayed = false
-    private(set) var stopError: String?
+    var stopError: String? { state.stopError }
     let isDemo: Bool
     let forceCompactChrome: Bool
     let freezePointerMark: Bool
@@ -130,7 +70,7 @@ final class ComputerPreviewModel {
     @ObservationIgnored private var stream: ComputerPreviewStream?
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var stallTask: Task<Void, Never>?
-    @ObservationIgnored private var decoder: LatestFrameDecoder?
+    @ObservationIgnored private var decoder: LatestFrameDecoder<UIImage>?
     @ObservationIgnored private let now: @Sendable () -> Double
 
     init(
@@ -179,12 +119,10 @@ final class ComputerPreviewModel {
 
     func connect() {
         guard !isDemo, !state.isEnded, stream == nil, let workspace else { return }
-        stopError = nil
+        state.stopError = nil
         let taskID = state.taskId
-        let timestamp = now()
-        if state.viewerStatus == nil {
-            state.apply(linkPhase: .connecting, now: timestamp)
-        }
+        state.apply(linkPhase: .connecting, now: now())
+        isDelayed = false
 
         let newStream = ComputerPreviewStream(
             client: { @MainActor in workspace.client },
@@ -211,15 +149,8 @@ final class ComputerPreviewModel {
         )
         stream = newStream
 
-        let newDecoder = LatestFrameDecoder { [weak self] image, frame, generation in
-            Task { @MainActor [weak self] in
-                guard let self, self.decoder?.isCurrent(generation) == true else { return }
-                self.frameImage = image
-                self.state.apply(frame: frame, now: self.now())
-                self.isDelayed = false
-            }
-        }
-        decoder = newDecoder
+        decoder?.cancel()
+        decoder = makeDecoder()
 
         eventTask = Task { [weak self] in
             for await event in newStream.events {
@@ -250,11 +181,15 @@ final class ComputerPreviewModel {
         if let activeStream {
             Task { await activeStream.finish() }
         }
+        if !state.isEnded {
+            state.apply(linkPhase: .idle, now: now())
+        }
+        isDelayed = false
     }
 
     func requestStop() {
         guard !state.isEnded, !state.isStopping else { return }
-        stopError = nil
+        state.stopError = nil
         state.isStopping = true
         guard !isDemo, let workspace else { return }
         let taskID = state.taskId
@@ -264,9 +199,33 @@ final class ComputerPreviewModel {
             } catch {
                 guard let self, !self.state.isEnded else { return }
                 self.state.isStopping = false
-                self.stopError = (error as? CoreError)?.message ?? error.localizedDescription
+                self.state.stopError = (error as? CoreError)?.message ?? error.localizedDescription
             }
         }
+    }
+
+    private func makeDecoder() -> LatestFrameDecoder<UIImage> {
+        LatestFrameDecoder<UIImage>(
+            decode: { frame in
+                guard let raw = UIImage(data: frame.jpeg) else { return nil }
+                return raw.preparingForDisplay() ?? raw
+            },
+            onDecoded: { [weak self] decoded in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.state.canAcceptDecodedFrame(deviceID: decoded.deviceID),
+                          self.decoder?.commit(decoded) == true else { return }
+                    self.frameImage = decoded.image
+                    self.state.apply(frame: decoded.frame, now: self.now())
+                    self.isDelayed = false
+                }
+            }
+        )
+    }
+
+    private func resetDecoder() {
+        decoder?.cancel()
+        decoder = state.isEnded ? nil : makeDecoder()
     }
 
     private func handle(_ event: ComputerPreviewStream.Event) {
@@ -275,22 +234,39 @@ final class ComputerPreviewModel {
         case .link(let phase):
             state.apply(linkPhase: phase, now: at)
             if state.isEnded {
-                disconnect()
-            }
-            refreshDelay()
-        case .message(let message):
-            state.apply(message, now: at)
-            if state.isEnded {
                 isDelayed = false
                 disconnect()
             } else {
                 refreshDelay()
             }
+        case .message(let message):
+            var clearsFrame = false
+            var cancelsDecode = false
+            if case .state(let msg) = message {
+                let incomingDeviceId = msg.deviceId.flatMap { $0.isEmpty ? nil : $0 }
+                let deviceChanged = incomingDeviceId != nil && state.deviceId != nil && incomingDeviceId != state.deviceId
+                clearsFrame = deviceChanged || msg.status == .waiting || msg.status == .unsupported
+                cancelsDecode = clearsFrame || msg.status == .paused || msg.status == .ended
+            }
+            state.apply(message, now: at)
+            if clearsFrame {
+                frameImage = nil
+            }
+            if state.isEnded {
+                isDelayed = false
+                disconnect()
+            } else {
+                if cancelsDecode {
+                    resetDecoder()
+                }
+                refreshDelay()
+            }
         case .frame(let frame):
+            guard state.viewerStatus == .live else { return }
             // Mark activity immediately on receipt so decode latency never triggers a false stall.
             state.lastActivityAt = at
             isDelayed = false
-            decoder?.enqueue(frame)
+            decoder?.enqueue(frame, deviceID: state.deviceId)
         }
     }
 

@@ -126,6 +126,121 @@ describe("delay detection", () => {
     // 重连中或非 live 不算画面延迟
     const reconnecting = reduceComputerPreviewState(state, { type: "link", phase: "reconnecting", now: 125_000 });
     expect(isPreviewDelayed(reconnecting, 125_000)).toBe(false);
+
+    // 断线重连超过 6s 后重新 open，立即重置 lastActivityAt，不立刻误报「画面延迟」
+    const reopened = reduceComputerPreviewState(reconnecting, { type: "link", phase: "open", now: 130_000 });
+    expect(reopened.lastActivityAt).toBe(130_000);
+    expect(isPreviewDelayed(reopened, 130_000)).toBe(false);
+    expect(isPreviewDelayed(reopened, 135_999)).toBe(false);
+    expect(isPreviewDelayed(reopened, 136_000)).toBe(true);
+    // 重连后在收到首条 state 或 frame 前，状态胶囊仍为「重连中」而非「实时」
+    expect(statusPillSpec(reopened, false)).toEqual({ spinning: true, label: "重连中" });
+    const resynced = reduceComputerPreviewState(reopened, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "live", app: "Safari", title: "PR" },
+      now: 131_000,
+    });
+    expect(resynced.lastActivityAt).toBe(131_000);
+    expect(statusPillSpec(resynced, false)).toMatchObject({ spinning: false, label: "实时" });
+  });
+});
+
+describe("device switch, waiting reset, and stale in-flight frames", () => {
+  it("clears window subtitle, frame metadata, and pointerMark on device switch or waiting and rejects stale frames", () => {
+    let state = createComputerPreviewState({ taskId: "t1", deviceId: "mac-a", deviceName: "Mac A", linkPhase: "open" });
+    state = reduceComputerPreviewState(state, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "live", deviceId: "mac-a", deviceName: "Mac A", app: "Safari", title: "GitHub" },
+      now: 1_000,
+    });
+    state = reduceComputerPreviewState(state, {
+      type: "frame",
+      frame: { seq: 1, width: 640, height: 420, capturedAt: 1_000 },
+      expectedDeviceId: "mac-a",
+      checkDevice: true,
+      now: 1_100,
+    });
+    state = reduceComputerPreviewState(state, {
+      type: "message",
+      message: { type: "step", callId: "c1", text: "点击", status: "done", at: 100, pointer: { x: 0.4, y: 0.5 } },
+      now: 1_200,
+    });
+    expect(state.hasFrame).toBe(true);
+    expect(windowSubtitle(state)).toBe("Safari · GitHub");
+    expect(state.pointerMark).toBeDefined();
+
+    // 切到 Mac B 的 waiting：清空旧标题、旧帧信息与点击标记
+    state = reduceComputerPreviewState(state, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "waiting", deviceId: "mac-b", deviceName: "Mac B" },
+      now: 2_000,
+    });
+    expect(state.viewerStatus).toBe("waiting");
+    expect(state.deviceId).toBe("mac-b");
+    expect(state.deviceName).toBe("Mac B");
+    expect(state.app).toBeUndefined();
+    expect(state.title).toBeUndefined();
+    expect(windowSubtitle(state)).toBeUndefined();
+    expect(state.hasFrame).toBe(false);
+    expect(state.lastFrameSeq).toBeUndefined();
+    expect(state.pointerMark).toBeUndefined();
+
+    // 在途旧帧到达时不能把 waiting 翻回 live
+    const afterStaleInWaiting = reduceComputerPreviewState(state, {
+      type: "frame",
+      frame: { seq: 2, width: 640, height: 420, capturedAt: 2_000 },
+      expectedDeviceId: "mac-a",
+      checkDevice: true,
+      now: 2_100,
+    });
+    expect(afterStaleInWaiting.viewerStatus).toBe("waiting");
+    expect(afterStaleInWaiting.hasFrame).toBe(false);
+
+    // 即使 Mac B 已进入 live，来自 Mac A 的在途帧也必须被丢弃
+    const macBLive = reduceComputerPreviewState(afterStaleInWaiting, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "live", deviceId: "mac-b", deviceName: "Mac B", app: "Terminal", title: "zsh" },
+      now: 2_200,
+    });
+    const afterWrongDeviceFrame = reduceComputerPreviewState(macBLive, {
+      type: "frame",
+      frame: { seq: 3, width: 640, height: 420, capturedAt: 2_300 },
+      expectedDeviceId: "mac-a",
+      checkDevice: true,
+      now: 2_300,
+    });
+    expect(afterWrongDeviceFrame.hasFrame).toBe(false);
+
+    // Mac B 同设备新帧正常显示，随后直接切设备到无 deviceName 的 mac-c 清空旧设备名与帧
+    const macBWithFrame = reduceComputerPreviewState(macBLive, {
+      type: "frame",
+      frame: { seq: 4, width: 800, height: 500, capturedAt: 2_400 },
+      expectedDeviceId: "mac-b",
+      checkDevice: true,
+      now: 2_400,
+    });
+    expect(macBWithFrame.hasFrame).toBe(true);
+
+    const macCDirect = reduceComputerPreviewState(macBWithFrame, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "live", deviceId: "mac-c", app: "Finder", title: "Home" },
+      now: 2_500,
+    });
+    expect(macCDirect.deviceId).toBe("mac-c");
+    expect(macCDirect.deviceName).toBeUndefined();
+    expect(macCDirect.hasFrame).toBe(false);
+    expect(windowSubtitle(macCDirect)).toBe("Finder · Home");
+
+    // 同设备重新进入 waiting 也清空旧标题、旧帧与标记
+    const sameDeviceWaiting = reduceComputerPreviewState(macBWithFrame, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "waiting", deviceId: "mac-b" },
+      now: 2_600,
+    });
+    expect(sameDeviceWaiting.app).toBeUndefined();
+    expect(sameDeviceWaiting.title).toBeUndefined();
+    expect(sameDeviceWaiting.hasFrame).toBe(false);
+    expect(sameDeviceWaiting.pointerMark).toBeUndefined();
   });
 });
 
@@ -210,6 +325,18 @@ describe("pointerMark lifecycle", () => {
     expect(lost.pointerMark).toBeUndefined();
     expect(shouldReconnectPreview(lost)).toBe(false);
   });
+
+  it("ignores done step pointer marks when viewerStatus is not live", () => {
+    for (const status of [undefined, "waiting", "paused", "unsupported", "ended"] as const) {
+      const base = createComputerPreviewState({ taskId: "t1", linkPhase: "open", viewerStatus: status });
+      const next = reduceComputerPreviewState(base, {
+        type: "message",
+        message: { type: "step", callId: "c1", text: "点击", status: "done", at: 100, pointer: { x: 0.5, y: 0.5 } },
+        now: 1_000,
+      });
+      expect(next.pointerMark).toBeUndefined();
+    }
+  });
 });
 
 describe("ended and unauthorized handling", () => {
@@ -273,7 +400,15 @@ describe("status pills and placeholder copy", () => {
   });
 
   it("matches all 15 iOS placeholder titles verbatim", () => {
-    expect(placeholderSpec({ linkPhase: "connecting", viewerStatus: undefined }, false)?.title).toBe("正在连接画面…");
+    expect(placeholderSpec({ linkPhase: "connecting", viewerStatus: undefined }, false)).toEqual({
+      spinning: true,
+      title: "正在连接画面…",
+    });
+    // 首次建连失败进入重连且尚无 viewerStatus 时复用「正在连接画面…」
+    expect(placeholderSpec({ linkPhase: "reconnecting", viewerStatus: undefined }, false)).toEqual({
+      spinning: true,
+      title: "正在连接画面…",
+    });
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "waiting" }, false)?.title).toBe("等待 bot 选中窗口");
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "live" }, false)?.title).toBe("等待 bot 选中窗口");
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "live" }, true)).toBeNull();
@@ -324,5 +459,42 @@ describe("findActiveComputerTask", () => {
     expect(
       findActiveComputerTask([{ id: "t2", status: "queued", computer_device_id: "d9", created_at: 1000, ended_at: null }]),
     ).toEqual({ taskId: "t2", deviceId: "d9", deviceName: "电脑" });
+  });
+
+  it("includes background, routine, delegation, and topic tasks for botId and aligns tie-breaking with iOS", () => {
+    const tasks = [
+      { id: "t-other-bot", bot_id: "b2", origin: "owner", status: "running", computer_device_id: "d1", created_at: 9999, ended_at: null },
+      { id: "t-no-date", bot_id: "b1", origin: "job", status: "running", computer_device_id: "d1", created_at: null, ended_at: null },
+      { id: "t-zero-date", bot_id: "b1", origin: "routine", status: "running", computer_device_id: "d1", created_at: 0, ended_at: null },
+      { id: "t-delegated-first", bot_id: "b1", origin: "delegation", status: "running", computer_device_id: "d2", computer_device_name: "Mac B", created_at: 4000, ended_at: null },
+      { id: "t-owner-tie", bot_id: "b1", origin: "owner", status: "running", computer_device_id: "d1", computer_device_name: "Mac A", created_at: 4000, ended_at: null },
+    ];
+    // 不限 origin，按 botId 筛选，created_at 相同保留先出现项（与 iOS activeComputerTask 一致）
+    expect(findActiveComputerTask(tasks, [], "b1")).toEqual({
+      taskId: "t-delegated-first",
+      deviceId: "d2",
+      deviceName: "Mac B",
+    });
+
+    // 有合法 created_at（含 0）的任务优先于缺失 created_at 的任务
+    expect(
+      findActiveComputerTask(
+        [
+          { id: "t-missing", bot_id: "b1", origin: "job", status: "running", computer_device_id: "d1", ended_at: null },
+          { id: "t-zero", bot_id: "b1", origin: "routine", status: "running", computer_device_id: "d1", created_at: 0, ended_at: null },
+        ],
+        [],
+        "b1",
+      )?.taskId,
+    ).toBe("t-zero");
+
+    // 后台任务单独存在时也显示入口
+    expect(
+      findActiveComputerTask(
+        [{ id: "t-job", bot_id: "b1", origin: "job", status: "running", computer_device_id: "d1", created_at: 1000, ended_at: null }],
+        [{ id: "d1", name: "Mac mini" }],
+        "b1",
+      ),
+    ).toEqual({ taskId: "t-job", deviceId: "d1", deviceName: "Mac mini" });
   });
 });

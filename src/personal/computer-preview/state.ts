@@ -50,12 +50,19 @@ export interface ComputerPreviewState {
   lastCapturedAt?: number;
   isStopping: boolean;
   pointerMark?: PointerMark;
+  awaitingResync?: boolean;
 }
 
 export type ComputerPreviewAction =
   | { type: "link"; phase: ComputerPreviewLinkPhase; code?: number; now: number }
   | { type: "message"; message: ViewerMessage; now: number }
-  | { type: "frame"; frame: Pick<ViewerFrame, "seq" | "width" | "height" | "capturedAt">; now: number }
+  | {
+      type: "frame";
+      frame: Pick<ViewerFrame, "seq" | "width" | "height" | "capturedAt">;
+      expectedDeviceId?: string;
+      checkDevice?: boolean;
+      now: number;
+    }
   | { type: "activity"; now: number }
   | { type: "stopping"; stopping: boolean }
   | { type: "clear_pointer_mark"; callId?: string };
@@ -82,6 +89,7 @@ export function createComputerPreviewState(
     lastCapturedAt: init.lastCapturedAt,
     isStopping: init.isStopping ?? false,
     pointerMark: init.pointerMark,
+    awaitingResync: init.awaitingResync ?? false,
   };
 }
 
@@ -96,10 +104,6 @@ function upsertStep(steps: readonly ComputerPreviewStep[], next: ComputerPreview
   }
   copy.sort((a, b) => b.at - a.at);
   return copy.length > MAX_VISIBLE_STEPS ? copy.slice(0, MAX_VISIBLE_STEPS) : copy;
-}
-
-function isNonLiveOverlayStatus(status: ViewerStatus | undefined): boolean {
-  return status === "ended" || status === "paused" || status === "unsupported";
 }
 
 export function reduceComputerPreviewState(
@@ -121,10 +125,17 @@ export function reduceComputerPreviewState(
           reason: "session_lost",
           isStopping: false,
           pointerMark: undefined,
+          awaitingResync: false,
         };
       }
+      const awaitingResync =
+        state.viewerStatus !== "ended" &&
+        state.viewerStatus !== undefined &&
+        (action.phase === "idle" || action.phase === "reconnecting")
+          ? true
+          : Boolean(state.awaitingResync);
       const nextActivity =
-        action.phase === "open" && state.viewerStatus === "live" && state.lastActivityAt === undefined
+        action.phase === "open" && state.viewerStatus === "live"
           ? action.now
           : state.lastActivityAt;
       return {
@@ -132,6 +143,7 @@ export function reduceComputerPreviewState(
         linkPhase: action.phase,
         closeCode,
         lastActivityAt: nextActivity,
+        awaitingResync,
       };
     }
 
@@ -140,16 +152,40 @@ export function reduceComputerPreviewState(
       switch (msg.type) {
         case "state": {
           const previousStatus = state.viewerStatus;
-          const deviceId = msg.deviceId && msg.deviceId.length > 0 ? msg.deviceId : state.deviceId;
-          const deviceName = msg.deviceName && msg.deviceName.length > 0 ? msg.deviceName : state.deviceName;
-          const app = msg.status === "live" ? msg.app : (msg.app !== undefined ? msg.app : state.app);
-          const title = msg.status === "live" ? msg.title : (msg.title !== undefined ? msg.title : state.title);
+          const wasAwaitingResync = Boolean(state.awaitingResync);
+          const incomingDeviceId = msg.deviceId && msg.deviceId.length > 0 ? msg.deviceId : undefined;
+          const incomingDeviceName = msg.deviceName && msg.deviceName.length > 0 ? msg.deviceName : undefined;
+          const deviceChanged = Boolean(incomingDeviceId && state.deviceId && incomingDeviceId !== state.deviceId);
+          const shouldResetMedia = deviceChanged || msg.status === "waiting" || msg.status === "unsupported";
+
+          const deviceId = incomingDeviceId ?? state.deviceId;
+          const deviceName = deviceChanged ? incomingDeviceName : (incomingDeviceName ?? state.deviceName);
+          const app =
+            msg.status === "live"
+              ? msg.app
+              : shouldResetMedia
+                ? undefined
+                : msg.app !== undefined
+                  ? msg.app
+                  : state.app;
+          const title =
+            msg.status === "live"
+              ? msg.title
+              : shouldResetMedia
+                ? undefined
+                : msg.title !== undefined
+                  ? msg.title
+                  : state.title;
           const lastActivityAt =
-            msg.status === "live" && (previousStatus !== "live" || state.lastActivityAt === undefined)
-              ? action.now
-              : state.lastActivityAt;
+            msg.status === "live"
+              ? previousStatus !== "live" || deviceChanged || wasAwaitingResync || state.lastActivityAt === undefined
+                ? action.now
+                : state.lastActivityAt
+              : shouldResetMedia
+                ? undefined
+                : state.lastActivityAt;
           const isStopping = msg.status === "ended" ? false : state.isStopping;
-          const pointerMark = isNonLiveOverlayStatus(msg.status) ? undefined : state.pointerMark;
+          const pointerMark = deviceChanged || msg.status !== "live" ? undefined : state.pointerMark;
           return {
             ...state,
             viewerStatus: msg.status,
@@ -158,9 +194,14 @@ export function reduceComputerPreviewState(
             deviceName,
             app,
             title,
+            hasFrame: shouldResetMedia ? false : state.hasFrame,
+            lastFrameSeq: shouldResetMedia ? undefined : state.lastFrameSeq,
+            frameWidth: shouldResetMedia ? undefined : state.frameWidth,
+            frameHeight: shouldResetMedia ? undefined : state.frameHeight,
             lastActivityAt,
             isStopping,
             pointerMark,
+            awaitingResync: false,
           };
         }
 
@@ -175,7 +216,7 @@ export function reduceComputerPreviewState(
           };
           const steps = upsertStep(state.steps, step);
           let pointerMark = state.pointerMark;
-          if (msg.status === "done" && pointer && !isNonLiveOverlayStatus(state.viewerStatus)) {
+          if (state.viewerStatus === "live" && msg.status === "done" && pointer) {
             pointerMark = {
               x: pointer.x,
               y: pointer.y,
@@ -195,6 +236,7 @@ export function reduceComputerPreviewState(
             ...state,
             lastActivityAt: action.now,
             lastCapturedAt: msg.capturedAt,
+            awaitingResync: false,
           };
         }
 
@@ -205,10 +247,10 @@ export function reduceComputerPreviewState(
     }
 
     case "frame": {
-      const nextStatus =
-        state.viewerStatus === undefined || state.viewerStatus === "waiting"
-          ? "live"
-          : state.viewerStatus;
+      if (state.viewerStatus !== "live") return state;
+      if ((action.checkDevice || action.expectedDeviceId !== undefined) && state.deviceId !== action.expectedDeviceId) {
+        return state;
+      }
       return {
         ...state,
         hasFrame: true,
@@ -217,11 +259,12 @@ export function reduceComputerPreviewState(
         frameHeight: action.frame.height,
         lastActivityAt: action.now,
         lastCapturedAt: action.frame.capturedAt,
-        viewerStatus: nextStatus,
+        awaitingResync: false,
       };
     }
 
     case "activity": {
+      if (state.viewerStatus !== "live") return state;
       return {
         ...state,
         lastActivityAt: action.now,
@@ -289,7 +332,7 @@ export function activePointerMark(
   now: number,
 ): PointerMark | undefined {
   const mark = state.pointerMark;
-  if (!mark || isNonLiveOverlayStatus(state.viewerStatus)) return undefined;
+  if (!mark || state.viewerStatus !== "live") return undefined;
   const elapsed = now - mark.receivedAt;
   if (elapsed < 0 || elapsed >= PREVIEW_POINTER_MARK_MS) return undefined;
   return mark;
@@ -302,10 +345,15 @@ export interface StatusPillSpec {
 }
 
 export function statusPillSpec(
-  state: Pick<ComputerPreviewState, "linkPhase" | "viewerStatus">,
+  state: Pick<ComputerPreviewState, "linkPhase" | "viewerStatus"> & { awaitingResync?: boolean },
   delayed: boolean,
 ): StatusPillSpec {
-  if (state.viewerStatus !== "ended" && state.linkPhase === "reconnecting") {
+  if (
+    state.viewerStatus !== "ended" &&
+    (state.linkPhase === "reconnecting" ||
+      (state.viewerStatus !== undefined &&
+        (state.linkPhase === "idle" || state.linkPhase === "connecting" || Boolean(state.awaitingResync))))
+  ) {
     return { spinning: true, label: "重连中" };
   }
   switch (state.viewerStatus) {
@@ -349,7 +397,10 @@ export function placeholderSpec(
   state: Pick<ComputerPreviewState, "linkPhase" | "viewerStatus" | "reason">,
   hasFrameImage: boolean,
 ): PlaceholderSpec | null {
-  if (state.viewerStatus === undefined && state.linkPhase === "connecting") {
+  if (
+    state.viewerStatus === undefined &&
+    (state.linkPhase === "connecting" || state.linkPhase === "reconnecting")
+  ) {
     return { spinning: true, title: "正在连接画面…" };
   }
   switch (state.viewerStatus) {
@@ -438,20 +489,43 @@ export interface ActiveComputerTaskTarget {
   deviceName: string;
 }
 
+function parseTaskCreatedAt(value: string | number | null | undefined): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
 export function findActiveComputerTask(
   tasks: ReadonlyArray<Record<string, string | number | null | undefined>>,
   devices?: ReadonlyArray<Record<string, string | number | null | undefined>>,
+  botId?: string,
 ): ActiveComputerTaskTarget | undefined {
-  let best: { task: Record<string, string | number | null | undefined>; deviceId: string; createdAt: number } | undefined;
+  let best:
+    | {
+        task: Record<string, string | number | null | undefined>;
+        deviceId: string;
+        createdAt: number | undefined;
+      }
+    | undefined;
   for (const task of tasks) {
+    if (botId !== undefined && String(task.bot_id ?? "") !== botId) continue;
     const status = String(task.status ?? "");
     if (!ACTIVE_COMPUTER_TASK_STATUSES.has(status)) continue;
     if (task.ended_at !== undefined && task.ended_at !== null && task.ended_at !== "") continue;
     const deviceId = typeof task.computer_device_id === "string" ? task.computer_device_id.trim() : "";
     if (!deviceId) continue;
-    const createdAt = Number(task.created_at ?? 0) || 0;
-    if (!best || createdAt > best.createdAt) {
+    const createdAt = parseTaskCreatedAt(task.created_at);
+    if (!best) {
       best = { task, deviceId, createdAt };
+    } else if (createdAt !== undefined) {
+      if (best.createdAt === undefined || createdAt > best.createdAt) {
+        best = { task, deviceId, createdAt };
+      }
     }
   }
   if (!best) return undefined;

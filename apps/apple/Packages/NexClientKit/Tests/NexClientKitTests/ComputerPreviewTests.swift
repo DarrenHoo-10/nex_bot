@@ -52,6 +52,112 @@ final class ComputerPreviewTests: XCTestCase {
         XCTAssertNil(ComputerViewerFrame.decode(wrongKind))
     }
 
+    func testViewerFrameEnforcesMaxJpegBytesAndFiniteTimestamp() throws {
+        // Exact 1.5 MB JPEG boundary is accepted
+        let exactPayload = Data(repeating: 0xAB, count: ComputerPreviewProtocol.maxJpegBytes)
+        let exactEncoded = ComputerViewerFrame(seq: 11, width: 960, height: 600, capturedAt: 1234, jpeg: exactPayload).encode()
+        let exactDecoded = try XCTUnwrap(ComputerViewerFrame.decode(exactEncoded))
+        XCTAssertEqual(exactDecoded.seq, 11)
+        XCTAssertEqual(exactDecoded.jpeg.count, ComputerPreviewProtocol.maxJpegBytes)
+
+        // 1 byte over 1.5 MB is rejected before copying JPEG bytes
+        let oversizedPayload = Data(repeating: 0xCD, count: ComputerPreviewProtocol.maxJpegBytes + 1)
+        let oversizedEncoded = ComputerViewerFrame(seq: 12, width: 960, height: 600, capturedAt: 1234, jpeg: oversizedPayload).encode()
+        XCTAssertNil(ComputerViewerFrame.decode(oversizedEncoded))
+
+        // Non-finite capturedAt values are rejected
+        for badTs in [Double.nan, Double.infinity, -Double.infinity] {
+            let badEncoded = ComputerViewerFrame(seq: 13, width: 640, height: 420, capturedAt: badTs, jpeg: Data([0xFF, 0xD8])).encode()
+            XCTAssertNil(ComputerViewerFrame.decode(badEncoded))
+        }
+    }
+
+    // MARK: - LatestFrameDecoder (no starvation, coalescing, instance isolation)
+
+    func testLatestFrameDecoderDoesNotStarveWhenNewFramesArriveAndCoalescesMiddle() {
+        let frame1Started = DispatchSemaphore(value: 0)
+        let releaseFrame1 = DispatchSemaphore(value: 0)
+        let allDelivered = XCTestExpectation(description: "frames 1 and 3 delivered")
+        allDelivered.expectedFulfillmentCount = 2
+
+        let recorder = PreviewDecoderRecorder()
+        let decoder = LatestFrameDecoder<UInt32>(
+            decode: { frame in
+                recorder.recordDecoded(frame.seq)
+                if frame.seq == 1 {
+                    frame1Started.signal()
+                    releaseFrame1.wait()
+                }
+                return frame.seq
+            },
+            onDecoded: { decoded in
+                if recorder.commit(decoded) {
+                    allDelivered.fulfill()
+                }
+            }
+        )
+        recorder.setDecoder(decoder)
+
+        let f1 = ComputerViewerFrame(seq: 1, width: 640, height: 420, capturedAt: 100, jpeg: Data([0x01]))
+        let f2 = ComputerViewerFrame(seq: 2, width: 640, height: 420, capturedAt: 200, jpeg: Data([0x02]))
+        let f3 = ComputerViewerFrame(seq: 3, width: 640, height: 420, capturedAt: 300, jpeg: Data([0x03]))
+
+        decoder.enqueue(f1, deviceID: "mac-a")
+        XCTAssertEqual(frame1Started.wait(timeout: .now() + 2), .success)
+
+        // While frame 1 is still decoding, frames 2 and 3 arrive: frame 2 must be coalesced away,
+        // and frame 1 must STILL be delivered once decoded (no starvation!).
+        decoder.enqueue(f2, deviceID: "mac-a")
+        decoder.enqueue(f3, deviceID: "mac-a")
+        releaseFrame1.signal()
+
+        wait(for: [allDelivered], timeout: 3.0)
+        XCTAssertEqual(recorder.decodedSeqs(), [1, 3])
+        XCTAssertEqual(recorder.committedSeqs(), [1, 3])
+        decoder.cancel()
+    }
+
+    func testLatestFrameDecoderRejectsOutOfOrderAndCrossInstanceCollisions() {
+        let f1 = ComputerViewerFrame(seq: 1, width: 640, height: 420, capturedAt: 100, jpeg: Data([0x01]))
+        let f2 = ComputerViewerFrame(seq: 2, width: 640, height: 420, capturedAt: 200, jpeg: Data([0x02]))
+
+        let decoderA = LatestFrameDecoder<UInt32>(decode: { $0.seq }, onDecoded: { _ in })
+        let decoderB = LatestFrameDecoder<UInt32>(decode: { $0.seq }, onDecoded: { _ in })
+
+        let dA1 = LatestFrameDecoder<UInt32>.DecodedFrame(
+            decoderID: decoderA.id,
+            generation: 1,
+            deviceID: "mac-a",
+            frame: f1,
+            image: 1
+        )
+        let dA3 = LatestFrameDecoder<UInt32>.DecodedFrame(
+            decoderID: decoderA.id,
+            generation: 3,
+            deviceID: "mac-a",
+            frame: f2,
+            image: 2
+        )
+
+        // Cross-instance collision: decoderB has displayedGeneration == 0, yet must reject decoderA's generation 1.
+        XCTAssertFalse(decoderB.commit(dA1))
+
+        // Out-of-order main-thread delivery: committing gen 3 then late gen 1 must reject gen 1.
+        XCTAssertTrue(decoderA.commit(dA3))
+        XCTAssertFalse(decoderA.commit(dA1))
+
+        // After cancel, even a higher generation from the same decoder is rejected.
+        decoderA.cancel()
+        let dA4 = LatestFrameDecoder<UInt32>.DecodedFrame(
+            decoderID: decoderA.id,
+            generation: 4,
+            deviceID: "mac-a",
+            frame: f2,
+            image: 2
+        )
+        XCTAssertFalse(decoderA.commit(dA4))
+    }
+
     // MARK: - ViewerMessage JSON decoding
 
     func testViewerMessageDecodesAllVariants() throws {
@@ -186,11 +292,183 @@ final class ComputerPreviewTests: XCTestCase {
         XCTAssertEqual(state.endReason, .cancelled)
 
         // Unauthorized close code maps to session_lost ended when not yet ended
-        var authState = ComputerPreviewState(taskId: "t2", linkPhase: .connecting)
+        var authState = ComputerPreviewState(taskId: "t2", linkPhase: .connecting, stopError: "网络失败")
         authState.apply(linkPhase: .closed(code: ComputerPreviewStream.unauthorizedCode), now: 60)
         XCTAssertTrue(authState.isEnded)
         XCTAssertFalse(authState.shouldReconnect)
         XCTAssertEqual(authState.endReason, .sessionLost)
+        XCTAssertNil(authState.stopError)
+    }
+
+    func testStateDeviceSwitchAndWaitingClearMediaAndRejectStaleInFlightFrames() {
+        var state = ComputerPreviewState(taskId: "t1", deviceId: "mac-a", deviceName: "Mac A", linkPhase: .open)
+        state.apply(.state(ComputerViewerStateMessage(
+            taskId: "t1",
+            status: .live,
+            deviceId: "mac-a",
+            deviceName: "Mac A",
+            app: "Safari",
+            title: "GitHub"
+        )), now: 100)
+        let frameA = ComputerViewerFrame(seq: 1, width: 640, height: 420, capturedAt: 1000, jpeg: Data([0xFF, 0xD8]))
+        state.apply(frame: frameA, now: 101)
+        state.apply(.step(ComputerViewerStep(
+            callId: "c1",
+            text: "点击",
+            status: .done,
+            at: 100,
+            pointer: ComputerViewerPointer(x: 0.4, y: 0.5)
+        )), now: 101)
+        XCTAssertTrue(state.hasFrame)
+        XCTAssertEqual(state.windowSubtitle, "Safari · GitHub")
+        XCTAssertNotNil(state.pointerMark)
+
+        // Switching to Mac B in waiting clears old frame metadata, subtitle, and pointerMark
+        state.apply(.state(ComputerViewerStateMessage(
+            taskId: "t1",
+            status: .waiting,
+            deviceId: "mac-b",
+            deviceName: "Mac B"
+        )), now: 105)
+        XCTAssertEqual(state.viewerStatus, .waiting)
+        XCTAssertEqual(state.deviceId, "mac-b")
+        XCTAssertEqual(state.deviceName, "Mac B")
+        XCTAssertNil(state.app)
+        XCTAssertNil(state.title)
+        XCTAssertNil(state.windowSubtitle)
+        XCTAssertFalse(state.hasFrame)
+        XCTAssertNil(state.lastFrameSeq)
+        XCTAssertNil(state.pointerMark)
+
+        // Late in-flight frame from Mac A must be rejected and MUST NOT flip waiting back to live
+        XCTAssertFalse(state.canAcceptDecodedFrame(deviceID: "mac-a"))
+        XCTAssertFalse(state.canAcceptDecodedFrame(deviceID: "mac-b"))
+        state.apply(frame: frameA, now: 106)
+        XCTAssertEqual(state.viewerStatus, .waiting)
+        XCTAssertFalse(state.hasFrame)
+
+        // Even once Mac B enters live, a stale decoded frame from Mac A is still rejected
+        state.apply(.state(ComputerViewerStateMessage(
+            taskId: "t1",
+            status: .live,
+            deviceId: "mac-b",
+            deviceName: "Mac B",
+            app: "Terminal",
+            title: "zsh"
+        )), now: 107)
+        XCTAssertFalse(state.canAcceptDecodedFrame(deviceID: "mac-a"))
+        XCTAssertTrue(state.canAcceptDecodedFrame(deviceID: "mac-b"))
+
+        let frameB = ComputerViewerFrame(seq: 2, width: 800, height: 500, capturedAt: 2000, jpeg: Data([0xFF, 0xD8]))
+        state.apply(frame: frameB, now: 108)
+        XCTAssertTrue(state.hasFrame)
+        XCTAssertEqual(state.lastFrameSeq, 2)
+
+        // Re-entering waiting on the same device also clears window subtitle, frame metadata, and pointerMark
+        state.apply(.step(ComputerViewerStep(
+            callId: "c2",
+            text: "点击",
+            status: .done,
+            at: 200,
+            pointer: ComputerViewerPointer(x: 0.2, y: 0.3)
+        )), now: 108.5)
+        XCTAssertNotNil(state.pointerMark)
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .waiting, deviceId: "mac-b")), now: 109)
+        XCTAssertEqual(state.viewerStatus, .waiting)
+        XCTAssertNil(state.app)
+        XCTAssertNil(state.title)
+        XCTAssertFalse(state.hasFrame)
+        XCTAssertNil(state.pointerMark)
+
+        // Direct device switch (mac-b -> mac-c live without deviceName) clears stale deviceName & frame metadata
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .live, deviceId: "mac-b", deviceName: "Mac B", app: "Notes", title: "Draft")), now: 110)
+        state.apply(frame: frameB, now: 111)
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .live, deviceId: "mac-c", app: "Finder", title: "Home")), now: 112)
+        XCTAssertEqual(state.deviceId, "mac-c")
+        XCTAssertNil(state.deviceName)
+        XCTAssertEqual(state.windowSubtitle, "Finder · Home")
+        XCTAssertFalse(state.hasFrame)
+    }
+
+    func testBackgroundResumeHidesLiveUntilFirstStateOrFrameAndResetsActivityOnReconnect() {
+        var state = ComputerPreviewState(taskId: "t1", deviceId: "mac-a", linkPhase: .connecting)
+        // Initial connect before any server state: placeholder shows connecting, pill does not show reconnecting
+        XCTAssertTrue(state.isInitialConnecting)
+        XCTAssertFalse(state.showsReconnectingStatus)
+
+        // First handshake failure enters reconnecting before any viewerStatus: placeholder stays connecting
+        state.apply(linkPhase: .reconnecting, now: 95)
+        XCTAssertTrue(state.isInitialConnecting)
+        XCTAssertTrue(state.showsReconnectingStatus)
+
+        // Connected and live
+        state.apply(linkPhase: .open, now: 100)
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .live, deviceId: "mac-a")), now: 100)
+        XCTAssertFalse(state.isInitialConnecting)
+        XCTAssertFalse(state.showsReconnectingStatus)
+
+        // Background disconnect -> foreground reconnect (> 6s later)
+        state.apply(linkPhase: .idle, now: 105)
+        XCTAssertTrue(state.showsReconnectingStatus)
+        state.apply(linkPhase: .connecting, now: 120)
+        XCTAssertTrue(state.showsReconnectingStatus)
+
+        // Socket opens: lastActivityAt resets immediately (no false delay), yet status stays reconnecting until fresh state/frame
+        state.apply(linkPhase: .open, now: 121)
+        XCTAssertEqual(state.lastActivityAt, 121)
+        XCTAssertFalse(state.isDelayed(now: 121))
+        XCTAssertFalse(state.isDelayed(now: 126.9))
+        XCTAssertTrue(state.isDelayed(now: 127.0))
+        XCTAssertTrue(state.showsReconnectingStatus)
+
+        // First server state arrives -> exits reconnecting and refreshes lastActivityAt
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .live, deviceId: "mac-a")), now: 122)
+        XCTAssertFalse(state.showsReconnectingStatus)
+        XCTAssertEqual(state.lastActivityAt, 122)
+        XCTAssertFalse(state.isDelayed(now: 122))
+
+        // Mid-session disconnect >= 6s -> reconnect resets lastActivityAt immediately on open
+        state.apply(linkPhase: .reconnecting, now: 130)
+        XCTAssertTrue(state.showsReconnectingStatus)
+        state.apply(linkPhase: .open, now: 145)
+        XCTAssertEqual(state.lastActivityAt, 145)
+        XCTAssertFalse(state.isDelayed(now: 145))
+        XCTAssertFalse(state.isDelayed(now: 150.9))
+        XCTAssertTrue(state.isDelayed(now: 151.0))
+
+        // First frame also clears awaitingResync
+        let frame = ComputerViewerFrame(seq: 5, width: 640, height: 420, capturedAt: 5000, jpeg: Data([0xFF, 0xD8]))
+        state.apply(frame: frame, now: 146)
+        XCTAssertFalse(state.showsReconnectingStatus)
+    }
+
+    func testNonLivePointerStepsIgnoredStopErrorClearedAndLandscapeChromePinned() {
+        let pointer = ComputerViewerPointer(x: 0.5, y: 0.5)
+        let nonLiveStatuses: [ComputerViewerStatus?] = [nil, .waiting, .paused, .unsupported, .ended]
+        for (idx, status) in nonLiveStatuses.enumerated() {
+            var state = ComputerPreviewState(taskId: "t1", linkPhase: .open, viewerStatus: status)
+            state.apply(.step(ComputerViewerStep(
+                callId: "nl-\(idx)",
+                text: "点击",
+                status: .done,
+                at: 100 + Double(idx),
+                pointer: pointer
+            )), now: 50)
+            XCTAssertNil(state.pointerMark, "pointerMark must stay nil when viewerStatus is \(String(describing: status))")
+        }
+
+        // Landscape chrome pinning and stopError clearing on ended
+        var state = ComputerPreviewState(taskId: "t1", linkPhase: .open, viewerStatus: .live)
+        XCTAssertFalse(state.keepsChromePinned)
+        state.isStopping = true
+        XCTAssertTrue(state.keepsChromePinned)
+        state.isStopping = false
+        state.stopError = "请求失败，请重试"
+        XCTAssertTrue(state.keepsChromePinned)
+
+        state.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .ended, reason: "finished")), now: 90)
+        XCTAssertNil(state.stopError)
+        XCTAssertTrue(state.keepsChromePinned)
     }
 
     // MARK: - Pointer decoding & state reducer
@@ -436,9 +714,17 @@ final class ComputerPreviewTests: XCTestCase {
         await gate.releasePing()
         await eventually { socket.sentTypes() == ["ping"] }
 
-        // Push an invalid-kind binary frame (must be ignored) followed by a valid frame
+        // Push an invalid-kind binary frame and an oversized (> 1.5 MB) frame (both must be ignored) followed by a valid frame
         let validFrame = ComputerViewerFrame(seq: 7, width: 640, height: 420, capturedAt: 2000, jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]))
+        let oversizedFrame = ComputerViewerFrame(
+            seq: 8,
+            width: 960,
+            height: 600,
+            capturedAt: 2001,
+            jpeg: Data(repeating: 0xAA, count: ComputerPreviewProtocol.maxJpegBytes + 1)
+        )
         socket.pushData(Data([0x99, 0x01, 0x02]))
+        socket.pushData(oversizedFrame.encode())
         socket.pushData(validFrame.encode())
         await eventually { await log.frames.count == 1 }
         let receivedFrame = await log.frames.first
@@ -508,6 +794,92 @@ final class ComputerPreviewTests: XCTestCase {
         await stream.finish()
     }
 
+    func testStreamSilenceTimeoutTriggersAt35SecondsWithInjectableMonotonicClock() async {
+        let first = PreviewFakeSocket()
+        let second = PreviewFakeSocket()
+        let supply = PreviewSocketSupply([first, second])
+        let clock = PreviewManualClock(1_000.0)
+        let gate = PreviewSleepGate()
+        let request = URLRequest(url: URL(string: "wss://core.test/api/computer/stream?taskId=t1")!)
+        let stream = ComputerPreviewStream(
+            requestProvider: { request },
+            makeSocket: { supply.next($0) },
+            shouldReconnect: { true },
+            sleep: { try await gate.sleep($0) },
+            random: { 0 },
+            now: { clock.now() }
+        )
+
+        await stream.start()
+        await eventually { await stream.currentPhase() == .open }
+        await eventually { await gate.silenceWaits() == [ComputerPreviewStream.silenceLimit] }
+
+        // Advance injectable clock by exactly 35s and release silence wait -> cancels socket #1 immediately (not 60s)
+        clock.advance(by: ComputerPreviewStream.silenceLimit)
+        await gate.releaseSilence()
+
+        await eventually { await gate.reconnectWaits() == [0.5] }
+        let phaseWhileReconnecting = await stream.currentPhase()
+        XCTAssertEqual(phaseWhileReconnecting, .reconnecting)
+
+        await gate.releaseReconnect()
+        await eventually { await stream.currentPhase() == .open }
+        XCTAssertEqual(supply.count, 2)
+        await stream.finish()
+    }
+
+    func testStreamSilenceTimeoutResetsDeadlineOnInboundTraffic() async {
+        let first = PreviewFakeSocket()
+        let second = PreviewFakeSocket()
+        let supply = PreviewSocketSupply([first, second])
+        let clock = PreviewManualClock(1_000.0)
+        let gate = PreviewSleepGate()
+        let request = URLRequest(url: URL(string: "wss://core.test/api/computer/stream?taskId=t1")!)
+        let stream = ComputerPreviewStream(
+            requestProvider: { request },
+            makeSocket: { supply.next($0) },
+            shouldReconnect: { true },
+            sleep: { try await gate.sleep($0) },
+            random: { 0 },
+            now: { clock.now() }
+        )
+
+        let log = PreviewEventLog()
+        let consumer = Task { for await event in stream.events { await log.add(event) } }
+        defer { consumer.cancel() }
+
+        await stream.start()
+        await eventually { await stream.currentPhase() == .open }
+        await eventually { await gate.silenceWaits() == [35.0] }
+
+        // Receive pong at t+20s -> resets lastRx so waking at t+35s sleeps the remaining 20s without dropping
+        clock.advance(by: 20.0)
+        first.pushJSON(["type": "pong"])
+        await eventually { await log.pongCount == 1 }
+
+        clock.advance(by: 15.0) // t = 1035.0 (only 15s since pong)
+        await gate.releaseSilence()
+        await eventually { await gate.silenceWaits() == [35.0, 20.0] }
+        let stillOpen = await stream.currentPhase()
+        XCTAssertEqual(stillOpen, .open)
+        XCTAssertEqual(supply.count, 1)
+
+        // Advance remaining 20s (t = 1055.0 = 35s after pong) -> triggers silence disconnect and reconnect
+        clock.advance(by: 20.0)
+        await gate.releaseSilence()
+        await eventually { await gate.reconnectWaits() == [0.5] }
+        await gate.releaseReconnect()
+        await eventually { await stream.currentPhase() == .open }
+        XCTAssertEqual(supply.count, 2)
+
+        // Default monotonic clock sanity check
+        let t1 = ComputerPreviewStream.monotonicNow()
+        let t2 = ComputerPreviewStream.monotonicNow()
+        XCTAssertTrue(t1.isFinite && t2.isFinite && t2 >= t1)
+
+        await stream.finish()
+    }
+
     // MARK: - Task model compatibility & active computer task selection
 
     func testTaskModelCompatibilityWithMissingAndNullComputerDeviceId() throws {
@@ -567,6 +939,30 @@ final class ComputerPreviewTests: XCTestCase {
 
         let otherBotTask = try XCTUnwrap(state.activeComputerTask(botID: "b2"))
         XCTAssertEqual(otherBotTask.id, "t-other-bot")
+    }
+
+    func testActiveComputerTaskIncludesAllOriginsAndMatchesTieBreaking() throws {
+        let json = """
+        {
+          "sync": {"cursor": 3, "privacyEpoch": 0, "coreId": "c", "bootId": "b"},
+          "bots": [{"id": "b1", "name": "工作助手"}],
+          "approvals": [],
+          "tasks": [
+            {"id": "t-no-date", "bot_id": "b1", "status": "running", "origin": "job", "computer_device_id": "d1", "ended_at": null},
+            {"id": "t-routine", "bot_id": "b1", "status": "running", "origin": "routine", "computer_device_id": "d1", "created_at": 1000, "ended_at": null},
+            {"id": "t-delegated-first", "bot_id": "b1", "status": "running", "origin": "delegation", "computer_device_id": "d2", "created_at": 4000, "ended_at": null},
+            {"id": "t-owner-tie", "bot_id": "b1", "status": "running", "origin": "owner", "computer_device_id": "d1", "created_at": 4000, "ended_at": null}
+          ],
+          "conversations": [], "routines": [], "occurrences": [],
+          "devices": [], "delegations": [], "onlineDevices": [], "connectors": [],
+          "memories": [], "journal": [], "usage": [], "directory": []
+        }
+        """
+        let state = try JSONDecoder().decode(WorkspaceState.self, from: Data(json.utf8))
+        let picked = try XCTUnwrap(state.activeComputerTask(botID: "b1"))
+        // Non-owner task with newest created_at is eligible, and ties keep the first occurrence in tasks[]
+        XCTAssertEqual(picked.id, "t-delegated-first")
+        XCTAssertEqual(picked.origin, "delegation")
     }
 }
 
@@ -647,23 +1043,66 @@ private final class PreviewSocketSupply: @unchecked Sendable {
     var count: Int { lock.withLock { made.count } }
 }
 
+private final class PreviewManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Double
+    init(_ initial: Double) { current = initial }
+    func now() -> Double { lock.withLock { current } }
+    func advance(by delta: Double) { lock.withLock { current += delta } }
+}
+
 private actor PreviewSleepGate {
-    private(set) var requested: [Double] = []
+    private enum Kind { case ping, silence, reconnect }
+    private var requested: [(Kind, Double)] = []
     private var reconnectTokens = 0
     private var pingTokens = 0
+    private var silenceTokens = 0
 
     func sleep(_ seconds: Double) async throws {
-        requested.append(seconds)
-        let isPing = seconds == ComputerPreviewStream.pingInterval
-        while isPing ? pingTokens == 0 : reconnectTokens == 0 {
+        let kind: Kind = if seconds == ComputerPreviewStream.pingInterval {
+            .ping
+        } else if seconds <= 5.0 {
+            .reconnect
+        } else {
+            .silence
+        }
+        requested.append((kind, seconds))
+        while true {
+            switch kind {
+            case .ping:
+                if pingTokens > 0 { pingTokens -= 1; return }
+            case .silence:
+                if silenceTokens > 0 { silenceTokens -= 1; return }
+            case .reconnect:
+                if reconnectTokens > 0 { reconnectTokens -= 1; return }
+            }
             try await Task.sleep(for: .milliseconds(2))
         }
-        if isPing { pingTokens -= 1 } else { reconnectTokens -= 1 }
     }
 
     func releaseReconnect() { reconnectTokens += 1 }
     func releasePing() { pingTokens += 1 }
-    func reconnectWaits() -> [Double] { requested.filter { $0 != ComputerPreviewStream.pingInterval } }
+    func releaseSilence() { silenceTokens += 1 }
+    func reconnectWaits() -> [Double] { requested.compactMap { $0.0 == .reconnect ? $0.1 : nil } }
+    func silenceWaits() -> [Double] { requested.compactMap { $0.0 == .silence ? $0.1 : nil } }
+}
+
+private final class PreviewDecoderRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var decoder: LatestFrameDecoder<UInt32>?
+    private var decoded: [UInt32] = []
+    private var committed: [UInt32] = []
+
+    func setDecoder(_ d: LatestFrameDecoder<UInt32>) { lock.withLock { decoder = d } }
+    func recordDecoded(_ seq: UInt32) { lock.withLock { decoded.append(seq) } }
+    func commit(_ frame: LatestFrameDecoder<UInt32>.DecodedFrame) -> Bool {
+        let active = lock.withLock { decoder }
+        guard let active, active.commit(frame) else { return false }
+        lock.withLock { committed.append(frame.image) }
+        return true
+    }
+    func decodedSeqs() -> [UInt32] { lock.withLock { decoded } }
+    func committedSeqs() -> [UInt32] { lock.withLock { committed } }
 }
 
 private actor PreviewEventLog {
@@ -671,5 +1110,11 @@ private actor PreviewEventLog {
     func add(_ event: ComputerPreviewStream.Event) { events.append(event) }
     var frames: [ComputerViewerFrame] {
         events.compactMap { if case .frame(let f) = $0 { return f } else { return nil } }
+    }
+    var pongCount: Int {
+        events.reduce(0) { acc, ev in
+            if case .message(.pong) = ev { return acc + 1 }
+            return acc
+        }
     }
 }

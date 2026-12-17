@@ -26,8 +26,12 @@ struct ComputerPreviewViewer: View {
         model.forceCompactChrome || verticalSizeClass == .compact
     }
 
+    private var keepsChromePinned: Bool {
+        model.state.keepsChromePinned
+    }
+
     private var showsChrome: Bool {
-        !isCompactHeight || chromeVisible || model.state.isEnded
+        !isCompactHeight || chromeVisible || keepsChromePinned
     }
 
     var body: some View {
@@ -43,13 +47,12 @@ struct ComputerPreviewViewer: View {
             if scenePhase != .background {
                 model.connect()
             }
-            if isCompactHeight && !model.state.isEnded {
+            if isCompactHeight && !keepsChromePinned {
                 scheduleAutoHide()
             }
         }
         .onDisappear {
-            autoHideTask?.cancel()
-            autoHideTask = nil
+            cancelAutoHide()
             model.disconnect()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -66,20 +69,20 @@ struct ComputerPreviewViewer: View {
         .onChange(of: isCompactHeight) { _, compact in
             if compact {
                 chromeVisible = true
-                if !model.state.isEnded { scheduleAutoHide() }
+                if !keepsChromePinned { scheduleAutoHide() }
             } else {
-                autoHideTask?.cancel()
-                autoHideTask = nil
+                cancelAutoHide()
                 chromeVisible = true
             }
         }
         // DEBUG `computer-stop`: same as tapping 「停止」 (fixture runs cannot tap the simulator).
-        .debugCommand { name, _ in if name == "computer-stop" { model.requestStop() } }
-        .onChange(of: model.state.isEnded) { _, ended in
-            if ended {
-                autoHideTask?.cancel()
-                autoHideTask = nil
+        .debugCommand { name, _ in if name == "computer-stop" { triggerStop() } }
+        .onChange(of: keepsChromePinned) { _, pinned in
+            if pinned {
+                cancelAutoHide()
                 withAnimation(.easeInOut(duration: 0.2)) { chromeVisible = true }
+            } else if isCompactHeight && chromeVisible {
+                scheduleAutoHide()
             }
         }
     }
@@ -165,15 +168,14 @@ struct ComputerPreviewViewer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .onTapGesture {
-            guard isCompactHeight, !model.state.isEnded else { return }
+            guard isCompactHeight, !keepsChromePinned else { return }
             withAnimation(.easeInOut(duration: 0.2)) {
                 chromeVisible.toggle()
             }
             if chromeVisible {
                 scheduleAutoHide()
             } else {
-                autoHideTask?.cancel()
-                autoHideTask = nil
+                cancelAutoHide()
             }
         }
     }
@@ -378,7 +380,7 @@ struct ComputerPreviewViewer: View {
             .buttonStyle(ViewerCapsulePressStyle())
             .accessibilityLabel("关闭")
         } else {
-            Button(action: { model.requestStop() }) {
+            Button(action: triggerStop) {
                 HStack(spacing: 8) {
                     if model.state.isStopping {
                         ProgressView()
@@ -414,7 +416,7 @@ struct ComputerPreviewViewer: View {
     }
 
     private var statusPillSpec: StatusPillSpec {
-        if !model.state.isEnded, model.state.linkPhase == .reconnecting {
+        if model.state.showsReconnectingStatus {
             return StatusPillSpec(spinning: true, dotColor: .clear, label: "重连中")
         }
         switch model.state.viewerStatus {
@@ -442,7 +444,7 @@ struct ComputerPreviewViewer: View {
     }
 
     private var placeholderSpec: PlaceholderSpec? {
-        if model.state.viewerStatus == nil, model.state.linkPhase == .connecting {
+        if model.state.isInitialConnecting {
             return PlaceholderSpec(spinning: true, symbol: nil, title: "正在连接画面…", detail: nil)
         }
         switch model.state.viewerStatus {
@@ -535,17 +537,30 @@ struct ComputerPreviewViewer: View {
     // MARK: - Actions & Landscape Auto-Hide
 
     private func dismissViewer() {
+        cancelAutoHide()
         model.disconnect()
         onDismiss()
     }
 
-    private func scheduleAutoHide() {
+    private func triggerStop() {
+        cancelAutoHide()
+        chromeVisible = true
+        model.requestStop()
+    }
+
+    private func cancelAutoHide() {
         autoHideTask?.cancel()
+        autoHideTask = nil
+    }
+
+    private func scheduleAutoHide() {
+        cancelAutoHide()
+        guard isCompactHeight, !keepsChromePinned else { return }
         autoHideTask = Task {
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard isCompactHeight, !model.state.isEnded else { return }
+                guard isCompactHeight, !keepsChromePinned else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
                     chromeVisible = false
                 }
