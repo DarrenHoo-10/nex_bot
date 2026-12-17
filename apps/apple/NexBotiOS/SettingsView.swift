@@ -102,7 +102,6 @@ struct SettingsDetailView: View {
                     switch category {
                     case .account: account
                     case .model: SettingsModelView(workspace: workspace, form: modelForm)
-                    case .memory: SettingsMemoryView(workspace: workspace)
                     case .team: AgentTeamSettingsView(workspace: workspace)
                     case .stats: EmptyView() // Owns its scroll view and refresh action.
                     case .connectors: ConnectorsView(workspace: workspace)

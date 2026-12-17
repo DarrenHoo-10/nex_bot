@@ -2132,8 +2132,8 @@ export function AgentDesktop() {
     <main inert={!!preview && !wide}>
       {page === "library" ? <MemoryLibrary key={workspaceScope} backRef={libraryBackRef} dark={dark} initialItem={libraryItem}
         account={(compact) => <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={compact} settingsSelected={false}
-          onSettings={() => openSettings("memory")} onTheme={chooseTheme} onLogout={signOut}/>}
-        blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("memory")}/>
+          onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>}
+        blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("model")}/>
         : page === "settings" ? settingsMain
         : page === "me" ? <>
           {desktop?.mode === "client" ? <header className="me-window-bar" aria-hidden="true"/> : null}
