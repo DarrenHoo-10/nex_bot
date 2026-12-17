@@ -38,8 +38,12 @@ export interface SessionsDiff {
 export interface SessionDiscoveryOptions {
   /** defaults to ~/.claude plus CLAUDE_CONFIG_DIR; tests pass temp directories */
   claudeDirs?: string[];
+  /** Additional Claude config directories merged with defaults without disabling Claude Desktop detection. */
+  extraClaudeDirs?: string[];
   /** defaults to ~/.codex plus CODEX_HOME */
   codexHomes?: string[];
+  /** Additional Codex homes merged with defaults. */
+  extraCodexHomes?: string[];
   /** defaults to ~/.zcode/cli; tests pass temp directories */
   zcodeHomes?: string[];
   zcode?: ZcodeScannerOptions;
@@ -63,6 +67,7 @@ export interface SessionDiscoveryOptions {
   codexDesktopQueue?: { refresh(): Promise<void>; supports(version: string): boolean };
   onChange?: (diff: SessionsDiff) => void;
   onError?: (error: unknown) => void;
+  resolveAccountId?: (row: LocalSession) => string | undefined;
   liveMs?: number;
   historyMs?: number;
   coalesceMs?: number;
@@ -74,8 +79,8 @@ export interface SessionDiscoveryOptions {
 type Row = LocalSession;
 
 export class SessionDiscovery {
-  private readonly claudeDirs: string[];
-  private readonly scanners: CodexScanner[];
+  private claudeDirs: string[];
+  private scanners: CodexScanner[];
   private readonly zcodes: ZcodeScanner[];
   private readonly options: SessionDiscoveryOptions;
   private readonly desktop: ClaudeDesktopSessions | null;
@@ -91,6 +96,8 @@ export class SessionDiscovery {
   /** wire JSON of the last reported rows, by ref */
   private reported = new Map<string, string>();
 
+  private readonly baseClaudeDirs: string[];
+  private readonly baseCodexHomes: string[];
   private liveTimer: NodeJS.Timeout | null = null;
   private historyTimer: NodeJS.Timeout | null = null;
   private emitTimer: NodeJS.Timeout | null = null;
@@ -106,8 +113,15 @@ export class SessionDiscovery {
 
   constructor(options: SessionDiscoveryOptions = {}) {
     this.options = options;
-    this.claudeDirs = options.claudeDirs ?? claudeConfigDirs();
-    this.scanners = (options.codexHomes ?? codexHomes()).map((home) => new CodexScanner(home, options.codex));
+    this.baseClaudeDirs = [...(options.claudeDirs ?? claudeConfigDirs())];
+    this.baseCodexHomes = [...(options.codexHomes ?? codexHomes())];
+    this.claudeDirs = [...new Set([...this.baseClaudeDirs, ...(options.extraClaudeDirs ?? [])])];
+    const allCodexHomes = [...new Set([...this.baseCodexHomes, ...(options.extraCodexHomes ?? [])])];
+    const codexOpts: CodexScannerOptions = {
+      ...options.codex,
+      onError: (error) => { options.codex?.onError?.(error); this.fail(error); },
+    };
+    this.scanners = allCodexHomes.map((home) => new CodexScanner(home, codexOpts));
     // opt-in, resolved by the bridge: tests that spell out their other sources
     // stay hermetic instead of picking up the developer's own ZCode database
     this.zcodes = (options.zcodeHomes ?? []).map((home) => new ZcodeScanner(home, options.zcode));
@@ -119,6 +133,28 @@ export class SessionDiscovery {
   /** Claude Desktop roots configured for this discovery instance (empty in hermetic tests). */
   claudeDesktopRoots(): readonly string[] {
     return this.desktopRoots;
+  }
+
+  /** Dynamically merge scanned Claude/Codex directories when accounts are added or removed. */
+  setRoots(roots: { claudeDirs?: string[]; codexHomes?: string[] }): void {
+    if (roots.claudeDirs) {
+      const merged = [...new Set([...this.baseClaudeDirs, ...roots.claudeDirs])];
+      const keep = new Set(merged);
+      for (const dir of this.live.keys()) if (!keep.has(dir)) this.live.delete(dir);
+      for (const dir of this.history.keys()) if (!keep.has(dir)) this.history.delete(dir);
+      this.claudeDirs = merged;
+    }
+    if (roots.codexHomes) {
+      const merged = [...new Set([...this.baseCodexHomes, ...roots.codexHomes])];
+      const byHome = new Map(this.scanners.map((s) => [s.home, s]));
+      const keep = new Set(merged);
+      for (const home of this.codex.keys()) if (!keep.has(home)) this.codex.delete(home);
+      const codexOpts: CodexScannerOptions = {
+        ...this.options.codex,
+        onError: (error) => { this.options.codex?.onError?.(error); this.fail(error); },
+      };
+      this.scanners = merged.map((home) => byHome.get(home) ?? new CodexScanner(home, codexOpts));
+    }
   }
 
   /** Drops Codex App DB's short scan cache for `home` so the next scan reflects archive/restore/delete immediately. */
@@ -150,13 +186,13 @@ export class SessionDiscovery {
 
   /** Every session as the wire rows Core receives, newest activity first. */
   snapshot(): CliSessionWire[] {
-    return [...this.rows.values()].map(toWire);
+    return [...this.rows.values()].map((r) => toWire(r, this.options.resolveAccountId));
   }
 
   /** One session as the wire row, or null when it is not in the list. */
   get(ref: string): CliSessionWire | null {
     const row = this.rows.get(ref);
-    return row ? toWire(row) : null;
+    return row ? toWire(row, this.options.resolveAccountId) : null;
   }
 
   /** Recomputes the list from the scans already done (the nex_bot terminal map
@@ -212,16 +248,38 @@ export class SessionDiscovery {
     this.schedule(true);
   }
 
-  /** Runs the live and history scans now. With `flush` the diff is reported
-   * immediately instead of on the coalescing timer. */
-  async refresh(options: { flush?: boolean } = {}): Promise<void> {
+  private totalScanErrors = 0;
+  private liveRoundHadError = false;
+  private historyRoundHadError = false;
+  private lastRefreshHadError = false;
+  private lastMergedCount = 0;
+
+  get lastRefreshOk(): boolean {
+    return !this.lastRefreshHadError;
+  }
+
+  /** Runs the live and history scans now and returns whether this refresh
+   * completed without scan errors and whether the session list was truncated. */
+  async refreshWithStatus(options: { flush?: boolean } = {}): Promise<{ ok: boolean; truncated: boolean }> {
+    const errorsBefore = this.totalScanErrors;
     // live first: the history scan must also find the transcripts of the live sessions
     await this.scanLiveRound(false);
+    const liveErr = this.liveRoundHadError;
     await this.scanHistoryRound(false);
+    const historyErr = this.historyRoundHadError;
     await this.warmRoots();
+    const hadError = this.totalScanErrors !== errorsBefore || liveErr || historyErr;
+    this.lastRefreshHadError = hadError;
     this.scanned = true;
     this.recompute();
     this.schedule(options.flush === true);
+    return { ok: !hadError, truncated: this.lastMergedCount > MAX_SESSIONS || this.rows.size >= MAX_SESSIONS };
+  }
+
+  /** Runs the live and history scans now. With `flush` the diff is reported
+   * immediately instead of on the coalescing timer. */
+  async refresh(options: { flush?: boolean } = {}): Promise<void> {
+    await this.refreshWithStatus(options);
   }
 
   // -------------------------------------------------------------------------
@@ -231,6 +289,7 @@ export class SessionDiscovery {
   }
 
   private fail(error: unknown): void {
+    this.totalScanErrors += 1;
     try {
       this.options.onError?.(error);
     } catch {
@@ -240,6 +299,7 @@ export class SessionDiscovery {
 
   private scanLiveRound(report = true): Promise<void> {
     if (this.liveBusy) return this.liveBusy;
+    const errorsBefore = this.totalScanErrors;
     const run = (async () => {
       await Promise.all([
         this.options.codexDesktopQueue?.refresh(),
@@ -268,6 +328,7 @@ export class SessionDiscovery {
           }
         }),
       ]);
+      this.liveRoundHadError = this.totalScanErrors !== errorsBefore;
       if (report && !this.stopped && this.unresolvedLive()) await this.scanHistoryRound(false);
       if (report && !this.stopped) {
         await this.warmRoots();
@@ -304,6 +365,7 @@ export class SessionDiscovery {
 
   private scanHistoryRound(report = true): Promise<void> {
     if (this.historyBusy) return this.historyBusy;
+    const errorsBefore = this.totalScanErrors;
     const run = (async () => {
       // the sidebar index first: every session it lists is read whatever its age
       try {
@@ -316,12 +378,13 @@ export class SessionDiscovery {
         this.claudeDirs.map(async (dir) => {
           try {
             const include = [...(this.live.get(dir) ?? []).map((l) => l.sessionId), ...sidebar];
-            this.history.set(dir, await scanHistory(dir, { now: this.now(), include }));
+            this.history.set(dir, await scanHistory(dir, { now: this.now(), include, onError: (error) => this.fail(error) }));
           } catch (error) {
             this.fail(error);
           }
         }),
       );
+      this.historyRoundHadError = this.totalScanErrors !== errorsBefore;
       if (report && !this.stopped) {
         await this.warmRoots();
         if (this.stopped) return;
@@ -425,6 +488,7 @@ export class SessionDiscovery {
       }
     }
 
+    this.lastMergedCount = merged.size;
     // newest first; live non-archived sessions are never dropped, then non-archived stopped, then archived
     const sorted = [...merged.entries()].sort((a, b) => b[1].lastActivityAt - a[1].lastActivityAt);
     const live = sorted.filter(([, row]) => !row.archived && row.state !== "stopped");
@@ -471,7 +535,7 @@ export class SessionDiscovery {
     const current = new Map<string, string>();
     const upserts: CliSessionWire[] = [];
     for (const [ref, row] of this.rows) {
-      const wire = toWire(row);
+      const wire = toWire(row, this.options.resolveAccountId);
       const json = JSON.stringify(wire);
       current.set(ref, json);
       if (full || this.reported.get(ref) !== json) upserts.push(wire);
@@ -492,7 +556,7 @@ export class SessionDiscovery {
 }
 
 /** The wire row: fixed key order, no transcript path, no undefined keys. */
-function toWire(row: Row): CliSessionWire {
+function toWire(row: Row, resolveAccountId?: (row: Row) => string | undefined): CliSessionWire {
   const wire: CliSessionWire = {
     engine: row.engine,
     nativeId: row.nativeId,
@@ -516,5 +580,7 @@ function toWire(row: Row): CliSessionWire {
   if (row.context !== undefined) wire.context = { ...row.context };
   if (row.archived === true) wire.archived = true;
   if (row.writerUnknown !== undefined) wire.writerUnknown = row.writerUnknown;
+  const accountId = resolveAccountId?.(row);
+  if (accountId) wire.accountId = accountId;
   return wire;
 }

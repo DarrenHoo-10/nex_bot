@@ -133,6 +133,9 @@ public actor CliAgentStream {
 
     public static let pingInterval = 20.0
     public static let silenceLimit = 45.0
+    /// `checkAlive`: an open socket quiet this long is asked for a sign of life, and replaced when none comes in time.
+    public static let probeQuiet = 8.0
+    public static let probeTimeout = 5.0
     public static let unauthorizedCode = 4401
 
     /// Seconds before reconnect attempt `attempt` (0-based): 1 s doubling to 30 s, plus up to 25 % jitter, within 1 to 30 s.
@@ -159,6 +162,7 @@ public actor CliAgentStream {
     private var sessionCounts: [CliSessionKey: Int] = [:]
     private var sessionKnown: [CliSessionKey: [String]] = [:]
     private var abandoned = Set<String>()
+    private var probing = false
 
     public init(requestProvider: @escaping RequestProvider,
                 makeSocket: @escaping SocketFactory = { URLSessionCliSocket(request: $0) },
@@ -214,6 +218,29 @@ public actor CliAgentStream {
         let mine = generation
         attempt = 0
         runTask = Task { await self.run(generation: mine) }
+    }
+
+    /// The app came back to the front, or a session is being opened. iOS freezes a backgrounded socket without closing
+    /// it, and the ping loop took up to about a minute to notice: the list (HTTP) already showed a finished turn while
+    /// the session stayed stale. Same as Web's `checkAlive`: skip a pending backoff, or ping a quiet open socket and
+    /// replace it (subscriptions kept) when nothing arrives within `probeTimeout`.
+    public func checkAlive() {
+        guard runTask != nil else { return }
+        guard status == .open else {
+            if status == .reconnecting { reconnectNow() }
+            return
+        }
+        let sentAt = now()
+        guard sentAt - lastRx >= Self.probeQuiet, !probing else { return }
+        probing = true
+        let mine = generation
+        _ = send(["type": "ping"])
+        Task {
+            try? await sleep(Self.probeTimeout)
+            probing = false
+            guard generation == mine, status == .open, lastRx < sentAt else { return }
+            reconnectNow(force: true)
+        }
     }
 
     private func setStatus(_ next: Status) {

@@ -770,7 +770,7 @@
   /* Warm-sand empty cells, NexBot blue intensity */
   --na-tcal-accent: var(--na-accent, #3569e8);
   --na-tcal-ring: rgba(53, 105, 232, 0.34);
-  --na-tcal-0-bg: #f2f2ef;
+  --na-tcal-0-bg: #ece8de;
   --na-tcal-0-bd: rgba(26, 26, 23, 0.04);
   --na-tcal-1-bg: #e8f1ff;
   --na-tcal-1-fg: #2956b8;

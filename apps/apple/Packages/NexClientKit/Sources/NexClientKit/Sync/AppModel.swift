@@ -320,6 +320,7 @@ public final class AppModel {
     private func connect(_ connection: Connection) {
         let store = WorkspaceStore(client: connection.client, timing: timing)
         store.cacheSessionID = connection.credential.sessionId
+        store.restoreDiskCacheScope()
         store.onSessionEnded = { [weak self] end in self?.sessionEnded(end) }
         store.enableSessionRefresh(expiresAt: connection.credential.expiresAt, coreID: connection.credential.coreId) { [weak self, weak store] granted in
             guard let self, self.workspace === store else { return }

@@ -6,9 +6,28 @@ import ImageIO
 // `code` is Core's machine-readable code; `CliErrorText.text(for:)` turns one into the line to show.
 
 private struct CliKeyBody: Encodable { let key: String }
-private struct CliContinueBody: Encodable { let key: String; let effort: String?; let model: String?; var permissions: String? = nil }
+/// Where a branch ends: the reply it was made from and that reply's turn (as items carry it). Only for computers that
+/// list the `forkAt` feature; without it a branch carries the whole session.
+public struct CliForkPoint: Encodable, Sendable, Hashable {
+    public let itemId: String
+    public let turnId: String?
+    public init(itemId: String, turnId: String? = nil) { self.itemId = itemId; self.turnId = turnId }
+}
+
+public struct CliContinueResult: Sendable, Decodable {
+    public let key: CliSessionKey
+    public let pendingHandoff: Bool?
+}
+
+public struct CliMaterializeResult: Sendable, Decodable {
+    public let key: CliSessionKey
+    public let permissions: CliPermissionMode?
+}
+
+private struct CliContinueBody: Encodable { let key: String; let effort: String?; let model: String?; var permissions: String? = nil; var accountId: String? = nil }
 private struct CliStartBody: Encodable {
     let deviceId: String; let engine: String; let cwd: String
+    var accountId: String? = nil
     var branch: String? = nil
     /// what happens to uncommitted changes when that switch hits a dirty tree: discard, or carry them over
     var branchDirty: String? = nil
@@ -19,6 +38,7 @@ private struct CliStartBody: Encodable {
     var permissions: String? = nil
     var parentId: String? = nil
     var forkFrom: String? = nil
+    var forkAt: CliForkPoint? = nil
 }
 private struct CliSendBody: Encodable {
     let key: String; let text: String
@@ -141,7 +161,8 @@ extension CoreClient {
     /// takes a while to check out: this request waits longer than the others.
     /// `permissions` is "full" or "ask"; nil leaves the computer's default (full access for a new session).
     public func cliStart(deviceId: String, engine: CliEngine, cwd: String, worktreeBranch: String? = nil, requestId: String? = nil, model: String? = nil, effort: String? = nil, createDir: Bool = false,
-                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, branchCreate: Bool? = nil, worktreeBaseBranch: String? = nil, worktreeName: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
+                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, branchCreate: Bool? = nil, worktreeBaseBranch: String? = nil, worktreeName: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil,
+                         forkAt: CliForkPoint? = nil, accountId: String? = nil) async throws -> CliSessionKey {
         let trimmedWorktree = worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wtBranch = trimmedWorktree?.isEmpty == false ? trimmedWorktree : nil
         let trimmedBase = worktreeBaseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -150,13 +171,14 @@ extension CoreClient {
         let wtName = wtBranch != nil && trimmedWorktreeName?.isEmpty == false ? String(trimmedWorktreeName!.prefix(CliWorktrees.nameMaxLength)) : nil
         let trimmedBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let inPlaceBranch = wtBranch == nil && !createDir && trimmedBranch?.isEmpty == false ? trimmedBranch : nil
-        let body = CliStartBody(deviceId: deviceId, engine: engine.rawValue, cwd: cwd, branch: inPlaceBranch,
+        let body = CliStartBody(deviceId: deviceId, engine: engine.rawValue, cwd: cwd, accountId: accountId?.isEmpty == false ? accountId : nil, branch: inPlaceBranch,
                                 branchDirty: inPlaceBranch != nil ? branchDirty : nil,
                                 branchCreate: inPlaceBranch != nil && branchCreate == true ? true : nil,
                                 worktreeBranch: wtBranch, worktreeBaseBranch: wtBase, worktreeName: wtName,
                                 requestId: wtBranch == nil ? nil : requestId,
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,
-                                permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom)
+                                permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom,
+                                forkAt: forkFrom != nil ? forkAt : nil)
         let r: CliKeyResult = try await send(request(Self.cliBase + "/start", query: [], body: JSONEncoder().encode(body), timeout: 60), as: CliKeyResult.self)
         return r.key
     }
@@ -204,8 +226,83 @@ extension CoreClient {
     }
 
     /// `GET /api/cli-agents/models`: the rows of that CLI's own `/model` picker on the computer.
-    public func cliModels(deviceId: String, engine: CliEngine) async throws -> CliModelCatalog {
-        try await get(Self.cliBase + "/models", query: [("deviceId", deviceId), ("engine", engine.rawValue)])
+    public func cliModels(deviceId: String, engine: CliEngine, accountId: String? = nil) async throws -> CliModelCatalog {
+        var query = [("deviceId", deviceId), ("engine", engine.rawValue)]
+        if let accountId, !accountId.isEmpty { query.append(("accountId", accountId)) }
+        return try await get(Self.cliBase + "/models", query: query)
+    }
+
+    public func cliAccounts(deviceId: String) async throws -> [CliAccountView] {
+        struct Response: Decodable, Sendable { let accounts: LossyList<CliAccountView>? }
+        let r: Response = try await get(Self.cliBase + "/accounts", query: [("deviceId", deviceId)])
+        return r.accounts?.values ?? []
+    }
+
+    public func cliUpsertAccount(deviceId: String, input: CliAccountUpsertInput) async throws -> CliAccountView {
+        struct Body: Encodable {
+            let deviceId: String; let id: String?; let engine: String; let name: String
+            let sharedHome: Bool?; let configDir: String?; let mainDir: String?
+        }
+        struct Response: Decodable, Sendable { let account: CliAccountView }
+        let body = Body(deviceId: deviceId, id: input.id, engine: input.engine.rawValue, name: input.name,
+                        sharedHome: input.sharedHome, configDir: input.configDir, mainDir: input.mainDir)
+        let r: Response = try await post(Self.cliBase + "/accounts/upsert", body: body)
+        return r.account
+    }
+
+    public func cliRemoveAccount(deviceId: String, id: String) async throws {
+        struct Body: Encodable { let deviceId: String; let id: String }
+        struct Response: Decodable, Sendable { let ok: Bool }
+        let _: Response = try await post(Self.cliBase + "/accounts/remove", body: Body(deviceId: deviceId, id: id))
+    }
+
+    public func cliSetDefaultAccount(deviceId: String, id: String) async throws {
+        struct Body: Encodable { let deviceId: String; let id: String }
+        struct Response: Decodable, Sendable { let ok: Bool }
+        let _: Response = try await post(Self.cliBase + "/accounts/default", body: Body(deviceId: deviceId, id: id))
+    }
+
+    public func cliProbeAccounts(deviceId: String, id: String? = nil, includeQuota: Bool = true) async throws -> [CliAccountView] {
+        struct Body: Encodable { let deviceId: String; let id: String?; let includeQuota: Bool }
+        struct Response: Decodable, Sendable { let accounts: LossyList<CliAccountView>? }
+        let r: Response = try await post(Self.cliBase + "/accounts/probe", body: Body(deviceId: deviceId, id: id, includeQuota: includeQuota), timeout: 30)
+        return r.accounts?.values ?? []
+    }
+
+    public func cliAuthStart(deviceId: String, flowId: String, accountId: String, method: CliAuthMethod, claudeType: String? = nil) async throws -> CliAuthFlowView {
+        struct Body: Encodable { let deviceId: String; let flowId: String; let accountId: String; let method: String; let claudeType: String? }
+        struct Response: Decodable, Sendable { let flow: CliAuthFlowView }
+        let r: Response = try await post(Self.cliBase + "/auth/start", body: Body(deviceId: deviceId, flowId: flowId, accountId: accountId, method: method.rawValue, claudeType: claudeType), timeout: 25)
+        return r.flow
+    }
+
+    @discardableResult
+    public func cliAuthSubmit(deviceId: String, flowId: String, value: String) async throws -> CliAuthFlowView {
+        struct Body: Encodable { let deviceId: String; let flowId: String; let value: String }
+        struct Response: Decodable, Sendable { let flow: CliAuthFlowView }
+        let r: Response = try await post(Self.cliBase + "/auth/submit", body: Body(deviceId: deviceId, flowId: flowId, value: value), timeout: 30)
+        return r.flow
+    }
+
+    public func cliAuthFlow(deviceId: String, flowId: String) async throws -> CliAuthFlowView? {
+        struct Response: Decodable, Sendable { let flow: CliAuthFlowView? }
+        let r: Response = try await get(Self.cliBase + "/auth/flow", query: [("deviceId", deviceId), ("flowId", flowId)])
+        return r.flow
+    }
+
+    public func cliMaterializeHandoff(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliMaterializeResult {
+        try await post(Self.cliBase + "/sessions/materialize-handoff", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue), timeout: 60)
+    }
+
+    public func cliAuthCancel(deviceId: String, flowId: String) async throws {
+        struct Body: Encodable { let deviceId: String; let flowId: String }
+        struct Response: Decodable, Sendable { let ok: Bool }
+        let _: Response = try await post(Self.cliBase + "/auth/cancel", body: Body(deviceId: deviceId, flowId: flowId))
+    }
+
+    public func cliSwitchAccount(key: CliSessionKey, accountId: String, forceStop: Bool = false, expectedStartOpId: String? = nil) async throws -> CliSwitchAccountResult {
+        struct Body: Encodable { let key: String; let accountId: String; let forceStop: Bool; let expectedStartOpId: String? }
+        return try await post(Self.cliBase + "/sessions/switch-account", body: Body(key: key, accountId: accountId, forceStop: forceStop, expectedStartOpId: expectedStartOpId), timeout: 30)
     }
 
     /// `GET /api/cli-agents/search?q=`: sessions whose conversation matches all words of `query`, newest activity first.
@@ -216,9 +313,12 @@ extension CoreClient {
     }
 
     /// Resumes a stopped session in a nex_bot terminal. The resumed session may have a new key.
-    public func cliContinue(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliSessionKey {
-        let r: CliKeyResult = try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue), timeout: 45)
-        return r.key
+    public func cliContinue(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) async throws -> CliSessionKey {
+        try await cliContinueDetailed(key: key, effort: effort, model: model, permissions: permissions, accountId: accountId).key
+    }
+
+    public func cliContinueDetailed(key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) async throws -> CliContinueResult {
+        try await post(Self.cliBase + "/continue", body: CliContinueBody(key: key, effort: effort, model: model, permissions: permissions?.rawValue, accountId: accountId), timeout: 45)
     }
 
     @discardableResult public func cliEnqueue(key: CliSessionKey, text: String, clientMessageId: String? = nil, requestId: String? = nil) async throws -> CliSendResult {

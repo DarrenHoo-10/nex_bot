@@ -203,19 +203,27 @@ export interface ComposerProps {
   celebrateNonce?: number;
   /** Opens a pasted long-text card in the right-side preview window. */
   onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
+  accounts?: readonly import("../../../shared/cli-agents").CliAccountView[];
+  activeAccountId?: string;
+  onSwitchAccount?(accountId: string): void;
+  onManageAccounts?(): void;
+  modelMenuSignal?: number;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
   const effort=draft?.effort || details?.effort || "标准";
   // the context popover names the model like the chip does: display label, not the raw catalog id
   const liveModels = !onFloatSent && session.online && !!features?.includes("models");
-  const { catalog } = useModelCatalog(session.deviceId, session.engine, liveModels);
+  const { catalog } = useModelCatalog(session.deviceId, session.engine, liveModels, true, activeAccountId ?? session.accountId);
   const modelName = launch?.model || model || "";
   const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
   const [panel,setPanel]=useState<"add"|"skill"|"model"|"notes"|"context"|"permissions"|null>(null);
+  useEffect(() => {
+    if (modelMenuSignal) setPanel("model");
+  }, [modelMenuSignal]);
   const compact = useCompactComposer();
   const modelTrigger = compact ? "na-model-button na-model-chip" : "na-model-button";
   const [slashSearch, setSlashSearch] = useState(false);
@@ -868,7 +876,10 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
             <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
           </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={session.deviceId} engine={session.engine} live={liveModels}
             triggerClassName={modelTrigger} open={panel === "model"} onOpenChange={open => setPanel(current => open ? "model" : current === "model" ? null : current)}
-            choice={choice} onChange={choose} running={session.model} disabled={pickerOff} note={pickerNote}/>}
+            choice={choice} onChange={choose} running={session.model} disabled={pickerOff} note={pickerNote}
+            accountId={activeAccountId ?? session.accountId} accounts={draft || starter ? undefined : accounts}
+            onSwitchAccount={draft || starter ? undefined : onSwitchAccount}
+            onManageAccounts={draft || starter ? undefined : onManageAccounts}/>}
           <span className="na-grow"/>
           {draft || starter ? null : (
             <ComposerTelemetryPills

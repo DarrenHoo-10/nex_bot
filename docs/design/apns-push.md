@@ -6,7 +6,7 @@
 
 1. 在 Apple Developer 为正式 iOS App ID 开启 Push Notifications，更新签名描述文件。创建可用于目标团队、应用和环境的 APNs Auth Key，下载并妥善保管 `.p8`，记录 Key ID 和 Team ID。参见 Apple 的[注册说明](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)和[令牌签名说明](https://developer.apple.com/documentation/UserNotifications/establishing-a-token-based-connection-to-apns)。
 2. 将私钥放在 Mac Air 生产 Core 的发布目录之外，仅限 Core 服务账号读取。由 `~/nexbot/run-core.py` 所在的 launchd 服务环境向 Core 进程提供下表中的变量。不要将私钥写入仓库、安装包、启动参数或日志。确认服务可以通过 HTTPS / HTTP/2 访问相应的 APNs 主机。
-3. 按仓库发布流程从已推送的 main 提交部署 Core。先在各工作区数据库的隔离副本上演练迁移 101。配置在进程启动时读取，更换密钥后需重启 Core。
+3. 按仓库发布流程从已推送的 main 提交部署 Core。先在各工作区数据库的隔离副本上演练迁移 102。配置在进程启动时读取，更换密钥后需重启 Core。
 4. 用 XcodeGen 重新生成工程，重新签名并发布 iOS 客户端。核对最终签名中的 `aps-environment` 与 Info.plist 的 `NexBotAPNsEnvironment` 一致。Debug 使用 development（sandbox），Release / TestFlight 使用 production。一个 Core 进程只配置一个 topic 和一把签名密钥，若密钥仅适用单个环境，应分别配置测试与生产 Core。
 5. 用隔离账号和已签名的真机验证。首次登录后允许通知，打开 Agent 铃铛，长按需要提醒的 Bot 选择「开启回复提醒」。分前台、后台和进程被系统回收三种情况核对通知、点击路由、令牌轮换、撤权、退出及换号。不要用生产会话制造测试审批。
 
@@ -30,7 +30,7 @@
 | `/api/client/push/register` | `platform` 固定 ios，`token` 为十六进制设备令牌，`environment` 为 sandbox 或 production，`bundleId` 必须匹配 topic，`cliEnabled` 为布尔值，`replyBotIds` 为允许回复提醒的 Bot ID 数组 |
 | `/api/client/push/unregister` | 空对象，仅删除本次登录绑定的令牌。iOS 登出前调用，发现系统撤权时也会调用 |
 
-迁移 101 在各工作区创建 `apns_devices`。令牌用工作区密钥加密，按 SHA-256 去重，安装标识取登录时已有的 `client_instance_hash`，旧客户端回退到会话 ID。同安装、同应用和环境下轮换令牌会替换旧值。会话被撤销时触发器删除绑定。多工作区服务在同一安装、同一令牌换号注册时清理旧绑定，避免离线退出后继续收到原账号消息。发送前再次校验登录有效性和绑定版本。
+迁移 102 在各工作区创建 `apns_devices`。令牌用工作区密钥加密，按 SHA-256 去重，安装标识取登录时已有的 `client_instance_hash`，旧客户端回退到会话 ID。同安装、同应用和环境下轮换令牌会替换旧值。会话被撤销时触发器删除绑定。多工作区服务在同一安装、同一令牌换号注册时清理旧绑定，避免离线退出后继续收到原账号消息。发送前再次校验登录有效性和绑定版本。
 
 ## 触发和展示
 

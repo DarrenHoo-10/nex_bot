@@ -25,7 +25,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { botLinkSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
@@ -957,6 +957,10 @@ CREATE TABLE personal_connector_deliveries (
       this.insert("schema_migrations", { version: 100, checksum: hash(schema), applied_at: now() });
     });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=101")) this.transaction(() => {
+      this.db.exec(cliAccountsAndSegmentsSchema);
+      this.insert("schema_migrations", { version: 101, checksum: hash(cliAccountsAndSegmentsSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=102")) this.transaction(() => {
       const schema = `CREATE TABLE apns_devices (
         token_hash TEXT PRIMARY KEY, token_ciphertext TEXT NOT NULL,
         workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL,
@@ -970,7 +974,7 @@ CREATE TABLE personal_connector_deliveries (
       CREATE TRIGGER apns_revoke AFTER UPDATE OF revoked_at ON user_sessions WHEN NEW.revoked_at IS NOT NULL
         BEGIN DELETE FROM apns_devices WHERE session_id=NEW.id; END;`;
       this.db.exec(schema);
-      this.insert("schema_migrations", { version: 101, checksum: hash(schema), applied_at: now() });
+      this.insert("schema_migrations", { version: 102, checksum: hash(schema), applied_at: now() });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

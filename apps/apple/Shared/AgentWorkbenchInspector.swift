@@ -4,38 +4,27 @@ import AppKit
 import SwiftUI
 import NexClientKit
 
-/// Right-hand inspector tabs of the NexAgent workbench: Git workspace info, session notes/annotations, and side chats.
+/// Right-hand inspector tabs of the NexAgent workbench: Git workspace info, side chats and execution details.
 enum AgentWorkbenchTab: String, CaseIterable, Identifiable {
     case git = "信息"
-    case notes = "笔记"
     case sideChats = "侧聊"
     case execution = "执行详情"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .git: "arrow.triangle.branch"
-        case .notes: "note.text"
         case .sideChats: "bubble.left.and.bubble.right"
         case .execution: "clock.arrow.circlepath"
         }
     }
 }
 
-/// Draft pre-filled when the user clicks "记笔记" on a reply in the transcript.
-struct AgentNoteDraft: Equatable {
-    var messageId: String
-    var quote: String
-}
-
-/// Collapsible right-hand inspector for a NexAgent session (Git status & live activity, notes/annotations, and side chats).
+/// Collapsible right-hand inspector for a NexAgent session (Git status & live activity, side chats, execution details).
 struct AgentWorkbenchInspector: View {
     let model: CliAgentsModel
     let session: CliSession
     @Binding var tab: AgentWorkbenchTab
-    @Binding var noteDraft: AgentNoteDraft?
-    @Binding var notes: [CliNote]
     @Binding var sideChatPrefill: String?
-    var onNoteSaved: () -> Void = {}
     var executionTarget: CliAgentsModel.ExecutionTarget? = nil
     var onOpenTerminal: (() -> Void)? = nil
     let onClose: () -> Void
@@ -48,10 +37,6 @@ struct AgentWorkbenchInspector: View {
                         HStack(spacing: 4) {
                             Image(systemName: item.icon).font(.system(size: 11))
                             Text(item.rawValue).font(Theme.font(12, weight: tab == item ? .semibold : .regular))
-                            if item == .notes && !notes.isEmpty {
-                                Text("\(notes.count)").font(Theme.font(10, weight: .semibold))
-                                    .foregroundStyle(Theme.nexAgentAccent)
-                            }
                         }
                         .padding(.horizontal, 8).padding(.vertical, 5)
                         .foregroundStyle(tab == item ? Theme.nexAgentAccent : Theme.nexAgentMuted)
@@ -76,8 +61,6 @@ struct AgentWorkbenchInspector: View {
                 switch tab {
                 case .git:
                     AgentGitInfoPane(model: model, session: session, onOpenTerminal: onOpenTerminal)
-                case .notes:
-                    AgentNotesPane(model: model, session: session, draft: $noteDraft, notes: $notes, onSaved: onNoteSaved)
                 case .sideChats:
                     AgentSideChatsPane(model: model, session: session, prefill: $sideChatPrefill)
                 case .execution:
@@ -209,7 +192,7 @@ private struct AgentGitInfoPane: View {
                     }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
                         .background(Theme.nexAgentSurface, in:RoundedRectangle(cornerRadius:10))
                 }
-                if CliSessions.canAttach(session), let onOpenTerminal {
+                if let onOpenTerminal, CliSessions.canAttach(session) || model.workbenchMeta[session.key]?.hasPendingHandoff == true {
                     Button(action: onOpenTerminal) {
                         HStack(spacing: 7) {
                             Image(systemName: "terminal").font(.system(size: 13, weight: .semibold))
@@ -261,6 +244,7 @@ private struct AgentGitInfoPane: View {
                         Spacer(minLength: 0)
                     }
                     infoRow(label: "运行工具", value: agentName(session.engine))
+                    AgentInspectorAccountRow(model: model, session: session)
                     infoRow(label: "目录", value: CliSessions.folderLabel(session.cwd), help: session.cwd)
                     HStack(spacing: 6) {
                         Text("分支").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
@@ -441,184 +425,6 @@ private struct AgentGitInfoPane: View {
         } catch {
             git = nil; self.error = CliErrorText.text(for: error, fallback: "Git 状态读取失败")
         }
-    }
-}
-
-// MARK: - Notes / Annotations Pane
-
-private struct AgentNotesPane: View {
-    let model: CliAgentsModel
-    let session: CliSession
-    @Binding var draft: AgentNoteDraft?
-    @Binding var notes: [CliNote]
-    let onSaved: () -> Void
-
-    @State private var newQuote = ""
-    @State private var newBody = ""
-    @State private var newMessageId = ""
-    @State private var editing: CliNote?
-    @State private var editBody = ""
-
-    private var latestRealMessage: CliItem? {
-        model.transcript(session.key).items.last { ($0.kind == .assistant || $0.kind == .user) && !$0.id.isEmpty }
-    }
-
-    private var effectiveMessageId: String {
-        if !newMessageId.isEmpty { return newMessageId }
-        return latestRealMessage?.id ?? ""
-    }
-
-    private var canSaveNew: Bool {
-        !effectiveMessageId.isEmpty
-            && !newQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !newBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if notes.isEmpty {
-                        Text("还没有会话笔记，请在回复下方点击「记笔记」或填写引用内容后保存；保存的笔记会自动附带在下次发送中。")
-                            .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                            .padding(.top, 12)
-                    } else {
-                        ForEach(Array(notes.enumerated()), id: \.element.id) { index, note in
-                            noteCard(note, index: index + 1)
-                        }
-                    }
-                }
-                .padding(12)
-            }
-
-            Divider().overlay(Theme.nexAgentBorder)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    TextField("引用片段（必填，或在消息上点「记笔记」自动带入）", text: $newQuote)
-                        .textFieldStyle(.plain)
-                        .font(.caption)
-                    if !newQuote.isEmpty {
-                        Button { newQuote = ""; newMessageId = "" } label: {
-                            Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                        }.buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6))
-
-                TextField("添加批注或笔记…", text: $newBody, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(Theme.font(12.5))
-                    .lineLimit(2...5)
-                    .onSubmit { if canSaveNew { saveNew() } }
-                    .padding(8)
-                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.nexAgentBorder))
-
-                HStack {
-                    if effectiveMessageId.isEmpty {
-                        Text("暂无可批注的对话消息").font(.caption2).foregroundStyle(Theme.nexAgentMuted)
-                    }
-                    Spacer()
-                    Button("保存笔记") { saveNew() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.brand)
-                        .controlSize(.small)
-                        .disabled(!canSaveNew)
-                }
-            }
-            .padding(12)
-            .background(Theme.nexAgentSurface)
-        }
-        .onChange(of: draft, initial: true) { _, next in
-            guard let next else { return }
-            newMessageId = next.messageId
-            let clean = next.quote.trimmingCharacters(in: .whitespacesAndNewlines)
-            newQuote = String(clean.prefix(180))
-            draft = nil
-        }
-    }
-
-    private func noteCard(_ note: CliNote, index: Int) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text("\(index).")
-                .font(Theme.font(12.5, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Color(hex: 0x0B84FF))
-                .frame(minWidth: 18, alignment: .leading)
-            VStack(alignment: .leading, spacing: 3) {
-                if !note.quote.isEmpty {
-                    Text("所选文本:")
-                        .font(Theme.font(11.5))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                    Text(note.quote)
-                        .font(Theme.font(13))
-                        .foregroundStyle(Theme.nexAgentInk)
-                        .lineLimit(3)
-                }
-                Text("用户评论:")
-                    .font(Theme.font(11.5))
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .padding(.top, note.quote.isEmpty ? 0 : 6)
-                if editing?.id == note.id {
-                    TextField("编辑注释", text: $editBody, axis: .vertical)
-                        .textFieldStyle(.plain)
-                        .font(Theme.font(13))
-                        .padding(7)
-                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8))
-                    HStack {
-                        Spacer()
-                        Button("取消") { editing = nil }.buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                        Button("保存") { saveEdit(note) }
-                            .buttonStyle(.borderedProminent).tint(Theme.brand).controlSize(.mini)
-                            .disabled(editBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                } else {
-                    Text(note.body).font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 4) {
-                Button {
-                    editing = note; editBody = note.body
-                } label: { Image(systemName: "pencil").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }
-                .buttonStyle(.plain)
-                Button {
-                    remove(note)
-                } label: { Image(systemName: "trash").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(12)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
-    }
-
-    private func saveNew() {
-        let quote = newQuote.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = newBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        let msgId = effectiveMessageId
-        guard !quote.isEmpty, !body.isEmpty, !msgId.isEmpty else { return }
-        let nextNum = (notes.map(\.num).max() ?? 0) + 1
-        notes.append(CliNote(id: UUID().uuidString, message: msgId, num: nextNum, quote: quote, body: body))
-        newBody = ""
-        newQuote = ""
-        newMessageId = ""
-        onSaved()
-    }
-
-    private func saveEdit(_ note: CliNote) {
-        let body = editBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty else { return }
-        if let idx = notes.firstIndex(where: { $0.id == note.id }) {
-            notes[idx].body = body
-        }
-        editing = nil
-    }
-
-    private func remove(_ note: CliNote) {
-        notes.removeAll { $0.id == note.id }
-        if editing?.id == note.id { editing = nil }
     }
 }
 
