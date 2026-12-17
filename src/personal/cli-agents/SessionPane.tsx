@@ -518,7 +518,6 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         const messageId = (result as { messageId?: string }).messageId;
         if (optimisticQueueId) {
           if (messageId) setOptimisticQueue((list) => list.map((entry) => entry.tempId === optimisticQueueId ? { ...entry, messageId } : entry));
-          else setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
         } else {
           dropPending(echoId);
           if (messageId) {
@@ -528,7 +527,12 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
               : [...list, { tempId: echoId, messageId, text, createdAt: Date.now(), previousIds }]);
           }
         }
-        void refreshQueue();
+        const refreshed = refreshQueue();
+        if (optimisticQueueId && !messageId) {
+          void refreshed.finally(() => {
+            setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
+          });
+        }
         if (!optimisticQueueId) setAwaiting(current => current?.known === known ? null : current);
       } else if (optimisticQueueId) {
         // Only a send originally expected to queue needs to start waiting here.

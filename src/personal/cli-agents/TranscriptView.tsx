@@ -879,6 +879,24 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const id = requestAnimationFrame(syncActiveTurn);
     return () => cancelAnimationFrame(id);
   }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
+  const directEcho = echoShown || tailPending.some(entry => entry.known);
+  const pendingKnown = useMemo(() => {
+    if (!tailPending.length) return working?.waitingSince;
+    const merged = new Set<string>(working?.waitingSince);
+    for (const entry of tailPending) {
+      if (entry.known) for (const id of entry.known) merged.add(id);
+    }
+    return merged.size ? merged : undefined;
+  }, [tailPending, working?.waitingSince]);
+  // Remember already-settled replies/durations so a transient `active: true` flash
+  // between sending a follow-up and the CLI writing the new user turn cannot hide
+  // the previous reply's footer (`复制 · 用时 …`) and shift the transcript height.
+  const settledConclusions = useRef<Set<string>>(new Set());
+  const settledEndedAt = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    settledConclusions.current = new Set();
+    settledEndedAt.current = new Map();
+  }, [sessionKey, transcript.epoch]);
   const dock = useContext(ExecutionDock);
   const turns = useMemo(() => {
     const all = conversationTurns(outbox.timeline, active);
@@ -903,6 +921,20 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
   const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
   const translatable = useMemo(() => translatableCliReplies(itemsWithPending, running), [itemsWithPending, running]);
+  useEffect(() => {
+    for (const turn of turns) {
+      if (turn.info.state !== "running" && turn.info.endedAt) {
+        settledEndedAt.current.set(turn.id, turn.info.endedAt);
+      }
+      if (turn.conclusion) {
+        const block = turn.blocks.find(b => b.id === turn.conclusion && b.kind === "assistant");
+        if (block && block.kind === "assistant" && block.id !== turn.info.provisionalId) {
+          const isDone = block.item.replyPhase === "final" || (turn.legacyDetails ? completed.has(block.id) : turn.info.state !== "running");
+          if (isDone) settledConclusions.current.add(block.id);
+        }
+      }
+    }
+  }, [turns, completed]);
   const [selected, setSelected] = useState<MessageSelection | null>(null);
   const selectMessage = useCallback((next: MessageSelection | null) => {
     if (next?.edit) scroll.detach();
@@ -972,10 +1004,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (preview !== null || turn.info.state === "running" || !hasTurnPlan(turn.info.plan)) return null;
     return <TurnPlanToggle plan={turn.info.plan} open={openPlans.has(turn.id)} onToggle={() => togglePlan(turn.id)}/>;
   }
-  function executionLink(turn: ConversationTurn) {
+  function executionLink(turn: ConversationTurn, keptClosed = false) {
     const plan = planToggle(turn);
     if (!dock || preview !== null) return plan;
-    const { startedAt, endedAt, hasDetails } = turn.info;
+    const { startedAt, hasDetails } = turn.info;
+    const endedAt = turn.info.endedAt ?? (keptClosed ? settledEndedAt.current.get(turn.id) : undefined);
     const duration = endedAt && startedAt > 0 ? formatWorkDuration(endedAt - startedAt) : undefined;
     if (!hasDetails) return duration || plan ? <>{duration ? <span className="na-duration">{duration}</span> : null}{plan}</> : null;
     return <>
@@ -1117,8 +1150,9 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       block.id.startsWith("guide-preview:") || block.id.startsWith("pending:");
     const sameSource = !localOnly && block.kind === "assistant" && !isGuideSnapshot(block.item) &&
       (!guides?.length || items.some(item => item.kind === "assistant" && item.id === block.id && item.text === block.item.text));
-    const complete = sameSource && (block.item.replyPhase === "final" || (turn.legacyDetails ? completed.has(block.id) : turn.info.state !== "running"));
-    const settled = sameSource && (translatable.has(block.id) || (!turn.legacyDetails && turn.info.state === "ended"));
+    const keptClosed = Boolean(directEcho && settledConclusions.current.has(block.id) && (echoShown || pendingKnown?.has(block.id)));
+    const complete = sameSource && (keptClosed || block.item.replyPhase === "final" || (turn.legacyDetails ? completed.has(block.id) : turn.info.state !== "running"));
+    const settled = sameSource && (keptClosed || translatable.has(block.id) || (!turn.legacyDetails && turn.info.state === "ended"));
 
     const hasCore = sameSource && translationEnabled === true && !localOnly;
     const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
@@ -1126,7 +1160,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" || guide.uncertain ? "待确认"
       : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : "正在引导";
     // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
-    const conclusion = complete && block.id === turn.conclusion && block.id !== turn.info.provisionalId;
+    const conclusion = complete && block.id === turn.conclusion && (keptClosed || block.id !== turn.info.provisionalId);
     const isFindHit = findOpen && findMatchedIds.has(block.id);
     const isFindActive = findOpen && activeFindMatch?.id === block.id;
     const pagePaths = preview === null && block.id === turn.conclusion ? turn.info.pages ?? turnPages.get(block.id) : undefined;
@@ -1151,7 +1185,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         onBranch={conclusion ? onBranch : undefined}
         branching={branching}
         byline={showByline}
-        execution={conclusion ? executionLink(turn) : undefined}
+        execution={conclusion ? executionLink(turn, keptClosed) : undefined}
         canAnnotate={!!onNotes && !localOnly}
         notes={notes}
         onNotes={onNotes}
@@ -1232,7 +1266,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     // Tool-only or interrupted turns have no reply footer to host their files or detail link.
     if (!turn.conclusion && preview === null) {
       const pages = turn.info.pages;
-      const link = turn !== pendingTurn && turn.info.hasDetails && turn.info.state !== "running" ? executionLink(turn) : null;
+      const keptTurnClosed = Boolean(directEcho && settledEndedAt.current.has(turn.id) && (echoShown || turn.blocks.some(b => pendingKnown?.has(b.id))));
+      const link = turn !== pendingTurn && turn.info.hasDetails && (turn.info.state !== "running" || keptTurnClosed) ? executionLink(turn, keptTurnClosed) : null;
       if (link || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
         {pages?.length ? <PageCards sessionKey={sessionKey} paths={pages}/> : null}
         {link && <div className="na-reply-actions">{link}</div>}
@@ -1247,7 +1282,6 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   if (editRow && !placedEditor) renderedRows.push(editRow);
   // Only the trailing queue belongs below the current stream. An explicit guide
   // or a later reply ends that suffix. Keep one keyed indicator across handoffs.
-  const directEcho = echoShown || tailPending.some(entry => entry.known);
   const streamEnd = liveTurn && !directEcho ? pendingStart ?? renderedRows.length : undefined;
   if (echoShown && echo) renderedRows.push(<EchoMessage key="local:echo" text={echo.text} images={echo.images} messageKey="echo"/>);
   for (const entry of tailPending) {
