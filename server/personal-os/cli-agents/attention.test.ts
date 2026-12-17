@@ -20,6 +20,7 @@ import {
   DRAFT_TTL_MS,
   HUMAN_SEND_COOLDOWN_MS,
   INPUT_GUARD_TIMEOUT_MESSAGE,
+  isCliReplyQuestion,
   isHumanSendActor,
 } from "./attention.ts";
 
@@ -29,7 +30,7 @@ afterEach(async () => {
 });
 
 const OWNER = "synthetic-attention-owner";
-const CAP = { version: 1, engines: ["claude", "codex"], terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
+const CAP = { version: 1, engines: ["claude", "codex"], turnLedger: 1, terminal: { name: "herdr-core", version: "0.1.21", ready: true } };
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(read: () => T | undefined | null | false, what = "condition", ms = 15_000): Promise<T> {
@@ -381,7 +382,182 @@ describe("shared attention ServerMessage parser", () => {
   });
 });
 
+describe("isCliReplyQuestion", () => {
+  it.each([
+    "继续部署？  \n\n",
+    "All set.\r\n \r\nReady to proceed?\r\n",
+    "检查已完成。\n\n请你确认目标分支。",
+    "要不要一起处理第二项。",
+    "是否需要保留旧文件。",
+    "需要你选哪一项。",
+    "你希望用哪个方案。",
+    "你想要精简版，可以吗。",
+    "SHOULD I continue.",
+    "Do you want the full report.",
+    "Would you like a preview.",
+    "Which option works best.",
+    "Tell me which one to use.",
+    "Let me know when you're ready.",
+    "```sh\necho done\n```\n继续？",
+    "请确认" + "🟢".repeat(397),
+    "x".repeat(500) + "?",
+  ])("recognizes a question in the last paragraph %#", text => {
+    expect(isCliReplyQuestion(text)).toBe(true);
+  });
+
+  it.each([
+    "",
+    "   \r\n \n",
+    "已经完成。",
+    "Tests passed.",
+    "你希望选哪个方案？\n\n已使用默认配置。\n",
+    "Should I continue?\r\n \r\nThe job finished.",
+    "See /search?q=test for results.",
+    "请确认\n\n```ts\nconst label = '可以吗？';\n```",
+    "Done.\n~~~text\nWould you like this?\n~~~",
+    "```\nfirst line\n\n请确认\n```\n\n",
+    "```sh\necho 'Should I proceed?'",
+    "示例\n\n    请确认？",
+    "let me know" + "x".repeat(400),
+  ])("ignores statements, earlier paragraphs and code %#", text => {
+    expect(isCliReplyQuestion(text)).toBe(false);
+  });
+});
+
 describe("CliAttention phases, priority, rank, counted and since", () => {
+  it("holds both results and questions through queue drain, except while paused", async () => {
+    const f = await fixture();
+    const { cliAttention: attention, cliHub: hub, cliWorkbench: workbench } = f.app;
+    const device = await f.connect("mac-queue", [wire("s1", "/w/app")]);
+    const key = device.key("s1");
+    const queue = () => workbench.queueForSessionKey(key);
+    const turn = (n: number) => hub.fromDevice(device.id, {
+      type: "cli.turn", ref: "claude:s1", turn: n, reason: "end", endedAt: n * 1000,
+    });
+    const expectWorking = () => expect(attention.snapshot()).toMatchObject({
+      sessions: [{ key, phase: "working", rank: 30, counted: false }], needsYou: 0, unread: 0,
+    });
+
+    // Keep the consumer waiting on another operation with an idle session row.
+    const busy = vi.spyOn(hub, "busy").mockReturnValue(true);
+    await workbench.submit("owner", key, {
+      delivery: "queue", text: "继续", clientMessageId: "cm-1", requestId: "req-1",
+    });
+    turn(1);
+    expect(queue()).toMatchObject({ paused: false, entries: [{ status: "pending" }] });
+    expectWorking();
+    hub.fromDevice(device.id, { type: "cli.items", ref: "claude:s1", items: [
+      { kind: "assistant", id: "a1", ts: 990, text: "还有问题吗？" },
+    ] });
+    attention.flush();
+    expectWorking();
+
+    await workbench.stop("owner", key);
+    expect(queue()).toMatchObject({ paused: true, pauseReason: "stopped" });
+    expect(attention.snapshot()).toMatchObject({ sessions: [{ phase: "asked" }], unread: 1 });
+    busy.mockRestore();
+    workbench.resume("owner", key);
+    expect(queue()?.entries[0].status).toBe("claimed");
+    expectWorking();
+    await until(() => queue()?.entries[0].status === "sent", "queue receipt");
+    expectWorking(); // receipt started a turn, but discovery still says idle
+    turn(2);
+    expect(attention.snapshot()).toMatchObject({ sessions: [{ key, phase: "done" }], unread: 1 });
+    expect(device.ops("send")).toHaveLength(1);
+    expect(device.ops("read")).toHaveLength(0);
+  });
+
+  it("does not suppress a result for a queue paused by device disconnect", async () => {
+    const f = await fixture();
+    const device = await f.connect("mac-queue-offline", [wire("s1", "/w/app")]);
+    const key = device.key("s1");
+    device.turn("s1", 1);
+    await until(() => f.app.cliHub.lastTurn(key));
+    device.close();
+    await until(() => f.app.cliHub.session(key)?.online === false);
+    await f.app.cliWorkbench.submit("owner", key, {
+      delivery: "queue", text: "继续", clientMessageId: "cm-offline", requestId: "req-offline",
+    });
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({
+      paused: true, pauseReason: "device_offline", entries: [{ status: "pending" }],
+    });
+    expect(f.app.cliAttention.snapshot()).toMatchObject({ sessions: [{ key, phase: "done" }], unread: 1 });
+  });
+
+  it("refines an unseen turn from late cached items without crossing a prompt or turn boundary", async () => {
+    const f = await fixture();
+    const { cliHub: hub } = f.app;
+    f.app.cliAttention.close();
+    let clock = 10_000;
+    const attention = new CliAttention(f.app.store, hub, f.app.botLinks, () => {}, { clock: () => clock });
+    cleanups.push(() => attention.close());
+    const device = await f.connect("mac-questions", [wire("s1", "/w/app")]);
+    const key = device.key("s1");
+    const send = (message: object) => hub.fromDevice(device.id, { ref: "claude:s1", ...message });
+    send({ type: "cli.turn", turn: 1, reason: "end", endedAt: 1000 });
+    const result = attention.snapshot().sessions[0];
+    expect(result.phase).toBe("done");
+    clock += 100;
+    send({ type: "cli.items", items: [
+      { kind: "assistant", id: "a1", ts: 970, text: "检查通过。" },
+      { kind: "assistant", id: "a2", ts: 980, text: "Would you like a diff.", replyPhase: "final" },
+      { kind: "assistant", id: "progress", ts: 990, text: "Working.", replyPhase: "commentary" },
+      { kind: "assistant", id: "attachment", ts: 995, text: "file.txt", replyPhase: "artifact" },
+    ] });
+    expect(attention.snapshot()).toMatchObject({
+      sessions: [{ key, phase: "asked", since: result.since, counted: false }], needsYou: 0, unread: 1,
+    });
+    attention.seen(key);
+    expect(attention.snapshot()).toEqual({ sessions: [], needsYou: 0, unread: 0 });
+    send({ type: "cli.items", items: [{ kind: "assistant", id: "a2", ts: 980, text: "继续？" }] });
+    expect(attention.snapshot().unread).toBe(0);
+    clock += 100;
+    send({ type: "cli.items", items: [
+      { kind: "assistant", id: "a3", ts: 1100, text: "哪个方案？" },
+      { kind: "assistant", id: "a4", ts: 1200, text: "已完成。" },
+      { kind: "assistant", id: "future", ts: 2100, text: "继续？" },
+    ] });
+    send({ type: "cli.turn", turn: 2, reason: "end", endedAt: 2000 });
+    expect(attention.snapshot().sessions[0]?.phase).toBe("done");
+    send({ type: "cli.items", items: [{ kind: "user", id: "u3", ts: 2200, text: "新任务" }] });
+    send({ type: "cli.turn", turn: 3, reason: "end", endedAt: 3000 });
+    expect(attention.snapshot().sessions[0]?.phase).toBe("done");
+    expect(device.ops("read")).toHaveLength(0);
+  });
+
+  it("uses device time for late ledger replies in unwatched sessions and never revives an earlier question", async () => {
+    const f = await fixture();
+    const { cliAttention: attention, cliHub: hub } = f.app;
+    const device = await f.connect("mac-ledger", [wire("s1", "/w/app")]);
+    const key = device.key("s1");
+    const send = (message: object) => hub.fromDevice(device.id, { ref: "claude:s1", ...message });
+    const digest = {
+      turnId: "t1", startedAt: 900, endedAt: 1000, outcome: "end", prompt: "检查", reply: "请确认结果。",
+      plan: { done: [], doing: null, completed: 0, total: 0 }, events: [], tools: [],
+    };
+    send({ type: "cli.turn", turn: 1, reason: "end", endedAt: 1000 });
+    expect(attention.snapshot().sessions[0]?.phase).toBe("done");
+    send({ type: "cli.turns", deviceNow: 2010, turns: [digest] });
+    expect(attention.snapshot()).toMatchObject({ sessions: [{ key, phase: "asked" }], needsYou: 0, unread: 1 });
+    send({ type: "cli.turn", turn: 2, reason: "end", endedAt: 2000 });
+    expect(attention.snapshot().sessions[0]?.phase).toBe("done");
+    send({ type: "cli.turns", deviceNow: 2010, turns: [
+      { ...digest, turnId: "t2", startedAt: 1100, endedAt: null, outcome: "open", reply: "Should I continue." },
+    ] });
+    expect(attention.snapshot().sessions[0]?.phase).toBe("asked");
+    send({ type: "cli.items", items: [
+      { kind: "assistant", id: "final2", ts: 1999, text: "All done.", replyPhase: "final" },
+    ] });
+    expect(attention.snapshot().sessions[0]?.phase).toBe("done");
+    send({ type: "cli.turns", deviceNow: 2010, turns: [
+      { ...digest, turnId: "t2", startedAt: 1100, endedAt: 2000, reply: "Which option works?" },
+    ] });
+    expect(attention.snapshot().sessions[0]?.phase).toBe("asked");
+    attention.seenAll();
+    expect(attention.snapshot()).toEqual({ sessions: [], needsYou: 0, unread: 0 });
+    expect(device.ops("read")).toHaveLength(0);
+  });
+
   it("classifies every phase branch, enforces priority order, computes rank/counted and omits hidden/archived sessions", async () => {
     const f = await fixture();
     f.app.cliAttention.close();
@@ -402,6 +578,7 @@ describe("CliAttention phases, priority, rank, counted and since", () => {
       wire("disp", "/w/disp", { state: "running" }),
       wire("work", "/w/work", { state: "running" }),
       wire("rev", "/w/rev", { state: "idle" }),
+      wire("asked", "/w/asked"),
       wire("done", "/w/done", { state: "idle" }),
       wire("owned-idle", "/w/proj/sub", { state: "idle" }),
       wire("plain-idle", "/w/plain", { state: "idle" }),
@@ -463,6 +640,10 @@ describe("CliAttention phases, priority, rank, counted and since", () => {
     // Turn ends: err (error), done (end), plus priority checks on decide/wait/rev
     clock = 11_000;
     d1.turn("err", 1, "error", 5001, "API overloaded");
+    d1.send({ type: "cli.items", ref: "claude:asked", items: [
+      { kind: "assistant", id: "question", ts: 5000, text: "继续？" },
+    ] });
+    d1.turn("asked", 1, "end", 5001);
     d1.turn("done", 1, "end", 5002);
     // Also give "decide" an error turn to confirm decide > error priority
     d1.turn("decide", 1, "error", 5003, "old err");
@@ -503,6 +684,7 @@ describe("CliAttention phases, priority, rank, counted and since", () => {
       },
     });
     expect(byKey.get(d1.key("decide"))?.error).toBeUndefined();
+    expect(byKey.get(d1.key("asked"))).toMatchObject({ phase: "asked", rank: 15, counted: false, since: 12_000 });
     expect(byKey.get(d1.key("done"))).toMatchObject({ phase: "done", rank: 20, counted: false, since: 12_000 });
     expect(byKey.get(d1.key("work"))).toMatchObject({ phase: "working", rank: 30, counted: false, since: 12_000 });
     expect(byKey.get(d1.key("disp"))).toMatchObject({
@@ -527,9 +709,10 @@ describe("CliAttention phases, priority, rank, counted and since", () => {
       owner: { botId: b1, name: "前端助手", origin: "project" },
     });
 
-    // err (1) + wait/req/secret (3) + decide (1) = 5 counted; only "done" = 1 unread
+    // err (1) + wait/req/secret (3) + decide (1) = 5 counted; asked and done are unread
     expect(snap.needsYou).toBe(5);
-    expect(snap.unread).toBe(1);
+    expect(snap.unread).toBe(2);
+    expect(snap.sessions.filter(s => s.rank >= 11 && s.rank <= 20).map(s => s.phase)).toEqual(["decide", "asked", "done"]);
     // Ordering by rank ascending: error (0) first, idle (40) last
     expect(snap.sessions[0].phase).toBe("error");
     expect(snap.sessions.at(-1)?.phase).toBe("idle");
@@ -1075,6 +1258,9 @@ describe("review fixes (#4, #5, #7, #14)", () => {
     await f.app.cliHub.send("supervisor", kSup, "继续");
     await f.app.cliHub.send(`bot:${b1}`, kBotPlain, "看一下状态");
     clock += 100;
+    d1.send({ type: "cli.items", ref: "claude:s-sup", items: [
+      { kind: "assistant", id: "auto-question", ts: clock - 1, text: "要不要继续？" },
+    ] });
     d1.turn("s-sup", 1, "end", clock);
     d1.turn("s-bot-plain", 1, "error", clock, "api error");
     await until(() => f.app.cliHub.lastTurn(kBotPlain)?.turn === 1, "bot plain ended");

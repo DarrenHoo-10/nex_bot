@@ -23,8 +23,9 @@ import type {
   CliBoardTask,
   CliBoardTaskStatus,
 } from "../../../shared/cli-board";
+import { dispatchCheckLine } from "../../../shared/cli-dispatch";
 import { ConfirmDialog } from "../ui/Dialog";
-import { cancelDispatch, cliErrorText, fetchBoard } from "./api";
+import { acceptDispatch, cancelDispatch, cliErrorText, fetchBoard } from "./api";
 import {
   BOARD_DISPATCH_STATUS_LABEL,
   BOARD_RUN_STATUS_LABEL,
@@ -75,6 +76,9 @@ export interface TaskBoardProps {
   onPin?(key: CliSessionKey): void;
   onBack?(): void;
   settings?: ReactNode;
+  paused?: boolean;
+  pauseBusy?: boolean;
+  onTogglePause?(paused: boolean): void | Promise<void>;
 }
 
 type BoardTab = "active" | "ended";
@@ -161,6 +165,7 @@ function DispatchRow({
   onPeek,
   onPin,
   onCancel,
+  onAccept,
 }: {
   dispatch: CliBoardDispatch;
   sessionName: string;
@@ -172,7 +177,9 @@ function DispatchRow({
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
   onPin?(key: CliSessionKey): void;
   onCancel?(dispatch: CliBoardDispatch): void;
+  onAccept(id: string): Promise<void>;
 }) {
+  const [accepting, setAccepting] = useState(false);
   const statusLabel = BOARD_DISPATCH_STATUS_LABEL[dispatch.status];
   const hasCriteria = dispatch.doneWhen.length > 0;
   const accepted = dispatch.status === "accepted";
@@ -212,6 +219,9 @@ function DispatchRow({
                 </>
               ) : null}
             </span>
+            {dispatch.checks.map((check, index) => (
+              <span className="tb-task-sub tb-task-wait" key={index}>{dispatchCheckLine(check)}</span>
+            ))}
             {dispatch.status === "needs_user" && dispatch.question ? (
               <span className="tb-dispatch-question" title={dispatch.question}>{dispatch.question}</span>
             ) : null}
@@ -219,7 +229,7 @@ function DispatchRow({
         </button>
         <div className="tb-row-actions">
           <SessionActionButtons sessionKey={dispatch.sessionKey} onPeek={onPeek} onPin={onPin} />
-          {onCancel && isDispatchOpen(dispatch.status) ? (
+          {onCancel && isDispatchOpen(dispatch.status) && dispatch.status !== "needs_user" ? (
             <button
               type="button"
               className="tb-action-btn"
@@ -244,6 +254,18 @@ function DispatchRow({
           ) : null}
         </div>
       </div>
+      {dispatch.status === "needs_user" && onCancel ? (
+        <div className="tb-decisions">
+          <div className="tb-seg">
+            <button type="button" disabled={accepting} onClick={async () => {
+              setAccepting(true);
+              try { await onAccept(dispatch.id); }
+              finally { setAccepting(false); }
+            }}>算完成</button>
+            <button type="button" disabled={accepting} onClick={() => onCancel(dispatch)}>取消这一单</button>
+          </div>
+        </div>
+      ) : null}
       {expanded && hasCriteria ? (
         <ul className="tb-criteria" aria-label="完成标准">
           {dispatch.doneWhen.map((criterion, index) => (
@@ -390,6 +412,9 @@ export function TaskBoard({
   onPin,
   onBack,
   settings,
+  paused = false,
+  pauseBusy = false,
+  onTogglePause,
 }: TaskBoardProps) {
   const [board, setBoard] = useState<CliBoard | null>(null);
   const [error, setError] = useState("");
@@ -560,6 +585,17 @@ export function TaskBoard({
             </button>
           </div>
           {settings ? <div className="tb-settings">{settings}</div> : null}
+          {onTogglePause ? (
+            <button
+              type="button"
+              className="tb-pause-btn"
+              data-paused={paused ? "1" : undefined}
+              disabled={pauseBusy}
+              onClick={() => void onTogglePause(!paused)}
+            >
+              {paused ? "恢复" : "全部暂停"}
+            </button>
+          ) : null}
         </div>
       </header>
 
@@ -608,6 +644,14 @@ export function TaskBoard({
                         onPeek={onPeek}
                         onPin={onPin}
                         onCancel={isDispatchOpen(dispatch.status) ? setCancelling : undefined}
+                        onAccept={async (id) => {
+                          try {
+                            await acceptDispatch(id);
+                            await load();
+                          } catch (cause) {
+                            setError(cliErrorText(cause, "验收派活失败"));
+                          }
+                        }}
                       />
                     );
                   })}

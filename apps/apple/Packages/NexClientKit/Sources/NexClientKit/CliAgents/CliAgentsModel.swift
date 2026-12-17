@@ -80,6 +80,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var seenGeneration = 0
     public private(set) var deletedKeys: Set<CliSessionKey> = []
     private var pendingRemovals: [CliSessionKey: UUID] = [:]
+    private var pendingHides: [CliSessionKey: Int] = [:]
     public var removalError: String?
     public private(set) var requests = CliRequestStore()
     @ObservationIgnored private var listBatch: (devices: [CliDevice], sessions: [CliSession])?
@@ -97,6 +98,9 @@ public final class CliAgentsModel {
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     public private(set) var supervision: CliSupervision?
+    /// Workspace-wide automation pause toggle (Bot dispatches, Team deliveries, automatic supervision).
+    public private(set) var automationPaused = false
+    public private(set) var automationPauseBusy = false
     /// New sessions being started, newest first.
     public private(set) var launches: [CliLaunch] = []
     /// The first message of a session started here, until its transcript holds it.
@@ -134,6 +138,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var workbenchGeneration = 0
     @ObservationIgnored private var teamGeneration = 0
+    @ObservationIgnored private var pauseGeneration = 0
     @ObservationIgnored private var boardGeneration = 0
     @ObservationIgnored private var boardRequest = 0
     @ObservationIgnored private var boardDebounceTask: Task<Void, Never>?
@@ -212,6 +217,38 @@ public final class CliAgentsModel {
         let counts = pendingCounts
         let starting = Set(launches.compactMap(\.target))
         return launches.map(CliLaunches.row) + sessions.filter { !starting.contains($0.key) && pendingRemovals[$0.key] == nil }.map { CliSessions.asked($0, pending: counts[$0.key] ?? 0) }
+    }
+
+    /// True when the current account scope is authorized so `sessions` belongs to the active account.
+    public var isScopeAuthorized: Bool { authorized }
+
+    /// Session keys temporarily hidden while a workbench archive or delete request is in flight.
+    public var pendingRemovalKeys: Set<CliSessionKey> { Set(pendingRemovals.keys) }
+
+    /// Non-archived, non-deleted, non-side session keys currently visible for display (excludes in-flight removals and hides).
+    public var visiblePinnableSessionKeys: Set<CliSessionKey> {
+        Set(
+            displaySessions
+                .filter { !isDeleted($0) && !isArchived($0) && !isSideSession($0) && !CliLaunches.isLaunchKey($0.key) }
+                .map(\.key)
+        )
+    }
+
+    /// Authoritative session keys eligible to stay pinned in persistence (keeps sessions with in-flight removals or optimistic hides).
+    public var authoritativePinnableSessionKeys: Set<CliSessionKey> {
+        Set(
+            sessions
+                .filter { session in
+                    guard !isDeleted(session), !isSideSession(session), !CliLaunches.isLaunchKey(session.key) else {
+                        return false
+                    }
+                    if isArchived(session) && pendingHides[session.key] == nil {
+                        return false
+                    }
+                    return true
+                }
+                .map(\.key)
+        )
     }
 
     /// The launch the selection points at, while it is being started.
@@ -394,7 +431,7 @@ public final class CliAgentsModel {
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); telemetries.removeAll()
         previousRequestIds = nil; previousStates = nil
-        deletedKeys.removeAll(); pendingRemovals.removeAll(); removalError = nil
+        deletedKeys.removeAll(); pendingRemovals.removeAll(); pendingHides.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
         attention = nil
         clearBoard()
@@ -404,6 +441,7 @@ public final class CliAgentsModel {
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
         catalogs.removeAll(); supervision = nil
+        automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
     }
 
     /// The token changed or the app came back: connect again now.
@@ -430,10 +468,13 @@ public final class CliAgentsModel {
     public func refresh() async {
         guard authorized else { return }
         snapshotRequest += 1
-        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration
+        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration
         do {
             let snapshot = try await clientProvider().cliSnapshot()
             guard authorized, request == snapshotRequest else { return }
+            if pauseMine == pauseGeneration, let paused = snapshot.paused {
+                automationPaused = paused
+            }
             let deleted = Set(snapshot.deletedKeys)
             for key in deleted.subtracting(deletedKeys) { discardTranscript(key) }
             deletedKeys = deleted
@@ -620,6 +661,11 @@ public final class CliAgentsModel {
     /// Removes an explicit Bot link from `key` (`POST /api/bots/sessions/unlink`).
     public func unlinkOwner(key: CliSessionKey) async throws {
         try await clientProvider().unlinkBotSession(key: key)
+    }
+
+    public func acceptDispatch(id: String) async throws {
+        try await clientProvider().acceptBotDispatch(id: id)
+        if boardVisible { await refreshBoard() }
     }
 
     /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes the board if visible.
@@ -1626,6 +1672,17 @@ public final class CliAgentsModel {
         }
         let targetKeys = unique.filter { before[$0] != nil }
         guard !targetKeys.isEmpty else { return }
+        let optimisticHiddenKeys = hidden ? targetKeys.filter { before[$0] == false } : []
+        for key in optimisticHiddenKeys { pendingHides[key, default: 0] += 1 }
+        defer {
+            for key in optimisticHiddenKeys {
+                if let count = pendingHides[key], count > 1 {
+                    pendingHides[key] = count - 1
+                } else {
+                    pendingHides[key] = nil
+                }
+            }
+        }
         sessions = updated
         let client = clientProvider()
         do {
@@ -1727,6 +1784,15 @@ public final class CliAgentsModel {
     public func setSupervision(transientRetry: Bool? = nil, usageLimit: Bool? = nil, wakeup: Bool? = nil,
                                triage: Bool? = nil, decide: Bool? = nil, wake: Bool? = nil) async throws {
         supervision = try await clientProvider().cliSaveSupervision(transientRetry: transientRetry, usageLimit: usageLimit, wakeup: wakeup, triage: triage, decide: decide, wake: wake)
+    }
+
+    public func setAutomationPaused(_ paused: Bool) async throws {
+        guard !automationPauseBusy else { return }
+        automationPauseBusy = true
+        defer { automationPauseBusy = false }
+        let next = try await clientProvider().cliSetPaused(paused)
+        pauseGeneration += 1
+        automationPaused = next
     }
 
     // MARK: Notifications
@@ -1957,7 +2023,12 @@ public final class CliAgentsModel {
             if Self.boardDispatchSignature(of: next) != prevSig {
                 scheduleBoardRefresh()
             }
-        case .summary, .pong, .termOpened, .termSize, .termClosed, .error:
+        case .summary(_, _, let paused):
+            if let paused {
+                pauseGeneration += 1
+                if automationPaused != paused { automationPaused = paused }
+            }
+        case .pong, .termOpened, .termSize, .termClosed, .error:
             break
         }
     }

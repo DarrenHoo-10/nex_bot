@@ -43,6 +43,7 @@ struct AgentAttentionBadgeView: View {
         switch tone {
         case .danger: (Theme.danger, Theme.danger.opacity(0.14))
         case .warn: (Theme.approval, Theme.approval.opacity(0.14))
+        case .done: (Theme.attentionDone, Theme.attentionDone.opacity(0.14))
         case .bot: (Theme.nexAgentInk, Theme.nexAgentInset)
         case .muted: (Theme.nexAgentMuted, Theme.nexAgentInset)
         }

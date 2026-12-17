@@ -336,7 +336,30 @@ describe("readBoard", () => {
     expect(board.dispatches[10]?.id).toBe(`done-${BOARD_MAX_DISPATCHES + 14}`);
   });
 
-  it("links dispatch teamRunId to the newest run led by the session whose lifetime overlaps the dispatch", () => {
+  it("returns the latest checks and all explicit runs, excluding a prior overlapping run", () => {
+    const store = createStore();
+    const botId = store.createBot("检查助手");
+    const sessionKey = "dev-1:claude:explicit";
+    const checks = [
+      { item: "git:clean", ok: true, detail: "" },
+      { item: "git:pushed", ok: false, detail: "当前分支没有上游分支" },
+      { item: "file:report", ok: null, detail: "设备离线，未检查" },
+    ];
+    const run = (id: string, at: number) => insertRun(store, {
+      id, leadKey: sessionKey, title: id, status: "finished", createdAt: at, updatedAt: at, finishedAt: at,
+    });
+    run("unrelated", NOW);
+    insertDispatch(store, {
+      id: "d-explicit", botId, sessionKey, title: "交付", status: "running", createdAt: NOW - 10, updatedAt: NOW,
+    });
+    store.run("UPDATE bot_cli_dispatches SET checks_json=?,team_runs_json='[]' WHERE id='d-explicit'", JSON.stringify(checks));
+    expect(readBoard(store, NOW).dispatches[0]?.teamRunId).toBeUndefined();
+    run("first", NOW - 100);
+    run("second", NOW - 200);
+    expect(readBoard(store, NOW).dispatches[0]).toMatchObject({ checks, teamRunIds: ["first", "second"], teamRunId: "second" });
+  });
+
+  it("uses the original lifetime overlap only for legacy rows without explicit links", () => {
     const store = createStore();
     const botId = store.createBot("协调助手");
     const leadA = "dev-1:claude:lead-a";
@@ -454,6 +477,8 @@ describe("readBoard", () => {
       updatedAt: NOW - 1_000,
     });
 
+    // Simulate the rows that existed before migration 101 installed the insertion trigger.
+    store.run("UPDATE bot_cli_dispatches SET team_runs_json=NULL");
     const board = readBoard(store, NOW);
     const byId = new Map(board.dispatches.map((d) => [d.id, d]));
     expect(byId.get("d-d")?.teamRunId).toBe("run-d-live");
@@ -936,6 +961,7 @@ describe("GET /api/cli-agents/board route", () => {
     expect(board.dispatches[0]).toMatchObject({
       id: "d-http",
       botName: "HTTP 助手",
+      checks: [],
       status: "needs_user",
       question: "继续部署吗？",
     });
@@ -970,6 +996,12 @@ describe("GET /api/cli-agents/board route", () => {
         headers: { Authorization: `Bearer ${memberToken}` },
       });
       expect(memberRes.status).toBe(403);
+      const accept = await fetch(`${app.origin}/api/bots/dispatches/accept`, {
+        method: "POST", headers: { Authorization: `Bearer ${memberToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ id: "d-http" }),
+      });
+      expect(accept.status).toBe(403);
+      expect(app.store.get("SELECT status FROM bot_cli_dispatches WHERE id='d-http'")?.status).toBe("needs_user");
     } finally {
       spy.mockRestore();
     }

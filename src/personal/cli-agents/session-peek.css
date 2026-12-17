@@ -143,6 +143,7 @@
   color: #a0640f;
   background: color-mix(in srgb, #d99a2b 20%, transparent);
 }
+.cli-app .cli-chip[data-tone="done"],
 .na-peek-chip[data-tone="done"] {
   color: #2159bd;
   background: color-mix(in srgb, #2f6fdb 14%, transparent);
@@ -166,6 +167,7 @@
   color: #f2be63;
   background: color-mix(in srgb, #d68a12 22%, transparent);
 }
+.cli-app[data-dark="1"] .cli-chip[data-tone="done"],
 .na-peek[data-dark="1"] .na-peek-chip[data-tone="done"] {
   color: #7da8ff;
   background: color-mix(in srgb, #6b9cff 20%, transparent);

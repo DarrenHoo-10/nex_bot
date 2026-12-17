@@ -439,7 +439,7 @@ struct BotWorkLinksSection: View {
 
             if canUnlink {
                 Button {
-                    if !session.gone && session.dispatch?.status.isOpen == true {
+                    if session.dispatch?.status.isOpen == true {
                         confirmingUnlink = session
                     } else {
                         performWrite(area: .sessions) {

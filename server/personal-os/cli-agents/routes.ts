@@ -162,6 +162,7 @@ export class CliAgentRoutes {
           case "/api/cli-agents/requests": return this.requests(request);
           case "/api/cli-agents/queue": return this.queue(request);
           case "/api/cli-agents/supervision": return this.supervision();
+          case "/api/cli-agents/pause": return { status: 200, body: { paused: this.hub.automationPaused() } };
           case "/api/cli-agents/board": return { status: 200, body: readBoard(this.store) };
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
@@ -188,6 +189,7 @@ export class CliAgentRoutes {
             status: 200,
             body: {
               ...this.hub.list(),
+              paused: this.hub.automationPaused(),
               requests: this.hub.requests(),
               ...(this.extras.workbench ? { workbench: this.extras.workbench.list(), deletedKeys: this.extras.workbench.deletedKeys(), queues: this.extras.workbench.queues() } : {}),
               ...(this.extras.teams ? { teams: this.extras.teams.listRuns() } : {}),
@@ -199,7 +201,8 @@ export class CliAgentRoutes {
       if (put) {
         if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
         if (pathname === "/api/cli-agents/team-settings") return this.putTeamSettings(data);
-        return this.putSupervision(data);
+        if (pathname === "/api/cli-agents/pause") return this.putPause(request, data);
+        return this.putSupervision(request, data);
       }
       if (teamPost) return await this.handleTeamPost(request, teamPost);
       switch (pathname) {
@@ -533,8 +536,14 @@ export class CliAgentRoutes {
     return supervisor ? { status: 200, body: supervisor.overview() } : cliErrorResult("not_found");
   }
 
+  private putPause(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
+    if (typeof data.paused !== "boolean") return cliErrorResult("invalid");
+    const paused = this.hub.setAutomationPaused(request.sessionId, data.paused);
+    return { status: 200, body: { paused } };
+  }
+
   /** `{cwd?, settings}`: switches for one workspace folder, or for all without `cwd`. `settings: null` removes a folder's override. */
-  private putSupervision(data: Record<string, unknown>): CliRouteResult {
+  private putSupervision(request: CliRouteRequest, data: Record<string, unknown>): CliRouteResult {
     const supervisor = this.extras.supervisor;
     if (!supervisor) return cliErrorResult("not_found");
     const { cwd } = data;
@@ -546,7 +555,7 @@ export class CliAgentRoutes {
       if (!settings) return cliErrorResult("invalid");
     }
     if (settings === null && cwd === undefined) return cliErrorResult("invalid");
-    supervisor.put(cwd as string | undefined, settings);
+    supervisor.put(cwd as string | undefined, settings, request.sessionId);
     return { status: 200, body: supervisor.overview() };
   }
 
@@ -1173,6 +1182,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/requests",
   "/api/cli-agents/queue",
   "/api/cli-agents/supervision",
+  "/api/cli-agents/pause",
   "/api/cli-agents/board",
   "/api/cli-agents/teams",
   "/api/cli-agents/team-settings",
@@ -1195,6 +1205,7 @@ const GET_ROUTES = new Set([
 const PUT_ROUTES = new Set([
   "/api/cli-agents/summary-settings",
   "/api/cli-agents/supervision",
+  "/api/cli-agents/pause",
   "/api/cli-agents/team-settings",
 ]);
 

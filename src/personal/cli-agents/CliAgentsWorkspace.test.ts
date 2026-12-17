@@ -49,6 +49,7 @@ const fixture = vi.hoisted(() => ({
   uploadAttachment: vi.fn(),
   fetchStatsOverview: vi.fn(),
   fetchStatsQuotas: vi.fn(),
+  setAutomationPause: vi.fn(),
 }));
 
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...fixture }));
@@ -143,6 +144,8 @@ beforeEach(() => {
   fixture.sendMessage.mockResolvedValue({});
   fixture.stopSession.mockResolvedValue({ outcome: "ok" });
   fixture.hideSession.mockResolvedValue({});
+  fixture.setAutomationPause.mockReset();
+  fixture.setAutomationPause.mockImplementation(async (paused: boolean) => ({ paused }));
   socket = new FakeSocket();
   stream = new CliStream({ url: "ws://test", createSocket: () => socket });
   container = document.createElement("div");
@@ -185,12 +188,12 @@ describe("Agent attention snapshots", () => {
   };
   const recent = Date.now();
   const row = (title: string, order = 0) => session({ title, nativeId: "attention-" + order, lastActivityAt: recent - order });
-  const ranks = { error: 0, needs_you: 10, decide: 11, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
+  const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
   function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
-    return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] < 20, ...extra };
+    return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
   }
   const push = (...sessions: CliAttentionView[]) => act(async () => socket.push({
-    type: "attention", sessions, needsYou: sessions.filter(s => s.counted).length, unread: sessions.filter(s => s.phase === "done").length,
+    type: "attention", sessions, needsYou: sessions.filter(s => s.counted).length, unread: sessions.filter(s => s.phase === "done" || s.phase === "asked").length,
   }));
   const pinned = () => [...container.querySelectorAll(".na-active .cli-row-title")].map(entry => entry.textContent);
   const head = () => container.querySelector<HTMLButtonElement>(".na-section-head")!;
@@ -247,6 +250,8 @@ describe("Agent attention snapshots", () => {
     await push(view(rows[3], "done"), view(rows[4], "working"));
     expect(head().querySelector('[aria-label="有新结果"]')).toBeTruthy();
     expect(head().querySelector("small")?.textContent).toBe("2");
+    await push(view(rows[3], "asked"));
+    expect(head().querySelector('[aria-label="有新结果"]')).toBeTruthy();
     await click(button("全部已读"));
     expect(bodies("cli-agents/seen")).toEqual([{ all: true }]);
     await push();
@@ -299,6 +304,9 @@ describe("Agent attention snapshots", () => {
     await push(view(s, "needs_you", { since: 200 }));
     await push(view(s, "error", { since: 300 }));
     expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    await push(view(s, "asked", { since: 400 }));
+    await push(view(s, "asked", { since: 400 }));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }, { key: s.key }]);
   });
 
   it("retries a failed seen on the next focus without an error banner", async () => {
@@ -357,6 +365,111 @@ describe("Agent attention snapshots", () => {
       vis.mockRestore();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("resumes draft presence immediately on returning from hidden without waiting for the 10s throttle", async () => {
+    const s = row("前后台草稿", 22);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push();
+    vi.useFakeTimers();
+    try {
+      const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+      await typeText(box, "切后台前输入");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: s.key, active: true },
+        { key: s.key, active: false },
+      ]);
+
+      // Returning visible 1s later (3s since initial report) reports active:true right away.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      vis.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: s.key, active: true },
+        { key: s.key, active: false },
+        { key: s.key, active: true },
+      ]);
+      await typeText(box, "");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes draft presence immediately when typing within 1s after a 30s idle expiry", async () => {
+    const s = row("过期续打草稿", 23);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push();
+    vi.useFakeTimers();
+    try {
+      const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+      await typeText(box, "第一句");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+
+      // Edit at t=25s so renewal at t=50s sets next throttle at t=60s while active window ends at t=55s.
+      await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+      await typeText(box, "第一句，补充");
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      const afterExpiry = bodies("cli-agents/draft");
+      expect(afterExpiry.at(-1)).toEqual({ key: s.key, active: false });
+
+      // Retyping 1s later (t=56s, still before the old t=60s throttle) sends active:true immediately.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      await typeText(box, "第一句，补充，继续");
+      const resumed = bodies("cli-agents/draft");
+      expect(resumed).toHaveLength(afterExpiry.length + 1);
+      expect(resumed.at(-1)).toEqual({ key: s.key, active: true });
+      await typeText(box, "");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports draft presence when typing in the right-hand pinned session pane on wide screens", async () => {
+    const main = row("主窗格会话", 24);
+    const side = row("右侧固定会话", 25);
+    const previousWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent: () => false,
+    }));
+    try {
+      await mount({ devices: [device()], sessions: [main, side] }, main.key, { bots });
+      await act(async () => socket.open());
+      await push();
+
+      const sideRow = container.querySelector('.cli-device .cli-row-main[title="右侧固定会话"]')?.closest(".cli-row") ?? null;
+      expect(sideRow).toBeTruthy();
+      await click(sideRow!.querySelector(".na-more"));
+      const menu = document.querySelector('.na-menu[aria-label="会话操作"]')!;
+      await click(button("在右侧打开", menu));
+
+      const sideBox = container.querySelector<HTMLTextAreaElement>(".na-side .cli-composer textarea");
+      expect(sideBox).toBeTruthy();
+      await typeText(sideBox!, "在右侧固定窗格输入");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: side.key, active: true }]);
+
+      await typeText(sideBox!, "");
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: side.key, active: true },
+        { key: side.key, active: false },
+      ]);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: previousWidth, configurable: true });
     }
   });
 
@@ -3089,5 +3202,27 @@ describe("side chats from Core", () => {
 
     await mount({ devices: [device()], sessions: [session()] }, undefined, { canViewTimeline: true });
     expect(container.querySelector(".na-timeline-entry")?.textContent).toContain("时间线");
+  });
+
+  it("shows the top pause banner when automation is paused via summary push and resumes on click", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    expect(container.querySelector(".cli-pause-banner")).toBeNull();
+
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "summary", waiting: 0, running: 0, paused: true });
+    });
+    await flush();
+
+    const banner = container.querySelector(".cli-pause-banner");
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain("已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。");
+    const resumeBtn = button("恢复", banner!);
+    expect(resumeBtn).not.toBeNull();
+
+    await click(resumeBtn);
+    await flush();
+    expect(fixture.setAutomationPause).toHaveBeenCalledWith(false);
+    expect(container.querySelector(".cli-pause-banner")).toBeNull();
   });
 });

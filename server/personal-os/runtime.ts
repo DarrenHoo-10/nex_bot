@@ -72,6 +72,10 @@ interface Maintenance { child: ChildProcess; runId: string; conversationId: stri
 /** Per-assistant capacity. Background work leaves one slot for owner chat. */
 const BOT_WORKER_SLOTS = 4;
 const BACKGROUND_SLOTS = BOT_WORKER_SLOTS - 1;
+export type TaskCancelKind = "user" | "auth_lost" | "expired" | "system";
+export const TASK_CANCEL_USER_SUMMARY = "用户取消";
+export const TASK_CANCEL_AUTH_LOST_SUMMARY = "登录失效或无法验证，任务已停止";
+
 const terminal = ["succeeded", "failed", "cancelled", "rejected"];
 // CLI sessions also use target_kind='device', but have a separate delivery protocol.
 const deviceCallSql = "target_kind='device' AND tool_name LIKE 'device.%'";
@@ -450,7 +454,7 @@ export class TaskRuntime {
     if (occurrence?.expires_at != null && Number(occurrence.expires_at) < now() && !this.store.get("SELECT id FROM task_runs WHERE task_id=?", taskId)) {
       this.store.transaction(() => {
         this.store.run("UPDATE routine_occurrences SET status='skipped',reason='已超过允许迟到时间',finished_at=? WHERE id=?", now(), occurrence.id);
-        this.cancel(taskId, "已超过允许迟到时间，本次定时任务未执行");
+        this.cancel(taskId, "已超过允许迟到时间，本次定时任务未执行", "expired");
       });
       return;
     }
@@ -2066,7 +2070,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     this.store.run("UPDATE model_invocations SET status='failed',finished_at=? WHERE run_id=? AND status='in_flight'", now(), worker.runId);
     worker.streaming = ""; worker.streamMasker?.discard(); worker.finished = true; worker.child.kill(); this.changed();
   }
-  cancel(taskId: string, reason = "用户取消") {
+  cancel(taskId: string, reason = TASK_CANCEL_USER_SUMMARY, kind: TaskCancelKind = "user") {
     const task = this.store.get("SELECT * FROM tasks WHERE id=? AND ended_at IS NULL", taskId);
     if (!task) return;
     if (task.status === "cancelling") return;
@@ -2077,6 +2081,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       // Crash recovery must never restart a descendant of a manually stopped task.
       for (const target of tasks) {
         this.store.run("UPDATE tasks SET status='cancelling',result_summary=?,run_generation=run_generation+1 WHERE id=? AND ended_at IS NULL", reason, target);
+        this.store.audit("task.cancel", "task", target, { kind });
         this.store.run("UPDATE approvals SET status='cancelled' WHERE tool_call_id IN (SELECT id FROM tool_calls WHERE task_id=?) AND status IN ('pending','approved')", target);
         this.store.run("UPDATE tool_calls SET status=CASE WHEN status='executing' AND tool_name IN ('device.exec','device.computer','device.phone','connector.call') THEN 'unknown' ELSE 'cancelled' END WHERE task_id=? AND status IN ('ready','awaiting_approval','executing')", target);
         this.store.run("UPDATE runtime_input_deliveries SET status='discarded' WHERE input_id IN (SELECT id FROM conversation_inputs WHERE task_id=?) AND status IN ('pending','applied')", target);
@@ -2099,7 +2104,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
   private async requireIdentity(worker: Running) {
     const task = this.assert(worker);
     if (this.localTaskAllowed?.(task) === false || (this.authorizeTask && !await this.authorizeTask(task).catch(() => false))) {
-      this.cancel(worker.taskId, "登录失效或无法验证，任务已停止"); throw new Error("登录已失效，请重新登录后发送新消息");
+      this.cancel(worker.taskId, TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost"); throw new Error("登录已失效，请重新登录后发送新消息");
     }
     this.assert(worker);
   }

@@ -30,6 +30,7 @@ export function AttentionStatus({ view, asked }: { view: CliAttentionView; asked
     case "error": return chip("failed", "出错");
     case "needs_you": return chip("waiting", asked > 1 ? `等你处理 ${asked}` : "等你处理");
     case "decide": return chip("waiting", "待你决定");
+    case "asked": return chip("done", "在问你");
     case "dispatched": {
       const count = view.dispatch?.reworkCount ?? 0;
       return chip("bot", count > 0 ? `返工 ${count}/2` : "派活中");

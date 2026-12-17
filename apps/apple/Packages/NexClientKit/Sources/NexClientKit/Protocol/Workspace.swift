@@ -49,13 +49,19 @@ public struct Bot: RowBacked {
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     /// Folders this Bot looks after (`projects`). Only the workspace owner gets them; nil from older Cores or other accounts.
     public var projects: [BotProject]? { row["projects"]?.arrayValue.map { $0.compactMap(\.objectValue).map(BotProject.init) } }
-    /// Earliest-created Bot's id (stable default-avatar anchor unaffected by main-Bot pinning), falling back to `bots.first?.id`.
+    /// Earliest-created Bot's id (stable default-avatar anchor unaffected by main-Bot pinning;
+    /// breaks equal timestamps by lexicographically smaller id), falling back to `bots.first?.id`.
     public static func firstCreatedID(in bots: [Bot]) -> String? {
         var bestID: String?
         var bestAt = Double.infinity
         for bot in bots {
             guard let at = bot.row.double("created_at"), at.isFinite else { continue }
-            if bestID == nil || at < bestAt {
+            if let currentBest = bestID {
+                if at < bestAt || (at == bestAt && bot.id < currentBest) {
+                    bestAt = at
+                    bestID = bot.id
+                }
+            } else {
                 bestAt = at
                 bestID = bot.id
             }
@@ -122,16 +128,20 @@ public struct CliAgentsSummary: Codable, Sendable, Hashable {
     public var running: Int
     /// Sessions that need the user (error, needs_you, decide). Nil from Cores without attention tracking.
     public var needsYou: Int?
-    public init(waiting: Int = 0, running: Int = 0, needsYou: Int? = nil) {
+    /// Workspace-wide automation pause toggle. Nil from older Cores.
+    public var paused: Bool?
+    public init(waiting: Int = 0, running: Int = 0, needsYou: Int? = nil, paused: Bool? = nil) {
         self.waiting = waiting
         self.running = running
         self.needsYou = needsYou
+        self.paused = paused
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         waiting = c.lenient(.init("waiting"))?.intValue ?? 0
         running = c.lenient(.init("running"))?.intValue ?? 0
         needsYou = c.lenient(.init("needsYou"))?.intValue
+        paused = c.lenient(.init("paused"))?.boolValue
     }
     /// The Agent tab badge: what needs the user, or the waiting count from older Cores.
     public var badge: Int { needsYou ?? waiting }

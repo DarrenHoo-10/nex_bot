@@ -54,22 +54,23 @@ function useDraftPresence(stream: CliStream | undefined, key: CliSessionKey, non
       }
     };
     const isVisible = () => typeof document === "undefined" || document.visibilityState === "visible";
-    const stopReporting = () => {
+    const stopReporting = (clearThrottle = false) => {
       clear();
       if (reported && stream.isOpen) {
         reported = false;
+        if (clearThrottle) next.delete(key);
         void reportDraft(key, false).catch(() => undefined);
       }
     };
     const renew = () => {
       clear();
       if (!stream.isOpen || !isVisible()) {
-        stopReporting();
+        stopReporting(true);
         return;
       }
       const remaining = editedAtRef.current + DRAFT_ACTIVE_EDIT_MS - Date.now();
       if (remaining <= 0) {
-        stopReporting();
+        stopReporting(true);
         return;
       }
       const delay = (next.get(key) ?? 0) - Date.now();
@@ -84,7 +85,7 @@ function useDraftPresence(stream: CliStream | undefined, key: CliSessionKey, non
     };
     const onVisibility = () => {
       if (isVisible()) renew();
-      else stopReporting();
+      else stopReporting(true);
     };
     kickRef.current = () => {
       if (timer === undefined) renew();
@@ -161,7 +162,7 @@ export interface ComposerStarter {
 export const ATTACH_MAX = 8 * 1024 * 1024;
 
 export interface ComposerProps {
-  /** Supplied only by the connected main session pane. */
+  /** Supplied by connected session panes (main and pinned). */
   draftStream?: CliStream;
   draft?: SideDraftOptions;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;

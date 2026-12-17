@@ -90,7 +90,7 @@ public enum CliTeamBriefing {
     private static let severityOrder: [String: Int] = [
         "p0": 0, "p1": 1, "p2": 2, "p3": 3, "high": 4, "medium": 5, "low": 6,
     ]
-    private static let teamHeaderPattern = #"^\s*\[NexAgent team\]\s+From\s+[^\n]+(?:\r?\n)*"#
+    private static let teamHeaderPattern = #"^\s*(?:\[NexAgent team\]\s+From\s+[^\n]+|\[来自协作 Team，不是用户本人\])(?:\r?\n)*"#
     private static let teamWorkerRulesPattern = #"^\s*协作规则\s*[:：]\s*(?:\r?\n-\s[^\n]*)+(?:\r?\n)*"#
     private static let teamPointerPattern = #"^\s*\[NexAgent\]\s+(?:The lead assigned you a task\.[\s\S]*|You have \d+ new team messages?\.[\s\S]*)$"#
     private static let teamFooterPattern = #"(?:\r?\n)+(?:如需跟进请运行|如果修改请运行|主控提示（|答复方式：|完成后请(?:再次)?运行|全部完成后运行)[^\n]*\s*$"#

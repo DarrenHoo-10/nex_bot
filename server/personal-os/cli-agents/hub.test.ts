@@ -1381,7 +1381,7 @@ describe("summary", () => {
     const send = (seq: number, upserts: unknown[], full = false) => hub.fromDevice("dev1", { type: "cli.sessions", full, upserts, removes: [], seq });
 
     send(1, [wire("a", { state: "running" }), wire("b")], true);
-    expect(hub.summary()).toEqual({ waiting: 0, running: 1 });
+    expect(hub.summary()).toEqual({ waiting: 0, running: 1, paused: false });
     expect(changes()).toBe(base + 1);
 
     // A busy session rewriting its title or activity time is not a count change.
@@ -1390,12 +1390,12 @@ describe("summary", () => {
     expect(changes()).toBe(base + 1);
 
     send(4, [wire("a", { state: "waiting", waitingFor: "approval" })]);
-    expect(hub.summary()).toEqual({ waiting: 1, running: 0 });
+    expect(hub.summary()).toEqual({ waiting: 1, running: 0, paused: false });
     expect(changes()).toBe(base + 2);
 
     // Hidden sessions drop out of the counts.
     expect(hub.hide("dev1:claude:a", true)).toBe(true);
-    expect(hub.summary()).toEqual({ waiting: 0, running: 0 });
+    expect(hub.summary()).toEqual({ waiting: 0, running: 0, paused: false });
     expect(changes()).toBe(base + 3);
 
     // idle -> idle-like state changes that keep the counts do not fire either.
@@ -1405,7 +1405,7 @@ describe("summary", () => {
     hub.hide("dev1:claude:a", false);
     expect(changes()).toBe(base + 4);
     hub.deviceOffline("dev1");
-    expect(hub.summary()).toEqual({ waiting: 0, running: 0 });
+    expect(hub.summary()).toEqual({ waiting: 0, running: 0, paused: false });
     expect(changes()).toBe(base + 5);
   });
 
@@ -1917,5 +1917,64 @@ describe("search, launch options and attachments", () => {
     expect((await f.call("cli-agents/hide", { keys: [], hidden: true })).status).toBe(400);
     expect((await f.call("cli-agents/hide", { keys: ["bad"], hidden: true })).status).toBe(400);
     expect((await f.call("cli-agents/hide", { keys: [keyOf(device, "missing")], hidden: true })).status).toBe(404);
+  });
+
+  it("persists workspace-wide automation pause, records audit, pushes summary updates, and rejects non-human actors for human-only ops", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "pause-dev", {
+      cap: { ...CAP, features: ["launchOptions", "permissions", "permissionModes"], forkEngines: ["claude"] },
+    });
+    const sessionKey = keyOf(device, "s1");
+    device.sessions([wire("s1")], { full: true });
+    await until(() => f.app.cliHub.session(sessionKey) !== null, "session loaded");
+    const putPause = async (paused: unknown) => {
+      const response = await fetch(f.app.origin + "/api/cli-agents/pause", {
+        method: "PUT",
+        headers: { Authorization: "Bearer " + OWNER, "Content-Type": "application/json" },
+        body: JSON.stringify({ paused }),
+      });
+      return { status: response.status, data: await response.json() as Record<string, any> };
+    };
+
+    const summaries: Array<{ waiting: number; running: number; paused: boolean }> = [];
+    const offSummary = f.app.cliHub.onSummary((summary) => summaries.push(summary));
+    cleanups.push(offSummary);
+
+    expect(await f.call("cli-agents/pause")).toEqual({ status: 200, data: { paused: false } });
+    expect((await f.call("cli-agents")).data.paused).toBe(false);
+    expect((await f.call("state")).data.cliAgents.paused).toBe(false);
+    expect((await putPause("yes")).status).toBe(400);
+
+    expect(await putPause(true)).toEqual({ status: 200, data: { paused: true } });
+    expect(await f.call("cli-agents/pause")).toEqual({ status: 200, data: { paused: true } });
+    expect((await f.call("cli-agents")).data.paused).toBe(true);
+    expect((await f.call("state")).data.cliAgents.paused).toBe(true);
+    expect(summaries.at(-1)?.paused).toBe(true);
+    // Pause storage in cli_agent_supervision must never leak into supervision.overview().workspaces.
+    expect((await f.call("cli-agents/supervision")).data.workspaces).toEqual([]);
+
+    // Rehydrating a fresh hub from the same store preserves the paused switch without any migration.
+    const restarted = new CliAgentHub(f.app.store, f.app.cliHub.link, () => undefined);
+    cleanups.push(() => restarted.close());
+    expect(restarted.automationPaused()).toBe(true);
+    expect(restarted.summary().paused).toBe(true);
+
+    // Human send works unaffected while paused and receives no provenance header.
+    const humanSend = await f.call("cli-agents/send", { key: sessionKey, text: "人类直发消息" });
+    expect(humanSend.status).toBe(200);
+    expect(device.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "人类直发消息" });
+
+    // Resuming emits cli.resume audit and summary push.
+    expect(await putPause(false)).toEqual({ status: 200, data: { paused: false } });
+    expect(summaries.at(-1)?.paused).toBe(false);
+    const audits = f.app.store.all("SELECT action FROM audit_records WHERE action IN ('cli.pause','cli.resume') ORDER BY rowid");
+    expect(audits.map((row) => row.action)).toEqual(["cli.pause", "cli.resume"]);
+
+    // Non-human actors cannot toggle pause or elevate existing sessions to full permissions.
+    for (const actor of ["bot:b1", "team:r1:lead", "supervisor", "system", "bot-links", ""]) {
+      expect(() => f.app.cliHub.setAutomationPaused(actor, true)).toThrow("只有用户本人可以切换全部暂停");
+      await expect(f.app.cliHub.continueSession(actor, sessionKey, { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
+      await expect(f.app.cliHub.start(actor, device.id, "claude", "C:/proj", "claude:s1", { permissions: "full" })).rejects.toThrow("只有用户本人可以把会话权限改成完全访问");
+    }
   });
 });

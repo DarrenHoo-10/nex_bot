@@ -1021,4 +1021,55 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(parsedMixed.annotations, [CliSentAnnotation(quote: "第一行\n第二行", body: "改成简洁文案")])
         XCTAssertEqual(CliTranscript.summarizeUserMessage("请按注释修改\n\n引用「foo」\n注释：bar"), "请按注释修改 · 1 条注释")
     }
+
+    func testAutomationPauseRoutesAndProtocolDecoding() async throws {
+        final class PauseBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            var paused: Bool {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+        let core = StubCore()
+        let state = PauseBox()
+        core.handle { r in
+            switch (r.method, r.path) {
+            case ("GET", "/api/cli-agents"):
+                return .json(["devices": [], "sessions": [], "requests": [], "paused": state.paused])
+            case ("GET", "/api/cli-agents/pause"):
+                return .json(["paused": state.paused])
+            case ("PUT", "/api/cli-agents/pause"):
+                if let next = r.json["paused"] as? Bool { state.paused = next }
+                return .json(["paused": state.paused])
+            default:
+                return .json(["error": "unhandled"], status: 404)
+            }
+        }
+        let client = core.client(token: "tok")
+        let initialPaused = try await client.cliPauseState()
+        XCTAssertEqual(initialPaused, false)
+        let pausedAfterSet = try await client.cliSetPaused(true)
+        XCTAssertEqual(pausedAfterSet, true)
+        XCTAssertEqual(core.recorded("/api/cli-agents/pause").last?.method, "PUT")
+        XCTAssertEqual(core.recorded("/api/cli-agents/pause").last?.json["paused"] as? Bool, true)
+        let snapshot = try await client.cliSnapshot()
+        XCTAssertEqual(snapshot.paused, true)
+        let pausedAfterResume = try await client.cliSetPaused(false)
+        XCTAssertEqual(pausedAfterResume, false)
+
+        let summaryWithPause = try JSONSerialization.data(withJSONObject: ["type": "summary", "waiting": 1, "running": 2, "paused": true])
+        if case .summary(let waiting, let running, let paused)? = CliServerMessage.parse(summaryWithPause) {
+            XCTAssertEqual(waiting, 1)
+            XCTAssertEqual(running, 2)
+            XCTAssertEqual(paused, true)
+        } else {
+            XCTFail("expected summary with paused")
+        }
+
+        let stateSummary = try decode(CliAgentsSummary.self, ["waiting": 0, "running": 1, "needsYou": 0, "paused": true])
+        XCTAssertEqual(stateSummary.paused, true)
+
+        XCTAssertEqual(CliTeamBriefing.stripFraming("[来自协作 Team，不是用户本人]\n正文内容"), "正文内容")
+    }
 }

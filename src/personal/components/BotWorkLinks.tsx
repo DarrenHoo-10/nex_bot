@@ -222,8 +222,10 @@ function AgentWorkLinks({ botId, onChanged, onOpenSession }: BotWorkLinksProps) 
               : <div className="bot-link-body">{body}</div>}
             {session.origin !== "project" ? <button type="button" className="icon-button bot-link-remove" aria-label={`解除关联 ${title}`} title="解除关联" disabled={busy}
               onClick={() => {
-                const openDispatch = !session.gone && session.dispatch
-                  && (session.dispatch.status === "running" || session.dispatch.status === "reviewing" || session.dispatch.status === "needs_user");
+                const openDispatch = Boolean(
+                  session.dispatch
+                  && (session.dispatch.status === "running" || session.dispatch.status === "reviewing" || session.dispatch.status === "needs_user"),
+                );
                 if (openDispatch) setConfirmUnlink(session);
                 else void write("sessions", "bots/sessions/unlink", { key: session.key });
               }}><X size={14} aria-hidden="true"/></button> : null}

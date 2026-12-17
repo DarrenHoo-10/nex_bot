@@ -274,7 +274,7 @@ export function visibleTeamWorkers<T extends Pick<CliTeamWorkerView, "status"> &
 // ---------------------------------------------------------------------------
 // Concise report/review briefing extraction (shared by Core & Web UI)
 
-const TEAM_HEADER_LINE_RE = /^\s*\[NexAgent team\]\s+From\s+[^\n]+(?:\r?\n)*/;
+const TEAM_HEADER_LINE_RE = /^\s*(?:\[NexAgent team\]\s+From\s+[^\n]+|\[来自协作 Team，不是用户本人\])(?:\r?\n)*/;
 const TEAM_WORKER_RULES_RE = /^\s*协作规则\s*[:：]\s*(?:\r?\n-\s[^\n]*)+(?:\r?\n)*/;
 const TEAM_POINTER_LINE_RE = /^\s*\[NexAgent\]\s+(?:The lead assigned you a task\.[\s\S]*|You have \d+ new team messages?\.[\s\S]*)$/;
 const TEAM_FOOTER_LINE_RE = /(?:\r?\n)+(?:如需跟进请运行|如果修改请运行|主控提示（|答复方式：|完成后请(?:再次)?运行|全部完成后运行)[^\n]*\s*$/;

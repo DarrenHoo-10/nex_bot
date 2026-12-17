@@ -309,6 +309,17 @@ describe("list and transcript", () => {
     await browser.find("list.delta", (m) => m.devices?.[0]?.online === false);
     await browser.find("summary", (m) => m.waiting === 0 && m.running === 0);
 
+    // Toggling workspace-wide pause pushes updated paused state via summary.
+    const putPause = (paused: boolean) => fetch(f.origin + "/api/cli-agents/pause", {
+      method: "PUT",
+      headers: { Authorization: "Bearer " + OWNER, "Content-Type": "application/json" },
+      body: JSON.stringify({ paused }),
+    });
+    expect((await putPause(true)).status).toBe(200);
+    await browser.find("summary", (m) => m.paused === true);
+    expect((await putPause(false)).status).toBe(200);
+    await browser.find("summary", (m) => m.paused === false);
+
     browser.ws.close();
     await browser.closed;
     await until(() => f.app.cliStream.size === 0, "detached");

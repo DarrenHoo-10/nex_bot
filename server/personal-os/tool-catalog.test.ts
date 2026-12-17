@@ -113,8 +113,12 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
     branch: { type: "string" },
     baseBranch: { type: "string" },
   });
-  const cliSendSchema = searchTools(schemaStore, schemaBot, { query: "cli.send" }).items[0].parameters!;
-  expect(cliSendSchema.properties).toMatchObject({
+  const cliSend = searchTools(schemaStore, schemaBot, { query: "cli.send" }).items[0];
+  for (const item of ["git:clean", "git:pushed", "file:<相对会话目录的路径>"]) {
+    expect(cliSend.description).toContain(item);
+    expect(prompt).not.toContain(item);
+  }
+  expect(cliSend.parameters!.properties).toMatchObject({
     shareDir: { type: "boolean" },
   });
   expect(brokerParameters.properties).toMatchObject({

@@ -227,7 +227,10 @@ final class CliAgentStreamTests: XCTestCase {
         await eventually { await log.outputs.count == 1 }
         let messages = await log.messages
         XCTAssertEqual(messages.count, 1, "pong and unknown messages are swallowed")
-        if case .summary(let waiting, let running)? = messages.first { XCTAssertEqual([waiting, running], [2, 1]) } else { XCTFail("summary") }
+        if case .summary(let waiting, let running, let paused)? = messages.first {
+            XCTAssertEqual([waiting, running], [2, 1])
+            XCTAssertNil(paused)
+        } else { XCTFail("summary") }
         let outputs = await log.outputs
         XCTAssertEqual(outputs.first?.0, 3)
         XCTAssertEqual(outputs.first?.1, Data("hi".utf8))
@@ -983,5 +986,30 @@ final class CliAgentsModelTests: XCTestCase {
         XCTAssertTrue(CliAgentsModel(client: { client }, defaults: defaults).notificationsOn)
         model.select(nil)
         XCTAssertNil(CliAgentsModel(client: { client }, defaults: defaults).selectedKey)
+    }
+
+    func testAutomationPauseSyncsFromSummaryAndToggle() async throws {
+        let r = await rig { _ in
+            .json(["devices": [], "sessions": [], "requests": [], "paused": false])
+        }
+        r.core.handle { req in
+            switch (req.method, req.path) {
+            case ("GET", "/api/cli-agents"):
+                return .json(["devices": [], "sessions": [], "requests": [], "paused": false])
+            case ("PUT", "/api/cli-agents/pause"):
+                let paused = (req.json["paused"] as? Bool) ?? false
+                return .json(["paused": paused])
+            default:
+                return .json(["items": [], "more": false, "requests": []])
+            }
+        }
+        XCTAssertFalse(r.model.automationPaused)
+        r.socket.push(["type": "summary", "waiting": 0, "running": 0, "paused": true])
+        await eventually { r.model.automationPaused }
+        try await r.model.setAutomationPaused(false)
+        XCTAssertFalse(r.model.automationPaused)
+        XCTAssertEqual(r.core.recorded("/api/cli-agents/pause").last?.json["paused"] as? Bool, false)
+        r.model.stop()
+        XCTAssertFalse(r.model.automationPaused)
     }
 }

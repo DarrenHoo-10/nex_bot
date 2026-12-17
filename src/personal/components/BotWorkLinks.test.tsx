@@ -175,6 +175,35 @@ describe("BotWorkLinks", () => {
     expect(apiMock).toHaveBeenCalledWith("bots/sessions/unlink", { key: "mac:codex:lost" });
   });
 
+  it("confirms before unlinking a gone session that still carries an open dispatch", async () => {
+    current.sessions = [
+      session("mac:claude:grace", {
+        gone: true,
+        title: "离线派活",
+        online: false,
+        dispatch: { id: "d-grace", title: "宽限期派活", status: "running", reworkCount: 0 },
+      }),
+      session("mac:claude:finished", {
+        gone: true,
+        title: "已结束派活",
+        online: false,
+        dispatch: { id: "d-done", title: "已验收", status: "accepted", reworkCount: 0 },
+      }),
+    ];
+    await render();
+    await click(button("解除关联 离线派活"));
+    const dialog = container.querySelector("dialog");
+    expect(dialog?.textContent).toContain("当前派活会被取消，确认取消关联？");
+    expect(apiMock).not.toHaveBeenCalledWith("bots/sessions/unlink", expect.anything());
+    await click([...dialog!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "确认"));
+    expect(apiMock).toHaveBeenCalledWith("bots/sessions/unlink", { key: "mac:claude:grace" });
+
+    // A gone session whose dispatch already ended still unlinks directly without confirmation.
+    await click(button("解除关联 已结束派活"));
+    expect(container.querySelector("dialog")).toBeNull();
+    expect(apiMock).toHaveBeenCalledWith("bots/sessions/unlink", { key: "mac:claude:finished" });
+  });
+
   it("requires an absolute folder before adding a project", async () => {
     await render();
     await click(button("添加"));

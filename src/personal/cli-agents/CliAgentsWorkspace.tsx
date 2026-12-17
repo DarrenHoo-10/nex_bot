@@ -13,7 +13,7 @@ import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen } from "./api";
-import type { CliAttentionView } from "./attention";
+import { isUnreadResult, type CliAttentionView } from "./attention";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -161,7 +161,7 @@ function useSeen(view: CliAttentionView | undefined) {
   const seen = useRef(new Set<string>());
   const key = view?.key, since = view?.since, phase = view?.phase;
   useEffect(() => {
-    if (!key || since === undefined || (phase !== "done" && phase !== "error")) return;
+    if (!key || since === undefined || (!isUnreadResult(phase) && phase !== "error")) return;
     const result = JSON.stringify([key, since]);
     const read = () => {
       if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;
@@ -192,7 +192,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
   const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
-    pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
+    paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
   const attention = review ? undefined : snapshot;
   const [ownerConfirm, setOwnerConfirm] = useState<{ key: CliSessionKey; bot?: CliBotChoice } | null>(null);
   const [dispatchCancel, setDispatchCancel] = useState<{ key: CliSessionKey; title: string } | null>(null);
@@ -667,6 +667,10 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
           {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
             <div className="na-directory-brand"><BrandMark agent size={23}/><strong>NexAgent</strong></div>
           </header>}
+          {!review && paused && <div role="status" className="cli-banner cli-pause-banner">
+            <span>已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。</span>
+            <button type="button" className="text-button" disabled={pauseBusy} onClick={() => void togglePause(false)}>恢复</button>
+          </div>}
           <CliFileOpenContext.Provider value={openFile}>
           <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
           <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
@@ -695,7 +699,8 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                 />
               ) : !review && selection === "tasks" ? (
                 <TaskBoard stream={stream} sessions={sessions} titleOf={sessionDisplayTitle} onSelect={select}
-                  onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>} />
+                  onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>}
+                  paused={paused} pauseBusy={pauseBusy} onTogglePause={togglePause} />
               ) : canViewTimeline && selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : paneSession ? (() => {
@@ -833,6 +838,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       onOpenBot={isPinned ? onOpenBot : undefined}
                       onChangeOwner={isPinned ? changeOwner : undefined}
                       onCancelDispatch={isPinned ? confirmCancelDispatch : undefined}
+                      reportDraft={isPinned && !!attention && status === "open"}
                       title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
                       stream={stream}
                       compact

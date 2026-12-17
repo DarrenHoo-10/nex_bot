@@ -72,6 +72,10 @@ export function reportDraft(key: CliSessionKey, active: boolean) {
   return call<{ ok: true }>("/draft", { key, active });
 }
 
+export function acceptDispatch(id: string) {
+  return api<{ ok: true; accepted: boolean }>("bots/dispatches/accept", { id });
+}
+
 export function cancelDispatch(target: { id?: string; key?: CliSessionKey }) {
   return api<{ ok: true; cancelled: boolean; id?: string; key?: CliSessionKey }>("bots/dispatches/cancel", target);
 }
@@ -157,6 +161,7 @@ export interface CliSnapshot {
   requests: CliRequestView[];
   workbench: CliWorkbenchSession[];
   teams?: CliTeamRunView[];
+  paused?: boolean;
 }
 
 export async function fetchSnapshot(signal?: AbortSignal): Promise<CliSnapshot> {
@@ -165,7 +170,8 @@ export async function fetchSnapshot(signal?: AbortSignal): Promise<CliSnapshot> 
   const sessions = (Array.isArray(data.sessions) ? data.sessions : []).map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
   const requests = (Array.isArray(data.requests) ? data.requests : []).map(parseCliRequestView).filter((row): row is CliRequestView => row !== null);
   return { devices, sessions, requests, workbench: parseWorkbenchRows(data.workbench),
-    ...(Array.isArray(data.teams) ? { teams: parseTeamRuns(data.teams) } : {}) };
+    ...(Array.isArray(data.teams) ? { teams: parseTeamRuns(data.teams) } : {}),
+    ...(typeof data.paused === "boolean" ? { paused: data.paused } : {}) };
 }
 
 function hasTranslationTag(row: Record<string, unknown>) {
@@ -769,6 +775,16 @@ export async function fetchSupervision(): Promise<SupervisionView> {
 /** Changes some switches for every folder; the answer is the new state. */
 export async function saveSupervision(settings: Partial<SupervisionSettings>): Promise<SupervisionView> {
   return parseSupervision(await call<unknown>("/supervision", { settings }, "PUT"));
+}
+
+export async function fetchAutomationPause(signal?: AbortSignal): Promise<{ paused: boolean }> {
+  const data = await call<{ paused?: unknown }>("/pause", undefined, "GET", signal);
+  return { paused: data.paused === true };
+}
+
+export async function setAutomationPause(paused: boolean): Promise<{ paused: boolean }> {
+  const data = await call<{ paused?: unknown }>("/pause", { paused }, "PUT");
+  return { paused: data.paused === true };
 }
 
 // ---------------------------------------------------------------------------

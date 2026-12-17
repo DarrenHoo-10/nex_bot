@@ -259,6 +259,7 @@ struct BotProjectAddBody: Encodable { let botId: String; let deviceId: String; l
 struct BotProjectRemoveBody: Encodable { let id: String }
 struct BotSessionLinkBody: Encodable { let botId: String; let key: String }
 struct BotSessionUnlinkBody: Encodable { let key: String }
+struct BotDispatchAcceptBody: Encodable { let id: String }
 struct BotDispatchCancelBody: Encodable { let id: String?; let key: String? }
 struct BotCreateMainBody: Encodable { let name: String; let instructions: String?; let appearance: AppearanceChoice?; let main: Bool }
 
@@ -291,6 +292,10 @@ extension CoreClient {
     /// `POST /api/bots/sessions/unlink`: removes an explicit link; a project folder may still give the session an owner.
     public func unlinkBotSession(key: CliSessionKey) async throws {
         try await post("/api/bots/sessions/unlink", body: BotSessionUnlinkBody(key: key))
+    }
+    /// Accepts the dispatch awaiting the owner's decision by its original id.
+    public func acceptBotDispatch(id: String) async throws {
+        try await post("/api/bots/dispatches/accept", body: BotDispatchAcceptBody(id: id))
     }
     /// `POST /api/bots/dispatches/cancel`: cancels an open dispatch by dispatch id or session key.
     public func cancelBotDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {

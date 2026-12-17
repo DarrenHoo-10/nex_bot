@@ -6,6 +6,7 @@ import {
   type CliAttentionPhase,
   type CliAttentionView,
 } from "../../../shared/cli-agents.ts";
+import type { TurnDigest } from "../../../shared/cli-timeline.ts";
 import { now, type CoreStore, type Row } from "../store.ts";
 import type { BotLinks } from "./bot-links.ts";
 import type { CliAgentHub, CliTurnEvent, ListDelta } from "./hub.ts";
@@ -23,11 +24,15 @@ export const INPUT_GUARD_TIMEOUT_MESSAGE = "用户正在这个会话里输入，
 export const INPUT_GUARD_ABORTED_MESSAGE = "任务已停止，已取消发送";
 
 const SQL_IN_CHUNK = 500;
+// Stop hooks and the idle fallback can trail the last transcript item. Without
+// a previous turn boundary, don't borrow a reply from an old cached session.
+const FIRST_TURN_TAIL_MS = 30_000;
 
 const PHASE_RANK: Record<CliAttentionPhase, number> = {
   error: 0,
   needs_you: 10,
   decide: 11,
+  asked: 15,
   done: 20,
   working: 30,
   dispatched: 31,
@@ -36,6 +41,29 @@ const PHASE_RANK: Record<CliAttentionPhase, number> = {
 };
 
 const COUNTED_PHASES = new Set<CliAttentionPhase>(["error", "needs_you", "decide"]);
+
+const QUESTION_PHRASE = /(要不要|是否需要|需要你|请确认|请你确认|你希望|你想要|选哪|哪个方案|可以吗|行吗|好吗|should I|do you want|would you like|which (one|option)|let me know)/i;
+
+/** Match only the final prose paragraph. A fenced block may contain blank
+ * lines or sit directly next to prose, and can still be streaming. */
+export function isCliReplyQuestion(text: string): boolean {
+  const paragraph: string[] = [];
+  let fence = "";
+  for (const line of text.trimEnd().split(/\r\n?|\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+    } else if (marker || !line.trim()) {
+      fence = marker ?? "";
+      paragraph.length = 0;
+    } else {
+      paragraph.push(line);
+    }
+  }
+  if (!paragraph.length || paragraph.every(line => /^(?: {4}|\t)/.test(line))) return false;
+  const tail = Array.from(paragraph.join("\n").trim().slice(-800)).slice(-400).join("");
+  return /[？?]$/.test(tail) || QUESTION_PHRASE.test(tail);
+}
 
 export interface CliAttentionSnapshot {
   sessions: CliAttentionView[];
@@ -59,7 +87,10 @@ export class CliAttention {
   private readonly clock: () => number;
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
   private readonly idleSince = new Map<string, number>();
+  private readonly questions = new Map<string, { previousEnd?: number; asked?: boolean }>();
   private readonly offTurnEnd: () => void;
+  private readonly offQueue: () => void;
+  private readonly offTranscript: () => void;
   private readonly offList: () => void;
   private readonly offRequests: () => void;
   private readonly offSummary: () => void;
@@ -90,6 +121,13 @@ export class CliAttention {
       this.store.owner,
     );
     this.offTurnEnd = hub.onTurnEnd((event) => this.onTurnEnd(event));
+    this.offQueue = hub.onQueue(() => this.schedule());
+    this.offTranscript = hub.onTranscriptChange(key => {
+      const cached = this.questions.get(key);
+      if (cached?.asked === undefined) return;
+      delete cached.asked;
+      this.schedule();
+    });
     this.offList = hub.onList((delta) => this.onList(delta));
     this.offRequests = hub.onRequests(() => this.schedule());
     this.offSummary = hub.onSummary(() => this.schedule());
@@ -106,12 +144,15 @@ export class CliAttention {
     }
     this.firstDirtyAt = null;
     this.offTurnEnd();
+    this.offQueue();
+    this.offTranscript();
     this.offList();
     this.offRequests();
     this.offSummary();
     this.offWatch();
     this.listeners.clear();
     this.idleSince.clear();
+    this.questions.clear();
   }
 
   /** Called when BotLinks ownership or dispatch state changes. */
@@ -159,6 +200,7 @@ export class CliAttention {
       this.store.owner,
       at,
     );
+    this.questions.delete(key);
     this.flush();
   }
 
@@ -172,6 +214,7 @@ export class CliAttention {
       this.store.workspace,
       this.store.owner,
     );
+    this.questions.clear();
     this.flush();
   }
 
@@ -192,6 +235,7 @@ export class CliAttention {
       });
       for (const key of delta.removes) {
         this.idleSince.delete(key);
+        this.questions.delete(key);
       }
     }
     this.schedule();
@@ -252,6 +296,10 @@ export class CliAttention {
       turnError,
       byBot,
     );
+    this.questions.delete(event.key);
+    if (!byBot && typeof existing?.turn_device_ended_at === "number") {
+      this.questions.set(event.key, { previousEnd: existing.turn_device_ended_at });
+    }
     this.schedule();
   }
 
@@ -321,18 +369,75 @@ export class CliAttention {
     return existingRows;
   }
 
+  private cachedTurnReply(key: string, row: Row, previousEnd?: number): string {
+    const end = Number(row.turn_device_ended_at);
+    const after = previousEnd ?? end - FIRST_TURN_TAIL_MS;
+    // The ledger covers unwatched sessions and keeps the real tail of long
+    // replies. Its SQL timestamps are adjusted to Core time, the digest and
+    // cli.turn timestamps are both on the device clock.
+    const latest = this.store.get(
+      "SELECT digest_json,updated_at FROM cli_agent_turns WHERE session_key=? ORDER BY started_at DESC,rowid DESC LIMIT 1",
+      key,
+    );
+    let fallback: TurnDigest | undefined;
+    if (latest) {
+      const digest = JSON.parse(this.store.decrypt(String(latest.digest_json))) as TurnDigest;
+      // Some harnesses don't close a ledger turn until the next prompt.
+      const matches = digest.endedAt === null
+        ? digest.startedAt > (previousEnd ?? 0) && digest.startedAt <= end
+          && Number(latest.updated_at) >= Number(row.turn_ended_at) - FIRST_TURN_TAIL_MS
+        : digest.endedAt > after && digest.endedAt <= end;
+      if (matches && digest.endedAt === end && digest.reply) return digest.reply;
+      if (matches) fallback = digest;
+    }
+    // A newer cached reply or prompt supersedes a lagging ledger. Never
+    // search through another prompt or a native turn start for a question.
+    for (const item of this.hub.recentItems(key)) {
+      if (item.ts > end) continue;
+      if (item.ts <= after || (fallback && item.ts < fallback.startedAt)) break;
+      if (fallback?.endedAt && item.ts <= fallback.endedAt && fallback.reply) return fallback.reply;
+      if ((item.kind === "user" && !item.queued) || (item.kind === "turn" && item.phase === "started")) {
+        if (fallback && item.ts > fallback.startedAt) return "";
+        break;
+      }
+      if (item.kind === "assistant" && item.replyPhase !== "commentary" && item.replyPhase !== "artifact") return item.text;
+    }
+    return fallback?.reply ?? "";
+  }
+
+  private turnAsked(key: string, row: Row): boolean {
+    const cached = this.questions.get(key) ?? {};
+    if (cached.asked === undefined) {
+      try {
+        cached.asked = isCliReplyQuestion(this.cachedTurnReply(key, row, cached.previousEnd));
+      } catch {
+        // An unreadable cached transcript must not break the attention list.
+        cached.asked = false;
+      }
+      this.questions.set(key, cached);
+    }
+    return cached.asked;
+  }
+
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
     const visible = this.hub.visibleSessions();
     const { owners, dispatches } = this.botLinks.attentionData(visible);
-    const asked = new Set(
+    const pendingRequests = new Set(
       this.store
         .all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'")
         .map((row) => String(row.session_key)),
     );
-    for (const card of this.hub.secretRequestsProvider?.() ?? []) asked.add(card.key);
+    for (const card of this.hub.secretRequestsProvider?.() ?? []) pendingRequests.add(card.key);
 
     const existingRows = this.loadRows(visible.map((session) => session.key));
+    const unseenHumanKeys = new Set<string>();
+    for (const [key, row] of existingRows) {
+      if (typeof row.turn_ended_at === "number" && row.turn_ended_at > Number(row.seen_at) && !row.turn_by_bot) {
+        unseenHumanKeys.add(key);
+      }
+    }
+    const autoSending = this.hub.workbench?.autoSendingKeys([...unseenHumanKeys]);
     const visibleKeys = new Set<string>(visible.map((session) => session.key));
     for (const key of this.idleSince.keys()) {
       if (!visibleKeys.has(key)) this.idleSince.delete(key);
@@ -348,15 +453,12 @@ export class CliAttention {
       const row = existingRows.get(session.key);
       const owner = owners.get(session.key);
       const dispatch = dispatches.get(session.key);
-      const turnEndedAt = typeof row?.turn_ended_at === "number" ? row.turn_ended_at : null;
-      const seenAt = typeof row?.seen_at === "number" ? row.seen_at : 0;
-      const turnByBot = Number(row?.turn_by_bot ?? 0) === 1;
       const turnReason = typeof row?.turn_reason === "string" ? row.turn_reason : null;
       const turnError = typeof row?.turn_error === "string" && row.turn_error.length > 0 ? row.turn_error : undefined;
-      const unseenHumanTurn = turnEndedAt !== null && turnEndedAt > seenAt && !turnByBot;
+      const unseenHumanTurn = unseenHumanKeys.has(session.key);
 
       let phase: CliAttentionPhase;
-      if (session.online && (session.state === "waiting" || asked.has(session.key))) {
+      if (session.online && (session.state === "waiting" || pendingRequests.has(session.key))) {
         phase = "needs_you";
       } else if (dispatch?.status === "needs_user" && session.state !== "running") {
         phase = "decide";
@@ -369,7 +471,8 @@ export class CliAttention {
       } else if (dispatch?.status === "reviewing") {
         phase = "reviewing";
       } else if (unseenHumanTurn) {
-        phase = "done";
+        phase = session.online && session.state !== "stopped" && autoSending?.has(session.key)
+          ? "working" : "done";
       } else {
         phase = "idle";
       }
@@ -407,13 +510,16 @@ export class CliAttention {
       }
 
       if (!inSnapshot) continue;
-      const counted = COUNTED_PHASES.has(phase);
+      // Migration 99 stores the unread lifecycle as done. A late reply may
+      // refine its label and rank without resetting since or the seen token.
+      const displayPhase = phase === "done" && row && this.turnAsked(session.key, row) ? "asked" : phase;
+      const counted = COUNTED_PHASES.has(displayPhase);
       if (counted) needsYou++;
       if (phase === "done") unread++;
       views.push({
         key: session.key,
-        phase,
-        rank: PHASE_RANK[phase],
+        phase: displayPhase,
+        rank: PHASE_RANK[displayPhase],
         counted,
         since,
         ...(owner ? { owner } : {}),
