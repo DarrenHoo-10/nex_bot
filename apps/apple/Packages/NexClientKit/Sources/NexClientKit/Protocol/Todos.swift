@@ -48,6 +48,24 @@ public struct TodoMoveResult: Sendable, Equatable {
     }
 }
 
+public struct TodoBatchResult: Sendable, Equatable {
+    public internal(set) var done = 0
+    public internal(set) var skipped = 0
+    public internal(set) var failed = 0
+    public internal(set) var unattempted = 0
+    public init(done: Int = 0, skipped: Int = 0, failed: Int = 0, unattempted: Int = 0) {
+        self.done = done; self.skipped = skipped; self.failed = failed; self.unattempted = unattempted
+    }
+
+    public func message(_ verb: String) -> String {
+        var text = "\(verb) \(done) 项"
+        if skipped > 0 { text += "，\(skipped) 项已跳过" }
+        if failed > 0 { text += "，\(failed) 项未能修改" }
+        if unattempted > 0 { text += "，\(unattempted) 项需重试" }
+        return text
+    }
+}
+
 public struct TodoStep: Codable, Sendable, Hashable {
     public var text: String
     public var done: Bool
@@ -134,6 +152,11 @@ public struct TodoItem: Codable, Sendable, Identifiable, Hashable {
     public func rescheduled(to date: String) -> Self {
         var item = self
         item.date = date
+        return item
+    }
+    public func withPriority(_ priority: String) -> Self {
+        var item = self
+        item.priority = priority
         return item
     }
     public func matches(_ filter: String) -> Bool { filter == "all" || (filter == "running" ? ["running", "review"].contains(status) : status == filter) }

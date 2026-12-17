@@ -833,6 +833,54 @@ extension WorkspaceStore {
         }
     }
 
+    public func batchActOnTodos(_ items: [TodoItem], action: String) async throws -> TodoBatchResult {
+        let eligible = items.filter { item in
+            if action == "complete" { return !item.runningAI && item.status != "done" }
+            if action == "reopen" { return !item.runningAI && item.status == "done" }
+            return true
+        }
+        return try await runTodoBatch(eligible, skipped: items.count - eligible.count) { item in
+            try await self.client.performTodoAction(TodoAction(item, action: action))
+        }
+    }
+
+    public func batchUpdateTodos(_ items: [TodoItem], date: String? = nil, priority: String? = nil) async throws -> TodoBatchResult {
+        let editable = items.filter { !$0.runningAI }
+        return try await runTodoBatch(editable, skipped: items.count - editable.count) { item in
+            var draft = item
+            if let date { draft.date = (date.isEmpty && !self.supportsTodoInbox) ? self.todoToday : date }
+            if let priority { draft.priority = priority }
+            _ = try await self.client.saveTodo(draft)
+        }
+    }
+
+    private func runTodoBatch(_ targets: [TodoItem], skipped: Int, work: @escaping @MainActor (TodoItem) async throws -> Void) async throws -> TodoBatchResult {
+        guard let generation = sync else { throw CancellationError() }
+        guard !targets.isEmpty else { return TodoBatchResult(skipped: skipped) }
+        return try await mutateTodos {
+            var result = TodoBatchResult(skipped: skipped)
+            for item in targets {
+                try Task.checkCancellation()
+                guard sync?.sameGeneration(as: generation) == true else { throw CancellationError() }
+                do {
+                    try await work(item)
+                    result.done += 1
+                } catch {
+                    let failure = CoreError.wrap(error)
+                    if failure.isCancellation || failure.endsSession || failure.kind == .identityChanged || failure.code == "identity_unavailable" {
+                        throw error
+                    }
+                    result.failed += 1
+                    if failure.status == 409 {
+                        result.unattempted = targets.count - result.done - result.failed
+                        break
+                    }
+                }
+            }
+            return result
+        }
+    }
+
     private func mutateTodos<T: Sendable>(_ operation: @MainActor () async throws -> T) async throws -> T {
         guard let generation = sync else { throw CancellationError() }
         let result: Result<T, Error>

@@ -1,11 +1,14 @@
 import { todoStatusLabels as labels } from "./TodoSurfaces";
 import { TodoAttachmentLightbox, TodoAttachmentsSection } from "./TodoAttachments";
 import "./todo-attachments.css";
-import { editableDate, moveResultText, newTodo, todoListRevision, useTodoCache, useTodoSnapshot, type TodoAction, type TodoCache } from "./todo-api";
+import { batchResultText, editableDate, moveResultText, newTodo, todoListRevision, useTodoCache, useTodoSnapshot, type TodoAction, type TodoCache } from "./todo-api";
 import {
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type MutableRefObject,
   type ReactNode,
 } from "react";
@@ -26,6 +29,7 @@ import {
   Loader2,
   PanelLeftOpen,
   Plus,
+  RotateCcw,
   Search,
   Send,
   Sparkles,
@@ -80,6 +84,201 @@ function due(date: string, today: string) {
       : date === shiftDate(today, 1)
         ? "明天"
         : `${Number(date.slice(5, 7))}月${Number(date.slice(8))}日`;
+}
+function nextMonday(today: string) {
+  const day = new Date(`${today}T00:00:00Z`).getUTCDay();
+  return shiftDate(today, day === 0 ? 1 : 8 - day);
+}
+function TodoOwnerAvatar({
+  owner,
+  bots,
+  size = 30,
+}: {
+  owner: string;
+  bots: State["bots"];
+  size?: number;
+}) {
+  return owner === "me" ? (
+    <span className="todo-self" style={{ width: size, height: size }}>
+      <UserRound size={Math.max(13, size * 0.48)} />
+    </span>
+  ) : (
+    <AgentAvatar
+      bot={bots.find((b) => b.id === owner)}
+      allBots={bots}
+      size={size}
+    />
+  );
+}
+interface TodoRowProps {
+  item: Item;
+  today: string;
+  bots: State["bots"];
+  ownerLabel: string;
+  selected: boolean;
+  busy: boolean;
+  moveable?: boolean;
+  multiMode: boolean;
+  picked: boolean;
+  canMulti: boolean;
+  onChoose(id: string): void;
+  onToggleStatus(item: Item): void;
+  onMoveToday(item: Item): void;
+  onTogglePick(id: string, shiftKey: boolean): void;
+  onLongPress(id: string): void;
+}
+function TodoRow({
+  item,
+  today,
+  bots,
+  ownerLabel,
+  selected,
+  busy,
+  moveable = false,
+  multiMode,
+  picked,
+  canMulti,
+  onChoose,
+  onToggleStatus,
+  onMoveToday,
+  onTogglePick,
+  onLongPress,
+}: TodoRowProps) {
+  const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pressOrigin = useRef<{ x: number; y: number } | null>(null);
+  const longPressed = useRef(false);
+  const clearPress = () => {
+    if (pressTimer.current) {
+      clearTimeout(pressTimer.current);
+      pressTimer.current = null;
+    }
+    pressOrigin.current = null;
+  };
+  useEffect(() => clearPress, []);
+  const handleRowClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (multiMode || (canMulti && (e.metaKey || e.ctrlKey))) {
+      e.preventDefault();
+      onTogglePick(item.id, e.shiftKey);
+      return;
+    }
+    onChoose(item.id);
+  };
+  return (
+    <div
+      className={`todo-row status-${item.status} ${!multiMode && selected ? "is-selected" : ""} ${multiMode && picked ? "is-picked" : ""}`}
+      onPointerDown={(e) => {
+        if (e.pointerType === "mouse" || !canMulti || multiMode) return;
+        clearPress();
+        pressOrigin.current = { x: e.clientX, y: e.clientY };
+        pressTimer.current = setTimeout(() => {
+          pressTimer.current = null;
+          longPressed.current = true;
+          navigator.vibrate?.(12);
+          onLongPress(item.id);
+        }, 400);
+      }}
+      onPointerMove={(e) => {
+        if (!pressOrigin.current) return;
+        if (Math.hypot(e.clientX - pressOrigin.current.x, e.clientY - pressOrigin.current.y) > 10) clearPress();
+      }}
+      onPointerUp={clearPress}
+      onPointerCancel={clearPress}
+      onClickCapture={(e) => {
+        if (!longPressed.current) return;
+        longPressed.current = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onContextMenu={(e) => {
+        if (canMulti && (multiMode || longPressed.current || pressTimer.current !== null)) e.preventDefault();
+      }}
+    >
+      {multiMode ? (
+        <button
+          type="button"
+          className={`todo-pick-box ${picked ? "is-picked" : ""}`}
+          aria-label={`${picked ? "取消选择" : "选择"}：${item.title}`}
+          aria-pressed={picked}
+          disabled={busy}
+          onClick={(e) => onTogglePick(item.id, e.shiftKey)}
+        >
+          {picked ? <Check size={13} strokeWidth={2.6} aria-hidden="true" /> : null}
+        </button>
+      ) : (
+        <button
+          type="button"
+          className={`todo-check status-${item.status}`}
+          aria-label={`${item.status === "done" ? "重新打开" : "完成"}：${item.title}`}
+          disabled={busy || (item.status === "running" && !!item.taskId)}
+          onClick={(e) => {
+            if (canMulti && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              onTogglePick(item.id, false);
+              return;
+            }
+            onToggleStatus(item);
+          }}
+        >
+          <StatusIcon status={item.status} size={17} />
+        </button>
+      )}
+      <button
+        type="button"
+        className="todo-row-content"
+        onClick={handleRowClick}
+        aria-label={multiMode ? `${picked ? "取消选择" : "选择"}：${item.title}` : `打开：${item.title}`}
+        aria-pressed={multiMode ? picked : selected}
+      >
+        <span className="todo-row-title">{item.title}</span>
+        <span className="todo-row-meta">
+          {item.status === "review" && (
+            <span className="review-label">待验收</span>
+          )}
+          {item.priority === "高" && (
+            <span className="todo-priority">
+              <Flag size={11} />
+              高优先级
+            </span>
+          )}
+          <span className={isCalendarOverdue(item, today) ? "overdue" : ""}>
+            <CalendarDays size={12} />
+            {due(item.date, today)}
+          </span>
+          {item.steps.length > 0 && (
+            <span>
+              <ListTodo size={12} />
+              {item.steps.filter((s) => s.done).length}/{item.steps.length}
+            </span>
+          )}
+          {item.attachments && item.attachments.length > 0 && (
+            <span>
+              <ImageIcon size={12} />
+              {item.attachments.length}
+            </span>
+          )}
+        </span>
+      </button>
+      <button
+        type="button"
+        className="todo-row-owner"
+        aria-label={multiMode ? `${picked ? "取消选择" : "选择"}：${item.title}` : `查看${item.title}的负责人`}
+        onClick={handleRowClick}
+        title={ownerLabel}
+      >
+        <TodoOwnerAvatar owner={item.owner} bots={bots} size={22} />
+        <span className="todo-row-owner-name">{ownerLabel}</span>
+      </button>
+      {moveable && !multiMode && (
+        <button
+          className="text-button"
+          disabled={busy || !editableDate(item)}
+          onClick={() => onMoveToday(item)}
+        >
+          改到今天
+        </button>
+      )}
+    </div>
+  );
 }
 function Modal({
   title,
@@ -177,20 +376,54 @@ function TodoCalendar({
   const quickTarget = quickDate === undefined || (!supportsInbox && quickDate === null) ? anchor : quickDate;
   const [quick, setQuick] = useState(""),
     [toast, setToast] = useState("");
-  type ModalKind = "new" | "edit" | "result" | "revise" | "delete" | null;
+  type ModalKind = "new" | "edit" | "result" | "revise" | "delete" | "batch-delete" | null;
   const [modal, setModalState] = useState<ModalKind>(null),
     [editing, setEditing] = useState<Item | null>(null),
     [newId, setNewId] = useState(crypto.randomUUID()),
     [lightboxId, setLightboxId] = useState<string | null>(null);
+  const [multiMode, setMultiMode] = useState(false);
+  const [pickedIds, setPickedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [lastPickedId, setLastPickedId] = useState<string | null>(null);
+  const [batchPopover, setBatchPopover] = useState<"date" | "priority" | null>(null);
+  const batchBarRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pinnedScroll = useRef<number | null>(null);
+  const clearPinRaf = useRef<number>(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const task = items.find((x) => x.id === selected);
   const taskImages = (task?.attachments ?? []).filter((a) => a.mime.startsWith("image/"));
+  const canMulti = view === "day";
+  const exitMulti = useCallback(() => {
+    setMultiMode(false);
+    setPickedIds(new Set());
+    setLastPickedId(null);
+    setBatchPopover(null);
+  }, []);
   const setModal = (value: ModalKind) => {
     if (busy) return;
     if (value === "edit") setEditing(task ?? null);
     if (value === "new") setNewId(crypto.randomUUID());
+    setBatchPopover(null);
     setModalState(value);
   };
+  useLayoutEffect(() => {
+    if (pinnedScroll.current !== null && scrollRef.current) {
+      scrollRef.current.scrollTop = pinnedScroll.current;
+    }
+  }, [items, busy]);
+  useEffect(() => () => cancelAnimationFrame(clearPinRaf.current), []);
+  useEffect(() => {
+    pinnedScroll.current = null;
+    exitMulti();
+  }, [view, anchor, filter, search, exitMulti]);
+  useEffect(() => {
+    if (!batchPopover) return;
+    const close = (e: MouseEvent) => {
+      if (!batchBarRef.current?.contains(e.target as Node)) setBatchPopover(null);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [batchPopover]);
   useEffect(() => {
     setLightboxId(null);
   }, [selected]);
@@ -201,11 +434,21 @@ function TodoCalendar({
   }, [toast]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !modal && !lightboxId) setSelected(null);
+      if (e.key !== "Escape") return;
+      if (batchPopover) {
+        setBatchPopover(null);
+        return;
+      }
+      if (modal || lightboxId) return;
+      if (multiMode) {
+        exitMulti();
+        return;
+      }
+      setSelected(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [modal, lightboxId]);
+  }, [batchPopover, modal, lightboxId, multiMode, exitMulti]);
   useEffect(() => {
     if (!backRef) return;
     backRef.current = () => {
@@ -213,8 +456,16 @@ function TodoCalendar({
         setLightboxId(null);
         return true;
       }
+      if (batchPopover) {
+        setBatchPopover(null);
+        return true;
+      }
       if (modal) {
         setModalState(null);
+        return true;
+      }
+      if (multiMode) {
+        exitMulti();
         return true;
       }
       if (selected) {
@@ -226,19 +477,33 @@ function TodoCalendar({
     return () => {
       backRef.current = undefined;
     };
-  }, [backRef, lightboxId, modal, selected]);
+  }, [backRef, batchPopover, lightboxId, modal, multiMode, exitMulti, selected]);
+  const withPreservedScroll = async <T,>(work: () => Promise<T>): Promise<T> => {
+    cancelAnimationFrame(clearPinRaf.current);
+    pinnedScroll.current = scrollRef.current?.scrollTop ?? null;
+    try {
+      return await work();
+    } finally {
+      clearPinRaf.current = requestAnimationFrame(() => {
+        if (pinnedScroll.current !== null && scrollRef.current) {
+          scrollRef.current.scrollTop = pinnedScroll.current;
+        }
+        pinnedScroll.current = null;
+      });
+    }
+  };
   const save = async (fields: object, message = "已保存待办") => {
-    const saved = await cache.save(fields);
+    const saved = await withPreservedScroll(() => cache.save(fields));
     if (saved) setToast(message);
     return saved;
   };
   const action = async (item: Item, kind: TodoAction, feedback?: string) => {
-    const updated = await cache.action(item, kind, feedback);
+    const updated = await withPreservedScroll(() => cache.action(item, kind, feedback));
     if (updated) setToast(kind === "start" ? "已交给 AI" : kind === "stop" ? "正在停止" : "已更新待办");
     return updated;
   };
   const moveOverdue = async (rows: Item[]) => {
-    const result = await cache.moveToToday(rows, today);
+    const result = await withPreservedScroll(() => cache.moveToToday(rows, today));
     if (result) setToast(moveResultText(result));
   };
   const update = (id: string, patch: Partial<Omit<Item, "date">> & { date?: string | null }) => {
@@ -293,30 +558,17 @@ function TodoCalendar({
     id === "me"
       ? "我"
       : String(state.bots.find((b) => b.id === id)?.name ?? "已归档 Agent");
-  function Avatar({ owner, size = 30 }: { owner: string; size?: number }) {
-    return owner === "me" ? (
-      <span className="todo-self" style={{ width: size, height: size }}>
-        <UserRound size={Math.max(13, size * 0.48)} />
-      </span>
-    ) : (
-      <AgentAvatar
-        bot={state.bots.find((b) => b.id === owner)}
-        allBots={state.bots}
-        size={size}
-      />
-    );
-  }
   const ownerOptions = [
     {
       value: "me",
       label: "我",
-      icon: <Avatar owner="me" size={28} />,
+      icon: <TodoOwnerAvatar owner="me" bots={state.bots} size={28} />,
       hint: "自己完成",
     },
     ...state.bots.map((b) => ({
       value: String(b.id),
       label: String(b.name),
-      icon: <Avatar owner={String(b.id)} size={28} />,
+      icon: <TodoOwnerAvatar owner={String(b.id)} bots={state.bots} size={28} />,
     })),
   ];
   const scoped = items.filter((x) =>
@@ -345,80 +597,144 @@ function TodoCalendar({
     ...x,
     count: scoped.filter((i) => ((supportsInbox && !i.date) || inPeriod(i.date, anchor, view) || (pinOverdue && isCalendarOverdue(i, today))) && matchesStatus(i.status, x.id)).length,
   }));
-  function Row({ item, moveable = false }: { item: Item; moveable?: boolean }) {
-    return (
-      <div
-        className={`todo-row status-${item.status} ${selected === item.id ? "is-selected" : ""}`}
-      >
-        <button
-          type="button"
-          className={`todo-check status-${item.status}`}
-          aria-label={`${item.status === "done" ? "重新打开" : "完成"}：${item.title}`}
-          disabled={busy || (item.status === "running" && !!item.taskId)}
-          onClick={() =>
-            update(item.id, {
-              status: item.status === "done" ? "todo" : "done",
-            })
+  const groupedDay = groups.map((status) => ({
+    status,
+    list: filtered.filter((x) =>
+      status === "running"
+        ? x.status === "running" || x.status === "review"
+        : x.status === status,
+    ),
+  }));
+  const visibleRows = canMulti ? [...overdue, ...groupedDay.flatMap((g) => g.list), ...unscheduled] : [];
+  const visibleIds = visibleRows.map((i) => i.id);
+  const visibleIdSet = new Set(visibleIds);
+  const activePicked = new Set<string>();
+  for (const id of pickedIds) if (visibleIdSet.has(id)) activePicked.add(id);
+  const pickedItems = visibleRows.filter((i) => activePicked.has(i.id));
+  const allVisiblePicked = visibleIds.length > 0 && activePicked.size === visibleIds.length;
+  const allPickedDone = pickedItems.length > 0 && pickedItems.every((i) => i.status === "done");
+  const canBatchComplete = pickedItems.some((i) => editableDate(i) && (allPickedDone ? i.status === "done" : i.status !== "done"));
+  const canBatchEdit = pickedItems.some(editableDate);
+  const enterMulti = (initialId?: string) => {
+    setSelected(null);
+    setMultiMode(true);
+    setBatchPopover(null);
+    if (initialId) {
+      setPickedIds(new Set([initialId]));
+      setLastPickedId(initialId);
+    } else {
+      setPickedIds(new Set());
+      setLastPickedId(null);
+    }
+  };
+  const togglePick = (id: string, shiftKey: boolean) => {
+    if (!multiMode) {
+      enterMulti(id);
+      return;
+    }
+    setPickedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastPickedId && visibleIdSet.has(lastPickedId)) {
+        const a = visibleIds.indexOf(lastPickedId);
+        const b = visibleIds.indexOf(id);
+        if (a !== -1 && b !== -1) {
+          const [start, end] = a < b ? [a, b] : [b, a];
+          const shouldAdd = !next.has(id);
+          for (let i = start; i <= end; i++) {
+            const target = visibleIds[i]!;
+            if (shouldAdd) next.add(target);
+            else next.delete(target);
           }
-        >
-          <StatusIcon status={item.status} size={17} />
-        </button>
-        <button
-          type="button"
-          className="todo-row-content"
-          onClick={() => choose(item.id)}
-          aria-label={`打开：${item.title}`}
-          aria-pressed={selected === item.id}
-        >
-          <span className="todo-row-title">{item.title}</span>
-          <span className="todo-row-meta">
-            {item.status === "review" && (
-              <span className="review-label">待验收</span>
-            )}
-            {item.priority === "高" && (
-              <span className="todo-priority">
-                <Flag size={11} />
-                高优先级
-              </span>
-            )}
-            <span
-              className={
-                isCalendarOverdue(item, today)
-                  ? "overdue"
-                  : ""
-              }
-            >
-              <CalendarDays size={12} />
-              {due(item.date, today)}
-            </span>
-            {item.steps.length > 0 && (
-              <span>
-                <ListTodo size={12} />
-                {item.steps.filter((s) => s.done).length}/{item.steps.length}
-              </span>
-            )}
-            {item.attachments && item.attachments.length > 0 && (
-              <span>
-                <ImageIcon size={12} />
-                {item.attachments.length}
-              </span>
-            )}
-          </span>
-        </button>
-        <button
-          type="button"
-          className="todo-row-owner"
-          aria-label={`查看${item.title}的负责人`}
-          onClick={() => choose(item.id)}
-          title={ownerName(item.owner)}
-        >
-          <Avatar owner={item.owner} size={22} />
-          <span className="todo-row-owner-name">{ownerName(item.owner)}</span>
-        </button>
-        {moveable && <button className="text-button" disabled={busy || !editableDate(item)} onClick={() => void save({ ...item, date: today }, "已改到今天")}>改到今天</button>}
-      </div>
-    );
-  }
+          return next;
+        }
+      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    setLastPickedId(id);
+  };
+  const toggleGroupPick = (rows: Item[]) => {
+    const ids = rows.map((r) => r.id);
+    if (!ids.length) return;
+    setPickedIds((prev) => {
+      const next = new Set(prev);
+      const every = ids.every((id) => next.has(id));
+      for (const id of ids) {
+        if (every) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  };
+  const toggleAllVisible = () => {
+    if (allVisiblePicked) setPickedIds(new Set());
+    else setPickedIds(new Set(visibleIds));
+  };
+  const runBatchComplete = async () => {
+    if (!pickedItems.length || !canBatchComplete) return;
+    setBatchPopover(null);
+    const kind: TodoAction = allPickedDone ? "reopen" : "complete";
+    const result = await withPreservedScroll(() => cache.batchAction(pickedItems, kind));
+    if (result) {
+      setToast(batchResultText(kind === "reopen" ? "已重新打开" : "已完成", result));
+      exitMulti();
+    }
+  };
+  const runBatchDate = async (date: string | null) => {
+    if (!pickedItems.length || !canBatchEdit) return;
+    setBatchPopover(null);
+    const result = await withPreservedScroll(() => cache.batchUpdate(pickedItems, { date }));
+    if (result) {
+      const verb = date === null ? "已移入收件箱" : date === today ? "已改到今天" : "已修改日期";
+      setToast(batchResultText(verb, result));
+      exitMulti();
+    }
+  };
+  const runBatchPriority = async (priority: string) => {
+    if (!pickedItems.length || !canBatchEdit) return;
+    setBatchPopover(null);
+    const result = await withPreservedScroll(() => cache.batchUpdate(pickedItems, { priority }));
+    if (result) {
+      setToast(batchResultText(`已设为${priority}优先级`, result));
+      exitMulti();
+    }
+  };
+  const runBatchDelete = async () => {
+    if (!pickedItems.length) return;
+    const result = await withPreservedScroll(() => cache.batchAction(pickedItems, "delete"));
+    if (result) {
+      setToast(batchResultText("已删除", result));
+      setModalState(null);
+      exitMulti();
+    }
+  };
+  const toggleItemStatus = (item: Item) => {
+    void update(item.id, { status: item.status === "done" ? "todo" : "done" });
+  };
+  const moveItemToday = (item: Item) => {
+    void save({ ...item, date: today }, "已改到今天");
+  };
+  const renderRow = (item: Item, moveable = false) => (
+    <TodoRow
+      key={item.id}
+      item={item}
+      today={today}
+      bots={state.bots}
+      ownerLabel={ownerName(item.owner)}
+      selected={selected === item.id}
+      busy={busy}
+      moveable={moveable}
+      multiMode={multiMode}
+      picked={activePicked.has(item.id)}
+      canMulti={canMulti}
+      onChoose={choose}
+      onToggleStatus={toggleItemStatus}
+      onMoveToday={moveItemToday}
+      onTogglePick={togglePick}
+      onLongPress={(id) => enterMulti(id)}
+    />
+  );
   return (
     <div
       className="workspace-stage"
@@ -497,11 +813,20 @@ function TodoCalendar({
             </div>
           )}
           <section
-            className="todo-content glass"
+            className={`todo-content glass ${multiMode ? "is-multi" : ""}`}
             data-view={view}
             aria-busy={(!loaded && !error) || busy}
           >
             <div className="todo-header-band">
+              {multiMode && (
+                <div className="todo-multi-mobile-bar" role="region" aria-label="多选控制">
+                  <button type="button" className="text-button" disabled={busy} onClick={exitMulti}>取消</button>
+                  <strong>已选 {activePicked.size} 项</strong>
+                  <button type="button" className="text-button" disabled={busy || !visibleIds.length} onClick={toggleAllVisible}>
+                    {allVisiblePicked ? "取消全选" : "全选"}
+                  </button>
+                </div>
+              )}
               <div className="todo-header-inner">
                 <div className="todo-page-heading">
                   <div className="todo-heading-main">
@@ -587,18 +912,36 @@ function TodoCalendar({
                     onChange={setFilter}
                     items={statusOptions}
                   />
+                  {canMulti && (
+                    <button
+                      type="button"
+                      className={`todo-multi-trigger ${multiMode ? "is-active" : ""}`}
+                      aria-pressed={multiMode}
+                      disabled={busy || (!multiMode && !visibleIds.length)}
+                      onClick={() => (multiMode ? exitMulti() : enterMulti())}
+                    >
+                      {multiMode ? "取消" : "多选"}
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
             <div
+              ref={scrollRef}
               className={`todo-list-scroll calendar-scroll view-${view}`}
               key={`${view}-${anchor}-${filter}`}
             >
               {overdue.length > 0 && <section className="todo-group todo-overdue-group" aria-label="已过期">
                 <div className="todo-group-heading"><h2>已过期</h2><span>{overdue.length}</span>
-                  <button className="text-button" disabled={busy || !overdue.some(editableDate)} onClick={() => void moveOverdue(overdue)}>全部改到今天</button>
+                  {multiMode ? (
+                    <button type="button" className="text-button todo-group-select" disabled={busy} onClick={() => toggleGroupPick(overdue)}>
+                      {overdue.every((i) => activePicked.has(i.id)) ? "取消本组" : "本组全选"}
+                    </button>
+                  ) : (
+                    <button className="text-button" disabled={busy || !overdue.some(editableDate)} onClick={() => void moveOverdue(overdue)}>全部改到今天</button>
+                  )}
                 </div>
-                <div className="todo-group-list">{overdue.map(item => <Row key={item.id} item={item} moveable />)}</div>
+                <div className="todo-group-list">{overdue.map(item => renderRow(item, true))}</div>
               </section>}
               {view === "day" && (filtered.length > 0 || (!overdue.length && !unscheduled.length)) && (
                 <div className="day-agenda">
@@ -618,31 +961,32 @@ function TodoCalendar({
                       </button>
                     </div>
                   ) : (
-                    groups.map((status) => {
-                      const list = filtered.filter((x) =>
-                        status === "running"
-                          ? x.status === "running" || x.status === "review"
-                          : x.status === status,
-                      );
-                      return (
-                        list.length > 0 && (
-                          <section key={status} className="todo-group">
-                            <div
-                              className={`todo-group-heading status-${status}`}
-                            >
-                              <StatusIcon status={status} size={14} />
-                              <h2>{labels[status]}</h2>
-                              <span>{list.length}</span>
-                            </div>
-                            <div className="todo-group-list">
-                              {list.map((item) => (
-                                <Row key={item.id} item={item} />
-                              ))}
-                            </div>
-                          </section>
-                        )
-                      );
-                    })
+                    groupedDay.map(({ status, list }) =>
+                      list.length > 0 && (
+                        <section key={status} className="todo-group">
+                          <div
+                            className={`todo-group-heading status-${status}`}
+                          >
+                            <StatusIcon status={status} size={14} />
+                            <h2>{labels[status]}</h2>
+                            <span>{list.length}</span>
+                            {multiMode && (
+                              <button
+                                type="button"
+                                className="text-button todo-group-select"
+                                disabled={busy}
+                                onClick={() => toggleGroupPick(list)}
+                              >
+                                {list.every((i) => activePicked.has(i.id)) ? "取消本组" : "本组全选"}
+                              </button>
+                            )}
+                          </div>
+                          <div className="todo-group-list">
+                            {list.map((item) => renderRow(item))}
+                          </div>
+                        </section>
+                      ),
+                    )
                   )}
                 </div>
               )}
@@ -703,7 +1047,7 @@ function TodoCalendar({
                               </span>
                               <strong>{item.title}</strong>
                               <span className="calendar-task-footer">
-                                <Avatar owner={item.owner} size={23} />
+                                <TodoOwnerAvatar owner={item.owner} bots={state.bots} size={23} />
                                 {item.priority === "高" && <Flag size={12} />}
                               </span>
                             </button>
@@ -801,18 +1145,119 @@ function TodoCalendar({
                     <ListTodo size={14} />
                     收件箱<small>{unscheduled.length}</small>
                   </span>
-                  <ChevronDown size={15} />
+                  <span className="todo-inbox-summary-right">
+                    {multiMode && unscheduled.length > 0 && (
+                      <button
+                        type="button"
+                        className="text-button todo-group-select"
+                        disabled={busy}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          toggleGroupPick(unscheduled);
+                        }}
+                      >
+                        {unscheduled.every((i) => activePicked.has(i.id)) ? "取消本组" : "本组全选"}
+                      </button>
+                    )}
+                    <ChevronDown size={15} />
+                  </span>
                 </summary>
                 <div className="todo-group-list">
                   {!unscheduled.length && <p className="todo-inbox-empty">没有无日期的待办</p>}
-                  {unscheduled.map((item) => (
-                    <Row key={item.id} item={item} />
-                  ))}
+                  {unscheduled.map((item) => renderRow(item))}
                 </div>
               </details>}
             </div>
             <div className="todo-quick-wrap">
-              <form
+              {multiMode ? (
+                <div ref={batchBarRef} className="todo-batch-bar" role="toolbar" aria-label="批量操作">
+                  <div className="todo-batch-summary">
+                    <span>已选 <strong>{activePicked.size}</strong> 项</span>
+                    <button type="button" className="text-button" disabled={busy || !visibleIds.length} onClick={toggleAllVisible}>
+                      {allVisiblePicked ? "取消全选" : "全选"}
+                    </button>
+                  </div>
+                  <div className="todo-batch-actions">
+                    <button
+                      type="button"
+                      className="todo-batch-btn"
+                      disabled={busy || !canBatchComplete}
+                      onClick={() => void runBatchComplete()}
+                    >
+                      {allPickedDone ? <RotateCcw size={15} aria-hidden="true" /> : <Check size={15} aria-hidden="true" />}
+                      <span>{allPickedDone ? "重新打开" : "完成"}</span>
+                    </button>
+                    <div className="todo-batch-anchor">
+                      <button
+                        type="button"
+                        className={`todo-batch-btn ${batchPopover === "date" ? "is-open" : ""}`}
+                        aria-expanded={batchPopover === "date"}
+                        disabled={busy || !canBatchEdit}
+                        onClick={() => setBatchPopover((current) => (current === "date" ? null : "date"))}
+                      >
+                        <CalendarDays size={15} aria-hidden="true" />
+                        <span>改日期</span>
+                      </button>
+                      {batchPopover === "date" && (
+                        <div className="todo-batch-popover" role="menu" aria-label="选择目标日期">
+                          <button type="button" role="menuitem" onClick={() => void runBatchDate(today)}>今天</button>
+                          <button type="button" role="menuitem" onClick={() => void runBatchDate(shiftDate(today, 1))}>明天</button>
+                          <button type="button" role="menuitem" onClick={() => void runBatchDate(nextMonday(today))}>下周一</button>
+                          {supportsInbox && (
+                            <button type="button" role="menuitem" onClick={() => void runBatchDate(null)}>无日期（收件箱）</button>
+                          )}
+                          <label className="todo-batch-date-custom">
+                            <span>指定日期</span>
+                            <input
+                              type="date"
+                              defaultValue={today}
+                              onChange={(e) => {
+                                if (e.target.value) void runBatchDate(e.target.value);
+                              }}
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                    <div className="todo-batch-anchor">
+                      <button
+                        type="button"
+                        className={`todo-batch-btn ${batchPopover === "priority" ? "is-open" : ""}`}
+                        aria-expanded={batchPopover === "priority"}
+                        disabled={busy || !canBatchEdit}
+                        onClick={() => setBatchPopover((current) => (current === "priority" ? null : "priority"))}
+                      >
+                        <Flag size={15} aria-hidden="true" />
+                        <span>优先级</span>
+                      </button>
+                      {batchPopover === "priority" && (
+                        <div className="todo-batch-popover" role="menu" aria-label="选择优先级">
+                          {priorityOptions.map((opt) => (
+                            <button key={opt.value} type="button" role="menuitem" onClick={() => void runBatchPriority(opt.value)}>
+                              {opt.icon}
+                              <span>{opt.label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="todo-batch-btn is-danger"
+                      disabled={busy || !pickedItems.length}
+                      onClick={() => setModal("batch-delete")}
+                    >
+                      <Trash2 size={15} aria-hidden="true" />
+                      <span>删除</span>
+                    </button>
+                  </div>
+                  <button type="button" className="icon-button todo-batch-close" aria-label="退出多选" disabled={busy} onClick={exitMulti}>
+                    <X size={16} />
+                  </button>
+                </div>
+              ) : (
+                <form
                 className="todo-quick"
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -845,6 +1290,7 @@ function TodoCalendar({
                   <ArrowUp size={16} />
                 </button>
               </form>
+              )}
             </div>
           </section>
         </main>
@@ -986,7 +1432,7 @@ function TodoCalendar({
                 task.result && (
                   <section className="todo-delivery">
                     <div className="todo-delivery-by">
-                      <Avatar owner={task.owner} size={30} />
+                      <TodoOwnerAvatar owner={task.owner} bots={state.bots} size={30} />
                       <div>
                         <strong>{ownerName(task.owner)}</strong>
                         <span>
@@ -1331,6 +1777,32 @@ function TodoCalendar({
                     setModalState(null);
                   }
                 }}
+              >
+                删除
+              </button>
+            </div>
+          </Modal>
+        )}
+        {modal === "batch-delete" && pickedItems.length > 0 && (
+          <Modal
+            error={error}
+            title={`删除这 ${pickedItems.length} 条待办？`}
+            close={() => setModal(null)}
+          >
+            <p className="todo-modal-copy">删除后无法恢复。</p>
+            <div className="todo-modal-actions">
+              <button
+                type="button"
+                className="todo-secondary"
+                onClick={() => setModal(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="todo-danger"
+                disabled={busy}
+                onClick={() => void runBatchDelete()}
               >
                 删除
               </button>

@@ -26,6 +26,15 @@ export function moveResultText({ moved, failed, unattempted }: MoveResult) {
   return text;
 }
 
+export interface BatchResult { done: number; skipped: number; failed: number; unattempted: number }
+export function batchResultText(verb: string, { done, skipped, failed, unattempted }: BatchResult) {
+  let text = `${verb} ${done} 项`;
+  if (skipped) text += `，${skipped} 项已跳过`;
+  if (failed) text += `，${failed} 项未能修改`;
+  if (unattempted) text += `，${unattempted} 项需重试`;
+  return text;
+}
+
 export function newTodo(title: string, owner: string, date: string | null) {
   return { id: crypto.randomUUID(), version: 0, title, owner, date, priority: "普通", steps: [], description: "" };
 }
@@ -96,6 +105,40 @@ export class TodoCache {
           result.failed++;
           if (error instanceof Error && "status" in error && error.status === 409) {
             result.unattempted = editable.length - result.moved - result.failed;
+            break;
+          }
+        }
+      }
+    });
+    if (finished && this.active) return result;
+  }
+  async batchAction(items: TodoItem[], action: TodoAction): Promise<BatchResult | undefined> {
+    const eligible = items.filter(item => {
+      if (action === "complete") return editableDate(item) && item.status !== "done";
+      if (action === "reopen") return editableDate(item) && item.status === "done";
+      return true;
+    });
+    return this.runBatch(eligible, items.length - eligible.length, item =>
+      api("todos/action", { id: item.id, version: item.version, action, clientId: crypto.randomUUID() }),
+    );
+  }
+  async batchUpdate(items: TodoItem[], patch: { date?: string | null; priority?: string }): Promise<BatchResult | undefined> {
+    const editable = items.filter(editableDate);
+    return this.runBatch(editable, items.length - editable.length, item => api("todos/save", { ...item, ...patch }));
+  }
+  private async runBatch(targets: TodoItem[], skipped: number, work: (item: TodoItem) => Promise<unknown>): Promise<BatchResult | undefined> {
+    const result: BatchResult = { done: 0, skipped, failed: 0, unattempted: 0 };
+    if (!targets.length) return this.active ? result : undefined;
+    const finished = await this.perform(async () => {
+      for (const item of targets) {
+        if (!this.active) return;
+        try {
+          await work(item);
+          result.done++;
+        } catch (error) {
+          result.failed++;
+          if (error instanceof Error && "status" in error && error.status === 409) {
+            result.unattempted = targets.length - result.done - result.failed;
             break;
           }
         }
