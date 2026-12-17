@@ -66,10 +66,12 @@ struct AgentSessionsView: View {
     @State private var pushed: CliSessionKey?
     @State private var autoFocusKey: CliSessionKey?
     @State private var externalPeek: AgentPeekTarget?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+    private let isActive: Bool
+    init(model: CliAgentsModel, workspace: WorkspaceStore, isActive: Bool = true, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
         self.openModelSettings = openModelSettings
         self.model = model
         self.workspace = workspace
+        self.isActive = isActive
         self.openAssistant = openAssistant
     }
     #endif
@@ -129,7 +131,7 @@ struct AgentSessionsView: View {
             timelineSelected: canViewTimeline && timelineOpen && composing == nil,
             onBoard: { composing = nil; pushed = nil; timelineOpen = false; boardOpen = true },
             boardSelected: boardOpen && composing == nil,
-            shortcutsEnabled: pushed == nil && composing == nil && !timelineOpen && !boardOpen
+            shortcutsEnabled: isActive && pushed == nil && composing == nil && !timelineOpen && !boardOpen
         )
     }
     #endif
@@ -197,7 +199,7 @@ struct AgentSessionsView: View {
             list { key in autoFocusKey = nil; model.select(key); pushed = key }
             banner
         }
-        .background { WorkspaceSurface(kind: .nexAgent) }
+        .background { WorkspaceSurface(kind: .sidebar) }
         .navigationDestination(isPresented: $timelineOpen) {
             AgentTimelineView(model: model, client: workspace.client, openModelSettings: {
                 timelineOpen = false
@@ -244,13 +246,19 @@ struct AgentSessionsView: View {
             .toolbar(.visible, for: .navigationBar)
         }
         .onAppear {
-            if let pending = model.pendingNavigationKey {
+            if isActive, let pending = model.pendingNavigationKey {
+                model.pendingNavigationKey = nil
+                pushed = pending
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if active, let pending = model.pendingNavigationKey {
                 model.pendingNavigationKey = nil
                 pushed = pending
             }
         }
         .onChange(of: model.pendingNavigationKey) { _, pending in
-            if let pending {
+            if isActive, let pending {
                 model.pendingNavigationKey = nil
                 pushed = pending
             }

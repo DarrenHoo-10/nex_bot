@@ -111,6 +111,8 @@ export interface CliAgentsWorkspaceProps {
   /** false on narrow screens: the list keeps its own full-width view and the sidebar drawer leaves it out */
   sidebarList?: boolean;
   directoryFooter?: ReactNode;
+  /** Reports whether narrow-screen NexAgent is showing the root session list or a detail pane. */
+  onMobileViewChange?(view: "list" | "pane"): void;
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
@@ -148,7 +150,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
-function Workspace({ active = true, accountScope, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, accountScope, sidebar, sidebarList = true, directoryFooter, onMobileViewChange, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -277,6 +279,9 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
   );
   const [mobileView, setMobileView] = useState<"list" | "pane">("list");
+  useEffect(() => {
+    if (active) onMobileViewChange?.(mobileView);
+  }, [active, mobileView, onMobileViewChange]);
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
