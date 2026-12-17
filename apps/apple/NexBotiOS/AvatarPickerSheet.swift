@@ -19,14 +19,14 @@ struct AvatarPickerSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("属于 \(bot?.name ?? "") 的形象").font(.title3.weight(.bold))
+                    Text("属于 \(bot?.name ?? "") 的形象").font(.title3.weight(.semibold))
                     previewPanel
                     RoleAvatarOptions(choice: $choice, onUploadingChange: { uploading = $0 })
                     SheetError(text: error)
                 }
                 .padding(16).frame(maxWidth: 620).frame(maxWidth: .infinity).disabled(saving)
             }
-            .background { WorkspaceSurface(kind: .reading) }
+            .background(Theme.canvas.ignoresSafeArea())
             .navigationTitle("更换头像")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -50,6 +50,7 @@ struct AvatarPickerSheet: View {
         }
         .environment(workspace)
         .presentationDetents([.large])
+        .presentationCornerRadius(IOSToneRadius.xl)
         .interactiveDismissDisabled(busy)
     }
 

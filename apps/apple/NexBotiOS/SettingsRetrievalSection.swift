@@ -107,7 +107,12 @@ private struct RetrievalModelForm: View {
                     Button("使用默认", action: useDefault).buttonStyle(PillButtonStyle()).disabled(pending).fixedSize()
                 }
             }
-            if saved { Label("已保存", systemImage: "checkmark").font(.subheadline.weight(.medium)).foregroundStyle(Theme.success) }
+            if saved {
+                HStack(spacing: 6) {
+                    IOSToneDoneCheckmark(size: 16)
+                    Text("已保存").font(.subheadline.weight(.medium)).foregroundStyle(Theme.done)
+                }
+            }
         }
         .disabled(pending)
         .padding(14).cardStyle()

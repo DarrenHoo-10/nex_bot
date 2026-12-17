@@ -25,7 +25,7 @@ struct AboutSettingsView: View {
                     }
                     Spacer()
                 }
-                Divider().overlay(Theme.border)
+                Divider().overlay(Theme.hairline)
                 if updater.isStoreDistribution {
                     if let storeURL = updater.appStoreURL {
                         Button("在 App Store 检查更新") { openURL(storeURL) }
@@ -47,13 +47,26 @@ struct AboutSettingsView: View {
                         Button("检查更新") { Task { await updater.check(workspace.client) } }
                             .buttonStyle(PillButtonStyle()).disabled(updater.checking)
                         if let offer = updater.offer, !updater.checking {
-                            Button("下载更新") { openURL(offer.url) }.buttonStyle(PillButtonStyle(primary: true, brand: true))
+                            Button("下载更新") { openURL(offer.url) }.buttonStyle(PillButtonStyle(primary: true))
                         }
                     }
                 }
             }
             .padding(16)
-            .cardStyle(radius: 16)
+            .cardStyle(radius: IOSToneRadius.lg)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("字体")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.foreground)
+                Text("本软件使用了 MiSans 字体（小米，依 MiSans 字体知识产权许可协议使用）与 Inter（SIL Open Font License 1.1）")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .cardStyle(radius: IOSToneRadius.lg)
         }.font(.subheadline)
     }
 }

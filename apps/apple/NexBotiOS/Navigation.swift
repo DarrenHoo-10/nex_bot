@@ -134,7 +134,7 @@ final class Navigation {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbarRole(.editor)
                 .toolbar(.visible, for: .navigationBar)
-                .toolbarBackground(Theme.background, for: .navigationBar)
+                .toolbarBackground(Theme.canvas, for: .navigationBar)
         case .library:
             MemoryLibraryView(workspace: workspace, initialItemID: libraryItemID) {
                 self.libraryItemID = nil

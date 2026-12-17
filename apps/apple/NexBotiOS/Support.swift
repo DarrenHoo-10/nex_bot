@@ -32,14 +32,18 @@ struct AccountAvatar: View {
     var agentMode = false
     var connected = true
     var body: some View {
-        let colors: [Color] = agentMode
-            ? [Theme.nexAgentBubbleTop, Theme.nexAgentBubbleBottom]
-            : [Color(hex: 0x5285FF), Color(hex: 0x2859DC)]
         ZStack(alignment: .bottomTrailing) {
-            Circle().fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
-                .overlay(Text(initial).font(.system(size: size * 0.45, weight: .semibold)).foregroundStyle(.white))
-            Circle().fill(connected ? Theme.success : Theme.approval).frame(width: max(8, size * 0.28), height: max(8, size * 0.28))
-                .overlay(Circle().stroke(Theme.background, lineWidth: 2))
+            Circle()
+                .fill(agentMode ? Theme.nexAgentSolid : Theme.ink)
+                .overlay(
+                    Text(initial)
+                        .font(Theme.font(size * 0.45, weight: .semibold))
+                        .foregroundStyle(Theme.onInk)
+                )
+            Circle()
+                .fill(connected ? Theme.success : Theme.approval)
+                .frame(width: max(8, size * 0.28), height: max(8, size * 0.28))
+                .overlay(Circle().stroke(agentMode ? Theme.nexAgentCanvas : Theme.canvas, lineWidth: 2))
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
@@ -56,32 +60,44 @@ struct AccountAvatar: View {
     workspace.account?.displayName ?? "NexorAI 账号"
 }
 
-/// Appearance override: system / light / dark.
-enum AppearanceMode: String {
-    case system, light, dark
-    static let key = "nexbot.dark"
-    var scheme: ColorScheme? { self == .light ? .light : self == .dark ? .dark : nil }
-}
-
 extension View {
-    func cardStyle(radius: CGFloat = 14, stroke: Color = Theme.border) -> some View {
-        background(Theme.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(stroke))
+    func cardStyle(radius: CGFloat = IOSToneRadius.lg, stroke: Color = Theme.hairline) -> some View {
+        modifier(IOSToneCardSurface(shape: RoundedRectangle(cornerRadius: radius, style: .continuous), stroke: stroke))
     }
 }
 
-/// Pill button of the web UI: filled primary or secondary.
+/// Pill button of the web UI: ink primary, quiet secondary, or danger.
 struct PillButtonStyle: ButtonStyle {
     var primary = false
     var danger = false
-    /// With `primary`: the blue brand fill instead of the neutral primary.
+    /// Kept for call-site compatibility; primary actions use ink per Tone UI.
     var brand = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+        let pressed = configuration.isPressed && isEnabled
         configuration.label
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(primary ? (brand ? Color.white : Theme.primaryForeground) : danger ? Theme.danger : Theme.foreground)
+            .foregroundStyle(primary ? Theme.onInk : danger ? Theme.danger : Theme.foreground)
             .padding(.horizontal, 16).padding(.vertical, 8)
-            .background(primary ? (brand ? Theme.brand : Theme.primary) : Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .opacity(configuration.isPressed ? 0.7 : 1)
+            .background(
+                primary ? Theme.ink : danger ? Theme.danger.opacity(0.10) : Theme.secondary,
+                in: shape
+            )
+            .overlay {
+                if !primary {
+                    shape
+                        .strokeBorder(danger ? Theme.danger.opacity(0.28) : Theme.hairline, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .scaleEffect(reduceMotion || !pressed ? 1 : 0.96)
+            .opacity(isEnabled ? (reduceMotion && pressed ? 0.72 : 1) : 0.45)
+            .animation(
+                reduceMotion ? IOSToneMotion.fade : (pressed ? IOSToneMotion.pressIn : IOSToneMotion.pressOut),
+                value: pressed
+            )
     }
 }

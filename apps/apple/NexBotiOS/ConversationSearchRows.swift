@@ -17,7 +17,7 @@ struct ConversationSearchRows: View {
         Group {
             ForEach(search.results) { match in
                 Button { open(match) } label: { row(match) }
-                    .buttonStyle(.plain)
+                    .iosTonePress(.row)
                     .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)).plainRow()
                     .accessibilityLabel("\(match.botName)：\(SearchExcerpt.plain(match.snippet, query: search.query))")
             }
@@ -51,7 +51,7 @@ struct ConversationSearchRows: View {
                 Button { Task { await search.loadMore() } } label: {
                     Text("加载更多结果").font(.footnote).foregroundStyle(Theme.brand).frame(maxWidth: .infinity).padding(.vertical, 10)
                 }
-                .buttonStyle(.plain).plainRow()
+                .iosTonePress(.button).plainRow()
             }
         }
         .task { await search.start() }
@@ -66,7 +66,7 @@ struct ConversationSearchRows: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(match.botName).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 4)
-                if let at = match.createdAt { Text(TimeFormat.formatTime(at)).font(.caption2).foregroundStyle(Theme.muted) }
+                if let at = match.createdAt { Text(TimeFormat.formatTime(at)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted) }
             }
             Text(highlightedSnippet(match.snippet, query: search.query))
                 .font(.footnote)

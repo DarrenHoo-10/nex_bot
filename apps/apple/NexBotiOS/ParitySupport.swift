@@ -53,11 +53,11 @@ struct Chip: View {
                 Text(title).lineLimit(1)
             }
             .font(.footnote.weight(.medium))
-            .foregroundStyle(selected ? Theme.primaryForeground : Theme.foreground)
+            .foregroundStyle(selected ? Theme.onInk : Theme.foreground)
             .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(selected ? Theme.primary : Theme.secondary, in: Capsule())
+            .background(selected ? Theme.ink : Theme.secondary, in: Capsule())
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.button)
     }
 }
 
@@ -67,11 +67,11 @@ struct SectionHeader: View {
     var trailing: (icon: String, label: String, action: () -> Void)?
     var body: some View {
         HStack {
-            Text(title).font(.footnote.weight(.bold))
+            Text(title).font(.footnote.weight(.semibold))
             Spacer()
             if let trailing {
                 Button(action: trailing.action) { Image(systemName: trailing.icon).font(.system(size: 15, weight: .medium)).frame(width: 32, height: 28) }
-                    .buttonStyle(.plain).foregroundStyle(Theme.muted).accessibilityLabel(trailing.label)
+                    .iosTonePress(.icon).foregroundStyle(Theme.muted).accessibilityLabel(trailing.label)
             }
         }
     }
@@ -88,7 +88,7 @@ struct SheetError: View {
 extension View {
     /// Form sheets use the app background instead of the grouped gray.
     func sheetFormStyle() -> some View {
-        scrollContentBackground(.hidden).background(Theme.background).textCase(nil)
+        scrollContentBackground(.hidden).background(Theme.canvas).textCase(nil)
     }
 }
 

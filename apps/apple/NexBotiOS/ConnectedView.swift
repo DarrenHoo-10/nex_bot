@@ -41,10 +41,20 @@ struct ConnectedView: View {
             })
             // iOS cannot install itself: tell the person once per version and link the installer.
             .task(id: scenePhase) { await pollUpdates() }
-            .alert("新版本 \(update?.version ?? "") 可用", isPresented: Binding(get: { update != nil }, set: { if !$0 { update = nil } })) {
-                Button("下载") { if let url = update?.url { openURL(url) }; update = nil }
-                Button("稍后", role: .cancel) { skipped = update?.version ?? ""; update = nil }
-            }
+            .iosToneConfirmSheet(
+                isPresented: Binding(get: { update != nil }, set: { if !$0 { update = nil } }),
+                title: "新版本 \(update?.version ?? "") 可用",
+                confirmTitle: "下载",
+                cancelTitle: "稍后",
+                onCancel: {
+                    skipped = update?.version ?? ""
+                    update = nil
+                },
+                onConfirm: {
+                    if let url = update?.url { openURL(url) }
+                    update = nil
+                }
+            )
         #if DEBUG
             .task { await DebugHooks.runCommands(model: model, workspace: workspace, nav: nav) }
         #endif
@@ -197,7 +207,7 @@ struct NoticeBanner: View {
             Text(text).font(.footnote).foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 14).padding(.vertical, 7)
-        .glass(Capsule(), strong: true, lift: .card)
+        .iosToneFloatingSurface(Capsule())
         .frame(maxWidth: .infinity).padding(.vertical, 4)
     }
 }

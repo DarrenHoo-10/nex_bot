@@ -103,7 +103,11 @@ struct AttachmentCards: View {
             }
             if let errorText { Text(errorText).font(.caption).foregroundStyle(Theme.danger) }
         }
-        .sheet(item: $shareFile) { file in ShareSheet(url: file.url) }
+        .sheet(item: $shareFile) { file in
+            ShareSheet(url: file.url)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(IOSToneRadius.xl)
+        }
         .fullScreenCover(item: $imagePreview) { preview in NativeImageViewer(preview: preview) }
         .fullScreenCover(item: $videoPreview) { preview in ChatVideoViewer(preview: preview) { videoPreview = nil } }
         .onDebugUI { cmd, arg in
@@ -174,7 +178,7 @@ struct AttachmentCards: View {
             }
             .disabled(loading != nil).accessibilityLabel("存储 \(link.name)")
         }
-        .frame(maxWidth: 260).cardStyle(radius: 10).buttonStyle(.plain)
+        .frame(maxWidth: 260).cardStyle(radius: IOSToneRadius.md).iosTonePress(.button)
     }
 
     private func open(_ link: AttachmentLink) {
@@ -350,6 +354,8 @@ struct ImagePreview: Identifiable {
 struct NativeImageViewer: View {
     let preview: ImagePreview
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var items: [ImagePreviewItem]
     @State private var currentIndex: Int
     @State private var loadedImages: [String: (image: UIImage, data: Data?)] = [:]
@@ -388,7 +394,17 @@ struct NativeImageViewer: View {
 
     var body: some View {
         ZStack {
-            Theme.background.opacity(0.82).background(.ultraThinMaterial).ignoresSafeArea()
+            Group {
+                if reduceTransparency {
+                    Theme.canvas
+                } else {
+                    ZStack {
+                        Rectangle().fill(.ultraThinMaterial)
+                        Theme.canvas.opacity(0.84)
+                    }
+                }
+            }
+            .ignoresSafeArea()
                 .onTapGesture { dismiss() }
             if hasMultiple {
                 TabView(selection: $currentIndex) {
@@ -463,7 +479,11 @@ struct NativeImageViewer: View {
             }
         }
         .statusBarHidden()
-        .sheet(item: $shareFile) { file in ShareSheet(url: file.url) }
+        .sheet(item: $shareFile) { file in
+            ShareSheet(url: file.url)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(IOSToneRadius.xl)
+        }
         .onChange(of: currentIndex) { _, _ in
             errorText = ""
         }
@@ -505,7 +525,11 @@ struct NativeImageViewer: View {
         guard !deleting, !items.isEmpty else { return }
         let next = max(0, min(safeIndex + delta, items.count - 1))
         guard next != safeIndex else { return }
-        withAnimation(.easeInOut(duration: 0.2)) { currentIndex = next }
+        if reduceMotion {
+            currentIndex = next
+        } else {
+            withAnimation(IOSToneMotion.standard) { currentIndex = next }
+        }
     }
 
     @MainActor

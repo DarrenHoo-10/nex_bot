@@ -33,6 +33,14 @@ struct AgentMemoryTab: View {
                 PreviewCard(item: preview) { PreviewCenter.shared.items[botID] = nil }
             }
             longTerm
+                .iosToneConfirmSheet(
+                    item: $deleting,
+                    title: { _ in "撤回这条记忆？" },
+                    message: { _ in "撤回后不再用于长期记忆检索，原始消息和工作记录保留。如需一起清理，请使用下方的彻底遗忘。" },
+                    confirmTitle: { _ in "确认" },
+                    destructive: true,
+                    onConfirm: { memory in Task { await retract(memory) } }
+                )
             records
             if let engine = workspace.state?.memoryEngine, let sync = workspace.sync {
                 MemoryWorkbench(workspace: workspace, botID: botID, engine: engine)
@@ -40,12 +48,6 @@ struct AgentMemoryTab: View {
             }
         }
         .sheet(item: $editor) { target in MemoryEditorSheet(workspace: workspace, botID: botID, existing: target.memory) }
-        .alert("撤回这条记忆？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { memory in
-            Button("确认", role: .destructive) { Task { await retract(memory) } }
-            Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text("撤回后不再用于长期记忆检索，原始消息和工作记录保留。如需一起清理，请使用下方的彻底遗忘。")
-        }
         .errorAlert($errorText)
         .debugCommand { command, arg in
             switch command {
@@ -89,7 +91,7 @@ struct AgentMemoryTab: View {
                 Button("编辑") { editor = EditorTarget(memory: memory) }.buttonStyle(PillButtonStyle())
                 Spacer()
                 Button { deleting = memory } label: { Image(systemName: "trash").frame(width: 32, height: 30) }
-                    .buttonStyle(.plain).foregroundStyle(Theme.danger).accessibilityLabel("撤回\(memory.title)")
+                    .iosTonePress(.icon).foregroundStyle(Theme.danger).accessibilityLabel("撤回\(memory.title)")
             }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading).cardStyle()
@@ -104,7 +106,7 @@ struct AgentMemoryTab: View {
     @ViewBuilder private var records: some View {
         let journal = workspace.state?.journal(botID: botID) ?? []
         VStack(alignment: .leading, spacing: 8) {
-            Text("已有工作记录").font(.footnote.weight(.bold))
+            Text("已有工作记录").font(.footnote.weight(.semibold))
             if journal.isEmpty { Text("完成的工作会记录在这里。").font(.footnote).foregroundStyle(Theme.muted) }
             ForEach(journal) { entry in
                 DisclosureGroup {
@@ -148,12 +150,12 @@ struct PreviewCard: View {
                 if let arguments = item.arguments, !arguments.isEmpty {
                     DisclosureGroup("调用参数") {
                         ToolCodeBlock(text: arguments)
-                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                     }
                     .font(.footnote).tint(Theme.muted)
                 }
                 ToolCodeBlock(text: item.content.isEmpty ? "暂无内容" : item.content, maxHeight: 260)
-                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             }
         }
         .padding(12).cardStyle()
@@ -184,13 +186,12 @@ struct MemoryWorkbench: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("查找与综合").font(.footnote.weight(.bold))
+            Text("查找与综合").font(.footnote.weight(.semibold))
             VStack(alignment: .leading, spacing: 6) {
                 Text("问题或主题").font(.caption.weight(.semibold))
                 TextField("例如：我之前确定了哪些项目约束？", text: $query)
                     .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.border))
+                    .iosToneInset(radius: IOSToneRadius.md)
                     .onChange(of: query) { if query.count > 200 { query = String(query.prefix(200)) } }
                     .submitLabel(.search).onSubmit { Task { await find() } }
             }
@@ -206,7 +207,7 @@ struct MemoryWorkbench: View {
             ForEach(answers) { answer in answerCard(answer) }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("彻底遗忘").font(.footnote.weight(.bold))
+                Text("彻底遗忘").font(.footnote.weight(.semibold))
                 Text("按上面输入的主题预览清理范围。相关原文、已记录的同伴副本和综合结果一起清理，受影响的工作会停止。")
                     .font(.footnote).foregroundStyle(Theme.muted)
                 Button("预览遗忘范围") { Task { await previewForget() } }
@@ -215,12 +216,16 @@ struct MemoryWorkbench: View {
             .padding(.top, 6)
             Text(engine.footnote).font(.footnote).foregroundStyle(Theme.muted)
         }
-        .alert("确认遗忘这些记录？", isPresented: Binding(get: { pendingForget != nil }, set: { if !$0 { pendingForget = nil } }), presenting: pendingForget) { preview in
-            Button("确认", role: .destructive) { Task { await forget(preview) } }
-            Button("取消", role: .cancel) {}
-        } message: { preview in
-            Text(preview.confirmationDetail(botNames: Dictionary(workspace.bots.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })))
-        }
+        .iosToneConfirmSheet(
+            item: $pendingForget,
+            title: { _ in "确认遗忘这些记录？" },
+            message: { preview in
+                preview.confirmationDetail(botNames: Dictionary(workspace.bots.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a }))
+            },
+            confirmTitle: { _ in "确认" },
+            destructive: true,
+            onConfirm: { preview in Task { await forget(preview) } }
+        )
         .debugCommand { command, arg in
             switch command {
             case "find": query = arg; Task { await find() }
@@ -259,7 +264,7 @@ struct MemoryWorkbench: View {
                     Button { expanded[ref] = nil } label: { Text("\(title) · 收起").font(.caption.weight(.semibold)) }.buttonStyle(.plain).foregroundStyle(Theme.brand)
                     Text(content).font(.caption).textSelection(.enabled)
                         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                 }
             } else {
                 Button { Task { await expand(ref) } } label: { Text(title).font(.caption.weight(.semibold)) }.buttonStyle(.plain).foregroundStyle(Theme.brand)
