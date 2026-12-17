@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 
 /// One top-level window as WindowServer reports it. `bounds` are Quartz global points.
 public struct WindowInfo {
@@ -100,9 +101,40 @@ public enum WindowList {
     public static func windowAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> WindowInfo? {
         list(onScreenOnly: true).first { !excluding.contains($0.pid) && $0.bounds.contains(p) && $0.alpha > 0 }
     }
+
+    /// The front-most visible on-screen window at a global point across normal and floating layers (`layer >= 0`).
+    public static func topmostWindowAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> WindowInfo? {
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let info = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        let count = info.count
+        for (i, w) in info.enumerated() {
+            guard let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let b = w[kCGWindowBounds as String] as? [String: Any] else { continue }
+            if excluding.contains(owner) { continue }
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer >= 0 else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0 else { continue }
+            let rect = CGRect(dictionaryRepresentation: b as CFDictionary) ?? .zero
+            guard rect.width >= 1, rect.height >= 1, rect.contains(p) else { continue }
+            return WindowInfo(
+                pid: owner, windowId: id,
+                appName: w[kCGWindowOwnerName as String] as? String ?? "",
+                title: w[kCGWindowName as String] as? String ?? "",
+                bounds: rect, layer: layer,
+                isOnScreen: (w[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false,
+                zIndex: count - i,
+                alpha: alpha
+            )
+        }
+        return nil
+    }
 }
 
 public enum Apps {
+    public static let protectedBundleIDPrefix = "cn.nexorai.nexbot"
+
     public static func running(pid: pid_t) -> NSRunningApplication? { NSRunningApplication(processIdentifier: pid) }
 
     public static func requireRunning(pid: pid_t) throws -> NSRunningApplication {
@@ -114,10 +146,72 @@ public enum Apps {
 
     public static var frontmost: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
 
-    /// Our own process never takes input from us.
+    /// Parent PID of `pid` via sysctl (`KERN_PROC_PID`), or nil if unavailable.
+    static func parentPID(of pid: pid_t) -> pid_t? {
+        guard pid > 1 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        let rc = sysctl(&mib, u_int(mib.count), &info, &size, nil, 0)
+        guard rc == 0, size >= MemoryLayout<kinfo_proc>.size else { return nil }
+        let ppid = info.kp_eproc.e_ppid
+        return ppid > 0 ? ppid : nil
+    }
+
+    /// The test fixture app shares the prefix but must stay drivable.
+    public static let fixtureBundleID = "cn.nexorai.nexbot.computer.fixture"
+
+    static func isProtectedBundleID(_ bundleId: String?) -> Bool {
+        guard let id = bundleId?.lowercased() else { return false }
+        return id.hasPrefix(protectedBundleIDPrefix) && id != fixtureBundleID
+    }
+
+    /// Computes the set of protected PIDs: `selfPID`, its ancestor chain up to (excluding) launchd (pid 1),
+    /// and any running app whose bundle identifier starts with `cn.nexorai.nexbot`.
+    static func protectedPIDs(
+        selfPID: pid_t,
+        parentOf: (pid_t) -> pid_t?,
+        runningApps: [(pid: pid_t, bundleId: String?)]
+    ) -> Set<pid_t> {
+        var pids = Set<pid_t>()
+        if selfPID > 1 {
+            pids.insert(selfPID)
+            var current = selfPID
+            for _ in 0..<64 {
+                guard let parent = parentOf(current), parent > 1, parent != current, !pids.contains(parent) else { break }
+                pids.insert(parent)
+                current = parent
+            }
+        }
+        for app in runningApps where app.pid > 1 {
+            if isProtectedBundleID(app.bundleId) {
+                pids.insert(app.pid)
+            }
+        }
+        return pids
+    }
+
+    public static func protectedPIDs() -> Set<pid_t> {
+        let runningApps = NSWorkspace.shared.runningApplications.compactMap { app -> (pid: pid_t, bundleId: String?)? in
+            guard !app.isTerminated, app.processIdentifier > 1 else { return nil }
+            return (pid: app.processIdentifier, bundleId: app.bundleIdentifier)
+        }
+        return protectedPIDs(
+            selfPID: ProcessInfo.processInfo.processIdentifier,
+            parentOf: parentPID(of:),
+            runningApps: runningApps
+        )
+    }
+
+    static func selfTargetError() -> ToolError {
+        ToolError("self_target", "nex-computer does not operate NexBot or its own process")
+    }
+
+    /// NexBot, this driver, and its host ancestor chain never take input from us.
     public static func assertNotSelf(_ pid: pid_t) throws {
-        if pid == ProcessInfo.processInfo.processIdentifier {
-            throw ToolError("self_target", "nex-computer does not operate its own process")
+        guard pid > 1 else { return }
+        if protectedPIDs().contains(pid) || isProtectedBundleID(running(pid: pid)?.bundleIdentifier) {
+            throw selfTargetError()
         }
     }
 }

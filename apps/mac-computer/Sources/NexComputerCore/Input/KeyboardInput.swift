@@ -4,13 +4,83 @@ import ApplicationServices
 import Carbon.HIToolbox
 
 enum KeyboardInput {
+    enum ValueReadDecision: Equatable {
+        case allowed
+        case skipSecure
+        case skipUncertain
+    }
+
+    static func classifyValueRead(
+        snapshotIsSecure: Bool,
+        roleError: AXError,
+        roleValue: AnyObject?,
+        subroleError: AXError,
+        subroleValue: AnyObject?
+    ) -> ValueReadDecision {
+        if snapshotIsSecure { return .skipSecure }
+        guard roleError == .success, let role = roleValue as? String, !role.isEmpty else {
+            return .skipUncertain
+        }
+        if role == "AXSecureTextField" { return .skipSecure }
+        switch subroleError {
+        case .success:
+            if let subrole = subroleValue as? String {
+                return subrole == "AXSecureTextField" ? .skipSecure : .allowed
+            }
+            if subroleValue == nil || subroleValue is NSNull {
+                return .allowed
+            }
+            return .skipUncertain
+        case .attributeUnsupported, .noValue:
+            return .allowed
+        default:
+            return .skipUncertain
+        }
+    }
+
+    static func valueReadDecision(for node: AXNode, snapshotIsSecure: Bool) -> ValueReadDecision {
+        if snapshotIsSecure { return .skipSecure }
+        var rawRole: CFTypeRef?
+        let roleErr = AXUIElementCopyAttributeValue(node.element, kAXRoleAttribute as CFString, &rawRole)
+        var rawSubrole: CFTypeRef?
+        let subroleErr = AXUIElementCopyAttributeValue(node.element, kAXSubroleAttribute as CFString, &rawSubrole)
+        return classifyValueRead(
+            snapshotIsSecure: snapshotIsSecure,
+            roleError: roleErr,
+            roleValue: rawRole,
+            subroleError: subroleErr,
+            subroleValue: rawSubrole
+        )
+    }
+
+    static func applySetValue(
+        initialDecision: ValueReadDecision,
+        writeValue: () throws -> Bool,
+        readbackDecision: () -> ValueReadDecision,
+        readValue: () -> String?,
+        expected: String,
+        background: Bool
+    ) throws -> ToolResult {
+        guard try writeValue() else {
+            throw ToolError(background ? "background_unavailable" : "invalid_arguments", "Element rejected AXValue")
+        }
+        if initialDecision != .allowed || readbackDecision() != .allowed {
+            return inputResult("ax-value")
+        }
+        guard readValue() == expected else {
+            throw ToolError("internal_error", "AXValue read-back did not match",
+                            structured: inputResult("ax-value").structured, completion: 2)
+        }
+        return inputResult("ax-value", confirmed: true)
+    }
+
     /// Only target the token's element for AX writes. For key events we also need verified focus.
     private static func withFocus(_ target: InputTarget, action: (AXNode?) async throws -> ToolResult) async throws -> ToolResult {
         try await target.deliver {
             guard let node = target.element else {
-                let current = target.app?.focusedElement
-                return try await action(current.flatMap { target.owns($0) ? $0 : nil })
+                return try await action(target.app?.focusedElement)
             }
+            try target.requireConfirmedOwnership(of: node)
             if node.focused { return try await action(node) }
             let previous = target.background ? target.app?.focusedElement : nil
             let frontmost = previous == nil ? nil : Apps.frontmost?.processIdentifier
@@ -20,7 +90,7 @@ enum KeyboardInput {
                 if changed, let previous, let window = target.window, let frontmost,
                    previous.pid == window.pid, !CFEqual(previous.element, node.element),
                    target.app?.node(kAXFocusedWindowAttribute)?.windowID == window.windowId,
-                   let current = target.app?.focusedElement, CFEqual(current.element, node.element),
+                   PointerInput.isFieldFocused(node, app: target.app),
                    Apps.frontmost?.processIdentifier == frontmost {
                     previous.set(kAXFocusedAttribute, kCFBooleanTrue)
                 }
@@ -31,8 +101,7 @@ enum KeyboardInput {
 
     private static func requireFocus(_ target: InputTarget) throws {
         guard let node = target.element else { return }
-        if node.focused { return }
-        if let current = target.app?.focusedElement, CFEqual(node.element, current.element) { return }
+        if PointerInput.isFieldFocused(node, app: target.app) { return }
         throw ToolError(target.background ? "background_unavailable" : "timeout",
                         "Cannot confirm focus on the target element")
     }
@@ -51,7 +120,7 @@ enum KeyboardInput {
                 if hotkey, let result = try MenuInput.shortcut(chord, target: target) {
                     return result
                 }
-                if !hotkey, chord.flags.isEmpty, let node, chord.code == kVK_Return || chord.code == kVK_Escape {
+                if !hotkey, chord.flags.isEmpty, let node, target.owns(node), chord.code == kVK_Return || chord.code == kVK_Escape {
                     let cancel = chord.code == kVK_Escape
                     let action = cancel ? kAXCancelAction : kAXConfirmAction
                     let via = cancel ? "ax-cancel" : "ax-confirm"
@@ -70,16 +139,30 @@ enum KeyboardInput {
         let target = try InputTarget(args)
         if text.isEmpty { return inputResult("noop", confirmed: true) }
         return try await withFocus(target) { node in
-            if target.background, let node, node.isText || node.isSecure || node.isSettable(kAXSelectedTextAttribute) {
-                guard node.enabled else { throw ToolError("element_disabled", "Text field is disabled") }
-                let secure = target.secureToken || node.isSecure
-                let result = try await insert(text, ticket: target.ticket, secure: secure, read: {
-                    node.isSecure ? nil : node.value
-                }, write: { attribute, value, via in
-                    guard node.isSettable(attribute) else { return false }
-                    return try write(value as CFString, attribute: attribute, node: node, via: via, ticket: target.ticket)
-                })
-                if let result { return result }
+            if target.background, let node {
+                switch target.ownership(of: node) {
+                case .owned:
+                    if node.isText || node.isSecure || target.secureToken || node.isSettable(kAXSelectedTextAttribute) {
+                        guard node.enabled else { throw ToolError("element_disabled", "Text field is disabled") }
+                        if target.element == nil,
+                           let focusedWindow = target.app?.node(kAXFocusedWindowAttribute)?.windowID,
+                           focusedWindow != 0, let window = target.window, focusedWindow != window.windowId {
+                            throw ToolError("background_unavailable", "Focused element is not in the target window")
+                        }
+                        let initialDecision = valueReadDecision(for: node, snapshotIsSecure: target.secureToken)
+                        let result = try await insert(text, ticket: target.ticket, secure: initialDecision != .allowed, read: {
+                            valueReadDecision(for: node, snapshotIsSecure: target.secureToken) == .allowed ? node.value : nil
+                        }, write: { attribute, value, via in
+                            guard node.isSettable(attribute) else { return false }
+                            return try write(value as CFString, attribute: attribute, node: node, via: via, ticket: target.ticket)
+                        })
+                        if let result { return result }
+                    }
+                case .unknown:
+                    throw ToolError("background_unavailable", "Cannot confirm focused element belongs to the target window")
+                case .otherWindow:
+                    break
+                }
             }
             try requireFocus(target)
             return try await InputEvents.run(target) { try await $0.type(text, delay: delay) }
@@ -151,20 +234,20 @@ enum KeyboardInput {
             payload = string as CFString
         }
         let apply: (AXNode?) async throws -> ToolResult = { _ in
-            let secure = target.secureToken || node.isSecure
-            guard try write(payload, attribute: kAXValueAttribute, node: node, via: "ax-value", ticket: target.ticket) else {
-                throw ToolError(target.background ? "background_unavailable" : "invalid_arguments", "Element rejected AXValue")
-            }
-            if secure { return inputResult("ax-value") }
-            guard node.value == expected else {
-                throw ToolError("internal_error", "AXValue read-back did not match",
-                                structured: inputResult("ax-value").structured, completion: 2)
-            }
-            return inputResult("ax-value", confirmed: true)
+            try target.requireConfirmedOwnership(of: node)
+            let initialDecision = valueReadDecision(for: node, snapshotIsSecure: target.secureToken)
+            return try applySetValue(
+                initialDecision: initialDecision,
+                writeValue: { try write(payload, attribute: kAXValueAttribute, node: node, via: "ax-value", ticket: target.ticket) },
+                readbackDecision: { valueReadDecision(for: node, snapshotIsSecure: target.secureToken) },
+                readValue: { node.value },
+                expected: expected,
+                background: target.background
+            )
         }
         // A text field runs the app's edit handlers (delegates, bindings) only while it is being edited.
         // Writing AXValue to an idle field changes what it shows but the app never hears about it.
-        if node.isText || node.isSecure { return try await withFocus(target, action: apply) }
+        if node.isText || node.isSecure || target.secureToken { return try await withFocus(target, action: apply) }
         return try await target.deliver { try await apply(node) }
     }
 }

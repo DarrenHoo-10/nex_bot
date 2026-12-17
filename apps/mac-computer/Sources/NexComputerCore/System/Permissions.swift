@@ -8,12 +8,20 @@ public struct PermissionStatus: Sendable {
     public let screenRecording: Bool
     public let screenRecordingCapturable: Bool
     public let probeError: String?
+    public let emergencyStopAvailable: Bool
 
-    public init(accessibility: Bool, screenRecording: Bool, screenRecordingCapturable: Bool, probeError: String? = nil) {
+    public init(
+        accessibility: Bool,
+        screenRecording: Bool,
+        screenRecordingCapturable: Bool,
+        probeError: String? = nil,
+        emergencyStopAvailable: Bool = false
+    ) {
         self.accessibility = accessibility
         self.screenRecording = screenRecording
         self.screenRecordingCapturable = screenRecordingCapturable
         self.probeError = probeError
+        self.emergencyStopAvailable = emergencyStopAvailable
     }
 }
 
@@ -27,15 +35,22 @@ public enum PermissionsProbe {
         if prompt && !screen {
             screen = CGRequestScreenCaptureAccess()
         }
+        let emergencyStop = InputGuard.shared.emergencyStopAvailable
         guard screen || prompt else {
-            return PermissionStatus(accessibility: ax, screenRecording: false, screenRecordingCapturable: false)
+            return PermissionStatus(
+                accessibility: ax,
+                screenRecording: false,
+                screenRecordingCapturable: false,
+                emergencyStopAvailable: emergencyStop
+            )
         }
         let (capturable, probeError) = await probeScreenCaptureKit(timeoutSeconds: probeTimeoutSeconds)
         return PermissionStatus(
             accessibility: ax,
             screenRecording: screen || capturable,
             screenRecordingCapturable: capturable,
-            probeError: probeError
+            probeError: probeError,
+            emergencyStopAvailable: emergencyStop
         )
     }
 

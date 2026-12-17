@@ -32,7 +32,7 @@ extension ToolArgs {
         return n
     }
 
-    /// TargetResolver uses narrowing initializers. Reject out-of-range IDs before calling it.
+    /// TargetResolver uses narrowing initializers. Reject out-of-range or conflicting IDs before calling it.
     func checkInputIDs() throws {
         let nested = try object("target")
         for source in [self, nested].compactMap({ $0 }) {
@@ -45,6 +45,24 @@ extension ToolArgs {
         }
         if let d = nested?.raw["display_id"]?.intValue, CGDirectDisplayID(exactly: d) == nil {
             throw ToolError.invalid("invalid display_id")
+        }
+        let scope = try string("scope")
+        let kind = try nested?.string("kind")
+        if let scope, let kind, scope != kind {
+            throw ToolError.invalid("conflicting scope and target.kind")
+        }
+        if scope == "desktop" || kind == "desktop" {
+            if has("pid") || has("window_id") || nested?.has("pid") == true || nested?.has("window_id") == true {
+                throw ToolError.invalid("cannot combine desktop target with pid or window_id")
+            }
+        }
+        if let nested {
+            if let topPid = try int("pid"), let nestedPid = try nested.int("pid"), topPid != nestedPid {
+                throw ToolError.invalid("conflicting pid between target and top-level arguments")
+            }
+            if let topWid = try int("window_id"), let nestedWid = try nested.int("window_id"), topWid != nestedWid {
+                throw ToolError.invalid("conflicting window_id between target and top-level arguments")
+            }
         }
     }
 }
@@ -95,17 +113,112 @@ struct InputTarget {
             throw ToolError("screen_locked", "Unlock the screen before sending input")
         }
         if let element {
-            guard element.isAlive, owns(element) else {
+            guard element.isAlive else {
                 throw ToolError("stale_element", "Element is gone or no longer belongs to this window")
             }
+            try requireConfirmedOwnership(of: element)
             guard element.enabled else { throw ToolError("element_disabled", "Element is disabled") }
         }
     }
 
+    enum WindowOwnership: Equatable {
+        case owned
+        case otherWindow
+        case unknown
+    }
+
+    struct OwnershipChainNode {
+        let windowID: CGWindowID
+        let matchesTargetWindow: Bool
+        let isApplication: Bool
+    }
+
+    static func evaluateOwnership(
+        targetPID: pid_t,
+        targetWindowID: CGWindowID,
+        nodePID: pid_t,
+        windowNodeID: CGWindowID?,
+        windowNodeMatchesTarget: Bool,
+        selfWindowID: CGWindowID,
+        selfMatchesTarget: Bool,
+        ancestors: [OwnershipChainNode]
+    ) -> WindowOwnership {
+        guard targetWindowID != 0, nodePID == targetPID else { return .otherWindow }
+        if windowNodeMatchesTarget || selfMatchesTarget { return .owned }
+        if let windowNodeID, windowNodeID != 0 {
+            return windowNodeID == targetWindowID ? .owned : .otherWindow
+        }
+        if selfWindowID != 0 {
+            return selfWindowID == targetWindowID ? .owned : .otherWindow
+        }
+        for ancestor in ancestors {
+            if ancestor.isApplication { break }
+            if ancestor.matchesTargetWindow { return .owned }
+            if ancestor.windowID != 0 {
+                return ancestor.windowID == targetWindowID ? .owned : .otherWindow
+            }
+        }
+        return .unknown
+    }
+
+    func ownership(of node: AXNode) -> WindowOwnership {
+        guard let window, window.windowId != 0, node.pid == window.pid else { return .otherWindow }
+        let winNode = node.windowNode
+        let winNodeID = winNode?.windowID
+        if let winNodeID, winNodeID != 0 {
+            return winNodeID == window.windowId ? .owned : .otherWindow
+        }
+        let selfID = node.windowID
+        if selfID != 0 {
+            return selfID == window.windowId ? .owned : .otherWindow
+        }
+        // Unknown window ID (0): require explicit AXWindow match via kAXWindow or parent chain.
+        let targetAXWindow = WindowList.axWindow(pid: window.pid, windowId: window.windowId)
+        let winMatches = winNode.flatMap { wn in targetAXWindow.map { CFEqual(wn.element, $0.element) } } ?? false
+        let selfMatches = targetAXWindow.map { CFEqual(node.element, $0.element) } ?? false
+        if winMatches || selfMatches { return .owned }
+
+        var ancestors: [OwnershipChainNode] = []
+        var seen: [AXUIElement] = [node.element]
+        var current = node.parent
+        for _ in 0..<64 {
+            guard let ancestor = current else { break }
+            if seen.contains(where: { CFEqual($0, ancestor.element) }) { break }
+            seen.append(ancestor.element)
+            let isApp = ancestor.role == kAXApplicationRole
+            let matches = targetAXWindow.map { CFEqual(ancestor.element, $0.element) } ?? false
+            let cid = isApp ? 0 : ancestor.windowID
+            ancestors.append(OwnershipChainNode(windowID: cid, matchesTargetWindow: matches, isApplication: isApp))
+            if isApp || matches || cid != 0 { break }
+            current = ancestor.parent
+        }
+        return Self.evaluateOwnership(
+            targetPID: window.pid,
+            targetWindowID: window.windowId,
+            nodePID: node.pid,
+            windowNodeID: winNodeID,
+            windowNodeMatchesTarget: winMatches,
+            selfWindowID: selfID,
+            selfMatchesTarget: selfMatches,
+            ancestors: ancestors
+        )
+    }
+
+    func requireConfirmedOwnership(
+        of node: AXNode,
+        unknownMessage: String = "Cannot confirm element belongs to the target window"
+    ) throws {
+        switch ownership(of: node) {
+        case .owned: return
+        case .otherWindow:
+            throw ToolError("stale_element", "Element is gone or no longer belongs to this window")
+        case .unknown:
+            throw ToolError("background_unavailable", unknownMessage)
+        }
+    }
+
     func owns(_ node: AXNode) -> Bool {
-        guard let window, node.pid == window.pid else { return false }
-        let id = node.windowNode?.windowID ?? node.windowID
-        return id == 0 || id == window.windowId
+        ownership(of: node) == .owned
     }
 
     func hit(at point: CGPoint) -> AXNode? {
@@ -177,14 +290,64 @@ struct InputTarget {
         return try visible(CGPoint(x: frame.midX, y: frame.midY))
     }
 
+    static func checkDesktopPointer(
+        topWindowPID: pid_t?,
+        hitElementPID: pid_t?,
+        protectedPIDs: Set<pid_t>
+    ) throws {
+        if let topWindowPID, protectedPIDs.contains(topWindowPID) {
+            throw Apps.selfTargetError()
+        }
+        if let hitElementPID, hitElementPID > 0, protectedPIDs.contains(hitElementPID) {
+            throw Apps.selfTargetError()
+        }
+    }
+
+    static func checkDesktopKeyboard(
+        frontmostPID: pid_t?,
+        focusedElementPID: pid_t?,
+        protectedPIDs: Set<pid_t>
+    ) throws {
+        if let frontmostPID, protectedPIDs.contains(frontmostPID) {
+            throw Apps.selfTargetError()
+        }
+        if let focusedElementPID, focusedElementPID > 0, protectedPIDs.contains(focusedElementPID) {
+            throw Apps.selfTargetError()
+        }
+    }
+
+    private static func checkDesktopPointer(at point: CGPoint) throws {
+        let topPID = WindowList.topmostWindowAt(point)?.pid
+        let hitPID = AXNode.systemWide.element(at: point)?.pid
+        var protected = Apps.protectedPIDs()
+        for pid in [topPID, hitPID].compactMap({ $0 }) where pid > 1 {
+            if Apps.isProtectedBundleID(Apps.running(pid: pid)?.bundleIdentifier) {
+                protected.insert(pid)
+            }
+        }
+        try checkDesktopPointer(topWindowPID: topPID, hitElementPID: hitPID, protectedPIDs: protected)
+    }
+
+    private static func checkDesktopKeyboard() throws {
+        let frontPID = Apps.frontmost?.processIdentifier
+        let focusedPID = AXNode.systemWide.focusedElement?.pid
+        var protected = Apps.protectedPIDs()
+        for pid in [frontPID, focusedPID].compactMap({ $0 }) where pid > 1 {
+            if Apps.isProtectedBundleID(Apps.running(pid: pid)?.bundleIdentifier) {
+                protected.insert(pid)
+            }
+        }
+        try checkDesktopKeyboard(frontmostPID: frontPID, focusedElementPID: focusedPID, protectedPIDs: protected)
+    }
+
     private func visible(_ point: CGPoint) throws -> CGPoint {
         if let window {
             guard window.isOnScreen, window.bounds.contains(point),
                   WindowList.axWindow(pid: window.pid, windowId: window.windowId)?.minimized != true else {
                 throw ToolError("window_not_visible", "Target point must be inside an on-screen, unminimized window")
             }
-        } else if let owner = WindowList.windowAt(point)?.pid {
-            try Apps.assertNotSelf(owner)
+        } else {
+            try Self.checkDesktopPointer(at: point)
         }
         return point
     }
@@ -227,18 +390,74 @@ struct InputTarget {
                     throw ToolError("timeout", "Target is no longer frontmost")
                 }
             }
-        } else if let pid = Apps.frontmost?.processIdentifier, point == nil {
-            try Apps.assertNotSelf(pid)
+        } else if let point {
+            try Self.checkDesktopPointer(at: point)
+        } else {
+            try Self.checkDesktopKeyboard()
         }
         // Accessibility hit testing may have blocked while Esc was pressed.
         try ticket.check()
+    }
+
+    enum RestoreDecision: Equatable {
+        case none
+        case restoreApp
+        case restoreWindow
     }
 
     static func mayRestore(frontmost: pid_t?, focused: CGWindowID?, target: WindowInfo) -> Bool {
         frontmost == target.pid && focused == target.windowId && target.windowId != 0
     }
 
-    /// Restore only while our target still owns the foreground.
+    static func restoreDecision(
+        previousPID: pid_t?,
+        previousWindowID: CGWindowID?,
+        previousTerminated: Bool,
+        frontmostPID: pid_t?,
+        focusedWindowID: CGWindowID?,
+        target: WindowInfo,
+        appActivatedByUs: Bool
+    ) -> RestoreDecision {
+        guard let previousPID, !previousTerminated, frontmostPID == target.pid else { return .none }
+        if previousPID == target.pid {
+            guard let previousWindowID, previousWindowID != 0, previousWindowID != target.windowId else { return .none }
+            return mayRestore(frontmost: frontmostPID, focused: focusedWindowID, target: target) ? .restoreWindow : .none
+        }
+        return appActivatedByUs ? .restoreApp : .none
+    }
+
+    static func deliverWithRestore(
+        activate: () async throws -> Void,
+        action: () async throws -> ToolResult,
+        restore: () async -> Bool
+    ) async throws -> ToolResult {
+        let result: ToolResult
+        do {
+            try await activate()
+            result = try await action()
+        } catch var toolError as ToolError {
+            if !(await restore()) {
+                var fields = toolError.structured?.objectValue ?? [:]
+                fields["focus_restored"] = .bool(false)
+                toolError.structured = .object(fields)
+            }
+            throw toolError
+        } catch {
+            if !(await restore()) {
+                throw ToolError("internal_error", "\(error)", structured: ["focus_restored": .bool(false)], completion: 2)
+            }
+            throw error
+        }
+        guard await restore() else {
+            var fields = result.structured?.objectValue ?? [:]
+            fields["focus_restored"] = .bool(false)
+            throw ToolError("timeout", "Input sent but could not restore previous focus",
+                            structured: .object(fields), completion: 2)
+        }
+        return result
+    }
+
+    /// Restore previous foreground app/window when the switch was caused by this operation.
     func deliver(_ action: () async throws -> ToolResult) async throws -> ToolResult {
         try ticket.check()
         guard foreground, let window else { return try await action() }
@@ -247,56 +466,82 @@ struct InputTarget {
             throw ToolError("timeout", "Cannot raise the requested window")
         }
         let previous = Apps.frontmost
-        let sameApp = previous?.processIdentifier == window.pid
-        let previousWindow = sameApp ? app?.node(kAXFocusedWindowAttribute) : nil
+        let previousPID = previous?.processIdentifier
+        let sameApp = previousPID == window.pid
+        let previousWindow = sameApp
+            ? app?.node(kAXFocusedWindowAttribute)
+            : previousPID.flatMap { AXNode.application(pid: $0).node(kAXFocusedWindowAttribute) }
         let previousID = previousWindow?.windowID
+        var appActivatedByUs = false
+
         func restore() async -> Bool {
-            guard let previous, !previous.isTerminated,
-                  Apps.frontmost?.processIdentifier == window.pid else { return true }
-            if sameApp && (previousID == nil || previousID == 0 || previousID == window.windowId) { return true }
-            let focused = app?.node(kAXFocusedWindowAttribute)?.windowID
-            guard Self.mayRestore(frontmost: Apps.frontmost?.processIdentifier, focused: focused,
-                                  target: window) else { return true }
-            if let previousWindow {
-                guard previousWindow.windowID == previousID else { return true }
+            let decision = Self.restoreDecision(
+                previousPID: previousPID,
+                previousWindowID: previousID,
+                previousTerminated: previous?.isTerminated ?? true,
+                frontmostPID: Apps.frontmost?.processIdentifier,
+                focusedWindowID: app?.node(kAXFocusedWindowAttribute)?.windowID,
+                target: window,
+                appActivatedByUs: appActivatedByUs
+            )
+            switch decision {
+            case .none:
+                return true
+            case .restoreWindow:
+                guard let previousWindow, previousWindow.windowID == previousID else { return true }
                 return previousWindow.perform(kAXRaiseAction)
+            case .restoreApp:
+                guard let previous else { return true }
+                await MainActor.run {
+                    if Apps.frontmost?.processIdentifier == window.pid {
+                        _ = previous.activate(options: [])
+                    }
+                }
+                let restored = await Task.detached { () -> Bool in
+                    for _ in 0..<40 {
+                        if let pid = Apps.frontmost?.processIdentifier, pid != window.pid { return true }
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                    return Apps.frontmost?.processIdentifier != window.pid
+                }.value
+                if restored, let previousWindow, let previousID, previousID != 0,
+                   Apps.frontmost?.processIdentifier == previousPID,
+                   AXNode.application(pid: previous.processIdentifier).node(kAXFocusedWindowAttribute)?.windowID != previousID {
+                    _ = previousWindow.perform(kAXRaiseAction)
+                }
+                return restored
             }
-            await MainActor.run {
-                if Apps.frontmost?.processIdentifier == window.pid { previous.activate(options: []) }
-            }
-            for _ in 0..<40 {
-                if let pid = Apps.frontmost?.processIdentifier, pid != window.pid { return true }
-                try? await Task.sleep(nanoseconds: 20_000_000)
-            }
-            return Apps.frontmost?.processIdentifier != window.pid
         }
 
-        let result: ToolResult
-        do {
-            try ticket.check()
-            let deadline = ProcessInfo.processInfo.systemUptime + 0.8
-            _ = await MainActor.run { target.activate(options: []) }
-            AXUIElementSetMessagingTimeout(axWindow.element, 0.3)
-            axWindow.perform(kAXRaiseAction)
-            while ProcessInfo.processInfo.systemUptime < deadline {
-                if Apps.frontmost?.processIdentifier == window.pid && isRaised(window) { break }
-                try await ticket.pause(ms: 15)
-            }
-            guard ProcessInfo.processInfo.systemUptime < deadline else {
-                throw ToolError("timeout", "Target window did not become frontmost within 800 ms")
-            }
-            try ticket.check()
-            result = try await action()
-            // Allow the WindowServer to route the final HID pair before restoring focus.
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        } catch {
-            _ = await restore()
-            throw error
-        }
-        guard await restore() else {
-            throw ToolError("timeout", "Input sent but could not restore previous focus", structured: result.structured, completion: 2)
-        }
-        return result
+        return try await Self.deliverWithRestore(
+            activate: {
+                try ticket.check()
+                let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+                if !sameApp { appActivatedByUs = true }
+                _ = await MainActor.run { target.activate(options: []) }
+                AXUIElementSetMessagingTimeout(axWindow.element, 0.3)
+                axWindow.perform(kAXRaiseAction)
+                var raised = false
+                while ProcessInfo.processInfo.systemUptime < deadline {
+                    if Apps.frontmost?.processIdentifier == window.pid && isRaised(window) {
+                        raised = true
+                        break
+                    }
+                    try await ticket.pause(ms: 15)
+                }
+                guard raised else {
+                    throw ToolError("timeout", "Target window did not become frontmost within 800 ms")
+                }
+                try ticket.check()
+            },
+            action: {
+                let result = try await action()
+                // Allow the WindowServer to route the final HID pair before restoring focus.
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                return result
+            },
+            restore: restore
+        )
     }
 
     private func isRaised(_ window: WindowInfo) -> Bool {

@@ -22,14 +22,46 @@ public enum ActTools {
     ]
     private static let pointer = point.merging(modifierFields) { _, new in new }
 
+    static func annotatingEmergencyStop(_ result: ToolResult, available: Bool) -> ToolResult {
+        guard !available else { return result }
+        var fields = result.structured?.objectValue ?? [:]
+        fields["emergency_stop_available"] = .bool(false)
+        var copy = result
+        copy.structured = .object(fields)
+        return copy
+    }
+
+    static func annotatingEmergencyStop(_ error: ToolError, available: Bool) -> ToolError {
+        guard !available else { return error }
+        var fields = error.structured?.objectValue ?? [:]
+        fields["emergency_stop_available"] = .bool(false)
+        var copy = error
+        copy.structured = .object(fields)
+        return copy
+    }
+
+    static func executeWrite(
+        guard inputGuard: InputGuard,
+        args: ToolArgs,
+        run: (ToolArgs) async throws -> ToolResult
+    ) async throws -> ToolResult {
+        let ticket = try inputGuard.begin()
+        do {
+            let result = try await run(args)
+            return annotatingEmergencyStop(result, available: ticket.emergencyStopAvailable)
+        } catch var error as ToolError {
+            error = annotatingEmergencyStop(error, available: ticket.emergencyStopAvailable)
+            throw error
+        }
+    }
+
     private static func tool(_ name: String, _ description: String, base: [String: JSONValue] = target,
                              fields: [String: JSONValue] = [:], required: [String] = [],
                              run: @escaping (ToolArgs) async throws -> ToolResult) -> ToolSpec {
         let props = base.merging(fields) { _, new in new }
         return ToolSpec(name: name, description: description, inputSchema: Schema.object(props, required: required),
                         isWrite: true) { args in
-            _ = try InputGuard.shared.begin()
-            return try await run(args)
+            try await executeWrite(guard: .shared, args: args, run: run)
         }
     }
 

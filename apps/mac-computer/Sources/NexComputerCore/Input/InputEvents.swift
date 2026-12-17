@@ -159,6 +159,9 @@ final class InputEvents {
                 if !target.background, let window = target.window, Apps.frontmost?.processIdentifier != window.pid {
                     throw ToolError("timeout", "Target lost focus during drag")
                 }
+                if target.window == nil {
+                    try target.checkDestination(at: sample.point)
+                }
                 let event = try mouse(sample.type, sample.point, path.button)
                 post(event)
                 release.location = sample.point
