@@ -84,9 +84,9 @@ public struct Approval: RowBacked {
     public var title: String { ToolLabels.approvalTitle(toolName) }
     /// Core supplies the scope only when it supports remembered approvals.
     public var rememberLabel: String? { row.string("remember_label").flatMap { $0.isEmpty ? nil : $0 } }
-    /// True when Core disables "始终允许" (e.g. cross-origin secret usage).
+    /// True when Core disables "始终允许" (e.g. plan proposals or cross-origin secret usage).
     public var rememberDisabled: Bool { row.bool("remember_disabled") ?? false }
-    public var canRemember: Bool { !rememberDisabled && rememberLabel != nil }
+    public var canRemember: Bool { !rememberDisabled && !isPlanProposal && rememberLabel != nil }
     /// True when this pending approval is a task plan proposal (`plan.propose`).
     public var isPlanProposal: Bool { toolName == "plan.propose" }
 }

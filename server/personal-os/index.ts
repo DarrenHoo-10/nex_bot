@@ -78,7 +78,7 @@ import { CLI_ATTACH_MAX_BYTES } from "../../shared/cli-agents.ts";
 import { requestBody as body } from "./http-body.ts";
 import { modelLimitScope, type ModelCatalogConfig } from "./model-limits.ts";
 import { ClientDownloadsSource, type ClientDownloadsOptions } from "./client-downloads.ts";
-import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, revokeApprovalRule } from "./approval-rules.ts";
+import { approvalRuleLabel, approvalRuleScope, approvalRules, formatSecretRefsForDisplay, isApprovalRememberDisabled, revokeApprovalRule } from "./approval-rules.ts";
 import { Vault, VaultError, type DismissResult, type SubmitResult } from "./vault.ts";
 import { ClientUpdateSource, type OssReleaseMirror } from "./client-updates.ts";
 import { LINUX_INSTALL_PATH, linuxInstallCommand, linuxInstallScript } from "./linux-install.ts";
@@ -568,11 +568,11 @@ export async function createPersonalApp(options: AppOptions) {
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
-        const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[] };
+        const snapshot = JSON.parse(String(approval.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean; secretMismatchScenes?: string[]; rememberDisabled?: boolean };
         const mismatch = snapshot.secretOriginMismatch === true;
         return {
           ...approval,
-          remember_disabled: mismatch || approval.tool_name === "plan.propose",
+          remember_disabled: snapshot.rememberDisabled === true || isApprovalRememberDisabled(String(approval.tool_name), { secretOriginMismatch: mismatch }),
           remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
         };

@@ -27,6 +27,7 @@ import {
 import { Vault } from "./vault.ts";
 import { validatePlanProposal, validatePlanUpdate } from "./task-plans.ts";
 import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
+import { matchApprovalRule } from "./approval-rules.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
@@ -190,7 +191,13 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
       }
     }
   }
-  return { policy, local, resourceVersion, approvalRequired, secretOriginMismatch, secretMismatchScenes, secretRefs };
+  const appliedApprovalRule = approvalRequired
+    ? matchApprovalRule(store, botId, args, Number(policy.version), resourceVersion, { secretOriginMismatch })
+    : undefined;
+  if (appliedApprovalRule) {
+    approvalRequired = false;
+  }
+  return { policy, local, resourceVersion, approvalRequired, appliedApprovalRule, secretOriginMismatch, secretMismatchScenes, secretRefs };
 }
 
 function validateSecretReferences(store: CoreStore, action: string, args: Record<string, unknown>): SecretRef[] {

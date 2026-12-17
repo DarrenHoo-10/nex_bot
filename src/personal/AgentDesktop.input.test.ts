@@ -449,6 +449,12 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     await act(async () => { buttons[1].click(); });
     expect(fixture.api).toHaveBeenCalledWith("approvals", { id: "approval", hash: "digest", allow: true, remember: true });
   });
+  it("hides Always allow when remember_disabled is true", async () => {
+    state.approvals = [{ id: "approval-restricted", bot_id: "agent", argument_hash: "digest-restricted", tool_name: "web.fetch", arguments_json: '{"action":"web.fetch","url":"https://unregistered.example.test"}', authorization_snapshot_json: '{"secretOriginMismatch":true}', remember_label: "使用密钥「API」· 目标域名不一致", remember_disabled: true } as unknown as State["approvals"][number]];
+    await act(async () => { window.dispatchEvent(new Event("focus")); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>(".approval .actions button")];
+    expect(buttons.map((button) => button.textContent)).toEqual(["允许一次", "拒绝"]);
+  });
   it("opens a read-only routine and allows only confirmed shutdown or deletion", async () => {
     state.routines = [{ id: "r", bot_id: "agent", name: "例行巡检", prompt: "检查状态", schedule_kind: "interval", task_kind: "monitor", interval_ms: 300000, enabled: 1, next_due_at: 1900000000000 }];
     state.occurrences = [{ id: "occ", bot_id: "agent", name: "例行巡检", status: "skipped", reason: "已过期", scheduled_at: 1800000000000 }];
