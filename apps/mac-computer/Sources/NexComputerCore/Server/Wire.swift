@@ -44,16 +44,27 @@ public enum Wire {
 
     /// Handles one request line and returns the response line (without the trailing newline).
     public static func handle(line: String) async -> String {
+        await handle(line: line, parsedRequest: nil, requestId: nil)
+    }
+
+    /// Handles one request line with an optional pre-parsed JSON object and request id so early
+    /// cancellation can still reply with the original request id.
+    static func handle(line: String, parsedRequest: JSONValue?, requestId: JSONValue?) async -> String {
         if Task.isCancelled {
-            return errorLine(id: .null, code: "user_aborted", message: "request cancelled")
+            let resolvedId = requestId ?? parsedRequest?["id"] ?? (try? JSONValue.parse(line))?["id"] ?? .null
+            return errorLine(id: resolvedId, code: "user_aborted", message: "request cancelled")
         }
         let request: JSONValue
-        do {
-            request = try JSONValue.parse(line)
-        } catch {
-            return errorLine(id: .null, code: "parse_error", message: "request is not valid JSON")
+        if let parsedRequest {
+            request = parsedRequest
+        } else {
+            do {
+                request = try JSONValue.parse(line)
+            } catch {
+                return errorLine(id: requestId ?? .null, code: "parse_error", message: "request is not valid JSON")
+            }
         }
-        let id = request["id"] ?? .null
+        let id = requestId ?? request["id"] ?? .null
         guard let method = request["method"]?.stringValue else {
             return errorLine(id: id, code: "invalid_request", message: "missing method")
         }
@@ -79,6 +90,9 @@ public enum Wire {
             logToolCall(name: name, elapsedMs: elapsedMs, result: result)
             return resultLine(id: id, result.toJSON())
         case "frame/capture":
+            if Task.isCancelled {
+                return errorLine(id: id, code: "user_aborted", message: "request cancelled")
+            }
             do {
                 return resultLine(id: id, try await FrameCapture.capture(ToolArgs(json: request["params"])))
             } catch let error as ToolError {
@@ -219,6 +233,7 @@ final class LineWriter: @unchecked Sendable {
     private let writeQueue: DispatchQueue
     private var closed = false
     private var pendingAsyncWrites = 0
+    private var pendingControlWrites = 0
 
     init(fd: Int32) {
         self.fd = fd
@@ -286,6 +301,22 @@ final class LineWriter: @unchecked Sendable {
         stateLock.unlock()
     }
 
+    private func reserveControlWriteSlot(maxPending: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if closed || pendingControlWrites >= maxPending {
+            return false
+        }
+        pendingControlWrites += 1
+        return true
+    }
+
+    private func releaseControlWriteSlot() {
+        stateLock.lock()
+        pendingControlWrites -= 1
+        stateLock.unlock()
+    }
+
     /// Enqueues a write onto the dedicated serial queue with bounded queue depth so Swift tasks never block on I/O.
     func writeAsync(_ line: String, maxPending: Int = 64) async -> Bool {
         guard reserveWriteSlot(maxPending: maxPending) else {
@@ -313,6 +344,25 @@ final class LineWriter: @unchecked Sendable {
             if !ok {
                 onFailure?()
             }
+        }
+        return true
+    }
+
+    /// Enqueues a control-plane response (such as `cancel`) with its own bounded queue capacity so saturated
+    /// normal request writes cannot starve cancellation acknowledgements.
+    func tryEnqueueControlWrite(
+        _ line: String,
+        maxPending: Int = 16,
+        onComplete: (@Sendable (Bool) -> Void)? = nil
+    ) -> Bool {
+        guard reserveControlWriteSlot(maxPending: maxPending) else {
+            return false
+        }
+
+        writeQueue.async { [self] in
+            let ok = self.write(line)
+            self.releaseControlWriteSlot()
+            onComplete?(ok)
         }
         return true
     }

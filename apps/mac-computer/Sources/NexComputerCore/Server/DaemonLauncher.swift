@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct CodeSignSummary: Equatable, Sendable {
@@ -83,24 +84,39 @@ public enum DaemonLauncher {
         return nil
     }
 
-    /// Ensures a daemon is listening on `socketPath`. Launches `NexComputer.app` via LaunchServices only when
-    /// using the default socket (`explicitSocket == false`) and `noLaunch == false`.
-    public static func ensureRunning(
-        socketPath: String,
-        explicitSocket: Bool,
-        noLaunch: Bool,
-        timeoutSeconds: TimeInterval = 8.0
-    ) throws {
-        if SocketClient.isAlive(path: socketPath) { return }
-        if explicitSocket || noLaunch { return }
-
-        guard let appPath = locateApp() else {
-            throw ToolError(
-                "daemon_unreachable",
-                "no nex-computer daemon running at \(socketPath) and NexComputer.app was not found (run scripts/install.sh or set NEX_COMPUTER_APP)"
-            )
+    private static func acquireLaunchLock(forSocketPath socketPath: String) -> Int32? {
+        guard (try? SocketServer.prepareDirectory(forSocketPath: socketPath)) != nil else {
+            return nil
         }
+        let lockPath = socketPath + ".launch.lock"
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid()
+        else {
+            close(fd)
+            return nil
+        }
+        if (st.st_mode & 0o777) != 0o600 {
+            _ = fchmod(fd, 0o600)
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            close(fd)
+            return nil
+        }
+        return fd
+    }
 
+    private static func releaseLaunchLock(_ fd: Int32?) {
+        guard let fd, fd >= 0 else { return }
+        _ = flock(fd, LOCK_UN)
+        close(fd)
+    }
+
+    private static func launchApp(_ appPath: String) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         // -n: a running instance on another socket would otherwise be activated and `serve` dropped.
@@ -120,11 +136,96 @@ public enum DaemonLauncher {
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw ToolError("daemon_unreachable", "open -n -g -a \(appPath) exited \(proc.terminationStatus): \(errText)")
         }
+    }
+
+    /// Ensures a daemon is listening on `socketPath`. Launches `NexComputer.app` via LaunchServices only when
+    /// using the default socket (`explicitSocket == false`) and `noLaunch == false`.
+    public static func ensureRunning(
+        socketPath: String,
+        explicitSocket: Bool,
+        noLaunch: Bool,
+        timeoutSeconds: TimeInterval = 8.0
+    ) throws {
+        if SocketClient.isAlive(path: socketPath) { return }
+        if explicitSocket || noLaunch { return }
+
+        guard let appPath = locateApp() else {
+            throw ToolError(
+                "daemon_unreachable",
+                "no nex-computer daemon running at \(socketPath) and NexComputer.app was not found (run scripts/install.sh or set NEX_COMPUTER_APP)"
+            )
+        }
+
+        // Coordinate concurrent auto-launch attempts across CLI/MCP processes with a dedicated lock file
+        // (separate from SocketServer's own startup lock so launching never deadlocks with `serve`).
+        let launchLockFD = acquireLaunchLock(forSocketPath: socketPath)
+        defer { releaseLaunchLock(launchLockFD) }
+
+        if SocketClient.isAlive(path: socketPath) { return }
+
+        try launchApp(appPath)
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if SocketClient.isAlive(path: socketPath) { return }
             Thread.sleep(forTimeInterval: 0.1)
+        }
+        throw ToolError(
+            "daemon_unreachable",
+            "launched \(appPath) via LaunchServices, but daemon did not answer at \(socketPath) within \(Int(timeoutSeconds))s"
+        )
+    }
+
+    /// Async cancellation-aware variant of `ensureRunning` for MCP and other async callers.
+    public static func ensureRunningAsync(
+        socketPath: String,
+        explicitSocket: Bool,
+        noLaunch: Bool,
+        timeoutSeconds: TimeInterval = 8.0
+    ) async throws {
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "request cancelled")
+        }
+        if SocketClient.isAlive(path: socketPath) { return }
+        if explicitSocket || noLaunch { return }
+
+        guard let appPath = locateApp() else {
+            throw ToolError(
+                "daemon_unreachable",
+                "no nex-computer daemon running at \(socketPath) and NexComputer.app was not found (run scripts/install.sh or set NEX_COMPUTER_APP)"
+            )
+        }
+
+        // Acquire the launch lock on a background queue while keeping cancellation responsive while waiting for socket readiness.
+        let launched = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Bool, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let launchLockFD = acquireLaunchLock(forSocketPath: socketPath)
+                defer { releaseLaunchLock(launchLockFD) }
+                if SocketClient.isAlive(path: socketPath) {
+                    cont.resume(returning: false)
+                    return
+                }
+                do {
+                    try launchApp(appPath)
+                    cont.resume(returning: true)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+        if !launched { return }
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if Task.isCancelled {
+                throw ToolError("user_aborted", "request cancelled")
+            }
+            if SocketClient.isAlive(path: socketPath) { return }
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                throw ToolError("user_aborted", "request cancelled")
+            }
         }
         throw ToolError(
             "daemon_unreachable",

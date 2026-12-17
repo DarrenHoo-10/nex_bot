@@ -8,8 +8,13 @@ public final class SocketServer: @unchecked Sendable {
     public static let defaultMaxConnections = 32
     public static let defaultMaxLineBytes = LineBuffer.defaultMaxLineBytes
     public static let defaultMaxInFlightPerConnection = 32
+    /// Dedicated small cap for concurrent/queued `cancel` control requests per connection so
+    /// emergency stop works even when normal request slots are full, while preventing cancel flooding.
+    public static let defaultMaxInFlightCancelsPerConnection = 8
     public static let defaultWriteTimeoutSeconds: TimeInterval = 5.0
     public static let defaultShutdownTimeoutSeconds: TimeInterval = 2.0
+
+    typealias ParsedRequestHandler = @Sendable (_ line: String, _ parsedRequest: JSONValue?, _ requestId: JSONValue) async -> String
 
     struct SocketIdentity: Equatable {
         let dev: dev_t
@@ -21,8 +26,9 @@ public final class SocketServer: @unchecked Sendable {
     private let maxConnections: Int
     private let maxLineBytes: Int
     private let maxInFlightPerConnection: Int
+    private let maxInFlightCancelsPerConnection: Int
     private let writeTimeoutSeconds: TimeInterval
-    private let requestHandler: @Sendable (String) async -> String
+    private let requestHandler: ParsedRequestHandler
 
     private let lock = NSLock()
     private var started = false
@@ -44,8 +50,35 @@ public final class SocketServer: @unchecked Sendable {
             maxConnections: Self.defaultMaxConnections,
             maxLineBytes: Self.defaultMaxLineBytes,
             maxInFlightPerConnection: Self.defaultMaxInFlightPerConnection,
+            maxInFlightCancelsPerConnection: Self.defaultMaxInFlightCancelsPerConnection,
             writeTimeoutSeconds: Self.defaultWriteTimeoutSeconds,
-            requestHandler: { await Wire.handle(line: $0) }
+            parsedRequestHandler: { line, parsed, requestId in
+                await Wire.handle(line: line, parsedRequest: parsed, requestId: requestId)
+            }
+        )
+    }
+
+    convenience init(
+        path: String,
+        defaultDirectory: String = SocketServer.defaultSocketDirectory,
+        maxConnections: Int = SocketServer.defaultMaxConnections,
+        maxLineBytes: Int = SocketServer.defaultMaxLineBytes,
+        maxInFlightPerConnection: Int = SocketServer.defaultMaxInFlightPerConnection,
+        maxInFlightCancelsPerConnection: Int = SocketServer.defaultMaxInFlightCancelsPerConnection,
+        writeTimeoutSeconds: TimeInterval = SocketServer.defaultWriteTimeoutSeconds,
+        requestHandler: @escaping @Sendable (String) async -> String
+    ) {
+        self.init(
+            path: path,
+            defaultDirectory: defaultDirectory,
+            maxConnections: maxConnections,
+            maxLineBytes: maxLineBytes,
+            maxInFlightPerConnection: maxInFlightPerConnection,
+            maxInFlightCancelsPerConnection: maxInFlightCancelsPerConnection,
+            writeTimeoutSeconds: writeTimeoutSeconds,
+            parsedRequestHandler: { line, _, _ in
+                await requestHandler(line)
+            }
         )
     }
 
@@ -55,16 +88,20 @@ public final class SocketServer: @unchecked Sendable {
         maxConnections: Int = SocketServer.defaultMaxConnections,
         maxLineBytes: Int = SocketServer.defaultMaxLineBytes,
         maxInFlightPerConnection: Int = SocketServer.defaultMaxInFlightPerConnection,
+        maxInFlightCancelsPerConnection: Int = SocketServer.defaultMaxInFlightCancelsPerConnection,
         writeTimeoutSeconds: TimeInterval = SocketServer.defaultWriteTimeoutSeconds,
-        requestHandler: @escaping @Sendable (String) async -> String = { await Wire.handle(line: $0) }
+        parsedRequestHandler: @escaping ParsedRequestHandler = { line, parsed, requestId in
+            await Wire.handle(line: line, parsedRequest: parsed, requestId: requestId)
+        }
     ) {
         self.path = path
         self.defaultDirectory = defaultDirectory
         self.maxConnections = max(1, maxConnections)
         self.maxLineBytes = max(64, maxLineBytes)
         self.maxInFlightPerConnection = max(1, maxInFlightPerConnection)
+        self.maxInFlightCancelsPerConnection = max(1, maxInFlightCancelsPerConnection)
         self.writeTimeoutSeconds = max(0.05, writeTimeoutSeconds)
-        self.requestHandler = requestHandler
+        self.requestHandler = parsedRequestHandler
     }
 
     var activeConnectionCount: Int {
@@ -166,6 +203,66 @@ public final class SocketServer: @unchecked Sendable {
         }
     }
 
+    static func startLockPath(forSocketPath path: String) -> String {
+        path + ".lock"
+    }
+
+    /// Acquires an exclusive process-level `flock` inside the already-validated socket directory.
+    /// The lock file is never unlinked so all concurrent contenders synchronize on the same inode.
+    static func acquireStartLock(forSocketPath path: String) throws -> Int32 {
+        let lockPath = startLockPath(forSocketPath: path)
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw ToolError("socket_failed", "open lock \(lockPath): \(String(cString: strerror(errno)))")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid()
+        else {
+            close(fd)
+            throw ToolError("socket_failed", "invalid startup lock file at \(lockPath)")
+        }
+        if (st.st_mode & 0o777) != 0o600 {
+            guard fchmod(fd, 0o600) == 0 else {
+                let err = errno
+                close(fd)
+                throw ToolError("socket_failed", "fchmod(\(lockPath), 0600): \(String(cString: strerror(err)))")
+            }
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            let err = errno
+            if err == EINTR { continue }
+            close(fd)
+            throw ToolError("socket_failed", "flock(\(lockPath)): \(String(cString: strerror(err)))")
+        }
+        return fd
+    }
+
+    static func releaseStartLock(_ fd: Int32) {
+        _ = flock(fd, LOCK_UN)
+        close(fd)
+    }
+
+    /// Re-verifies dev/inode/owner/type via `lstat` immediately before unlinking a stale socket.
+    static func unlinkStaleSocket(path: String, expected: SocketIdentity) throws {
+        var recheck = stat()
+        if lstat(path, &recheck) != 0 {
+            if errno == ENOENT { return }
+            throw ToolError("socket_failed", "lstat(\(path)): \(String(cString: strerror(errno)))")
+        }
+        guard (recheck.st_mode & S_IFMT) == S_IFSOCK,
+              recheck.st_uid == getuid(),
+              recheck.st_dev == expected.dev,
+              recheck.st_ino == expected.ino
+        else {
+            throw ToolError("socket_in_use", "socket at \(path) changed before stale cleanup")
+        }
+        if unlink(path) != 0 && errno != ENOENT {
+            throw ToolError("socket_failed", "unlink(\(path)): \(String(cString: strerror(errno)))")
+        }
+    }
+
     public func start() throws {
         lock.lock()
         if started && !stopping {
@@ -176,6 +273,18 @@ public final class SocketServer: @unchecked Sendable {
 
         try Self.prepareDirectory(forSocketPath: path, defaultDirectory: defaultDirectory)
 
+        // Hold an exclusive flock across probe -> stale unlink -> bind -> chmod -> listen so concurrent
+        // daemon launches never unlink another instance's freshly bound socket.
+        let startLockFD = try Self.acquireStartLock(forSocketPath: path)
+        defer { Self.releaseStartLock(startLockFD) }
+
+        lock.lock()
+        if started && !stopping {
+            lock.unlock()
+            throw ToolError("socket_failed", "socket server already running on \(path)")
+        }
+        lock.unlock()
+
         // Inspect existing path without following symlinks: only remove stale sockets owned by current user.
         var existingStat = stat()
         if lstat(path, &existingStat) == 0 {
@@ -185,13 +294,12 @@ public final class SocketServer: @unchecked Sendable {
             guard existingStat.st_uid == getuid() else {
                 throw ToolError("socket_failed", "refusing to remove socket not owned by current user: \(path)")
             }
+            let existingIdentity = SocketIdentity(dev: existingStat.st_dev, ino: existingStat.st_ino)
             switch SocketClient.probeSocket(path: path) {
             case .alive:
                 throw ToolError("socket_in_use", "another nex-computer daemon is serving \(path)")
             case .stale:
-                if unlink(path) != 0 && errno != ENOENT {
-                    throw ToolError("socket_failed", "unlink(\(path)): \(String(cString: strerror(errno)))")
-                }
+                try Self.unlinkStaleSocket(path: path, expected: existingIdentity)
             case .unavailable(let err):
                 if err == EAGAIN || err == EWOULDBLOCK {
                     throw ToolError("socket_in_use", "socket \(path) is busy (\(String(cString: strerror(err))))")
@@ -448,8 +556,9 @@ public final class SocketServer: @unchecked Sendable {
             ownsSocketFD: true,
             maxLineBytes: maxLineBytes,
             maxInFlight: maxInFlightPerConnection,
+            maxInFlightCancels: maxInFlightCancelsPerConnection,
             disconnectGraceSeconds: Self.defaultShutdownTimeoutSeconds,
-            handler: requestHandler,
+            parsedHandler: requestHandler,
             onClosed: { [weak self] id in self?.removeConnection(id) }
         ) else {
             lock.unlock()
@@ -555,30 +664,83 @@ private final class AtomicOnce: @unchecked Sendable {
 /// Manages one client connection (Unix socket or stdio): enforces bounded line length and in-flight task count,
 /// tracks all in-flight tasks, and cancels them immediately upon EOF, error, or graceful server shutdown.
 final class ConnectionSession: @unchecked Sendable {
+    enum RequestPhase: Equatable {
+        case queued
+        case running
+        case completed
+    }
+
+    private struct RequestEntry {
+        let taskId: UUID
+        let requestIdKey: String?
+        var task: Task<Void, Never>?
+        var phase: RequestPhase
+        var cancelledByRequest: Bool
+    }
+
+    private enum StartDecision {
+        case run
+        case cancelledBeforeStart
+        case drop
+    }
+
     let id = UUID()
     private let inFD: Int32
     private let outFD: Int32
     private let ownsSocketFD: Bool
     private let maxLineBytes: Int
     private let maxInFlight: Int
+    private let maxInFlightCancels: Int
     private let disconnectGraceSeconds: TimeInterval
-    private let handler: @Sendable (String) async -> String
+    private let handler: SocketServer.ParsedRequestHandler
     private let writer: LineWriter
     private let onClosed: @Sendable (UUID) -> Void
     private let onNaturalEOF: (@Sendable () -> Void)?
+    private let beforeTaskStart: (@Sendable (JSONValue) async -> Void)?
+    private let beforeWriteResponse: (@Sendable (JSONValue) async -> Void)?
+    private let socketShutdownOp: @Sendable (Int32) -> Void
+    private let socketCloseOp: @Sendable (Int32) -> Void
 
     private let wakeReadFD: Int32
     private let lock = NSLock()
+    private let fdLock = NSLock()
+    private var activeSocketFD: Int32?
+    private var didShutdownSocket = false
     private var wakeWriteFD: Int32
     private var stopping = false
     private var externalShutdown = false
-    private var tasks: [UUID: Task<Void, Never>] = [:]
-    /// In-flight request ids (serialized JSON id) to their task, so `{"method":"cancel","params":{"id":…}}` can stop one.
+    private var inFlightCancels = 0
+    private var entries: [UUID: RequestEntry] = [:]
+    /// In-flight request ids (serialized JSON id) to their task entry until response write finishes.
     private var requestTasks: [String: UUID] = [:]
-    /// Tasks stopped by a `cancel` request still write their response; tasks stopped by shutdown do not.
-    private var cancelledByRequest: Set<UUID> = []
     private let tasksGroup = DispatchGroup()
     private let loopGroup = DispatchGroup()
+
+    convenience init?(
+        inFD: Int32,
+        outFD: Int32,
+        ownsSocketFD: Bool,
+        maxLineBytes: Int,
+        maxInFlight: Int,
+        maxInFlightCancels: Int = SocketServer.defaultMaxInFlightCancelsPerConnection,
+        disconnectGraceSeconds: TimeInterval,
+        handler: @escaping @Sendable (String) async -> String,
+        onClosed: @escaping @Sendable (UUID) -> Void,
+        onNaturalEOF: (@Sendable () -> Void)? = nil
+    ) {
+        self.init(
+            inFD: inFD,
+            outFD: outFD,
+            ownsSocketFD: ownsSocketFD,
+            maxLineBytes: maxLineBytes,
+            maxInFlight: maxInFlight,
+            maxInFlightCancels: maxInFlightCancels,
+            disconnectGraceSeconds: disconnectGraceSeconds,
+            parsedHandler: { line, _, _ in await handler(line) },
+            onClosed: onClosed,
+            onNaturalEOF: onNaturalEOF
+        )
+    }
 
     init?(
         inFD: Int32,
@@ -586,24 +748,35 @@ final class ConnectionSession: @unchecked Sendable {
         ownsSocketFD: Bool,
         maxLineBytes: Int,
         maxInFlight: Int,
+        maxInFlightCancels: Int = SocketServer.defaultMaxInFlightCancelsPerConnection,
         disconnectGraceSeconds: TimeInterval,
-        handler: @escaping @Sendable (String) async -> String,
+        parsedHandler: @escaping SocketServer.ParsedRequestHandler,
         onClosed: @escaping @Sendable (UUID) -> Void,
-        onNaturalEOF: (@Sendable () -> Void)? = nil
+        onNaturalEOF: (@Sendable () -> Void)? = nil,
+        beforeTaskStart: (@Sendable (JSONValue) async -> Void)? = nil,
+        beforeWriteResponse: (@Sendable (JSONValue) async -> Void)? = nil,
+        socketShutdownOp: @escaping @Sendable (Int32) -> Void = { _ = Darwin.shutdown($0, SHUT_RDWR) },
+        socketCloseOp: @escaping @Sendable (Int32) -> Void = { _ = Darwin.close($0) }
     ) {
         guard let wakePipe = SocketServer.makeWakePipe() else { return nil }
         self.inFD = inFD
         self.outFD = outFD
         self.ownsSocketFD = ownsSocketFD
         self.maxLineBytes = maxLineBytes
-        self.maxInFlight = maxInFlight
+        self.maxInFlight = max(1, maxInFlight)
+        self.maxInFlightCancels = max(1, maxInFlightCancels)
         self.disconnectGraceSeconds = disconnectGraceSeconds
-        self.handler = handler
+        self.handler = parsedHandler
         self.writer = LineWriter(fd: outFD)
         self.onClosed = onClosed
         self.onNaturalEOF = onNaturalEOF
+        self.beforeTaskStart = beforeTaskStart
+        self.beforeWriteResponse = beforeWriteResponse
+        self.socketShutdownOp = socketShutdownOp
+        self.socketCloseOp = socketCloseOp
         self.wakeReadFD = wakePipe.readFD
         self.wakeWriteFD = wakePipe.writeFD
+        self.activeSocketFD = ownsSocketFD ? inFD : nil
     }
 
     func start() {
@@ -636,6 +809,10 @@ final class ConnectionSession: @unchecked Sendable {
         await SocketServer.waitGroupAsync(tasksGroup, until: deadline)
     }
 
+    func waitForLoopExit(until deadline: Date) -> Bool {
+        SocketServer.waitGroup(loopGroup, until: deadline)
+    }
+
     private var isStopping: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -648,26 +825,56 @@ final class ConnectionSession: @unchecked Sendable {
         return externalShutdown
     }
 
+    private func shutdownSocketOnce() {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        guard let fd = activeSocketFD, !didShutdownSocket else { return }
+        didShutdownSocket = true
+        socketShutdownOp(fd)
+    }
+
+    private func signalAndCloseWakeWriteOnce() {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        let wfd = wakeWriteFD
+        guard wfd >= 0 else { return }
+        wakeWriteFD = -1
+        var byte: UInt8 = 1
+        _ = Darwin.write(wfd, &byte, 1)
+        close(wfd)
+    }
+
+    private func closeOwnedSocketOnce() {
+        fdLock.lock()
+        let fd = activeSocketFD
+        activeSocketFD = nil
+        didShutdownSocket = true
+        fdLock.unlock()
+        if let fd {
+            socketCloseOp(fd)
+        }
+    }
+
+    /// Idempotent stop transition: only the first caller performs `writer.invalidate()`, socket `shutdown`,
+    /// and wake-pipe signaling; subsequent callers (including late write-failure continuations) return immediately
+    /// without touching any file descriptor.
     private func markStopping(external: Bool) -> [Task<Void, Never>] {
         lock.lock()
-        stopping = true
         if external { externalShutdown = true }
-        let active = Array(tasks.values)
-        let wfd = wakeWriteFD
+        let firstStop = !stopping
+        stopping = true
+        let active = firstStop ? entries.values.compactMap(\.task) : []
         lock.unlock()
 
+        guard firstStop else { return [] }
+
         writer.invalidate()
-        if ownsSocketFD {
-            _ = Darwin.shutdown(inFD, SHUT_RDWR)
-        }
-        if wfd >= 0 {
-            var byte: UInt8 = 1
-            _ = Darwin.write(wfd, &byte, 1)
-        }
+        shutdownSocketOnce()
+        signalAndCloseWakeWriteOnce()
         return active
     }
 
-    private func abortFromWriteFailure() {
+    func abortFromWriteFailure() {
         let active = markStopping(external: false)
         for task in active {
             task.cancel()
@@ -676,80 +883,223 @@ final class ConnectionSession: @unchecked Sendable {
 
     private func taskFinished(_ taskId: UUID) {
         lock.lock()
-        tasks.removeValue(forKey: taskId)
-        cancelledByRequest.remove(taskId)
-        if let key = requestTasks.first(where: { $0.value == taskId })?.key { requestTasks.removeValue(forKey: key) }
+        if let entry = entries.removeValue(forKey: taskId), let key = entry.requestIdKey {
+            if requestTasks[key] == taskId {
+                requestTasks.removeValue(forKey: key)
+            }
+        }
         lock.unlock()
         tasksGroup.leave()
     }
 
-    private func wasCancelledByRequest(_ taskId: UUID) -> Bool {
+    private func transitionQueuedToRunning(_ taskId: UUID) -> StartDecision {
         lock.lock()
         defer { lock.unlock() }
-        return cancelledByRequest.contains(taskId)
-    }
-
-    /// Handles `cancel` inline (it must not queue behind the request it stops). Returns the response line.
-    private func cancelRequest(id: JSONValue, target: JSONValue?) -> String {
-        guard let target, target != .null else {
-            return Wire.errorLine(id: id, code: "invalid_request", message: "cancel needs params.id")
+        guard var entry = entries[taskId] else { return .drop }
+        if stopping {
+            entry.phase = .completed
+            entries[taskId] = entry
+            return .drop
         }
-        lock.lock()
-        let taskId = requestTasks[target.serialized()]
-        let task = taskId.flatMap { tasks[$0] }
-        if let taskId, task != nil { cancelledByRequest.insert(taskId) }
-        lock.unlock()
-        task?.cancel()
-        return Wire.resultLine(id: id, ["cancelled": .bool(task != nil)])
+        if entry.cancelledByRequest {
+            entry.phase = .completed
+            entries[taskId] = entry
+            return .cancelledBeforeStart
+        }
+        if Task.isCancelled {
+            entry.phase = .completed
+            entries[taskId] = entry
+            return .drop
+        }
+        entry.phase = .running
+        entries[taskId] = entry
+        return .run
     }
 
-    private func dispatchLine(_ line: String) -> Bool {
+    private func transitionRunningToCompleted(_ taskId: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[taskId] else { return false }
+        entry.phase = .completed
+        entries[taskId] = entry
+        if stopping { return false }
+        if Task.isCancelled && !entry.cancelledByRequest { return false }
+        return true
+    }
+
+    private func releaseCancelSlot() {
+        lock.lock()
+        if inFlightCancels > 0 { inFlightCancels -= 1 }
+        lock.unlock()
+    }
+
+    /// Evaluates `cancel` under `lock` against the request lifecycle phase (`queued` / `running` / `completed`).
+    /// Must be called while holding `lock`.
+    private func cancelRequestLocked(id: JSONValue, target: JSONValue?) -> (response: String, taskToCancel: Task<Void, Never>?) {
+        guard let target, target != .null else {
+            return (Wire.errorLine(id: id, code: "invalid_request", message: "cancel needs params.id"), nil)
+        }
+        let targetKey = target.serialized()
+        guard let taskId = requestTasks[targetKey], var entry = entries[taskId] else {
+            return (Wire.resultLine(id: id, ["cancelled": .bool(false)]), nil)
+        }
+        switch entry.phase {
+        case .completed:
+            return (Wire.resultLine(id: id, ["cancelled": .bool(false)]), nil)
+        case .queued:
+            if entry.cancelledByRequest {
+                return (Wire.resultLine(id: id, ["cancelled": .bool(false)]), nil)
+            }
+            entry.cancelledByRequest = true
+            entry.phase = .completed
+            entries[taskId] = entry
+            return (Wire.resultLine(id: id, ["cancelled": .bool(true)]), entry.task)
+        case .running:
+            if entry.cancelledByRequest {
+                return (Wire.resultLine(id: id, ["cancelled": .bool(false)]), nil)
+            }
+            entry.cancelledByRequest = true
+            entries[taskId] = entry
+            return (Wire.resultLine(id: id, ["cancelled": .bool(true)]), entry.task)
+        }
+    }
+
+    private func handleCancelLine(id: JSONValue, target: JSONValue?) -> Bool {
+        let controlQueueLimit = max(maxInFlightCancels * 2, 16)
         lock.lock()
         if stopping {
             lock.unlock()
             return false
         }
-        if tasks.count >= maxInFlight {
+        if inFlightCancels >= maxInFlightCancels {
             lock.unlock()
-            let reqId = (try? JSONValue.parse(line))?["id"] ?? .null
             let errResp = Wire.errorLine(
-                id: reqId,
+                id: id,
+                code: "too_many_requests",
+                message: "too many in-flight cancel requests on this connection (limit \(maxInFlightCancels))"
+            )
+            return writer.tryEnqueueControlWrite(errResp, maxPending: controlQueueLimit) { [weak self] ok in
+                if !ok { self?.abortFromWriteFailure() }
+            }
+        }
+        inFlightCancels += 1
+        let (response, taskToCancel) = cancelRequestLocked(id: id, target: target)
+        lock.unlock()
+
+        taskToCancel?.cancel()
+
+        let queued = writer.tryEnqueueControlWrite(response, maxPending: controlQueueLimit) { [weak self] ok in
+            self?.releaseCancelSlot()
+            if !ok { self?.abortFromWriteFailure() }
+        }
+        if !queued {
+            releaseCancelSlot()
+        }
+        return queued
+    }
+
+    private func runRequestTask(
+        taskId: UUID,
+        line: String,
+        parsedRequest: JSONValue?,
+        requestId: JSONValue,
+        handler: @escaping SocketServer.ParsedRequestHandler
+    ) async {
+        defer {
+            taskFinished(taskId)
+        }
+
+        if let beforeTaskStart {
+            await beforeTaskStart(requestId)
+        }
+
+        let response: String
+        switch transitionQueuedToRunning(taskId) {
+        case .drop:
+            return
+        case .cancelledBeforeStart:
+            response = Wire.errorLine(id: requestId, code: "user_aborted", message: "request cancelled")
+        case .run:
+            let res = await handler(line, parsedRequest, requestId)
+            guard transitionRunningToCompleted(taskId) else { return }
+            response = res
+        }
+
+        if let beforeWriteResponse {
+            await beforeWriteResponse(requestId)
+        }
+
+        guard !isStopping else { return }
+        let wrote = await writer.writeAsync(response, maxPending: max(maxInFlight * 2, 16))
+        if !wrote {
+            abortFromWriteFailure()
+        }
+    }
+
+    private func dispatchLine(_ line: String) -> Bool {
+        if isStopping {
+            return false
+        }
+
+        let parsedRequest = try? JSONValue.parse(line)
+        let requestId = parsedRequest?["id"] ?? .null
+        // Recognize `cancel` before checking normal `maxInFlight` so emergency stop is never starved.
+        if parsedRequest?["method"]?.stringValue == "cancel" {
+            return handleCancelLine(id: requestId, target: parsedRequest?["params"]?["id"])
+        }
+
+        lock.lock()
+        if stopping {
+            lock.unlock()
+            return false
+        }
+        if entries.count >= maxInFlight {
+            lock.unlock()
+            let errResp = Wire.errorLine(
+                id: requestId,
                 code: "too_many_requests",
                 message: "too many in-flight requests on this connection (limit \(maxInFlight))"
             )
-            let queued = writer.tryEnqueueWrite(errResp, maxPending: maxInFlight) { [weak self] in
+            return writer.tryEnqueueWrite(errResp, maxPending: max(maxInFlight * 2, 16)) { [weak self] in
                 self?.abortFromWriteFailure()
             }
-            return queued
         }
 
-        let request = try? JSONValue.parse(line)
-        let requestId = request?["id"] ?? .null
-        if request?["method"]?.stringValue == "cancel" {
+        let idKey: String? = (requestId == .null) ? nil : requestId.serialized()
+        if let idKey, requestTasks[idKey] != nil {
             lock.unlock()
-            let response = cancelRequest(id: requestId, target: request?["params"]?["id"])
-            return writer.tryEnqueueWrite(response, maxPending: max(maxInFlight * 2, 16)) { [weak self] in
+            let dupResp = Wire.errorLine(
+                id: requestId,
+                code: "duplicate_request_id",
+                message: "duplicate in-flight request id: \(idKey)"
+            )
+            return writer.tryEnqueueWrite(dupResp, maxPending: max(maxInFlight * 2, 16)) { [weak self] in
                 self?.abortFromWriteFailure()
             }
         }
 
         let taskId = UUID()
-        if requestId != .null { requestTasks[requestId.serialized()] = taskId }
-        tasksGroup.enter()
-        let task = Task.detached { [weak self, handler = self.handler] in
-            defer {
-                self?.taskFinished(taskId)
-            }
-            if Task.isCancelled && self?.wasCancelledByRequest(taskId) != true { return }
-            let response = await handler(line)
-            if Task.isCancelled && self?.wasCancelledByRequest(taskId) != true { return }
-            guard let self, !self.isStopping else { return }
-            let wrote = await self.writer.writeAsync(response, maxPending: max(self.maxInFlight * 2, 16))
-            if !wrote {
-                self.abortFromWriteFailure()
-            }
+        entries[taskId] = RequestEntry(
+            taskId: taskId,
+            requestIdKey: idKey,
+            task: nil,
+            phase: .queued,
+            cancelledByRequest: false
+        )
+        if let idKey {
+            requestTasks[idKey] = taskId
         }
-        tasks[taskId] = task
+        tasksGroup.enter()
+        let task = Task<Void, Never>.detached { [weak self, handler = self.handler] in
+            await self?.runRequestTask(
+                taskId: taskId,
+                line: line,
+                parsedRequest: parsedRequest,
+                requestId: requestId,
+                handler: handler
+            )
+        }
+        entries[taskId]?.task = task
         lock.unlock()
         return true
     }
@@ -811,19 +1161,19 @@ final class ConnectionSession: @unchecked Sendable {
             task.cancel()
         }
 
+        // Ensure writer invalidation and socket shutdown have definitely happened before draining the write queue,
+        // even if an external thread raced into `markStopping` first.
+        writer.invalidate()
+        shutdownSocketOnce()
+        signalAndCloseWakeWriteOnce()
+
         // For Unix sockets we own the fd: shutdown(SHUT_RDWR) above unblocked any stalled write; drain the write
-        // queue before closing fd so no write can ever touch a recycled descriptor.
+        // queue before atomically removing fd ownership and closing fd so no late callback can touch a recycled fd.
         if ownsSocketFD {
             writer.drainAsyncQueue()
-            close(inFD)
+            closeOwnedSocketOnce()
         }
 
-        // Safely close wakeup pipe descriptors.
-        lock.lock()
-        let wfd = wakeWriteFD
-        wakeWriteFD = -1
-        lock.unlock()
-        if wfd >= 0 { close(wfd) }
         close(wakeReadFD)
 
         // Signal that the read loop and FD teardown are complete before waiting on cancelling tasks so an external
@@ -851,9 +1201,16 @@ public enum StdioServer {
 
     public static func start() {
         Wire.mode = "embedded"
-        _ = startSession(inFD: STDIN_FILENO, outFD: STDOUT_FILENO) {
-            exit(0)
-        }
+        _ = startSession(
+            inFD: STDIN_FILENO,
+            outFD: STDOUT_FILENO,
+            parsedHandler: { line, parsed, requestId in
+                await Wire.handle(line: line, parsedRequest: parsed, requestId: requestId)
+            },
+            onEOF: {
+                exit(0)
+            }
+        )
     }
 
     @discardableResult
@@ -866,14 +1223,37 @@ public enum StdioServer {
         handler: @escaping @Sendable (String) async -> String = { await Wire.handle(line: $0) },
         onEOF: @escaping @Sendable () -> Void
     ) -> ConnectionSession? {
+        startSession(
+            inFD: inFD,
+            outFD: outFD,
+            maxLineBytes: maxLineBytes,
+            maxInFlight: maxInFlight,
+            disconnectGraceSeconds: disconnectGraceSeconds,
+            parsedHandler: { line, _, _ in await handler(line) },
+            onEOF: onEOF
+        )
+    }
+
+    @discardableResult
+    static func startSession(
+        inFD: Int32,
+        outFD: Int32,
+        maxLineBytes: Int = SocketServer.defaultMaxLineBytes,
+        maxInFlight: Int = SocketServer.defaultMaxInFlightPerConnection,
+        maxInFlightCancels: Int = SocketServer.defaultMaxInFlightCancelsPerConnection,
+        disconnectGraceSeconds: TimeInterval = SocketServer.defaultShutdownTimeoutSeconds,
+        parsedHandler: @escaping SocketServer.ParsedRequestHandler,
+        onEOF: @escaping @Sendable () -> Void
+    ) -> ConnectionSession? {
         guard let session = ConnectionSession(
             inFD: inFD,
             outFD: outFD,
             ownsSocketFD: false,
             maxLineBytes: maxLineBytes,
             maxInFlight: maxInFlight,
+            maxInFlightCancels: maxInFlightCancels,
             disconnectGraceSeconds: disconnectGraceSeconds,
-            handler: handler,
+            parsedHandler: parsedHandler,
             onClosed: { id in
                 lock.lock()
                 if activeSession?.id == id { activeSession = nil }
@@ -921,12 +1301,89 @@ public enum StdioServer {
     }
 }
 
-/// Minimal blocking client for the CLI and tests.
+/// Minimal blocking & cancellable async client for the CLI, MCP backend, and tests.
 public enum SocketClient {
+    /// Maximum bytes allowed for a single wire response line read from the daemon by CLI/MCP clients.
+    /// Derived from the largest legitimate wire response:
+    /// - 1 high-resolution JPEG screenshot (`ScreenCapture.defaultMaxDimension = 1280`,
+    ///   `ScreenCapture.zoomMaxDimension = 1600`, or unscaled Retina capture; <= ~8 MiB raw JPEG -> <= ~11 MiB base64)
+    /// - AX element tree text & structured metadata (`AXTreeWalker` 2000-node cap,
+    ///   `Clipboard.maxTextLength = 20_000`, or `run_steps` summary; <= ~4 MiB)
+    /// - JSON framing and string escaping overhead (~1 MiB)
+    /// Total: 16 MiB, aligned with the TypeScript driver's 16 MiB response buffer cap in
+    /// `server/personal-os/computer-native.ts`.
+    public static let defaultMaxResponseLineBytes = 16 * 1024 * 1024
+
     enum SocketProbeResult: Equatable {
         case alive
         case stale
         case unavailable(Int32)
+    }
+
+    private final class CancellableRequestState: @unchecked Sendable {
+        private let fdLock = NSLock()
+        private var fd: Int32 = -1
+        private var wakeWriteFD: Int32 = -1
+        private var writer: LineWriter?
+        private var cancelled = false
+        private var cancelSent = false
+
+        var isCancelled: Bool {
+            fdLock.lock()
+            defer { fdLock.unlock() }
+            return cancelled
+        }
+
+        func attach(fd: Int32, wakeWriteFD: Int32, writer: LineWriter) -> Bool {
+            fdLock.lock()
+            defer { fdLock.unlock() }
+            if cancelled {
+                return false
+            }
+            self.fd = fd
+            self.wakeWriteFD = wakeWriteFD
+            self.writer = writer
+            return true
+        }
+
+        /// Forwards a Wire `cancel` message for request id 1, half-closes the write side so the daemon sees EOF
+        /// even if the cancel write stalls, and wakes the reader `poll` loop. Safe to call from any thread at any time.
+        func cancel() {
+            fdLock.lock()
+            defer { fdLock.unlock() }
+            cancelled = true
+            if fd >= 0 && !cancelSent {
+                cancelSent = true
+                var shortTV = SocketClient.makeTimeval(0.2)
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &shortTV, socklen_t(MemoryLayout<timeval>.size))
+                let cancelLine = JSONValue.object([
+                    "id": 2,
+                    "method": "cancel",
+                    "params": ["id": 1],
+                ]).serialized()
+                _ = writer?.write(cancelLine)
+                _ = Darwin.shutdown(fd, SHUT_WR)
+            }
+            if wakeWriteFD >= 0 {
+                var byte: UInt8 = 1
+                _ = Darwin.write(wakeWriteFD, &byte, 1)
+            }
+        }
+
+        func detachAndClose() {
+            fdLock.lock()
+            let curFD = fd
+            let curWake = wakeWriteFD
+            let curWriter = writer
+            fd = -1
+            wakeWriteFD = -1
+            writer = nil
+            fdLock.unlock()
+
+            curWriter?.invalidate()
+            if curFD >= 0 { close(curFD) }
+            if curWake >= 0 { close(curWake) }
+        }
     }
 
     static func makeTimeval(_ seconds: TimeInterval) -> timeval {
@@ -993,8 +1450,14 @@ public enum SocketClient {
         probeSocket(path: path) == .alive
     }
 
-    /// Sends one request and waits for its response line.
-    public static func request(path: String, method: String, params: JSONValue? = nil, timeout: TimeInterval = 120) throws -> JSONValue {
+    /// Sends one request and waits for its response line with a bounded line size limit.
+    public static func request(
+        path: String,
+        method: String,
+        params: JSONValue? = nil,
+        timeout: TimeInterval = 120,
+        maxResponseLineBytes: Int = defaultMaxResponseLineBytes
+    ) throws -> JSONValue {
         guard let fd = connect(path: path) else {
             throw ToolError("daemon_unreachable", "no nex-computer daemon at \(path)")
         }
@@ -1013,8 +1476,186 @@ public enum SocketClient {
             let n = read(fd, &buf, buf.count)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { throw ToolError("daemon_unreachable", "connection closed before a response") }
-            if let line = lines.append(Data(buf[0 ..< n])).first {
-                let response = try JSONValue.parse(line)
+            let parsed: [String]
+            do {
+                parsed = try lines.appendChecked(Data(buf[0 ..< n]), maxLineBytes: maxResponseLineBytes)
+            } catch LineBufferError.lineTooLong(let limit) {
+                throw ToolError("protocol_error", "daemon response line exceeded limit (\(limit) bytes)")
+            }
+            if let line = parsed.first {
+                let response: JSONValue
+                do {
+                    response = try JSONValue.parse(line)
+                } catch {
+                    throw ToolError("protocol_error", "daemon returned invalid JSON response")
+                }
+                if let err = response["error"] {
+                    throw ToolError(err["code"]?.stringValue ?? "error", err["message"]?.stringValue ?? "request failed")
+                }
+                return response["result"] ?? .null
+            }
+        }
+    }
+
+    /// Sends one request asynchronously and responds to Swift `Task` cancellation by forwarding Wire `cancel`
+    /// and closing the backend socket connection. Also enforces `maxResponseLineBytes`.
+    public static func requestAsync(
+        path: String,
+        method: String,
+        params: JSONValue? = nil,
+        timeout: TimeInterval = 120,
+        maxResponseLineBytes: Int = defaultMaxResponseLineBytes
+    ) async throws -> JSONValue {
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "request cancelled")
+        }
+        let state = CancellableRequestState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSONValue, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let result = try performCancellableRequest(
+                            path: path,
+                            method: method,
+                            params: params,
+                            timeout: timeout,
+                            maxResponseLineBytes: maxResponseLineBytes,
+                            state: state
+                        )
+                        cont.resume(returning: result)
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            state.cancel()
+        }
+    }
+
+    private static func performCancellableRequest(
+        path: String,
+        method: String,
+        params: JSONValue?,
+        timeout: TimeInterval,
+        maxResponseLineBytes: Int,
+        state: CancellableRequestState
+    ) throws -> JSONValue {
+        if state.isCancelled {
+            throw ToolError("user_aborted", "request cancelled")
+        }
+        guard let fd = connect(path: path) else {
+            throw ToolError("daemon_unreachable", "no nex-computer daemon at \(path)")
+        }
+        guard let wakePipe = SocketServer.makeWakePipe() else {
+            close(fd)
+            throw ToolError("daemon_unreachable", "failed to allocate wake pipe for \(path)")
+        }
+        let wakeReadFD = wakePipe.readFD
+        defer { close(wakeReadFD) }
+
+        var tv = makeTimeval(timeout)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let writer = LineWriter(fd: fd)
+        guard state.attach(fd: fd, wakeWriteFD: wakePipe.writeFD, writer: writer) else {
+            close(fd)
+            close(wakePipe.writeFD)
+            throw ToolError("user_aborted", "request cancelled")
+        }
+        defer { state.detachAndClose() }
+
+        var req: [String: JSONValue] = ["id": 1, "method": .string(method)]
+        if let params { req["params"] = params }
+        guard writer.write(JSONValue.object(req).serialized()) else {
+            if state.isCancelled {
+                throw ToolError("user_aborted", "request cancelled")
+            }
+            throw ToolError("daemon_unreachable", "write to \(path) failed")
+        }
+
+        let lines = LineBuffer()
+        var buf = [UInt8](repeating: 0, count: 65536)
+        let deadline = Date().addingTimeInterval(max(0.05, timeout))
+        var cancelGraceDeadline: Date?
+
+        while true {
+            let now = Date()
+            let activeDeadline = cancelGraceDeadline ?? deadline
+            let remaining = activeDeadline.timeIntervalSince(now)
+            if remaining <= 0 {
+                if state.isCancelled {
+                    throw ToolError("user_aborted", "request cancelled")
+                }
+                state.cancel()
+                throw ToolError("daemon_unreachable", "request timed out waiting for \(path)")
+            }
+
+            let waitMs = Int32(min(Int64(ceil(remaining * 1000.0)), Int64(Int32.max)))
+            var fds = [
+                pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0),
+            ]
+            let pr = poll(&fds, 2, max(1, waitMs))
+            if pr < 0 {
+                if errno == EINTR { continue }
+                if state.isCancelled {
+                    throw ToolError("user_aborted", "request cancelled")
+                }
+                throw ToolError("daemon_unreachable", "poll(\(path)): \(String(cString: strerror(errno)))")
+            }
+            if pr == 0 {
+                continue
+            }
+
+            if (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                // Drain wake pipe bytes so we do not spin while briefly waiting for the daemon's cancel ack / EOF.
+                var drain = [UInt8](repeating: 0, count: 64)
+                while read(wakeReadFD, &drain, drain.count) > 0 {}
+                if state.isCancelled && cancelGraceDeadline == nil {
+                    cancelGraceDeadline = Date().addingTimeInterval(0.2)
+                }
+            }
+
+            if (fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) == 0 {
+                continue
+            }
+
+            let n = read(fd, &buf, buf.count)
+            if n < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                if state.isCancelled {
+                    throw ToolError("user_aborted", "request cancelled")
+                }
+                throw ToolError("daemon_unreachable", "connection error reading from \(path)")
+            }
+            if n == 0 {
+                if state.isCancelled {
+                    throw ToolError("user_aborted", "request cancelled")
+                }
+                throw ToolError("daemon_unreachable", "connection closed before a response")
+            }
+
+            let parsed: [String]
+            do {
+                parsed = try lines.appendChecked(Data(buf[0 ..< n]), maxLineBytes: maxResponseLineBytes)
+            } catch LineBufferError.lineTooLong(let limit) {
+                throw ToolError("protocol_error", "daemon response line exceeded limit (\(limit) bytes)")
+            }
+
+            for line in parsed {
+                if state.isCancelled {
+                    // Cancel ack or cancelled response received; daemon has processed our Wire cancel.
+                    throw ToolError("user_aborted", "request cancelled")
+                }
+                let response: JSONValue
+                do {
+                    response = try JSONValue.parse(line)
+                } catch {
+                    throw ToolError("protocol_error", "daemon returned invalid JSON response")
+                }
+                guard response["id"]?.intValue == 1 else { continue }
                 if let err = response["error"] {
                     throw ToolError(err["code"]?.stringValue ?? "error", err["message"]?.stringValue ?? "request failed")
                 }
