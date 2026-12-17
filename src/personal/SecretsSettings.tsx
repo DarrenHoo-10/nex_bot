@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Eye, KeyRound, Pencil, Plus, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { ChevronRight, Eye, KeyRound, Pencil, Plus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import {
   SECRET_MAX_FIELDS,
   type SecretCardView,
@@ -393,8 +393,10 @@ export function SecretsSettings({
             const isExpanded = expandedId === item.id;
             const events = eventsById[item.id];
             const revealCard = revealCards[item.id];
+            const fieldLabels = item.form.fields.map((f) => f.label).join(" · ");
+            const timeLabel = item.lastUsedAt ? `最近使用 ${formatRelative(item.lastUsedAt)}` : `更新于 ${formatRelative(item.updatedAt)}`;
             return (
-              <div className="secrets-item" key={item.id}>
+              <div className="secrets-item" key={item.id} data-open={isExpanded || revealCard ? "1" : undefined}>
                 <div className="secrets-item-main">
                   <button
                     type="button"
@@ -402,14 +404,16 @@ export function SecretsSettings({
                     aria-expanded={isExpanded}
                     onClick={() => void toggleDetail(item)}
                   >
-                    {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-                    <KeyRound size={15} className="secret-card-icon" aria-hidden="true" />
+                    <ChevronRight size={14} className="secrets-item-chevron" aria-hidden="true" />
+                    <span className="secrets-item-icon" aria-hidden="true">
+                      <KeyRound size={15} />
+                    </span>
                     <div className="secrets-item-meta">
-                      <strong>{item.scene}</strong>
-                      <small>
-                        {item.form.fields.map((f) => f.label).join(" · ")}
-                        {" · "}
-                        {item.lastUsedAt ? `最近使用 ${formatRelative(item.lastUsedAt)}` : `更新于 ${formatRelative(item.updatedAt)}`}
+                      <strong title={item.scene}>{item.scene}</strong>
+                      <small className="secrets-item-sub">
+                        {fieldLabels ? <span className="secrets-item-fields" title={fieldLabels}>{fieldLabels}</span> : null}
+                        {fieldLabels ? <span className="secrets-item-dot" aria-hidden="true">·</span> : null}
+                        <span className="secrets-item-time">{timeLabel}</span>
                       </small>
                     </div>
                   </button>
@@ -481,7 +485,7 @@ export function SecretsSettings({
             aria-expanded={showDeleted}
             onClick={() => setShowDeleted((v) => !v)}
           >
-            {showDeleted ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+            <ChevronRight size={14} className="secrets-item-chevron" aria-hidden="true" />
             <span>最近删除（{deleted.length}）</span>
           </button>
           {showDeleted ? (
