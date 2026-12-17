@@ -7,6 +7,17 @@ final class FinanceTopicsTests:XCTestCase {
         XCTAssertEqual(topic.id,"topic-a");XCTAssertEqual(topic.unread,2);XCTAssertEqual(topic.messages.first?.content,"公开复盘")
         XCTAssertEqual(topic.destinationLabel,"飞书 · group-a");XCTAssertEqual(topic.activeTask?.string("id"),"task-a")
     }
+    func testInlineFeishuGroupSubtitle() {
+        var source: Row = ["channel": .string("feishu"), "chatType": .string("group"), "inline": .bool(true)]
+        func subtitle() -> String {
+            FinanceTopic(row: ["audience": .string("public"), "sourceContext": .object(source)]).contextSubtitle
+        }
+        XCTAssertEqual(subtitle(), "回复到飞书群")
+        source["chatName"] = .string("反馈群")
+        XCTAssertEqual(subtitle(), "回复到飞书群 · 反馈群")
+        source["inline"] = nil
+        XCTAssertEqual(subtitle(), "回复到飞书话题 · 反馈群")
+    }
     func testStableFirstSendAndQueuedReplyContracts() async throws {
         let core=StubCore()
         core.handle {request in

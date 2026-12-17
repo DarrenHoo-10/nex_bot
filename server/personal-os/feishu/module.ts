@@ -1371,21 +1371,20 @@ export class FeishuModule {
     const lookup = (ref: string) => this.store.get("SELECT * FROM feishu_topic_aliases WHERE app_id=? AND chat_id=? AND alias=?", appId, chatId, ref);
     const group = row.chat_type === "group" ? this.groupSetting(appId, chatId) : undefined;
     // Regular groups default to inline quote replies (reply_in_thread = 0) unless enabled or already inside a Feishu thread.
-    // When Feishu is not in topic mode (inline), NexBot also stays out of topic mode and routes into the assistant's main chat.
     const inline = row.chat_type === "group" && group?.kind !== "topic" && !threadId && group?.reply_in_thread !== 1;
     // Only claim an unseen external root_id when already inside a Feishu thread (thread_id present)
     // or in p2p (child-before-root delivery). In a group main chat, quoting an unrelated human message
     // carries root_id/parent_id without thread_id; reply on the user's message itself without claiming the quoted message.
     const claimExternalRoot = !!threadId || row.chat_type === "p2p";
-    let alias: Row | undefined;
-    if (claimExternalRoot) {
-      const aliases = [...refs, messageId].map(lookup).filter((v): v is Row => !!v);
-      if (new Set(aliases.map((v) => v.conversation_id)).size > 1) throw new Error("conflicting_topic_aliases");
-      alias = aliases[0];
-    } else {
-      alias = lookup(messageId) ?? (parentId ? lookup(parentId) : undefined);
-    }
-    const existing = alias ? this.store.get("SELECT bot_id,status FROM conversations WHERE id=?", alias.conversation_id) : undefined;
+    const matches = (claimExternalRoot ? [...refs, messageId] : [messageId, ...(parentId ? [parentId] : [])])
+      .map(lookup).filter((v): v is Row => !!v);
+    // A Feishu thread can start on an inline message. Keep the original message's alias in the group.
+    const inlineParent = (ref: Row) => !inline && !ref.job_id && ref.conversation_id === group?.conversation_id;
+    const aliases = matches.filter(ref => !inlineParent(ref));
+    if (claimExternalRoot && new Set(aliases.map((v) => v.conversation_id)).size > 1) throw new Error("conflicting_topic_aliases");
+    const alias = aliases[0];
+    const existing = alias && (!inline || (owner && alias.job_id))
+      ? this.store.get("SELECT bot_id,status FROM conversations WHERE id=?", alias.conversation_id) : undefined;
     if (existing?.status === "deleted") { ignore(); return; }
     const receiver = String(existing?.bot_id ?? app.bot_id);
     const destination = this.store.get("SELECT * FROM feishu_destinations WHERE app_id=? AND chat_id=? AND enabled=1", appId, chatId);
@@ -1408,7 +1407,7 @@ export class FeishuModule {
         return !!oid && oid !== botOpenId;
       });
       // A reply to a message the bot has already seen or sent counts as joining that conversation.
-      const participated = !!alias;
+      const participated = matches.length > 0;
       const trigger = String(group?.trigger ?? "topic");
       if (trigger === "jev") {
         await this.ensureGroupUsers(appId, chatId);
@@ -1566,8 +1565,8 @@ export class FeishuModule {
         : alias
           ? String(alias.root_id)
           : (row.chat_type === "p2p" ? envelopeRootId : undefined) ?? messageId;
-    const activeJob = alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
-    const targetConversationId = alias ? String(alias.conversation_id) : undefined;
+    const activeJob = alias?.job_id && owner && this.agents.jobs ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
+    const targetConversationId = inline && !activeJob ? group?.conversation_id : alias?.conversation_id;
     const parentInConversation = !!(parentId && targetConversationId && (
       this.store.get("SELECT 1 FROM personal_feishu_messages WHERE app_id=? AND chat_id=? AND message_id=? AND state='routed' AND conversation_id=?", appId, chatId, parentId, targetConversationId)
       || this.store.get("SELECT 1 FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND message_id=? AND conversation_id=?", appId, chatId, parentId, targetConversationId)
@@ -1618,22 +1617,27 @@ export class FeishuModule {
         for (const fileId of uploadedIds) this.store.run("DELETE FROM chat_attachments WHERE id=? AND message_id IS NULL", fileId);
         return;
       }
-      const directJob = alias?.job_id ? this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", alias.job_id, receiver) : undefined;
-      const aliasTopic = alias ? this.store.get("SELECT audience FROM agent_topics WHERE conversation_id=?", alias.conversation_id) : undefined;
-      const useTopic = !inline || !!aliasTopic;
-      const accepted = directJob && this.agents.jobs && owner
+      const directJob = activeJob && this.store.get("SELECT id FROM agent_jobs WHERE id=? AND bot_id=? AND stopped_at IS NULL", activeJob.id, receiver);
+      // Resolve the group binding inside the same transaction as the first input and its receipt.
+      // Legacy message aliases to the owner's main chat can trigger replies but never select the group conversation.
+      const topic = inline
+        ? this.inlineGroupTopic(appId, chatId, receiver)
+        : alias ? this.store.get("SELECT conversation_id,audience FROM agent_topics WHERE conversation_id=?", alias.conversation_id) : undefined;
+      const accepted = directJob && this.agents.jobs
         ? this.agents.jobs.input(String(directJob.id), userContent, clientId, "direct", this.store.session)
-        : useTopic
-          ? this.agents.send(receiver, routedContent, clientId, this.store.session, {
-            ...(aliasTopic && alias ? { conversationId: String(alias.conversation_id) } : { newConversation: true }),
-            audience: aliasTopic ? (aliasTopic.audience === "public" ? "public" : "private") : row.chat_type === "group" ? "public" : "private",
-            ...(!(aliasTopic && alias) ? { sourceContext: { channel: "feishu", appId, chatId, chatType: row.chat_type, actorOpenId: actor, tenantKey: event.tenant_key ?? record(event.sender).tenant_key ?? null, ...(chatName ? { chatName } : {}) } } : {}),
-          })
-          : this.agents.send(receiver, routedContent, clientId, this.store.session, {
-            audience: row.chat_type === "group" ? "public" : "private",
+        : this.agents.send(receiver, routedContent, clientId, this.store.session, {
+            audience: topic ? (topic.audience === "public" ? "public" : "private") : row.chat_type === "group" ? "public" : "private",
+            ...(topic ? { conversationId: String(topic.conversation_id) } : {
+              newConversation: true,
+              sourceContext: {
+                channel: "feishu", appId, chatId, chatType: row.chat_type, actorOpenId: actor,
+                tenantKey: event.tenant_key ?? record(event.sender).tenant_key ?? null,
+                ...(chatName ? { chatName } : {}), ...(inline ? { inline: true } : {}),
+              },
+            }),
           });
       if (uploadedIds.length > 0) {
-        if (directJob && this.agents.jobs && owner) {
+        if (directJob) {
           const jobMsg = this.store.get("SELECT id FROM agent_messages WHERE source_key=?", `job-input:${directJob.id}:${clientId}`);
           if (jobMsg) {
             for (const fileId of uploadedIds) {
@@ -1645,11 +1649,19 @@ export class FeishuModule {
         }
       }
       const taskId = accepted.taskId;
-      const conversationId = directJob && alias ? String(alias.conversation_id) : "conversationId" in accepted ? String(accepted.conversationId) : String(this.store.get("SELECT conversation_id FROM tasks WHERE id=?", taskId!)?.conversation_id);
-      if (useTopic && !aliasTopic && quotedText) this.store.run("UPDATE conversations SET title=? WHERE id=?", (content ? `${content} · ${quotedText}` : quotedText).replace(/\s+/g, " ").slice(0, 60), conversationId);
+      const conversationId = "conversationId" in accepted ? accepted.conversationId : String(alias.conversation_id);
+      if (!directJob && !topic) {
+        if (inline) this.store.run(`INSERT INTO feishu_group_settings(app_id,chat_id,conversation_id,updated_at) VALUES(?,?,?,?)
+          ON CONFLICT(app_id,chat_id) DO UPDATE SET conversation_id=excluded.conversation_id`, appId, chatId, conversationId, now());
+        if (quotedText) this.store.run("UPDATE conversations SET title=? WHERE id=?", (content ? `${content} · ${quotedText}` : quotedText).replace(/\s+/g, " ").slice(0, 60), conversationId);
+      }
       const aliasRefs = claimExternalRoot ? [messageId, rootId, ...refs] : [messageId, rootId];
       for (const ref of new Set(aliasRefs)) {
         const old = lookup(ref);
+        // A thread may have claimed this root before the inline event arrived. Preserve its
+        // alias in either delivery order. Inline turns always use the separate group binding.
+        if (old && inline && !directJob) continue;
+        if (old && ref !== messageId && inlineParent(old)) continue;
         if (old && old.conversation_id !== conversationId) throw new Error("conflicting_topic_aliases");
         this.store.run("INSERT OR IGNORE INTO feishu_topic_aliases(app_id,chat_id,alias,conversation_id,root_id,job_id) VALUES(?,?,?,?,?,?)", appId, chatId, ref, conversationId, rootId, directJob?.id ?? null);
       }
@@ -1696,6 +1708,16 @@ export class FeishuModule {
 
   private groupSetting(appId: string, chatId: string) {
     return this.store.get("SELECT * FROM feishu_group_settings WHERE app_id=? AND chat_id=?", appId, chatId);
+  }
+
+  private inlineGroupTopic(appId: string, chatId: string, botId: string) {
+    return this.store.get(`SELECT t.conversation_id,t.audience FROM feishu_group_settings g
+      JOIN agent_topics t ON t.conversation_id=g.conversation_id
+      JOIN conversations c ON c.id=t.conversation_id
+      WHERE g.app_id=? AND g.chat_id=? AND t.bot_id=? AND c.status='open' AND t.audience='public'
+        AND json_extract(t.source_context,'$.inline')=1
+        AND json_extract(t.source_context,'$.appId')=g.app_id AND json_extract(t.source_context,'$.chatId')=g.chat_id`,
+      appId, chatId, botId);
   }
 
   private readonly groupInfoAttempts = new Map<string, number>();

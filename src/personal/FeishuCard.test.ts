@@ -50,7 +50,7 @@ it("lists each connected app with its bot identity and keeps adding behind a but
 
 it("summarises a group's reply mode and labels Feishu topics by their group", async () => {
   const { feishuGroupSummary } = await import("./FeishuAppDetail");
-  const { topicSource } = await import("./FinanceTopics");
+  const { topicSource, topicContextSubtitle } = await import("./FinanceTopics");
   const group = { chatId: "oc_1", name: "投研群", kind: "group" as const, members: 5, claimed: true, trigger: "ambient" as const, replyInThread: false, context: "先给结论", version: 2 };
   expect(feishuGroupSummary(group)).toBe("普通群 · 5 人 · 默认应答 · 直接回复 · 已设上下文");
   expect(feishuGroupSummary({ ...group, trigger: "jev" })).toBe("普通群 · 5 人 · 智能插话（Jev） · 直接回复 · 已设上下文");
@@ -59,6 +59,9 @@ it("summarises a group's reply mode and labels Feishu topics by their group", as
   expect(feishuGroupSummary({ ...group, kind: "topic", claimed: true })).toBe("话题群 · 5 人 · 默认应答 · 已设上下文");
   const topic = { conversationId: "t", title: "x", audience: "public" as const, last_activity_at: 0, message_count: 1, unread_count: 0, activeTask: null };
   expect(topicSource({ ...topic, sourceContext: { channel: "feishu", chatName: "投研群" } })).toBe("飞书 · 投研群");
+  expect(topicContextSubtitle({ ...topic, sourceContext: { channel: "feishu", chatName: "投研群", inline: true } })).toBe("回复到飞书群 · 投研群");
+  expect(topicContextSubtitle({ ...topic, sourceContext: { channel: "feishu", inline: true } })).toBe("回复到飞书群");
+  expect(topicContextSubtitle({ ...topic, sourceContext: { channel: "feishu", chatName: "投研群" } })).toBe("回复到飞书话题 · 投研群");
   expect(topicSource({ ...topic, audience: "private", sourceContext: { channel: "feishu", chatType: "p2p" } })).toBe("飞书私聊");
   expect(topicSource({ ...topic, audience: "private", sourceContext: {} })).toBe("私人话题");
 });
