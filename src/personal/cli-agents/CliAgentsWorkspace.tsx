@@ -833,6 +833,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       onOpenBot={isPinned ? onOpenBot : undefined}
                       onChangeOwner={isPinned ? changeOwner : undefined}
                       onCancelDispatch={isPinned ? confirmCancelDispatch : undefined}
+                      reportDraft={isPinned && !!attention && status === "open"}
                       title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
                       stream={stream}
                       compact

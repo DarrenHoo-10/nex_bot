@@ -360,6 +360,111 @@ describe("Agent attention snapshots", () => {
     }
   });
 
+  it("resumes draft presence immediately on returning from hidden without waiting for the 10s throttle", async () => {
+    const s = row("前后台草稿", 22);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push();
+    vi.useFakeTimers();
+    try {
+      const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+      await typeText(box, "切后台前输入");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: s.key, active: true },
+        { key: s.key, active: false },
+      ]);
+
+      // Returning visible 1s later (3s since initial report) reports active:true right away.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      vis.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: s.key, active: true },
+        { key: s.key, active: false },
+        { key: s.key, active: true },
+      ]);
+      await typeText(box, "");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes draft presence immediately when typing within 1s after a 30s idle expiry", async () => {
+    const s = row("过期续打草稿", 23);
+    await mount({ devices: [device()], sessions: [s] }, s.key);
+    await act(async () => socket.open());
+    await push();
+    vi.useFakeTimers();
+    try {
+      const box = container.querySelector<HTMLTextAreaElement>(".cli-composer textarea")!;
+      await typeText(box, "第一句");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: s.key, active: true }]);
+
+      // Edit at t=25s so renewal at t=50s sets next throttle at t=60s while active window ends at t=55s.
+      await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+      await typeText(box, "第一句，补充");
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      const afterExpiry = bodies("cli-agents/draft");
+      expect(afterExpiry.at(-1)).toEqual({ key: s.key, active: false });
+
+      // Retyping 1s later (t=56s, still before the old t=60s throttle) sends active:true immediately.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      await typeText(box, "第一句，补充，继续");
+      const resumed = bodies("cli-agents/draft");
+      expect(resumed).toHaveLength(afterExpiry.length + 1);
+      expect(resumed.at(-1)).toEqual({ key: s.key, active: true });
+      await typeText(box, "");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports draft presence when typing in the right-hand pinned session pane on wide screens", async () => {
+    const main = row("主窗格会话", 24);
+    const side = row("右侧固定会话", 25);
+    const previousWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent: () => false,
+    }));
+    try {
+      await mount({ devices: [device()], sessions: [main, side] }, main.key, { bots });
+      await act(async () => socket.open());
+      await push();
+
+      const sideRow = container.querySelector('.cli-device .cli-row-main[title="右侧固定会话"]')?.closest(".cli-row") ?? null;
+      expect(sideRow).toBeTruthy();
+      await click(sideRow!.querySelector(".na-more"));
+      const menu = document.querySelector('.na-menu[aria-label="会话操作"]')!;
+      await click(button("在右侧打开", menu));
+
+      const sideBox = container.querySelector<HTMLTextAreaElement>(".na-side .cli-composer textarea");
+      expect(sideBox).toBeTruthy();
+      await typeText(sideBox!, "在右侧固定窗格输入");
+      expect(bodies("cli-agents/draft")).toEqual([{ key: side.key, active: true }]);
+
+      await typeText(sideBox!, "");
+      expect(bodies("cli-agents/draft")).toEqual([
+        { key: side.key, active: true },
+        { key: side.key, active: false },
+      ]);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: previousWidth, configurable: true });
+    }
+  });
+
   it("keeps default avatar color stable by creation order when main Bot changes (#19)", async () => {
     const { defaultAppearance, firstCreatedBotId } = await import("../../../shared/personal-appearance");
     const first = { id: "bot-first", created_at: 1000, is_main: 0 };
