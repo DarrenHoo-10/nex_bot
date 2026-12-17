@@ -1042,7 +1042,8 @@ struct AgentSessionList: View {
         let archivedCount = model.displaySessions.filter { !model.isDeleted($0) && !model.isSideSession($0) && !isFailedWorker($0) && model.isArchived($0) }.count
         let projectSignature = groups.map { "\($0.device.id):\($0.folders.map(\.id).joined(separator: ","))" }
 
-        ScrollView {
+        // Separate statements and the dialogs in their own function keep each piece small enough to type-check.
+        let scroll = ScrollView {
             LazyVStack(alignment: .leading, spacing: WorkspaceDirectory.gap) {
                 directoryActions
 
@@ -1067,6 +1068,7 @@ struct AgentSessionList: View {
             .padding(.bottom, 10)
         }
         .scrollIndicators(.never)
+        let observed = scroll
         .onChange(of: projectSignature, initial: true) { _, _ in
             rememberVisibleProjects(groups)
         }
@@ -1088,6 +1090,7 @@ struct AgentSessionList: View {
         .onChange(of: archivedMode) { _, isArchived in
             if isArchived { attentionFilter = nil }
         }
+        let keyed = observed
         #if os(macOS)
         .agentListKeyboard(
             active: shortcutsEnabled && !hasModalOpen && !searchFocused && (focusedListTarget != nil || peekAnchor != nil),
@@ -1163,138 +1166,144 @@ struct AgentSessionList: View {
                 if !Task.isCancelled { searchError = "正文搜索失败，仅显示标题匹配" }
             }
         }
-        .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-            TextField("会话名称", text: $renameText)
-            Button("取消", role: .cancel) { renaming = nil }
-            Button("保存") {
-                guard let target = renaming else { return }
-                let nextTitle = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                renaming = nil
-                guard !nextTitle.isEmpty else { return }
-                Task {
-                    actionBusy = true; defer { actionBusy = false }
-                    do { try await model.renameWorkbenchSession(target.session, title: nextTitle, expectedId: target.id, expectedVersion: target.version) }
-                    catch { actionError = CliErrorText.text(for: error) }
+        return withDirectoryDialogs(keyed)
+    }
+
+    /// The rename, archive, delete, ID, owner and dispatch dialogs and the project and peek sheets of the directory.
+    private func withDirectoryDialogs<Content: View>(_ content: Content) -> some View {
+        content
+            .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+                TextField("会话名称", text: $renameText)
+                Button("取消", role: .cancel) { renaming = nil }
+                Button("保存") {
+                    guard let target = renaming else { return }
+                    let nextTitle = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    renaming = nil
+                    guard !nextTitle.isEmpty else { return }
+                    Task {
+                        actionBusy = true; defer { actionBusy = false }
+                        do { try await model.renameWorkbenchSession(target.session, title: nextTitle, expectedId: target.id, expectedVersion: target.version) }
+                        catch { actionError = CliErrorText.text(for: error) }
+                    }
                 }
             }
-        }
-        .alert("归档会话？", isPresented: Binding(get: { confirmingArchive != nil }, set: { if !$0 { confirmingArchive = nil } }), presenting: confirmingArchive) { target in
-            Button("取消", role: .cancel) { confirmingArchive = nil }
-            Button("归档会话") {
-                confirmingArchive = nil
-                let title = model.displayTitle(for: target)
-                Task {
-                    do { try await model.archiveWorkbenchSession(target, archived: true) }
-                    catch is CancellationError { return }
-                    catch { model.removalError = "归档「\(title)」：\(CliErrorText.text(for: error))" }
+            .alert("归档会话？", isPresented: Binding(get: { confirmingArchive != nil }, set: { if !$0 { confirmingArchive = nil } }), presenting: confirmingArchive) { target in
+                Button("取消", role: .cancel) { confirmingArchive = nil }
+                Button("归档会话") {
+                    confirmingArchive = nil
+                    let title = model.displayTitle(for: target)
+                    Task {
+                        do { try await model.archiveWorkbenchSession(target, archived: true) }
+                        catch is CancellationError { return }
+                        catch { model.removalError = "归档「\(title)」：\(CliErrorText.text(for: error))" }
+                    }
+                }
+            } message: { target in
+                let hasWorkers = !(model.teamIndex.workerKeysByLead[target.key]?.isEmpty ?? true)
+                Text(hasWorkers ? "归档后会同步归档其协作工人会话，可在「已归档」中一起恢复。" : "归档后会同步隐藏电脑上的原生会话，可在「已归档」中恢复。")
+            }
+            .alert("删除会话？", isPresented: Binding(get: { confirmingDelete != nil }, set: { if !$0 { confirmingDelete = nil } })) {
+                Button("取消", role: .cancel) { confirmingDelete = nil }
+                Button("删除", role: .destructive) {
+                    guard let target = confirmingDelete else { return }
+                    confirmingDelete = nil
+                    let title = model.displayTitle(for: target.session)
+                    Task {
+                        do { try await model.deleteWorkbenchSession(target.session, expectedId: target.id, expectedVersion: target.version) }
+                        catch is CancellationError { return }
+                        catch { model.removalError = "删除「\(title)」：\(CliErrorText.text(for: error))" }
+                    }
+                }
+            } message: {
+                Text("将永久删除「\(confirmingDelete.map { model.displayTitle(for: $0.session) } ?? "")」在电脑上的原生会话记录，无法恢复。")
+            }
+            .alert("会话 ID", isPresented: Binding(get: { showingID != nil }, set: { if !$0 { showingID = nil } })) {
+                Button("复制 ID") {
+                    if let id = showingID?.nativeId { copyToPasteboard(id) }
+                    showingID = nil
+                }
+                Button("关闭", role: .cancel) { showingID = nil }
+            } message: {
+                Text(showingID?.nativeId ?? "")
+            }
+            .sheet(isPresented: Binding(get: { managingDevice != nil }, set: { if !$0 { managingDevice = nil } })) {
+                if let deviceId = managingDevice {
+                    ProjectManagerSheet(model: model, deviceId: deviceId, order: projectOrder[deviceId] ?? []) { next in
+                        var map = projectOrder
+                        map[deviceId] = next
+                        saveOrder(map)
+                    }
                 }
             }
-        } message: { target in
-            let hasWorkers = !(model.teamIndex.workerKeysByLead[target.key]?.isEmpty ?? true)
-            Text(hasWorkers ? "归档后会同步归档其协作工人会话，可在「已归档」中一起恢复。" : "归档后会同步隐藏电脑上的原生会话，可在「已归档」中恢复。")
-        }
-        .alert("删除会话？", isPresented: Binding(get: { confirmingDelete != nil }, set: { if !$0 { confirmingDelete = nil } })) {
-            Button("取消", role: .cancel) { confirmingDelete = nil }
-            Button("删除", role: .destructive) {
-                guard let target = confirmingDelete else { return }
-                confirmingDelete = nil
-                let title = model.displayTitle(for: target.session)
-                Task {
-                    do { try await model.deleteWorkbenchSession(target.session, expectedId: target.id, expectedVersion: target.version) }
-                    catch is CancellationError { return }
-                    catch { model.removalError = "删除「\(title)」：\(CliErrorText.text(for: error))" }
+            .sheet(item: $ownerPickerSession, onDismiss: {
+                if let picked = queuedOwnerPick {
+                    queuedOwnerPick = nil
+                    handleOwnerPick(key: picked.key, bot: picked.bot)
+                }
+            }) { target in
+                let view = model.attention?.byKey[target.key]
+                let picker = AgentOwnerPickerSheet(
+                    title: view?.owner != nil ? "改由…负责" : "设置负责 Bot",
+                    bots: workspace?.state?.bots ?? [],
+                    currentBotId: view?.owner?.botId ?? view?.dispatch?.botId
+                ) { bot in
+                    queuedOwnerPick = (target.key, bot)
+                }
+                if let workspace {
+                    picker.environment(workspace)
+                } else {
+                    picker
                 }
             }
-        } message: {
-            Text("将永久删除「\(confirmingDelete.map { model.displayTitle(for: $0.session) } ?? "")」在电脑上的原生会话记录，无法恢复。")
-        }
-        .alert("会话 ID", isPresented: Binding(get: { showingID != nil }, set: { if !$0 { showingID = nil } })) {
-            Button("复制 ID") {
-                if let id = showingID?.nativeId { copyToPasteboard(id) }
-                showingID = nil
+            .alert(
+                "更换负责 Bot",
+                isPresented: Binding(get: { confirmingReassign != nil }, set: { if !$0 { confirmingReassign = nil } }),
+                presenting: confirmingReassign
+            ) { target in
+                Button("取消", role: .cancel) { confirmingReassign = nil }
+                Button("确认") {
+                    confirmingReassign = nil
+                    performLinkOwner(key: target.key, bot: target.bot)
+                }
+            } message: { target in
+                Text("当前派活会被取消，改由 \(target.bot.name) 负责？")
             }
-            Button("关闭", role: .cancel) { showingID = nil }
-        } message: {
-            Text(showingID?.nativeId ?? "")
-        }
-        .sheet(isPresented: Binding(get: { managingDevice != nil }, set: { if !$0 { managingDevice = nil } })) {
-            if let deviceId = managingDevice {
-                ProjectManagerSheet(model: model, deviceId: deviceId, order: projectOrder[deviceId] ?? []) { next in
-                    var map = projectOrder
-                    map[deviceId] = next
-                    saveOrder(map)
+            .alert(
+                "取消派活",
+                isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
+                presenting: confirmingCancelDispatch
+            ) { target in
+                Button("取消", role: .cancel) { confirmingCancelDispatch = nil }
+                Button("确认", role: .destructive) {
+                    confirmingCancelDispatch = nil
+                    performCancelDispatch(key: target.key)
+                }
+            } message: { target in
+                let title = target.title.isEmpty ? "当前派活" : target.title
+                Text("取消派活「\(title)」？")
+            }
+            #if os(iOS)
+            .sheet(item: $peekSheetTarget) { target in
+                AgentSessionPeekSheet(
+                    model: model,
+                    bots: workspace?.state?.bots ?? [],
+                    key: target.key
+                ) {
+                    onSelect(target.key)
                 }
             }
-        }
-        .sheet(item: $ownerPickerSession, onDismiss: {
-            if let picked = queuedOwnerPick {
-                queuedOwnerPick = nil
-                handleOwnerPick(key: picked.key, bot: picked.bot)
+            #else
+            .sheet(item: $fallbackPeek) { target in
+                AgentSessionPeekSheet(
+                    model: model,
+                    bots: workspace?.state?.bots ?? [],
+                    key: target.key,
+                    pinDisabled: target.key == selected,
+                    onOpen: { onSelect(target.key) },
+                    onPinRight: pinSession.map { pin in { pin(target.key) } }
+                )
             }
-        }) { target in
-            let view = model.attention?.byKey[target.key]
-            let picker = AgentOwnerPickerSheet(
-                title: view?.owner != nil ? "改由…负责" : "设置负责 Bot",
-                bots: workspace?.state?.bots ?? [],
-                currentBotId: view?.owner?.botId ?? view?.dispatch?.botId
-            ) { bot in
-                queuedOwnerPick = (target.key, bot)
-            }
-            if let workspace {
-                picker.environment(workspace)
-            } else {
-                picker
-            }
-        }
-        .alert(
-            "更换负责 Bot",
-            isPresented: Binding(get: { confirmingReassign != nil }, set: { if !$0 { confirmingReassign = nil } }),
-            presenting: confirmingReassign
-        ) { target in
-            Button("取消", role: .cancel) { confirmingReassign = nil }
-            Button("确认") {
-                confirmingReassign = nil
-                performLinkOwner(key: target.key, bot: target.bot)
-            }
-        } message: { target in
-            Text("当前派活会被取消，改由 \(target.bot.name) 负责？")
-        }
-        .alert(
-            "取消派活",
-            isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
-            presenting: confirmingCancelDispatch
-        ) { target in
-            Button("取消", role: .cancel) { confirmingCancelDispatch = nil }
-            Button("确认", role: .destructive) {
-                confirmingCancelDispatch = nil
-                performCancelDispatch(key: target.key)
-            }
-        } message: { target in
-            let title = target.title.isEmpty ? "当前派活" : target.title
-            Text("取消派活「\(title)」？")
-        }
-        #if os(iOS)
-        .sheet(item: $peekSheetTarget) { target in
-            AgentSessionPeekSheet(
-                model: model,
-                bots: workspace?.state?.bots ?? [],
-                key: target.key
-            ) {
-                onSelect(target.key)
-            }
-        }
-        #else
-        .sheet(item: $fallbackPeek) { target in
-            AgentSessionPeekSheet(
-                model: model,
-                bots: workspace?.state?.bots ?? [],
-                key: target.key,
-                pinDisabled: target.key == selected,
-                onOpen: { onSelect(target.key) },
-                onPinRight: pinSession.map { pin in { pin(target.key) } }
-            )
-        }
-        #endif
+            #endif
     }
 
     private var hasModalOpen: Bool {
