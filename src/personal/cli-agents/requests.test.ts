@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { permissionRequest, questionRequest } from "./fixtures";
 import { newRequests, requestBody } from "./notifications";
 import {
-  answersComplete, answersFor, cardState, CLOSED_KEEP, CLOSED_SHOW_MS, dropOpen, EMPTY_STORE, EXPIRY_GRACE_MS, markAnswered, mergePending,
+  answersComplete, answersFor, cardState, CLOSED_KEEP, CLOSED_SHOW_MS, dismissRequests, dropOpen, EMPTY_STORE, EXPIRY_GRACE_MS, markAnswered, mergePending,
   nextExpiry, OTHER_CHOICE, pendingCounts, pendingViews, questionAnswered, resolveRequest, setPending, shownCards, toggleChoice,
 } from "./requests";
 import { askedSession, waitingCount } from "./session-model";
@@ -102,11 +102,27 @@ describe("how a card reads", () => {
   });
 
   it("keeps a request that timed out until it is retried or dismissed", () => {
-    const store = resolveRequest(setPending(EMPTY_STORE, KEY, [req("a")]), KEY, "a", "timeout");
+    let store = resolveRequest(setPending(EMPTY_STORE, KEY, [req("a")]), KEY, "a", "timeout");
     const records = store.get(KEY)!;
     const closedAt = records[0].closedAt!;
     expect(shownCards(records, closedAt + CLOSED_SHOW_MS * 100).map((record) => record.view.id)).toEqual(["a"]);
     expect(nextExpiry(store, closedAt)).toBeNull();
+
+    // Dismissing persists in the store so remounting the pane or receiving stale lists does not bring it back.
+    store = dismissRequests(store, KEY, ["a"]);
+    expect(shownCards(store.get(KEY)!, closedAt)).toEqual([]);
+    expect(dismissRequests(store, KEY, ["a"])).toBe(store);
+    expect(shownCards(setPending(store, KEY, [req("a")]).get(KEY)!, closedAt)).toEqual([]);
+    expect(shownCards(mergePending(store, [req("a")]).get(KEY)!, closedAt)).toEqual([]);
+    expect(shownCards(dropOpen(store).get(KEY)!, closedAt)).toEqual([]);
+
+    // A locally expired (still open) card is also closed as timeout when dismissed so a late list cannot restore it.
+    let local = setPending(EMPTY_STORE, KEY, [req("b", 1_000)]);
+    local = dismissRequests(local, KEY, ["b"]);
+    expect(shownCards(local.get(KEY)!, NOW)).toEqual([]);
+    expect(shownCards(setPending(local, KEY, [req("b", 1_000)]).get(KEY)!, NOW)).toEqual([]);
+    expect(shownCards(resolveRequest(local, KEY, "b", "timeout").get(KEY)!, NOW)).toEqual([]);
+    expect(nextExpiry(local, NOW)).toBeNull();
   });
 
   it("shows a handled card for a moment above the box, then lets it go", () => {

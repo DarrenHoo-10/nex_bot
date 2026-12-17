@@ -909,7 +909,6 @@ private struct AgentSideChatBody: View {
     let sending: Bool
     let onSend: () -> Void
     @State private var following = true
-    @State private var dismissedRequests: Set<String> = []
 
     private var isActiveTurn: Bool {
         side.online && (side.state == .running || side.state == .waiting)
@@ -1010,11 +1009,9 @@ private struct AgentSideChatBody: View {
             guard transcript.loaded, let reply = turn.items.last(where: { $0.kind == .assistant }) else { return nil }
             return (reply.id, AgentFileTools.pages(for: turn))
         })
-        let cards = model.shownCards(side.key).filter { !dismissedRequests.contains($0.view.id) }
+        let cards = model.shownCards(side.key)
         let dismissLapsed: () -> Void = {
-            for record in cards where model.cardState(record) == .expired {
-                dismissedRequests.insert(record.view.id)
-            }
+            model.dismissRequests(side.key, ids: cards.filter { model.cardState($0) == .expired }.map(\.view.id))
         }
         let isEmpty = completedItems.isEmpty && activeUsers.isEmpty && liveItem == nil && !isActiveTurn
         let scrollToken = "\(all.count)|\(all.last?.id ?? "")|\(all.last?.text.count ?? 0)|\(activeTurn?.info.revision ?? "")|\(isActiveTurn)"
@@ -1114,7 +1111,7 @@ private struct AgentSideChatBody: View {
                                     }
                                 },
                                 onDismiss: {
-                                    dismissedRequests.insert(record.view.id)
+                                    model.dismissRequests(side.key, ids: [record.view.id])
                                 }
                             )
                         }

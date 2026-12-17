@@ -272,7 +272,6 @@ struct AgentSessionDetail: View {
     #endif
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
-    @State private var dismissedRequests: Set<String> = []
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var actionError = ""
 
@@ -526,11 +525,10 @@ struct AgentSessionDetail: View {
             guard let launch, case .failed(let reason) = launch.phase else { return nil }
             return reason
         }()
-        let cards = model.shownCards(launch?.target ?? key).filter { !dismissedRequests.contains($0.view.id) }
+        let requestKey = launch?.target ?? key
+        let cards = model.shownCards(requestKey)
         let dismissLapsed: () -> Void = {
-            for record in cards where model.cardState(record) == .expired {
-                dismissedRequests.insert(record.view.id)
-            }
+            model.dismissRequests(requestKey, ids: cards.filter { model.cardState($0) == .expired }.map(\.view.id))
         }
         let pendingCards = cards.filter { model.cardState($0) == .pending }
         let teamRuns = model.teamIndex.runsByLead[key] ?? []
@@ -664,7 +662,7 @@ struct AgentSessionDetail: View {
                                     sendLapsedRetry(session)
                                 },
                                 onDismiss: {
-                                    dismissedRequests.insert(record.view.id)
+                                    model.dismissRequests(requestKey, ids: [record.view.id])
                                 }
                             )
                         }

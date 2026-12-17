@@ -794,6 +794,21 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliRequestStore.state(of: record, now: closedAt + 1_000_000), .expired)
         XCTAssertEqual(store.shown("k", now: closedAt + 1_000_000).map(\.id), ["a"])
         XCTAssertNil(store.nextExpiry(now: closedAt))
+
+        store.dismiss("k", ids: ["a"])
+        XCTAssertEqual(store.shown("k", now: closedAt), [])
+        store.setPending("k", [cliRequest("a", key: "k", expires: 10_000)])
+        store.mergePending([cliRequest("a", key: "k", expires: 10_000)])
+        store.dropOpen()
+        XCTAssertEqual(store.shown("k", now: closedAt), [])
+
+        var local = CliRequestStore()
+        local.setPending("k", [cliRequest("b", key: "k", expires: 1_000)])
+        local.dismiss("k", ids: ["b"])
+        local.setPending("k", [cliRequest("b", key: "k", expires: 1_000)])
+        local.resolve("k", "b", by: .timeout)
+        XCTAssertEqual(local.shown("k", now: 10_000), [])
+        XCTAssertNil(local.nextExpiry(now: 10_000))
     }
 
     func testSessionWideAllow() throws {

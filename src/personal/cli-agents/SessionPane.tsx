@@ -47,6 +47,8 @@ export interface SessionPaneProps extends DispatchActions {
   requests?: readonly RequestRecord[];
   now?: number;
   onAnswer?(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
+  /** persists dismissal of lapsed cards in the workspace store across session switches */
+  onDismissRequests?(ids: readonly string[]): void;
   /** hand the session to an assistant; absent when there is no assistant to take it */
   onFork?(): void;
   /** fork an externally opened session into a managed nex_bot terminal */
@@ -94,7 +96,7 @@ export interface SessionPaneProps extends DispatchActions {
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -182,12 +184,11 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   // handled cards show their outcome for a moment, then leave the space above the box;
   // pending requests are presented strictly one at a time in FIFO order
   // A lapsed request stays until it is retried, dismissed, or the next message makes it moot (§11).
-  const [dismissedRequests, setDismissedRequests] = useState<ReadonlySet<string>>(() => new Set());
-  const cards = shownCards(requests, now).filter((record) => !dismissedRequests.has(record.view.id));
-  const dismissLapsed = () => setDismissedRequests((current) => {
+  const cards = shownCards(requests, now);
+  const dismissLapsed = () => {
     const lapsed = cards.filter((record) => cardState(record, now) === "expired").map((record) => record.view.id);
-    return lapsed.length ? new Set([...current, ...lapsed]) : current;
-  });
+    if (lapsed.length) onDismissRequests?.(lapsed);
+  };
   const pendingCards = cards.filter((record) => cardState(record, now) === "pending");
   const visibleCards = pendingCards.length > 0
     ? [pendingCards[0]!, ...cards.filter((record) => cardState(record, now) !== "pending" && record.view.kind === "secret-reveal")]
@@ -735,7 +736,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
               onAnswer={onAnswer}
               queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
               onRetry={() => void send("刚才的请求过期了，我没来得及处理。请重新发起。")}
-              onDismiss={() => setDismissedRequests((current) => new Set(current).add(record.view.id))}
+              onDismiss={onDismissRequests ? () => onDismissRequests([record.view.id]) : undefined}
             />
           ))}
         </div>

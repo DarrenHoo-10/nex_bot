@@ -25,6 +25,8 @@ export interface RequestRecord {
   by?: CliRequestResolvedBy;
   /** when this page saw it close */
   closedAt?: number;
+  /** hidden after the user retried, dismissed it, or sent a follow-up message */
+  dismissed?: boolean;
 }
 
 export type RequestStore = ReadonlyMap<CliSessionKey, readonly RequestRecord[]>;
@@ -115,6 +117,27 @@ export function markAnswered(store: RequestStore, key: CliSessionKey, id: string
   return close(store, key, id, { by: "nexbot", decision, ...(always && decision === "allow" ? { always: true } : {}) });
 }
 
+/** Hides lapsed cards once the user retries, dismisses them, or sends another message.
+ * An open (locally expired) card is also closed as timeout so late lists do not restore it. */
+export function dismissRequests(store: RequestStore, key: CliSessionKey, ids: readonly string[]): RequestStore {
+  const current = store.get(key);
+  if (!current?.length || !ids.length) return store;
+  const drop = new Set(ids);
+  let changed = false;
+  const kept: RequestRecord[] = [];
+  const newlyClosed: RequestRecord[] = [];
+  for (const record of current) {
+    if (!drop.has(record.view.id) || record.dismissed) {
+      kept.push(record);
+      continue;
+    }
+    changed = true;
+    if (record.closed) kept.push({ ...record, dismissed: true });
+    else newlyClosed.push({ ...record, closed: true, by: "timeout", closedAt: Date.now(), dismissed: true });
+  }
+  return changed ? put(store, key, [...kept, ...newlyClosed]) : store;
+}
+
 export type CardState = "pending" | "allowed" | "always" | "denied" | "answered" | "terminal" | "gone" | "expired";
 
 export function cardState(record: RequestRecord, now: number): CardState {
@@ -143,7 +166,7 @@ export const CARD_STATE_TEXT: Record<CardState, string> = {
 
 /** The cards shown above the box: open ones, and closed ones for CLOSED_SHOW_MS after they closed. Open cards first. */
 export function shownCards(records: readonly RequestRecord[], now: number): RequestRecord[] {
-  return records.filter((record) => !record.closed || now < (record.closedAt ?? 0) + closedShowMs(record))
+  return records.filter((record) => !record.dismissed && (!record.closed || now < (record.closedAt ?? 0) + closedShowMs(record)))
     .sort((a, b) => Number(a.closed) - Number(b.closed));
 }
 
@@ -172,6 +195,7 @@ export function nextExpiry(store: RequestStore, now: number): number | null {
   let next: number | null = null;
   for (const records of store.values()) {
     for (const record of records) {
+      if (record.dismissed) continue;
       const at = record.closed ? (record.closedAt ?? 0) + closedShowMs(record) + 1 : record.view.expiresAt + EXPIRY_GRACE_MS + 1;
       if (at <= now || !Number.isFinite(at)) continue;
       if (next === null || at < next) next = at;

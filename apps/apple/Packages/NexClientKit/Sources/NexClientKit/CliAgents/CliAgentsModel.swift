@@ -294,6 +294,12 @@ public final class CliAgentsModel {
     public func cards(_ key: CliSessionKey) -> [CliRequestRecord] { requests.records[key] ?? [] }
     /// What sits above the box: open cards, and handled ones for a moment.
     public func shownCards(_ key: CliSessionKey) -> [CliRequestRecord] { requests.shown(key, now: now) }
+    public func dismissRequests(_ key: CliSessionKey, ids: [String]) {
+        guard !ids.isEmpty else { return }
+        let before = requests
+        requests.dismiss(key, ids: ids)
+        if requests != before { scheduleExpiry() }
+    }
     public func cardState(_ record: CliRequestRecord) -> CliCardState { CliRequestStore.state(of: record, now: now) }
     public func transcript(_ key: CliSessionKey) -> Transcript {
         if let transcript = transcripts[key] { return transcript }

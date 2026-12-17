@@ -663,6 +663,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   requests={requests.store.get(launching?.target ?? paneSession.key)}
                   now={requests.now}
                   onAnswer={(id, decision, answers, always) => answer(launching?.target ?? paneSession.key, id, decision, answers, always)}
+                  onDismissRequests={(ids) => requests.dismiss(launching?.target ?? paneSession.key, ids)}
                   onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
                   onForkTakeover={canForkTakeover ? async (launch) => {
                     const res = await runWorkbenchAction("fork", paneSession, launch ? { launch } : undefined);
@@ -782,6 +783,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       requests={requests.store.get(side.key)}
                       now={requests.now}
                       onAnswer={(id, d, a, al) => answer(side.key, id, d, a, al)}
+                      onDismissRequests={(ids) => requests.dismiss(side.key, ids)}
                       onInspectPaste={inspectPaste}
                     />
                   );

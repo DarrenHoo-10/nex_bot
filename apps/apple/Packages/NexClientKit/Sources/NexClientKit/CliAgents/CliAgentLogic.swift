@@ -1365,9 +1365,11 @@ public struct CliRequestRecord: Sendable, Hashable, Identifiable {
     public var by: CliResolvedBy?
     /// When this app saw it close (epoch ms).
     public var closedAt: Int?
+    /// Hidden after the user retried, dismissed it, or sent a follow-up message.
+    public var dismissed: Bool
     public var id: String { view.id }
-    public init(view: CliRequest, closed: Bool = false, decision: CliDecision? = nil, always: Bool = false, by: CliResolvedBy? = nil, closedAt: Int? = nil) {
-        self.view = view; self.closed = closed; self.decision = decision; self.always = always; self.by = by; self.closedAt = closedAt
+    public init(view: CliRequest, closed: Bool = false, decision: CliDecision? = nil, always: Bool = false, by: CliResolvedBy? = nil, closedAt: Int? = nil, dismissed: Bool = false) {
+        self.view = view; self.closed = closed; self.decision = decision; self.always = always; self.by = by; self.closedAt = closedAt; self.dismissed = dismissed
     }
 }
 
@@ -1445,6 +1447,34 @@ public struct CliRequestStore: Sendable, Equatable {
         close(key, id, by: .nexbot, decision: decision, always: always)
     }
 
+    /// Hides lapsed cards once the user retries, dismisses them, or sends another message.
+    /// An open (locally expired) card is also closed as timeout so late lists do not restore it.
+    public mutating func dismiss(_ key: CliSessionKey, ids: [String]) {
+        guard let list = records[key], !list.isEmpty, !ids.isEmpty else { return }
+        let drop = Set(ids)
+        var changed = false
+        var kept: [CliRequestRecord] = []
+        var newlyClosed: [CliRequestRecord] = []
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        for var record in list {
+            guard drop.contains(record.id), !record.dismissed else {
+                kept.append(record)
+                continue
+            }
+            changed = true
+            record.dismissed = true
+            if record.closed {
+                kept.append(record)
+            } else {
+                record.closed = true
+                record.by = .timeout
+                record.closedAt = nowMs
+                newlyClosed.append(record)
+            }
+        }
+        if changed { put(key, kept + newlyClosed) }
+    }
+
     public static func state(of record: CliRequestRecord, now: Int) -> CliCardState {
         if !record.closed { return now > record.view.expiresAt + expiryGraceMs ? .expired : .pending }
         switch record.by {
@@ -1469,6 +1499,7 @@ public struct CliRequestStore: Sendable, Equatable {
 
     public func shown(_ key: CliSessionKey, now: Int) -> [CliRequestRecord] {
         let list = (records[key] ?? []).filter { record in
+            guard !record.dismissed else { return false }
             guard record.closed else { return true }
             guard let duration = Self.closedDuration(for: record) else { return true }
             return now < (record.closedAt ?? 0) + duration
@@ -1496,6 +1527,7 @@ public struct CliRequestStore: Sendable, Equatable {
         var next: Int?
         for list in records.values {
             for r in list {
+                if r.dismissed { continue }
                 let at: Int
                 if r.closed {
                     guard let duration = Self.closedDuration(for: r) else { continue }
