@@ -1404,15 +1404,24 @@ public final class CliAgentsModel {
     }
 
     /// The rows of the CLI's own `/model` picker on a computer: read from it when its executor can list them (once a minute),
-    /// else the built-in suggestions.
-    public func models(deviceId: String, engine: CliEngine) async -> CliModelCatalog {
+    /// else the built-in suggestions. Empty catalogs are not cached so newly available or transiently empty CLIs retry on reopen.
+    public func loadModels(deviceId: String, engine: CliEngine) async throws -> CliModelCatalog {
         let fallback = CliModelCatalog(models: CliLaunches.fallbackModels[engine] ?? [])
         guard device(deviceId)?.cliAgents?.features.contains("models") == true else { return fallback }
         let id = "\(deviceId)\n\(engine.rawValue)"
         if let cached = catalogs[id], Self.currentMs() - cached.at < 60_000 { return cached.catalog }
-        guard let catalog = try? await clientProvider().cliModels(deviceId: deviceId, engine: engine) else { return fallback }
-        catalogs[id] = (Self.currentMs(), catalog)
+        let catalog = try await clientProvider().cliModels(deviceId: deviceId, engine: engine)
+        if !catalog.models.isEmpty {
+            catalogs[id] = (Self.currentMs(), catalog)
+        } else {
+            catalogs.removeValue(forKey: id)
+        }
         return catalog
+    }
+
+    public func models(deviceId: String, engine: CliEngine) async -> CliModelCatalog {
+        let fallback = CliModelCatalog(models: CliLaunches.fallbackModels[engine] ?? [])
+        return (try? await loadModels(deviceId: deviceId, engine: engine)) ?? fallback
     }
 
     public func searchSessions(_ query: String) async throws -> [CliSearchHit] {

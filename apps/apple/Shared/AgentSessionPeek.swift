@@ -38,11 +38,21 @@ struct AgentSessionPeekView: View {
         VStack(alignment: .leading, spacing: 0) {
             if let session {
                 if showActions {
-                    ScrollView {
-                        bodyContent(for: session)
-                            .padding(14)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                bodyContent(for: session)
+                                    .padding(14)
+                                Color.clear.frame(height: 1).id("peek-bottom")
+                            }
+                        }
+                        .defaultScrollAnchor(.bottom)
+                        .scrollBounceBehavior(.basedOnSize)
+                        .task(id: "\(key)|\(fetchedItems?.count ?? -1)|\(model.transcripts[key]?.items.count ?? -1)") {
+                            await Task.yield()
+                            proxy.scrollTo("peek-bottom", anchor: .bottom)
+                        }
                     }
-                    .scrollBounceBehavior(.basedOnSize)
                 } else {
                     bodyContent(for: session)
                         .padding(14)

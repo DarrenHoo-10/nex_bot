@@ -43,7 +43,8 @@ function loadModelCatalogCached(deviceId: string, engine: CliEngine): Promise<Cl
   if (existing) return existing;
   const promise = fetchModels(deviceId, engine)
     .then((catalog) => {
-      modelCatalogCache.set(id, { catalog, fetchedAt: Date.now() });
+      if (catalog.models.length) modelCatalogCache.set(id, { catalog, fetchedAt: Date.now() });
+      else modelCatalogCache.delete(id);
       return catalog;
     })
     .finally(() => {
@@ -54,7 +55,7 @@ function loadModelCatalogCached(deviceId: string, engine: CliEngine): Promise<Cl
 }
 
 /** The catalog for a computer and CLI: read from the computer when it can list it, else the built-in one. */
-export function useModelCatalog(deviceId: string, engine: CliEngine, live: boolean, active = true): { catalog: CliModelCatalog; loading: boolean; error: string } {
+export function useModelCatalog(deviceId: string, engine: CliEngine, live: boolean, active = true, retryKey = 0): { catalog: CliModelCatalog; loading: boolean; error: string } {
   const id = `${deviceId}\n${engine}`;
   const [state, setState] = useState<{ id: string; catalog?: CliModelCatalog; error?: string }>(() => {
     const cached = live && deviceId ? modelCatalogCache.get(id) : undefined;
@@ -63,11 +64,12 @@ export function useModelCatalog(deviceId: string, engine: CliEngine, live: boole
   useEffect(() => {
     if (!live || !active || !deviceId) return;
     let current = true;
+    setState((prev) => (prev.id === id && prev.error ? { id } : prev));
     loadModelCatalogCached(deviceId, engine)
       .then((catalog) => { if (current) setState({ id, catalog }); })
       .catch((cause: unknown) => { if (current) setState({ id, error: cliErrorText(cause, "获取模型失败") }); });
     return () => { current = false; };
-  }, [deviceId, engine, live, active, id]);
+  }, [deviceId, engine, live, active, id, retryKey]);
   const mine = state.id === id ? state : { id };
   const fallback = useMemo(() => fallbackCatalog(engine), [engine]);
   return {
@@ -103,17 +105,23 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
   const [query, setQuery] = useState("");
   const [pickedProvider, setPickedProvider] = useState("");
   const [pickingProvider, setPickingProvider] = useState(false);
+  const [retryKey, setRetryKey] = useState(0);
+  const wasOpen = useRef(false);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null);
   // the trigger names the chosen model, so the list is read before the menu opens
-  const { catalog, loading, error } = useModelCatalog(deviceId, engine, live);
+  const { catalog, loading, error } = useModelCatalog(deviceId, engine, live, true, retryKey);
   const models = catalog.models;
   useEffect(() => {
+    if (open && !wasOpen.current && live && !loading && (error || !models.length)) {
+      setRetryKey((k) => k + 1);
+    }
+    wasOpen.current = open;
     if (!open) {
       setQuery("");
       setPickedProvider("");
       setPickingProvider(false);
     }
-  }, [open]);
+  }, [open, live, loading, error, models.length]);
   useEffect(() => {
     setPickedProvider("");
     setPickingProvider(false);
@@ -262,6 +270,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
           })}
           {loading ? <div className="model-menu-status" role="status">正在获取模型…</div> : null}
           {error ? <div className="model-menu-status" role="alert">{error}</div> : null}
+          {!loading && !error && !shown.length && !query && dynamicCatalog ? <div className="model-menu-status">暂无可用模型</div> : null}
           {!shown.length && query ? <div className="model-menu-status">没有匹配的模型</div> : null}
         </div>
       </>}

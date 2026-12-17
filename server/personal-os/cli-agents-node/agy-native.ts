@@ -51,10 +51,11 @@ export async function agyJson(file: string): Promise<AgyRecord> {
   }
 }
 
-export async function agyTranscript(dir: string, id: string): Promise<string> {
+export async function agyTranscript(dir: string, id: string, resolvedRoot?: string): Promise<string> {
   if (!isAgyId(id)) return "";
   try {
-    const root = await realpath(dir);
+    const root = resolvedRoot ?? await realpath(dir);
+    if (!root) return "";
     for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
       const requested = path.join(root, "brain", id, ".system_generated", "logs", name);
       const resolved = await realpath(requested).catch(() => "");
@@ -162,6 +163,7 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
     .filter((id) => !isInternalOrSubagent(id))
     .sort((a, b) => timestamp(b) - timestamp(a))
     .slice(0, RECENT);
+  const root = await realpath(dir).catch(() => "");
   const rows = await Promise.all(ids.map(async (id): Promise<AgyNativeSession | null> => {
     const cachedRow = agyRecord(metadata[id]);
     const summary = summaries.get(id);
@@ -171,7 +173,7 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
     // The App also has conversations without a local workspace. Keep their history
     // browsable without assigning a made-up project or launch directory.
     if (!cwd && !desktop) return null;
-    const transcript = await agyTranscript(dir, id);
+    const transcript = await agyTranscript(dir, id, root);
     if (!transcript && !summary) return null;
     const lastActivityAt = timestamp(id) || (transcript ? Math.trunc((await lstat(transcript).catch(() => null))?.mtimeMs ?? 0) : 0);
     const working = !summary?.killed && (summary?.status === "CASCADE_RUN_STATUS_RUNNING" || Boolean(summary?.not_fully_idle));
@@ -190,13 +192,27 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
   return rows.filter((row): row is AgyNativeSession => row !== null);
 }
 
+const archivedCache = new Map<string, { mtimeMs: number; archived: boolean }>();
+
 /** Reads `annotations/<id>.pbtxt` to check whether Antigravity has archived this conversation. */
 export async function isAgyArchived(dir: string, id: string): Promise<boolean> {
   if (!isAgyId(id)) return false;
+  const file = path.join(dir, "annotations", `${id}.pbtxt`);
   try {
-    const raw = await readFile(path.join(dir, "annotations", `${id}.pbtxt`), "utf8");
-    return /\barchived\s*:\s*true\b/i.test(raw);
+    const info = await lstat(file);
+    if (!info.isFile()) {
+      archivedCache.delete(file);
+      return false;
+    }
+    const cached = archivedCache.get(file);
+    if (cached && cached.mtimeMs === info.mtimeMs) return cached.archived;
+    const raw = await readFile(file, "utf8");
+    const archived = /\barchived\s*:\s*true\b/i.test(raw);
+    if (archivedCache.size > 4000) archivedCache.clear();
+    archivedCache.set(file, { mtimeMs: info.mtimeMs, archived });
+    return archived;
   } catch {
+    archivedCache.delete(file);
     return false;
   }
 }
@@ -206,6 +222,7 @@ export async function setAgyArchived(dir: string, id: string, archived: boolean)
   if (!isAgyId(id)) throw new Error("invalid Antigravity conversation id");
   const annDir = path.join(dir, "annotations");
   const file = path.join(annDir, `${id}.pbtxt`);
+  archivedCache.delete(file);
   let raw = "";
   try {
     raw = await readFile(file, "utf8");

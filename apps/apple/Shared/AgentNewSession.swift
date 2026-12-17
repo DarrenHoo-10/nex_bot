@@ -325,6 +325,8 @@ struct AgentNewSessionPage: View {
     @Environment(\.dismiss) private var dismiss
     #endif
     @State private var catalog = CliModelCatalog()
+    @State private var loadingModels = false
+    @State private var modelError = ""
     /// the user chose the CLI: a computer that can look for its CLIs again keeps it even when missing
     @State private var pickedEngine = false
     @State private var probing = false
@@ -421,6 +423,9 @@ struct AgentNewSessionPage: View {
     private var offered: [String] {
         let m = chosenModel.isEmpty ? fallbackModel : chosenModel
         let explicit = catalog.models.first { $0.id == m }?.efforts
+        if engine == .agy || engine == .zcode {
+            return explicit ?? []
+        }
         if let explicit, !explicit.isEmpty { return explicit }
         return CliLaunches.efforts[engine] ?? []
     }
@@ -586,7 +591,16 @@ struct AgentNewSessionPage: View {
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: presenting(.model)) {
-            AgentComposerModelOptions(catalog: catalog, model: $chosenModel, levels: effortLevels, selection: selectedEffort) { effort = $0 }
+            AgentComposerModelOptions(
+                catalog: catalog,
+                model: $chosenModel,
+                levels: effortLevels,
+                selection: selectedEffort,
+                chooseEffort: { effort = $0 },
+                loading: loadingModels,
+                error: modelError,
+                onRetry: { Task { await reloadModels() } }
+            )
         }
         .sheet(item: $previewingPastedCard) { card in
             PastedTextPreviewPane(
@@ -663,6 +677,9 @@ struct AgentNewSessionPage: View {
             picker: picker,
             onPickSkill: { skill in suppressPasteDetect = true; message = skill.adding(to: message, engine: engine); focused = true },
             onPickerChange: { next in
+                if next == .model && !loadingModels && (!modelError.isEmpty || catalog.models.isEmpty) {
+                    Task { await reloadModels() }
+                }
                 if next != .options {
                     branchListExpanded = false
                     editingNamedId = nil
@@ -675,13 +692,32 @@ struct AgentNewSessionPage: View {
             onEnginesChange: { available in if !available.contains(engine), let first = available.first, !(pickedEngine && missingPickable) { engine = first } },
             onLoadModels: {
                 chosenModel = ""; effort = ""; probeError = ""
-                guard !deviceId.isEmpty else { return }
-                catalog = await model.models(deviceId: deviceId, engine: engine)
+                await reloadModels()
             },
             onCheckGit: { await checkGit() },
             selectedWorktreeKey: "\(deviceId)\n\(selectedNamed?.id ?? "")\n\(selectedNamed?.path ?? "")",
             onCheckWorktreeGit: { await checkSelectedWorktreeGit() }
         )
+    }
+
+    private func reloadModels() async {
+        guard !deviceId.isEmpty else { return }
+        let targetDevice = deviceId
+        let targetEngine = engine
+        loadingModels = true
+        modelError = ""
+        defer { if deviceId == targetDevice && engine == targetEngine { loadingModels = false } }
+        do {
+            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine)
+            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine else { return }
+            catalog = options
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine else { return }
+            catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
+            modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
+        }
     }
 
     /// The computer looks for its CLIs again; its new row arrives with the device list, and the message, folder and options stay.
@@ -1376,7 +1412,9 @@ struct AgentNewSessionPage: View {
                         .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
                             AgentMacModelPopover(catalog: catalog, selection: $chosenModel, fallback: fallbackModel,
                                                  levels: effortLevels, selectedEffort: selectedEffort,
-                                                 chooseEffort: { effort = $0 }, onDismiss: { picker = nil })
+                                                 chooseEffort: { effort = $0 }, onDismiss: { picker = nil },
+                                                 loading: loadingModels, error: modelError,
+                                                 onRetry: { Task { await reloadModels() } })
                         }
                         .help(currentModelLabel)
                         .accessibilityLabel("模型设置")
@@ -1493,12 +1531,23 @@ struct AgentMacModelMenuContent: View {
     let catalog: CliModelCatalog
     @Binding var selection: String
     var fallback: String = ""
+    var loading: Bool = false
+    var error: String = ""
+    var onRetry: (() -> Void)? = nil
 
     private var groups: [CliModelProviderGroup] { CliLaunches.providerGroups(catalog.models) }
 
     var body: some View {
         let defaultTitle = fallback.isEmpty ? "默认" : "默认（\(CliLaunches.modelDisplayLabel(catalog.models, id: fallback))）"
         Button { selection = "" } label: { itemLabel(defaultTitle, on: selection.isEmpty) }
+        if loading {
+            Text("正在获取模型…")
+        } else if !error.isEmpty {
+            Text(error)
+            if let onRetry {
+                Button("重试") { onRetry() }
+            }
+        }
         if groups.count > 1 {
             let plans = groups.filter(\.isPlan)
             let apis = groups.filter { !$0.isPlan }
@@ -1550,6 +1599,9 @@ struct AgentMacModelPopover: View {
     let selectedEffort: String
     let chooseEffort: (String) -> Void
     let onDismiss: () -> Void
+    var loading: Bool = false
+    var error: String = ""
+    var onRetry: (() -> Void)? = nil
     @State private var query = ""
 
     private var filtered: [CliModelOption] {
@@ -1586,6 +1638,19 @@ struct AgentMacModelPopover: View {
                     ForEach(filtered) { row in
                         let sub = [row.providerLabel, row.providerBadge, row.description].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
                         modelRow(row.id, title: row.label, subtitle: sub.isEmpty ? nil : sub)
+                    }
+                    if loading {
+                        Text("正在获取模型…").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 8).padding(.vertical, 6)
+                    } else if !error.isEmpty {
+                        HStack(spacing: 8) {
+                            Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
+                            if let onRetry {
+                                Button("重试") { onRetry() }.font(Theme.font(12, weight: .medium)).buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
+                            }
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                    } else if filtered.isEmpty && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("暂无可用模型").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 8).padding(.vertical, 6)
                     }
                 }
             }
@@ -1628,6 +1693,11 @@ struct AgentComposerModelOptions: View {
     let levels: [String]
     let selection: String?
     let chooseEffort: (String) -> Void
+    var loading: Bool = false
+    var error: String = ""
+    var disabled: Bool = false
+    var note: String = ""
+    var onRetry: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var pickedProvider = ""
     @State private var query = ""
@@ -1692,6 +1762,7 @@ struct AgentComposerModelOptions: View {
                 if !levels.isEmpty {
                     ChatEffortChoices(levels: levels, selection: selection, label: CliLaunches.effortLabel,
                                       tint: Theme.nexAgentAccent, choose: chooseEffort)
+                        .disabled(disabled)
                 }
                 if catalog.models.count > 8 || !trimmedQuery.isEmpty {
                     HStack(spacing: 6) {
@@ -1706,8 +1777,23 @@ struct AgentComposerModelOptions: View {
                     ForEach(visibleModels) { option in
                         row(option.id, title: option.label, subtitle: modelSubtitle(option))
                     }
+                    if loading {
+                        Text("正在获取模型…").font(.caption).foregroundStyle(Theme.muted)
+                    } else if !error.isEmpty {
+                        HStack {
+                            Text(error).font(.caption).foregroundStyle(Theme.danger)
+                            Spacer()
+                            if let onRetry {
+                                Button("重试") { onRetry() }.font(.caption.weight(.medium)).foregroundStyle(Theme.nexAgentAccent)
+                            }
+                        }
+                    } else if visibleModels.isEmpty && trimmedQuery.isEmpty {
+                        Text("暂无可用模型").font(.caption).foregroundStyle(Theme.muted)
+                    }
                 } header: {
                     if let header = listHeader { Text(header) }
+                } footer: {
+                    if !note.isEmpty { Text(note).font(.caption).foregroundStyle(Theme.muted) }
                 }
             }
             .navigationTitle("模型").navigationBarTitleDisplayMode(.inline)
@@ -1738,6 +1824,7 @@ struct AgentComposerModelOptions: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(disabled)
         .accessibilityAddTraits(model == id ? .isSelected : [])
     }
 }
