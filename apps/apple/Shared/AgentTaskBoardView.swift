@@ -193,9 +193,9 @@ struct AgentTaskBoardView: View {
     private func toggleAutomationPause() {
         let target = !model.automationPaused
         Task {
-            cancelError = nil
+            dispatchError = nil
             do { try await model.setAutomationPaused(target) }
-            catch { cancelError = CliErrorText.text(for: error, fallback: target ? "全部暂停失败" : "恢复失败") }
+            catch { dispatchError = CliErrorText.text(for: error, fallback: target ? "全部暂停失败" : "恢复失败") }
         }
     }
 

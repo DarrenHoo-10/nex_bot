@@ -1047,13 +1047,16 @@ final class CliAgentsTests: XCTestCase {
             }
         }
         let client = core.client(token: "tok")
-        XCTAssertEqual(try await client.cliPauseState(), false)
-        XCTAssertEqual(try await client.cliSetPaused(true), true)
+        let initialPaused = try await client.cliPauseState()
+        XCTAssertEqual(initialPaused, false)
+        let pausedAfterSet = try await client.cliSetPaused(true)
+        XCTAssertEqual(pausedAfterSet, true)
         XCTAssertEqual(core.recorded("/api/cli-agents/pause").last?.method, "PUT")
         XCTAssertEqual(core.recorded("/api/cli-agents/pause").last?.json["paused"] as? Bool, true)
         let snapshot = try await client.cliSnapshot()
         XCTAssertEqual(snapshot.paused, true)
-        XCTAssertEqual(try await client.cliSetPaused(false), false)
+        let pausedAfterResume = try await client.cliSetPaused(false)
+        XCTAssertEqual(pausedAfterResume, false)
 
         let summaryWithPause = try JSONSerialization.data(withJSONObject: ["type": "summary", "waiting": 1, "running": 2, "paused": true])
         if case .summary(let waiting, let running, let paused)? = CliServerMessage.parse(summaryWithPause) {
