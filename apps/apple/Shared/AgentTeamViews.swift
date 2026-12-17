@@ -850,13 +850,14 @@ struct AgentTeamMessageCard: View {
                 .padding(12)
             }
         }
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(accentColor.opacity(0.32), lineWidth: 1))
+        .background(Theme.nexAgentSurface)
         .overlay(alignment: .leading) {
-            UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12, bottomTrailingRadius: 0, topTrailingRadius: 0)
+            Rectangle()
                 .fill(accentColor)
                 .frame(width: 3)
         }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(accentColor.opacity(0.32), lineWidth: 1))
     }
 }
 
