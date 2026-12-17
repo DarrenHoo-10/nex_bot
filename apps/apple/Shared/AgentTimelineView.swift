@@ -62,8 +62,8 @@ struct AgentTimelineView: View {
             HStack {
                 #if os(macOS)
                 ViewThatFits(in: .horizontal) {
-                    HStack { Text("时间线").font(.system(size: 15, weight: .semibold)); Spacer(); navigation }
-                    VStack(alignment: .leading) { Text("时间线").font(.system(size: 15, weight: .semibold)); navigation }
+                    HStack { Text("时间线").font(Theme.font(15, weight: .semibold)); Spacer(); navigation }
+                    VStack(alignment: .leading) { Text("时间线").font(Theme.font(15, weight: .semibold)); navigation }
                 }
                 #else
                 navigation
@@ -488,7 +488,7 @@ private struct TimelineRowView: View {
     }
     private func ink(_ tone: TimelineTone) -> Color {
         switch tone {
-        case .live: Color.white
+        case .live: Theme.onInk
         case .wait: Theme.nexAgentWarn
         case .waited: Theme.nexAgentMuted
         case .done: Theme.nexAgentInk

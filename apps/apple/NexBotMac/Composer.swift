@@ -109,13 +109,13 @@ struct Composer: View {
             }
             DictationComposerMorph(controller: dictation, accent: Theme.brand, canSend: canDictationSend) {
                 VStack(spacing: 0) {
-                    textInput.padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 2)
-                    HStack(spacing: 8) {
+                    textInput.padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
+                    HStack(spacing: 6) {
                         plusButton
-                        Spacer(minLength: 8)
                         Button { toggle(.models) } label: { ComposerModelLabel(workspace: workspace, bot: bot) }
-                            .buttonStyle(.plain).disabled(controlsDisabled)
+                            .buttonStyle(TonePressStyle(.button)).disabled(controlsDisabled)
                             .popover(isPresented: modelMenuOpen, arrowEdge: .top) { modelMenu }
+                        Spacer(minLength: 8)
                         ComposerContextControl(workspace: workspace, conversation: conversation, bot: bot)
                         DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                         disabled: workspace.connection != .connected || conversation.isSending,
@@ -135,7 +135,7 @@ struct Composer: View {
     }
 
     private var textInput: some View {
-        ComposerTextEditor(text: $conversation.draft, focused: $focused, onPasteImage: { data, name in
+        ComposerTextEditor(text: $conversation.draft, focused: $focused, font: AppFonts.platformFont(14), onPasteImage: { data, name in
             Task { await conversation.addAttachment(name: name, data: data) }
         }, onPasteLongText: { longText in
             var list = agentUI.pastedTextCards[botID] ?? []
@@ -162,7 +162,7 @@ struct Composer: View {
             .overlay(alignment: .topLeading) {
                 if conversation.draft.isEmpty && !composing {
                     Text(conversation.replyJob.map { "回复后台任务：\($0.title)" } ?? "给 \(botName) 发消息…")
-                        .font(.system(size: 14)).foregroundStyle(Theme.muted)
+                        .font(Theme.font(14)).foregroundStyle(Theme.muted)
                         .padding(.leading, 5).allowsHitTesting(false)
                 }
             }
@@ -174,32 +174,25 @@ struct Composer: View {
         Button { toggle(.add) } label: {
             ComposerAddIcon()
                 .foregroundStyle(menu == .add ? Theme.foreground : Theme.muted)
-                .background(menu == .add ? Theme.wash : .clear, in: Circle())
+                .background(menu == .add ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         }
-        .buttonStyle(.plain).disabled(controlsDisabled)
+        .buttonStyle(TonePressStyle(.icon)).disabled(controlsDisabled)
         .help("添加文件或指令").accessibilityLabel("添加文件或指令")
         .popover(isPresented: addMenuOpen, arrowEdge: .top) { menuContent }
     }
 
-    /// While the agent works and nothing is typed, the send key stops it (web composer).
-    @ViewBuilder private var sendButton: some View {
-        if showStop {
-            Button(action: stopAll) {
-                Image(systemName: "stop.circle.fill").font(.system(size: 26))
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .frame(width: 34, height: 34)
-            }
-            .buttonStyle(.plain)
-            .disabled(stopping || tasks.allSatisfy { $0.status == "cancelling" })
-            .help("停止任务").accessibilityLabel("停止任务")
-        } else {
-            Button(action: send) {
-                Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
-                    .foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
-                    .frame(width: 34, height: 34)
-            }
-            .buttonStyle(.plain)
-            .disabled(!canSend).help("发送 (Return)").accessibilityLabel("发送消息")
+    /// Three-state morphing send button: disabled (grey), ready (ink), stop (square).
+    private var sendButton: some View {
+        let stopDisabled = stopping || tasks.allSatisfy { $0.status == "cancelling" }
+        let mode: ComposerSendButton.Mode = showStop
+            ? (stopDisabled ? .disabled : .stop)
+            : (canSend ? .ready : .disabled)
+        return ComposerSendButton(
+            mode: mode,
+            helpText: showStop ? "停止任务" : "发送 (Return)",
+            accessibilityLabelText: showStop ? "停止任务" : "发送消息"
+        ) {
+            if showStop { stopAll() } else { send() }
         }
     }
 
@@ -257,12 +250,12 @@ struct Composer: View {
             let rules = workspace.approvalRules(botID: botID)
             if !rules.isEmpty {
                 Divider()
-                Text("始终允许").font(.system(size: 11)).foregroundStyle(Theme.muted).padding(12)
+                Text("始终允许").font(Theme.font(11)).foregroundStyle(Theme.muted).padding(12)
                 ScrollView {
                     VStack(spacing: 10) {
                         ForEach(rules) { rule in
                             HStack(spacing: 8) {
-                                Text(rule.label + (rule.isActive ? "" : " · 已失效")).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                                Text(rule.label + (rule.isActive ? "" : " · 已失效")).font(Theme.font(12)).fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 0)
                                 Button("撤销") { revokeRule(rule) }
                                     .disabled(revokingRule).accessibilityLabel("撤销授权：\(rule.label)")
@@ -324,8 +317,8 @@ struct Composer: View {
     private func quoteBar(_ quote: QuoteDraft) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("引用 \(quote.author)").font(.system(size: 11, weight: .semibold))
-                Text(quote.text).font(.system(size: 11)).foregroundStyle(Theme.muted).lineLimit(2)
+                Text("引用 \(quote.author)").font(Theme.font(11, weight: .semibold))
+                Text(quote.text).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(2)
             }
             Spacer(minLength: 0)
             Button { agentUI.quotes[botID] = nil } label: {
@@ -334,14 +327,14 @@ struct Composer: View {
             .buttonStyle(.plain).help("取消引用").accessibilityLabel("取消引用")
         }
         .padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.glassStrong, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         .overlay(alignment: .leading) { Capsule().fill(Theme.identityAccent).frame(width: 3).padding(.vertical, 8) }
     }
 
     /// 回复后台任务: the next send goes to that job, not to the main chat.
     private func replyBar(_ job: JobReplyTarget) -> some View {
         HStack(spacing: 10) {
-            Text("回复后台任务：\(job.title)").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.identityAccent).lineLimit(1)
+            Text("回复后台任务：\(job.title)").font(Theme.font(11, weight: .semibold)).foregroundStyle(Theme.identityAccent).lineLimit(1)
             Spacer(minLength: 0)
             Button { conversation.replyJob = nil } label: {
                 Image(systemName: "xmark").font(.system(size: 10)).frame(width: 24, height: 24).contentShape(Rectangle())
@@ -349,13 +342,13 @@ struct Composer: View {
             .buttonStyle(.plain).help("取消回复").accessibilityLabel("取消回复")
         }
         .padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.glassStrong, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         .overlay(alignment: .leading) { Capsule().fill(Theme.identityAccent).frame(width: 3).padding(.vertical, 8) }
     }
 
     private func errorLine(_ text: String) -> some View {
         Label(text, systemImage: "exclamationmark.triangle.fill")
-            .font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled)
+            .font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -367,8 +360,8 @@ struct Composer: View {
                     HStack(spacing: 10) {
                         AgentAvatar(appearance: workspace.appearance(peer), size: 28)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("@\(peer.name)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.foreground)
-                            Text(peer.instructions.isEmpty ? "同伴 Agent" : peer.instructions).font(.system(size: 11)).foregroundStyle(Theme.muted).lineLimit(1)
+                            Text("@\(peer.name)").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.foreground)
+                            Text(peer.instructions.isEmpty ? "同伴 Agent" : peer.instructions).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
                         }
                         Spacer(minLength: 0)
                     }

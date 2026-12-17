@@ -47,9 +47,9 @@ struct AgentWorkbenchInspector: View {
                     Button { tab = item } label: {
                         HStack(spacing: 4) {
                             Image(systemName: item.icon).font(.system(size: 11))
-                            Text(item.rawValue).font(.system(size: 12, weight: tab == item ? .semibold : .regular))
+                            Text(item.rawValue).font(Theme.font(12, weight: tab == item ? .semibold : .regular))
                             if item == .notes && !notes.isEmpty {
-                                Text("\(notes.count)").font(.system(size: 10, weight: .semibold))
+                                Text("\(notes.count)").font(Theme.font(10, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentAccent)
                             }
                         }
@@ -213,7 +213,7 @@ private struct AgentGitInfoPane: View {
                     Button(action: onOpenTerminal) {
                         HStack(spacing: 7) {
                             Image(systemName: "terminal").font(.system(size: 13, weight: .semibold))
-                            Text("打开远程终端").font(.system(size: 13, weight: .semibold))
+                            Text("打开远程终端").font(Theme.font(13, weight: .semibold))
                             Spacer()
                             Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).opacity(0.7)
                         }
@@ -228,7 +228,7 @@ private struct AgentGitInfoPane: View {
 
                 HStack {
                     Label("Git 工作区", systemImage: "arrow.triangle.branch")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(Theme.font(13, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentInk)
                     Spacer()
                     Button { Task { await load() } } label: {
@@ -248,7 +248,7 @@ private struct AgentGitInfoPane: View {
                             .fill(deviceOnline ? Theme.success : Theme.offline)
                             .frame(width: 7, height: 7)
                         Text(deviceName.isEmpty ? "—" : deviceName)
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(Theme.font(12.5, weight: .medium))
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -264,7 +264,7 @@ private struct AgentGitInfoPane: View {
                     infoRow(label: "目录", value: CliSessions.folderLabel(session.cwd), help: session.cwd)
                     HStack(spacing: 6) {
                         Text("分支").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
-                        Text(branchName).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        Text(branchName).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                         if let head = git?.head, !head.isEmpty {
                             Text(head).font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(Theme.nexAgentMuted)
@@ -290,7 +290,7 @@ private struct AgentGitInfoPane: View {
                         Button { filesExpanded.toggle() } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: filesExpanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                Text("更改").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                                Text("更改").font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                                 Text("\(git.files.count) 个文件").font(.caption).foregroundStyle(Theme.nexAgentMuted)
                                 Spacer()
                                 if let added = git.added { Text("+\(added)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.success) }
@@ -384,10 +384,20 @@ private struct AgentGitInfoPane: View {
     private func activityCard(title: String, symbol: String, entries: [CliSessionActivity.Entry]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("\(title) (\(entries.count))", systemImage: symbol)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(Theme.font(12.5, weight: .semibold))
                 .foregroundStyle(Theme.nexAgentInk)
             ForEach(entries) { entry in
                 HStack(alignment: .top, spacing: 6) {
+                    if entry.state == "已完成" {
+                        ZStack {
+                            Circle().fill(Theme.done)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(Theme.onDone)
+                        }
+                        .frame(width: 14, height: 14)
+                        .padding(.top, 1)
+                    }
                     Text(entry.title)
                         .font(.caption)
                         .foregroundStyle(entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentInk)
@@ -395,7 +405,7 @@ private struct AgentGitInfoPane: View {
                         .lineLimit(2)
                     Spacer(minLength: 4)
                     Text(entry.state)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(Theme.font(10, weight: .medium))
                         .foregroundStyle(entry.state == "失败" ? Theme.danger : entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentAccent)
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .background((entry.state == "失败" ? Theme.danger : entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentAccent).opacity(0.12), in: Capsule())
@@ -410,7 +420,7 @@ private struct AgentGitInfoPane: View {
     private func infoRow(label: String, value: String, help: String? = nil) -> some View {
         HStack(spacing: 6) {
             Text(label).font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
-            Text(value).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
+            Text(value).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
                 .help(help ?? value)
             Spacer(minLength: 0)
         }
@@ -510,7 +520,7 @@ private struct AgentNotesPane: View {
 
                 TextField("添加批注或笔记…", text: $newBody, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .lineLimit(2...5)
                     .onSubmit { if canSaveNew { Task { await saveNew() } } }
                     .padding(8)
@@ -524,7 +534,7 @@ private struct AgentNotesPane: View {
                     Spacer()
                     Button(saving ? "保存中…" : "保存笔记") { Task { await saveNew() } }
                         .buttonStyle(.borderedProminent)
-                        .tint(Theme.nexAgentSolid)
+                        .tint(Theme.brand)
                         .controlSize(.small)
                         .disabled(!canSaveNew)
                 }
@@ -545,21 +555,21 @@ private struct AgentNotesPane: View {
     private func noteCard(_ note: CliNote, index: Int) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Text("\(index).")
-                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .font(Theme.font(12.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(Color(hex: 0x0B84FF))
                 .frame(minWidth: 18, alignment: .leading)
             VStack(alignment: .leading, spacing: 3) {
                 if !note.quote.isEmpty {
                     Text("所选文本:")
-                        .font(.system(size: 11.5))
+                        .font(Theme.font(11.5))
                         .foregroundStyle(Theme.nexAgentMuted)
                     Text(note.quote)
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .foregroundStyle(Theme.nexAgentInk)
                         .lineLimit(3)
                 }
                 Text("用户评论:")
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .padding(.top, note.quote.isEmpty ? 0 : 6)
                 if editing?.id == note.id {
@@ -574,18 +584,18 @@ private struct AgentNotesPane: View {
                     }
                     TextField("编辑注释", text: $editBody, axis: .vertical)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .padding(7)
                         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8))
                     HStack {
                         Spacer()
                         Button("取消") { editing = nil; conflictRemoteBody = nil }.buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
                         Button("保存") { Task { await saveEdit(note) } }
-                            .buttonStyle(.borderedProminent).tint(Theme.nexAgentSolid).controlSize(.mini)
+                            .buttonStyle(.borderedProminent).tint(Theme.brand).controlSize(.mini)
                             .disabled(editBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 } else {
-                    Text(note.body).font(.system(size: 13)).foregroundStyle(Theme.nexAgentInk)
+                    Text(note.body).font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -728,12 +738,12 @@ private struct AgentSideChatsPane: View {
                     .labelsHidden()
                 } else {
                     Text(activeSide.map { model.displayTitle(for: $0) } ?? "侧边私聊")
-                        .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        .font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                 }
                 Spacer()
                 Button { Task { await createSide() } } label: {
                     Label(creating ? "创建中…" : "新建侧聊", systemImage: "plus")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(Theme.font(11.5, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -1122,19 +1132,20 @@ private struct AgentSideChatBody: View {
             HStack(spacing: 6) {
                 TextField(side.state == .stopped ? "输入消息以继续侧聊…" : "在侧聊中提问…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .lineLimit(1...4)
                     .padding(8)
                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9))
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.nexAgentBorder))
                     .onSubmit { if canSend { dismissLapsed(); onSend() } }
-                Button { dismissLapsed(); onSend() } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
+                ComposerSendButton(
+                    mode: canSend ? .ready : .disabled,
+                    accessibilityLabelText: "发送",
+                    size: 28
+                ) {
+                    dismissLapsed()
+                    onSend()
                 }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
             }
             .padding(10)
             .background(Theme.nexAgentSurface)
@@ -1148,7 +1159,7 @@ private struct AgentSideChatBody: View {
         HStack {
             Spacer(minLength: 28)
             Text(ChatLinks.sentFileText(item.text, enabled: !item.queued))
-                .font(.system(size: 13))
+                .font(Theme.font(13))
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
                 .padding(.horizontal, 12).padding(.vertical, 8)
@@ -1184,7 +1195,7 @@ private struct AgentSideChatBody: View {
                 HStack(spacing: 7) {
                     ProgressView().controlSize(.mini)
                     Text(Self.toolActivityLabel(item))
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.nexAgentAccent)
                         .lineLimit(2)
                         .truncationMode(.tail)
@@ -1199,7 +1210,7 @@ private struct AgentSideChatBody: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
                         Text("正在思考…")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Theme.font(12, weight: .medium))
                             .foregroundStyle(Theme.nexAgentAccent)
                     }
                     if !preview.isEmpty {
@@ -1224,7 +1235,7 @@ private struct AgentSideChatBody: View {
             HStack(spacing: 7) {
                 ProgressView().controlSize(.mini)
                 Text(activityLabel ?? (side.state == .waiting ? "等待处理…" : "执行中…"))
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.nexAgentMuted)
             }
             .padding(.horizontal, 10).padding(.vertical, 8)

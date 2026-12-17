@@ -114,7 +114,7 @@ struct VideoThumbnailBadge: View {
                     HStack {
                         Spacer()
                         Text(durationText)
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .font(Theme.font(10, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)

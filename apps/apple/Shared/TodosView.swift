@@ -28,6 +28,7 @@ struct TodosView: View {
     @State private var errorText = ""
     @State private var toastText = ""
     @State private var busy = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var toastTask: Task<Void, Never>?
 
     private var todayKey: String { workspace.todoToday }
@@ -136,16 +137,18 @@ struct TodosView: View {
 
             if !toastText.isEmpty {
                 HStack(spacing: 7) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.success)
-                    Text(toastText).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.foreground)
+                    Image(systemName: "checkmark.circle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(Theme.onDone, Theme.done)
+                    Text(toastText).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.foreground)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 9)
                 .glass(Capsule(), strong: true, lift: .card)
                 .padding(.bottom, 18)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeOut(duration: 0.18), value: toastText)
+        .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: toastText)
         .todoList(workspace)
         .onChange(of: todayKey, initial: true) { old, new in
             if anchorKey == old || old == new { anchor = TodoDates.parse(new) ?? Date() }
@@ -261,7 +264,7 @@ struct TodosView: View {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
                 TextField("搜索待办", text: Bindable(workspace).todoSearch)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     .autocorrectionDisabled()
                 if !workspace.todoSearch.isEmpty {
                     Button { workspace.todoSearch = "" } label: {
@@ -279,7 +282,7 @@ struct TodosView: View {
             Button { editing = TodoItem(date: anchorKey) } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                    Text("新建待办").font(.system(size: 13, weight: .semibold))
+                    Text("新建待办").font(Theme.font(13, weight: .semibold))
                 }
                 .foregroundStyle(Theme.primaryForeground)
                 .padding(.horizontal, 13).frame(height: 34)
@@ -347,9 +350,9 @@ struct TodosView: View {
 
     private var headerTitleBadge: some View {
         HStack(spacing: 7) {
-            Text("待办").font(.system(size: 19, weight: .bold))
+            Text("待办").font(Theme.font(19, weight: .semibold))
             Text("\(filtered.count + unscheduled.count + overdue.count)")
-                .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                .font(Theme.font(12, weight: .semibold)).monospacedDigit()
                 .foregroundStyle(Theme.brandInk)
                 .padding(.horizontal, 8).padding(.vertical, 2)
                 .background(Theme.brandSoft, in: Capsule())
@@ -360,7 +363,7 @@ struct TodosView: View {
     private var headerDateControl: some View {
         HStack(spacing: 6) {
             Text(periodTitleText)
-                .font(.system(size: 14, weight: .semibold))
+                .font(Theme.font(14, weight: .semibold))
                 .foregroundStyle(Theme.foreground)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
@@ -391,7 +394,7 @@ struct TodosView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.borderStrong))
             }.buttonStyle(.plain).accessibilityLabel("上一时段")
             Button("今天") { anchor = TodoDates.parse(todayKey) ?? Date(); selected = nil }
-                .font(.system(size: 12, weight: .medium))
+                .font(Theme.font(12, weight: .medium))
                 .foregroundStyle(Theme.foreground)
                 .padding(.horizontal, 10).frame(height: 28)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -412,8 +415,8 @@ struct TodosView: View {
         let count = filterCount(id)
         return Button { filter = id } label: {
             HStack(spacing: 5) {
-                Text(label).font(.system(size: 12.5, weight: on ? .semibold : .medium))
-                Text("\(count)").font(.system(size: 11, weight: .medium)).monospacedDigit()
+                Text(label).font(Theme.font(12.5, weight: on ? .semibold : .medium))
+                Text("\(count)").font(Theme.font(11, weight: .medium)).monospacedDigit()
                     .foregroundStyle(on ? Theme.brand : Theme.muted)
             }
             .foregroundStyle(on ? Theme.brand : Theme.foreground)
@@ -465,7 +468,7 @@ struct TodosView: View {
             let statusGroups: [(key: String, title: String, icon: String, tint: Color)] = [
                 ("running", "进行中", "arrow.triangle.2.circlepath", Theme.brand),
                 ("todo", "未开始", "circle", Theme.muted),
-                ("done", "已完成", "checkmark.circle.fill", Theme.success),
+                ("done", "已完成", "checkmark.circle.fill", Theme.done),
             ]
             ForEach(statusGroups, id: \.key) { group in
                 let list = filtered.filter { item in
@@ -475,7 +478,7 @@ struct TodosView: View {
                     VStack(alignment: .leading, spacing: 9) {
                         HStack(spacing: 7) {
                             Image(systemName: group.icon).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(group.tint)
-                            Text(group.title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.foreground)
+                            Text(group.title).font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.foreground)
                             Text("\(list.count)").font(.caption2.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 7).padding(.vertical, 1.5)
                                 .background(Theme.secondary, in: Capsule())
@@ -518,7 +521,7 @@ struct TodosView: View {
                                 Text(names.indices.contains(index) ? names[index] : "")
                                     .font(.caption2).foregroundStyle(isToday ? Theme.brand : Theme.muted)
                                 Text("\(TodoDates.calendar.component(.day, from: day))")
-                                    .font(.system(size: 13, weight: .bold))
+                                    .font(Theme.font(13, weight: .semibold))
                                     .foregroundStyle(isToday ? Theme.brand : Theme.foreground)
                                 if isToday { Circle().fill(Theme.brand).frame(width: 5, height: 5) }
                             }
@@ -561,10 +564,10 @@ struct TodosView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 4) {
                     statusGlyph(item.status, size: 11)
-                    Text(item.statusTitle).font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.muted)
+                    Text(item.statusTitle).font(Theme.font(10, weight: .medium)).foregroundStyle(Theme.muted)
                 }
                 Text(item.title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(item.status == "done" ? Theme.muted : Theme.foreground)
                     .strikethrough(item.status == "done")
                     .lineLimit(2)
@@ -606,7 +609,7 @@ struct TodosView: View {
                         HStack(spacing: 2) {
                             Button { anchor = day; period = "day"; selected = nil } label: {
                                 Text(dayNum == 1 ? "\(monthNum)月1日" : "\(dayNum)")
-                                    .font(.system(size: 11.5, weight: isToday ? .bold : .medium))
+                                    .font(Theme.font(11.5, weight: isToday ? .semibold : .medium))
                                     .foregroundStyle(isToday ? Theme.brand : Theme.foreground)
                             }
                             .buttonStyle(.plain)
@@ -622,7 +625,7 @@ struct TodosView: View {
                                 HStack(spacing: 3) {
                                     Circle().fill(statusColor(entry.status)).frame(width: 5, height: 5)
                                     Text(entry.title)
-                                        .font(.system(size: 10.5))
+                                        .font(Theme.font(10.5))
                                         .foregroundStyle(entry.status == "done" ? Theme.muted : Theme.foreground)
                                         .strikethrough(entry.status == "done")
                                         .lineLimit(1)
@@ -636,7 +639,7 @@ struct TodosView: View {
                         if dayItems.count > monthEventLimit {
                             Button { anchor = day; period = "day"; selected = nil } label: {
                                 Text("+\(dayItems.count - monthEventLimit)")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(Theme.font(10, weight: .semibold))
                                     .foregroundStyle(Theme.brand)
                             }
                             .buttonStyle(.plain)
@@ -677,7 +680,7 @@ struct TodosView: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.title)
-                            .font(.system(size: 14.5, weight: .medium))
+                            .font(Theme.font(14.5, weight: .medium))
                             .foregroundStyle(item.status == "done" ? Theme.muted : Theme.foreground)
                             .strikethrough(item.status == "done")
                             .lineLimit(2)
@@ -685,30 +688,30 @@ struct TodosView: View {
                         HStack(spacing: 8) {
                             if item.status == "review" {
                                 Text("待验收")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(Theme.font(10.5, weight: .semibold))
                                     .foregroundStyle(Theme.approval)
                                     .padding(.horizontal, 7).padding(.vertical, 1.5)
                                     .background(Theme.approvalSoft, in: Capsule())
                             }
                             if item.priority == "高" {
                                 Label("高优先级", systemImage: "flag.fill")
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(Theme.font(11, weight: .medium))
                                     .foregroundStyle(Theme.danger)
                                     .padding(.horizontal, 7).padding(.vertical, 1.5)
                                     .background(Theme.danger.opacity(0.10), in: Capsule())
                             }
                             Label(dueText(item.date), systemImage: "calendar")
-                                .font(.system(size: 11.5))
+                                .font(Theme.font(11.5))
                                 .foregroundStyle(isOverdue ? Theme.danger : Theme.muted)
                             if !item.steps.isEmpty {
                                 let doneCount = item.steps.filter(\.done).count
                                 Label("\(doneCount)/\(item.steps.count)", systemImage: "checklist")
-                                    .font(.system(size: 11.5))
+                                    .font(Theme.font(11.5))
                                     .foregroundStyle(Theme.muted)
                             }
                             if !item.attachments.isEmpty {
                                 Label("\(item.attachments.count)", systemImage: "photo")
-                                    .font(.system(size: 11.5))
+                                    .font(Theme.font(11.5))
                                     .foregroundStyle(Theme.muted)
                             }
                         }
@@ -717,7 +720,7 @@ struct TodosView: View {
                     HStack(spacing: 6) {
                         ownerAvatar(item.owner, size: 22)
                         Text(ownerName(item.owner))
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Theme.font(12, weight: .medium))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                     }
@@ -765,7 +768,7 @@ struct TodosView: View {
 
             TextField("添加待办", text: Bindable(workspace).todoQuickTitle)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13.5))
+                .font(Theme.font(13.5))
                 .onSubmit { Task { await addQuick() } }
                 .disabled(busy)
 
@@ -822,7 +825,11 @@ struct TodosView: View {
         switch status {
         case "running": Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: size)).foregroundStyle(Theme.brand)
         case "review": Image(systemName: "checkmark.circle").font(.system(size: size)).foregroundStyle(Theme.approval)
-        case "done": Image(systemName: "checkmark.circle.fill").font(.system(size: size)).foregroundStyle(Theme.success)
+        case "done":
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: size))
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(Theme.onDone, Theme.done)
         default: Image(systemName: "circle").font(.system(size: size)).foregroundStyle(Theme.muted)
         }
     }
@@ -831,7 +838,7 @@ struct TodosView: View {
         switch status {
         case "running": Theme.brand
         case "review": Theme.approval
-        case "done": Theme.success
+        case "done": Theme.done
         default: Theme.muted
         }
     }
@@ -1058,7 +1065,7 @@ struct TodoDetailsPane: View {
         switch item.status {
         case "running": Theme.brandInk
         case "review": Theme.approval
-        case "done": Theme.success
+        case "done": Theme.done
         default: Theme.muted
         }
     }
@@ -1067,7 +1074,7 @@ struct TodoDetailsPane: View {
         switch item.status {
         case "running": Theme.brandSoft
         case "review": Theme.approvalSoft
-        case "done": Theme.successSoft
+        case "done": Theme.done.opacity(0.12)
         default: Theme.secondary
         }
     }
@@ -1076,7 +1083,7 @@ struct TodoDetailsPane: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(item.statusTitle)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(Theme.font(11.5, weight: .semibold))
                     .foregroundStyle(statusPillForeground)
                     .padding(.horizontal, 10).padding(.vertical, 3.5)
                     .background(statusPillBackground, in: Capsule())
@@ -1099,7 +1106,7 @@ struct TodoDetailsPane: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Button(action: onEdit) {
                         Text(item.title)
-                            .font(.system(size: 17, weight: .bold))
+                            .font(Theme.font(17, weight: .semibold))
                             .foregroundStyle(Theme.foreground)
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1187,7 +1194,7 @@ struct TodoDetailsPane: View {
                                 .disabled(busy || lockedByAI)
                         }
                         Text(item.description.isEmpty ? "还没有添加说明" : item.description)
-                            .font(.system(size: 13.5))
+                            .font(Theme.font(13.5))
                             .foregroundStyle(item.description.isEmpty ? Theme.muted : Theme.foreground)
                             .textSelection(.enabled)
                     }
@@ -1243,10 +1250,18 @@ struct TodoDetailsPane: View {
                                     Task { await onPatch(copy) }
                                 } label: {
                                     HStack(alignment: .top, spacing: 8) {
-                                        Image(systemName: step.done ? "checkmark.square.fill" : "square")
-                                            .foregroundStyle(step.done ? Theme.brand : Theme.muted)
+                                        Group {
+                                            if step.done {
+                                                Image(systemName: "checkmark.square.fill")
+                                                    .symbolRenderingMode(.palette)
+                                                    .foregroundStyle(Theme.onDone, Theme.done)
+                                            } else {
+                                                Image(systemName: "square")
+                                                    .foregroundStyle(Theme.muted)
+                                            }
+                                        }
                                         Text(step.text)
-                                            .font(.system(size: 13))
+                                            .font(Theme.font(13))
                                             .foregroundStyle(step.done ? Theme.muted : Theme.foreground)
                                             .strikethrough(step.done)
                                             .multilineTextAlignment(.leading)
@@ -1268,7 +1283,7 @@ struct TodoDetailsPane: View {
                                 Image(systemName: "doc.text.fill").font(.title3).foregroundStyle(Theme.brand)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.result.split(separator: "\n").first.map(String.init) ?? item.title)
-                                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
+                                        .font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
                                     Text(item.status == "done" ? "已确认完成 · 查看交付内容" : "已完成，等你看看 · 查看交付内容")
                                         .font(.caption2).foregroundStyle(Theme.muted)
                                 }
@@ -1448,7 +1463,7 @@ private struct TodoAttachmentThumbnail: View {
                 } else if failed {
                     VStack(spacing: 4) {
                         Image(systemName: "photo").font(.system(size: 16)).foregroundStyle(Theme.muted)
-                        Text("加载失败").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                        Text("加载失败").font(Theme.font(10)).foregroundStyle(Theme.muted)
                     }
                 } else {
                     ProgressView().controlSize(.small)

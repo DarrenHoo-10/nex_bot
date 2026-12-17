@@ -111,12 +111,12 @@ struct PastedTextCardStrip: View {
                                     .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(accent)
                                 Text(card.previewLine)
-                                    .font(.system(size: 12.5))
+                                    .font(Theme.font(12.5))
                                     .foregroundStyle(ink)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                 Text("\(card.charCount) 字")
-                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .font(Theme.font(10.5).monospacedDigit())
                                     .foregroundStyle(muted)
                                     .fixedSize()
                                 Spacer(minLength: 4)
@@ -129,7 +129,7 @@ struct PastedTextCardStrip: View {
 
                         Button("在文本框中显示") { onShowInInput(card) }
                             .buttonStyle(.plain)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(Theme.font(11.5, weight: .medium))
                             .foregroundStyle(accent)
                             .fixedSize()
                             .disabled(disabled)
@@ -183,17 +183,17 @@ struct PastedTextPreviewPane: View {
                     .foregroundStyle(accent)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("粘贴文本")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(Theme.font(13, weight: .semibold))
                         .foregroundStyle(ink)
                     Text("\(card.charCount) 字 · \(card.lineCount) 行")
-                        .font(.system(size: 11).monospacedDigit())
+                        .font(Theme.font(11).monospacedDigit())
                         .foregroundStyle(muted)
                 }
                 Spacer(minLength: 4)
                 if let onShowInInput {
                     Button("在文本框中显示") { onShowInInput() }
                         .buttonStyle(.plain)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(Theme.font(11.5, weight: .medium))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))

@@ -3,7 +3,7 @@ import NexClientKit
 
 /// Native macOS & iOS unified statistics dashboard (`NexAgent × TokenDance`).
 /// Consumes Core BFF `/api/cli-agents/stats/{overview,models,skills,quotas}` and
-/// tracks the selected `NexAgentSkin` live via `@AppStorage`.
+/// uses the fixed Tone NexAgent palette (`Theme.nexAgent*`).
 struct AgentStatsView: View {
     let client: CoreClient
     let devices: [CliDevice]
@@ -92,7 +92,6 @@ private struct StatsDashboard: View {
         }
     }
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -139,9 +138,6 @@ private struct StatsDashboard: View {
         }
     }
 
-    private var palette: NexAgentPalette {
-        (NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .atelier).palette
-    }
     private var loading: Bool { loadingID != nil }
     private var compactLayout: Bool {
         #if os(iOS)
@@ -243,26 +239,25 @@ private struct StatsDashboard: View {
     }
 
     var body: some View {
-        let p = palette
         let key = loadKey
         let needsOptions = key.enabled && options == nil && (tab == .models || tab == .skills)
         VStack(spacing: 0) {
             #if os(macOS)
-            header(p)
-            tabBar(p)
+            header()
+            tabBar()
             #endif
             ScrollViewReader { proxy in
                 ScrollView {
                     Color.clear.frame(height: 1).id("stats-top")
                     #if os(iOS)
                     if compactLayout {
-                        compactHeader(p)
+                        compactHeader()
                     } else {
-                        header(p)
-                        tabBar(p)
+                        header()
+                        tabBar()
                     }
                     #endif
-                    tabContent(p)
+                    tabContent()
                     #if os(iOS)
                     Color.clear.frame(height: 1).id("stats-bottom")
                     #endif
@@ -275,7 +270,7 @@ private struct StatsDashboard: View {
                 #endif
             }
         }
-        .background(p.canvas)
+        .background(Theme.nexAgentCanvas)
         .navigationTitle("用量统计")
         .onChange(of: "\(focusDate ?? "")|\(focusNonce)", initial: true) { _, _ in
             guard let focusDate, isYmd(focusDate) else { return }
@@ -326,40 +321,40 @@ private struct StatsDashboard: View {
         scrollTick += 1
     }
 
-    private func tabContent(_ p: NexAgentPalette) -> some View {
+    private func tabContent() -> some View {
         let q = query
         let current = loaded?.query == q ? loaded : nil
         let page = current?.page ?? client.statsCache.cached(q)?.page
         return VStack(alignment: .leading, spacing: 14) {
             if client.statsCache.accessDenied {
-                errorCard(p, message: "登录已失效或没有访问权限")
+                errorCard(message: "登录已失效或没有访问权限")
             } else if q.reportingDay != Query.today() {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 120)
             } else if let page {
                 if !page.status.configured {
-                    emptyCard(p, title: "统计服务未连接", subtitle: "Core 尚未配置 TokenDance 统计通道")
+                    emptyCard(title: "统计服务未连接", subtitle: "Core 尚未配置 TokenDance 统计通道")
                 } else if let message = page.status.error, !message.isEmpty {
-                    errorCard(p, message: message)
+                    errorCard(message: message)
                 } else {
                     if let issue = current?.issue {
                         HStack {
-                            Text(issue).foregroundStyle(p.muted)
-                            Button("重试") { refreshTick += 1 }.disabled(loading).tint(p.accent)
+                            Text(issue).foregroundStyle(Theme.nexAgentMuted)
+                            Button("重试") { refreshTick += 1 }.disabled(loading).tint(Theme.nexAgentAccent)
                         }
                         .font(.caption)
                     }
                     switch page {
-                    case .overview(let data): overviewContent(p, data: data)
+                    case .overview(let data): overviewContent(data: data)
                     case .models(let data):
                         let previous = modelPlot?.query == q && current != nil ? modelPlot?.plot : nil
                         let plot = previous ?? .breakdown(data, previousSlots: seriesSlots[q.mode] ?? [:])
-                        modelsContent(p, data: data, breakdown: plot)
-                    case .skills(let data): skillsContent(p, data: data)
-                    case .quotas(let data): quotasContent(p, data: data)
+                        modelsContent(data: data, breakdown: plot)
+                    case .skills(let data): skillsContent(data: data)
+                    case .quotas(let data): quotasContent(data: data)
                     }
                 }
             } else if let issue = current?.issue {
-                errorCard(p, message: issue)
+                errorCard(message: issue)
             } else {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 120)
             }
@@ -419,35 +414,35 @@ private struct StatsDashboard: View {
 
     // MARK: - Header & Filters
 
-    private func header(_ p: NexAgentPalette) -> some View {
+    private func header() -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 #if os(macOS)
-                heading(p)
+                heading()
                 #endif
                 Spacer(minLength: 8)
-                if tab != .quotas { rangePicker(p) }
-                refreshButton(p)
+                if tab != .quotas { rangePicker() }
+                refreshButton()
             }
-            if tab != .quotas, let date = selectedDate { datePill(p, date: date) }
+            if tab != .quotas, let date = selectedDate { datePill(date: date) }
             if canFilter {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        if showDevice { deviceMenu(p) }
-                        if showAgent { agentMenu(p) }
-                        if showModel { modelMenu(p) }
-                        if filterCount > 0 { resetButton(p) }
+                        if showDevice { deviceMenu() }
+                        if showAgent { agentMenu() }
+                        if showModel { modelMenu() }
+                        if filterCount > 0 { resetButton() }
                     }
                 }
             }
         }
         .padding(.horizontal, horizontalInset)
         .padding(.vertical, 12)
-        .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
     }
 
-    private func heading(_ p: NexAgentPalette) -> some View {
-        Text("用量统计").font(.headline).foregroundStyle(p.ink).accessibilityAddTraits(.isHeader)
+    private func heading() -> some View {
+        Text("用量统计").font(.headline).foregroundStyle(Theme.nexAgentInk).accessibilityAddTraits(.isHeader)
     }
 
     private func selectTab(_ next: StatsTab) {
@@ -455,27 +450,27 @@ private struct StatsDashboard: View {
         filtersOpen = false
     }
 
-    private func resetButton(_ p: NexAgentPalette) -> some View {
+    private func resetButton() -> some View {
         Button {
             selectedDevice = nil
             selectedAgent = ""
             if usesModel { selectedModel = "" }
         } label: {
             Label("重置", systemImage: "xmark").font(.caption)
-                .foregroundStyle(p.muted).padding(.horizontal, 8).frame(minHeight: compactLayout ? 40 : 26)
+                .foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 8).frame(minHeight: compactLayout ? 40 : 26)
         }
         .buttonStyle(.plain).accessibilityLabel("清除筛选")
     }
 
-    private func compactHeader(_ p: NexAgentPalette) -> some View {
+    private func compactHeader() -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                tabBar(p)
-                refreshButton(p)
+                tabBar()
+                refreshButton()
             }
             if tab != .quotas {
                 HStack(spacing: 8) {
-                    rangePicker(p)
+                    rangePicker()
                     if canFilter {
                         Button { filtersOpen.toggle() } label: {
                             HStack(spacing: 4) {
@@ -483,9 +478,9 @@ private struct StatsDashboard: View {
                                 Text("筛选")
                                 if filterCount > 0 { Text(String(filterCount)).monospacedDigit().bold() }
                             }
-                            .font(.subheadline).foregroundStyle(p.ink).fixedSize()
+                            .font(.subheadline).foregroundStyle(Theme.nexAgentInk).fixedSize()
                             .padding(.horizontal, 9).frame(minHeight: 40)
-                            .background(filtersOpen || filterCount > 0 ? p.accent.opacity(0.12) : p.surface, in: RoundedRectangle(cornerRadius: 9))
+                            .background(filtersOpen || filterCount > 0 ? Theme.nexAgentAccent.opacity(0.12) : Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("筛选")
@@ -493,38 +488,38 @@ private struct StatsDashboard: View {
                     }
                 }
                 if let date = selectedDate {
-                    datePill(p, date: date)
+                    datePill(date: date)
                 }
                 if canFilter && filtersOpen {
                     VStack(spacing: 4) {
-                        if showDevice { filterRow("设备", p) { deviceMenu(p) } }
-                        if showAgent { filterRow("Agent", p) { agentMenu(p) } }
-                        if showModel { filterRow("模型", p) { modelMenu(p) } }
-                        if filterCount > 0 { resetButton(p).frame(maxWidth: .infinity, alignment: .trailing) }
+                        if showDevice { filterRow("设备") { deviceMenu() } }
+                        if showAgent { filterRow("Agent") { agentMenu() } }
+                        if showModel { filterRow("模型") { modelMenu() } }
+                        if filterCount > 0 { resetButton().frame(maxWidth: .infinity, alignment: .trailing) }
                     }
-                    .padding(8).background(p.inset, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(8).background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10))
                 }
             }
         }
         .padding(.horizontal, horizontalInset).padding(.bottom, 6)
-        .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
     }
 
-    private func filterRow<Control: View>(_ label: String, _ p: NexAgentPalette, @ViewBuilder control: () -> Control) -> some View {
+    private func filterRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
         HStack(spacing: 8) {
-            Text(label).font(.caption).foregroundStyle(p.muted)
+            Text(label).font(.caption).foregroundStyle(Theme.nexAgentMuted)
             Spacer(minLength: 4)
             control()
         }
     }
 
-    private func datePill(_ p: NexAgentPalette, date: String) -> some View {
+    private func datePill(date: String) -> some View {
         let canNext = date < shanghaiToday
         return HStack(spacing: 4) {
             Button { selectedDate = shiftYmd(date, by: -1) } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(p.ink)
+                    .foregroundStyle(Theme.nexAgentInk)
                     .frame(width: compactLayout ? 30 : 24, height: compactLayout ? 30 : 24)
             }
             .buttonStyle(.plain)
@@ -533,11 +528,11 @@ private struct StatsDashboard: View {
             HStack(spacing: 5) {
                 Image(systemName: "calendar")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(p.accent)
+                    .foregroundStyle(Theme.nexAgentAccent)
                 Text(formatDatePill(date))
                     .font(.caption.weight(.semibold))
                     .monospacedDigit()
-                    .foregroundStyle(p.ink)
+                    .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
             }
             .frame(maxWidth: compactLayout ? .infinity : nil)
@@ -546,7 +541,7 @@ private struct StatsDashboard: View {
             Button { selectedDate = shiftYmd(date, by: 1) } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(p.ink)
+                    .foregroundStyle(Theme.nexAgentInk)
                     .opacity(canNext ? 1 : 0.35)
                     .frame(width: compactLayout ? 30 : 24, height: compactLayout ? 30 : 24)
             }
@@ -557,7 +552,7 @@ private struct StatsDashboard: View {
             Button { selectedDate = nil } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(p.muted)
+                    .foregroundStyle(Theme.nexAgentMuted)
                     .frame(width: compactLayout ? 30 : 24, height: compactLayout ? 30 : 24)
             }
             .buttonStyle(.plain)
@@ -565,11 +560,11 @@ private struct StatsDashboard: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
-        .background(p.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(p.accent.opacity(0.26), lineWidth: 1))
+        .background(Theme.nexAgentAccent.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.nexAgentAccent.opacity(0.26), lineWidth: 1))
     }
 
-    private func rangePicker(_ p: NexAgentPalette) -> some View {
+    private func rangePicker() -> some View {
         HStack(spacing: 2) {
             ForEach(StatsRange.allCases) { item in
                 let isSel = selectedDate == nil && range == item
@@ -578,37 +573,37 @@ private struct StatsDashboard: View {
                     range = item
                 } label: {
                     Text(item.label)
-                        .font(.system(size: compactLayout ? 13 : 12, weight: isSel ? .semibold : .medium))
-                        .foregroundStyle(isSel ? p.ink : p.muted)
+                        .font(Theme.font(compactLayout ? 13 : 12, weight: isSel ? .semibold : .medium))
+                        .foregroundStyle(isSel ? Theme.nexAgentInk : Theme.nexAgentMuted)
                         .lineLimit(1).minimumScaleFactor(0.85)
                         .padding(.horizontal, compactLayout ? 2 : 8)
                         .frame(maxWidth: compactLayout ? .infinity : nil, minHeight: compactLayout ? 36 : nil)
                         .padding(.vertical, compactLayout ? 0 : 5)
-                        .background(isSel ? p.surface : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .background(isSel ? Theme.nexAgentSurface : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isSel ? .isSelected : [])
             }
         }
         .padding(3)
-        .background(p.inset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(p.border))
+        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.nexAgentBorder))
     }
 
-    private func filterMenuChip(_ p: NexAgentPalette, icon: String, label: String, active: Bool) -> some View {
+    private func filterMenuChip(icon: String, label: String, active: Bool) -> some View {
         HStack(spacing: 5) {
-            Image(systemName: icon).font(.system(size: 10.5)).foregroundStyle(active ? p.accent : p.muted)
+            Image(systemName: icon).font(.system(size: 10.5)).foregroundStyle(active ? Theme.nexAgentAccent : Theme.nexAgentMuted)
             Text(label).font(.caption.weight(active ? .semibold : .regular)).lineLimit(1)
-            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(p.muted)
+            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
         }
-        .foregroundStyle(p.ink)
+        .foregroundStyle(Theme.nexAgentInk)
         .padding(.horizontal, 9)
         .frame(height: compactLayout ? 40 : 26)
-        .background(active ? p.accent.opacity(0.10) : p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(active ? p.accent.opacity(0.4) : p.border))
+        .background(active ? Theme.nexAgentAccent.opacity(0.10) : Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(active ? Theme.nexAgentAccent.opacity(0.4) : Theme.nexAgentBorder))
     }
 
-    private func deviceMenu(_ p: NexAgentPalette) -> some View {
+    private func deviceMenu() -> some View {
         let currentLabel = selectedDevice.map { deviceLabel($0) } ?? "全部设备"
         return Menu {
             Button("全部设备") { selectedDevice = nil }
@@ -616,7 +611,7 @@ private struct StatsDashboard: View {
                 Button(deviceLabel(dev)) { selectedDevice = dev }
             }
         } label: {
-            filterMenuChip(p, icon: "desktopcomputer", label: currentLabel, active: selectedDevice != nil)
+            filterMenuChip(icon: "desktopcomputer", label: currentLabel, active: selectedDevice != nil)
         }
         #if os(macOS)
         .menuStyle(.borderlessButton)
@@ -625,14 +620,14 @@ private struct StatsDashboard: View {
         #endif
     }
 
-    private func agentMenu(_ p: NexAgentPalette) -> some View {
+    private func agentMenu() -> some View {
         Menu {
             Button("全部 Agent") { selectedAgent = "" }
             ForEach(availableAgents, id: \.self) { id in
                 Button(id) { selectedAgent = id }
             }
         } label: {
-            filterMenuChip(p, icon: "cpu", label: selectedAgent.isEmpty ? "全部 Agent" : selectedAgent, active: !selectedAgent.isEmpty)
+            filterMenuChip(icon: "cpu", label: selectedAgent.isEmpty ? "全部 Agent" : selectedAgent, active: !selectedAgent.isEmpty)
         }
         #if os(macOS)
         .menuStyle(.borderlessButton)
@@ -641,14 +636,14 @@ private struct StatsDashboard: View {
         #endif
     }
 
-    private func modelMenu(_ p: NexAgentPalette) -> some View {
+    private func modelMenu() -> some View {
         Menu {
             Button("全部模型") { selectedModel = "" }
             ForEach(availableModels, id: \.self) { id in
                 Button(id) { selectedModel = id }
             }
         } label: {
-            filterMenuChip(p, icon: "cube", label: selectedModel.isEmpty ? "全部模型" : selectedModel, active: !selectedModel.isEmpty)
+            filterMenuChip(icon: "cube", label: selectedModel.isEmpty ? "全部模型" : selectedModel, active: !selectedModel.isEmpty)
         }
         #if os(macOS)
         .menuStyle(.borderlessButton)
@@ -657,7 +652,7 @@ private struct StatsDashboard: View {
         #endif
     }
 
-    private func refreshButton(_ p: NexAgentPalette) -> some View {
+    private func refreshButton() -> some View {
         Button { refreshTick += 1 } label: {
             Group {
                 if loading {
@@ -666,40 +661,40 @@ private struct StatsDashboard: View {
                     Image(systemName: "arrow.clockwise").font(.system(size: 12.5))
                 }
             }
-            .foregroundStyle(p.muted)
+            .foregroundStyle(Theme.nexAgentMuted)
             .frame(width: compactLayout ? 40 : 28, height: compactLayout ? 40 : 28)
-            .background(p.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.border))
+            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.nexAgentBorder))
         }
         .buttonStyle(.plain)
         .disabled(loading)
         .accessibilityLabel("刷新统计").help("刷新")
     }
 
-    @ViewBuilder private func tabBar(_ p: NexAgentPalette) -> some View {
+    @ViewBuilder private func tabBar() -> some View {
         if compactLayout {
-            tabButtons(p)
+            tabButtons()
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
-                tabButtons(p).padding(.horizontal, horizontalInset)
+                tabButtons().padding(.horizontal, horizontalInset)
             }
-            .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
         }
     }
 
-    private func tabButtons(_ p: NexAgentPalette) -> some View {
+    private func tabButtons() -> some View {
         HStack(spacing: compactLayout ? 0 : 6) {
             ForEach(StatsTab.allCases, id: \.self) { item in
                 let selected = tab == item
                 Button { selectTab(item) } label: {
                     Text(compactLayout ? item.shortLabel : item.label)
-                    .font(.system(size: compactLayout ? 14 : 13, weight: selected ? .semibold : .medium)).lineLimit(1)
-                    .foregroundStyle(selected ? p.accent : p.muted)
+                    .font(Theme.font(compactLayout ? 14 : 13, weight: selected ? .semibold : .medium)).lineLimit(1)
+                    .foregroundStyle(selected ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                     .padding(.horizontal, compactLayout ? 2 : 10)
                     .frame(maxWidth: compactLayout ? .infinity : nil, minHeight: compactLayout ? 44 : 34)
                     .contentShape(Rectangle())
                     .overlay(alignment: .bottom) {
-                        Capsule().fill(selected ? p.accent : .clear).frame(height: 2).padding(.horizontal, 6)
+                        Capsule().fill(selected ? Theme.nexAgentAccent : .clear).frame(height: 2).padding(.horizontal, 6)
                     }
                 }
                 .buttonStyle(.plain).accessibilityLabel(item.label).accessibilityAddTraits(selected ? .isSelected : [])
@@ -710,11 +705,11 @@ private struct StatsDashboard: View {
     // MARK: - Overview Tab
 
     @ViewBuilder
-    private func overviewContent(_ p: NexAgentPalette, data: CliStatsOverviewResponse) -> some View {
+    private func overviewContent(data: CliStatsOverviewResponse) -> some View {
         if let summary = data.summary {
-            metrics(p, summary: summary, primary: true)
-            AgentInsightCardsView(data: data, today: shanghaiToday, palette: p, compact: compactLayout)
-            sectionCard(p, title: "用量趋势", trailing: {
+            metrics(summary: summary, primary: true)
+            AgentInsightCardsView(data: data, today: shanghaiToday, compact: compactLayout)
+            sectionCard(title: "用量趋势", trailing: {
                 Picker("用量趋势", selection: $showStructure) {
                     Text("总用量").tag(false)
                     Text("结构").tag(true)
@@ -723,23 +718,23 @@ private struct StatsDashboard: View {
             }) {
                 if data.trendUnavailable == true {
                     HStack {
-                        Text("趋势加载失败").font(.callout).foregroundStyle(p.muted)
-                        Button("重试") { refreshTick += 1 }.disabled(loading).tint(p.accent)
+                        Text("趋势加载失败").font(.callout).foregroundStyle(Theme.nexAgentMuted)
+                        Button("重试") { refreshTick += 1 }.disabled(loading).tint(Theme.nexAgentAccent)
                     }
                     .frame(maxWidth: .infinity, minHeight: 100)
                 } else {
                     AgentStatsChart(plot: .usage(data.trendPoints ?? [], structure: showStructure,
-                                                 granularity: data.trendGranularity), palette: p)
+                                                 granularity: data.trendGranularity))
                         .id(showStructure)
                 }
             }
-            metrics(p, summary: summary, primary: false)
-                .padding(14).background(p.surface, in: RoundedRectangle(cornerRadius: 12))
-            shareSection(p, items: data.agents ?? [], models: false)
-            shareSection(p, items: data.models ?? [], models: true)
+            metrics(summary: summary, primary: false)
+                .padding(14).background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12))
+            shareSection(items: data.agents ?? [], models: false)
+            shareSection(items: data.models ?? [], models: true)
             let peak = data.hourlyDistribution?.peakHour.map { String(format: "高峰 %02d:00", $0) }
-            sectionCard(p, title: "24 小时分布", badge: peak) {
-                AgentStatsChart(plot: .hourly(data.hourlyDistribution), palette: p)
+            sectionCard(title: "24 小时分布", badge: peak) {
+                AgentStatsChart(plot: .hourly(data.hourlyDistribution))
             }
             AgentTokenCalendarView(
                 days: data.calendar, streak: summary.currentStreakDays, longestStreak: summary.longestStreakDays,
@@ -747,18 +742,18 @@ private struct StatsDashboard: View {
                 controlledSelectedDate: selectedDate, onSelectDate: { focusDay($0) }
             )
             if let skills = data.topSkills, !skills.isEmpty {
-                sectionCard(p, title: "Skill 排行", trailing: {
-                    Button("全部") { selectTab(.skills) }.buttonStyle(.plain).foregroundStyle(p.accent)
+                sectionCard(title: "Skill 排行", trailing: {
+                    Button("全部") { selectTab(.skills) }.buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
                 }) {
-                    skillRows(p, items: Array(skills.prefix(4)))
+                    skillRows(items: Array(skills.prefix(4)))
                 }
             }
             if let rank = data.ranking?.rank {
-                Text("社区排名 #\(rank)").font(.caption).foregroundStyle(p.muted)
+                Text("社区排名 #\(rank)").font(.caption).foregroundStyle(Theme.nexAgentMuted)
             }
-            deviceSyncSection(p, sync: data.sync, devices: data.devices)
+            deviceSyncSection(sync: data.sync, devices: data.devices)
         } else {
-            emptyCard(p, title: "暂无统计数据", subtitle: nil)
+            emptyCard(title: "暂无统计数据", subtitle: nil)
         }
     }
 
@@ -806,44 +801,44 @@ private struct StatsDashboard: View {
     }
 
     @ViewBuilder
-    private func metrics(_ p: NexAgentPalette, summary: CliStatsSummary, primary: Bool) -> some View {
+    private func metrics(summary: CliStatsSummary, primary: Bool) -> some View {
         let items = primary ? primaryMetrics(summary) : secondaryMetrics(summary)
         if typeSize.isAccessibilitySize {
-            metricGrid(p, items: items, columns: 1, primary: primary)
+            metricGrid(items: items, columns: 1, primary: primary)
         } else {
             ViewThatFits(in: .horizontal) {
-                metricGrid(p, items: items, columns: 4, primary: primary).frame(minWidth: 690)
-                metricGrid(p, items: items, columns: 2, primary: primary)
+                metricGrid(items: items, columns: 4, primary: primary).frame(minWidth: 690)
+                metricGrid(items: items, columns: 2, primary: primary)
             }
         }
     }
 
-    private func metricGrid(_ p: NexAgentPalette, items: [Metric], columns: Int, primary: Bool) -> some View {
+    private func metricGrid(items: [Metric], columns: Int, primary: Bool) -> some View {
         let column = GridItem(.flexible(minimum: 0), spacing: 8, alignment: .topLeading)
         return LazyVGrid(columns: Array(repeating: column, count: columns), spacing: 10) {
             ForEach(items, id: \.label) { item in
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(item.label).font(.footnote.weight(.medium)).foregroundStyle(p.muted)
+                    Text(item.label).font(.footnote.weight(.medium)).foregroundStyle(Theme.nexAgentMuted)
                     Text(item.value).font(primary ? .title3.weight(.semibold) : .subheadline.weight(.medium))
-                        .foregroundStyle(p.ink).lineLimit(2).minimumScaleFactor(0.75)
+                        .foregroundStyle(Theme.nexAgentInk).lineLimit(2).minimumScaleFactor(0.75)
                     if !item.detail.isEmpty {
-                        Text(item.detail).font(.caption).foregroundStyle(p.muted).fixedSize(horizontal: false, vertical: true)
+                        Text(item.detail).font(.caption).foregroundStyle(Theme.nexAgentMuted).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .monospacedDigit().accessibilityElement(children: .combine)
                 .padding(primary ? 12 : 0)
                 .frame(maxWidth: .infinity, minHeight: primary ? 94 : nil, alignment: .topLeading)
-                .background(primary ? p.surface : .clear, in: RoundedRectangle(cornerRadius: 12))
+                .background(primary ? Theme.nexAgentSurface : .clear, in: RoundedRectangle(cornerRadius: 12))
             }
         }
     }
 
-    private func shareSection(_ p: NexAgentPalette, items: [CliStatsBreakdownItem], models: Bool) -> some View {
+    private func shareSection(items: [CliStatsBreakdownItem], models: Bool) -> some View {
         let rows = items.filter { $0.totalTokens > 0 }.sorted { $0.totalTokens > $1.totalTokens }
         let total = max(1.0, rows.reduce(0.0) { $0 + Double($1.totalTokens) })
-        return sectionCard(p, title: models ? "模型占比" : "Agent 构成") {
+        return sectionCard(title: models ? "模型占比" : "Agent 构成") {
             if rows.isEmpty {
-                Text("暂无数据").font(.caption).foregroundStyle(p.muted)
+                Text("暂无数据").font(.caption).foregroundStyle(Theme.nexAgentMuted)
             } else {
                 ForEach(rows) { row in
                     let selected = (models ? selectedModel : selectedAgent) == row.key
@@ -855,17 +850,17 @@ private struct StatsDashboard: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
-                                if selected { Image(systemName: "checkmark").foregroundStyle(p.accent) }
+                                if selected { Image(systemName: "checkmark").foregroundStyle(Theme.nexAgentAccent) }
                                 Text(models || row.name.isEmpty ? row.key : row.name)
-                                    .font(.subheadline).foregroundStyle(p.ink).lineLimit(2).truncationMode(.middle)
+                                    .font(.subheadline).foregroundStyle(Theme.nexAgentInk).lineLimit(2).truncationMode(.middle)
                                 Spacer(minLength: 0)
                                 Text("\(formatTokens(row.totalTokens)) · \(formatShare(share))")
-                                    .font(.caption).monospacedDigit().foregroundStyle(p.muted).fixedSize()
+                                    .font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentMuted).fixedSize()
                             }
                             GeometryReader { geo in
-                                Capsule().fill(p.accent).frame(width: geo.size.width * CGFloat(share))
+                                Capsule().fill(Theme.nexAgentAccent).frame(width: geo.size.width * CGFloat(share))
                             }
-                            .frame(height: 4).background(p.inset, in: Capsule())
+                            .frame(height: 4).background(Theme.nexAgentInset, in: Capsule())
                         }
                         .frame(minHeight: 36).contentShape(Rectangle())
                     }
@@ -875,13 +870,13 @@ private struct StatsDashboard: View {
         }
     }
 
-    private func deviceSyncSection(_ p: NexAgentPalette, sync: CliStatsSyncInfo?, devices: [CliStatsDeviceOption]) -> some View {
+    private func deviceSyncSection(sync: CliStatsSyncInfo?, devices: [CliStatsDeviceOption]) -> some View {
         let status = sync?.status ?? (sync?.lastCommittedAt != nil ? "healthy" : "unknown")
         let statusText = status == "healthy" ? "同步正常" : status == "warning" ? "同步告警" : "等待同步"
-        let statusColor = status == "warning" ? p.warn : p.muted
+        let statusColor = status == "warning" ? Theme.nexAgentWarn : Theme.nexAgentMuted
         let onlineCount = devices.filter { $0.online == true }.count
 
-        return sectionCard(p, title: "设备与同步", trailing: {
+        return sectionCard(title: "设备与同步", trailing: {
             Text(statusText)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(statusColor)
@@ -890,9 +885,9 @@ private struct StatsDashboard: View {
         }) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    syncFactBox(p, label: "最近提交", value: relativeTime(sync?.lastCommittedAt))
-                    syncFactBox(p, label: "待同步记录", value: sync?.pendingLocalCount.map { "\($0)" } ?? "—")
-                    syncFactBox(p, label: "已连接设备", value: onlineCount > 0 ? "\(devices.count) (\(onlineCount) 在线)" : "\(devices.count)")
+                    syncFactBox(label: "最近提交", value: relativeTime(sync?.lastCommittedAt))
+                    syncFactBox(label: "待同步记录", value: sync?.pendingLocalCount.map { "\($0)" } ?? "—")
+                    syncFactBox(label: "已连接设备", value: onlineCount > 0 ? "\(devices.count) (\(onlineCount) 在线)" : "\(devices.count)")
                 }
                 if !devices.isEmpty {
                     VStack(spacing: 6) {
@@ -903,27 +898,27 @@ private struct StatsDashboard: View {
                             HStack(spacing: 9) {
                                 Image(systemName: "desktopcomputer")
                                     .font(.system(size: 13))
-                                    .foregroundStyle(p.muted)
+                                    .foregroundStyle(Theme.nexAgentMuted)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(dev.deviceName?.isEmpty == false ? dev.deviceName! : "\(dev.osType) (\(dev.installationId.prefix(6)))")
                                         .font(.footnote.weight(.semibold))
-                                        .foregroundStyle(p.ink)
+                                        .foregroundStyle(Theme.nexAgentInk)
                                         .lineLimit(1)
                                     Text(meta.isEmpty ? "采集设备" : meta)
                                         .font(.caption)
-                                        .foregroundStyle(p.muted)
+                                        .foregroundStyle(Theme.nexAgentMuted)
                                         .lineLimit(1)
                                 }
                                 Spacer()
                                 Text(relativeTime(dev.lastSeenAt))
                                     .font(.caption).monospacedDigit()
-                                    .foregroundStyle(p.muted)
+                                    .foregroundStyle(Theme.nexAgentMuted)
                                 Circle()
-                                    .fill(ok ? p.accent : p.warn)
+                                    .fill(ok ? Theme.nexAgentAccent : Theme.nexAgentWarn)
                                     .frame(width: 7, height: 7)
                             }
                             .padding(.horizontal, 10).padding(.vertical, 7)
-                            .background(p.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                     }
                 }
@@ -931,25 +926,25 @@ private struct StatsDashboard: View {
         }
     }
 
-    private func syncFactBox(_ p: NexAgentPalette, label: String, value: String) -> some View {
+    private func syncFactBox(label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.caption).foregroundStyle(p.muted)
+            Text(label).font(.caption).foregroundStyle(Theme.nexAgentMuted)
             Text(value)
                 .font(.footnote.weight(.semibold)).monospacedDigit()
-                .foregroundStyle(p.ink)
+                .foregroundStyle(Theme.nexAgentInk)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(p.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Models
 
     @ViewBuilder
-    private func modelsContent(_ p: NexAgentPalette, data: CliStatsModelsResponse, breakdown: AgentStatsPlot) -> some View {
-        sectionCard(p, title: "趋势分析") {
+    private func modelsContent(data: CliStatsModelsResponse, breakdown: AgentStatsPlot) -> some View {
+        sectionCard(title: "趋势分析") {
             Picker("趋势分析", selection: $trendView) {
                 ForEach(TrendView.allCases) { mode in Text(mode.label).tag(mode) }
             }
@@ -958,17 +953,17 @@ private struct StatsDashboard: View {
             case .byModel, .byHarness: breakdown
             case .tps, .cache: AgentStatsPlot.efficiency(data.trendPoints, cache: trendView == .cache)
             }
-            AgentStatsChart(plot: plot, palette: p).id(trendView)
+            AgentStatsChart(plot: plot).id(trendView)
         }
-        shareSection(p, items: data.models, models: true)
-        efficiencySection(p, items: data.models, models: true)
-        efficiencySection(p, items: data.agents, models: false)
+        shareSection(items: data.models, models: true)
+        efficiencySection(items: data.models, models: true)
+        efficiencySection(items: data.agents, models: false)
     }
 
-    private func efficiencySection(_ p: NexAgentPalette, items: [CliStatsBreakdownItem], models: Bool) -> some View {
-        sectionCard(p, title: models ? "模型效率明细" : "Agent 分布") {
+    private func efficiencySection(items: [CliStatsBreakdownItem], models: Bool) -> some View {
+        sectionCard(title: models ? "模型效率明细" : "Agent 分布") {
             if items.isEmpty {
-                Text("暂无数据").font(.caption).foregroundStyle(p.muted)
+                Text("暂无数据").font(.caption).foregroundStyle(Theme.nexAgentMuted)
             } else {
                 ForEach(items) { item in
                     let cost = formatCost(item.estimatedCosts)
@@ -977,16 +972,16 @@ private struct StatsDashboard: View {
                         .compactMap { $0 }.joined(separator: " · ")
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 6) {
-                            if !models { harnessBadge(p, harnessId: item.key) }
+                            if !models { harnessBadge(harnessId: item.key) }
                             Text(models || item.name.isEmpty ? item.key : item.name)
-                                .font(.subheadline.weight(.medium)).foregroundStyle(p.ink)
+                                .font(.subheadline.weight(.medium)).foregroundStyle(Theme.nexAgentInk)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Text(details)
                         Text("TPS \(speed.isEmpty ? item.outputTps.speedText : speed) · 缓存 \(item.cacheHitRate.statsRateText)")
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .font(.caption).monospacedDigit().foregroundStyle(p.muted)
+                    .font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -996,18 +991,18 @@ private struct StatsDashboard: View {
     // MARK: - Quotas Tab
 
     @ViewBuilder
-    private func quotasContent(_ p: NexAgentPalette, data: CliStatsQuotasResponse) -> some View {
+    private func quotasContent(data: CliStatsQuotasResponse) -> some View {
         let groups = data.harnesses
         if groups.isEmpty {
-            emptyCard(p, title: "暂无账号额度", subtitle: nil)
+            emptyCard(title: "暂无账号额度", subtitle: nil)
         } else {
             ForEach(groups) { group in
-                sectionCard(p, title: group.title, trailing: { harnessBadge(p, harnessId: group.id) }) {
+                sectionCard(title: group.title, trailing: { harnessBadge(harnessId: group.id) }) {
                     if group.accounts.isEmpty {
-                        Text(agentQuotaStatusLabel(group.unreadStatus ?? "unavailable")).font(.caption).foregroundStyle(p.muted)
+                        Text(agentQuotaStatusLabel(group.unreadStatus ?? "unavailable")).font(.caption).foregroundStyle(Theme.nexAgentMuted)
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10, alignment: .top)], spacing: 10) {
-                            ForEach(group.accounts) { account in quotaAccountCard(p, account: account) }
+                            ForEach(group.accounts) { account in quotaAccountCard(account: account) }
                         }
                     }
                 }
@@ -1015,7 +1010,7 @@ private struct StatsDashboard: View {
         }
     }
 
-    private func quotaAccountCard(_ p: NexAgentPalette, account: CliStatsQuotaAccount) -> some View {
+    private func quotaAccountCard(account: CliStatsQuotaAccount) -> some View {
         let agent = account.agent
         let status = agent.displayStatus(at: Date())
         let fresh = status == "ready" || status == "ok"
@@ -1023,35 +1018,35 @@ private struct StatsDashboard: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 if let id = agent.accountId, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    QuotaAliasButton(accountID: id, palette: p)
+                    QuotaAliasButton(accountID: id)
                 } else {
-                    Text("待识别账号").font(.subheadline.weight(.semibold)).foregroundStyle(p.ink)
+                    Text("待识别账号").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.nexAgentInk)
                 }
                 Spacer(minLength: 0)
                 VStack(alignment: .trailing, spacing: 2) {
                     HStack(spacing: 5) {
-                        Circle().fill(fresh ? p.accent : p.muted).frame(width: 6, height: 6)
+                        Circle().fill(fresh ? Theme.nexAgentAccent : Theme.nexAgentMuted).frame(width: 6, height: 6)
                         Text(agentQuotaStatusLabel(status))
                     }
                     if let plan = agent.plan, !plan.isEmpty { Text(plan).multilineTextAlignment(.trailing) }
                 }
-                .font(.caption).foregroundStyle(p.muted)
+                .font(.caption).foregroundStyle(Theme.nexAgentMuted)
             }
             ForEach(agent.windows) { win in
-                quotaWindowRow(p, window: win, showProvider: showProvider, fresh: fresh)
+                quotaWindowRow(window: win, showProvider: showProvider, fresh: fresh)
             }
             let stamp = agent.sampledAt.flatMap { formatQuotaTime($0.timeIntervalSince1970) }
             let sources = account.sources.map(\.name).joined(separator: "、")
             let metadata = [stamp.map { "采样于 \($0)" }, sources.isEmpty ? nil : "来源 \(sources)"]
                 .compactMap { $0 }.joined(separator: " · ")
-            if !metadata.isEmpty { Text(metadata).font(.caption).monospacedDigit().foregroundStyle(p.muted) }
+            if !metadata.isEmpty { Text(metadata).font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentMuted) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 6)
         .overlay(alignment: .top) { Divider() }
     }
 
-    private func quotaWindowRow(_ p: NexAgentPalette, window: CliStatsQuotaWindow, showProvider: Bool, fresh: Bool) -> some View {
+    private func quotaWindowRow(window: CliStatsQuotaWindow, showProvider: Bool, fresh: Bool) -> some View {
         let used = max(0, min(100, window.usedPercent))
         let remaining = 100 - used
         let exhausted = fresh && used == 100
@@ -1059,7 +1054,7 @@ private struct StatsDashboard: View {
         let remainingText = exhausted ? "已用尽 · 剩余 0%" : "剩余 \(percent)%"
         let provider = showProvider ? window.provider.flatMap { $0 == "Google" || $0.isEmpty ? nil : " · " + $0 } ?? "" : ""
         let label = quotaWindowLabel(window.label, minutes: window.windowMinutes) + provider
-        let color = !fresh ? p.muted : exhausted ? p.danger : used >= 80 ? p.warn : p.accent
+        let color = !fresh ? Theme.nexAgentMuted : exhausted ? Theme.nexAgentDanger : used >= 80 ? Theme.nexAgentWarn : Theme.nexAgentAccent
         let paceText: String? = switch window.cyclePace {
         case "ahead": "用量快于时间进度"
         case "behind": "用量慢于时间进度"
@@ -1068,66 +1063,66 @@ private struct StatsDashboard: View {
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(label).font(.footnote).foregroundStyle(p.ink)
+                Text(label).font(.footnote).foregroundStyle(Theme.nexAgentInk)
                 Spacer(minLength: 0)
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("剩余").font(.caption).foregroundStyle(p.muted)
+                    Text("剩余").font(.caption).foregroundStyle(Theme.nexAgentMuted)
                     Text("\(percent)%").font(.subheadline.weight(.semibold)).monospacedDigit()
-                        .foregroundStyle(!fresh ? p.muted : used >= 80 ? color : p.ink)
+                        .foregroundStyle(!fresh ? Theme.nexAgentMuted : used >= 80 ? color : Theme.nexAgentInk)
                 }
                 .layoutPriority(1)
             }
             .accessibilityElement(children: .combine)
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(color.opacity(0.12)).background(p.surface, in: Capsule())
+                    Capsule().fill(color.opacity(0.12)).background(Theme.nexAgentSurface, in: Capsule())
                     Capsule().fill(color).frame(width: (remaining / 100.0) * proxy.size.width)
                 }
             }
             .frame(height: 7)
             .help("\(label) · \(remainingText)")
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if exhausted { Text("已用尽").fontWeight(.semibold).foregroundStyle(p.danger) }
+                if exhausted { Text("已用尽").fontWeight(.semibold).foregroundStyle(Theme.nexAgentDanger) }
                 else if fresh, let paceText { Text(paceText) }
                 if let reset = formatQuotaTime(window.resetsAt) {
                     Spacer(minLength: 0)
                     Text("\(reset) 重置").monospacedDigit().multilineTextAlignment(.trailing)
                 }
             }
-            .font(.caption).foregroundStyle(p.muted)
+            .font(.caption).foregroundStyle(Theme.nexAgentMuted)
         }
     }
 
     // MARK: - Skills Tab
 
     @ViewBuilder
-    private func skillsContent(_ p: NexAgentPalette, data: CliStatsSkillsResponse) -> some View {
+    private func skillsContent(data: CliStatsSkillsResponse) -> some View {
         if data.items.isEmpty {
-            emptyCard(p, title: "暂无 Skill 调用记录", subtitle: nil)
+            emptyCard(title: "暂无 Skill 调用记录", subtitle: nil)
         } else {
-            sectionCard(p, title: "Skill 使用排行") { skillRows(p, items: data.items) }
+            sectionCard(title: "Skill 使用排行") { skillRows(items: data.items) }
         }
     }
 
-    private func skillRows(_ p: NexAgentPalette, items: [CliStatsSkillItem]) -> some View {
+    private func skillRows(items: [CliStatsSkillItem]) -> some View {
         let peak = max(1, items.map(\.useCount).max() ?? 1)
         return LazyVStack(alignment: .leading, spacing: 12) {
             ForEach(items) { item in
                 let details = skillDetails(item)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        Text(item.name).font(.subheadline.weight(.medium)).foregroundStyle(p.ink)
+                        Text(item.name).font(.subheadline.weight(.medium)).foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(1).truncationMode(.middle).help(item.name)
                         Spacer(minLength: 0)
-                        Text("\(item.useCount) 次").font(.subheadline).foregroundStyle(p.ink).fixedSize()
+                        Text("\(item.useCount) 次").font(.subheadline).foregroundStyle(Theme.nexAgentInk).fixedSize()
                     }
                     HStack(spacing: 8) {
                         GeometryReader { geo in
-                            Capsule().fill(p.accent).frame(width: geo.size.width * CGFloat(item.useCount) / CGFloat(peak))
+                            Capsule().fill(Theme.nexAgentAccent).frame(width: geo.size.width * CGFloat(item.useCount) / CGFloat(peak))
                         }
-                        .frame(minWidth: 28, maxWidth: 110, minHeight: 4, maxHeight: 4).background(p.inset, in: Capsule())
+                        .frame(minWidth: 28, maxWidth: 110, minHeight: 4, maxHeight: 4).background(Theme.nexAgentInset, in: Capsule())
                         if !details.isEmpty {
-                            Text(details).font(.caption).foregroundStyle(p.muted).layoutPriority(1)
+                            Text(details).font(.caption).foregroundStyle(Theme.nexAgentMuted).layoutPriority(1)
                         }
                     }
                 }
@@ -1148,25 +1143,23 @@ private struct StatsDashboard: View {
     // MARK: - Shared views and formatting
 
     private func sectionCard<Content: View>(
-        _ p: NexAgentPalette,
         title: String,
         badge: String? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        sectionCard(p, title: title, trailing: {
-            if let badge { badgePill(p, text: badge) }
+        sectionCard(title: title, trailing: {
+            if let badge { badgePill(text: badge) }
         }, content: content)
     }
 
     private func sectionCard<Trailing: View, Content: View>(
-        _ p: NexAgentPalette,
         title: String,
         @ViewBuilder trailing: () -> Trailing,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(p.ink)
+                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.nexAgentInk)
                 Spacer()
                 trailing()
             }
@@ -1174,52 +1167,50 @@ private struct StatsDashboard: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(p.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(p.border))
+        .cardSurface(RoundedRectangle(cornerRadius: 16, style: .continuous), fill: Theme.nexAgentSurface)
     }
 
-    private func badgePill(_ p: NexAgentPalette, text: String) -> some View {
+    private func badgePill(text: String) -> some View {
         Text(text)
             .font(.caption)
             .monospacedDigit()
-            .foregroundStyle(p.muted)
+            .foregroundStyle(Theme.nexAgentMuted)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(p.inset, in: Capsule())
-            .overlay(Capsule().strokeBorder(p.border))
+            .background(Theme.nexAgentInset, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
     }
 
-    private func emptyCard(_ p: NexAgentPalette, title: String, subtitle: String?) -> some View {
+    private func emptyCard(title: String, subtitle: String?) -> some View {
         VStack(spacing: 8) {
-            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(p.ink)
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.nexAgentInk)
             if let subtitle {
-                Text(subtitle).font(.system(size: 12)).foregroundStyle(p.muted)
+                Text(subtitle).font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted)
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 44)
-        .background(p.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(p.border, style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Theme.nexAgentBorder, style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
     }
 
-    private func errorCard(_ p: NexAgentPalette, message: String) -> some View {
+    private func errorCard(message: String) -> some View {
         VStack(spacing: 10) {
-            Text(message).font(.system(size: 13.5, weight: .medium)).foregroundStyle(p.danger)
+            Text(message).font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.nexAgentDanger)
             Button("重试") { refreshTick += 1 }
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(Theme.font(12.5, weight: .semibold))
                 .padding(.horizontal, 14).padding(.vertical, 6)
-                .background(p.inset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .buttonStyle(.plain)
-                .foregroundStyle(p.ink)
+                .foregroundStyle(Theme.nexAgentInk)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 38)
-        .background(p.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(p.border))
+        .cardSurface(RoundedRectangle(cornerRadius: 16, style: .continuous), fill: Theme.nexAgentSurface)
     }
 
     @ViewBuilder
-    private func harnessBadge(_ p: NexAgentPalette, harnessId: String) -> some View {
+    private func harnessBadge(harnessId: String) -> some View {
         let lower = harnessId.lowercased()
         if lower == "claude" || lower == "claude-code" {
             AgentEngineIcon(engine: .claude, tone: .idle, size: 18)
@@ -1231,10 +1222,10 @@ private struct StatsDashboard: View {
             AgentEngineIcon(engine: .zcode, tone: .idle, size: 18)
         } else {
             Text(String(harnessId.prefix(1)).uppercased())
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(p.accent)
+                .font(Theme.font(10, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentAccent)
                 .frame(width: 18, height: 18)
-                .background(p.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .background(Theme.nexAgentAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         }
     }
 
@@ -1324,14 +1315,12 @@ private struct StatsDashboard: View {
 /// accountId is the owner-scoped identifier supplied by Core. Aliases never enter a request.
 private struct QuotaAliasButton: View {
     let shortID: String
-    let palette: NexAgentPalette
     @AppStorage private var alias: String
     @State private var editing = false
     @State private var draft = ""
 
-    init(accountID: String, palette: NexAgentPalette) {
+    init(accountID: String) {
         self.shortID = String(accountID.prefix(8)).uppercased()
-        self.palette = palette
         _alias = AppStorage(wrappedValue: "", "stats.quota.alias.\(accountID)")
     }
 
@@ -1343,10 +1332,10 @@ private struct QuotaAliasButton: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(alias.isEmpty ? "账号 \(shortID)" : alias)
-                        .font(.subheadline.weight(.semibold)).lineLimit(1).foregroundStyle(palette.ink)
-                    Image(systemName: "pencil").font(.caption).foregroundStyle(palette.muted).accessibilityHidden(true)
+                        .font(.subheadline.weight(.semibold)).lineLimit(1).foregroundStyle(Theme.nexAgentInk)
+                    Image(systemName: "pencil").font(.caption).foregroundStyle(Theme.nexAgentMuted).accessibilityHidden(true)
                 }
-                if !alias.isEmpty { Text(shortID).font(.caption).monospacedDigit().foregroundStyle(palette.muted) }
+                if !alias.isEmpty { Text(shortID).font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentMuted) }
             }
             .frame(minHeight: 44).contentShape(Rectangle())
         }

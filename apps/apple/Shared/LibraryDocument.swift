@@ -101,7 +101,7 @@ struct LibraryInline {
             marker.foregroundColor = Theme.brandInk
             notes.append(marker)
         }
-        return prose + Text(notes).font(.system(size: max(11, size * 0.73), weight: .medium)).baselineOffset(size * 0.33)
+        return prose + Text(notes).font(Theme.font(max(11, size * 0.73), weight: .medium)).baselineOffset(size * 0.33)
     }
 }
 
@@ -261,7 +261,7 @@ struct LibraryLineView: View {
     private var title: some View {
         VStack(alignment: .leading, spacing: 14) {
             line.content.text(size: size, highlight: highlight)
-                .font(.system(size: size * (width <= 640 ? 1.875 : 2.1875), weight: .bold))
+                .font(Theme.font(size * (width <= 640 ? 1.875 : 2.1875), weight: .semibold))
                 .accessibilityAddTraits(.isHeader).textSelection(.enabled)
             HStack(spacing: 7) {
                 BrandMark(size: 20)
@@ -272,7 +272,7 @@ struct LibraryLineView: View {
                     Image(systemName: "lock").font(.caption)
                     Text(verbatim: label)
                 }
-            }.font(.system(size: max(12, size * 0.82))).foregroundStyle(Theme.muted)
+            }.font(Theme.font(max(12, size * 0.82))).foregroundStyle(Theme.muted)
         }
     }
 
@@ -287,7 +287,7 @@ struct LibraryLineView: View {
     private var chapter: some View {
         HStack(spacing: 8) {
             line.content.text(size: size, highlight: highlight)
-                .font(.system(size: headingSize, weight: .bold)).accessibilityAddTraits(.isHeader).textSelection(.enabled)
+                .font(Theme.font(headingSize, weight: .semibold)).accessibilityAddTraits(.isHeader).textSelection(.enabled)
             Button(action: toggleSaved) {
                 Image(systemName: saved ? "star.fill" : "star").font(.system(size: size))
                     .foregroundStyle(saved ? Theme.approval : Theme.muted)
@@ -307,24 +307,24 @@ struct LibraryLineView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if !wikiOut.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("关联页面").font(.system(size: max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
+                        Text("关联页面").font(Theme.font(max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
                         ForEach(wikiOut.indices, id: \.self) { index in
                             let link = wikiOut[index]
                             Button { open(LibraryRoute(bookID: link.bookId, chapterID: link.chapterId)) } label: {
                                 Label(link.linkText.isEmpty ? link.title : link.linkText, systemImage: "link")
-                                    .font(.system(size: max(13, size * 0.9)))
+                                    .font(Theme.font(max(13, size * 0.9)))
                             }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
                         }
                     }
                 }
                 if !wikiBack.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("被引用").font(.system(size: max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
+                        Text("被引用").font(Theme.font(max(12, size * 0.82), weight: .semibold)).foregroundStyle(Theme.muted)
                         ForEach(wikiBack.indices, id: \.self) { index in
                             let link = wikiBack[index]
                             Button { open(LibraryRoute(bookID: link.bookId, chapterID: link.chapterId)) } label: {
                                 Label(link.title, systemImage: "arrow.turn.up.left")
-                                    .font(.system(size: max(13, size * 0.9)))
+                                    .font(Theme.font(max(13, size * 0.9)))
                             }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
                         }
                     }
@@ -337,11 +337,11 @@ struct LibraryLineView: View {
 
     private var related: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("相关文档").font(.system(size: headingSize, weight: .bold)).accessibilityAddTraits(.isHeader)
+            Text("相关文档").font(Theme.font(headingSize, weight: .semibold)).accessibilityAddTraits(.isHeader)
             ForEach(book.related.indices, id: \.self) { index in
                 let item = book.related[index]
                 Button { open(LibraryRoute(bookID: item.bookId, chapterID: item.chapterId)) } label: {
-                    Text(verbatim: item.title).multilineTextAlignment(.leading).font(.system(size: size))
+                    Text(verbatim: item.title).multilineTextAlignment(.leading).font(Theme.font(size))
                 }.buttonStyle(.plain).foregroundStyle(Theme.brandInk)
             }
         }
@@ -349,14 +349,14 @@ struct LibraryLineView: View {
 
     private var prose: some View {
         line.content.text(size: size, highlight: highlight, citations: line.citations)
-            .font(.system(size: size)).lineSpacing(size * 0.48).textSelection(.enabled)
+            .font(Theme.font(size)).lineSpacing(size * 0.48).textSelection(.enabled)
     }
 
     @ViewBuilder private var blockBody: some View {
         switch line.kind {
         case .heading:
             line.content.text(size: size, highlight: highlight, citations: line.citations)
-                .font(.system(size: size * 1.25, weight: .semibold)).accessibilityAddTraits(.isHeader).textSelection(.enabled)
+                .font(Theme.font(size * 1.25, weight: .semibold)).accessibilityAddTraits(.isHeader).textSelection(.enabled)
         case .quote:
             prose.padding(.leading, 16).foregroundStyle(Theme.muted)
                 .overlay(alignment: .leading) { Rectangle().fill(Theme.brandRing).frame(width: 3) }
@@ -424,7 +424,7 @@ struct LibraryLineView: View {
                         if !line.cells[row].isEmpty { cell(row, 0).lineSpacing(size * 0.45).textSelection(.enabled) }
                     }
                 }
-            }.font(.system(size: size)).padding(.leading, 4)
+            }.font(Theme.font(size)).padding(.leading, 4)
         }
     }
 
@@ -444,7 +444,7 @@ struct LibraryLineView: View {
                                         if line.cells[row].indices.contains(col) { cell(row, col) }
                                         else { Text("") }
                                     }
-                                    .font(.system(size: size * 0.93, weight: row == 0 ? .semibold : .regular))
+                                    .font(Theme.font(size * 0.93, weight: row == 0 ? .semibold : .regular))
                                     .lineSpacing(size * 0.32).textSelection(.enabled)
                                     .padding(.horizontal, 9).padding(.vertical, 10).frame(width: cellWidth, alignment: .leading)
                                     .id(row * count + col)

@@ -197,9 +197,9 @@ private struct AgentPageCard: View {
                     .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title.isEmpty ? name : title)
-                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        .font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                     Text(!description.isEmpty ? description : !title.isEmpty ? name : "HTML 页面")
-                        .font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                        .font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }

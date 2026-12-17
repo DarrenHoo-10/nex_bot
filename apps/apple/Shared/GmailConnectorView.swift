@@ -86,7 +86,7 @@ struct GmailCatalogButton: View {
             .font(.subheadline).buttonStyle(.borderless)
             .accessibilityIdentifier("gmail-catalog-authorizing")
         } else if let message = authorization.error {
-            Text(message).font(.system(size: 13)).foregroundStyle(Theme.danger)
+            Text(message).font(Theme.font(13)).foregroundStyle(Theme.danger)
                 .accessibilityIdentifier("gmail-catalog-feedback")
         }
     }
@@ -130,14 +130,14 @@ struct GmailConnectorView: View {
                     HStack(spacing: 18) {
                         GmailMark(size: 68)
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Gmail").font(.system(size: 26, weight: .semibold))
-                            Text("Google").font(.system(size: 13)).foregroundStyle(Theme.muted)
+                            Text("Gmail").font(Theme.font(26, weight: .semibold))
+                            Text("Google").font(Theme.font(13)).foregroundStyle(Theme.muted)
                         }
                     }
-                    Text("搜索、读取邮件与会话。").font(.system(size: 15)).foregroundStyle(Theme.muted)
+                    Text("搜索、读取邮件与会话。").font(Theme.font(15)).foregroundStyle(Theme.muted)
                 }
                 if let message = authorization.error ?? feedback {
-                    Text(message).font(.system(size: 13)).foregroundStyle(authorization.error != nil || failed ? Theme.danger : Theme.muted)
+                    Text(message).font(Theme.font(13)).foregroundStyle(authorization.error != nil || failed ? Theme.danger : Theme.muted)
                         .accessibilityIdentifier("gmail-feedback")
                 }
                 section("账户") {
@@ -156,8 +156,8 @@ struct GmailConnectorView: View {
                                 Divider().overlay(Theme.border)
                                 HStack {
                                     VStack(alignment: .leading, spacing: 5) {
-                                        Text(GmailTools.label(name)).font(.system(size: 14))
-                                        Text(GmailTools.detail(name)).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                                        Text(GmailTools.label(name)).font(Theme.font(14))
+                                        Text(GmailTools.detail(name)).font(Theme.font(12)).foregroundStyle(Theme.muted)
                                     }
                                     Spacer(minLength: 8)
                                     if usable.contains(name) { Image(systemName: "checkmark").foregroundStyle(Theme.success) }
@@ -165,15 +165,15 @@ struct GmailConnectorView: View {
                             }
                         }.padding(.top, 10)
                     } label: {
-                        Text(accounts.isEmpty ? "\(names.count) 个工具" : "可用 \(usable.count)/\(names.count) 个").font(.system(size: 14))
+                        Text(accounts.isEmpty ? "\(names.count) 个工具" : "可用 \(usable.count)/\(names.count) 个").font(Theme.font(14))
                     }.tint(Theme.muted).padding(20).gmailSurface().accessibilityIdentifier("gmail-tools")
                 }
                 section("应用  1") {
                     HStack(spacing: 14) {
                         Image(systemName: "powerplug").foregroundStyle(Theme.muted)
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("Gmail").font(.system(size: 14))
-                            Text("连接器").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                            Text("Gmail").font(Theme.font(14))
+                            Text("连接器").font(Theme.font(12)).foregroundStyle(Theme.muted)
                         }
                         Spacer()
                     }.padding(20).gmailSurface()
@@ -208,19 +208,19 @@ struct GmailConnectorView: View {
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.system(size: 13)).foregroundStyle(Theme.muted).padding(.leading, 18)
+            Text(title).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.leading, 18)
             content()
         }
     }
     private func information(_ label: String, _ value: String) -> some View {
-        HStack { Text(label); Spacer(); Text(value).foregroundStyle(Theme.muted) }.font(.system(size: 13))
+        HStack { Text(label); Spacer(); Text(value).foregroundStyle(Theme.muted) }.font(Theme.font(13))
     }
     private func accountRow(_ account: ConnectorView) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(account.account ?? account.name).font(.system(size: 14)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(account.account ?? account.name).font(Theme.font(14)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Text(available ? account.statusChip : "暂不可用").font(.system(size: 12)).foregroundStyle(available && account.isReady ? Theme.success : Theme.muted).fixedSize()
+                Text(available ? account.statusChip : "暂不可用").font(Theme.font(12)).foregroundStyle(available && account.isReady ? Theme.success : Theme.muted).fixedSize()
                 Menu {
                     Button("测试连接") { perform { _ = try await workspace.testConnector(account.id); return "连接成功" } }.disabled(!available || !account.hasToken)
                     Button(account.enabled ? "停用" : "启用") { perform { try await workspace.setConnectorEnabled(account.id, enabled: !account.enabled); return nil } }
@@ -233,18 +233,18 @@ struct GmailConnectorView: View {
                     #endif
                     .fixedSize().disabled(locked).accessibilityLabel("管理 \(account.account ?? account.name) 账户")
             }
-            if let error = account.error { Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger) }
+            if let error = account.error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger) }
             if !account.hasToken { Button("重新授权") { connect(account.id) }.disabled(locked || !available) }
         }.accessibilityIdentifier("gmail-account-\(account.id)")
     }
     @ViewBuilder private var authorizationControls: some View {
         if let url = authorization.authorizationURL {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("等待 Google 授权").font(.system(size: 13)) }
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("等待 Google 授权").font(Theme.font(13)) }
                 HStack(spacing: 18) {
                     Button("继续授权") { launch(url) }
                     Button("取消连接") { authorization.cancel() }
-                }.font(.system(size: 13)).buttonStyle(.borderless)
+                }.font(Theme.font(13)).buttonStyle(.borderless)
             }
         } else {
             Button { connect() } label: {
@@ -252,9 +252,9 @@ struct GmailConnectorView: View {
                     if authorization.starting { ProgressView().controlSize(.small) }
                     else if !accounts.isEmpty { Image(systemName: "plus") }
                     Text(authorization.starting ? "准备连接…" : accounts.isEmpty ? "连接 Gmail" : "添加其他账户")
-                }.font(.system(size: 14))
+                }.font(Theme.font(14))
             }.buttonStyle(.borderless).foregroundStyle(accounts.isEmpty ? Theme.brand : Theme.muted).disabled(locked || !available)
-            if !available { Text("暂时无法连接").font(.system(size: 12)).foregroundStyle(Theme.muted).padding(.top, 8) }
+            if !available { Text("暂时无法连接").font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top, 8) }
         }
     }
     private func connect(_ id: String? = nil) {

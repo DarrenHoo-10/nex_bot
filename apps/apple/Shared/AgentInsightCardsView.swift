@@ -8,7 +8,6 @@ import NexClientKit
 struct AgentInsightCardsView: View {
     let data: CliStatsOverviewResponse
     let today: String
-    let palette: NexAgentPalette
     var compact: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -98,16 +97,16 @@ struct AgentInsightCardsView: View {
     private func header(_ currentItems: [CliStatsInsight]) -> some View {
         HStack(spacing: 8) {
             Text("洞察")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(palette.ink)
+                .font(Theme.font(15, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
             Text("\(currentItems.count)")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(Theme.font(11.5, weight: .medium))
                 .monospacedDigit()
-                .foregroundStyle(palette.muted)
+                .foregroundStyle(Theme.nexAgentMuted)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .frame(minWidth: 20)
-                .background(palette.inset, in: Capsule())
+                .background(Theme.nexAgentInset, in: Capsule())
             Spacer(minLength: 0)
             if overflows {
                 HStack(spacing: 2) {
@@ -132,7 +131,7 @@ struct AgentInsightCardsView: View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(disabled ? palette.muted.opacity(0.45) : palette.ink)
+                .foregroundStyle(disabled ? Theme.nexAgentMuted.opacity(0.45) : Theme.nexAgentInk)
                 .frame(width: 28, height: 28)
                 .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
@@ -158,35 +157,31 @@ struct AgentInsightCardsView: View {
     private func card(_ item: CliStatsInsight) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(item.title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(palette.muted)
+                .font(Theme.font(12.5, weight: .medium))
+                .foregroundStyle(Theme.nexAgentMuted)
                 .lineLimit(1)
             Text(item.value)
-                .font(.system(size: 19, weight: .semibold))
+                .font(Theme.font(19, weight: .semibold))
                 .monospacedDigit()
-                .foregroundStyle(palette.ink)
+                .foregroundStyle(Theme.nexAgentInk)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .help(item.value)
             Text(item.sub)
-                .font(.system(size: 12))
+                .font(Theme.font(12))
                 .monospacedDigit()
-                .foregroundStyle(palette.muted)
+                .foregroundStyle(Theme.nexAgentMuted)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 10)
-            InsightMiniChart(chart: item.chart, palette: palette)
+            InsightMiniChart(chart: item.chart)
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, 15)
         .padding(.top, 14)
         .padding(.bottom, 15)
         .frame(maxWidth: .infinity, minHeight: 132, alignment: .topLeading)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(palette.border, lineWidth: 1)
-        )
+        .cardSurface(RoundedRectangle(cornerRadius: 12, style: .continuous), fill: Theme.nexAgentSurface)
     }
 }
 
@@ -199,7 +194,6 @@ private struct InsightTrackWidthKey: PreferenceKey {
 
 private struct InsightMiniChart: View {
     let chart: CliStatsInsightChart
-    let palette: NexAgentPalette
 
     private let height: CGFloat = 36
 
@@ -243,7 +237,7 @@ private struct InsightMiniChart: View {
                 }
                 area.addLine(to: CGPoint(x: last.x, y: size.height))
                 area.closeSubpath()
-                context.fill(area, with: .color(palette.ink.opacity(0.07)))
+                context.fill(area, with: .color(Theme.nexAgentInk.opacity(0.07)))
 
                 var stroke = Path()
                 stroke.move(to: first)
@@ -252,14 +246,14 @@ private struct InsightMiniChart: View {
                 }
                 context.stroke(
                     stroke,
-                    with: .color(palette.ink),
+                    with: .color(Theme.nexAgentInk),
                     style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
                 )
 
                 let ringRect = CGRect(x: last.x - 5.5, y: last.y - 5.5, width: 11, height: 11)
-                context.fill(Path(ellipseIn: ringRect), with: .color(palette.surface))
+                context.fill(Path(ellipseIn: ringRect), with: .color(Theme.nexAgentSurface))
                 let dotRect = CGRect(x: last.x - 3.5, y: last.y - 3.5, width: 7, height: 7)
-                context.fill(Path(ellipseIn: dotRect), with: .color(palette.ink))
+                context.fill(Path(ellipseIn: dotRect), with: .color(Theme.nexAgentInk))
             }
         }
     }
@@ -271,7 +265,7 @@ private struct InsightMiniChart: View {
                 let ratio = max(value > 0 ? 0.08 : 0.04, max(0, value) / maxVal)
                 let barHeight = max(2, CGFloat(ratio) * height)
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(index == mark ? palette.ink : palette.ink.opacity(0.16))
+                    .fill(index == mark ? Theme.nexAgentInk : Theme.nexAgentInk.opacity(0.16))
                     .frame(minWidth: 2, maxWidth: 12, minHeight: barHeight, maxHeight: barHeight)
             }
         }
@@ -299,10 +293,10 @@ private struct InsightMiniChart: View {
 
     private func shareColor(at index: Int) -> Color {
         switch index {
-        case 0: palette.ink
-        case 1: palette.ink.opacity(0.45)
-        case 2: palette.ink.opacity(0.26)
-        default: palette.ink.opacity(0.14)
+        case 0: Theme.nexAgentInk
+        case 1: Theme.nexAgentInk.opacity(0.45)
+        case 2: Theme.nexAgentInk.opacity(0.26)
+        default: Theme.nexAgentInk.opacity(0.14)
         }
     }
 
@@ -310,10 +304,10 @@ private struct InsightMiniChart: View {
         HStack(spacing: 4) {
             ForEach(Array(values.enumerated()), id: \.offset) { _, on in
                 Circle()
-                    .fill(on ? Theme.success : palette.inset)
+                    .fill(on ? Theme.done : Theme.nexAgentInset)
                     .overlay {
                         if !on {
-                            Circle().strokeBorder(palette.border, lineWidth: 1)
+                            Circle().strokeBorder(Theme.nexAgentBorder, lineWidth: 1)
                         }
                     }
                     .aspectRatio(1, contentMode: .fit)

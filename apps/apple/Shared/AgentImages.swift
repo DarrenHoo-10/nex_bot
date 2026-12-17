@@ -623,7 +623,7 @@ private struct AgentSentAnnotationsPill: View {
                     .font(.system(size: 13))
                     .foregroundStyle(Theme.nexAgentMuted)
                 Text("\(annotations.count) 条注释")
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(Theme.font(13.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
             }
             .padding(.horizontal, 14)
@@ -641,24 +641,24 @@ private struct AgentSentAnnotationsPill: View {
                     }
                     HStack(alignment: .top, spacing: 10) {
                         Text("\(index + 1).")
-                            .font(.system(size: 13, weight: .medium).monospacedDigit())
+                            .font(Theme.font(13, weight: .medium).monospacedDigit())
                             .foregroundStyle(Theme.nexAgentMuted)
                             .frame(minWidth: 18, alignment: .leading)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("所选文本:")
-                                .font(.system(size: 12))
+                                .font(Theme.font(12))
                                 .foregroundStyle(Theme.nexAgentMuted)
                             Text(ann.quote)
-                                .font(.system(size: 13.5))
+                                .font(Theme.font(13.5))
                                 .foregroundStyle(Theme.nexAgentInk)
                                 .lineLimit(4)
                                 .textSelection(.enabled)
                             Text("用户评论:")
-                                .font(.system(size: 12))
+                                .font(Theme.font(12))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .padding(.top, 8)
                             Text(ann.body)
-                                .font(.system(size: 13.5))
+                                .font(Theme.font(13.5))
                                 .foregroundStyle(Theme.nexAgentInk)
                                 .textSelection(.enabled)
                         }
@@ -688,7 +688,7 @@ private struct AgentUserCaptionView: View {
         let parts = CliTranscript.parseUserMessageParts(caption)
         if parts.isEmpty || CliTranscript.isPlainUserMessageParts(parts) {
             Text(ChatLinks.sentFileText(caption, enabled: linkSentFiles))
-                .font(.system(size: 15))
+                .font(Theme.font(15))
                 .lineSpacing(4)
                 .foregroundStyle(Theme.nexAgentInk)
                 .textSelection(.enabled)
@@ -726,7 +726,7 @@ private struct AgentUserQuoteCard: View {
 
     var body: some View {
         let card = Text(text)
-            .font(.system(size: 13))
+            .font(Theme.font(13))
             .lineSpacing(3)
             .foregroundStyle(Theme.nexAgentInk.opacity(0.84))
             .multilineTextAlignment(.leading)
@@ -782,7 +782,7 @@ private struct AgentUserInlineText: View {
             switch segment {
             case .text(let text):
                 var run = ChatLinks.sentFileText(text, enabled: linkSentFiles)
-                run.font = .system(size: 15)
+                run.font = Theme.font(15)
                 result.append(run)
             case .quoteChip:
                 let needsLeadSpace: Bool
@@ -793,11 +793,11 @@ private struct AgentUserInlineText: View {
                 }
                 if needsLeadSpace {
                     var lead = AttributedString(" ")
-                    lead.font = .system(size: 15)
+                    lead.font = Theme.font(15)
                     result.append(lead)
                 }
                 var chip = AttributedString(" ❝ 引用 ")
-                chip.font = .system(size: 12, weight: .medium)
+                chip.font = Theme.font(12, weight: .medium)
                 chip.foregroundColor = Theme.nexAgentInk.opacity(0.88)
                 chip.backgroundColor = Theme.nexAgentInk.opacity(0.09)
                 result.append(chip)
@@ -809,7 +809,7 @@ private struct AgentUserInlineText: View {
                 }
                 if needsTrailSpace {
                     var trail = AttributedString(" ")
-                    trail.font = .system(size: 14.5)
+                    trail.font = Theme.font(14.5)
                     result.append(trail)
                 }
             }

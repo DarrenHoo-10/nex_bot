@@ -223,7 +223,7 @@ private struct LibraryReader: View {
             if !compact { Divider().frame(height: 18) }
             control("专注阅读", "arrow.up.left.and.arrow.down.right") { setFocus(true) }
         }
-        .font(.system(size: compact ? 15 : 16))
+        .font(Theme.font(compact ? 15 : 16))
         .padding(.horizontal, compact ? 7 : 20).frame(height: compact ? 48 : 54)
     }
 
@@ -458,7 +458,7 @@ private struct LibraryReader: View {
                                 position.move(to: heading.id)
                             } label: {
                                 Text(verbatim: heading.content.plain)
-                                    .font(.system(size: heading.kind == .heading ? 14 : 15, weight: selected || heading.kind == nil ? .semibold : .regular))
+                                    .font(Theme.font(heading.kind == .heading ? 14 : 15, weight: selected || heading.kind == nil ? .semibold : .regular))
                                     .foregroundStyle(selected ? Theme.brandInk : heading.kind == nil ? Theme.foreground : Theme.muted)
                                     .multilineTextAlignment(.leading).lineLimit(3)
                                     .frame(maxWidth: .infinity, alignment: .leading)

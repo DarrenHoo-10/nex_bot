@@ -56,10 +56,10 @@ struct SettingsDevicesPane: View {
                     }
 
                     VStack(alignment: .leading, spacing: 14) {
-                        if !loaded { Text("正在加载…").font(.system(size: 12)).foregroundStyle(Theme.muted) }
-                        else if !listError && devices.isEmpty { Text("暂无在线设备").font(.system(size: 12)).foregroundStyle(Theme.muted) }
-                        if listError { Text("设备列表加载失败").font(.system(size: 12)).foregroundStyle(Theme.danger) }
-                        if let actionError { Text(actionError).font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+                        if !loaded { Text("正在加载…").font(Theme.font(12)).foregroundStyle(Theme.muted) }
+                        else if !listError && devices.isEmpty { Text("暂无在线设备").font(Theme.font(12)).foregroundStyle(Theme.muted) }
+                        if listError { Text("设备列表加载失败").font(Theme.font(12)).foregroundStyle(Theme.danger) }
+                        if let actionError { Text(actionError).font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
                         ForEach(local.unknownCalls) { localUnknownCard($0) }
                         ForEach(state?.node?.unknownCalls ?? []) { unknownCallCard($0) }
                     }
@@ -101,7 +101,7 @@ struct SettingsDevicesPane: View {
         }
         return HStack(spacing: 10) {
             Text(message)
-                .font(.system(size: 12, weight: .medium))
+                .font(Theme.font(12, weight: .medium))
                 .foregroundStyle(Theme.approval)
             Spacer()
             if !perms.allGranted {
@@ -125,7 +125,7 @@ struct SettingsDevicesPane: View {
 
     private func localUnknownCard(_ call: UnknownCall) -> some View {
         HStack {
-            Text("需要核实执行结果").font(.system(size: 12, weight: .bold))
+            Text("需要核实执行结果").font(Theme.font(12, weight: .semibold))
             Spacer()
             MBButton(title: "核实并解除暂停", enabled: !localPending) { localReconcile = call }
         }
@@ -135,11 +135,11 @@ struct SettingsDevicesPane: View {
 
     private func unknownCallCard(_ call: UnknownCall) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("需要核对设备执行结果").font(.system(size: 12, weight: .bold))
+            Text("需要核对设备执行结果").font(Theme.font(12, weight: .semibold))
             Text(call.argumentsText).font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
                 .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            if let nodeError { Text(nodeError).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            if let nodeError { Text(nodeError).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
             MBButton(title: "已核实停止") { reconcileTarget = call }
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
@@ -153,7 +153,7 @@ struct SettingsDevicesPane: View {
         let working = pendingDeleteID == target.id
         return MBModal(title: prompt.title, width: 400, canClose: !working, close: { deleteTarget = nil }) {
             VStack(alignment: .leading, spacing: 16) {
-                Text(prompt.detail).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                Text(prompt.detail).font(Theme.font(12)).foregroundStyle(Theme.muted)
                 HStack(spacing: 8) {
                     MBButton(title: "确认删除", kind: .danger, busy: working) { performDelete(target) }
                     MBButton(title: "取消", enabled: !working) { deleteTarget = nil }
@@ -165,7 +165,7 @@ struct SettingsDevicesPane: View {
     private func reconcileDialog(_ call: UnknownCall) -> some View {
         MBModal(title: "确认该调用已停止？", width: 400, canClose: !busy, close: { reconcileTarget = nil }) {
             VStack(alignment: .leading, spacing: 16) {
-                Text("请先检查设备实际执行结果。确认后不会重试原操作。").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                Text("请先检查设备实际执行结果。确认后不会重试原操作。").font(Theme.font(12)).foregroundStyle(Theme.muted)
                 HStack(spacing: 8) {
                     MBButton(title: "已核实停止", kind: .primary, busy: busy) { reconcile(call) }
                     MBButton(title: "取消", enabled: !busy) { reconcileTarget = nil }
@@ -177,8 +177,8 @@ struct SettingsDevicesPane: View {
     private func localReconcileDialog(_ call: UnknownCall) -> some View {
         MBModal(title: "核实执行结果", width: 400, canClose: !localPending, close: { localReconcile = nil }) {
             VStack(alignment: .leading, spacing: 16) {
-                Text("已确认这项操作停止？").font(.system(size: 13, weight: .medium))
-                Text("确认后只清除未决状态，不会重新执行。").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                Text("已确认这项操作停止？").font(Theme.font(13, weight: .medium))
+                Text("确认后只清除未决状态，不会重新执行。").font(Theme.font(12)).foregroundStyle(Theme.muted)
                 HStack(spacing: 8) {
                     MBButton(title: "已确认停止", kind: .primary, busy: localPending) { reconcileLocal(call) }
                     MBButton(title: "取消", enabled: !localPending) { localReconcile = nil }

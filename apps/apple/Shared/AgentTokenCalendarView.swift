@@ -10,7 +10,6 @@ struct AgentTokenCalendarView: View {
     var controlledSelectedDate: String? = nil
     var onSelectDate: ((String) -> Void)? = nil
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @Environment(\.colorScheme) private var colorScheme
     @State private var chosenMonth: String?
     @State private var selectedDate: String?
@@ -20,14 +19,6 @@ struct AgentTokenCalendarView: View {
         let fill: AnyShapeStyle
         let text: Color
         let border: Color
-    }
-
-    private var skin: NexAgentSkin {
-        NexAgentSkin(rawValue: nexAgentSkinRaw) ?? .atelier
-    }
-
-    private var palette: NexAgentPalette {
-        skin.palette
     }
 
     private var sortedDays: [CliStatsCalendarDay] {
@@ -143,93 +134,21 @@ struct AgentTokenCalendarView: View {
     }
 
     private func tone(for level: Int) -> HeatmapTone {
-        let dark = colorScheme == .dark
-        switch skin {
-        case .atelier:
-            if dark {
-                return switch level {
-                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xDA7756).opacity(0.15)), text: Color(hex: 0xF0BCA9), border: Color(hex: 0xDA7756).opacity(0.18))
-                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xDA7756).opacity(0.28)), text: Color(hex: 0xF7D5C8), border: Color(hex: 0xDA7756).opacity(0.26))
-                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xDA7756).opacity(0.48)), text: Color(hex: 0xFFF5F1), border: Color(hex: 0xE89B81).opacity(0.32))
-                case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC96442)), text: .white, border: Color(hex: 0xF2B8A3).opacity(0.36))
-                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xECEBE5).opacity(0.05)), text: palette.muted, border: Color(hex: 0xECEBE5).opacity(0.06))
-                }
-            }
+        if colorScheme == .dark {
             return switch level {
-            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF6E6DF)), text: Color(hex: 0x8F4127), border: Color(hex: 0xC96442).opacity(0.12))
-            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xECC8BA)), text: Color(hex: 0x7A341D), border: Color(hex: 0xC96442).opacity(0.18))
-            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xDF9C83)), text: Color(hex: 0x5C2412), border: Color(hex: 0xC96442).opacity(0.24))
-            case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC96442)), text: .white, border: Color(hex: 0xA85033).opacity(0.28))
-            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF3F1EC)), text: palette.muted, border: Color(hex: 0x1C1917).opacity(0.05))
+            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.15)), text: Color(hex: 0x93C5FD), border: Color(hex: 0x60A5FA).opacity(0.16))
+            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.29)), text: Color(hex: 0xCDE2FE), border: Color(hex: 0x60A5FA).opacity(0.24))
+            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.48)), text: Color(hex: 0xF0F6FF), border: Color(hex: 0x93C5FD).opacity(0.30))
+            case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x5586FF)), text: .white, border: Color(hex: 0xBFDBFE).opacity(0.36))
+            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF0F0EC).opacity(0.05)), text: Theme.nexAgentMuted, border: Color(hex: 0xF0F0EC).opacity(0.05))
             }
-        case .prism:
-            if dark {
-                return switch level {
-                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x7C6FFF).opacity(0.15)), text: Color(hex: 0xC4BFFF), border: Color(hex: 0x8C7FFF).opacity(0.16))
-                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x7C6FFF).opacity(0.29)), text: Color(hex: 0xDCD9FF), border: Color(hex: 0x8C7FFF).opacity(0.25))
-                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x7364F5).opacity(0.49)), text: Color(hex: 0xF4F3FF), border: Color(hex: 0xB2AAFF).opacity(0.30))
-                case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x7464F5), Color(hex: 0x5649EB)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0xD4D0FF).opacity(0.36))
-                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xB2BEF5).opacity(0.07)), text: palette.muted, border: Color(hex: 0xB2BEF5).opacity(0.06))
-                }
-            }
-            return switch level {
-            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xECEEFF)), text: Color(hex: 0x4338CA), border: Color(hex: 0x5B4EF0).opacity(0.10))
-            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xD4D8FF)), text: Color(hex: 0x31289C), border: Color(hex: 0x5B4EF0).opacity(0.15))
-            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xA4ABFB)), text: Color(hex: 0x1E1869), border: Color(hex: 0x5B4EF0).opacity(0.20))
-            case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x5649EB), Color(hex: 0x4338CA)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0x4338CA).opacity(0.26))
-            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF3F4FA)), text: palette.muted, border: Color(hex: 0x202848).opacity(0.045))
-            }
-        case .studio:
-            if dark {
-                return switch level {
-                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x2AB58A).opacity(0.14)), text: Color(hex: 0x86E4C4), border: Color(hex: 0x2AB58A).opacity(0.16))
-                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x2AB58A).opacity(0.28)), text: Color(hex: 0xBCF3DF), border: Color(hex: 0x2AB58A).opacity(0.25))
-                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x1D9E78).opacity(0.48)), text: Color(hex: 0xECFDF5), border: Color(hex: 0x6EE7B7).opacity(0.30))
-                case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x219D76), Color(hex: 0x107659)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0xA7F3D0).opacity(0.36))
-                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xD4F0E5).opacity(0.06)), text: palette.muted, border: Color(hex: 0xD4F0E5).opacity(0.06))
-                }
-            }
-            return switch level {
-            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE4F4EC)), text: Color(hex: 0x0D624B), border: Color(hex: 0x0E7A5F).opacity(0.10))
-            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xBCE5D4)), text: Color(hex: 0x084C3A), border: Color(hex: 0x0E7A5F).opacity(0.15))
-            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x76C8AA)), text: Color(hex: 0x063529), border: Color(hex: 0x0E7A5F).opacity(0.20))
-            case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x0F7E60), Color(hex: 0x0A5F49)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0x0A5F49).opacity(0.26))
-            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF1F6F3)), text: palette.muted, border: Color(hex: 0x0F2A21).opacity(0.045))
-            }
-        case .amber:
-            if dark {
-                return switch level {
-                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE59D3C).opacity(0.14)), text: Color(hex: 0xF6CB82), border: Color(hex: 0xE59D3C).opacity(0.16))
-                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE59D3C).opacity(0.28)), text: Color(hex: 0xFCE2B4), border: Color(hex: 0xE59D3C).opacity(0.25))
-                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xD48727).opacity(0.48)), text: Color(hex: 0xFFFBEB), border: Color(hex: 0xF6C97D).opacity(0.30))
-                case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0xCF8120), Color(hex: 0xA85E10)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0xFDE68A).opacity(0.36))
-                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF0D6B2).opacity(0.07)), text: palette.muted, border: Color(hex: 0xF0D6B2).opacity(0.06))
-                }
-            }
-            return switch level {
-            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xFBF0DC)), text: Color(hex: 0x8C440B), border: Color(hex: 0xB45D14).opacity(0.11))
-            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF5D5A4)), text: Color(hex: 0x6E3306), border: Color(hex: 0xB45D14).opacity(0.16))
-            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE6AE5C)), text: Color(hex: 0x471F03), border: Color(hex: 0xB45D14).opacity(0.22))
-            case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0xBC6215), Color(hex: 0x96490B)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0x96490B).opacity(0.28))
-            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF5EFE4)), text: palette.muted, border: Color(hex: 0x382A18).opacity(0.05))
-            }
-        case .cobalt:
-            if dark {
-                return switch level {
-                case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.15)), text: Color(hex: 0x93C5FD), border: Color(hex: 0x60A5FA).opacity(0.16))
-                case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.29)), text: Color(hex: 0xCDE2FE), border: Color(hex: 0x60A5FA).opacity(0.24))
-                case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3B82F6).opacity(0.48)), text: Color(hex: 0xF0F6FF), border: Color(hex: 0x93C5FD).opacity(0.30))
-                case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x417AF5), Color(hex: 0x2563EB)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0xBFDBFE).opacity(0.36))
-                default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x94AFE0).opacity(0.07)), text: palette.muted, border: Color(hex: 0x94AFE0).opacity(0.06))
-                }
-            }
-            return switch level {
-            case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE8F1FF)), text: Color(hex: 0x2956B8), border: Color(hex: 0x2563EB).opacity(0.10))
-            case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC7DDFE)), text: Color(hex: 0x19419E), border: Color(hex: 0x2563EB).opacity(0.14))
-            case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x8CB7FD)), text: Color(hex: 0x0F2D75), border: Color(hex: 0x2563EB).opacity(0.18))
-            case 4...: HeatmapTone(fill: AnyShapeStyle(LinearGradient(colors: [Color(hex: 0x2E68EE), Color(hex: 0x1D4ED8)], startPoint: .topLeading, endPoint: .bottomTrailing)), text: .white, border: Color(hex: 0x1D4ED8).opacity(0.25))
-            default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF3F6FB)), text: palette.muted, border: Color(hex: 0x0F172A).opacity(0.04))
-            }
+        }
+        return switch level {
+        case 1: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xE8F1FF)), text: Color(hex: 0x2956B8), border: Color(hex: 0x2563EB).opacity(0.10))
+        case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC7DDFE)), text: Color(hex: 0x19419E), border: Color(hex: 0x2563EB).opacity(0.14))
+        case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x8CB7FD)), text: Color(hex: 0x0F2D75), border: Color(hex: 0x2563EB).opacity(0.18))
+        case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3569E8)), text: .white, border: Color(hex: 0x1D4ED8).opacity(0.25))
+        default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF2F2EF)), text: Theme.nexAgentMuted, border: Color(hex: 0x1A1A17).opacity(0.04))
         }
     }
 
@@ -243,7 +162,7 @@ struct AgentTokenCalendarView: View {
         let dark = colorScheme == .dark
         VStack(alignment: align, spacing: 1) {
             Text(fullDate)
-                .font(.system(size: 11, weight: .semibold))
+                .font(Theme.font(11, weight: .semibold))
                 .foregroundStyle(Color(hex: 0xF8FAFC))
             Text(usageText)
                 .font(compact ? .system(size: 10.5, weight: .medium, design: .monospaced) : .caption)
@@ -254,7 +173,7 @@ struct AgentTokenCalendarView: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(dark ? Color(hex: 0x181E30).opacity(0.96) : Color(hex: 0x0F172A).opacity(0.94))
+                .fill(dark ? Color(hex: 0x1E1E1C).opacity(0.96) : Color(hex: 0x1A1A17).opacity(0.94))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -271,8 +190,7 @@ struct AgentTokenCalendarView: View {
         rec: CliStatsCalendarDay?,
         positives: [Int],
         activeSelected: String?,
-        today: String,
-        palette p: NexAgentPalette
+        today: String
     ) -> some View {
         let level = computedLevel(for: rec, positives: positives)
         let cellTone = tone(for: level)
@@ -298,7 +216,7 @@ struct AgentTokenCalendarView: View {
             VStack(spacing: 2) {
                 if !compact {
                     Text(verbatim: String(Int(date.suffix(2)) ?? 0))
-                        .font(.system(size: 11, weight: isToday ? .bold : .regular)).monospacedDigit()
+                        .font(Theme.font(11, weight: isToday ? .semibold : .regular)).monospacedDigit()
                 }
                 if !label.isEmpty || (!compact && rec != nil) {
                     Text(label.isEmpty ? "0" : label)
@@ -315,14 +233,14 @@ struct AgentTokenCalendarView: View {
             .background(cellTone.fill, in: shape)
             .overlay(
                 shape.strokeBorder(
-                    isSel || (isHovered && rec != nil) ? p.accent : cellTone.border,
+                    isSel || (isHovered && rec != nil) ? Theme.nexAgentAccent : cellTone.border,
                     lineWidth: isSel ? 1.5 : 1
                 )
             )
             .overlay(alignment: .topTrailing) {
                 if isToday {
                     Circle()
-                        .fill(level == 4 ? Color.white.opacity(0.92) : p.accent.opacity(0.85))
+                        .fill(level == 4 ? Color.white.opacity(0.92) : Theme.nexAgentAccent.opacity(0.85))
                         .frame(width: 4.5, height: 4.5)
                         .padding(4)
                 }
@@ -350,7 +268,6 @@ struct AgentTokenCalendarView: View {
     }
 
     var body: some View {
-        let p = palette
         let dark = colorScheme == .dark
         let today = todayString
         let month = currentMonth
@@ -376,14 +293,14 @@ struct AgentTokenCalendarView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "calendar")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(p.accent)
+                        .foregroundStyle(Theme.nexAgentAccent)
                     Text("Token 活跃热力图")
-                        .font(compact ? .system(size: 13.5, weight: .semibold) : .subheadline.weight(.semibold))
-                        .foregroundStyle(p.ink)
+                        .font(compact ? Theme.font(13.5, weight: .semibold) : .subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.nexAgentInk)
                     if compact && streak > 0 {
                         HStack(spacing: 4) {
                             Image(systemName: "flame.fill").font(.system(size: 10))
-                            Text(verbatim: "连续 \(streak) 天").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                            Text(verbatim: "连续 \(streak) 天").font(Theme.font(11, weight: .semibold)).monospacedDigit()
                         }
                         .foregroundStyle(dark ? Color(hex: 0xFCD34D) : Color(hex: 0xB45309))
                         .padding(.horizontal, 8).padding(.vertical, 3)
@@ -401,7 +318,7 @@ struct AgentTokenCalendarView: View {
                     activeDays.map { "活跃 \($0) 天" }
                 ].compactMap { $0 }.joined(separator: " · ")
                 if !activity.isEmpty {
-                    Text(activity).font(.caption).monospacedDigit().foregroundStyle(p.muted)
+                    Text(activity).font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -410,35 +327,35 @@ struct AgentTokenCalendarView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     // verbatim: a localized Int would group the year as "2,026"
                     Text(verbatim: "\(meta.year) 年 \(meta.monthNum) 月")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(p.ink)
+                        .font(Theme.font(14, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentInk)
                     Text("已点亮 \(litDays) 天")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(p.muted)
+                        .font(Theme.font(11.5))
+                        .foregroundStyle(Theme.nexAgentMuted)
                 }
                 Spacer()
                 HStack(spacing: 4) {
                     Button { chosenMonth = shiftMonth(month, by: -1); selectedDate = nil; hoveredDate = nil } label: {
                         Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
                             .frame(width: 24, height: 24)
-                            .background(p.inset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain).foregroundStyle(canPrev ? p.ink : p.muted.opacity(0.4))
+                    .buttonStyle(.plain).foregroundStyle(canPrev ? Theme.nexAgentInk : Theme.nexAgentMuted.opacity(0.4))
                     .disabled(!canPrev)
 
                     Button { chosenMonth = shiftMonth(month, by: 1); selectedDate = nil; hoveredDate = nil } label: {
                         Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
                             .frame(width: 24, height: 24)
-                            .background(p.inset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain).foregroundStyle(canNext ? p.ink : p.muted.opacity(0.4))
+                    .buttonStyle(.plain).foregroundStyle(canNext ? Theme.nexAgentInk : Theme.nexAgentMuted.opacity(0.4))
                     .disabled(!canNext)
                 }
             }
 
             LazyVGrid(columns: cols, spacing: 6) {
                 ForEach(weekdays, id: \.self) { w in
-                    Text(w).font(.system(size: 11, weight: .medium)).foregroundStyle(p.muted)
+                    Text(w).font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.nexAgentMuted)
                 }
             }
 
@@ -453,15 +370,14 @@ struct AgentTokenCalendarView: View {
                         rec: byDate[date],
                         positives: positives,
                         activeSelected: activeSelected,
-                        today: today,
-                        palette: p
+                        today: today
                     )
                 }
             }
 
             HStack {
                 HStack(spacing: 4) {
-                    Text("少").font(.system(size: 10.5)).foregroundStyle(p.muted)
+                    Text("少").font(Theme.font(10.5)).foregroundStyle(Theme.nexAgentMuted)
                     ForEach(0..<5, id: \.self) { lv in
                         let t = tone(for: lv)
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -469,25 +385,24 @@ struct AgentTokenCalendarView: View {
                             .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).strokeBorder(t.border, lineWidth: 0.75))
                             .frame(width: 11, height: 11)
                     }
-                    Text("多").font(.system(size: 10.5)).foregroundStyle(p.muted)
+                    Text("多").font(Theme.font(10.5)).foregroundStyle(Theme.nexAgentMuted)
                 }
                 Spacer()
                 HStack(spacing: 5) {
                     Text(formatShortDate(summaryDate, today: today))
-                        .foregroundStyle(p.muted)
+                        .foregroundStyle(Theme.nexAgentMuted)
                     Text(selectedTokens > 0 ? "\(formatCompact(selectedTokens)) Token" : "0 Token")
-                        .fontWeight(.semibold).foregroundStyle(p.ink)
+                        .fontWeight(.semibold).foregroundStyle(Theme.nexAgentInk)
                     Text("· 本月 \(monthTotal > 0 ? formatCompact(monthTotal) : "—")")
-                        .foregroundStyle(p.muted)
+                        .foregroundStyle(Theme.nexAgentMuted)
                 }
-                .font(.system(size: 11).monospacedDigit())
+                .font(Theme.font(11).monospacedDigit())
             }
             .padding(.top, 5)
-            .overlay(alignment: .top) { Rectangle().fill(p.border).frame(height: 1) }
+            .overlay(alignment: .top) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
         }
         .padding(compact ? 14 : 16)
-        .background(p.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(p.border))
+        .cardSurface(RoundedRectangle(cornerRadius: 16, style: .continuous), fill: Theme.nexAgentSurface)
         .onChange(of: controlledSelectedDate, initial: true) { _, next in
             if let next, next.count == 10 {
                 chosenMonth = String(next.prefix(7))

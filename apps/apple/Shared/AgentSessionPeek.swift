@@ -22,7 +22,6 @@ struct AgentSessionPeekView: View {
     var onPinRight: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var fetchedItems: [CliItem]?
     @State private var loadingMessages = false
     @State private var loadError: String?
@@ -47,7 +46,6 @@ struct AgentSessionPeekView: View {
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         VStack(alignment: .leading, spacing: 0) {
             if let session {
                 if showActions {
@@ -68,7 +66,7 @@ struct AgentSessionPeekView: View {
             } else {
                 VStack(spacing: 8) {
                     Text("会话不存在")
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .foregroundStyle(Theme.nexAgentMuted)
                 }
                 .frame(maxWidth: .infinity, minHeight: 96)
@@ -139,7 +137,7 @@ struct AgentSessionPeekView: View {
                     AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 22, failed: failedWorker)
                         .padding(.top, 1)
                     Text(model.displayTitle(for: session))
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(Theme.font(14, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentInk)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -153,7 +151,7 @@ struct AgentSessionPeekView: View {
                         HStack(spacing: 5) {
                             AgentOwnerAvatar(botId: owner.botId, name: owner.name, bots: bots)
                             Text("\(owner.name) 负责")
-                                .font(.system(size: 11.5))
+                                .font(Theme.font(11.5))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .lineLimit(1)
                         }
@@ -171,7 +169,7 @@ struct AgentSessionPeekView: View {
                         .foregroundStyle(Theme.danger)
                         .padding(.top, 2)
                     Text(err)
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.danger)
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
@@ -195,12 +193,12 @@ struct AgentSessionPeekView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(highlight ? Theme.approval : Theme.nexAgentAccent)
                     Text("\(counts.working) 个工作中 · \(counts.waiting) 个等待")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(Theme.font(12, weight: .medium))
                         .foregroundStyle(Theme.nexAgentInk)
                         .monospacedDigit()
                     if isPaused {
                         Text("已暂停")
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(Theme.font(10.5, weight: .medium))
                             .foregroundStyle(Theme.approval)
                     }
                     Spacer(minLength: 0)
@@ -224,7 +222,7 @@ struct AgentSessionPeekView: View {
                     messagesBlock(extracted)
                 } else if allowAsyncLoad && !loadingMessages && loadError == nil {
                     Text("暂无对话记录")
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.nexAgentMuted)
                 }
             } else if allowAsyncLoad {
@@ -232,13 +230,13 @@ struct AgentSessionPeekView: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text("正在读取最近消息…")
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.nexAgentMuted)
                     }
                     .padding(.vertical, 4)
                 } else if let loadError {
                     Text(loadError)
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.danger)
                         .lineLimit(1)
                 }
@@ -263,7 +261,7 @@ struct AgentSessionPeekView: View {
                 HStack(spacing: 5) {
                     AgentResultDot()
                     Text("新结果")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Theme.font(11, weight: .medium))
                         .foregroundStyle(Theme.attentionDone)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 2)
@@ -287,13 +285,13 @@ struct AgentSessionPeekView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.nexAgentMuted)
                 Text(dispatch.title.isEmpty ? "派活中" : dispatch.title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(2)
                 Spacer(minLength: 4)
                 if dispatch.reworkCount > 0 {
                     Text("返工 \(dispatch.reworkCount)/2")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(Theme.font(10.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(Theme.nexAgentInk)
                         .padding(.horizontal, 6).padding(.vertical, 2)
@@ -304,7 +302,7 @@ struct AgentSessionPeekView: View {
                let question = dispatch.question?.trimmingCharacters(in: .whitespacesAndNewlines),
                !question.isEmpty {
                 Text(question)
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -326,19 +324,19 @@ struct AgentSessionPeekView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.approval)
                 Text(records.count > 1 ? "待处理请求（\(records.count)）" : "待处理请求")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(Theme.font(11.5, weight: .semibold))
                     .foregroundStyle(Theme.approval)
             }
             ForEach(Array(records.prefix(3))) { record in
                 Text(CliNotify.requestBody(record.view))
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if records.count > 3 {
                 Text("另有 \(records.count - 3) 项待处理")
-                    .font(.system(size: 11))
+                    .font(Theme.font(11))
                     .foregroundStyle(Theme.nexAgentMuted)
             }
         }
@@ -355,7 +353,7 @@ struct AgentSessionPeekView: View {
                 .foregroundStyle(Theme.approval)
                 .padding(.top, 2)
             Text(text)
-                .font(.system(size: 12))
+                .font(Theme.font(12))
                 .foregroundStyle(Theme.nexAgentInk)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -371,12 +369,12 @@ struct AgentSessionPeekView: View {
             if let lastUser = messages.lastUser, !lastUser.isEmpty {
                 HStack(spacing: 6) {
                     Text("你")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(Theme.font(10.5, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .padding(.horizontal, 5).padding(.vertical, 1.5)
                         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                     Text(lastUser)
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.nexAgentInk)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -386,7 +384,7 @@ struct AgentSessionPeekView: View {
 
             if let lastReply = messages.lastReply, !lastReply.isEmpty {
                 Text(lastReply)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(12)
                     .multilineTextAlignment(.leading)
@@ -408,7 +406,7 @@ struct AgentSessionPeekView: View {
                     onClose?()
                 } label: {
                     Label("在右侧打开", systemImage: "pin")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(Theme.font(12, weight: .medium))
                         .foregroundStyle(Theme.nexAgentInk)
                         .padding(.horizontal, 11).padding(.vertical, 6)
                         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -427,10 +425,10 @@ struct AgentSessionPeekView: View {
                     onClose?()
                 } label: {
                     Text("打开")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .font(Theme.font(12.5, weight: .semibold))
+                        .foregroundStyle(Theme.onInk)
                         .padding(.horizontal, 14).padding(.vertical, 6)
-                        .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -477,7 +475,7 @@ struct AgentSessionPeekSheet: View {
         VStack(spacing: 0) {
             HStack {
                 Text("速览")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(Theme.font(14, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                 Spacer()
                 Button { dismiss() } label: {

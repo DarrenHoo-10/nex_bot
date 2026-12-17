@@ -241,11 +241,11 @@ struct SecretFillCardView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.brand)
             Text(card.scene)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(Theme.font(12.5, weight: .semibold))
                 .foregroundStyle(Theme.foreground)
                 .lineLimit(1)
             Text("· \(label)")
-                .font(.system(size: 12))
+                .font(Theme.font(12))
                 .foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 12)
@@ -261,11 +261,11 @@ struct SecretFillCardView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                 Text(card.scene)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                 if card.update {
                     Text("更新")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(Theme.font(10.5, weight: .medium))
                         .foregroundStyle(Theme.brandInk)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -282,7 +282,7 @@ struct SecretFillCardView: View {
 
             if let errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.danger)
             }
 
@@ -318,10 +318,10 @@ struct SecretFillCardView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 3) {
                 Text(field.label)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Theme.font(12, weight: .medium))
                     .foregroundStyle(Theme.foreground)
                 if field.required == true && !card.update {
-                    Text("*").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.danger)
+                    Text("*").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.danger)
                 }
             }
 
@@ -366,7 +366,7 @@ struct SecretFillCardView: View {
             case .text, .email, .url:
                 TextField(placeholder, text: binding)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -380,7 +380,7 @@ struct SecretFillCardView: View {
 
             if let fieldError = fieldErrors[field.key] {
                 Text(fieldError)
-                    .font(.system(size: 11))
+                    .font(Theme.font(11))
                     .foregroundStyle(Theme.danger)
             }
         }
@@ -590,11 +590,11 @@ struct SecretRevealCardView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.brand)
             Text(card.scene)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(Theme.font(12.5, weight: .semibold))
                 .foregroundStyle(Theme.foreground)
                 .lineLimit(1)
             Text("· \(label)")
-                .font(.system(size: 12))
+                .font(Theme.font(12))
                 .foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 12)
@@ -610,7 +610,7 @@ struct SecretRevealCardView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                 Text(card.scene)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                 Spacer(minLength: 4)
             }
@@ -618,13 +618,13 @@ struct SecretRevealCardView: View {
             let labels = card.form.fields.map(\.label).joined(separator: " · ")
             if !labels.isEmpty {
                 Text(labels)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.muted)
             }
 
             if let errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.danger)
             }
 
@@ -650,7 +650,7 @@ struct SecretRevealCardView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Theme.brand)
                 Text(card.scene)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -661,7 +661,7 @@ struct SecretRevealCardView: View {
                     .padding(.vertical, 3)
                     .background(Theme.approvalSoft, in: Capsule())
                 Button("隐藏") { burn() }
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Theme.font(12, weight: .medium))
                     .foregroundStyle(Theme.muted)
                     .buttonStyle(.plain)
             }
@@ -671,7 +671,7 @@ struct SecretRevealCardView: View {
                     let val = state.values[field.key] ?? ""
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(field.label)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                             .frame(minWidth: 64, alignment: .leading)
                         Text(val.isEmpty ? "（空）" : val)
@@ -685,7 +685,7 @@ struct SecretRevealCardView: View {
                                     Image(systemName: copiedKey == field.key ? "checkmark" : "doc.on.doc")
                                         .font(.system(size: 10.5))
                                     Text(copiedKey == field.key ? "已复制" : "复制")
-                                        .font(.system(size: 11.5, weight: .medium))
+                                        .font(Theme.font(11.5, weight: .medium))
                                 }
                                 .foregroundStyle(copiedKey == field.key ? Theme.success : Theme.brandInk)
                                 .padding(.horizontal, 8)
@@ -840,7 +840,7 @@ struct SecretsManagementView: View {
         VStack(alignment: .leading, spacing: 16) {
             #if os(macOS)
             VStack(alignment: .leading, spacing: 8) {
-                Text("密钥").font(.system(size: 20, weight: .bold))
+                Text("密钥").font(Theme.font(20, weight: .semibold))
                 Rectangle().fill(Theme.border).frame(height: 1).padding(.top, 8)
             }
             #endif
@@ -852,7 +852,7 @@ struct SecretsManagementView: View {
                         .foregroundStyle(Theme.muted)
                     TextField("搜索场景或字段", text: $query)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -872,13 +872,13 @@ struct SecretsManagementView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
 
                 Text("\(items.count) 条")
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.muted)
             }
 
             if let errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.danger)
             }
 
@@ -886,7 +886,7 @@ struct SecretsManagementView: View {
                 ProgressView().controlSize(.small)
             } else if items.isEmpty {
                 Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无密钥" : "无匹配结果")
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     .foregroundStyle(Theme.muted)
                     .padding(.vertical, 8)
             } else {
@@ -904,7 +904,7 @@ struct SecretsManagementView: View {
                             Image(systemName: showDeleted ? "chevron.down" : "chevron.right")
                                 .font(.system(size: 10, weight: .semibold))
                             Text("最近删除（\(deleted.count)）")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(Theme.font(12.5, weight: .medium))
                         }
                         .foregroundStyle(Theme.muted)
                     }
@@ -916,15 +916,15 @@ struct SecretsManagementView: View {
                                 HStack(spacing: 10) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.scene)
-                                            .font(.system(size: 13, weight: .medium))
+                                            .font(Theme.font(13, weight: .medium))
                                             .foregroundStyle(Theme.foreground)
                                         Text(item.form.fields.map(\.label).joined(separator: " · "))
-                                            .font(.system(size: 11.5))
+                                            .font(Theme.font(11.5))
                                             .foregroundStyle(Theme.muted)
                                     }
                                     Spacer(minLength: 8)
                                     Button("恢复") { restore(item) }
-                                        .font(.system(size: 12, weight: .medium))
+                                        .font(Theme.font(12, weight: .medium))
                                         .foregroundStyle(Theme.brandInk)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 5)
@@ -991,14 +991,14 @@ struct SecretsManagementView: View {
                             .padding(.top, 4)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.scene)
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(Theme.font(13.5, weight: .semibold))
                                 .foregroundStyle(Theme.foreground)
                             HStack(spacing: 6) {
                                 Text(item.form.fields.map(\.label).joined(separator: " · "))
                                 Text("·")
                                 Text(SecretFormatting.relative(item.lastUsedAt))
                             }
-                            .font(.system(size: 11.5))
+                            .font(Theme.font(11.5))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(2)
                         }
@@ -1029,7 +1029,7 @@ struct SecretsManagementView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     let events = eventsByID[item.id] ?? []
                     if events.isEmpty {
-                        Text("暂无使用记录").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                        Text("暂无使用记录").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
                     } else {
                         ForEach(events) { ev in
                             HStack(spacing: 8) {
@@ -1037,10 +1037,10 @@ struct SecretsManagementView: View {
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(Theme.muted)
                                 Text(SecretFormatting.actionLabel(ev.action))
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(Theme.font(11.5, weight: .medium))
                                     .foregroundStyle(Theme.foreground)
                                 Text(SecretFormatting.actorLabel(ev.actor))
-                                    .font(.system(size: 11.5))
+                                    .font(Theme.font(11.5))
                                     .foregroundStyle(Theme.muted)
                                 if let sink = ev.sink, !sink.isEmpty {
                                     Text(sink)
@@ -1065,7 +1065,7 @@ struct SecretsManagementView: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: symbol).font(.system(size: 11))
-                Text(title).font(.system(size: 11.5, weight: .medium))
+                Text(title).font(Theme.font(11.5, weight: .medium))
             }
             .foregroundStyle(danger ? Theme.danger : Theme.foreground)
             .padding(.horizontal, 9)
@@ -1173,21 +1173,21 @@ private struct SecretEditSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("场景").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                        Text("场景").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                         TextField("场景名称", text: $scene)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 13.5))
+                            .font(Theme.font(13.5))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                             .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
 
                     HStack {
-                        Text("字段").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                        Text("字段").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                         Spacer()
                         Button { addField() } label: {
                             Label("添加字段", systemImage: "plus")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(Theme.font(12, weight: .medium))
                         }
                         .disabled(saving || fields.count >= SecretForm.maxFields)
                     }
@@ -1200,7 +1200,7 @@ private struct SecretEditSheet: View {
                                     set: { fields[index].label = $0 }
                                 ))
                                 .textFieldStyle(.plain)
-                                .font(.system(size: 13))
+                                .font(Theme.font(13))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 6)
                                 .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -1302,7 +1302,7 @@ private struct SecretEditSheet: View {
 
                     if let errorMessage, !errorMessage.isEmpty {
                         Text(errorMessage)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.danger)
                     }
                 }

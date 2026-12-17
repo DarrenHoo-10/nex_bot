@@ -12,7 +12,7 @@ struct InspectorSettingsTab: View {
     var body: some View {
         let usage = workspace.state?.usage(botID: botID)
         VStack(alignment: .leading, spacing: 20) {
-            Text("助手设置").font(.system(size: 12, weight: .bold))
+            Text("助手设置").font(Theme.font(12, weight: .semibold))
 
             group("名称") {
                 NameField(workspace: workspace, botID: botID)
@@ -35,19 +35,19 @@ struct InspectorSettingsTab: View {
                 .fieldCard(padding: 14)
             }
 
-            if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
 
             Hairline()
             HStack {
                 if !workspace.conversation(for: botID).messages.isEmpty {
                     Button(action: export) {
-                        Text(exported ? "已复制记录" : "导出记录").font(.system(size: 11)).foregroundStyle(Theme.muted).contentShape(Rectangle())
+                        Text(exported ? "已复制记录" : "导出记录").font(Theme.font(11)).foregroundStyle(Theme.muted).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
                 Spacer()
                 Button { confirmArchive = true } label: {
-                    Text("归档 Agent").font(.system(size: 11)).foregroundStyle(Theme.danger).contentShape(Rectangle())
+                    Text("归档 Agent").font(Theme.font(11)).foregroundStyle(Theme.danger).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -60,15 +60,15 @@ struct InspectorSettingsTab: View {
 
     private func group<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 12, weight: .semibold))
+            Text(title).font(Theme.font(12, weight: .semibold))
             content()
         }
     }
 
     private func stat(_ label: String, _ value: String) -> some View {
         VStack(spacing: 6) {
-            Text(label).font(.system(size: 10)).foregroundStyle(Theme.muted)
-            Text(value).font(.system(size: 13, weight: .semibold))
+            Text(label).font(Theme.font(10)).foregroundStyle(Theme.muted)
+            Text(value).font(Theme.font(13, weight: .semibold))
         }
         .frame(maxWidth: .infinity)
     }
@@ -113,7 +113,7 @@ private struct NameField: View {
     private var display: some View {
         Button { draft = currentName; error = nil; editing = true } label: {
             Text(currentName)
-                .font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.foreground)
+                .font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.foreground)
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -125,7 +125,7 @@ private struct NameField: View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("输入助手名称", text: $draft)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(Theme.font(12.5))
                 .focused($focused).disabled(pending)
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .background(Theme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -133,7 +133,7 @@ private struct NameField: View {
                 .accessibilityLabel("助手名称")
                 .onSubmit { save() }
                 .onKeyPress(.escape) { if !pending { editing = false }; return .handled }
-            if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
             HStack(spacing: 8) {
                 MBButton(title: pending ? "保存中…" : "保存", kind: .primary, busy: pending, enabled: !trimmed.isEmpty, action: save)
                 MBButton(title: "取消", enabled: !pending) { editing = false }
@@ -187,7 +187,7 @@ private struct IdentityField: View {
     private var display: some View {
         Button { draft = text; error = nil; editing = true } label: {
             Text(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "bot身份信息" : text)
-                .font(.system(size: 12)).foregroundStyle(Theme.muted).lineSpacing(3)
+                .font(Theme.font(12)).foregroundStyle(Theme.muted).lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -198,14 +198,14 @@ private struct IdentityField: View {
     private var editor: some View {
         VStack(alignment: .leading, spacing: 10) {
             TextEditor(text: $draft)
-                .font(.system(size: 12)).lineSpacing(3).scrollContentBackground(.hidden)
+                .font(Theme.font(12)).lineSpacing(3).scrollContentBackground(.hidden)
                 .focused($focused).disabled(pending)
                 .frame(minHeight: 110, maxHeight: 220)
                 .padding(.horizontal, 8).padding(.vertical, 6)
                 .background(Theme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(alignment: .topLeading) {
                     if draft.isEmpty {
-                        Text("填写身份、职责与沟通方式").font(.system(size: 12)).foregroundStyle(Theme.muted.opacity(0.7))
+                        Text("填写身份、职责与沟通方式").font(Theme.font(12)).foregroundStyle(Theme.muted.opacity(0.7))
                             .padding(.horizontal, 13).padding(.vertical, 7).allowsHitTesting(false)
                     }
                 }
@@ -216,7 +216,7 @@ private struct IdentityField: View {
                     guard press.modifiers.contains(.command) else { return .ignored }
                     save(); return .handled
                 }
-            if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
             HStack(spacing: 8) {
                 MBButton(title: pending ? "保存中…" : "保存", kind: .primary, busy: pending, action: save)
                 MBButton(title: "取消", enabled: !pending) { editing = false }
@@ -249,7 +249,7 @@ private struct MainBotField: View {
         VStack(alignment: .leading, spacing: 8) {
             if isMain {
                 Text("当前为主 Bot")
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.muted)
             } else {
                 MBButton(title: "设为主 Bot", busy: pending, enabled: !pending) {
@@ -258,7 +258,7 @@ private struct MainBotField: View {
             }
             if let error {
                 Text(error)
-                    .font(.system(size: 11))
+                    .font(Theme.font(11))
                     .foregroundStyle(Theme.danger)
                     .textSelection(.enabled)
             }

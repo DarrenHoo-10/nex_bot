@@ -96,7 +96,7 @@ struct DialogButton: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 12, weight: kind == .secondary ? .regular : .semibold))
+            Text(title).font(Theme.font(12, weight: kind == .secondary ? .regular : .semibold))
                 .foregroundStyle(kind == .secondary ? Theme.foreground : kind == .primary ? Theme.primaryForeground : .white)
                 .padding(.horizontal, 16).frame(height: 32)
                 .background(background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -126,9 +126,9 @@ struct DialogHeader: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 6) {
                 if let eyebrow {
-                    Text(eyebrow).font(.system(size: 10, weight: .regular)).tracking(1.5).foregroundStyle(Theme.muted)
+                    Text(eyebrow).font(Theme.font(10, weight: .regular)).tracking(1.5).foregroundStyle(Theme.muted)
                 }
-                Text(title).font(.system(size: 17, weight: .bold))
+                Text(title).font(Theme.font(17, weight: .semibold))
             }
             Spacer()
             Button(action: close) {
@@ -141,7 +141,7 @@ struct DialogHeader: View {
 
 struct FieldLabel: View {
     let text: String
-    var body: some View { Text(text).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.foreground) }
+    var body: some View { Text(text).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground) }
 }
 
 /// Bordered single-line field.
@@ -151,7 +151,7 @@ struct DialogTextField: View {
 
     var body: some View {
         TextField(placeholder, text: $text)
-            .textFieldStyle(.plain).font(.system(size: 13))
+            .textFieldStyle(.plain).font(Theme.font(13))
             .padding(.horizontal, 12).frame(height: 36)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
@@ -166,13 +166,13 @@ struct DialogTextEditor: View {
 
     var body: some View {
         TextEditor(text: $text)
-            .font(.system(size: 13)).scrollContentBackground(.hidden)
+            .font(Theme.font(13)).scrollContentBackground(.hidden)
             .padding(.horizontal, 8).padding(.vertical, 6)
             .frame(height: height)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
-                    Text(placeholder).font(.system(size: 13)).foregroundStyle(Theme.muted).padding(.horizontal, 13).padding(.vertical, 14).allowsHitTesting(false)
+                    Text(placeholder).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.horizontal, 13).padding(.vertical, 14).allowsHitTesting(false)
                 }
             }
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
@@ -205,7 +205,7 @@ struct LinkButton: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 11)).foregroundStyle(Theme.muted).contentShape(Rectangle())
+            Text(title).font(Theme.font(11)).foregroundStyle(Theme.muted).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

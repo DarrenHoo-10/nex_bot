@@ -28,9 +28,9 @@ struct AvatarPickerSheet: View {
             .frame(height: 382).disabled(saving)
             Hairline()
             HStack {
-                Text("应用后同步到此账号的其他设备").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                Text("应用后同步到此账号的其他设备").font(Theme.font(11)).foregroundStyle(Theme.muted)
                 Spacer()
-                if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled).lineLimit(2) }
+                if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled).lineLimit(2) }
                 DialogButton(title: "取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
                 DialogButton(title: saving ? "保存中…" : "应用形象", kind: .primary, disabled: busy, action: save).keyboardShortcut(.defaultAction)
             }

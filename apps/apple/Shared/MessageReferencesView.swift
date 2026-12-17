@@ -19,7 +19,7 @@ struct MessageReferencesView: View {
                     Image(systemName: "books.vertical")
                         .font(.system(size: 12))
                     Text("参考了 \(references.total) 条资料")
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .monospacedDigit()
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10.5, weight: .medium))
@@ -37,10 +37,10 @@ struct MessageReferencesView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Text("全部资料")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(Theme.font(13, weight: .semibold))
                             .foregroundStyle(Theme.foreground)
                         Text(references.total.formatted())
-                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .font(Theme.font(11.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(Theme.muted)
                             .padding(.horizontal, 6)
                             .frame(height: 20)
@@ -59,7 +59,7 @@ struct MessageReferencesView: View {
 
                     if references.total > references.items.count {
                         Text("另有 \(references.total - references.items.count) 条，见「更多内容」")
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                             .padding(.horizontal, 2)
                     }
@@ -106,13 +106,13 @@ private struct ReferenceContextCard: View {
                     .foregroundStyle(Theme.muted)
                     .accessibilityHidden(true)
                 Text(item.title)
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(Theme.font(13.5, weight: .medium))
                     .foregroundStyle(Theme.foreground)
                     .lineLimit(1)
                 Spacer(minLength: 6)
                 if item.chars > 0 {
                     Text("\(item.chars.formatted()) 字")
-                        .font(.system(size: 12).monospacedDigit())
+                        .font(Theme.font(12).monospacedDigit())
                         .foregroundStyle(Theme.muted)
                 }
             }
@@ -123,7 +123,7 @@ private struct ReferenceContextCard: View {
             Divider().overlay(Theme.border)
 
             Text(item.excerpt)
-                .font(.system(size: 13))
+                .font(Theme.font(13))
                 .foregroundStyle(Theme.foreground.opacity(0.78))
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -135,7 +135,7 @@ private struct ReferenceContextCard: View {
                 sourceChip
                 if let at = item.at {
                     Text(Self.formatMonthDay(at))
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.muted)
                 }
             }
@@ -152,13 +152,13 @@ private struct ReferenceContextCard: View {
         let badge = Self.badge(for: item)
         let chipBody = HStack(spacing: 6) {
             Text(badge.label)
-                .font(.system(size: 9, weight: .bold))
+                .font(Theme.font(9, weight: .semibold))
                 .foregroundStyle(badge.ink)
                 .padding(.horizontal, 3)
                 .frame(minWidth: 15, minHeight: 15)
                 .background(badge.fill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             Text(item.source)
-                .font(.system(size: 12, weight: .medium))
+                .font(Theme.font(12, weight: .medium))
                 .foregroundStyle(Theme.foreground.opacity(0.80))
                 .lineLimit(1)
             if canOpen {

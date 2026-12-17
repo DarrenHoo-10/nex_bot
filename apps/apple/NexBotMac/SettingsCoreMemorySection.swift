@@ -20,17 +20,17 @@ struct CoreMemorySection: View {
         if !bots.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text("核心记忆").font(.system(size: 13, weight: .semibold))
+                    Text("核心记忆").font(Theme.font(13, weight: .semibold))
                     Spacer()
                     if let view {
-                        Text(view.usageText).font(.system(size: 10)).foregroundStyle(Theme.muted).monospacedDigit()
+                        Text(view.usageText).font(Theme.font(10)).foregroundStyle(Theme.muted).monospacedDigit()
                             .padding(.horizontal, 8).padding(.vertical, 4).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 5))
                             .accessibilityIdentifier("core-memory-usage")
                     }
                 }
                 MBSelect(label: "助手", selection: Binding(get: { selected }, set: { botID = $0 }), options: bots.map { ($0.id, $0.name) })
                     .padding(.top, 16)
-                if !error.isEmpty { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled).padding(.top, 12) }
+                if !error.isEmpty { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled).padding(.top, 12) }
                 if let view {
                     CoreScopeForm(workspace: workspace, botID: selected, scope: .bot, title: selectedName, entry: view.bot, onSaved: { self.view = $0 })
                         .padding(.top, 22)
@@ -74,19 +74,19 @@ private struct CoreScopeForm: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(title).font(.system(size: 12, weight: .semibold))
+            Text(title).font(Theme.font(12, weight: .semibold))
             VStack(alignment: .leading, spacing: 20) {
                 lines("关于用户", text: $about)
                 lines("主题索引", text: $topics)
             }
             .disabled(pending)
             .padding(.top, 16)
-            if !error.isEmpty { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled).padding(.top, 12) }
+            if !error.isEmpty { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled).padding(.top, 12) }
             HStack(spacing: 14) {
                 MBButton(title: pending ? "保存中…" : "保存", kind: .brand, busy: pending, action: save)
                 if saved {
                     HStack(spacing: 5) {
-                        Image(systemName: "checkmark").font(.system(size: 11)); Text("已保存").font(.system(size: 12))
+                        Image(systemName: "checkmark").font(.system(size: 11)); Text("已保存").font(Theme.font(12))
                     }
                     .foregroundStyle(Theme.muted)
                 }
@@ -101,9 +101,9 @@ private struct CoreScopeForm: View {
 
     private func lines(_ label: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(.system(size: 12, weight: .medium))
+            Text(label).font(Theme.font(12, weight: .medium))
             TextEditor(text: Binding(get: { text.wrappedValue }, set: { text.wrappedValue = $0; saved = false }))
-                .font(.system(size: 12)).scrollContentBackground(.hidden).autocorrectionDisabled()
+                .font(Theme.font(12)).scrollContentBackground(.hidden).autocorrectionDisabled()
                 .padding(.horizontal, 7).padding(.vertical, 6).frame(height: 104)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))

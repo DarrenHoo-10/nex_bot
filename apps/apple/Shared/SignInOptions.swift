@@ -52,7 +52,7 @@ struct SMSCodeButton: View {
     }
 
     #if os(macOS)
-    private static let codeFont = Font.system(size: 13, weight: .medium)
+    private static let codeFont = Theme.font(13, weight: .medium)
     #else
     private static let codeFont = Font.footnote.weight(.semibold)
     #endif
@@ -118,8 +118,8 @@ struct ExternalSignIn: View {
     }
 
     #if os(macOS)
-    private static let smallFont = Font.system(size: 12)
-    private static let labelFont = Font.system(size: 14, weight: .semibold)
+    private static let smallFont = Theme.font(12)
+    private static let labelFont = Theme.font(14, weight: .semibold)
 
     /// Apple's black button (white in dark mode) with the Apple logo, for the browser flow: the system
     /// `ASAuthorizationAppleIDButton` belongs to the native flow, which needs an entitlement this app does not carry.

@@ -101,11 +101,11 @@ struct AgentQueueTray: View {
             if pausedNotice {
                 HStack(spacing: 8) {
                     Text(pauseLabel)
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.approval)
                     Spacer(minLength: 4)
                     Button("继续队列", action: onResume)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(Theme.font(12, weight: .medium))
                         .buttonStyle(.plain)
                         .foregroundStyle(Theme.nexAgentAccent)
                         .disabled(sending || revisionActive || !online)
@@ -118,12 +118,12 @@ struct AgentQueueTray: View {
             if !queueError.isEmpty {
                 HStack(spacing: 8) {
                     Text(queueError)
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.danger)
                         .lineLimit(2)
                     Spacer(minLength: 4)
                     Button("关闭") { queueError = "" }
-                        .font(.system(size: 12, weight: .medium))
+                        .font(Theme.font(12, weight: .medium))
                         .buttonStyle(.plain)
                         .foregroundStyle(Theme.nexAgentAccent)
                 }
@@ -200,7 +200,7 @@ struct AgentQueueTray: View {
                         Text(editedText).textSelection(.enabled)
                     }
                 }
-                .font(.system(size: 13.5))
+                .font(Theme.font(13.5))
                 .foregroundStyle(Theme.nexAgentInk)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -238,7 +238,7 @@ struct AgentQueueTray: View {
                     .foregroundStyle(Theme.nexAgentMuted)
 
                 Text(AgentQueuedMessage.previewText(message.text))
-                    .font(.system(size: 13.5))
+                    .font(Theme.font(13.5))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -246,7 +246,7 @@ struct AgentQueueTray: View {
 
                 if let badge = statusBadge(status: status, entry: current ?? entry) {
                     Text(badge.text)
-                        .font(.system(size: 11))
+                        .font(Theme.font(11))
                         .foregroundStyle(badge.warning ? Theme.approval : Theme.nexAgentMuted)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -266,7 +266,7 @@ struct AgentQueueTray: View {
                                     Image(systemName: "arrow.turn.down.right")
                                         .font(.system(size: 11.5, weight: .medium))
                                     Text(steerLabel)
-                                        .font(.system(size: 12.5, weight: .medium))
+                                        .font(Theme.font(12.5, weight: .medium))
                                 }
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .padding(.horizontal, 8)

@@ -78,14 +78,14 @@ struct InspectorView: View {
             }
             .buttonStyle(.plain).help("更换头像").accessibilityLabel("更换 \(bot?.name ?? "") 的头像")
             Button { AgentUI.shared.editIdentity(botID) } label: {
-                Text(bot?.name ?? "").font(.system(size: 17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+                Text(bot?.name ?? "").font(Theme.font(17, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())
             }
             .buttonStyle(.plain).help("修改名称").accessibilityLabel("修改 \(bot?.name ?? "") 的名称")
             HStack(spacing: 6) {
                 Circle().fill(heroDot).frame(width: 7, height: 7)
                     .overlay(Circle().stroke(heroDot.opacity(0.2), lineWidth: 3))
-                Text(heroState).font(.system(size: 12)).foregroundStyle(Theme.muted).lineLimit(1)
+                Text(heroState).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
             }
             .accessibilityElement(children: .combine)
         }
@@ -102,7 +102,7 @@ struct InspectorSectionTitle: View {
 
     var body: some View {
         HStack {
-            Text(title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.muted)
+            Text(title).font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted)
             Spacer()
             if let addLabel, let add {
                 Button(action: add) {
@@ -158,7 +158,7 @@ struct InspectorWorkTab: View {
         return VStack(alignment: .leading, spacing: 6) {
             InspectorSectionTitle(title: "定时任务")
             if list.isEmpty {
-                Text("暂无定时任务").font(.system(size: 12)).foregroundStyle(Theme.muted).padding(14)
+                Text("暂无定时任务").font(Theme.font(12)).foregroundStyle(Theme.muted).padding(14)
             } else {
                 VStack(spacing: 0) {
                     ForEach(list) { routine in

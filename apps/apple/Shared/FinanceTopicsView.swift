@@ -29,36 +29,36 @@ struct InlineTopicBubble: View {
             Button(action: onOpen) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(topic.title)
-                        .font(.system(size: fontSize, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                        .font(Theme.font(fontSize, weight: .semibold))
+                        .foregroundStyle(Theme.onUserBubble)
                         .multilineTextAlignment(.leading)
                     if !previewText.isEmpty {
                         Text(previewText)
-                            .font(.system(size: max(12, fontSize - 1)))
-                            .foregroundStyle(Color.white.opacity(0.88))
+                            .font(Theme.font(max(12, fontSize - 1)))
+                            .foregroundStyle(Theme.onUserBubble.opacity(0.84))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
                     HStack(spacing: 6) {
                         Text("\(topic.sourceLabel) · \(topic.replyCount) 条消息")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.white.opacity(0.88))
+                            .font(Theme.font(12))
+                            .foregroundStyle(Theme.onUserBubble.opacity(0.84))
                             .lineLimit(1)
                         if topic.unread > 0 {
                             Text("\(topic.unread) 未读")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(Theme.font(11, weight: .semibold))
                                 .monospacedDigit()
-                                .foregroundStyle(Color.white)
+                                .foregroundStyle(Theme.onUserBubble)
                                 .padding(.horizontal, 7).padding(.vertical, 1.5)
-                                .background(Color.white.opacity(0.22), in: Capsule())
+                                .background(Theme.onUserBubble.opacity(0.18), in: Capsule())
                         }
                         if topic.activeTask != nil {
-                            ProgressView().controlSize(.mini).tint(.white)
+                            ProgressView().controlSize(.mini).tint(Theme.onUserBubble)
                         }
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.85))
+                            .foregroundStyle(Theme.onUserBubble.opacity(0.78))
                     }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
@@ -67,10 +67,10 @@ struct InlineTopicBubble: View {
                 #else
                 .frame(maxWidth: .infinity, alignment: .leading)
                 #endif
-                .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
+                .background(Theme.userBubble, in: Bubble.user)
                 .overlay {
                     if highlighted {
-                        Bubble.user.strokeBorder(Color.white.opacity(0.65), lineWidth: 1.5)
+                        Bubble.user.strokeBorder(Theme.onUserBubble.opacity(0.55), lineWidth: 1.5)
                             .allowsHitTesting(false)
                     }
                 }
@@ -225,7 +225,7 @@ struct FinanceTopicsView: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
                                         .foregroundStyle(Theme.brand)
-                                    Text("回到底部").font(.system(size: 12.5, weight: .medium))
+                                    Text("回到底部").font(Theme.font(12.5, weight: .medium))
                                         .foregroundStyle(Theme.foreground)
                                 }
                                 .padding(.horizontal, 12).frame(height: 34)
@@ -341,7 +341,7 @@ struct FinanceTopicsView: View {
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
-                    Text("返回聊天").font(.system(size: 13, weight: .medium))
+                    Text("返回聊天").font(Theme.font(13, weight: .medium))
                 }
                 .foregroundStyle(Theme.brand)
                 .padding(.horizontal, 10).frame(height: 28)
@@ -353,11 +353,11 @@ struct FinanceTopicsView: View {
 
             if let current {
                 Text(current.title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                     .lineLimit(1)
                 Text(current.contextSubtitle)
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)
             }
@@ -377,7 +377,7 @@ struct FinanceTopicsView: View {
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
-                            Text("返回").font(.system(size: 13, weight: .medium))
+                            Text("返回").font(Theme.font(13, weight: .medium))
                         }
                         .foregroundStyle(Theme.brand)
                         .padding(.horizontal, 8).frame(height: 30)
@@ -387,25 +387,25 @@ struct FinanceTopicsView: View {
                     .disabled(sending || pending != nil)
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(current.title).font(.system(size: 14.5, weight: .semibold)).lineLimit(1)
+                    Text(current.title).font(Theme.font(14.5, weight: .semibold)).lineLimit(1)
                     Text(current.contextSubtitle).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
                 }
             } else {
-                Text(bot?.name ?? "话题").font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                Text(bot?.name ?? "话题").font(Theme.font(15, weight: .semibold)).lineLimit(1)
                 if let bot {
                     AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                 }
             }
             Spacer(minLength: 8)
             Button("模型") { modelOpen = true }
-                .font(.system(size: 12.5, weight: .medium))
+                .font(Theme.font(12.5, weight: .medium))
                 .foregroundStyle(Theme.foreground)
                 .padding(.horizontal, 10).frame(height: 28)
                 .background(Theme.secondary, in: Capsule())
                 .buttonStyle(.plain)
             if let onClose {
                 Button("关闭", action: onClose)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.muted)
                     .buttonStyle(.plain)
             } else if selected != nil {
@@ -413,7 +413,7 @@ struct FinanceTopicsView: View {
                     resetToTopicList()
                 } label: {
                     Label("新话题", systemImage: "plus")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(Theme.font(12.5, weight: .medium))
                         .foregroundStyle(Theme.brand)
                 }
                 .buttonStyle(.plain)
@@ -493,7 +493,7 @@ struct FinanceTopicsView: View {
                 HStack(spacing: 8) {
                     Rectangle().fill(Theme.brand.opacity(0.24)).frame(height: 1)
                     Text("以下为未读消息")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Theme.font(11, weight: .medium))
                         .foregroundStyle(Theme.brand)
                         .padding(.horizontal, 8).padding(.vertical, 2)
                         .background(Theme.brandSoft, in: Capsule())
@@ -531,10 +531,10 @@ struct FinanceTopicsView: View {
             if message.isFromUser {
                 if !body.isEmpty {
                     MarkdownText(source: body, hug: true)
-                        .environment(\.chatInk, .white)
+                        .environment(\.chatInk, Theme.onUserBubble)
                         .environment(\.chatOnAccent, true)
                         .padding(.horizontal, 15).padding(.vertical, 9)
-                        .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
+                        .background(Theme.userBubble, in: Bubble.user)
                 }
                 if message.row.string("input_status") == "pending" && pending == nil {
                     Button("编辑待运行消息") {
@@ -555,11 +555,11 @@ struct FinanceTopicsView: View {
                         if !body.isEmpty {
                             MarkdownText(source: body, hug: true)
                                 .padding(.horizontal, 15).padding(.vertical, 10)
-                                .cardSurface(Bubble.assistant(tail: true))
+                                .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
                         }
                         if let at = message.createdAt {
                             Text(TimeFormat.formatShortTime(at))
-                                .font(.system(size: 10.5).monospacedDigit())
+                                .font(Theme.font(10.5).monospacedDigit())
                                 .foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 4)
                         }
@@ -574,7 +574,7 @@ struct FinanceTopicsView: View {
                 Button { Task { await downloadAttachment(link) } } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "doc.text").foregroundStyle(Theme.brand)
-                        Text(link.name).font(.system(size: 13)).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle)
+                        Text(link.name).font(Theme.font(13)).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle)
                         Image(systemName: "arrow.down.to.line").font(.caption).foregroundStyle(Theme.muted)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -625,7 +625,7 @@ struct FinanceTopicsView: View {
                     .focused($composerFocused)
                     .lineLimit(1...5)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 14))
+                    .font(Theme.font(14))
                     .disabled(sending || pending != nil)
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     .dictationHoldField(
@@ -673,8 +673,8 @@ struct FinanceTopicsView: View {
                 }
             }
             .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
-            .glass(RoundedRectangle(cornerRadius: 24, style: .continuous), strong: true)
-            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 24)
+            .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
+            .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
             .onChange(of: [botID, selected ?? "", editingMessageID ?? ""]) { dictation.cancel() }
         }
         .frame(maxWidth: Theme.readingWidth)

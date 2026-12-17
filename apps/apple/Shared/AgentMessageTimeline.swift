@@ -244,7 +244,7 @@ struct AgentMessageTimeline: View {
             onJump(turn.id)
         } label: {
             Text(turn.question)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(Theme.font(12.5, weight: .medium))
                 .foregroundStyle(Theme.nexAgentInk)
                 .lineSpacing(2.5)
                 .lineLimit(2)

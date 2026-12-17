@@ -25,7 +25,7 @@ struct CliChip: View {
 
     var body: some View {
         let fg = customColor ?? tone.color
-        Text(text).font(.system(size: 11, weight: .medium)).foregroundStyle(fg)
+        Text(text).font(Theme.font(11, weight: .medium)).foregroundStyle(fg)
             .padding(.horizontal, 8).padding(.vertical, 2)
             .background(fg.opacity(0.14), in: Capsule())
     }
@@ -42,7 +42,6 @@ struct AgentSessionsView: View {
     /// After 交给助手: show the assistant's conversation.
     let openAssistant: (String) -> Void
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var errorText = ""
     #if os(macOS)
     @Binding var timelineOpen: Bool
@@ -75,7 +74,6 @@ struct AgentSessionsView: View {
     #endif
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         layout
             #if os(macOS)
             .task { model.start() }
@@ -164,16 +162,16 @@ struct AgentSessionsView: View {
                 } else {
                     VStack(spacing: 12) {
                         BrandMark(size: 40, agent: true)
-                        Text("NexAgent").font(.system(size: 18, weight: .bold)).foregroundStyle(Theme.nexAgentInk)
-                        Text("选择一个会话或新建会话").font(.system(size: 13.5)).foregroundStyle(Theme.nexAgentMuted)
+                        Text("NexAgent").font(Theme.font(18, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                        Text("选择一个会话或新建会话").font(Theme.font(13.5)).foregroundStyle(Theme.nexAgentMuted)
                         Button {
                             composing = AgentNewTarget(deviceId: model.devices.first(where: \.online)?.id ?? model.devices.first?.id, cwd: nil)
                         } label: {
                             Label("新建会话", systemImage: "plus")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(Theme.font(13, weight: .semibold))
                                 .padding(.horizontal, 16).padding(.vertical, 8)
                                 .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Theme.onInk)
                         }
                         .buttonStyle(.plain)
                         .disabled(model.devices.isEmpty)
@@ -299,7 +297,6 @@ struct AgentSessionList: View {
     @AppStorage("nexagent.activeFolded") private var activeFolded = false
     @AppStorage("nexagent.timeSort") private var byTime = false
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
 
     @State private var searchOpen = false
@@ -832,18 +829,16 @@ struct AgentSessionList: View {
         let projectSignature = groups.map { "\($0.device.id):\($0.folders.map(\.id).joined(separator: ","))" }
 
         ScrollView {
-            let _ = nexAgentSkinRaw
             LazyVStack(alignment: .leading, spacing: WorkspaceDirectory.gap) {
                 if !archivedMode {
                     Button(action: onCreate) {
-                        Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
+                        Label("新建会话", systemImage: "plus").font(Theme.font(13, weight: .medium))
                             .padding(.horizontal, 12)
                             .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .center)
-                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                            .contentShape(Rectangle())
+                            .raisedSurface(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous), fill: Theme.nexAgentSurface)
+                            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
                     }
-                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk)
+                    .buttonStyle(TonePressStyle(.button)).foregroundStyle(Theme.nexAgentInk)
                     .disabled(model.devices.isEmpty)
                 }
                 if let onTimeline {
@@ -888,23 +883,11 @@ struct AgentSessionList: View {
                 // Directory title, appearance, sorting, projects, notifications and search.
                 HStack(spacing: 4) {
                     Text(archivedMode ? "已归档" : byTime ? "按时间" : "会话目录")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(Theme.font(11.5, weight: .semibold))
                         .lineLimit(1).minimumScaleFactor(0.8)
                         .foregroundStyle(Theme.nexAgentMuted)
                     Spacer(minLength: 0)
                     Menu {
-                        ForEach(NexAgentSkin.allCases) { skin in
-                            Button {
-                                nexAgentSkinRaw = skin.rawValue
-                            } label: {
-                                if skin.rawValue == nexAgentSkinRaw {
-                                    Label(skin.label, systemImage: "checkmark")
-                                } else {
-                                    Text(skin.label)
-                                }
-                            }
-                        }
-                        Divider()
                         Button {
                             companionsEnabled.toggle()
                         } label: {
@@ -915,9 +898,9 @@ struct AgentSessionList: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "paintpalette")
+                        Image(systemName: "sparkles")
                             .font(.system(size: 13))
-                            .foregroundStyle(Theme.nexAgentMuted)
+                            .foregroundStyle(companionsEnabled ? Theme.nexAgentInk : Theme.nexAgentMuted)
                             .frame(width: 26, height: 26)
                             .contentShape(Rectangle())
                     }
@@ -926,8 +909,8 @@ struct AgentSessionList: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     #endif
-                    .help("切换皮肤")
-                    .accessibilityLabel("切换皮肤")
+                    .help("Claude 玩宠")
+                    .accessibilityLabel("Claude 玩宠")
                     toolbarIcon("clock", label: byTime ? "恢复项目目录" : "按时间排序", active: byTime) {
                         byTime.toggle()
                     }
@@ -1023,7 +1006,7 @@ struct AgentSessionList: View {
                 Button { archivedMode.toggle() } label: {
                     HStack(spacing: 6) {
                         Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox").font(.system(size: 12))
-                        Text(archivedMode ? "返回会话目录" : archivedCount > 0 ? "已归档 (\(archivedCount))" : "已归档").font(.system(size: 12))
+                        Text(archivedMode ? "返回会话目录" : archivedCount > 0 ? "已归档 (\(archivedCount))" : "已归档").font(Theme.font(12))
                     }
                     .foregroundStyle(Theme.nexAgentMuted)
                     .padding(.horizontal, 6).padding(.vertical, 6)
@@ -1339,7 +1322,7 @@ struct AgentSessionList: View {
     @ViewBuilder private var searchFieldInput: some View {
         let field = TextField("搜索会话标题或内容", text: $filter)
             .textFieldStyle(.plain)
-            .font(.system(size: 12.5))
+            .font(Theme.font(12.5))
             .focused($searchFocused)
         #if os(macOS)
         field.onExitCommand { searchOpen = false; filter = "" }
@@ -1373,7 +1356,7 @@ struct AgentSessionList: View {
                 Button { activeFolded.toggle() } label: {
                     HStack(spacing: 5) {
                         Image(systemName: activeFolded ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold))
-                        Text(sectionTitle).font(.system(size: 11, weight: .semibold))
+                        Text(sectionTitle).font(Theme.font(11, weight: .semibold))
                         if activeFolded {
                             switch indicator {
                             case .needsYou:
@@ -1385,7 +1368,7 @@ struct AgentSessionList: View {
                             }
                         }
                         Spacer()
-                        Text("\(headerCount)").font(.system(size: 11)).monospacedDigit()
+                        Text("\(headerCount)").font(Theme.font(11)).monospacedDigit()
                     }
                     .foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6).padding(.vertical, 3).contentShape(Rectangle())
                 }
@@ -1396,7 +1379,7 @@ struct AgentSessionList: View {
                     Button("全部已读") {
                         Task { await model.markAllSeen() }
                     }
-                    .font(.system(size: 11))
+                    .font(Theme.font(11))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .padding(.horizontal, 6).padding(.vertical, 3)
                     .buttonStyle(.plain)
@@ -1432,7 +1415,7 @@ struct AgentSessionList: View {
                             section: "active"
                         )
                         if let workerSub {
-                            Text(workerSub).font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).padding(.leading, 44).padding(.bottom, 2)
+                            Text(workerSub).font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).padding(.leading, 44).padding(.bottom, 2)
                         }
                     }
                 }
@@ -1474,7 +1457,7 @@ struct AgentSessionList: View {
                             Text(chip.filter.label)
                             Text("\(chip.count)").monospacedDigit()
                         }
-                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        .font(Theme.font(11, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(style.fg)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(style.bg, in: Capsule())
@@ -1510,7 +1493,7 @@ struct AgentSessionList: View {
                     }
                     .buttonStyle(.plain)
                     Circle().fill(group.device.online ? Theme.success : Theme.offline).frame(width: 7, height: 7)
-                    Text(group.device.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                    Text(group.device.name).font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                     Text(group.device.online ? "\(group.count)" : "离线").font(.caption).foregroundStyle(Theme.nexAgentMuted)
                     Spacer()
                     if !archivedMode {
@@ -1547,7 +1530,7 @@ struct AgentSessionList: View {
                                     HStack(spacing: 7) {
                                         Color.clear.frame(width: 16, height: 14)
                                         ProgressView().controlSize(.mini)
-                                        Text(title).font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                                        Text(title).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                                         Spacer()
                                     }
                                     .padding(.leading, CGFloat(min(depth, 6) * 14) + 6)
@@ -1558,7 +1541,7 @@ struct AgentSessionList: View {
                                     } label: {
                                         HStack(spacing: 5) {
                                             Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                            Text("历史协作 \(count)").font(.system(size: 11.5, weight: .medium))
+                                            Text("历史协作 \(count)").font(Theme.font(11.5, weight: .medium))
                                             Spacer()
                                         }
                                         .foregroundStyle(Theme.nexAgentMuted)
@@ -1569,9 +1552,9 @@ struct AgentSessionList: View {
                                     .buttonStyle(.plain)
                                 case .teamHistoryHeader(_, let title, let status, let depth):
                                     HStack(spacing: 6) {
-                                        Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                                        Text(title).font(Theme.font(11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                                         Spacer()
-                                        Text(status).font(.system(size: 10.5)).foregroundStyle(Theme.nexAgentMuted)
+                                        Text(status).font(Theme.font(10.5)).foregroundStyle(Theme.nexAgentMuted)
                                     }
                                     .padding(.leading, CGFloat(min(depth, 6) * 14) + 24)
                                     .padding(.trailing, 8).padding(.top, 4).padding(.bottom, 1)
@@ -1585,7 +1568,7 @@ struct AgentSessionList: View {
                                 } label: {
                                     HStack(spacing: 5) {
                                         Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                        Text("更早 \(renderedFolder.olderCount)").font(.system(size: 11.5))
+                                        Text("更早 \(renderedFolder.olderCount)").font(Theme.font(11.5))
                                         Spacer()
                                     }
                                     .foregroundStyle(Theme.nexAgentMuted)
@@ -1612,7 +1595,7 @@ struct AgentSessionList: View {
                     .frame(width: 14, height: 14)
             }
             .buttonStyle(.plain)
-            Text(folder.label).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+            Text(folder.label).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
             Spacer()
             if !archivedMode && !folder.scratch && !folder.cwd.isEmpty {
                 #if os(macOS)
@@ -1671,7 +1654,7 @@ struct AgentSessionList: View {
         if movable {
             header
                 .draggable(dragPayload) {
-                    Text(folder.label).font(.system(size: 12, weight: .semibold))
+                    Text(folder.label).font(Theme.font(12, weight: .semibold))
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
                         .onAppear { draggingProject = dragPayload }
@@ -1893,21 +1876,21 @@ struct AgentSessionList: View {
                 } label: {
                     HStack(spacing: 6) {
                         AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 18, failed: failedWorker)
-                        Text(title).font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                        Text(title).font(Theme.font(13, weight: isSelected ? .semibold : .regular))
                             .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk).lineLimit(1)
                         if let owner = attentionView?.owner {
                             AgentOwnerAvatar(botId: owner.botId, name: owner.name, bots: bots)
                         }
                         if let role = binding?.worker.role, !role.isEmpty, !activeSection, !waiting, !failedWorker {
                             Text(role)
-                                .font(.system(size: 10.5))
+                                .font(Theme.font(10.5))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 4)
-                        if let context { Text(context).font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1) }
+                        if let context { Text(context).font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1) }
                         if let ts = teamSummary, ts.working > 0 {
                             CliChip(text: "\(ts.working) 个工人工作中", tone: .running).fixedSize()
                         } else if let ts = teamSummary, ts.paused {
@@ -1963,7 +1946,7 @@ struct AgentSessionList: View {
             }
             if let snippet, !snippet.isEmpty {
                 Text(snippet)
-                    .font(.system(size: 11))
+                    .font(Theme.font(11))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(2)
                     .padding(.leading, 40)
@@ -1979,10 +1962,14 @@ struct AgentSessionList: View {
         #endif
         .background {
             #if os(macOS)
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected ? Theme.nexAgentSelected : isHovered ? Theme.nexAgentInset : .clear)
+            let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+            if isSelected {
+                shape.fill(Color.clear).raisedSurface(shape, fill: Theme.nexAgentSurface)
+            } else if isHovered {
+                shape.fill(Theme.hoverLens)
+            }
             #else
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
                 .fill(isSelected ? Theme.nexAgentSelected : .clear)
             #endif
         }
@@ -2241,8 +2228,8 @@ struct ProjectManagerSheet: View {
         #if os(macOS)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("管理项目").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                Text(device?.name ?? "").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                Text("管理项目").font(Theme.font(15, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                Text(device?.name ?? "").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted)
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
                 Button { setHiddenProjects(true) } label: { Label(hideLabel, systemImage: "eye.slash") }
@@ -2286,7 +2273,7 @@ struct ProjectManagerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Text(device?.name ?? "").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                    Text(device?.name ?? "").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
@@ -2314,13 +2301,13 @@ struct ProjectManagerSheet: View {
                     Image(systemName: allPicked ? "checkmark.square.fill" : "square")
                         .font(.system(size: 14))
                         .foregroundStyle(allPicked ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                    Text("全选").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
+                    Text("全选").font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
                 }
             }
             .buttonStyle(.plain)
             Spacer()
             Text(picked.isEmpty ? "\(managerProjects.count) 个项目" : "已选 \(picked.count) / \(managerProjects.count)")
-                .font(.system(size: 12))
+                .font(Theme.font(12))
                 .foregroundStyle(Theme.nexAgentMuted)
                 .monospacedDigit()
         }
@@ -2340,18 +2327,18 @@ struct ProjectManagerSheet: View {
                 .font(.system(size: 15))
                 .foregroundStyle(picked.contains(project.key) ? Theme.nexAgentAccent : Theme.nexAgentMuted)
             VStack(alignment: .leading, spacing: 2) {
-                Text(project.label).font(.system(size: 13.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                Text(project.label).font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                 if !project.root.isEmpty {
-                    Text(project.root).font(.system(size: 10.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                    Text(project.root).font(Theme.font(10.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                 }
             }
             Spacer()
             if project.hidden {
-                Text("已隐藏").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                Text("已隐藏").font(Theme.font(10.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(Theme.nexAgentSoft, in: Capsule())
             }
-            Text("\(project.sessions)").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted).monospacedDigit()
+            Text("\(project.sessions)").font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).monospacedDigit()
         }
         base
             .contentShape(Rectangle())

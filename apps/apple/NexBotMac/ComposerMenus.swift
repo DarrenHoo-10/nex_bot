@@ -42,7 +42,7 @@ struct ComposerMenu: View {
             ForEach(entries) { entry in
                 switch entry {
                 case .heading(let title):
-                    Text(title).font(.system(size: 11)).foregroundStyle(Theme.muted)
+                    Text(title).font(Theme.font(11)).foregroundStyle(Theme.muted)
                         .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
                         .accessibilityAddTraits(.isHeader)
                 case .row(let row): rowView(row)
@@ -66,14 +66,14 @@ struct ComposerMenu: View {
         Button { if row.enabled { row.action() } } label: {
             HStack(spacing: 12) {
                 Image(systemName: row.icon).font(.system(size: 14)).foregroundStyle(Theme.foreground).frame(width: 20)
-                Text(row.title).font(.system(size: 13)).foregroundStyle(Theme.foreground)
-                if !row.key.isEmpty { Text(row.key).font(.system(size: 11)).foregroundStyle(Theme.muted) }
+                Text(row.title).font(Theme.font(13)).foregroundStyle(Theme.foreground)
+                if !row.key.isEmpty { Text(row.key).font(Theme.font(11)).foregroundStyle(Theme.muted) }
                 Spacer(minLength: 8)
-                if !row.value.isEmpty { Text(row.value).font(.system(size: 11)).foregroundStyle(Theme.muted) }
+                if !row.value.isEmpty { Text(row.value).font(Theme.font(11)).foregroundStyle(Theme.muted) }
                 if row.checked { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.foreground) }
             }
             .padding(.horizontal, 12).frame(height: 38).frame(maxWidth: .infinity, alignment: .leading)
-            .background(highlighted == row.id ? Theme.secondary : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(highlighted == row.id ? Theme.secondary : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .opacity(row.enabled ? 1 : 0.4)
             .contentShape(Rectangle())
         }

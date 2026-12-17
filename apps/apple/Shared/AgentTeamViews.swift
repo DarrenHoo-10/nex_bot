@@ -62,7 +62,7 @@ struct AgentTeamPanel: View {
                     activeSection(run)
                 } else {
                     HStack(spacing: 6) {
-                        Text("历史协作").font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                        Text("历史协作").font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                         Spacer()
                         Text("共 \(historyRuns.count) 次").font(.caption).foregroundStyle(Theme.nexAgentMuted)
                     }
@@ -73,7 +73,7 @@ struct AgentTeamPanel: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Button { withAnimation(.easeOut(duration: 0.16)) { historyExpanded.toggle() } } label: {
                                 HStack(spacing: 6) {
-                                    Text("历史协作").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                                    Text("历史协作").font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                                     Text("\(historyRuns.count) 次").font(.caption).foregroundStyle(Theme.nexAgentMuted)
                                     Spacer()
                                     Image(systemName: historyExpanded ? "chevron.down" : "chevron.right")
@@ -100,7 +100,7 @@ struct AgentTeamPanel: View {
     @ViewBuilder
     private func activeSection(_ run: CliTeamRunView) -> some View {
         HStack(spacing: 8) {
-            Text(run.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+            Text(run.title).font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
             Spacer(minLength: 4)
             teamStatusPill(run.status.label, tone: run.status == .paused ? .paused : .running)
         }
@@ -139,7 +139,7 @@ struct AgentTeamPanel: View {
                         runAction("resume:\(run.id)") { try await onResume(run.id) }
                     } label: {
                         Label(busyKey == "resume:\(run.id)" ? "恢复中…" : "恢复协作", systemImage: "play.fill")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Theme.font(12, weight: .medium))
                     }
                     .buttonStyle(.bordered).controlSize(.small).disabled(busyKey != nil)
                 } else {
@@ -147,13 +147,13 @@ struct AgentTeamPanel: View {
                         runAction("pause:\(run.id)") { try await onPause(run.id) }
                     } label: {
                         Label(busyKey == "pause:\(run.id)" ? "暂停中…" : "暂停协作", systemImage: "pause.fill")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Theme.font(12, weight: .medium))
                     }
                     .buttonStyle(.bordered).controlSize(.small).disabled(busyKey != nil)
                 }
                 Spacer()
                 Button(role: .destructive) { confirmCancel = true } label: {
-                    Label("结束协作", systemImage: "xmark.circle").font(.system(size: 12, weight: .medium))
+                    Label("结束协作", systemImage: "xmark.circle").font(Theme.font(12, weight: .medium))
                 }
                 .buttonStyle(.bordered).tint(Theme.danger).controlSize(.small).disabled(busyKey != nil)
             }
@@ -178,12 +178,12 @@ struct AgentTeamPanel: View {
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .frame(width: 12)
                             Text(run.title)
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(Theme.font(12.5, weight: .semibold))
                                 .foregroundStyle(Theme.nexAgentInk)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                             Text("\(entry.workers.count) 人")
-                                .font(.system(size: 11))
+                                .font(Theme.font(11))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .monospacedDigit()
                             teamStatusPill(run.status.label, tone: run.status == .finished ? .reported : .stopped)
@@ -231,7 +231,7 @@ struct AgentTeamPanel: View {
                     AgentEngineIcon(engine: worker.engine, tone: cliTone(for: worker.status), size: 22)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(worker.title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                            Text(worker.title).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                             Spacer(minLength: 4)
                             teamStatusPill(worker.status.label, tone: tone)
                         }
@@ -252,12 +252,12 @@ struct AgentTeamPanel: View {
                                 Text(ctxPct).monospacedDigit()
                             }
                         }
-                        .font(.system(size: 11))
+                        .font(Theme.font(11))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .lineLimit(1)
                         if let reason = failureReason(for: worker) {
                             Text(reason)
-                                .font(.system(size: 11.5))
+                                .font(Theme.font(11.5))
                                 .foregroundStyle(Theme.danger)
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -418,9 +418,9 @@ struct AgentTeamWorkerBanner: View {
             Button { onOpenLead(binding.run.leadKey) } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "network").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentAccent)
-                    Text("协作 · 来自").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                    Text("协作 · 来自").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted)
                     Text(leadTitle.isEmpty ? binding.run.title : leadTitle)
-                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }
@@ -431,13 +431,13 @@ struct AgentTeamWorkerBanner: View {
 
             HStack(spacing: 5) {
                 if let role = binding.worker.role, !role.isEmpty {
-                    Text(role).font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
-                    Text("·").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                    Text(role).font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentMuted)
+                    Text("·").font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted)
                 }
                 Text(CliPermissions.label(engine: binding.worker.engine, mode: binding.worker.permissions))
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(binding.worker.permissions == .readonly ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                Text("·").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                Text("·").font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted)
                 Text(binding.worker.name).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                 teamStatusPill(statusLabel, tone: statusTone)
             }
@@ -523,7 +523,7 @@ struct AgentTeamMessageCard: View {
         let style = severityStyle(severity)
         return HStack(spacing: 5) {
             Circle().fill(style.fg).frame(width: 6, height: 6)
-            Text(text).font(.system(size: 11.5, weight: .semibold)).monospacedDigit()
+            Text(text).font(Theme.font(11.5, weight: .semibold)).monospacedDigit()
         }
         .foregroundStyle(style.fg)
         .padding(.horizontal, 8).frame(height: 22)
@@ -533,18 +533,18 @@ struct AgentTeamMessageCard: View {
     private func metaChip(label: String, value: String, role: String? = nil, engine: CliEngine? = nil) -> some View {
         HStack(spacing: 5) {
             Text(label)
-                .font(.system(size: 11, weight: .medium))
+                .font(Theme.font(11, weight: .medium))
                 .foregroundStyle(Theme.nexAgentMuted)
             if let engine {
                 AgentEngineIcon(engine: engine, tone: .idle, size: 14)
             }
             Text(value)
-                .font(.system(size: 12, weight: .semibold))
+                .font(Theme.font(12, weight: .semibold))
                 .foregroundStyle(Theme.nexAgentInk)
                 .lineLimit(1)
             if let role, !role.isEmpty {
                 Text("· \(role)")
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(1)
             }
@@ -631,14 +631,14 @@ struct AgentTeamMessageCard: View {
                     Image(systemName: symbol).font(.system(size: 12.5)).foregroundStyle(accentColor).frame(width: 18, height: 18)
                 }
                 Text(badge)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(Theme.font(10.5, weight: .semibold))
                     .foregroundStyle(accentColor)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 HStack(spacing: 4) {
-                    Text(card.heading).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                    Text(card.heading).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                     if let sub = card.subtitle, !sub.isEmpty {
-                        Text("· \(sub)").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                        Text("· \(sub)").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 6)
@@ -648,7 +648,7 @@ struct AgentTeamMessageCard: View {
                 if let jumpKey = card.jumpKey, let onSelectSession {
                     Button { onSelectSession(jumpKey) } label: {
                         HStack(spacing: 2) {
-                            Text("查看").font(.system(size: 11.5, weight: .medium))
+                            Text("查看").font(Theme.font(11.5, weight: .medium))
                             Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
                         }
                         .foregroundStyle(Theme.nexAgentAccent)
@@ -685,11 +685,11 @@ struct AgentTeamMessageCard: View {
                             if let goal = card.goal, !goal.isEmpty {
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Text("目标")
-                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .font(Theme.font(11.5, weight: .semibold))
                                         .foregroundStyle(Theme.nexAgentMuted)
                                         .frame(width: 30, alignment: .leading)
                                     Text(goal)
-                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .font(Theme.font(13.5, weight: .semibold))
                                         .foregroundStyle(Theme.nexAgentInk)
                                         .textSelection(.enabled)
                                 }
@@ -698,7 +698,7 @@ struct AgentTeamMessageCard: View {
                                 if card.goal?.isEmpty == false {
                                     HStack(alignment: .top, spacing: 8) {
                                         Text("内容")
-                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .font(Theme.font(11.5, weight: .semibold))
                                             .foregroundStyle(Theme.nexAgentMuted)
                                             .frame(width: 30, alignment: .leading)
                                             .padding(.top, 2)
@@ -715,7 +715,7 @@ struct AgentTeamMessageCard: View {
                         OutlineFlow(spacing: 6) {
                             if !findingCounts.isEmpty {
                                 Text("发现 \(totalFindings) 个问题")
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(Theme.font(12.5, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentInk)
                                     .frame(height: 22)
                                 ForEach(findingCounts) { entry in
@@ -739,11 +739,11 @@ struct AgentTeamMessageCard: View {
                             if let blocker = card.blocker, !blocker.isEmpty {
                                 HStack(alignment: .top, spacing: 6) {
                                     Label("阻塞原因", systemImage: "exclamationmark.triangle.fill")
-                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .font(Theme.font(11.5, weight: .semibold))
                                         .foregroundStyle(Theme.danger)
                                         .fixedSize()
                                     Text(blocker)
-                                        .font(.system(size: 13))
+                                        .font(Theme.font(13))
                                         .foregroundStyle(Theme.nexAgentInk)
                                         .textSelection(.enabled)
                                 }
@@ -751,11 +751,11 @@ struct AgentTeamMessageCard: View {
                             if let needsHelp = card.needsHelp, !needsHelp.isEmpty {
                                 HStack(alignment: .top, spacing: 6) {
                                     Label("需要协助", systemImage: "questionmark.circle.fill")
-                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .font(Theme.font(11.5, weight: .semibold))
                                         .foregroundStyle(Theme.approval)
                                         .fixedSize()
                                     Text(needsHelp)
-                                        .font(.system(size: 13))
+                                        .font(Theme.font(13))
                                         .foregroundStyle(Theme.nexAgentInk)
                                         .textSelection(.enabled)
                                 }
@@ -804,7 +804,7 @@ struct AgentTeamMessageCard: View {
                                         let style = severityStyle(finding.severity)
                                         HStack(alignment: .top, spacing: 8) {
                                             Text(finding.severityLabel)
-                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .font(Theme.font(10.5, weight: .semibold))
                                                 .foregroundStyle(style.fg)
                                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                                 .background(style.bg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -813,7 +813,7 @@ struct AgentTeamMessageCard: View {
                                                     .font(.system(size: 11.5, design: .monospaced))
                                                     .foregroundStyle(Theme.nexAgentMuted)
                                                 Text(finding.issue)
-                                                    .font(.system(size: 13))
+                                                    .font(Theme.font(13))
                                                     .foregroundStyle(Theme.nexAgentInk)
                                                     .textSelection(.enabled)
                                             }
@@ -836,7 +836,7 @@ struct AgentTeamMessageCard: View {
                                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                                         .font(.system(size: 10.5, weight: .semibold))
                                     Text(expanded ? "收起详情" : "查看详情")
-                                        .font(.system(size: 12, weight: .medium))
+                                        .font(Theme.font(12, weight: .medium))
                                 }
                                 .foregroundStyle(Theme.nexAgentAccent)
                             }
@@ -877,7 +877,7 @@ struct AgentTeamSettingsView: View {
             #if os(macOS)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("协作").font(.system(size: 20, weight: .bold))
+                    Text("协作").font(Theme.font(20, weight: .semibold))
                     Spacer()
                     if saved {
                         Label("已保存", systemImage: "checkmark").font(.caption.weight(.medium)).foregroundStyle(Theme.success)
@@ -902,7 +902,7 @@ struct AgentTeamSettingsView: View {
             // Section 1: Dispatch mode + max workers + allowNexInAsk
             VStack(alignment: .leading, spacing: 14) {
                 #if os(macOS)
-                Text("派活方式").font(.system(size: 13.5, weight: .semibold))
+                Text("派活方式").font(Theme.font(13.5, weight: .semibold))
                 #endif
 
                 VStack(spacing: 8) {
@@ -916,7 +916,7 @@ struct AgentTeamSettingsView: View {
                                     .font(.system(size: 15))
                                     .foregroundStyle(on ? Theme.brand : Theme.muted)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(mode.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.foreground)
+                                    Text(mode.label).font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.foreground)
                                     Text(mode.hint).font(.caption).foregroundStyle(Theme.muted)
                                 }
                                 Spacer(minLength: 0)
@@ -934,7 +934,7 @@ struct AgentTeamSettingsView: View {
                 Divider().overlay(Theme.border)
 
                 HStack {
-                    Text("单个主会话工人上限").font(.system(size: 13, weight: .medium))
+                    Text("单个主会话工人上限").font(Theme.font(13, weight: .medium))
                     Spacer()
                     Picker("单个主会话工人上限", selection: Binding(
                         get: { settings.maxWorkers },
@@ -955,7 +955,7 @@ struct AgentTeamSettingsView: View {
                     set: { update(CliTeamSettingsPatch(allowNexInAsk: $0)) }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("询问模式下默认放行 nex 命令").font(.system(size: 13, weight: .medium))
+                        Text("询问模式下默认放行 nex 命令").font(Theme.font(13, weight: .medium))
                         Text("仅放行单条 nex 命令，不含管道、重定向或拼接语句。").font(.caption).foregroundStyle(Theme.muted)
                     }
                 }
@@ -965,7 +965,7 @@ struct AgentTeamSettingsView: View {
                 Divider().overlay(Theme.border)
 
                 HStack {
-                    Text("网络").font(.system(size: 13, weight: .medium))
+                    Text("网络").font(Theme.font(13, weight: .medium))
                     Spacer()
                     Picker("网络", selection: Binding(
                         get: { settings.networkProxy },
@@ -985,14 +985,14 @@ struct AgentTeamSettingsView: View {
 
             // Section 2: Available Agents
             VStack(alignment: .leading, spacing: 12) {
-                Text("可用 Agent").font(.system(size: 13.5, weight: .semibold))
+                Text("可用 Agent").font(Theme.font(13.5, weight: .semibold))
                 VStack(spacing: 0) {
                     ForEach(Array(supportedEngines.enumerated()), id: \.element) { idx, engine in
                         let installed = settings.installedEngines.contains(engine)
                         let enabled = settings.enabledEngines.contains(engine)
                         HStack(spacing: 10) {
                             AgentEngineIcon(engine: engine, tone: installed ? .idle : .offline, size: 22)
-                            Text(agentName(engine)).font(.system(size: 13, weight: .semibold))
+                            Text(agentName(engine)).font(Theme.font(13, weight: .semibold))
                             Text(installed ? "已安装" : "未检测到")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(installed ? Theme.success : Theme.muted)
@@ -1023,7 +1023,7 @@ struct AgentTeamSettingsView: View {
 
             // Section 3: Safety Limits
             VStack(alignment: .leading, spacing: 10) {
-                Text("安全上限").font(.system(size: 13.5, weight: .semibold))
+                Text("安全上限").font(Theme.font(13.5, weight: .semibold))
                 factRow("派活层级", "单层（工人不能再派活，可使用自身子代理）")
                 Divider().overlay(Theme.border)
                 factRow("协作消息上限", "每小时 \(settings.limits.mailPerHour) 条")
@@ -1048,9 +1048,9 @@ struct AgentTeamSettingsView: View {
 
     private func factRow(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(title).font(.system(size: 12.5)).foregroundStyle(Theme.muted)
+            Text(title).font(Theme.font(12.5)).foregroundStyle(Theme.muted)
             Spacer(minLength: 12)
-            Text(value).font(.system(size: 12.5)).foregroundStyle(Theme.foreground).multilineTextAlignment(.trailing)
+            Text(value).font(Theme.font(12.5)).foregroundStyle(Theme.foreground).multilineTextAlignment(.trailing)
         }
     }
 
@@ -1114,7 +1114,7 @@ func teamStatusPill(_ label: String, tone: TeamStatusTone) -> some View {
     case .stopped: Theme.nexAgentMuted
     }
     return Text(label)
-        .font(.system(size: 10.5, weight: .semibold))
+        .font(Theme.font(10.5, weight: .semibold))
         .foregroundStyle(fg)
         .padding(.horizontal, 7).padding(.vertical, 2)
         .background(fg.opacity(0.14), in: Capsule())

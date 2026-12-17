@@ -26,13 +26,12 @@ struct NexBotPlanCard: View {
 }
 
 private enum PlanPalette {
-    /// Light: ink (`#1a1a17`), Dark: green (`#3dd68c`) per tone-ui-redesign §1.
-    static let doneFill = Theme.dynamic(light: 0x1A1A17, dark: 0x3DD68C)
-    static let onDone = Theme.dynamic(light: 0xFDFDFC, dark: 0x111110)
-    static let inkPrimary = Theme.dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
-    static let onInkPrimary = Theme.dynamic(light: 0xFDFDFC, dark: 0x111110)
-    static let summaryBackground = Theme.dynamic(light: 0xF2F2EF, dark: 0x232321)
-    static let cardBackground = Theme.dynamic(light: 0xFFFFFF, dark: 0x1E1E1C)
+    static let doneFill = Theme.done
+    static let onDone = Theme.onDone
+    static let inkPrimary = Theme.ink
+    static let onInkPrimary = Theme.onInk
+    static let summaryBackground = Theme.assistantBubble
+    static let cardBackground = Theme.card
     static let stoppedMark = Theme.dynamic(light: 0x504F4A, dark: 0xB3B1A9, lightAlpha: 0.70, darkAlpha: 0.70)
 }
 
@@ -71,7 +70,7 @@ private struct WaitingPlanCard: View {
                 }
                 if let localError {
                     Text(localError)
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.danger)
                         .textSelection(.enabled)
                 }
@@ -86,7 +85,7 @@ private struct WaitingPlanCard: View {
             Image(systemName: "checkmark.shield")
                 .font(.system(size: 13))
             Text(plan.note ?? "批准后才会开始执行")
-                .font(.system(size: 13))
+                .font(Theme.font(13))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(Theme.muted)
@@ -96,27 +95,25 @@ private struct WaitingPlanCard: View {
         HStack(spacing: 8) {
             Button { decide(false) } label: {
                 Text(deciding == false ? "正在拒绝…" : "拒绝")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.foreground)
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(Theme.muted)
                     .padding(.horizontal, 12)
                     .frame(height: 32)
-                    .background(Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 0.75))
-                    .contentShape(Rectangle())
+                    .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TonePressStyle(.button))
             .disabled(deciding != nil || onDecide == nil)
 
             Button { decide(true) } label: {
                 Text(deciding == true ? "正在批准…" : "批准")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(Theme.font(13, weight: .semibold))
                     .foregroundStyle(PlanPalette.onInkPrimary)
                     .padding(.horizontal, 14)
                     .frame(height: 32)
-                    .background(PlanPalette.inkPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .contentShape(Rectangle())
+                    .background(PlanPalette.inkPrimary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TonePressStyle(.button))
             .disabled(deciding != nil || onDecide == nil)
         }
         .opacity(deciding != nil ? 0.65 : 1)
@@ -165,7 +162,7 @@ private struct RunningPlanCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Text("第 \(plan.currentStepNumber) / \(plan.steps.count) 步")
-                            .font(.system(size: 13).monospacedDigit())
+                            .font(Theme.font(13).monospacedDigit())
                             .foregroundStyle(Theme.muted)
                             .contentTransition(.numericText())
                         Spacer(minLength: 8)
@@ -175,7 +172,7 @@ private struct RunningPlanCard: View {
                                     .fill(Theme.foreground)
                                     .frame(width: 9, height: 9)
                                 Text(stopping ? "正在停止…" : "停止")
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(Theme.font(13, weight: .medium))
                                     .foregroundStyle(Theme.foreground)
                             }
                             .padding(.horizontal, 12)
@@ -190,7 +187,7 @@ private struct RunningPlanCard: View {
                     }
                     if let localError {
                         Text(localError)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.danger)
                             .textSelection(.enabled)
                     }
@@ -237,7 +234,7 @@ private struct EndedPlanCard: View {
                 HStack(spacing: 10) {
                     summaryMark
                     Text(plan.endedSummaryLine)
-                        .font(.system(size: 14))
+                        .font(Theme.font(14))
                         .foregroundStyle(Theme.foreground.opacity(0.86))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -249,7 +246,7 @@ private struct EndedPlanCard: View {
                             .font(.system(size: 11, weight: .medium))
                             .rotationEffect(.degrees(open ? 180 : 0))
                     }
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     .foregroundStyle(Theme.muted)
                 }
                 .padding(.leading, 10)
@@ -328,18 +325,18 @@ private struct PlanCardShell<Footer: View>: View {
                     .foregroundStyle(Theme.muted)
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(Theme.font(15, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 HStack(spacing: 10) {
                     if let timer {
                         Text(timer)
-                            .font(.system(size: 13).monospacedDigit())
+                            .font(Theme.font(13).monospacedDigit())
                             .foregroundStyle(Theme.muted)
                     }
                     Text(statusText)
-                        .font(.system(size: 13, weight: statusWeight))
+                        .font(Theme.font(13, weight: statusWeight))
                         .foregroundStyle(statusColor)
                 }
             }
@@ -364,9 +361,7 @@ private struct PlanCardShell<Footer: View>: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(PlanPalette.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 0.75))
-        .shadow(color: Theme.shadowInk.opacity(0.08), radius: 14, y: 6)
+        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: PlanPalette.cardBackground)
     }
 }
 
@@ -387,12 +382,12 @@ private struct PlanStepRow: View {
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 2) {
                 Text(step.title)
-                    .font(.system(size: 14))
+                    .font(Theme.font(14))
                     .foregroundStyle(titleColor)
                     .fixedSize(horizontal: false, vertical: true)
                 if let detail = step.detail {
                     Text(detail)
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .foregroundStyle(Theme.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -400,7 +395,7 @@ private struct PlanStepRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             if let note = step.note {
                 Text(note)
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     .foregroundStyle(Theme.muted)
                     .multilineTextAlignment(.trailing)
                     .frame(maxWidth: 180, alignment: .trailing)
@@ -429,7 +424,7 @@ private struct PlanStepMark: View {
             case .running:
                 cometRing
                 Text("\(number)")
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .font(Theme.font(11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(Theme.foreground)
             case .todo:
                 Circle()
