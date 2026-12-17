@@ -98,6 +98,7 @@ constexpr double kMaxQuality = 0.9;
 
 constexpr DWORD kInitialFrameTimeoutMs = 2500u;
 constexpr DWORD kWarmFrameWaitMs = 16u;
+constexpr int64_t kIdleSessionReleaseMs = 35000LL;
 
 template <typename Fn>
 class ScopeExit {
@@ -229,11 +230,19 @@ std::string buildPingLine(uint64_t id, bool captureSupported) {
     out.append(std::to_string(static_cast<uint64_t>(GetCurrentProcessId())));
     out.append(",\"platform\":\"windows\",\"backend\":\"wgc\",\"capabilities\":");
     if (captureSupported) {
-        out.append("[\"frame/capture\",\"cancel\",\"shutdown\"]");
+        out.append("[\"frame/capture\",\"release\",\"cancel\",\"shutdown\"]");
     } else {
-        out.append("[\"cancel\",\"shutdown\"]");
+        out.append("[\"release\",\"cancel\",\"shutdown\"]");
     }
     out.append("}}\n");
+    return out;
+}
+
+std::string buildReleaseLine(uint64_t id) {
+    std::string out;
+    out.reserve(64u);
+    appendIdPrefix(out, id);
+    out.append(",\"result\":{\"released\":true}}\n");
     return out;
 }
 
@@ -704,11 +713,41 @@ bool validateTargetWindow(
     }
 
     DWORD affinity = 0;
-    if (!GetWindowDisplayAffinity(hwnd, &affinity)) {
+    SetLastError(0);
+    const BOOL affinityOk = GetWindowDisplayAffinity(hwnd, &affinity);
+    const DWORD affinityErr = GetLastError();
+    if (affinityOk != FALSE) {
+        if (affinity != WDA_NONE) {
+            return fail("permission_denied", "window display affinity restricts capture");
+        }
+    } else if (affinityErr == ERROR_ACCESS_DENIED) {
         return fail("permission_denied", "unable to verify window display affinity");
-    }
-    if (affinity != WDA_NONE) {
-        return fail("permission_denied", "window is protected from capture");
+    } else if (affinityErr == ERROR_INVALID_WINDOW_HANDLE) {
+        return fail("window_not_found", "window does not exist");
+    } else {
+        SetLastError(0);
+        const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const DWORD styleErr = GetLastError();
+        if (exStyle == 0 && styleErr == ERROR_INVALID_WINDOW_HANDLE) {
+            return fail("window_not_found", "window does not exist");
+        }
+        BOOL dwmEnabled = FALSE;
+        const HRESULT dwmHr = DwmIsCompositionEnabled(&dwmEnabled);
+        if ((affinityErr == ERROR_INVALID_PARAMETER ||
+             affinityErr == ERROR_NOT_SUPPORTED ||
+             affinityErr == ERROR_SUCCESS) &&
+            (exStyle != 0 || styleErr == ERROR_SUCCESS) &&
+            (exStyle & static_cast<LONG_PTR>(WS_EX_LAYERED)) == 0 &&
+            SUCCEEDED(dwmHr) &&
+            dwmEnabled != FALSE &&
+            IsWindow(hwnd) != FALSE) {
+            // GetWindowDisplayAffinity is only guaranteed for layered windows when DWM composition is enabled.
+            // Ordinary non-layered Win32 windows may fail with these codes; WGC still enforces OS
+            // display-affinity protection, and we never fall back to desktop capture.
+        } else {
+            // Unknown GetWindowDisplayAffinity failures fail closed.
+            return fail("capture_failed", "unable to verify window display affinity");
+        }
     }
 
     if (IsIconic(hwnd)) {
@@ -745,6 +784,31 @@ bool validateTargetWindow(
     outIdentity.creationTime = createTime64;
     outIdentity.bounds = bounds;
     return true;
+}
+
+enum class FastWindowCheck {
+    Ok,
+    Gone,
+    NotVisible,
+};
+
+FastWindowCheck fastCheckWindowStillValid(TargetIdentity const& identity) noexcept {
+    if (identity.hwnd == nullptr || IsWindow(identity.hwnd) == FALSE) {
+        return FastWindowCheck::Gone;
+    }
+    DWORD pidNow = 0;
+    GetWindowThreadProcessId(identity.hwnd, &pidNow);
+    if (pidNow != identity.pid) {
+        return FastWindowCheck::Gone;
+    }
+    if (IsIconic(identity.hwnd) != FALSE || IsWindowVisible(identity.hwnd) == FALSE) {
+        return FastWindowCheck::NotVisible;
+    }
+    DWORD cloaked = 0;
+    if (FAILED(DwmGetWindowAttribute(identity.hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked != 0u) {
+        return FastWindowCheck::NotVisible;
+    }
+    return FastWindowCheck::Ok;
 }
 
 struct SessionSignals {
@@ -845,6 +909,9 @@ struct CaptureRequest {
 struct CaptureResponse {
     std::string line{};
     bool containsImageData{ false };
+    bool isFrameResult{ false };
+    TargetIdentity verifiedIdentity{};
+    std::shared_ptr<SessionSignals> sessionSignals{};
 };
 
 enum class BackendState : int {
@@ -865,12 +932,56 @@ public:
         resetAll();
     }
 
+    bool hasActiveSession() const noexcept {
+        return sessionState_.hasIdentity ||
+               static_cast<bool>(sessionState_.session) ||
+               static_cast<bool>(sessionState_.framePool) ||
+               static_cast<bool>(sessionState_.item) ||
+               static_cast<bool>(sessionState_.stagingTexture);
+    }
+
+    bool matchesBoundIdentity(std::optional<uint64_t> generation, TargetIdentity const& identity) const noexcept {
+        if (generation.has_value()) {
+            return boundGeneration_.has_value() &&
+                   *boundGeneration_ == *generation &&
+                   boundIdentity_.has_value() &&
+                   boundIdentity_->sameOwner(identity);
+        }
+        return sessionState_.hasIdentity && sessionState_.identity.sameOwner(identity);
+    }
+
+    void onValidationFailure(std::optional<uint64_t> generation, std::string_view errCode) noexcept {
+        if (isBoundToGeneration(generation) &&
+            (errCode == "window_not_found" || errCode == "window_owner_pid_mismatch")) {
+            invalidateCurrentGeneration();
+        }
+        resetSession();
+    }
+
+    void invalidateForCapture(std::optional<uint64_t> generation) noexcept {
+        if (isCurrentGeneration(generation) ||
+            isBoundToGeneration(generation) ||
+            (sessionState_.hasIdentity && isCurrentGeneration(sessionState_.generation))) {
+            invalidateCurrentGeneration();
+        }
+        resetSession();
+    }
+
     void resetSession() noexcept {
+        if (sessionState_.hasIdentity &&
+            sessionState_.signals &&
+            sessionState_.signals->closed.load(std::memory_order_acquire) &&
+            isCurrentGeneration(sessionState_.generation)) {
+            invalidateCurrentGeneration();
+        }
+        releaseStagingTexture();
         sessionState_.reset();
+        hasCompletedCapture_ = false;
+        lastCompletedGeneration_.reset();
     }
 
     void resetBackend(std::atomic<BackendState>& sharedState) noexcept {
-        sessionState_.reset();
+        resetSession();
         winrtDevice_ = nullptr;
         d3dContext_ = nullptr;
         d3dDevice_ = nullptr;
@@ -972,7 +1083,9 @@ public:
         HANDLE cancelEvent,
         std::atomic<BackendState>& sharedState) {
         auto makeErr = [&](std::string_view code, std::string_view message) -> CaptureResponse {
-            return CaptureResponse{ buildErrorLine(req.id, code, message), false };
+            CaptureResponse errResp;
+            errResp.line = buildErrorLine(req.id, code, message);
+            return errResp;
         };
         auto isCancelled = [&]() noexcept -> bool {
             return cancelled.load(std::memory_order_acquire);
@@ -981,12 +1094,59 @@ public:
         try {
             if (isCancelled()) {
                 resetSession();
-                return makeErr("user_aborted", "frame capture cancelled");
+                return makeErr("user_aborted", "capture cancelled");
             }
 
+            if (sessionState_.hasIdentity &&
+                sessionState_.signals &&
+                sessionState_.signals->closed.load(std::memory_order_acquire) &&
+                isCurrentGeneration(sessionState_.generation)) {
+                invalidateCurrentGeneration();
+                resetSession();
+            }
+
+            bool generationAdvanced = false;
+            if (req.generation.has_value()) {
+                const uint64_t gen = *req.generation;
+                if (highestGeneration_.has_value() && gen < *highestGeneration_) {
+                    if (sessionState_.hasIdentity && sessionState_.generation == req.generation) {
+                        resetSession();
+                    }
+                    return makeErr("window_gone", "preview target generation invalidated");
+                }
+                if (highestGeneration_.has_value() && gen == *highestGeneration_) {
+                    if (currentGenerationInvalidated_) {
+                        if (sessionState_.hasIdentity && sessionState_.generation == req.generation) {
+                            resetSession();
+                        }
+                        return makeErr("window_gone", "preview target generation invalidated");
+                    }
+                } else {
+                    highestGeneration_ = gen;
+                    currentGenerationInvalidated_ = false;
+                    boundGeneration_.reset();
+                    boundIdentity_.reset();
+                    resetSession();
+                    generationAdvanced = true;
+                }
+            }
+
+            const bool hadUngeneratedSession =
+                !req.generation.has_value() &&
+                sessionState_.hasIdentity &&
+                !sessionState_.generation.has_value();
+            const TargetIdentity prevUngeneratedIdentity =
+                hadUngeneratedSession ? sessionState_.identity : TargetIdentity{};
+            const bool ungeneratedSessionClosed =
+                hadUngeneratedSession &&
+                sessionState_.signals &&
+                sessionState_.signals->closed.load(std::memory_order_acquire);
+
             const bool generationChanged =
+                generationAdvanced ||
                 (hasCompletedCapture_ && req.generation != lastCompletedGeneration_) ||
                 (sessionState_.hasIdentity && sessionState_.generation != req.generation);
+            const bool canDedup = hasCompletedCapture_ && !generationChanged;
             if (generationChanged) {
                 resetSession();
             }
@@ -996,29 +1156,56 @@ public:
                 return makeErr("screen_locked", "the Windows session is locked");
             }
 
+            if (ungeneratedSessionClosed) {
+                resetSession();
+                return makeErr("window_gone", "window closed during capture");
+            }
+
             TargetIdentity preIdentity{};
             std::string_view errCode;
             std::string_view errMsg;
             if (!validateTargetWindow(req.pid, req.hwnd, preIdentity, errCode, errMsg)) {
-                resetSession();
+                onValidationFailure(req.generation, errCode);
                 return makeErr(errCode, errMsg);
+            }
+
+            if (req.generation.has_value()) {
+                if (!boundIdentity_.has_value()) {
+                    boundGeneration_ = req.generation;
+                    boundIdentity_ = preIdentity;
+                } else if (!boundIdentity_->sameOwner(preIdentity)) {
+                    invalidateCurrentGeneration();
+                    resetSession();
+                    return makeErr("window_gone", "window identity changed for preview generation");
+                }
+            } else if (hadUngeneratedSession && !prevUngeneratedIdentity.sameOwner(preIdentity)) {
+                resetSession();
+                return makeErr("window_gone", "window identity changed");
             }
 
             if (isCancelled()) {
                 resetSession();
-                return makeErr("user_aborted", "frame capture cancelled");
+                return makeErr("user_aborted", "capture cancelled");
             }
 
+            const auto preBackendSignals = sessionState_.hasIdentity ? sessionState_.signals : nullptr;
             if (!ensureBackend(sharedState)) {
                 return makeErr("capture_failed", "Windows Graphics Capture backend is unavailable");
             }
 
-            const bool sameSession =
-                sessionState_.matches(preIdentity, req.generation) &&
-                !sessionState_.signals->closed.load(std::memory_order_acquire);
+            if ((isCurrentGeneration(req.generation) && currentGenerationInvalidated_) ||
+                (preBackendSignals && preBackendSignals->closed.load(std::memory_order_acquire)) ||
+                (sessionState_.hasIdentity &&
+                 sessionState_.signals &&
+                 sessionState_.signals->closed.load(std::memory_order_acquire))) {
+                invalidateForCapture(req.generation);
+                return makeErr("window_gone", "window closed during capture");
+            }
+
+            const bool sameSession = sessionState_.matches(preIdentity, req.generation);
             if (!sameSession) {
                 if (!startSession(preIdentity, req.generation, errCode, errMsg)) {
-                    resetSession();
+                    onValidationFailure(req.generation, errCode);
                     return makeErr(errCode, errMsg);
                 }
             }
@@ -1057,11 +1244,11 @@ public:
             while (!latest) {
                 if (isCancelled()) {
                     resetSession();
-                    return makeErr("user_aborted", "frame capture cancelled");
+                    return makeErr("user_aborted", "capture cancelled");
                 }
                 if (sessionState_.signals->closed.load(std::memory_order_acquire)) {
-                    resetSession();
-                    return makeErr("window_not_found", "window closed during capture");
+                    invalidateForCapture(req.generation);
+                    return makeErr("window_gone", "window closed during capture");
                 }
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= deadline) {
@@ -1073,7 +1260,7 @@ public:
                 const DWORD waitResult = WaitForMultipleObjects(2u, handles, FALSE, waitMs);
                 if (waitResult == WAIT_OBJECT_0 + 1u) {
                     resetSession();
-                    return makeErr("user_aborted", "frame capture cancelled");
+                    return makeErr("user_aborted", "capture cancelled");
                 }
                 if (waitResult == WAIT_TIMEOUT) {
                     latest = drainLatestFrame();
@@ -1124,10 +1311,7 @@ public:
                     contentSize.Width != sessionState_.poolSize.Width ||
                     contentSize.Height != sessionState_.poolSize.Height;
                 if (resized) {
-                    sessionState_.stagingTexture = nullptr;
-                    sessionState_.stagingWidth = 0;
-                    sessionState_.stagingHeight = 0;
-                    sessionState_.hasLatestTexture = false;
+                    releaseStagingTexture();
                 }
 
                 hr = ensureStagingTexture(copyW, copyH);
@@ -1175,11 +1359,11 @@ public:
 
             if (isCancelled()) {
                 resetSession();
-                return makeErr("user_aborted", "frame capture cancelled");
+                return makeErr("user_aborted", "capture cancelled");
             }
             if (!sessionState_.signals || sessionState_.signals->closed.load(std::memory_order_acquire)) {
-                resetSession();
-                return makeErr("window_not_found", "window closed during capture");
+                invalidateForCapture(req.generation);
+                return makeErr("window_gone", "window closed during capture");
             }
             if (!sessionState_.hasLatestTexture ||
                 !sessionState_.stagingTexture ||
@@ -1196,20 +1380,20 @@ public:
 
             TargetIdentity postIdentity{};
             if (!validateTargetWindow(req.pid, req.hwnd, postIdentity, errCode, errMsg)) {
-                resetSession();
+                onValidationFailure(req.generation, errCode);
                 return makeErr(errCode, errMsg);
             }
             if (!preIdentity.sameOwner(postIdentity)) {
-                resetSession();
-                return makeErr("window_owner_pid_mismatch", "window identity changed during capture");
+                invalidateForCapture(req.generation);
+                return makeErr("window_gone", "window identity changed during capture");
             }
             if (sessionState_.signals->closed.load(std::memory_order_acquire)) {
-                resetSession();
-                return makeErr("window_not_found", "window closed during capture");
+                invalidateForCapture(req.generation);
+                return makeErr("window_gone", "window closed during capture");
             }
             if (isCancelled()) {
                 resetSession();
-                return makeErr("user_aborted", "frame capture cancelled");
+                return makeErr("user_aborted", "capture cancelled");
             }
 
             const uint32_t srcW = sessionState_.stagingWidth;
@@ -1288,7 +1472,7 @@ public:
 
             if (isCancelled()) {
                 resetSession();
-                return makeErr("user_aborted", "frame capture cancelled");
+                return makeErr("user_aborted", "capture cancelled");
             }
 
             winrt::com_ptr<IWICBitmapScaler> scaler;
@@ -1418,6 +1602,7 @@ public:
             }
 
             std::string hash;
+            auto wipeHash = makeScopeExit([&]() noexcept { wipeString(hash); });
             std::string base64;
             auto wipeBase64 = makeScopeExit([&]() noexcept { wipeString(base64); });
             bool unchanged = false;
@@ -1444,10 +1629,10 @@ public:
                     return makeErr("capture_failed", "failed to hash encoded JPEG");
                 }
 
-                unchanged = !generationChanged && !req.previousHash.empty() && hash == req.previousHash;
+                unchanged = canDedup && !req.previousHash.empty() && hash == req.previousHash;
                 if (isCancelled()) {
                     resetSession();
-                    return makeErr("user_aborted", "frame capture cancelled");
+                    return makeErr("user_aborted", "capture cancelled");
                 }
 
                 if (!unchanged) {
@@ -1475,7 +1660,11 @@ public:
 
             if (isCancelled()) {
                 resetSession();
-                return makeErr("user_aborted", "frame capture cancelled");
+                return makeErr("user_aborted", "capture cancelled");
+            }
+            if (!sessionState_.signals || sessionState_.signals->closed.load(std::memory_order_acquire)) {
+                invalidateForCapture(req.generation);
+                return makeErr("window_gone", "window closed during capture");
             }
 
             hasCompletedCapture_ = true;
@@ -1490,6 +1679,9 @@ public:
 
             CaptureResponse response;
             response.containsImageData = !unchanged;
+            response.isFrameResult = true;
+            response.verifiedIdentity = postIdentity;
+            response.sessionSignals = sessionState_.signals;
             response.line.reserve(512u + (unchanged ? 0u : base64.size()));
             appendIdPrefix(response.line, req.id);
             response.line.append(",\"result\":{\"hash\":");
@@ -1519,6 +1711,10 @@ public:
             return response;
         } catch (winrt::hresult_error const& err) {
             const HRESULT hr = err.code();
+            if (hr == RO_E_CLOSED || hr == E_INVALIDARG || hr == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE)) {
+                invalidateForCapture(req.generation);
+                return makeErr("window_gone", "window cannot be captured");
+            }
             if (isDeviceLost(hr)) {
                 resetBackend(sharedState);
             } else {
@@ -1526,9 +1722,6 @@ public:
             }
             if (hr == E_ACCESSDENIED) {
                 return makeErr("permission_denied", "capture permission denied");
-            }
-            if (hr == RO_E_CLOSED || hr == E_INVALIDARG || hr == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE)) {
-                return makeErr("window_not_found", "window cannot be captured");
             }
             return makeErr("capture_failed", "frame capture failed");
         } catch (...) {
@@ -1538,8 +1731,53 @@ public:
     }
 
 private:
+    void invalidateCurrentGeneration() noexcept {
+        if (highestGeneration_.has_value()) {
+            currentGenerationInvalidated_ = true;
+        }
+        boundIdentity_.reset();
+    }
+
+    bool isCurrentGeneration(std::optional<uint64_t> generation) const noexcept {
+        return generation.has_value() &&
+               highestGeneration_.has_value() &&
+               *generation == *highestGeneration_;
+    }
+
+    bool isBoundToGeneration(std::optional<uint64_t> generation) const noexcept {
+        return generation.has_value() &&
+               boundGeneration_.has_value() &&
+               *boundGeneration_ == *generation;
+    }
+
+    void releaseStagingTexture() noexcept {
+        if (d3dContext_ &&
+            sessionState_.stagingTexture &&
+            sessionState_.hasLatestTexture &&
+            sessionState_.stagingWidth > 0u &&
+            sessionState_.stagingHeight > 0u) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(d3dContext_->Map(sessionState_.stagingTexture.get(), 0u, D3D11_MAP_WRITE, 0u, &mapped)) &&
+                mapped.pData != nullptr) {
+                const uint64_t rowBytes = static_cast<uint64_t>(sessionState_.stagingWidth) * 4ULL;
+                const uint64_t pitch = static_cast<uint64_t>(mapped.RowPitch);
+                if (pitch >= rowBytes) {
+                    auto* dst = static_cast<uint8_t*>(mapped.pData);
+                    for (uint32_t y = 0u; y < sessionState_.stagingHeight; ++y) {
+                        wipeBytes(dst + static_cast<size_t>(y) * static_cast<size_t>(pitch), static_cast<size_t>(rowBytes));
+                    }
+                }
+                d3dContext_->Unmap(sessionState_.stagingTexture.get(), 0u);
+            }
+        }
+        sessionState_.stagingTexture = nullptr;
+        sessionState_.stagingWidth = 0u;
+        sessionState_.stagingHeight = 0u;
+        sessionState_.hasLatestTexture = false;
+    }
+
     void resetAll() noexcept {
-        sessionState_.reset();
+        resetSession();
         winrtDevice_ = nullptr;
         d3dContext_ = nullptr;
         d3dDevice_ = nullptr;
@@ -1556,6 +1794,7 @@ private:
         std::optional<uint64_t> generation,
         std::string_view& errorCode,
         std::string_view& errorMessage) {
+        releaseStagingTexture();
         sessionState_.reset();
 
         auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
@@ -1640,10 +1879,7 @@ private:
             sessionState_.stagingHeight == height) {
             return S_OK;
         }
-        sessionState_.stagingTexture = nullptr;
-        sessionState_.stagingWidth = 0;
-        sessionState_.stagingHeight = 0;
-        sessionState_.hasLatestTexture = false;
+        releaseStagingTexture();
 
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = width;
@@ -1655,7 +1891,7 @@ private:
         desc.SampleDesc.Quality = 0u;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0u;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
         desc.MiscFlags = 0u;
 
         const HRESULT hr = d3dDevice_->CreateTexture2D(&desc, nullptr, sessionState_.stagingTexture.put());
@@ -1769,6 +2005,10 @@ private:
     CaptureSessionState sessionState_{};
     bool hasCompletedCapture_{ false };
     std::optional<uint64_t> lastCompletedGeneration_{};
+    std::optional<uint64_t> highestGeneration_{};
+    bool currentGenerationInvalidated_{ false };
+    std::optional<uint64_t> boundGeneration_{};
+    std::optional<TargetIdentity> boundIdentity_{};
 };
 
 class StdoutWriter {
@@ -1897,22 +2137,42 @@ private:
     }
 
     void workerMain() noexcept {
+        auto markWorkerExited = makeScopeExit([&]() noexcept {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                workerExited_ = true;
+            }
+            releaseCv_.notify_all();
+        });
+
         try {
             ApartmentGuard apartment;
             CaptureEngine engine;
+            auto lastCaptureActivity = std::chrono::steady_clock::now();
 
             for (;;) {
+                std::optional<uint64_t> releaseSeq;
                 std::optional<uint64_t> pingId;
                 std::optional<CaptureRequest> captureReq;
                 bool shouldExit = false;
+                bool idleExpired = false;
+                const bool sessionHeld = engine.hasActiveSession();
 
                 {
                     std::unique_lock<std::mutex> lock(stateMutex_);
-                    cv_.wait(lock, [&]() noexcept {
+                    auto hasWork = [&]() noexcept {
                         return shuttingDown_.load(std::memory_order_acquire) ||
+                               releaseRequestedSeq_ > releaseCompletedSeq_ ||
                                !pendingPings_.empty() ||
                                pendingCapture_.has_value();
-                    });
+                    };
+                    if (sessionHeld) {
+                        const auto idleDeadline =
+                            lastCaptureActivity + std::chrono::milliseconds(kIdleSessionReleaseMs);
+                        idleExpired = !cv_.wait_until(lock, idleDeadline, hasWork);
+                    } else {
+                        cv_.wait(lock, hasWork);
+                    }
 
                     if (shuttingDown_.load(std::memory_order_acquire)) {
                         if (pendingCapture_.has_value()) {
@@ -1920,6 +2180,13 @@ private:
                             pendingCapture_.reset();
                         } else {
                             shouldExit = true;
+                        }
+                    } else if (releaseRequestedSeq_ > releaseCompletedSeq_) {
+                        if (pendingCapture_.has_value()) {
+                            captureReq = std::move(pendingCapture_);
+                            pendingCapture_.reset();
+                        } else {
+                            releaseSeq = releaseRequestedSeq_;
                         }
                     } else if (!pendingPings_.empty()) {
                         pingId = pendingPings_.front();
@@ -1934,6 +2201,23 @@ private:
                     break;
                 }
 
+                if (idleExpired && !releaseSeq.has_value() && !pingId.has_value() && !captureReq.has_value()) {
+                    engine.resetSession();
+                    continue;
+                }
+
+                if (releaseSeq.has_value()) {
+                    engine.resetSession();
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex_);
+                        if (*releaseSeq > releaseCompletedSeq_) {
+                            releaseCompletedSeq_ = *releaseSeq;
+                        }
+                    }
+                    releaseCv_.notify_all();
+                    continue;
+                }
+
                 if (pingId.has_value()) {
                     const bool ready = engine.ensureBackend(backendState_);
                     stdoutWriter_.write(buildPingLine(*pingId, ready));
@@ -1941,23 +2225,100 @@ private:
                 }
 
                 if (captureReq.has_value()) {
+                    auto wipeReqHash = makeScopeExit([&]() noexcept {
+                        wipeString(captureReq->previousHash);
+                    });
                     CaptureResponse response;
+                    auto wipeResponse = makeScopeExit([&]() noexcept {
+                        if (response.containsImageData) {
+                            wipeString(response.line);
+                        }
+                    });
+                    auto replaceWithError = [&](std::string_view code, std::string_view message) {
+                        if (response.containsImageData) {
+                            wipeString(response.line);
+                            response.containsImageData = false;
+                        }
+                        response.isFrameResult = false;
+                        response.line = buildErrorLine(captureReq->id, code, message);
+                    };
+
                     if (shuttingDown_.load(std::memory_order_acquire) || cancelled_.load(std::memory_order_acquire)) {
                         engine.resetSession();
-                        response.line = buildErrorLine(captureReq->id, "user_aborted", "frame capture cancelled");
+                        response.line = buildErrorLine(captureReq->id, "user_aborted", "capture cancelled");
                     } else {
                         response = engine.capture(*captureReq, cancelled_, cancelEvent_.get(), backendState_);
                     }
 
+                    // Re-verify lock state, target identity, and WGC item closure after encoding,
+                    // immediately before taking stateMutex_ to write the response.
+                    if (response.isFrameResult) {
+                        TargetIdentity finalIdentity{};
+                        std::string_view errCode;
+                        std::string_view errMsg;
+                        if (shuttingDown_.load(std::memory_order_acquire) ||
+                            cancelled_.load(std::memory_order_acquire)) {
+                            replaceWithError("user_aborted", "capture cancelled");
+                            engine.resetSession();
+                        } else if (!checkSessionUnlocked()) {
+                            replaceWithError("screen_locked", "the Windows session is locked");
+                            engine.resetSession();
+                        } else if (!validateTargetWindow(captureReq->pid, captureReq->hwnd, finalIdentity, errCode, errMsg)) {
+                            replaceWithError(errCode, errMsg);
+                            engine.onValidationFailure(captureReq->generation, errCode);
+                        } else if (!finalIdentity.sameOwner(response.verifiedIdentity) ||
+                                   !engine.matchesBoundIdentity(captureReq->generation, finalIdentity)) {
+                            replaceWithError("window_gone", "window identity changed during capture");
+                            engine.invalidateForCapture(captureReq->generation);
+                        } else if (!response.sessionSignals ||
+                                   response.sessionSignals->closed.load(std::memory_order_acquire)) {
+                            replaceWithError("window_gone", "window closed during capture");
+                            engine.invalidateForCapture(captureReq->generation);
+                        }
+                    }
+
+                    bool needResetSession = false;
+                    bool needInvalidateGeneration = false;
                     {
                         std::lock_guard<std::mutex> lock(stateMutex_);
+                        if (response.isFrameResult) {
+                            const bool isAborted =
+                                shuttingDown_.load(std::memory_order_acquire) ||
+                                releaseRequestedSeq_ > releaseCompletedSeq_ ||
+                                cancelled_.load(std::memory_order_acquire);
+                            const bool isClosed =
+                                !response.sessionSignals ||
+                                response.sessionSignals->closed.load(std::memory_order_acquire);
+                            if (isAborted) {
+                                replaceWithError("user_aborted", "capture cancelled");
+                                needResetSession = true;
+                            } else if (isClosed) {
+                                replaceWithError("window_gone", "window closed during capture");
+                                needInvalidateGeneration = true;
+                                needResetSession = true;
+                            } else {
+                                const FastWindowCheck quick = fastCheckWindowStillValid(response.verifiedIdentity);
+                                if (quick == FastWindowCheck::Gone) {
+                                    replaceWithError("window_gone", "window is no longer valid");
+                                    needInvalidateGeneration = true;
+                                    needResetSession = true;
+                                } else if (quick == FastWindowCheck::NotVisible) {
+                                    replaceWithError("window_not_visible", "window is no longer visible");
+                                    needResetSession = true;
+                                }
+                            }
+                        }
+                        // Strict lock order: stateMutex_ -> stdoutWriter_.mutex_ (never reversed).
+                        stdoutWriter_.write(response.line);
                         activeCaptureId_ = 0;
                     }
 
-                    stdoutWriter_.write(response.line);
-                    if (response.containsImageData) {
-                        wipeString(response.line);
+                    if (needInvalidateGeneration) {
+                        engine.invalidateForCapture(captureReq->generation);
+                    } else if (needResetSession) {
+                        engine.resetSession();
                     }
+                    lastCaptureActivity = std::chrono::steady_clock::now();
                 }
             }
         } catch (...) {
@@ -1974,6 +2335,7 @@ private:
                 pendingCapture_.reset();
                 droppedPings.swap(pendingPings_);
             }
+            releaseCv_.notify_all();
             for (uint64_t id : droppedPings) {
                 stdoutWriter_.write(buildPingLine(id, false));
             }
@@ -2031,6 +2393,10 @@ private:
                 handleFrameCapture(reqId, obj);
                 return true;
             }
+            if (method == L"release") {
+                handleRelease(reqId, obj);
+                return true;
+            }
             if (method == L"cancel") {
                 handleCancel(reqId, obj);
                 return true;
@@ -2083,7 +2449,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             workerDead = workerExited_;
-            busy = (activeCaptureId_ != 0 || pendingCapture_.has_value());
+            busy = (activeCaptureId_ != 0 || pendingCapture_.has_value() || releaseRequestedSeq_ > releaseCompletedSeq_);
         }
         if (workerDead) {
             stdoutWriter_.write(buildErrorLine(reqId, "capture_failed", "capture worker is unavailable"));
@@ -2181,7 +2547,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             workerDead = workerExited_;
-            busy = (activeCaptureId_ != 0 || pendingCapture_.has_value());
+            busy = (activeCaptureId_ != 0 || pendingCapture_.has_value() || releaseRequestedSeq_ > releaseCompletedSeq_);
             if (!workerDead && !busy) {
                 activeCaptureId_ = reqId;
                 cancelled_.store(false, std::memory_order_release);
@@ -2198,6 +2564,37 @@ private:
             return;
         }
         cv_.notify_one();
+    }
+
+    void handleRelease(uint64_t reqId, wdj::JsonObject const& obj) {
+        if (wdj::IJsonValue paramsVal = tryGetNamed(obj, L"params")) {
+            if (paramsVal.ValueType() != wdj::JsonValueType::Object ||
+                paramsVal.GetObject().Size() != 0u) {
+                stdoutWriter_.write(buildErrorLine(reqId, "invalid_request", "release params must be an empty object"));
+                return;
+            }
+        }
+
+        uint64_t targetSeq = 0;
+        bool alreadyExited = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            if (workerExited_) {
+                alreadyExited = true;
+            } else {
+                cancelled_.store(true, std::memory_order_release);
+                SetEvent(cancelEvent_.get());
+                targetSeq = ++releaseRequestedSeq_;
+            }
+        }
+        if (!alreadyExited) {
+            cv_.notify_all();
+            std::unique_lock<std::mutex> lock(stateMutex_);
+            releaseCv_.wait(lock, [&]() noexcept {
+                return workerExited_ || releaseCompletedSeq_ >= targetSeq;
+            });
+        }
+        stdoutWriter_.write(buildReleaseLine(reqId));
     }
 
     void handleCancel(uint64_t reqId, wdj::JsonObject const& obj) {
@@ -2221,7 +2618,9 @@ private:
         bool didCancel = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            if (activeCaptureId_ != 0 && activeCaptureId_ == targetId) {
+            if (activeCaptureId_ != 0 &&
+                activeCaptureId_ == targetId &&
+                !cancelled_.load(std::memory_order_acquire)) {
                 cancelled_.store(true, std::memory_order_release);
                 SetEvent(cancelEvent_.get());
                 didCancel = true;
@@ -2234,11 +2633,14 @@ private:
     HandleGuard cancelEvent_{};
     std::mutex stateMutex_{};
     std::condition_variable cv_{};
+    std::condition_variable releaseCv_{};
     std::atomic<bool> shuttingDown_{ false };
     std::atomic<bool> cancelled_{ false };
     std::atomic<BackendState> backendState_{ BackendState::Unknown };
     bool workerExited_{ false };
     uint64_t activeCaptureId_{ 0 };
+    uint64_t releaseRequestedSeq_{ 0 };
+    uint64_t releaseCompletedSeq_{ 0 };
     std::optional<CaptureRequest> pendingCapture_{};
     std::vector<uint64_t> pendingPings_{};
     std::optional<uint64_t> shutdownResponseId_{};
