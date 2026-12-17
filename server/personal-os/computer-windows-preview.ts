@@ -534,25 +534,32 @@ export class WindowsComputerPreviewDriver {
 
   /**
    * Explicitly releases the helper's WGC session, frame pool, and staging texture even when idle.
-   * If the helper fails to acknowledge within `releaseTimeoutMs`, it is immediately terminated.
+   * Returns whether release was affirmatively confirmed and whether the helper's current generation
+   * was invalidated (e.g. `Closed` before release, or the helper failed/timed out and was recycled).
    */
-  async release(): Promise<void> {
-    if (this.stopped.signal.aborted) return;
+  async release(): Promise<{ released: boolean; invalidated: boolean }> {
+    if (this.stopped.signal.aborted) return { released: false, invalidated: true };
     if (this.opening) {
       await this.opening.catch(() => {});
     }
     const channel = this.channel;
-    if (!channel) return;
+    if (!channel) return { released: false, invalidated: false };
     try {
       const signal = AbortSignal.any([this.stopped.signal, AbortSignal.timeout(this.releaseTimeoutMs)]);
       const reply = await this.sendRequest("release", {}, signal, channel);
       if (!reply || typeof reply !== "object" || Array.isArray(reply) || (reply as { released?: unknown }).released !== true) {
         throw new Error("Windows preview helper did not confirm release");
       }
+      const invalidatedRaw = (reply as { invalidated?: unknown }).invalidated;
+      if (invalidatedRaw !== undefined && typeof invalidatedRaw !== "boolean") {
+        throw new Error("Windows preview helper returned invalid release invalidation flag");
+      }
+      return { released: true, invalidated: invalidatedRaw === true };
     } catch {
       if (this.channel === channel) {
         this.disconnect(new Error("Windows preview helper release failed"), true, true);
       }
+      return { released: false, invalidated: true };
     }
   }
 

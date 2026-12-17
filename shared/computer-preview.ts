@@ -95,6 +95,8 @@ export type ComputerFrameMessage = {
   seq: number;
   /** The `device.computer` call whose resolved window this is. Core forwards only frames of the watched task. */
   callId: string;
+  /** Monotonic preview target generation on the sending device (positive safe integer). */
+  generation?: number;
   capturedAt: number;
   window: { pid: number; windowId: number; app?: string; title?: string };
   width: number;
@@ -108,6 +110,8 @@ export type ComputerPreviewPausedMessage = {
   type: "computer.preview.paused";
   streamId: string;
   callId?: string;
+  /** Monotonic preview target generation on the sending device (positive safe integer). */
+  generation?: number;
   reason: ComputerPreviewPauseReason;
 };
 

@@ -71,6 +71,7 @@ function parseComputerFrame(event: Record<string, unknown>): { frame: ComputerFr
   if (typeof event.streamId !== "string" || event.streamId.length === 0 || event.streamId.length > 128) return null;
   if (typeof event.seq !== "number" || !Number.isSafeInteger(event.seq) || event.seq < 0 || event.seq > PREVIEW_MAX_SEQ) return null;
   if (typeof event.callId !== "string" || event.callId.length === 0 || event.callId.length > 128) return null;
+  if (event.generation !== undefined && (typeof event.generation !== "number" || !Number.isSafeInteger(event.generation) || event.generation < 1)) return null;
   if (typeof event.capturedAt !== "number" || !Number.isFinite(event.capturedAt) || event.capturedAt < 0) return null;
   if (!isValidPreviewDimensions(event.width, event.height)) return null;
   const rawWin = event.window;
@@ -102,6 +103,7 @@ function parseComputerFrame(event: Record<string, unknown>): { frame: ComputerFr
       streamId: event.streamId,
       seq: event.seq,
       callId: event.callId,
+      ...(typeof event.generation === "number" ? { generation: event.generation } : {}),
       capturedAt: event.capturedAt,
       window: {
         pid: win.pid,
@@ -120,11 +122,13 @@ function parseComputerFrame(event: Record<string, unknown>): { frame: ComputerFr
 function parseComputerPaused(event: Record<string, unknown>): ComputerPreviewPausedMessage | null {
   if (typeof event.streamId !== "string" || event.streamId.length === 0 || event.streamId.length > 128) return null;
   if (event.callId !== undefined && (typeof event.callId !== "string" || event.callId.length === 0 || event.callId.length > 128)) return null;
+  if (event.generation !== undefined && (typeof event.generation !== "number" || !Number.isSafeInteger(event.generation) || event.generation < 1)) return null;
   if (typeof event.reason !== "string" || !PREVIEW_PAUSE_REASONS.has(event.reason as ComputerPreviewPauseReason)) return null;
   return {
     type: "computer.preview.paused",
     streamId: event.streamId,
     ...(typeof event.callId === "string" ? { callId: event.callId } : {}),
+    ...(typeof event.generation === "number" ? { generation: event.generation } : {}),
     reason: event.reason as ComputerPreviewPauseReason,
   };
 }

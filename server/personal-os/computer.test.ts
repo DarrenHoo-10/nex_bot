@@ -1333,14 +1333,14 @@ describe("computer preview target and capture", () => {
       steps: [
         { wait_for: { role: "button", name: "Save", enabled: true, timeout_ms: 5000 } },
         { wait_for: { text: "OK", gone: true } },
-        { expect: { role: "textbox", value: "", selected: false } },
+        { expect: { role: "textbox", value: "ready", selected: false } },
       ],
     }, 1000);
     const cuaCheckSteps = fCua.calls.at(-1)!.args.steps as Array<Record<string, unknown>>;
     expect(cuaCheckSteps).toEqual([
       { wait_for: { role: "button", name: "Save", enabled: true, timeout_ms: 5000, pid: winA.pid, window_id: winA.window_id } },
       { wait_for: { text: "OK", gone: true, pid: winA.pid, window_id: winA.window_id } },
-      { expect: { role: "textbox", value: "", selected: false, pid: winA.pid, window_id: winA.window_id } },
+      { expect: { role: "textbox", value: "ready", selected: false, pid: winA.pid, window_id: winA.window_id } },
     ]);
     await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: { gone: true } }] }, 1000)).rejects.toThrow("role、name 或 text");
     await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { gone: true } }] }, 1000)).rejects.toThrow("role、name 或 text");
@@ -1349,6 +1349,10 @@ describe("computer preview target and capture", () => {
     await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { text: "hi", timeout_ms: 10001 } }] }, 1000)).rejects.toThrow("timeout_ms");
     await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { text: "hi", timeout_ms: -1 } }] }, 1000)).rejects.toThrow("timeout_ms");
     await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { text: "hi", timeout_ms: 1.5 } }] }, 1000)).rejects.toThrow("timeout_ms");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: { role: "textbox", value: "" } }] }, 1000)).rejects.toThrow("非空字符串");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: { role: "textbox", value: "   " } }] }, 1000)).rejects.toThrow("非空字符串");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: { role: "textbox", value_contains: "" } }] }, 1000)).rejects.toThrow("非空字符串");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { role: "textbox", value_contains: "  " } }] }, 1000)).rejects.toThrow("非空字符串");
   });
 
   it("never grants preview eligibility to batch default window A when all actions operate on B without observing A", async () => {

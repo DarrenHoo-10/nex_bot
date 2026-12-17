@@ -36,7 +36,7 @@ const JPEG = ${JSON.stringify(JPEG_320_240)};
 const SUPPORTED = ${JSON.stringify(opts.supported ?? true)};
 const HANG_WID = ${JSON.stringify(opts.hangWindowId ?? -1)};
 const HANG_RELEASE = ${JSON.stringify(opts.hangRelease ?? false)};
-const RELEASE_RESULT = ${JSON.stringify("releaseResult" in opts ? opts.releaseResult : { released: true })};
+const RELEASE_RESULT = ${JSON.stringify("releaseResult" in opts ? opts.releaseResult : { released: true, invalidated: false })};
 const IGNORE_CANCEL = ${JSON.stringify(opts.ignoreCancel ?? false)};
 let activeId = null;
 const rl = readline.createInterface({ input: process.stdin });
@@ -150,7 +150,7 @@ describe("WindowsComputerPreviewDriver and ComputerExecutor integration", () => 
     expect(frameLog?.params).toEqual({ pid: 100, window_id: 200, max_dimension: 960, quality: 0.55, generation: 3 });
 
     // Explicit release drops WGC session even when idle and keeps helper alive.
-    await driver.release();
+    expect(await driver.release()).toEqual({ released: true, invalidated: false });
     expect(f.readLog().some((e) => e.method === "release")).toBe(true);
     expect(driver.supportsPreview).toBe(true);
   });
@@ -225,10 +225,20 @@ describe("WindowsComputerPreviewDriver and ComputerExecutor integration", () => 
     );
     cleanups.push(() => dRel.shutdown());
     expect(await dRel.probe()).toBe(true);
-    await dRel.release();
+    expect(await dRel.release()).toEqual({ released: false, invalidated: true });
     expect(dRel.supportsPreview).toBe(false);
 
-    for (const badResult of [null, { released: false }, {}]) {
+    const fInv = createFakeHelperFixture({ releaseResult: { released: true, invalidated: true } });
+    const dInv = new WindowsComputerPreviewDriver(
+      { binary: fInv.binary },
+      { expectedSha256: fInv.sha256, spawnImpl: fInv.spawnImpl, releaseTimeoutMs: 200, shutdownGraceMs: 20, reprobeBaseDelayMs: 0 },
+    );
+    cleanups.push(() => dInv.shutdown());
+    expect(await dInv.probe()).toBe(true);
+    expect(await dInv.release()).toEqual({ released: true, invalidated: true });
+    expect(dInv.supportsPreview).toBe(true);
+
+    for (const badResult of [null, { released: false }, {}, { released: true, invalidated: "yes" }]) {
       const fBad = createFakeHelperFixture({ releaseResult: badResult });
       const dBad = new WindowsComputerPreviewDriver(
         { binary: fBad.binary },
@@ -236,7 +246,7 @@ describe("WindowsComputerPreviewDriver and ComputerExecutor integration", () => 
       );
       cleanups.push(() => dBad.shutdown());
       expect(await dBad.probe()).toBe(true);
-      await dBad.release();
+      expect(await dBad.release()).toEqual({ released: false, invalidated: true });
       expect(dBad.supportsPreview).toBe(false);
     }
 

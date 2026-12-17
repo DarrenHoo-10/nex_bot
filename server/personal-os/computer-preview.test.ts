@@ -1421,6 +1421,89 @@ describe("computer preview viewer stream", () => {
     await Promise.all([vLate.closed, v1.closed]);
   });
 
+  it("uses generation on no_window to scrub older cached frame when a newer target is revoked before its first frame, while keeping newer frames on delayed revocation", async () => {
+    const f = await createFixture({ keepaliveMs: 5_000, recheckMs: 5_000, deviceResyncMinIntervalMs: 30 });
+    const dev = await connectDevice(f.origin, f.api, { name: "WinGen", platform: "windows", computer: true, computerPreview: true });
+    const ctx = seedTask(f.app, { status: "running" });
+    const callA = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "succeeded", createdAt: 1000 });
+    const callB = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "succeeded", createdAt: 2000 });
+    const callC = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "succeeded", createdAt: 3000 });
+
+    const v1 = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    const start = await until(() => dev.previewControls().find((c) => c.active === true), "stream start");
+    const activeStream = (f.app.computerPreview as unknown as { streamsById: Map<string, { allowedCallIds: Set<string> }> }).streamsById.get(start.streamId)!;
+
+    // 1a. A sends frame (gen 1); B is revoked (gen 3) before sending any frame -> scrubs A and pauses v1 (no replay).
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 1,
+      callId: callA.callId,
+      generation: 1,
+      capturedAt: 100,
+      window: { pid: 1, windowId: 2, app: "Notepad", title: "A" },
+      width: 320,
+      height: 240,
+      jpeg: makeJpeg(320, 240, 1).toString("base64"),
+    });
+    await until(() => v1.bins.length === 1, "v1 received frame A");
+    dev.send({ type: "computer.preview.paused", streamId: start.streamId, callId: callB.callId, generation: 3, reason: "no_window" });
+    await until(() => v1.msgs.some((m) => m.type === "state" && m.status === "paused" && m.reason === "no_window"), "v1 paused when B revoked before first frame");
+    const vAfterB = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => vAfterB.msgs.some((m) => m.type === "state" && m.status === "paused" && m.reason === "no_window"), "vAfterB does not receive stale A");
+    expect(vAfterB.bins).toHaveLength(0);
+    vAfterB.close();
+    await vAfterB.closed;
+
+    // 1b. Same when B is outside allowedCallIds -> scrubs A and moves v1 to waiting (no replay).
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 2,
+      callId: callA.callId,
+      generation: 4,
+      capturedAt: 200,
+      window: { pid: 1, windowId: 2, app: "Notepad", title: "A2" },
+      width: 320,
+      height: 240,
+      jpeg: makeJpeg(320, 240, 2).toString("base64"),
+    });
+    await until(() => v1.bins.length === 2, "v1 received frame A2");
+    activeStream.allowedCallIds.delete(callB.callId);
+    const waitCursor = v1.msgs.length;
+    dev.send({ type: "computer.preview.paused", streamId: start.streamId, callId: callB.callId, generation: 6, reason: "no_window" });
+    await until(() => v1.msgs.slice(waitCursor).some((m) => m.type === "state" && m.status === "waiting"), "v1 moved to waiting when disallowed B revoked");
+    const vAfterB2 = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => vAfterB2.msgs.some((m) => m.type === "state" && m.status === "waiting"), "vAfterB2 waits without stale A2");
+    expect(vAfterB2.bins).toHaveLength(0);
+    vAfterB2.close();
+    await vAfterB2.closed;
+
+    // 2. C sends frame (gen 7); delayed no_window for older A (gen 5) arrives -> preserves C.
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 3,
+      callId: callC.callId,
+      generation: 7,
+      capturedAt: 300,
+      window: { pid: 1, windowId: 3, app: "Notepad", title: "C" },
+      width: 320,
+      height: 240,
+      jpeg: makeJpeg(320, 240, 3).toString("base64"),
+    });
+    await until(() => v1.bins.length === 3, "v1 received frame C");
+    const afterCCursor = v1.msgs.length;
+    dev.send({ type: "computer.preview.paused", streamId: start.streamId, callId: callA.callId, generation: 5, reason: "no_window" });
+    await wait(30);
+    expect(v1.msgs.slice(afterCCursor).some((m) => m.type === "state" && (m.status === "paused" || m.status === "waiting"))).toBe(false);
+    const vCheckC = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => vCheckC.bins.length === 1, "vCheckC still receives newer cached frame C");
+    vCheckC.close();
+    v1.close();
+    await Promise.all([vCheckC.closed, v1.closed]);
+  });
+
   it("destroys pending upgrade sockets when hub.close() runs during async authorize", async () => {
     const f = await createFixture();
     let releaseAuth!: () => void;

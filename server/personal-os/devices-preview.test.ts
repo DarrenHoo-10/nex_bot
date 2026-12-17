@@ -287,6 +287,9 @@ describe("devices.ts computer preview & cancel race", () => {
     dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 0 }, width: 10, height: 10 });
     dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 2 }, width: PREVIEW_MAX_FRAME_EDGE, height: PREVIEW_MAX_FRAME_EDGE });
     dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 2 }, width: 960, height: 540, jpeg: makeJpeg(320, 240).toString("base64") });
+    // 8. Non-positive or fractional generation
+    dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", generation: 0, capturedAt: 1, window: { pid: 1, windowId: 2 }, width: 10, height: 10 });
+    dev.send({ type: "computer.preview.paused", streamId: "s-1", callId: "c1", generation: 1.5, reason: "no_window" });
 
     // Valid frame with JPEG whose SOF0 matches 960x540
     const jpegPayload = makeJpeg(960, 540);
@@ -295,6 +298,7 @@ describe("devices.ts computer preview & cancel race", () => {
       streamId: "s-1",
       seq: 3,
       callId: "c1",
+      generation: 5,
       capturedAt: 123456,
       window: { pid: 42, windowId: 99, app: "Safari", title: "Docs" },
       width: 960,
@@ -317,13 +321,15 @@ describe("devices.ts computer preview & cancel race", () => {
       type: "computer.preview.paused",
       streamId: "s-1",
       callId: "c1",
+      generation: 5,
       reason: "window_hidden",
     });
 
     await until(() => received.length === 2 && pausedEvents.length === 1, "valid preview events");
-    expect(app.gateway.droppedPreviewMessages).toBe(12);
+    expect(app.gateway.droppedPreviewMessages).toBe(14);
     expect(dev.ws.readyState).toBe(WebSocket.OPEN);
     expect(received[0].frame.seq).toBe(3);
+    expect(received[0].frame.generation).toBe(5);
     expect(Buffer.from(received[0].bytes!).equals(jpegPayload)).toBe(true);
     expect(received[1].frame.seq).toBe(4);
     expect(received[1].bytes).toBeUndefined();
@@ -331,6 +337,7 @@ describe("devices.ts computer preview & cancel race", () => {
       type: "computer.preview.paused",
       streamId: "s-1",
       callId: "c1",
+      generation: 5,
       reason: "window_hidden",
     });
   });

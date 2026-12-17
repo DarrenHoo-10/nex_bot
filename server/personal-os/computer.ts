@@ -492,14 +492,9 @@ function encodeCuaCheckStep(
         throw new Error(`CUA run_steps 的 ${key} 条件不支持字段 ${field}`);
       }
     }
-    for (const strKey of ["role", "name", "text"] as const) {
+    for (const strKey of ["role", "name", "text", "value", "value_contains"] as const) {
       if (rawPred[strKey] !== undefined && (typeof rawPred[strKey] !== "string" || rawPred[strKey].trim().length === 0)) {
         throw new Error(`CUA run_steps 的 ${key} 条件字段 ${strKey} 须为非空字符串`);
-      }
-    }
-    for (const strKey of ["value", "value_contains"] as const) {
-      if (rawPred[strKey] !== undefined && typeof rawPred[strKey] !== "string") {
-        throw new Error(`CUA run_steps 的 ${key} 条件字段 ${strKey} 须为字符串`);
       }
     }
     for (const boolKey of ["gone", "enabled", "selected"] as const) {
@@ -634,7 +629,7 @@ export class ComputerExecutor {
   private windowsPreviewProbing?: Promise<boolean>;
 
   /** Fired when `supportsPreview()` changes (e.g. Windows probe or macOS `ping`/downgrade). */
-  onCapabilityChange?: () => void;
+  onCapabilityChange?: (supported?: boolean) => void;
   /** Fired whenever `previewTarget` switches or is cleared. */
   onPreviewTargetChange?: (
     target: PreviewTarget | undefined,
@@ -744,7 +739,7 @@ export class ComputerExecutor {
         ...(this.options.windowsPreviewExpectedSha256 !== undefined
           ? { expectedSha256: this.options.windowsPreviewExpectedSha256 }
           : {}),
-        onCapabilityChange: () => this.onCapabilityChange?.(),
+        onCapabilityChange: (supported) => this.onCapabilityChange?.(supported),
       });
     }
     const driver = this.windowsPreview;
@@ -754,9 +749,14 @@ export class ComputerExecutor {
     return this.windowsPreviewProbing;
   }
 
+  /** True when live preview runs in the separate Windows WGC helper process (whose identity bindings live in-process). */
+  get usesWindowsPreviewHelper(): boolean {
+    return this.platform === "win32";
+  }
+
   /** Releases any held WGC capture session in the Windows preview helper (no-op on other platforms). */
-  async releasePreviewSession(): Promise<void> {
-    await this.windowsPreview?.release();
+  async releasePreviewSession(): Promise<{ released: boolean; invalidated: boolean }> {
+    return (await this.windowsPreview?.release()) ?? { released: false, invalidated: false };
   }
 
   get previewTarget(): PreviewTarget | undefined {

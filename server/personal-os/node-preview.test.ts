@@ -252,6 +252,7 @@ describe("DeviceNode computer preview streaming", () => {
       streamId: "stream-1",
       seq: 1,
       callId: "call-1",
+      generation: 1,
       capturedAt: 1_700_000_000_000,
       window: { pid: 812, windowId: 3616, app: "Safari", title: "Docs" },
       width: 800,
@@ -776,7 +777,7 @@ describe("DeviceNode computer preview streaming", () => {
 
     // Stopping or revoking the active target invokes releasePreviewSession, even when idle.
     let releases = 0;
-    f.node.computer.releasePreviewSession = async () => { releases += 1; };
+    f.node.computer.releasePreviewSession = async () => { releases += 1; return { released: true, invalidated: false }; };
     await f.sendPreview("stream-auth", true, { version: 8, allowedCallIds: [] });
     expect(releases).toBeGreaterThanOrEqual(1);
     const beforeStop = releases;
@@ -863,7 +864,68 @@ describe("DeviceNode computer preview streaming", () => {
       type: "computer.preview.paused",
       streamId: "stream-rev",
       callId: "call-rev",
+      generation: 2,
       reason: "no_window",
     });
+  });
+
+  it("blocks recapturing the same generation on Windows after release reports invalidated or the helper drops", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const f = createNodeFixture();
+    (f.node.computer as unknown as { platform: NodeJS.Platform }).platform = "win32";
+    let supported = true;
+    f.node.computer.supportsPreview = () => supported;
+    let nextRelease: { released: boolean; invalidated: boolean } = { released: true, invalidated: false };
+    let winCaptures = 0;
+    f.node.computer.releasePreviewSession = async () => nextRelease;
+    f.node.computer.capturePreviewFrame = async () => {
+      winCaptures += 1;
+      return {
+        hash: `h-${winCaptures}`,
+        unchanged: false,
+        width: 640,
+        height: 480,
+        frame: { x: 0, y: 0, width: 640, height: 480 },
+        capturedAt: now(),
+        mimeType: "image/jpeg",
+        jpeg: "b2s=",
+      };
+    };
+    f.node.sendHello();
+
+    // 1. Window closed while idle/stopping: release confirms released:true with invalidated:true.
+    await f.runComputerCall("w1", "get_window_state", { pid: 812, window_id: 100 });
+    await f.sendPreview("sw1", true, { version: 1, allowedCallIds: ["w1", "w2", "w3"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(winCaptures).toBe(1);
+    nextRelease = { released: true, invalidated: true };
+    await f.sendPreview("sw1", false);
+    await vi.advanceTimersByTimeAsync(0);
+    nextRelease = { released: true, invalidated: false };
+    await f.sendPreview("sw2", true, { version: 1, allowedCallIds: ["w1", "w2", "w3"], resync: true });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(winCaptures).toBe(1);
+    expect(f.paused().at(-1)).toMatchObject({ reason: "window_gone", callId: "w1" });
+
+    // 2. Helper crashes/recycles (onCapabilityChange(false)): same generation stays blocked after reprobe.
+    await f.runComputerCall("w2", "get_window_state", { pid: 812, window_id: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(winCaptures).toBe(2);
+    supported = false;
+    f.node.computer.onCapabilityChange?.(false);
+    await vi.advanceTimersByTimeAsync(0);
+    supported = true;
+    f.node.computer.onCapabilityChange?.(true);
+    await f.sendPreview("sw3", true, { version: 1, allowedCallIds: ["w1", "w2", "w3"], resync: true });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(winCaptures).toBe(2);
+    expect(f.paused().at(-1)).toMatchObject({ reason: "window_gone", callId: "w2" });
+
+    // 3. New confirmed target advances generation and resumes capture.
+    await f.runComputerCall("w3", "get_window_state", { pid: 812, window_id: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(winCaptures).toBe(3);
+    expect(f.frames().at(-1)).toMatchObject({ callId: "w3", generation: 3 });
   });
 });

@@ -378,7 +378,7 @@ interface PreviewStream {
   lastFrameSentAt?: number;
   lastPollStartedAt?: number;
   lastPausedKey?: string;
-  pendingRevokedCallIds: string[];
+  pendingRevokedCallIds: Array<{ callId: string; generation?: number }>;
   inFlight: boolean;
   inFlightCallId?: string;
   inFlightTargetGeneration?: number;
@@ -449,7 +449,10 @@ export class DeviceNode {
   private prevCpuSample?: CpuSnapshot;
   private preview?: PreviewStream;
   private previewInFlight?: Promise<void>;
-  /** Highest `previewGeneration` known to have ended with `window_gone`; survives helper restarts. */
+  private previewReleaseInFlight?: Promise<void>;
+  /** Highest `previewGeneration` dispatched to the capture driver/helper. */
+  private lastDispatchedPreviewGeneration = 0;
+  /** Highest `previewGeneration` known to have ended with `window_gone` or lost helper identity; survives helper restarts. */
   private invalidatedPreviewGeneration = 0;
   bridge?: CliAgentBridge;
   private clearPreviewDedup(stream: PreviewStream) {
@@ -459,24 +462,60 @@ export class DeviceNode {
     stream.lastPausedKey = undefined;
     stream.lastFrameSentAt = undefined;
   }
-  private onComputerPreviewTargetChanged(previous?: PreviewTarget) {
+  private invalidatePreviewGeneration(generation: number) {
+    if (generation > this.invalidatedPreviewGeneration) {
+      this.invalidatedPreviewGeneration = generation;
+    }
+  }
+  private markPreviewHelperStateLost() {
+    if (!this.computer.usesWindowsPreviewHelper) return;
+    const currentTargetGen = this.computer.previewTarget ? this.computer.previewGeneration : 0;
+    const highest = Math.max(this.lastDispatchedPreviewGeneration, currentTargetGen);
+    if (highest > 0) this.invalidatePreviewGeneration(highest);
+  }
+  private releasePreviewSession() {
+    const trackedGen = Math.max(
+      this.lastDispatchedPreviewGeneration,
+      this.computer.previewTarget ? this.computer.previewGeneration : 0,
+    );
+    const prev = this.previewReleaseInFlight;
+    const run = (async () => {
+      if (prev) await prev.catch(() => {});
+      try {
+        const result = await this.computer.releasePreviewSession();
+        if (result?.invalidated) {
+          this.invalidatePreviewGeneration(trackedGen);
+        }
+      } catch {
+        if (this.computer.usesWindowsPreviewHelper) {
+          this.invalidatePreviewGeneration(trackedGen);
+        }
+      }
+    })();
+    const tracked = run.finally(() => {
+      if (this.previewReleaseInFlight === tracked) this.previewReleaseInFlight = undefined;
+    });
+    this.previewReleaseInFlight = tracked;
+  }
+  private onComputerPreviewTargetChanged(previous?: PreviewTarget, generation = this.computer.previewGeneration) {
     const next = this.computer.previewTarget;
     if (!next || "desktop" in next) {
       // Drop any held WGC window capture session immediately when target is revoked or switches to desktop.
-      void this.computer.releasePreviewSession();
+      this.releasePreviewSession();
     }
     const stream = this.preview;
     if (!stream) return;
     this.clearPreviewDedup(stream);
     stream.captureAbort?.abort();
     if (!next && previous?.callId && this.isPreviewActive(stream)) {
-      // Notify Core with the revoked callId so that task's cached frame is immediately scrubbed.
-      // Under backpressure, queue it and flush on subsequent poll cycles before sending anything else.
-      if (!this.sendPreviewPaused(stream, "no_window", previous.callId)) {
-        if (!stream.pendingRevokedCallIds.includes(previous.callId)) {
-          stream.pendingRevokedCallIds.push(previous.callId);
-          if (stream.pendingRevokedCallIds.length > 16) stream.pendingRevokedCallIds.shift();
-        }
+      const revokedGen = generation > 0 ? generation : undefined;
+      // Notify Core with the revoked callId and generation so an older cached frame (even when a newer
+      // target was revoked before its first frame) is immediately scrubbed. Under backpressure, queue it.
+      if (!this.sendPreviewPaused(stream, "no_window", previous.callId, revokedGen)) {
+        const existingIdx = stream.pendingRevokedCallIds.findIndex((item) => item.callId === previous.callId);
+        if (existingIdx >= 0) stream.pendingRevokedCallIds.splice(existingIdx, 1);
+        stream.pendingRevokedCallIds.push({ callId: previous.callId, generation: revokedGen });
+        if (stream.pendingRevokedCallIds.length > 16) stream.pendingRevokedCallIds.shift();
       }
     }
     if (!stream.inFlight && this.isPreviewActive(stream)) {
@@ -488,7 +527,7 @@ export class DeviceNode {
   private stopPreview() {
     const stream = this.preview;
     if (!stream) {
-      void this.computer.releasePreviewSession();
+      this.releasePreviewSession();
       return;
     }
     this.preview = undefined;
@@ -501,7 +540,7 @@ export class DeviceNode {
     stream.captureAbort?.abort();
     stream.captureAbort = undefined;
     // Explicitly release idle WGC session/frame pool/staging texture instead of only aborting in-flight calls.
-    void this.computer.releasePreviewSession();
+    this.releasePreviewSession();
   }
   private isPreviewActive(stream: PreviewStream): boolean {
     return this.preview === stream
@@ -533,9 +572,15 @@ export class DeviceNode {
     stream.nextTimer.unref?.();
   }
   /** Returns `false` when sending was skipped due to socket backpressure. */
-  private sendPreviewPaused(stream: PreviewStream, reason: ComputerPreviewPauseReason, callId?: string): boolean {
+  private sendPreviewPaused(
+    stream: PreviewStream,
+    reason: ComputerPreviewPauseReason,
+    callId?: string,
+    generation?: number,
+  ): boolean {
     stream.previousHash = undefined;
-    const pauseKey = `${reason}\0${callId ?? ""}`;
+    const validGen = generation !== undefined && generation > 0 ? generation : undefined;
+    const pauseKey = `${reason}\0${callId ?? ""}${validGen !== undefined ? `\0${validGen}` : ""}`;
     if (stream.lastPausedKey === pauseKey) return true;
     if (!this.isPreviewActive(stream)) return true;
     if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return false;
@@ -543,6 +588,7 @@ export class DeviceNode {
       type: "computer.preview.paused",
       streamId: stream.streamId,
       ...(callId ? { callId } : {}),
+      ...(validGen !== undefined ? { generation: validGen } : {}),
       reason,
     };
     try {
@@ -553,8 +599,8 @@ export class DeviceNode {
   }
   private flushPendingRevocations(stream: PreviewStream): boolean {
     while (stream.pendingRevokedCallIds.length > 0) {
-      const revokedId = stream.pendingRevokedCallIds[0];
-      if (!this.sendPreviewPaused(stream, "no_window", revokedId)) return false;
+      const revoked = stream.pendingRevokedCallIds[0];
+      if (!this.sendPreviewPaused(stream, "no_window", revoked.callId, revoked.generation)) return false;
       stream.pendingRevokedCallIds.shift();
     }
     return true;
@@ -565,6 +611,10 @@ export class DeviceNode {
     if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return true;
     stream.lastPollStartedAt = now();
     if (!this.flushPendingRevocations(stream)) return true;
+    while (this.computer.usesWindowsPreviewHelper && this.previewReleaseInFlight) {
+      await this.previewReleaseInFlight.catch(() => {});
+      if (!this.isPreviewActive(stream)) return false;
+    }
 
     const target = this.computer.previewTarget;
     const generation = this.computer.previewGeneration;
@@ -584,7 +634,7 @@ export class DeviceNode {
       // Never capture or upload frames for an unwatched or finished task's window.
       this.clearPreviewDedup(stream);
       stream.resyncPending = false;
-      void this.computer.releasePreviewSession();
+      this.releasePreviewSession();
       return false;
     }
     if ("desktop" in target) {
@@ -597,7 +647,7 @@ export class DeviceNode {
         stream.lastFrameSentAt = undefined;
       }
       stream.resyncPending = false;
-      void this.computer.releasePreviewSession();
+      this.releasePreviewSession();
       return !this.sendPreviewPaused(stream, "desktop_scope", target.callId);
     }
 
@@ -614,7 +664,7 @@ export class DeviceNode {
       // generation is confirmed by ComputerExecutor.
       stream.resyncPending = false;
       if (stream.lastPausedKey !== `window_gone\0${target.callId}`) {
-        void this.computer.releasePreviewSession();
+        this.releasePreviewSession();
       }
       return !this.sendPreviewPaused(stream, "window_gone", target.callId);
     }
@@ -627,6 +677,9 @@ export class DeviceNode {
     stream.inFlightTargetGeneration = generation;
     stream.inFlightSentPreviousHash = prevHash !== undefined;
     const beforeSupportsPreview = this.computer.supportsPreview();
+    if (generation > this.lastDispatchedPreviewGeneration) {
+      this.lastDispatchedPreviewGeneration = generation;
+    }
     let frame;
     try {
       frame = await this.computer.capturePreviewFrame(prevHash, captureAbort.signal, {
@@ -648,8 +701,8 @@ export class DeviceNode {
       if (code === "target_changed") return false;
       const reason = mapPreviewErrorReason(error);
       if (reason === "window_gone") {
-        this.invalidatedPreviewGeneration = Math.max(this.invalidatedPreviewGeneration, generation);
-        void this.computer.releasePreviewSession();
+        this.invalidatePreviewGeneration(generation);
+        this.releasePreviewSession();
       }
       stream.resyncPending = false;
       return !this.sendPreviewPaused(stream, reason, target.callId);
@@ -703,6 +756,7 @@ export class DeviceNode {
       streamId: stream.streamId,
       seq: nextSeq,
       callId: target.callId,
+      ...(generation > 0 ? { generation } : {}),
       capturedAt: frame.capturedAt,
       window: {
         pid: target.pid,
@@ -808,10 +862,10 @@ export class DeviceNode {
         if (this.preview.inFlight && this.preview.inFlightCallId && !nextAllowed.has(this.preview.inFlightCallId)) {
           this.clearPreviewDedup(this.preview);
           this.preview.captureAbort?.abort();
-          void this.computer.releasePreviewSession();
+          this.releasePreviewSession();
         } else if (nextAllowed.size === 0 || !currentAllowed) {
           this.clearPreviewDedup(this.preview);
-          void this.computer.releasePreviewSession();
+          this.releasePreviewSession();
         }
       }
       if (!this.preview.inFlight && (resync || allowedChanged)) {
@@ -896,9 +950,15 @@ export class DeviceNode {
     }));
   }
   private syncComputerPreviewCapability(previousSupportsPreview?: boolean) {
+    const currentSupports = this.computer.supportsPreview();
+    if (
+      !currentSupports &&
+      (previousSupportsPreview === true || this.lastReportedComputerPreview === true)
+    ) {
+      this.markPreviewHelperStateLost();
+    }
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.binding || this.stopping || !this.config) return;
     const computer = this.config.computer === true && this.computer.available();
-    const currentSupports = this.computer.supportsPreview();
     const currentReported: boolean | null = computer ? currentSupports : null;
     const changedSinceHello = this.lastReportedComputerPreview !== undefined && currentReported !== this.lastReportedComputerPreview;
     const changedSinceCall = previousSupportsPreview !== undefined && currentSupports !== previousSupportsPreview;
@@ -941,8 +1001,13 @@ export class DeviceNode {
     };
   }
   constructor(readonly store: Pick<CoreStore, "dir" | "get" | "run" | "encrypt" | "decrypt">, readonly changed: () => void, enabled = true, readonly agent: AgentModeOptions | null = null) {
-    this.computer.onCapabilityChange = () => this.syncComputerPreviewCapability();
-    this.computer.onPreviewTargetChange = (_target, _generation, previous) => this.onComputerPreviewTargetChanged(previous);
+    this.computer.onCapabilityChange = (supported) => {
+      if ((supported ?? this.computer.supportsPreview()) === false) {
+        this.markPreviewHelperStateLost();
+      }
+      this.syncComputerPreviewCapability();
+    };
+    this.computer.onPreviewTargetChange = (_target, generation, previous) => this.onComputerPreviewTargetChanged(previous, generation);
     const dir = path.join(store.dir, "node"); mkdirSync(dir, { recursive: true });
     this.journal = new DatabaseSync(path.join(dir, "node.db"));
     if (!this.journal.prepare("SELECT name FROM sqlite_master WHERE name='node_bindings'").get()) this.journal.exec(readFileSync(new URL("./node-schema.sql", import.meta.url), "utf8"));

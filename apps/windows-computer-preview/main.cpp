@@ -238,11 +238,13 @@ std::string buildPingLine(uint64_t id, bool captureSupported) {
     return out;
 }
 
-std::string buildReleaseLine(uint64_t id) {
+std::string buildReleaseLine(uint64_t id, bool invalidated) {
     std::string out;
-    out.reserve(64u);
+    out.reserve(96u);
     appendIdPrefix(out, id);
-    out.append(",\"result\":{\"released\":true}}\n");
+    out.append(",\"result\":{\"released\":true,\"invalidated\":");
+    out.append(invalidated ? "true" : "false");
+    out.append("}}\n");
     return out;
 }
 
@@ -938,6 +940,10 @@ public:
                static_cast<bool>(sessionState_.framePool) ||
                static_cast<bool>(sessionState_.item) ||
                static_cast<bool>(sessionState_.stagingTexture);
+    }
+
+    bool isCurrentGenerationInvalidated() const noexcept {
+        return currentGenerationInvalidated_;
     }
 
     bool matchesBoundIdentity(std::optional<uint64_t> generation, TargetIdentity const& identity) const noexcept {
@@ -2213,10 +2219,12 @@ private:
 
                 if (releaseSeq.has_value()) {
                     engine.resetSession();
+                    const bool invalidated = engine.isCurrentGenerationInvalidated();
                     {
                         std::lock_guard<std::mutex> lock(stateMutex_);
                         if (*releaseSeq > releaseCompletedSeq_) {
                             releaseCompletedSeq_ = *releaseSeq;
+                            lastReleaseInvalidated_ = invalidated;
                         }
                     }
                     releaseCv_.notify_all();
@@ -2582,10 +2590,12 @@ private:
 
         uint64_t targetSeq = 0;
         bool alreadyExited = false;
+        bool invalidated = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             if (workerExited_) {
                 alreadyExited = true;
+                invalidated = true;
             } else {
                 cancelled_.store(true, std::memory_order_release);
                 SetEvent(cancelEvent_.get());
@@ -2598,8 +2608,9 @@ private:
             releaseCv_.wait(lock, [&]() noexcept {
                 return workerExited_ || releaseCompletedSeq_ >= targetSeq;
             });
+            invalidated = workerExited_ || lastReleaseInvalidated_;
         }
-        stdoutWriter_.write(buildReleaseLine(reqId));
+        stdoutWriter_.write(buildReleaseLine(reqId, invalidated));
     }
 
     void handleCancel(uint64_t reqId, wdj::JsonObject const& obj) {
@@ -2646,6 +2657,7 @@ private:
     uint64_t activeCaptureId_{ 0 };
     uint64_t releaseRequestedSeq_{ 0 };
     uint64_t releaseCompletedSeq_{ 0 };
+    bool lastReleaseInvalidated_{ false };
     std::optional<CaptureRequest> pendingCapture_{};
     std::vector<uint64_t> pendingPings_{};
     std::optional<uint64_t> shutdownResponseId_{};
