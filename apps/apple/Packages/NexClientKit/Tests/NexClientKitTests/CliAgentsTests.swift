@@ -408,7 +408,7 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(devices.count, 1); XCTAssertEqual(sessions.count, 1)
         guard case .listDelta(let up, let rm, let dev, _)? = parse(["type": "list.delta", "upserts": [cliSessionJSON()], "removes": ["x"]]) else { return XCTFail("delta") }
         XCTAssertEqual(up.count, 1); XCTAssertEqual(rm, ["x"]); XCTAssertNil(dev)
-        guard case .items(let key, let parsedItems, let reset, let more, let epoch, let removeIds, let view)? = parse(["type": "items", "key": "k", "view": "conversation", "items": [["id": "u1", "ts": 10, "seq": 2000, "kind": "user", "text": "hi"]], "reset": true, "epoch": 3, "removeIds": ["live-1"]]) else { return XCTFail("items") }
+        guard case .items(let key, let parsedItems, let reset, let more, let epoch, let removeIds, let view, _)? = parse(["type": "items", "key": "k", "view": "conversation", "items": [["id": "u1", "ts": 10, "seq": 2000, "kind": "user", "text": "hi"]], "reset": true, "epoch": 3, "removeIds": ["live-1"]]) else { return XCTFail("items") }
         XCTAssertEqual(view, "conversation")
         XCTAssertEqual(key, "k"); XCTAssertTrue(reset); XCTAssertNil(more); XCTAssertEqual(epoch, 3); XCTAssertEqual(removeIds, ["live-1"]); XCTAssertEqual(parsedItems.first?.seq, 2000)
         guard case .termOpened(let req, let sid, let cols, let rows, let observe)? = parse(["type": "term.opened", "req": "q", "sid": 7, "cols": 100, "rows": 30, "observe": true]) else { return XCTFail("opened") }

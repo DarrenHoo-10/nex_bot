@@ -231,6 +231,8 @@ export interface ClaudeHistoryEntry {
   agentName?: string;
   /** first user text, whitespace collapsed, at most 60 characters */
   firstUser?: string;
+  /** epoch ms of the first record that has a timestamp */
+  firstTimestamp?: number;
   /** epoch ms of the last record that has a timestamp */
   lastTimestamp?: number;
   /** epoch ms the transcript file was created (mtime where the file system has no birth time) */
@@ -278,6 +280,7 @@ export interface ScanHistoryOptions {
   cache?: HistoryCache;
   maxSessions?: number;
   historyDays?: number;
+  onError?: (error: unknown) => void;
 }
 
 /** Transcripts under `projects/*` (and archived transcripts under `archived-projects/*`),
@@ -300,7 +303,8 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
     let dirs: string[];
     try {
       dirs = (await readdir(rootDir, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => path.join(rootDir, d.name));
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") options.onError?.(error);
       return;
     }
     for (let i = 0; i < dirs.length; i += 16) {
@@ -309,7 +313,8 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
           let names: string[];
           try {
             names = await readdir(dir);
-          } catch {
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") options.onError?.(error);
             return;
           }
           for (const name of names) {
@@ -321,7 +326,8 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
             let info;
             try {
               info = await stat(file);
-            } catch {
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") options.onError?.(error);
               continue;
             }
             if (!info.isFile()) continue;
@@ -342,8 +348,12 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
     if (cached && cached.size === f.size && cached.mtimeMs === f.mtimeMs) {
       return cached.entry ? { ...cached.entry, ...(f.archived ? { archived: true } : {}) } : null;
     }
-    const entry = await parseTranscriptEdges(f.file, f.sessionId, f.size, f.mtimeMs, f.bornMs);
-    cache.set(f.file, { size: f.size, mtimeMs: f.mtimeMs, entry });
+    let failed = false;
+    const entry = await parseTranscriptEdges(f.file, f.sessionId, f.size, f.mtimeMs, f.bornMs, (error) => {
+      failed = true;
+      options.onError?.(error);
+    });
+    if (!failed) cache.set(f.file, { size: f.size, mtimeMs: f.mtimeMs, entry });
     return entry ? { ...entry, ...(f.archived ? { archived: true } : {}) } : null;
   };
   // Newest first, until `max` sessions that count: sidechain and SDK transcripts
@@ -458,6 +468,7 @@ export async function parseTranscriptEdges(
   size: number,
   mtimeMs: number,
   bornMs: number = mtimeMs,
+  onError?: (error: unknown) => void,
 ): Promise<ClaudeHistoryEntry | null> {
   let head: Rec[] = [];
   let tail: Rec[] = [];
@@ -481,6 +492,10 @@ export async function parseTranscriptEdges(
         if (typeof parent === "string" && parent !== sessionId && isCliNativeId(parent)) entry.forkedFrom = parent;
       }
       if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
+      if (entry.firstTimestamp === undefined && typeof rec.timestamp === "string") {
+        const ts = Date.parse(rec.timestamp);
+        if (Number.isFinite(ts) && ts > 0) entry.firstTimestamp = ts;
+      }
       if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
       if (!entry.entrypoint && text(rec.entrypoint)) entry.entrypoint = text(rec.entrypoint);
       if (!entry.version && text(rec.version)) entry.version = text(rec.version);
@@ -512,6 +527,10 @@ export async function parseTranscriptEdges(
         if (Number.isFinite(ts)) lastTs = ts;
       }
       if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
+      if (entry.firstTimestamp === undefined && typeof rec.timestamp === "string") {
+        const ts = Date.parse(rec.timestamp);
+        if (Number.isFinite(ts) && ts > 0) entry.firstTimestamp = ts;
+      }
       if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
     }
     // Large trailing attachment/system records can push the latest assistant record past EDGE_BYTES.
@@ -556,7 +575,8 @@ export async function parseTranscriptEdges(
     if (lastTs !== undefined) entry.lastTimestamp = lastTs;
     if (isClaudeOneShot(entry)) return null;
     return entry;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
     return null;
   } finally {
     await handle?.close().catch(() => {});
@@ -687,6 +707,8 @@ function row(
     transcript: entry?.transcript ?? "",
   };
   if (archived) result.archived = true;
+  const created = entry?.firstTimestamp ?? entry?.bornMs;
+  if (created !== undefined && created > 0) result.createdAt = Math.round(created);
   if (entry?.gitBranch) result.gitBranch = clipUnits(entry.gitBranch, CLI_LIMITS.gitBranch);
   if (live?.waitingFor) result.waitingFor = live.waitingFor;
   if (live?.liveIn) result.liveIn = live.liveIn;
@@ -718,13 +740,20 @@ async function findClaudeTranscripts(rootDir: string, sessionId: string): Promis
   let dirs: string[];
   try {
     dirs = (await readdir(rootDir, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch {
-    return matches;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return matches;
+    throw error;
   }
   for (const projectDir of dirs) {
     const file = path.join(rootDir, projectDir, `${sessionId}.jsonl`);
-    const info = await stat(file).catch(() => null);
-    if (info?.isFile()) {
+    let info;
+    try {
+      info = await stat(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+      throw error;
+    }
+    if (info.isFile()) {
       matches.push({ projectDir, file, subdir: path.join(rootDir, projectDir, sessionId) });
     }
   }

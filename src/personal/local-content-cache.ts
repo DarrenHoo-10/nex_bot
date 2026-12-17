@@ -2,12 +2,17 @@ import type { State } from "./api";
 
 type Row = { key: string; scope: string; size: number; used: number; value: unknown };
 type Write = { scope: string; key: string; value: unknown };
-const maxEntry = 2 * 1024 * 1024;
-const maxTotal = 32 * 1024 * 1024;
-const maxRows = 160;
-const maxQueued = 16;
+const maxPreviewEntry = 2 * 1024 * 1024;
+const maxNexAgentSessions = 200;
+const maxQueued = 48;
+const readTimeoutMs = 400;
+const touchIntervalMs = 60_000;
+const lastScopeStorageKey = "nexbot.cacheScope.v1";
 // IndexedDB writes are deferred and can be unavailable during the handoff to the server echo.
 const sentPreviews = new Map<string, Blob>();
+const protectedSessions = new Set<string>();
+const pendingTouches = new Set<string>();
+const lastTouchMs = new Map<string, number>();
 let store: Promise<IDBDatabase | undefined> | undefined;
 let active: string | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -29,10 +34,30 @@ function database() {
   }).catch(() => undefined);
 }
 
-function valueSize(value: unknown): number {
+function parseFullKey(fullKey: string): [string, string] | undefined {
+  try {
+    const parsed = JSON.parse(fullKey) as unknown;
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      return [parsed[0], parsed[1]];
+    }
+  } catch { /* ignore malformed key */ }
+  return undefined;
+}
+
+function nexAgentSessionId(rawKey: string): string | undefined {
+  if (rawKey.startsWith("cli-tail:")) return rawKey.slice(9);
+  if (rawKey.startsWith("cli-older:")) {
+    const sep = rawKey.indexOf(":", 10);
+    if (sep <= 10) return undefined;
+    try { return decodeURIComponent(rawKey.slice(10, sep)); } catch { return undefined; }
+  }
+  return undefined;
+}
+
+function estimateSize(value: unknown): number {
   const pending = [value];
   let size = 0;
-  while (pending.length && size <= maxEntry) {
+  while (pending.length) {
     const part = pending.pop();
     size += 16;
     if (part instanceof Blob) size += part.size;
@@ -47,37 +72,69 @@ function valueSize(value: unknown): number {
   return size;
 }
 
-function batch(db: IDBDatabase, write: Write | undefined, purge: boolean) {
+function batch(db: IDBDatabase, write: Write | undefined, purge: boolean, touches: string[] = []) {
   return new Promise<void>((resolve) => {
     const transaction = db.transaction(["records", "sizes"], "readwrite");
     const records = transaction.objectStore("records");
     const sizes = transaction.objectStore("sizes");
     transaction.oncomplete = transaction.onabort = transaction.onerror = () => resolve();
     const discard = (key: string) => { records.delete(key); sizes.delete(key); };
+    const now = Date.now();
+    let wroteAgent = false;
     if (write && write.scope === active) {
-      const size = valueSize(write.value);
-      if (size <= maxEntry) {
-        const { key, scope, value } = write;
-        const meta = { key, scope, size, used: Date.now() };
-        records.put({ ...meta, value });
-        sizes.put(meta);
+      const { key, scope, value } = write;
+      const meta = { key, scope, size: estimateSize(value), used: now };
+      records.put({ ...meta, value });
+      sizes.put(meta);
+      const parsed = parseFullKey(key);
+      if (parsed && nexAgentSessionId(parsed[1])) wroteAgent = true;
+    }
+    const touchSet = new Set(touches);
+    if (touchSet.size && active) {
+      for (const fullKey of touchSet) {
+        const req = sizes.get(fullKey);
+        req.onsuccess = () => {
+          const row = req.result as Omit<Row, "value"> | undefined;
+          if (row && row.scope === active && now - row.used >= touchIntervalMs) {
+            sizes.put({ ...row, used: now });
+          }
+        };
       }
     }
+    if (!purge && !wroteAgent) return;
     const scan = sizes.getAll();
     scan.onsuccess = () => {
-      let bytes = 0;
-      let count = 0;
-      for (const row of (scan.result as Omit<Row, "value">[]).sort((a, b) => b.used - a.used)) {
-        if ((purge && row.scope !== active) || bytes + row.size > maxTotal || count >= maxRows) {
-          discard(row.key);
-        } else { bytes += row.size; count++; }
+      const sessions = new Map<string, { lastUsed: number; keys: string[] }>();
+      for (const row of scan.result as Omit<Row, "value">[]) {
+        if (purge && row.scope !== active) { discard(row.key); continue; }
+        if (!wroteAgent || row.scope !== active) continue;
+        const parsed = parseFullKey(row.key);
+        const sessionId = parsed ? nexAgentSessionId(parsed[1]) : undefined;
+        if (!sessionId) continue;
+        const used = touchSet.has(row.key) ? now : row.used;
+        const entry = sessions.get(sessionId);
+        if (entry) {
+          if (used > entry.lastUsed) entry.lastUsed = used;
+          entry.keys.push(row.key);
+        } else {
+          sessions.set(sessionId, { lastUsed: used, keys: [row.key] });
+        }
+      }
+      if (sessions.size <= maxNexAgentSessions) return;
+      const ranked = [...sessions.entries()].sort(([idA, a], [idB, b]) => {
+        const hotA = protectedSessions.has(idA) ? 1 : 0;
+        const hotB = protectedSessions.has(idB) ? 1 : 0;
+        return hotA !== hotB ? hotB - hotA : b.lastUsed - a.lastUsed;
+      });
+      for (const [, entry] of ranked.slice(maxNexAgentSessions)) {
+        for (const key of entry.keys) discard(key);
       }
     };
   });
 }
 
 function schedule() {
-  if (timer !== undefined || writing || (!cleanup && !queue.length)) return;
+  if (timer !== undefined || writing || (!cleanup && !queue.length && !pendingTouches.size)) return;
   // This runs after rendering and never participates in the login or fetch promise.
   timer = setTimeout(() => {
     timer = undefined;
@@ -87,26 +144,58 @@ function schedule() {
       const purge = cleanup;
       cleanup = false;
       const write = queue.shift();
-      if (db) await batch(db, write, purge);
+      const touches = [...pendingTouches];
+      pendingTouches.clear();
+      if (db) await batch(db, write, purge, touches);
     })().catch(() => {}).finally(() => { writing = false; schedule(); });
   }, 250);
 }
 
+/** Re-opens the last confirmed durable scope for cold-start preview before `state` arrives. */
+export function restoreLocalCacheScope(sessionId: string | undefined): string | undefined {
+  if (active) return active;
+  if (!sessionId) return undefined;
+  try {
+    const saved = window.localStorage.getItem(lastScopeStorageKey);
+    if (!saved) return undefined;
+    const parsed = JSON.parse(saved) as unknown;
+    if (Array.isArray(parsed) && parsed.length === 3 && parsed[0] === sessionId && typeof parsed[1] === "string" && parsed[1].length > 0 && Number.isSafeInteger(parsed[2])) {
+      active = saved;
+      return saved;
+    }
+  } catch { /* ignore unavailable storage */ }
+  return undefined;
+}
+
 export function authorizeLocalCache(sync: State["sync"], sessionId: string | undefined) {
-  if (!sessionId || !sync?.coreId || !sync.bootId || !Number.isSafeInteger(sync.privacyEpoch)) return;
-  const scope = JSON.stringify([sessionId, sync.coreId, sync.bootId, sync.privacyEpoch]);
+  if (!sessionId || !sync?.coreId || !Number.isSafeInteger(sync.privacyEpoch)) return;
+  const scope = JSON.stringify([sessionId, sync.coreId, sync.privacyEpoch]);
+  try { window.localStorage.setItem(lastScopeStorageKey, scope); } catch { /* ignore */ }
   if (scope === active) return;
   active = scope;
   queue = [];
   sentPreviews.clear();
+  protectedSessions.clear();
+  pendingTouches.clear();
+  lastTouchMs.clear();
   cleanup = true;
   schedule();
+}
+
+export function setProtectedSessions(scope: string | undefined, sessionKeys: Iterable<string>) {
+  if (!scope || scope !== active) return;
+  protectedSessions.clear();
+  for (const key of sessionKeys) protectedSessions.add(key);
 }
 
 export function clearLocalCache() {
   active = undefined;
   queue = [];
   sentPreviews.clear();
+  protectedSessions.clear();
+  pendingTouches.clear();
+  lastTouchMs.clear();
+  try { window.localStorage.removeItem(lastScopeStorageKey); } catch { /* ignore */ }
   cleanup = true;
   schedule();
 }
@@ -120,7 +209,7 @@ export async function purgeLocalCache() {
 export function localCacheScope() { return active; }
 
 export function rememberSentPreview(scope: string | undefined, path: string, bytes: Blob) {
-  if (!scope || scope !== active || !bytes.size || bytes.size > maxEntry) return;
+  if (!scope || scope !== active || !bytes.size || bytes.size > maxPreviewEntry) return;
   const key = "image:" + path + "?preview=1";
   sentPreviews.delete(key);
   sentPreviews.set(key, bytes);
@@ -152,6 +241,31 @@ export function removeLocalCache(scope: string | undefined, key: string) {
   }).catch(() => {});
 }
 
+export function removeLocalCachePrefix(scope: string | undefined, prefix: string) {
+  if (!scope || scope !== active || !prefix) return;
+  queue = queue.filter(entry => {
+    const parsed = parseFullKey(entry.key);
+    return !(parsed && parsed[0] === scope && parsed[1].startsWith(prefix));
+  });
+  void database().then(db => {
+    if (!db) return;
+    const tx = db.transaction(["records", "sizes"], "readwrite");
+    const records = tx.objectStore("records");
+    const sizes = tx.objectStore("sizes");
+    const scan = sizes.getAllKeys();
+    scan.onsuccess = () => {
+      for (const rawKey of scan.result) {
+        if (typeof rawKey !== "string") continue;
+        const parsed = parseFullKey(rawKey);
+        if (parsed && parsed[0] === scope && parsed[1].startsWith(prefix)) {
+          records.delete(rawKey);
+          sizes.delete(rawKey);
+        }
+      }
+    };
+  }).catch(() => {});
+}
+
 export async function readLocalCache<T>(scope: string | undefined, key: string, includePending = false): Promise<T | undefined> {
   if (!scope || scope !== active) return;
   if (includePending) {
@@ -167,13 +281,25 @@ export async function readLocalCache<T>(scope: string | undefined, key: string, 
       request.onsuccess = () => resolve(request.result as Row | undefined);
       request.onerror = () => resolve(undefined);
     });
-    if (scope === active) return row?.value as T | undefined;
+    if (scope === active && row) {
+      if (nexAgentSessionId(key)) {
+        const fullKey = JSON.stringify([scope, key]);
+        const now = Date.now();
+        const prev = Math.max(row.used, lastTouchMs.get(fullKey) ?? 0);
+        if (now - prev >= touchIntervalMs) {
+          lastTouchMs.set(fullKey, now);
+          pendingTouches.add(fullKey);
+          schedule();
+        }
+      }
+      return row.value as T | undefined;
+    }
   };
   let deadline: number | undefined;
   try {
     return await Promise.race([
       lookup(),
-      new Promise<undefined>((resolve) => { deadline = window.setTimeout(() => resolve(undefined), 80); }),
+      new Promise<undefined>((resolve) => { deadline = window.setTimeout(() => resolve(undefined), readTimeoutMs); }),
     ]);
   } catch { /* A disabled or full cache must not affect the app. */ }
   finally { window.clearTimeout(deadline); }

@@ -131,7 +131,7 @@ export function QueueTray({
         <div className="na-queue-list">
           {entries.map((entry) => (
             <QueueTrayRow
-              key={entry.id}
+              key={entry.clientMessageId ?? entry.id}
               entry={entry}
               engine={engine}
               steerLabel={steerLabel}
@@ -205,7 +205,8 @@ function QueueTrayRow({
     : entry.status === "failed" && entry.errorCode === "read_only" ? entry.errorMessage ?? "Codex 未就绪，请检查终端"
     : undefined;
   const terminal = entry.status === "sent" || entry.status === "confirmed" || entry.status === "withdrawn";
-  const showMenu = mutable && Boolean(onEdit || onOpenInSide || onWithdraw);
+  const optimistic = entry.version === 0 && entry.status === "pending";
+  const showMenu = (mutable || optimistic) && Boolean(onEdit || onOpenInSide || onWithdraw);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -354,13 +355,13 @@ function QueueTrayRow({
               {statusDetail ?? statusLabel}
             </output>
           ) : null}
-          {!terminal && mutable ? (
-            <div className="na-queue-row-actions">
+          {!terminal && (mutable || optimistic) ? (
+            <div className="na-queue-row-actions" data-pending={optimistic ? "1" : undefined}>
               {entry.status === "pending" && steerLabel && onSteer ? (
                 <button
                   type="button"
                   className="na-queue-steer"
-                  disabled={busy}
+                  disabled={busy || !mutable}
                   title={steerLabel}
                   aria-label={steerLabel}
                   onClick={() => void run(() => onSteer(entry.id, entry.version))}
@@ -373,7 +374,7 @@ function QueueTrayRow({
                 <button
                   type="button"
                   className="na-queue-icon-btn"
-                  disabled={busy}
+                  disabled={busy || !mutable}
                   title="撤销排队"
                   aria-label="撤销排队"
                   onClick={() => void run(() => onWithdraw(entry.id, entry.version))}
@@ -387,7 +388,7 @@ function QueueTrayRow({
                   type="button"
                   className="na-queue-more-btn"
                   data-open={menuOpen ? "1" : undefined}
-                  disabled={busy}
+                  disabled={busy || !mutable}
                   title="更多操作"
                   aria-label="更多操作"
                   aria-haspopup="menu"

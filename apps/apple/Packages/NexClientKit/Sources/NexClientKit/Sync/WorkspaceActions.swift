@@ -149,7 +149,7 @@ extension WorkspaceStore {
         let key = "topic:" + botID + ":" + conversationID + ":" + (before.map { String($0) } ?? "recent")
         let cached = if let scope { await LocalContentCache.shared.load(Feed.self, scope: scope, key: key) } else { nil as Feed? }
         guard scope == contentCacheScope else { throw CancellationError() }
-        if let cached, cached.sync.sameGeneration(as: expected) {
+        if let cached, cached.sync.sameDurableStore(as: expected) {
             if before != nil { return cached }
             let topicHead = state?.historySeq ?? -1
             if !topicCatchUpRequired && (cached.sync.cursor == expected.cursor || topicHead == (cached.messages.last?.seq ?? 0)) {
@@ -158,7 +158,7 @@ extension WorkspaceStore {
                 return current
             }
         }
-        let cachedRows = cached?.sync.sameGeneration(as: expected) == true ? cached?.messages ?? [] : []
+        let cachedRows = cached?.sync.sameDurableStore(as: expected) == true ? cached?.messages ?? [] : []
         let memory = before == nil ? cachedTopicMessages(botID: botID, topicID: conversationID) : []
         var messages = memory.isEmpty ? cachedRows : memory
         let watermark = at ?? messages.last?.row.int("created_at") ?? expected.at

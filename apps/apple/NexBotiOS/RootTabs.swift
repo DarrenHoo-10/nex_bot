@@ -6,46 +6,29 @@ struct RootBottomTabBar: View {
     let active: Navigation.RootTab
     let botUnread: Int
     let agentWaiting: Int
-    let initial: String
-    let connected: Bool
     let onSelect: (Navigation.RootTab) -> Void
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    private var isAgentSurface: Bool { active == .agent }
-    private var barTint: Color { isAgentSurface ? Theme.nexAgentNav : Theme.canvas }
+    private let barTint: Color = Theme.canvas
 
     var body: some View {
         HStack(spacing: 4) {
             tabButton(.bot, badge: active != .bot ? botUnread : 0) {
-                PlushTabIcon(agent: false, size: 26, active: active == .bot)
+                PlushTabIcon(variant: .bot, size: 26, active: active == .bot)
             }
             tabButton(.agent, badge: active != .agent ? agentWaiting : 0) {
-                PlushTabIcon(agent: true, size: 26, active: active == .agent)
+                PlushTabIcon(variant: .agent, size: 26, active: active == .agent)
             }
             tabButton(.me, badge: 0) {
-                AccountAvatar(size: 22, initial: initial, agentMode: false, connected: connected)
-                    .opacity(active == .me ? 1 : 0.85)
+                PlushTabIcon(variant: .me, size: 26, active: active == .me)
             }
         }
         .padding(.horizontal, 10)
         .padding(.top, 6)
         .padding(.bottom, 6)
-        .background {
-            Group {
-                if reduceTransparency {
-                    barTint
-                } else {
-                    ZStack {
-                        Rectangle().fill(.ultraThinMaterial)
-                        barTint.opacity(0.78)
-                    }
-                }
-            }
-            .ignoresSafeArea(edges: .bottom)
-        }
+        .background(barTint.ignoresSafeArea(edges: .bottom))
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(isAgentSurface ? Theme.nexAgentBorder : Theme.hairline)
+                .fill(Theme.hairline)
                 .frame(height: 0.5)
         }
     }
@@ -56,9 +39,9 @@ struct RootBottomTabBar: View {
         @ViewBuilder icon: () -> Icon
     ) -> some View {
         let selected = active == tab
-        let activeForeground = tab == .agent ? Theme.nexAgentInk : Theme.foreground
-        let activeFill = tab == .agent ? Theme.nexAgentSurface : Theme.card
-        let mutedColor = isAgentSurface ? Theme.nexAgentMuted : Theme.muted
+        let activeForeground = Theme.foreground
+        let activeFill = Theme.card
+        let mutedColor = Theme.muted
         let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
         return Button {
             onSelect(tab)

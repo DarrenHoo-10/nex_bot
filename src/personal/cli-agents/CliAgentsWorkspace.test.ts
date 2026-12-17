@@ -2035,16 +2035,28 @@ describe("new session", () => {
     await mount({ devices: [computer], sessions: [session({ cwd: ALPHA, engine: "agy" })] });
 
     const first = await openNew();
+    const tabs = [...first.querySelectorAll<HTMLButtonElement>(".na-new-options > .model-menu-root > button")].map((tab) => tab.getAttribute("aria-label"));
+    expect(tabs).toEqual(["工作目录", "运行工具", "会话选项", "权限"]);
     await click(first.querySelector('button[aria-label="会话选项"]'));
-    expect(button("完全访问")?.getAttribute("aria-checked")).toBe("true");
-    await click(button("自动接受编辑"));
+    expect(document.querySelector('[role="radiogroup"][aria-label="权限"]')).toBeNull();
+    const firstPerm = first.querySelector<HTMLButtonElement>('button[aria-label="权限"]')!;
+    expect(firstPerm.textContent).toBe("完全访问");
+    await click(firstPerm);
+    const firstMenu = document.querySelector('[role="radiogroup"][aria-label="权限"]')!;
+    expect(button("完全访问", firstMenu)?.getAttribute("aria-checked")).toBe("true");
+    await click(button("自动接受编辑", firstMenu));
+    expect(document.querySelector('[role="radiogroup"][aria-label="权限"]')).toBeNull();
+    expect(firstPerm.textContent).toBe("自动接受编辑");
     await typeInto(first.querySelector("textarea")!, "本次使用较低权限");
     await click(first.querySelector('button[type="submit"]'));
     expect(fixture.startSession).toHaveBeenNthCalledWith(1, "dev1", "agy", ALPHA, { permissions: "edits" });
 
     const second = await openNew();
-    await click(second.querySelector('button[aria-label="会话选项"]'));
-    expect(button("完全访问")?.getAttribute("aria-checked")).toBe("true");
+    const secondPerm = second.querySelector<HTMLButtonElement>('button[aria-label="权限"]')!;
+    expect(secondPerm.textContent).toBe("完全访问");
+    await click(secondPerm);
+    const secondMenu = document.querySelector('[role="radiogroup"][aria-label="权限"]')!;
+    expect(button("完全访问", secondMenu)?.getAttribute("aria-checked")).toBe("true");
     await typeInto(second.querySelector("textarea")!, "使用默认权限");
     await click(second.querySelector('button[type="submit"]'));
     expect(fixture.startSession).toHaveBeenNthCalledWith(2, "dev1", "agy", ALPHA, { permissions: "full" });

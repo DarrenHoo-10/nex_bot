@@ -426,7 +426,7 @@ struct AgentTeamWorkerBanner: View {
         HStack(spacing: 8) {
             Button { onOpenLead(binding.run.leadKey) } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "network").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentAccent)
+                    LucideIcon(glyph: .network, size: 12.5).foregroundStyle(Theme.nexAgentAccent)
                     Text("协作 · 来自").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted)
                     Text(leadTitle.isEmpty ? binding.run.title : leadTitle)
                         .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
@@ -503,17 +503,7 @@ struct AgentTeamMessageCard: View {
         }
     }
 
-    private func normalizeComparable(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: #"(^|\n)\s*#{1,6}\s+"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"(^|\n)\s*(?:[-*•]|\d+[.)、])\s+"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"__([^_]+)__"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-    }
+    private func normalizeComparable(_ text: String) -> String { AgentTeamTextCompare.normalize(text) }
 
     private func severityStyle(_ severity: String) -> (fg: Color, bg: Color) {
         let dark = scheme == .dark
@@ -860,13 +850,14 @@ struct AgentTeamMessageCard: View {
                 .padding(12)
             }
         }
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(accentColor.opacity(0.32), lineWidth: 1))
+        .background(Theme.nexAgentSurface)
         .overlay(alignment: .leading) {
-            UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12, bottomTrailingRadius: 0, topTrailingRadius: 0)
+            Rectangle()
                 .fill(accentColor)
                 .frame(width: 3)
         }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(accentColor.opacity(0.32), lineWidth: 1))
     }
 }
 
@@ -1130,4 +1121,24 @@ func teamStatusPill(_ label: String, tone: TeamStatusTone) -> some View {
         .foregroundStyle(fg)
         .padding(.horizontal, 7).padding(.vertical, 2)
         .background(fg.opacity(0.14), in: Capsule())
+}
+
+/// Card bodies compare their texts several times per render; compile the patterns once.
+private enum AgentTeamTextCompare {
+    private static let steps: [(NSRegularExpression, String)] = [
+        (try! NSRegularExpression(pattern: #"(^|\n)\s*#{1,6}\s+"#), "$1"),
+        (try! NSRegularExpression(pattern: #"(^|\n)\s*(?:[-*•]|\d+[.)、])\s+"#), "$1"),
+        (try! NSRegularExpression(pattern: #"\*\*([^*]+)\*\*"#), "$1"),
+        (try! NSRegularExpression(pattern: #"__([^_]+)__"#), "$1"),
+        (try! NSRegularExpression(pattern: #"`([^`]+)`"#), "$1"),
+        (try! NSRegularExpression(pattern: #"\s+"#), " "),
+    ]
+
+    static func normalize(_ text: String) -> String {
+        var value = text
+        for (regex, template) in steps {
+            value = regex.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: template)
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
 }

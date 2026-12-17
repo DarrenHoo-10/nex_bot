@@ -27,6 +27,12 @@ struct AgentPermissionChoice {
 }
 
 struct AgentComposerAdd: View {
+    private enum MenuPage: Equatable {
+        case root
+        case attach
+        case permissions
+    }
+
     @Binding var images: [CliImageUpload]
     var files: Binding<[CliFileUpload]>? = nil
     @Binding var error: String
@@ -35,7 +41,10 @@ struct AgentComposerAdd: View {
     var goalActive: Bool = false
     var onToggleGoal: (() -> Void)? = nil
     var permissions: AgentPermissionChoice?
+    @State private var menuPresented = false
+    @State private var menuPage: MenuPage = .root
     @State private var importerPresented = false
+    @State private var hoveredRow: String?
     #if os(iOS)
     @State private var pickingPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
@@ -46,55 +55,40 @@ struct AgentComposerAdd: View {
         return [.image, .movie, .mpeg4Movie, .quickTimeMovie] + [UTType(filenameExtension: "webm")].compactMap { $0 }
     }
 
-    var body: some View {
-        Menu {
-            #if os(iOS)
-            Menu {
-                Button("照片图库", systemImage: "photo.on.rectangle") { pickingPhotos = true }
-                Button("浏览文件", systemImage: "folder") { importerPresented = true }
-            } label: {
-                Label("添加附件", systemImage: "paperclip")
-            }
-            #else
-            Button("添加附件", systemImage: "paperclip") { importerPresented = true }
-            #endif
-            Button("粘贴图片", systemImage: "clipboard", action: paste)
-            if let openSkills { Button("技能", systemImage: "book", action: openSkills) }
-            if let onToggleGoal {
-                Button {
-                    onToggleGoal()
-                } label: {
-                    if goalActive { Label("关闭目标模式", systemImage: "checkmark.circle.fill") }
-                    else { Label("目标模式", systemImage: "target") }
-                }
-            }
-            if let openModels { Button("模型", systemImage: "cpu", action: openModels) }
-            if let permissions, !permissions.modes.isEmpty {
-                SwiftUI.Picker(selection: Binding(get: { permissions.value }, set: { if let mode = $0 { permissions.choose(mode) } })) {
-                    ForEach(permissions.modes, id: \.self) { mode in
-                        Text(CliPermissions.label(engine: permissions.engine, mode: mode)).tag(Optional(mode))
-                    }
-                } label: {
-                    Label("权限模式", systemImage: "shield")
-                    if let pending = permissions.pending {
-                        if let value = permissions.value {
-                            Text("\(CliPermissions.label(engine: permissions.engine, mode: value)) · \(pending)")
-                        } else {
-                            Text(pending)
-                        }
-                    }
-                }
-                .pickerStyle(.menu)
-            }
-        } label: {
-            ComposerAddIcon().foregroundStyle(Theme.nexAgentMuted)
+    private func deferAfterDismiss(_ action: @escaping @MainActor () -> Void) {
+        menuPresented = false
+        menuPage = .root
+        #if os(iOS)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(160))
+            action()
         }
-        #if os(macOS)
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        #else
+        Task { @MainActor in
+            action()
+        }
         #endif
+    }
+
+    var body: some View {
+        Button {
+            menuPage = .root
+            hoveredRow = nil
+            menuPresented.toggle()
+        } label: {
+            ComposerAddIcon()
+                .foregroundStyle(menuPresented ? Theme.foreground : Theme.nexAgentMuted)
+                .background(
+                    menuPresented ? Theme.wash : .clear,
+                    in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+                )
+        }
+        .buttonStyle(TonePressStyle(.icon))
         .accessibilityLabel("添加")
+        .popover(isPresented: $menuPresented, arrowEdge: .bottom) {
+            popoverContent
+                .presentationCompactAdaptation(.popover)
+        }
         #if os(iOS)
         .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, maxSelectionCount: max(1, ChatAttachment.maxCount - images.count), matching: .any(of: [.images, .videos]))
         .onChange(of: photoItems) { _, picked in
@@ -140,6 +134,181 @@ struct AgentComposerAdd: View {
         }
     }
 
+    @ViewBuilder private var popoverContent: some View {
+        VStack(spacing: 2) {
+            switch menuPage {
+            case .root:
+                rootMenu
+            case .attach:
+                #if os(iOS)
+                attachMenu
+                #else
+                rootMenu
+                #endif
+            case .permissions:
+                if let permissions, !permissions.modes.isEmpty {
+                    permissionsMenu(permissions)
+                } else {
+                    rootMenu
+                }
+            }
+        }
+        .padding(6)
+        .frame(width: 240)
+        .background(Theme.nexAgentSurface)
+        .animation(.easeOut(duration: 0.14), value: menuPage)
+    }
+
+    // Same fixed top-to-bottom order as Web: 添加附件 · (技能) · 目标模式 · (模型) · 权限模式.
+    @ViewBuilder private var rootMenu: some View {
+        #if os(iOS)
+        menuRow(id: "attach", icon: "paperclip", title: "添加附件", chevron: true) {
+            menuPage = .attach
+        }
+        #else
+        menuRow(id: "attach", icon: "paperclip", title: "添加附件") {
+            deferAfterDismiss { importerPresented = true }
+        }
+        #endif
+        if let openSkills {
+            menuRow(id: "skills", icon: "book", title: "技能") {
+                deferAfterDismiss { openSkills() }
+            }
+        }
+        if let onToggleGoal {
+            menuRow(id: "goal", icon: "target", title: "目标模式", checked: goalActive) {
+                menuPresented = false
+                onToggleGoal()
+            }
+        }
+        if let openModels {
+            menuRow(id: "models", icon: "cpu", title: "模型") {
+                deferAfterDismiss { openModels() }
+            }
+        }
+        if let permissions, !permissions.modes.isEmpty {
+            let currentLabel = permissions.value.map { CliPermissions.label(engine: permissions.engine, mode: $0) }
+            menuRow(id: "permissions", icon: "shield", title: "权限模式", detail: currentLabel, chevron: true) {
+                menuPage = .permissions
+            }
+        }
+    }
+
+    #if os(iOS)
+    @ViewBuilder private var attachMenu: some View {
+        subpageHeader("添加附件")
+        menuRow(id: "attach-photos", icon: "photo.on.rectangle", title: "照片图库") {
+            deferAfterDismiss { pickingPhotos = true }
+        }
+        menuRow(id: "attach-files", icon: "folder", title: "浏览文件") {
+            deferAfterDismiss { importerPresented = true }
+        }
+        menuRow(id: "attach-paste", icon: "clipboard", title: "粘贴图片") {
+            deferAfterDismiss { paste() }
+        }
+    }
+    #endif
+
+    @ViewBuilder private func permissionsMenu(_ permissions: AgentPermissionChoice) -> some View {
+        subpageHeader("权限模式")
+        ForEach(permissions.modes, id: \.self) { mode in
+            menuRow(
+                id: "perm-\(mode.rawValue)",
+                icon: nil,
+                title: CliPermissions.label(engine: permissions.engine, mode: mode),
+                checked: permissions.value == mode
+            ) {
+                permissions.choose(mode)
+                menuPresented = false
+                menuPage = .root
+            }
+        }
+        if let pending = permissions.pending, !pending.isEmpty {
+            Text(pending)
+                .font(Theme.font(11.5))
+                .foregroundStyle(Theme.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+        }
+    }
+
+    private func subpageHeader(_ title: String) -> some View {
+        VStack(spacing: 4) {
+            Button {
+                menuPage = .root
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                    Text(title)
+                        .font(Theme.font(13, weight: .semibold))
+                        .foregroundStyle(Theme.foreground)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TonePressStyle(.button))
+            Divider().overlay(Theme.hairline).padding(.horizontal, 4)
+        }
+        .padding(.bottom, 2)
+    }
+
+    private func menuRow(
+        id: String,
+        icon: String?,
+        title: String,
+        detail: String? = nil,
+        checked: Bool = false,
+        chevron: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        return Button(action: action) {
+            HStack(spacing: 10) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(checked ? Theme.foreground : Theme.muted)
+                        .frame(width: 20, alignment: .center)
+                }
+                Text(title)
+                    .font(Theme.font(14, weight: .medium))
+                    .foregroundStyle(Theme.foreground)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
+                if checked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.brand)
+                }
+                if chevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 38)
+            .background(hoveredRow == id ? Theme.wash : .clear, in: shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(TonePressStyle(.button))
+        #if os(macOS)
+        .onHover { inside in hoveredRow = inside ? id : (hoveredRow == id ? nil : hoveredRow) }
+        #endif
+    }
+
     private func importAttachments(_ urls: [URL]) {
         var firstError: String?
         for url in urls {
@@ -172,11 +341,13 @@ struct AgentComposerAdd: View {
         error = firstError ?? ""
     }
 
+    #if os(iOS)
     private func paste() {
         if !Self.pasteImageFromClipboard(to: &images, error: &error, requireImageOnly: false) {
             error = "剪贴板里没有可用的图片"
         }
     }
+    #endif
 
     private func add(_ name: String, bytes: Data) {
         Self.append(name: name, bytes: bytes, to: &images, error: &error)
@@ -555,6 +726,8 @@ struct AgentImageMessage: View {
 
     /// The inline editor reuses the displayed media paths, never expiring delivery tickets.
     static func contents(of text: String) -> (caption: String, images: [(name: String, path: String)]) {
+        // Rows ask on every render while scrolling; both patterns need an image path, most messages have none.
+        guard text.contains("/api/cli-agents/images/") else { return (text.trimmingCharacters(in: .whitespacesAndNewlines), []) }
         let withoutMarkdown = text.replacing(Self.pattern, with: "")
         let matches = text.matches(of: Self.pattern).map {
             (name: String($0.output.1), path: String($0.output.2), start: $0.range.lowerBound)

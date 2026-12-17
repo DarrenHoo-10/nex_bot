@@ -5,8 +5,8 @@ import SwiftUI
 /// and NexBot blue reserved as the 1% accent. Every color tracks light/dark appearance.
 enum Theme {
     // MARK: - Tone Core Tokens
-    static let canvas = dynamic(light: 0xF7F7F5, dark: 0x111110)
-    static let inset = dynamic(light: 0xF2F2EF, dark: 0x141413)
+    static let canvas = dynamic(light: 0xF5F2EB, dark: 0x111110)
+    static let inset = dynamic(light: 0xECE8DE, dark: 0x141413)
     static let ink = dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
     static let onInk = dynamic(light: 0xFDFDFC, dark: 0x111110)
     static let hairline = dynamic(light: 0x1A1A17, dark: 0xFFFFFF, lightAlpha: 0.14, darkAlpha: 0.12)
@@ -14,19 +14,19 @@ enum Theme {
     static let onDone = dynamic(light: 0xFDFDFC, dark: 0x111110)
     static let userBubble = dynamic(light: 0x1A1A17, dark: 0xE9E8E3)
     static let onUserBubble = dynamic(light: 0xFDFDFC, dark: 0x111110)
-    static let assistantBubble = dynamic(light: 0xF2F2EF, dark: 0x232321)
+    static let assistantBubble = dynamic(light: 0xECE8DE, dark: 0x232321)
 
     // MARK: - NexBot Semantic Tokens (`src/personal/theme.css:77-262`)
-    static let background = dynamic(light: 0xF7F7F5, dark: 0x111110)
+    static let background = dynamic(light: 0xF5F2EB, dark: 0x111110)
     static let foreground = dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
     static let card = dynamic(light: 0xFFFFFF, dark: 0x191918)
     /// Fills: secondary buttons, subtle pills.
-    static let secondary = dynamic(light: 0xF2F2EF, dark: 0x222220)
+    static let secondary = dynamic(light: 0xECE8DE, dark: 0x222220)
     static let muted = dynamic(light: 0x6B6A63, dark: 0xA19F97)
     static let border = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.08, darkAlpha: 0.08)
     static let borderStrong = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.14, darkAlpha: 0.14)
     /// Opaque warm-sand / charcoal sidebar.
-    static let sidebar = dynamic(light: 0xF7F7F5, dark: 0x111110)
+    static let sidebar = dynamic(light: 0xF5F2EB, dark: 0x111110)
     /// Neutral selection tint (raised selection rows sit on top with `selectedRow`).
     static let sidebarAccent = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.06, darkAlpha: 0.08)
     /// Primary actions: ink (`#1a1a17` light / `#f0f0ec` dark).
@@ -47,11 +47,11 @@ enum Theme {
     static let atmosphereLight = canvas
 
     // MARK: - NexAgent Fixed Tone Tokens (`--na-*` in `src/personal/theme.css:2650-2768`)
-    static let nexAgentNav = dynamic(light: 0xF7F7F5, dark: 0x111110)
+    static let nexAgentNav = dynamic(light: 0xF5F2EB, dark: 0x111110)
     static let nexAgentCanvas = dynamic(light: 0xFFFFFF, dark: 0x191918)
     static let nexAgentSurface = dynamic(light: 0xFFFFFF, dark: 0x1E1E1C)
-    static let nexAgentInset = dynamic(light: 0xF2F2EF, dark: 0x222220)
-    static let nexAgentSelected = dynamic(light: 0xECEBE6, dark: 0x2A2A27)
+    static let nexAgentInset = dynamic(light: 0xECE8DE, dark: 0x222220)
+    static let nexAgentSelected = dynamic(light: 0xE6E1D5, dark: 0x2A2A27)
     static let nexAgentInk = dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
     static let nexAgentMuted = dynamic(light: 0x6B6A63, dark: 0xA19F97)
     static let nexAgentBorder = dynamic(light: 0x1A1A17, dark: 0xF0F0EC, lightAlpha: 0.08, darkAlpha: 0.08)
@@ -61,7 +61,7 @@ enum Theme {
     static let nexAgentSolid = dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
     static let nexAgentSoft = dynamic(light: 0x3569E8, dark: 0x5586FF, lightAlpha: 0.10, darkAlpha: 0.16)
     static let nexAgentRing = dynamic(light: 0x3569E8, dark: 0x5586FF, lightAlpha: 0.40, darkAlpha: 0.50)
-    static let nexAgentUserBubble = dynamic(light: 0xF2F2EF, dark: 0x232321)
+    static let nexAgentUserBubble = dynamic(light: 0xECE8DE, dark: 0x232321)
     static let nexAgentUserBubbleBorder = Color.clear
     static let nexAgentBubbleTop = dynamic(light: 0x1A1A17, dark: 0x2A2A27)
     static let nexAgentBubbleBottom = dynamic(light: 0x1A1A17, dark: 0x2A2A27)

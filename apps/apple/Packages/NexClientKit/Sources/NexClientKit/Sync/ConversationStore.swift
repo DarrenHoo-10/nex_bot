@@ -90,6 +90,9 @@ public final class ConversationStore {
         return items
     }
 
+    /// `timelineItems.isEmpty` without building the merged list on every render.
+    public var timelineIsEmpty: Bool { messages.isEmpty && (focusedMessageID != nil || topics.isEmpty) }
+
     /// Task IDs currently executing inside sub-conversations (topics), excluded from main-chat typing dots.
     public var topicActiveTaskIDs: Set<String> {
         Set(topics.compactMap { $0.activeTask?.string("id") })
@@ -129,6 +132,14 @@ public final class ConversationStore {
         awaitingFreshUnread = false
     }
 
+    /// Shows cached messages immediately before the first Core sync returns without claiming an authoritative sync.
+    func hydratePreview(_ history: [AgentMessage], hasOlder: Bool?) {
+        guard messages.isEmpty, loadedSync == nil, !history.isEmpty else { return }
+        messages = history
+        isLoaded = true
+        if let hasOlder { self.hasOlder = hasOlder }
+    }
+
     func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil) {
         flushPendingDeltasNow()
         if messages != history { messages = history }
@@ -161,15 +172,20 @@ public final class ConversationStore {
         } else {
             awaitingFreshUnread = false
         }
-        let excludedTaskIDs = topicActiveTaskIDs
-        let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
-        let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
-        let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
-        let nextStreaming = streaming.filter { item in
-            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
-            if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
-            return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
+        let nextStreaming: [StreamingText]
+        if streaming.isEmpty {
+            nextStreaming = []
+        } else {
+            let excludedTaskIDs = topicActiveTaskIDs
+            let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
+            let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
+            let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
+            nextStreaming = streaming.filter { item in
+                let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
+                if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
+                return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
+            }
         }
         if self.streaming != nextStreaming { self.streaming = nextStreaming }
         deltaLengths = Dictionary(uniqueKeysWithValues: nextStreaming.map { ($0.taskId, $0.text.utf16.count) })
@@ -343,7 +359,8 @@ public final class ConversationStore {
             if let cached { feed = cached }
             else { feed = try await workspace.client.feed(bot: botID, before: first, at: oldest.row.int("created_at")) }
             guard gen == generation else { return }
-            guard feed.sync.sameGeneration(as: sync) else { workspace.clearContent(); await workspace.refresh(); return }
+            let validSync = cached != nil ? feed.sync.sameDurableStore(as: sync) : feed.sync.sameGeneration(as: sync)
+            guard validSync else { workspace.clearContent(); await workspace.refresh(); return }
             messages = feed.messages.filter { $0.seq < first } + messages
             hasOlder = feed.hasOlder ?? (feed.messages.count >= 100)
             if cached == nil, let scope {

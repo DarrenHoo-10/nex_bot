@@ -86,12 +86,14 @@ describe("conversation and execution are separate feeds", () => {
       { kind: "tool", id: "op", name: "Bash", input: "not public", status: "running", ts: 7 },
     ];
     const [open] = projectConversation(raw, true);
-    expect(open.items.map(i => i.id)).toEqual(["u2", "new", "u5"]);
-    expect(open.items[1]).toMatchObject({ kind: "assistant", text: "found the cause" });
-    expect(open.items[1]).not.toHaveProperty("replyPhase");
+    // while it runs, every worded segment streams, thinking included; tool inputs never do
+    expect(open.items.map(i => i.id)).toEqual(["u2", "old", "new", "u5", "thought"]);
+    expect(open.items[2]).toMatchObject({ kind: "assistant", text: "found the cause" });
+    expect(open.items[2]).not.toHaveProperty("replyPhase");
+    expect(open.items[4]).toMatchObject({ kind: "assistant", text: "internal text", turnId: "first" });
     expect(open.items[0].turnInfo).toMatchObject({ state: "running", activity: "正在执行命令", hasDetails: true });
     expect(open.items[0].turnInfo?.preview).toBeUndefined();
-    expect(JSON.stringify(open.items)).not.toMatch(/not public|internal text|checking/);
+    expect(JSON.stringify(open.items)).not.toMatch(/not public/);
     const final: CliItem = { kind: "assistant", id: "final", text: "ready", ts: 8, replyPhase: "final" };
     const [streaming] = projectConversation([...raw, final], true);
     expect(streaming.items.at(-1)).toEqual({ ...final, turnId: "first" });

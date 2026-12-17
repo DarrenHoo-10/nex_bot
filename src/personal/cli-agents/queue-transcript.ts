@@ -26,12 +26,16 @@ function advanceDelivered(
   previousDelivered: readonly CliQueueEntry[],
   snapshot: readonly CliQueueEntry[],
 ): { active: readonly CliQueueEntry[]; delivered: readonly CliQueueEntry[] } {
-  const byId = new Map(snapshot.map(entry => [entry.id, entry]));
+  const byId = new Map<string, CliQueueEntry>();
+  for (const entry of snapshot) {
+    byId.set(entry.id, entry);
+    if (entry.clientMessageId) byId.set(entry.clientMessageId, entry);
+  }
   const active = snapshot.filter(isVisibleQueueEntry);
   const deliveredMap = new Map<string, CliQueueEntry>();
   for (const row of previousDelivered) deliveredMap.set(row.id, row);
   for (const before of previousActive) {
-    const current = byId.get(before.id);
+    const current = byId.get(before.id) ?? (before.clientMessageId ? byId.get(before.clientMessageId) : undefined);
     if (current && isVisibleQueueEntry(current)) continue;
     if (current?.status === "sent" || current?.status === "confirmed") {
       deliveredMap.set(current.id, current);

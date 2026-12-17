@@ -3,12 +3,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { createPortal } from "react-dom";
 import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { CompanionsMenu } from "./CompanionsMenu";
-import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, moveSession, orderProjects, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, rememberSessions, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
-import { searchSessions } from "./api";
+import { reorderSessions, searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
+import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 import { useReview } from "./WorkbenchReview";
 import type { BackStep } from "../android-back";
 import type { AttentionSnapshot } from "./attention";
@@ -26,6 +27,8 @@ export interface WorkbenchMeta {
   /** logical id and version, for the Core mutation routes */
   id?: string;
   version?: number;
+  activeAccountId?: string;
+  hasPendingHandoff?: boolean;
 }
 
 /** What the list runs when no review fixture serves it: the real Core contracts. */
@@ -93,7 +96,7 @@ interface PendingFork {
 }
 type Action = "id"|"rename"|"fork"|"archive"|"delete";
 
-const ORDER_KEY="nexagent.projectOrder", SESSION_ORDER_KEY="nexagent.sessionOrder", TIME_KEY="nexagent.timeSort";
+const ORDER_KEY="nexagent.projectOrder", TIME_KEY="nexagent.timeSort";
 type OrderMap = Record<string, string[]>;
 function readOrderMap(key:string):OrderMap{
   try{const value=JSON.parse(localStorage.getItem(key)||"{}");return value&&typeof value==="object"&&!Array.isArray(value)?Object.fromEntries(Object.entries(value as OrderMap).map(([entryKey,list])=>[entryKey,Array.isArray(list)?list.filter((item):item is string=>typeof item==="string"):[]])):{} }catch{return {}}
@@ -116,7 +119,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   /** sessions by time alone: no computers, projects or branches */
   const [byTime,setByTime]=useState(readTimeSort);
   const [order,setOrder]=useState<OrderMap>(()=>readOrderMap(ORDER_KEY));
-  const [sessionOrder,setSessionOrder]=useState<OrderMap>(()=>readOrderMap(SESSION_ORDER_KEY));
+  /** Optimistic user-drag sortOrder overrides until Core broadcasts the updated list delta. */
+  const [pendingOrders,setPendingOrders]=useState<ReadonlyMap<CliSessionKey,number>>(()=>new Map());
   const [drag,setDrag]=useState<{device:string;key:string}|null>(null);
   const [drop,setDrop]=useState<{key:string;after:boolean}|null>(null);
   const [sessionDrag,setSessionDrag]=useState<{device:string;project:string;parent:CliSessionKey|null;key:CliSessionKey}|null>(null);
@@ -201,7 +205,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     return ()=>{back.current=null};
   });
   function saveOrder(device:string,next:string[]){setOrder(current=>{const all={...current,[device]:next};writeOrderMap(ORDER_KEY,all);return all})}
-  function saveSessionOrder(device:string,next:string[]){setSessionOrder(current=>{const all={...current,[device]:next};writeOrderMap(SESSION_ORDER_KEY,all);return all})}
   function saveHiddenProjects(next:HiddenProjects){setHiddenProjectsState(next);writeHiddenProjects(next)}
   function twist(id:string,name:string){const open=!!filter||!closed.has(id);return <button className="na-twist" disabled={!!filter} title={filter?"搜索时自动展开":undefined} aria-expanded={open} aria-label={(open?"收起":"展开")+name} onClick={()=>toggle(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}</button>}
   const forkKey=forking?.key;
@@ -275,7 +278,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     const shown=askedSession(s,asked);
     return asked>0 || (shown.online && (shown.state==="running"||shown.state==="waiting")) || binding?.worker.status==="waiting";
   };
-  type SessionOrderCtx={deviceId:string;projectKey:string;saved:readonly string[];all:readonly CliSessionView[]};
+  type SessionOrderCtx={deviceId:string;projectKey:string};
   function sessions(rows:CliSessionView[],parents:ReadonlyMap<CliSessionKey,CliSessionKey|null>,parent:CliSessionKey|null,depth:number,ancestors:Set<string>,orderCtx:SessionOrderCtx):ReactNode {
     const keys=new Set(rows.map(s=>s.key));
     // a parent outside `rows` leaves the row at the top level
@@ -291,7 +294,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         primary.push(entry);
       }
     }
-    const ordered=orderSessions(primary,orderCtx.saved);
+    const ordered=orderSessions(primary,pendingOrders);
     const renderNode=(s:CliSessionView,historyStyle=false)=>{
       const creatingChild=forking?.parent.key===s.key && !forkReady;
       const has=creatingChild || rows.some(c=>actualParent(c)===s.key);
@@ -300,7 +303,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const dropHere=canDropSession && sessionDrop?.key===s.key;
       return <div key={s.key} className="na-node" data-drop={dropHere?(sessionDrop.after?"after":"before"):undefined}
         onDragOver={canDropSession?e=>{e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect="move";const box=e.currentTarget.getBoundingClientRect();const after=e.clientY>box.top+Math.min(box.height,36)/2;if(sessionDrop?.key!==s.key||sessionDrop.after!==after)setSessionDrop({key:s.key,after})}:undefined}
-        onDrop={canDropSession?e=>{e.preventDefault();e.stopPropagation();const full=[...rememberSessions(orderCtx.all,orderCtx.saved)];if(!full.includes(sessionDrag.key))full.unshift(sessionDrag.key);saveSessionOrder(orderCtx.deviceId,moveSession(full,sessionDrag.key,s.key,!!sessionDrop?.after));setSessionDrag(null);setSessionDrop(null)}:undefined}>
+        onDrop={canDropSession?e=>{e.preventDefault();e.stopPropagation();const withOverrides=ordered.filter(entry=>!isLaunchKey(entry.key)).map(entry=>{const ov=pendingOrders.get(entry.key);return ov===undefined?entry:{...entry,sortOrder:ov}});const updates=computeSessionSortUpdates(withOverrides,sessionDrag.key,s.key,!!sessionDrop?.after);if(updates.length){setPendingOrders(current=>{const next=new Map(current);for(const {key,sortOrder} of updates){if(sortOrder===null)next.delete(key);else next.set(key,sortOrder)}return next});if(!review)void reorderSessions(updates).catch(cause=>{setPendingOrders(current=>{const next=new Map(current);for(const {key} of updates)next.delete(key);return next});setError(userErrorText(cause))})}setSessionDrag(null);setSessionDrop(null)}:undefined}>
         {row(s,has,undefined,{
           historyStyle,
           draggable:movableSession,
@@ -408,6 +411,14 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             {/* the dot on the CLI's mark is the state: green breathing while it runs, amber while it waits for you */}
             <span className={"na-engine "+s.engine} data-tone={tone} title={AGENT_LABEL[s.engine]+(status?" · "+status:"")}><HarnessMark agentId={s.engine} size="sm"/></span>
             <span className="cli-row-title">{label(s)}</span>
+            {(() => {
+              const devAccounts = groups.find((g) => g.device.id === s.deviceId)?.device.accounts;
+              const list = engineAccounts(devAccounts, s.engine);
+              if (list.length <= 1) return null;
+              const meta = workbench?.get(s.key);
+              const acc = resolveAccount(list, s.engine, meta?.activeAccountId ?? s.accountId);
+              return acc && !acc.isDefault ? <span className="na-worker-role na-row-account" title={acc.name}>{acc.name}</span> : null;
+            })()}
             {binding?.worker.role && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
             {status&&tone!=="waiting"&&!(binding&&(tone==="reported"||tone==="failed"))?<span className="na-sr cli-chip" data-tone={tone}>{status}</span>:null}
             {context?<small className="na-row-context">{context}</small>:null}
@@ -468,15 +479,21 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(mine.length&&onHideProjectSessions)void onHideProjectSessions(device,mine,hidden).catch(cause=>setError(userErrorText(cause)));
   }
   const allListedSessions=groups.flatMap(({agents})=>listed(agents));
-  /** new projects and sessions to remember in front, per computer, once this render is on screen */
+  /** new projects to remember in front, per computer, once this render is on screen */
   const remembered:OrderMap={};
-  const rememberedSessions:OrderMap={};
   useEffect(()=>{
     const changed=Object.entries(remembered).filter(([device,next])=>!sameList(next,order[device]??[]));
     if(changed.length)setOrder(current=>{const all={...current,...Object.fromEntries(changed)};writeOrderMap(ORDER_KEY,all);return all});
-    const changedSessions=Object.entries(rememberedSessions).filter(([device,next])=>!sameList(next,sessionOrder[device]??[]));
-    if(changedSessions.length)setSessionOrder(current=>{const all={...current,...Object.fromEntries(changedSessions)};writeOrderMap(SESSION_ORDER_KEY,all);return all});
   });
+  useEffect(()=>{
+    if(!pendingOrders.size)return;
+    const byKey=new Map(groups.flatMap(({agents})=>agents.flatMap(a=>a.sessions.map(s=>[s.key,s.sortOrder] as const))));
+    let changed=false;
+    for(const [key,value] of pendingOrders){
+      if(!byKey.has(key) || byKey.get(key)===value){changed=true;break}
+    }
+    if(changed)setPendingOrders(current=>{const next=new Map(current);for(const [key,value] of current){if(!byKey.has(key) || byKey.get(key)===value)next.delete(key)}return next});
+  },[groups,pendingOrders]);
   const flat=byTime?allListedSessions.filter(s=>found(s,{label:"",root:""})).sort((a,b)=>b.lastActivityAt-a.lastActivityAt):[];
   // one computer that is online needs no computer row: its projects are the list
   const single=groups.length===1&&groups[0].device.online;
@@ -509,11 +526,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const all=listed(agents);
       const grouped=groupProjects(all);
       const saved=order[device.id]??[];
-      const savedSessions=sessionOrder[device.id]??[];
-      const persistableSessions=all.filter(s=>!isLaunchKey(s.key));
       if(!archived){
         remembered[device.id]=rememberProjects(grouped,saved);
-        rememberedSessions[device.id]=rememberSessions(persistableSessions,savedSessions);
       }
       const projects=orderProjects(grouped,saved);
       const now=Date.now();
@@ -543,7 +557,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             onDragEnd={()=>{setDrag(null);setDrop(null)}}>
             {twist(id,project.label)}<strong title={project.roots.length>1?project.roots.join("\n"):project.root||project.label}>{project.label}</strong>
             {!project.scratch&&project.root?<button type="button" className="icon-button na-folder-new" aria-label={"在 "+project.label+" 中新建会话"} title="新建会话" onClick={()=>onNew(device.id,project.root)}><Plus size={14}/></button>:null}
-            <button type="button" className="icon-button na-project-more" aria-label={project.label+" 的项目操作"} title="项目操作" aria-haspopup="menu" aria-expanded={projectMenu?.device===device.id&&projectMenu.key===project.key} onClick={e=>{e.stopPropagation();const b=e.currentTarget.getBoundingClientRect();setProjectMenu({device:device.id,key:project.key,label:project.label,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button></div>{filter||!closed.has(id)?<div className="na-branch">{sessions(shown,parents,null,0,new Set(),{deviceId:device.id,projectKey:project.key,saved:savedSessions,all:persistableSessions})}
+            <button type="button" className="icon-button na-project-more" aria-label={project.label+" 的项目操作"} title="项目操作" aria-haspopup="menu" aria-expanded={projectMenu?.device===device.id&&projectMenu.key===project.key} onClick={e=>{e.stopPropagation();const b=e.currentTarget.getBoundingClientRect();setProjectMenu({device:device.id,key:project.key,label:project.label,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button></div>{filter||!closed.has(id)?<div className="na-branch">{sessions(shown,parents,null,0,new Set(),{deviceId:device.id,projectKey:project.key})}
           {olderCount>0?<button type="button" className="na-older" aria-expanded={open} onClick={()=>toggleEarlier(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}<span>更早 {olderCount}</span></button>:null}
         </div>:null}</div>
       })}</section>

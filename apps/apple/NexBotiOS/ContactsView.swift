@@ -59,7 +59,7 @@ struct ContactsView: View {
             } else {
                 NavigationStack(path: $nav.path) {
                     sidebarColumn
-                        .background((nav.rootTab == .agent ? Theme.nexAgentCanvas : Theme.canvas).ignoresSafeArea())
+                        .background(Theme.canvas.ignoresSafeArea())
                         .toolbar(.hidden, for: .navigationBar)
                         .navigationDestination(for: Navigation.Route.self) { route in
                             nav.destination(for: route, model: model, workspace: workspace, agents: agents)
@@ -72,8 +72,6 @@ struct ContactsView: View {
                                 active: nav.rootTab,
                                 botUnread: totalBotUnread,
                                 agentWaiting: agentWaitingCount,
-                                initial: accountInitial(workspace),
-                                connected: workspace.connection == .connected,
                                 onSelect: { nav.selectTab($0) }
                             )
                         }
@@ -139,7 +137,7 @@ struct ContactsView: View {
 
     private var wideSidebar: some View {
         let isAgent = nav.rootTab == .agent
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 RootSidebarModeSwitch(
@@ -267,26 +265,31 @@ struct ContactsView: View {
         content
     }
 
-    @ViewBuilder private var sidebarColumn: some View {
-        switch nav.rootTab {
-        case .me:
-            MeView(model: model, workspace: workspace)
-        case .agent:
+    /// Keep all three compact root tabs mounted so switching preserves scroll position and never shifts the bottom bar.
+    private var sidebarColumn: some View {
+        ZStack {
             VStack(spacing: 0) {
-                header
-                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
+                header(isAgent: false)
+                botDirectoryBody
+            }
+            .rootTabPane(active: nav.rootTab == .bot)
+
+            VStack(spacing: 0) {
+                header(isAgent: true)
+                AgentSessionsView(model: agents, workspace: workspace, isActive: nav.rootTab == .agent, openModelSettings: { nav.openSettings(.model) }) { id in
                     nav.rootTab = .bot
                     workspace.select(id)
                     preferences.selectedAgentID = id
                     if !isSplit { nav.openChat(id) }
                 }
             }
-        case .bot:
-            VStack(spacing: 0) {
-                header
-                botDirectoryBody
-            }
+            .rootTabPane(active: nav.rootTab == .agent)
+
+            MeView(model: model, workspace: workspace)
+                .rootTabPane(active: nav.rootTab == .me)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(nil, value: nav.rootTab)
     }
 
     @ViewBuilder private var splitDetailRoot: some View {
@@ -311,7 +314,7 @@ struct ContactsView: View {
     }
 
     @ViewBuilder private var splitAgentDetail: some View {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         Group {
             if let target = agentComposing {
                 AgentNewSessionPage(model: agents, client: workspace.client, target: target) { key in
@@ -475,9 +478,8 @@ struct ContactsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var header: some View {
-        let isAgent = nav.rootTab == .agent
-        return HStack(spacing: 8) {
+    private func header(isAgent: Bool) -> some View {
+        HStack(spacing: 8) {
             HStack(spacing: 8) {
                 BrandMark(size: 28, agent: isAgent)
                 Text(isAgent ? "NexAgent" : "NexBot")
@@ -558,6 +560,15 @@ private struct SearchIdentity: Hashable {
 extension View {
     /// A list row without separator, background or default chrome.
     func plainRow() -> some View { listRowSeparator(.hidden).listRowBackground(Color.clear) }
+
+    /// Keeps a compact root tab mounted without participating in layout/hit-testing/accessibility when inactive.
+    func rootTabPane(active: Bool) -> some View {
+        frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(active ? 1 : 0)
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
+            .zIndex(active ? 1 : 0)
+    }
 }
 
 struct ContactRow: View {

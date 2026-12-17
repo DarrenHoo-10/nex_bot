@@ -44,6 +44,17 @@
   background: color-mix(in srgb, var(--na-paper, var(--card)) 88%, var(--na-inset, var(--secondary)));
   color: var(--na-ink, var(--foreground));
   -webkit-tap-highlight-color: transparent;
+  animation: na-queue-tray-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes na-queue-tray-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 :root[data-dark="1"] .na-queue-tray,
 [data-dark="1"] .na-queue-tray {
@@ -70,6 +81,17 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+  animation: na-queue-row-in 140ms ease-out;
+}
+@keyframes na-queue-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .na-queue-row {
@@ -120,6 +142,10 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  transition: opacity 140ms ease;
+}
+.na-queue-row-actions[data-pending="1"] {
+  opacity: 0.45;
 }
 .na-queue-steer,
 .na-queue-icon-btn,
@@ -414,6 +440,8 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .na-queue-tray,
+  .na-queue-message,
   .na-queue-menu {
     animation: none;
   }

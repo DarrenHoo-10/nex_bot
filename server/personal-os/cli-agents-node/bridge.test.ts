@@ -100,6 +100,8 @@ function setup(extra: Partial<CliAgentBridgeOptions> = {}, options: { writer?: "
       codexRollout(XID(9), "", 0, cwd);
       return XID(9);
     },
+    // the `codex fork` fallback below; one test passes its own app-server fork
+    forkCodexThread: async () => { throw new Error("no app server in tests"); },
     homedir: path.join(root, "home"),
     env: { CODEX_HOME: codexHome },
     rowWaitMs: 500,
@@ -483,23 +485,14 @@ describe("read and watch", () => {
 });
 
 describe("start with forkFrom", () => {
-  /** The forked CLI writes its transcript under the id we chose. */
-  function forkWritesTranscript(): void {
-    hc.onRun = (terminal) => {
-      const index = terminal.argv.indexOf("--session-id");
-      if (index >= 0) claudeTranscript(terminal.argv[index + 1], "forked history", 0, terminal.cwd);
-    };
-  }
-
   it("lists the engines that can fork in the capability", async () => {
     const t = setup();
     await t.bridge.prepare();
     expect(t.bridge.capability().forkEngines).toEqual(["claude", "codex"]);
   });
 
-  it("forks a Claude session with --resume --fork-session into a new id, in the parent's directory", async () => {
-    claudeTranscript(CID(1), "parent history");
-    forkWritesTranscript();
+  it("forks a Claude session by resuming a copy of its transcript under a new id, in the parent's directory", async () => {
+    const parentFile = claudeTranscript(CID(1), "parent history");
     const other = path.join(root, "elsewhere");
     mkdirSync(other);
     const t = setup();
@@ -509,9 +502,12 @@ describe("start with forkFrom", () => {
     const result = reply.result as { ref: string; terminal: string; cwd?: string };
     const newId = result.ref.slice("claude:".length);
     expect(newId).not.toBe(CID(1));
+    // the branch shows the parent's history at once: `--fork-session` would write nothing before the next message
+    const copy = readFileSync(path.join(path.dirname(parentFile), `${newId}.jsonl`), "utf8");
+    expect(copy).toBe(readFileSync(parentFile, "utf8"));
     const terminal = hc.terminals.get(result.terminal)!;
     // a fork is a new session: full access unless the user chose "ask"
-    expect(terminal.argv).toEqual(["/fake/bin/claude", "--resume", CID(1), "--fork-session", "--session-id", newId, "--effort", "high", "--dangerously-skip-permissions"]);
+    expect(terminal.argv).toEqual(["/fake/bin/claude", "--resume", newId, "--effort", "high", "--dangerously-skip-permissions"]);
     // the CLI finds a transcript by its project directory: the fork runs where the parent does
     expect(terminal.cwd).toBe(path.resolve(workDir));
     expect(result.cwd).toBe(path.resolve(workDir));
@@ -519,10 +515,32 @@ describe("start with forkFrom", () => {
     expect(t.sessions().find((row) => row.nativeId === newId)).toMatchObject({ liveIn: "nexbot", terminal: result.terminal });
   });
 
+  it("branches a Claude session from one reply: the copy ends with that reply's record", async () => {
+    const parentFile = claudeTranscript(CID(1), "first question");
+    const at = new Date().toISOString();
+    appendFileSync(parentFile, [
+      { type: "assistant", uuid: "a-1", timestamp: at, cwd: workDir, message: { role: "assistant", content: [{ type: "text", text: "first answer" }] } },
+      { type: "user", uuid: "u-2", timestamp: at, cwd: workDir, message: { role: "user", content: "second question" } },
+      { type: "assistant", uuid: "a-2", timestamp: at, cwd: workDir, message: { role: "assistant", content: [{ type: "text", text: "second answer" }] } },
+    ].map((record) => JSON.stringify(record)).join("\n") + "\n");
+    const t = setup();
+    await t.start();
+    const reply = await t.call("start", { engine: "claude", cwd: workDir, forkFrom: `claude:${CID(1)}`, forkAt: { itemId: "a-1:0" } });
+    expect(reply.ok).toBe(true);
+    const newId = (reply.result as { ref: string }).ref.slice("claude:".length);
+    const copy = readFileSync(path.join(path.dirname(parentFile), `${newId}.jsonl`), "utf8");
+    expect(copy).toContain("first answer");
+    expect(copy).not.toContain("second question");
+    // a reply the transcript does not hold launches nothing
+    const runs = hc.runs.length;
+    expect(await t.call("start", { engine: "claude", cwd: workDir, forkFrom: `claude:${CID(1)}`, forkAt: { itemId: "a-9:0" } }))
+      .toMatchObject({ ok: false, error: { code: "not_found" } });
+    expect(hc.runs).toHaveLength(runs);
+  });
+
   it("may fork a session that is running elsewhere: the parent is only read", async () => {
     claudeTranscript(CID(1), "parent history");
     claudeLive(901, CID(1), "busy");
-    forkWritesTranscript();
     const t = setup();
     await t.start();
     const reply = await t.call("start", { engine: "claude", cwd: workDir, forkFrom: `claude:${CID(1)}` });
@@ -551,7 +569,50 @@ describe("start with forkFrom", () => {
     expect(hc.runs).toHaveLength(0);
   });
 
-  it("forks Codex with `codex fork <id>` and claims the new thread by directory", async () => {
+  it("forks Codex through the app server and resumes the new thread by its id", async () => {
+    codexRollout(XID(1), "parent thread");
+    const forks: string[] = [];
+    const t = setup({
+      forkCodexThread: async ({ parentId, cwd }) => {
+        forks.push(parentId);
+        codexRollout(XID(5), "parent thread", 0, cwd);
+        return XID(5);
+      },
+    });
+    await t.start();
+    const reply = await t.call("start", { engine: "codex", cwd: workDir, forkFrom: `codex:${XID(1)}` });
+    expect(reply.ok).toBe(true);
+    const result = reply.result as { ref: string; terminal: string };
+    expect(forks).toEqual([XID(1)]);
+    // a real id at once, never a provisional `pending-` session the branch could not leave
+    expect(result.ref).toBe(`codex:${XID(5)}`);
+    expect(hc.terminals.get(result.terminal)!.argv.slice(0, 3)).toEqual(["/fake/bin/codex", "resume", XID(5)]);
+  });
+
+  it("branches Codex from one reply through the turn it belongs to, and never falls back to a whole-thread fork", async () => {
+    codexRollout(XID(1), "parent thread");
+    const asked: (string | undefined)[] = [];
+    const t = setup({
+      forkCodexThread: async ({ lastTurnId, cwd }) => {
+        asked.push(lastTurnId);
+        if (asked.length > 1) throw new Error("no app server");
+        codexRollout(XID(6), "parent thread", 0, cwd);
+        return XID(6);
+      },
+    });
+    await t.start();
+    const reply = await t.call("start", { engine: "codex", cwd: workDir, forkFrom: `codex:${XID(1)}`, forkAt: { itemId: "r-1", turnId: "turn-1:started" } });
+    expect(reply.ok).toBe(true);
+    expect(asked).toEqual(["turn-1"]);
+    expect((reply.result as { ref: string }).ref).toBe(`codex:${XID(6)}`);
+    // without the app server: `codex fork` would copy the whole thread, so the branch fails instead
+    const runs = hc.runs.length;
+    expect(await t.call("start", { engine: "codex", cwd: workDir, forkFrom: `codex:${XID(1)}`, forkAt: { itemId: "r-1", turnId: "turn-1:started" } }))
+      .toMatchObject({ ok: false, error: { code: "invalid" } });
+    expect(hc.runs).toHaveLength(runs);
+  });
+
+  it("falls back to `codex fork <id>` and claims the new thread by directory", async () => {
     codexRollout(XID(1), "parent thread");
     const t = setup();
     await t.start();
@@ -1581,7 +1642,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "forkAt", "accounts"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {

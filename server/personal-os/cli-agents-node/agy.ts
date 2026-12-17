@@ -24,6 +24,8 @@ import {
 import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
 import { appendItemText, buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, updateToolItem, type LocalSession } from "./items.ts";
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
+import { HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars } from "./accounts.ts";
+import { normalizeFsKey } from "./codex-shadow-home.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
 
 const IDLE_MS = 5 * 60_000;
@@ -230,12 +232,28 @@ export class AgyRuntime {
   private desktopWriters: AgyWriters = { sessions: new Set(), unknown: true };
   private writersAt = 0;
   private writersRefresh?: Promise<void>;
-  private catalog?: { until: number; result: Promise<CliModelCatalog> };
+  private readonly catalogs = new Map<string, { until: number; result: Promise<CliModelCatalog> }>();
+  private extraDirs: string[] = [];
   private scans?: Promise<void>;
+  private readonly scanErrors = new Map<string, unknown>();
 
   constructor(private readonly options: AgyOptions) {}
 
   enable(): void { this.enabled = true; }
+
+  setExtraDirs(dirs: string[]): void {
+    this.extraDirs = dirs.filter((d) => d && d !== this.options.dir && d !== this.options.desktopDir);
+  }
+
+  async stopSession(id: string): Promise<boolean> {
+    const session = this.sessions.get(id);
+    if (!session) return false;
+    clearTimeout(session.idle);
+    await this.retire(session);
+    this.sessions.delete(id);
+    this.options.changed();
+    return true;
+  }
 
   proxyEnvironment(): Promise<Record<string, string>> {
     if (this.options.teamConfig?.().networkProxy === "off") return Promise.resolve({});
@@ -246,10 +264,25 @@ export class AgyRuntime {
     if (this.disposed || (!this.enabled && !this.options.desktopDir)) return;
     this.scans ??= (async () => {
       const { dir, desktopDir, platform } = this.options;
-      const [cli, desktop] = await Promise.all([
-        this.enabled ? scanAgyHistory(dir, platform) : [],
-        desktopDir ? scanAgyHistory(desktopDir, platform, true) : [],
+      const scanDirs = [dir, ...this.extraDirs];
+      this.scanErrors.clear();
+      let firstError: unknown;
+      const recordDirErr = (scanDir: string) => (error: unknown) => {
+        firstError ??= error;
+        const resolved = path.resolve(scanDir);
+        if (!this.scanErrors.has(resolved)) this.scanErrors.set(resolved, error);
+      };
+      const [cliLists, desktop] = await Promise.all([
+        this.enabled ? Promise.all(scanDirs.map((d) => {
+          const onErr = recordDirErr(d);
+          return scanAgyHistory(d, platform, false, onErr).catch((error) => { onErr(error); return []; });
+        })) : Promise.resolve([]),
+        desktopDir ? (() => {
+          const onErr = recordDirErr(desktopDir);
+          return scanAgyHistory(desktopDir, platform, true, onErr).catch((error) => { onErr(error); return []; });
+        })() : [],
       ]);
+      const cli = cliLists.flat();
       // The CLI also indexes desktop-only IDs. Prefer the App's actual history
       // over a CLI summary with no local transcript.
       this.native = new Map(cli.map(entry => [entry.row.nativeId, entry]));
@@ -260,6 +293,7 @@ export class AgyRuntime {
       }
       if (this.writersAt === 0) await this.refreshWriters();
       else if (Date.now() - this.writersAt > 5000) this.scheduleWritersRefresh();
+      if (firstError !== undefined) throw firstError;
     })().finally(() => { this.scans = undefined; });
     await this.scans;
   }
@@ -297,6 +331,7 @@ export class AgyRuntime {
         title: row?.title || session.title || path.basename(session.cwd),
         state: waiting ? "waiting" : session.active ? "running" : "idle",
         sendVia: "acp", liveIn: "background", transcript: row?.transcript ?? "",
+        ...(row?.createdAt ? { createdAt: row.createdAt } : {}),
         lastActivityAt: Math.max(session.at, row?.lastActivityAt ?? 0),
         ...(session.model ? { model: session.model } : {}),
       });
@@ -310,6 +345,14 @@ export class AgyRuntime {
 
   commands(id: string): SkillOption[] { return this.sessions.get(id)?.commands ?? []; }
 
+  hasActiveSessionForDir(dir: string): boolean {
+    const target = normalizeFsKey(dir, this.options.platform);
+    for (const session of this.sessions.values()) {
+      if (normalizeFsKey(session.dir, this.options.platform) === target) return true;
+    }
+    return false;
+  }
+
   relink(): void {
     for (const { wire } of this.requests.values()) this.options.emit({ type: "cli.request", ...wire });
   }
@@ -322,28 +365,31 @@ export class AgyRuntime {
     await Promise.allSettled([...this.processes].map((acp) => acp.close()));
   }
 
-  async models(): Promise<CliModelCatalog> {
+  async models(dir = this.options.dir): Promise<CliModelCatalog> {
     if (!this.enabled) return { models: [] };
+    const key = dir || this.options.dir;
     const now = Date.now();
-    if (this.catalog && this.catalog.until > now) return this.catalog.result;
-    const result = this.readModels();
-    this.catalog = { until: now + MODEL_TTL, result };
+    const cached = this.catalogs.get(key);
+    if (cached && cached.until > now) return cached.result;
+    const result = this.readModels(key);
+    this.catalogs.set(key, { until: now + MODEL_TTL, result });
     try {
       const catalog = await result;
-      if (!catalog.models.length && this.catalog?.result === result) this.catalog = undefined;
+      if (!catalog.models.length && this.catalogs.get(key)?.result === result) this.catalogs.delete(key);
       return catalog;
     } catch (error) {
-      if (this.catalog?.result === result) this.catalog = undefined;
+      if (this.catalogs.get(key)?.result === result) this.catalogs.delete(key);
       throw error;
     }
   }
 
-  private async readModels(): Promise<CliModelCatalog> {
+  private async readModels(dir: string): Promise<CliModelCatalog> {
     const executable = await this.options.executable();
-    const [settings, proxy] = await Promise.all([agyJson(path.join(this.options.dir, "settings.json")), this.proxyEnvironment()]);
+    const [settings, proxy] = await Promise.all([agyJson(path.join(dir, "settings.json")), this.proxyEnvironment()]);
     return new Promise((resolve, reject) => {
-      execCli(executable, ["models"], {
-        env: { ...this.options.env, ...proxy, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, timeout: 6500, maxBuffer: 1024 * 1024,
+      const env = this.isolatedBaseEnv(dir, { ...proxy, ...this.profileEnv(dir), AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
+      execCli(executable, ["models", ...this.profileArgs(dir)], {
+        env, timeout: 6500, maxBuffer: 1024 * 1024,
       }, (error, out) => {
         const catalog = modelsFromOutput(out, agyString(settings.model), agyString(settings.effort));
         if (!error && catalog.models.length) resolve(catalog);
@@ -352,8 +398,8 @@ export class AgyRuntime {
     });
   }
 
-  async start(cwd: string, settings: CliLaunchOptions, team?: CliTeamStartMeta): Promise<string> {
-    const session = this.session("", cwd, settings, this.options.dir, Boolean(team));
+  async start(cwd: string, settings: CliLaunchOptions, team?: CliTeamStartMeta, dir?: string): Promise<string> {
+    const session = this.session("", cwd, settings, dir || this.options.dir, Boolean(team));
     await this.connect(session, false);
     this.sessions.set(session.id, session);
     this.armIdle(session);
@@ -385,6 +431,17 @@ export class AgyRuntime {
     this.options.changed();
   }
 
+  private async refreshAfterMutation(targetDir: string): Promise<void> {
+    try {
+      await this.scan();
+    } catch (error) {
+      const targetErr = this.scanErrors.get(path.resolve(targetDir));
+      if (targetErr !== undefined) throw targetErr;
+      if (!this.scanErrors.size) throw error;
+      // Another account directory failed to scan, while `targetDir` succeeded — do not fail this completed mutation.
+    }
+  }
+
   /** Natively archives or restores an Antigravity conversation in `annotations/<id>.pbtxt`. */
   async archiveSession(id: string, dir: string, archived: boolean): Promise<void> {
     if (!isAgyId(id)) throw new AgyError("not_found", "找不到 Antigravity 会话");
@@ -399,7 +456,7 @@ export class AgyRuntime {
     }
     const targetDir = dir || this.sessionDir(id);
     await setAgyArchived(targetDir, id, archived);
-    await this.scan();
+    await this.refreshAfterMutation(targetDir);
     this.options.changed();
   }
 
@@ -416,7 +473,7 @@ export class AgyRuntime {
       this.sessions.delete(id);
     }
     await deleteAgyConversation(targetDir, id);
-    await this.scan();
+    await this.refreshAfterMutation(targetDir);
     this.options.changed();
   }
   private async requireAvailableWriter(id: string, dir = this.sessionDir(id)): Promise<void> {
@@ -463,7 +520,36 @@ export class AgyRuntime {
   }
 
   profileArgs(dir: string): string[] {
-    return dir === this.options.desktopDir ? ["--app-data-dir=antigravity"] : [];
+    if (dir === this.options.desktopDir) return ["--app-data-dir=antigravity"];
+    if (dir && dir !== this.options.dir) {
+      const api = this.options.platform === "win32" ? path.win32 : path.posix;
+      return ["--gemini-dir", api.dirname(dir), "--app-data-dir", api.basename(dir) || "antigravity-cli"];
+    }
+    return [];
+  }
+
+  private isolatedBaseEnv(dir: string, overrides: Record<string, string | undefined>): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...this.options.env };
+    if (dir && dir !== this.options.dir && dir !== this.options.desktopDir) {
+      stripEnvVars(env, HOST_AUTH_STRIP_ENV_VARS, this.options.platform);
+    }
+    const cleanOverrides: Record<string, string> = {};
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v !== undefined) cleanOverrides[k] = v;
+    }
+    assignEnvVars(env, cleanOverrides, this.options.platform);
+    return env;
+  }
+
+  private profileEnv(dir: string): Record<string, string> {
+    if (!dir || dir === this.options.dir || dir === this.options.desktopDir) return {};
+    const api = this.options.platform === "win32" ? path.win32 : path.posix;
+    return {
+      GEMINI_HOME: api.dirname(dir),
+      ANTIGRAVITY_CLI_CONFIG_DIR: dir,
+      AGY_ACP_FORCE_FILE_STORAGE: "1",
+      SSH_CONNECTION: this.options.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
+    };
   }
 
   private session(id: string, cwd: string, settings: CliLaunchOptions, dir = this.options.dir, isWorker = false): Session {
@@ -485,7 +571,7 @@ export class AgyRuntime {
     let initialCommands: AgyRecord | undefined;
     let acp: AgyAcp;
     try {
-      acp = new AgyAcp(executable, session.cwd, { ...this.options.env, ...proxy, ...teamEnv },
+      acp = new AgyAcp(executable, session.cwd, this.isolatedBaseEnv(session.dir, { ...proxy, ...this.profileEnv(session.dir), ...teamEnv }),
         (method, params, request) => {
           if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
             initialCommands = params;

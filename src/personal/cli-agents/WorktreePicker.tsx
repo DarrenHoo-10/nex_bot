@@ -314,19 +314,19 @@ export function NamedWorktreePanel({
 
   return <>
     <div className="na-option-field">
-      {showSearch ? <div className="model-menu-search na-branch-search">
-        <Search size={14} aria-hidden="true"/>
-        <input type="text" value={namedQuery} placeholder="搜索常用工作树…" aria-label="搜索常用工作树"
-          spellCheck={false} autoComplete="off" onChange={(event) => setNamedQuery(event.target.value)}/>
-        {namedQuery ? <button type="button" className="na-branch-clear" aria-label="清空搜索" onClick={() => setNamedQuery("")}><X size={13}/></button> : null}
-      </div> : null}
-
       {activeNamed.length === 0 ? <div className="na-wt-empty">
         <p>还没有常用工作树</p>
         <button type="button" className="na-wt-add-btn" onClick={onSwitchToNew}>
           <Plus size={14} aria-hidden="true"/><span>去新建工作树</span>
         </button>
-      </div> : <div className="na-wt-list" role="listbox" aria-label="常用工作树">
+      </div> : <div className="na-wt-panel">
+        {showSearch ? <div className="model-menu-search na-branch-search">
+          <Search size={14} aria-hidden="true"/>
+          <input type="text" value={namedQuery} placeholder="搜索常用工作树…" aria-label="搜索常用工作树"
+            spellCheck={false} autoComplete="off" onChange={(event) => setNamedQuery(event.target.value)}/>
+          {namedQuery ? <button type="button" className="na-branch-clear" aria-label="清空搜索" onClick={() => setNamedQuery("")}><X size={13}/></button> : null}
+        </div> : null}
+        <div className="na-wt-list" role="listbox" aria-label="常用工作树">
         {visibleNamed.map((item) => {
           const isSelected = item.id === selected?.id;
           const isEditing = editingId === item.id;
@@ -345,13 +345,18 @@ export function NamedWorktreePanel({
             </div>;
           }
           const liveBranch = isSelected ? (worktreeCurrentBranch ?? item.branch) : item.branch;
+          const branchText = liveBranch || "分离 HEAD";
           return <div key={item.id} className="na-wt-row" data-selected={isSelected || undefined}>
             <button type="button" role="option" aria-selected={isSelected} className="na-wt-main"
               title={item.path} onClick={() => { setActionError(""); onSelect(item); }}>
-              {isSelected ? <Check size={14} className="na-wt-check" aria-hidden="true"/> : null}
-              <span className="na-wt-name">{item.name}</span>
-              {isSelected && worktreeDirty ? <span className="na-wt-dirty-dot" title="有未提交改动" aria-label="有未提交改动"/> : null}
-              <span className="na-wt-branch">{liveBranch || "分离 HEAD"}</span>
+              <span className="na-wt-name-wrap">
+                <span className="na-wt-name" title={item.name}>{item.name}</span>
+                {isSelected && worktreeDirty ? <span className="na-wt-dirty-dot" title="有未提交改动" aria-label="有未提交改动"/> : null}
+              </span>
+              <span className="na-wt-branch" title={branchText}>{branchText}</span>
+              <span className="na-wt-check-slot" aria-hidden="true">
+                {isSelected ? <Check size={14} className="na-wt-check"/> : null}
+              </span>
             </button>
             <div className="na-wt-actions">
               <button type="button" className="na-wt-icon-btn" aria-label={`重命名 ${item.name}`} title="重命名"
@@ -366,6 +371,7 @@ export function NamedWorktreePanel({
           </div>;
         })}
         {!visibleNamed.length ? <div className="na-branch-empty">没有匹配的常用工作树</div> : null}
+        </div>
       </div>}
 
       {staleNamed.length > 0 ? <div className="na-wt-stale">

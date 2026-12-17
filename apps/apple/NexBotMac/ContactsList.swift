@@ -35,7 +35,7 @@ struct ContactsList: View {
                     Spacer(minLength: 0)
                     dockAgentAdd
                 } else {
-                    let canViewTimeline = workspace.state?.workspaceAdmin == true
+                    let canViewTimeline = false
                     AgentSessionList(
                         model: agents,
                         selected: ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline) && !ui.agentBoard ? agents.selectedKey : nil,
