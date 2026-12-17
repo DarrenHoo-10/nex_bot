@@ -42,7 +42,8 @@ struct ConnectedView: View {
             // iOS cannot install itself: tell the person once per version and link the installer.
             .task(id: scenePhase) { await pollUpdates() }
             .iosToneConfirmSheet(
-                isPresented: Binding(get: { update != nil }, set: { if !$0 { update = nil } }),
+                // Swiping the sheet away counts as 稍后: this version is not offered again.
+                isPresented: Binding(get: { update != nil }, set: { if !$0 { if let version = update?.version { skipped = version }; update = nil } }),
                 title: "新版本 \(update?.version ?? "") 可用",
                 confirmTitle: "下载",
                 cancelTitle: "稍后",

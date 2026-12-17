@@ -120,6 +120,7 @@ targets:
       - path: ../NexBotiOS/ApprovalCard.swift
       - path: ../NexBotiOS/ChatModelSheet.swift
       - path: ../NexBotiOS/Support.swift
+      - path: ../NexBotiOS/ToneSupport.swift
     settings:
       base:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES

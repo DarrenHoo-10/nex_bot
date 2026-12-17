@@ -3988,6 +3988,7 @@ struct AgentRequestCard: View {
             #endif
         }
         #if os(macOS)
+        .background(ToneRequestKeyWindow(monitor: keyMonitor))
         .onAppear { installKeyMonitor() }
         .onDisappear { keyMonitor.remove() }
         #endif
@@ -4364,7 +4365,8 @@ struct AgentRequestCard: View {
             }
             Spacer()
             HStack(spacing: 6) {
-                islandButton("拒绝", role: .deny, keyHint: "Esc", spinning: busy == .deny) { submit(.deny) }
+                // Esc does not answer a question for the user, so this button carries no key hint.
+                islandButton("拒绝", role: .deny, spinning: busy == .deny) { submit(.deny) }
                 if multiQ && !isLast {
                     islandButton((entry?.optional == true && !currentAnswered) ? "跳过" : "下一题", role: .primary, disabled: !canAdvance, keyHint: "↩") {
                         step = min(questions.count - 1, currentStep + 1)
@@ -4620,6 +4622,7 @@ struct AgentRequestCard: View {
         keyMonitor.install { code in handleKey(code) }
     }
 
+    /// The monitor has already checked the window, the focus and that this card is the only one listening there.
     private func handleKey(_ code: UInt16) -> Bool {
         guard model.cardState(record) == .pending,
               request.kind != .secretFill,
@@ -4628,21 +4631,10 @@ struct AgentRequestCard: View {
               busy == nil else {
             return false
         }
-        guard let window = NSApp.keyWindow,
-              window.attachedSheet == nil,
-              isModal ? true : (!(window is NSPanel) && window.sheetParent == nil) else {
-            return false
-        }
         let isReturn = code == 36 || code == 76
-        if let textView = window.firstResponder as? NSTextView {
-            if textView.hasMarkedText() { return false }
-            if isReturn {
-                if request.kind == .question || !textView.string.isEmpty { return false }
-            } else if !isModal && !textView.string.isEmpty {
-                return false
-            }
-        }
         if code == 53 {
+            // Esc declines a permission; it never answers a question for the user (Web minimizes instead).
+            guard request.kind != .question else { return false }
             submit(.deny)
             return true
         }

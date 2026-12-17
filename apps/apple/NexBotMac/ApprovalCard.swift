@@ -101,6 +101,7 @@ struct ApprovalCard: View {
         .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardSurface(shape, fill: Theme.card)
+        .background(ToneRequestKeyWindow(monitor: keyMonitor))
         .onAppear {
             keyMonitor.install { code in handleKey(code) }
         }
@@ -131,16 +132,11 @@ struct ApprovalCard: View {
         }
     }
 
+    /// The monitor has already checked the window, the focus and that this card is the only one listening there.
     private func handleKey(_ code: UInt16) -> Bool {
         guard !busy else { return false }
         guard workspace.approvals.first(where: { $0.botID == approval.botID && !$0.isPlanProposal })?.id == approval.id else {
             return false
-        }
-        guard let window = NSApp.keyWindow, !(window is NSPanel), window.attachedSheet == nil, window.sheetParent == nil else {
-            return false
-        }
-        if let textView = window.firstResponder as? NSTextView {
-            if textView.hasMarkedText() || !textView.string.isEmpty { return false }
         }
         if code == 53 {
             decide(false, key: "deny")

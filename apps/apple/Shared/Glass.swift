@@ -562,18 +562,38 @@ struct HeroHalo<Content: View>: View {
 
 #if os(macOS)
 /// Local keyDown monitor for Esc (53) and Return/Enter (36, 76) on macOS approval and request cards.
+///
+/// A key decides a request, so the monitor only acts when nothing else can want it: the key goes to the card's own
+/// window (set by `ToneRequestKeyWindow`), that window is key with no sheet on it, keyboard focus is not in any text
+/// input or control (an empty composer, the terminal, a web view or a search field all keep Return and Esc), and the
+/// card is the only one listening in that window. Otherwise the key passes through untouched.
 @MainActor
 final class ToneRequestKeyMonitor {
     private var token: Any?
+    /// The window the card is in; only keys sent to it count.
+    weak var window: NSWindow?
+    private static var live: [WeakMonitor] = []
+    private struct WeakMonitor { weak var monitor: ToneRequestKeyMonitor? }
 
     func install(_ handler: @escaping @MainActor (_ keyCode: UInt16) -> Bool) {
         remove()
-        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        Self.live.append(WeakMonitor(monitor: self))
+        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let code = event.keyCode
             guard code == 53 || code == 36 || code == 76 else { return event }
             let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
             guard flags.isEmpty else { return event }
-            let handled = MainActor.assumeIsolated { handler(code) }
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, let window = event.window, window === self.window,
+                      window.isKeyWindow, window.attachedSheet == nil else { return false }
+                if let responder = window.firstResponder,
+                   responder is NSText || responder is NSTextInputClient || responder is NSControl {
+                    return false
+                }
+                let listening = Self.live.filter { $0.monitor?.token != nil && $0.monitor?.window === window }
+                guard listening.count == 1 else { return false }
+                return handler(code)
+            }
             return handled ? nil : event
         }
     }
@@ -581,6 +601,31 @@ final class ToneRequestKeyMonitor {
     func remove() {
         if let token { NSEvent.removeMonitor(token) }
         token = nil
+        Self.live.removeAll { $0.monitor == nil || $0.monitor === self }
+    }
+}
+
+/// Tells a `ToneRequestKeyMonitor` which window its card is in. Put it in the card's background.
+struct ToneRequestKeyWindow: NSViewRepresentable {
+    let monitor: ToneRequestKeyMonitor
+
+    func makeNSView(context: Context) -> Reader {
+        let view = Reader()
+        view.monitor = monitor
+        return view
+    }
+
+    func updateNSView(_ nsView: Reader, context: Context) {
+        nsView.monitor = monitor
+        monitor.window = nsView.window
+    }
+
+    final class Reader: NSView {
+        weak var monitor: ToneRequestKeyMonitor?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            monitor?.window = window
+        }
     }
 }
 #endif
