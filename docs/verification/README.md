@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [NexAgent 按设备多账号切换（一期）与 0.9.97 发布验收（Core / Web / Windows / Android · 2026-12-18）](release-0997-20261218.md)
 - [底部 Tab 稳定、暖纸米白、账号/密钥页优化与 0.9.96 全量四端发布验收（2026-12-18）](release-0996-20261218.md)
 - [电脑实时预览、待办多选、排队/会话优化与 0.9.95 发布验收（Core / Windows / Mac / iPhone · 2026-12-17）](release-0995-20261217.md)
 - [Tone 界面改版、统一记忆与 0.9.94 四端发布验收（2026-12-17）](tone-ui-0994-release-20261217.md)
