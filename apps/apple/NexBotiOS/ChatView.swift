@@ -411,6 +411,9 @@ struct ChatView: View {
         .accessibilityLabel("\(label)，去处理")
     }
 
+    /// Approvals and the live computer entry both change the bottom bar's height; one key keeps the modifier chain short enough to type-check.
+    private var bottomBarKey: String { "\(approvals.count)|\(activeComputerBanner?.taskID ?? "")" }
+
     private func transcriptReader(_ conv: ConversationStore) -> some View {
         ScrollViewReader { proxy in
             transcriptScroll(conv, proxy: proxy)
@@ -426,8 +429,7 @@ struct ChatView: View {
                 }
                 .onChange(of: conv.optimisticMessages.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: conv.streaming) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
-                .onChange(of: approvals.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
-                .onChange(of: activeComputerBanner?.taskID) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
+                .onChange(of: bottomBarKey) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: livePlansKey) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: processing) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: conv.sendRevision) {
