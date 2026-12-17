@@ -5333,13 +5333,13 @@
     container-type: inline-size;
   }
   @container (max-width: 440px) {
-    .na-stage .cli-app .na-message-box .cli-composer-actions .na-tel-cache,
-    .na-stage .cli-app .na-message-box .cli-composer-actions .na-tps-wrap {
+    .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-pill.na-tel-cache,
+    .na-stage .cli-app .na-message-box .cli-composer-actions span.na-tps-wrap {
       display: none;
     }
   }
   @container (max-width: 360px) {
-    .na-stage .cli-app .na-message-box .cli-composer-actions .na-tel-pills {
+    .na-stage .cli-app .na-message-box .cli-composer-actions span.na-tel-pills {
       display: none;
     }
   }
