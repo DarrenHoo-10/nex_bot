@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [Web 组件 Tone 风格改版第一轮 · Core / Web 部署（2026-12-16）](tone-ui-web-20261216.md)
 - [Mac 与 iPhone 0.2.86 预览版发布验收（2026-12-14）](apple-0286-release-20261214.md)
 - [图片预览交互优化、「我的」去顶标题与 0.9.93 发布验收（Core / Windows / Android · 2026-12-14）](lightbox-me-header-0993-release-20261214.md)
 - [三 Tab 主导航、NexAgent 审批独立弹窗与 0.9.92 四端发布验收（2026-12-13）](three-tab-modal-0992-release-20261213.md)
@@ -303,8 +304,28 @@ Use only mapped, tested commands:
 
 The OpenMausBot renderer and its `control-omb ui` commands have been retired.
 The linked OpenMausBot renderer checks are historical verification records.
-For NexBot web development use `pnpm dev`. Use `pnpm build` followed by
-`pnpm preview` to exercise the built renderer with disposable Core data.
+For NexBot web development use `pnpm dev`. For style iteration, run
+`pnpm dev:ui` and open [Bot](http://127.0.0.1:5199/preview) or
+[Agent](http://127.0.0.1:5199/preview/agent) on the same machine. Both use
+Vite hot updates. The Bot conversations use a temporary Core and fake model.
+Agent sessions and collaboration are simulated in memory. The links select a
+local demo account. Keep the server on loopback and use `Ctrl+C` to stop it.
+This preview does not verify real device actions or production session data.
+
+To review on a phone or another computer, run `pnpm dev:remote`. It starts the
+same preview behind an access gate and a Cloudflare quick tunnel, then prints
+temporary HTTPS links for Bot and Agent. Requests without the cookie from those
+links get 401. Every run creates a new address and key, so share only the
+current link. Quick tunnels buffer Server-Sent Events, so the gate relays the
+app's event stream over a WebSocket. A new address can take a few minutes to
+resolve. A quick tunnel's edge can be far away: from mainland China it was San
+Jose, at 1–2 s per request. Relay mode avoids that. Pass `--host=<site>
+--ssh=<user@server>` and an HTTPS site on a nearby server proxies to
+`127.0.0.1:18599`. An SSH reverse tunnel from this machine connects that port
+to the gate and reconnects behind the same link.
+
+Use `pnpm build` followed by `pnpm preview` to exercise the built renderer with
+disposable Core data during release preparation.
 
 The [MCP sign-in fixture](mcp-sign-in.md) checks remote sign-in, callback URL
 paste-back, MCP tools and logout cancellation through the real settings panel

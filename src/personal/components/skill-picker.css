@@ -66,6 +66,9 @@
 @media (hover: hover) {
   .skill-picker .skill-results button[data-skill-result]:hover:not(:focus, :active),
   .na-message-box .na-compose-pop[data-panel="skill"] .skill-results button:hover:not(:focus, :active) { background: var(--na-hover, var(--secondary)); }
+  /* inside a menu with the gliding highlight (ui/glide.ts), the highlight is the hover */
+  [data-glide] .skill-picker .skill-results button[data-skill-result]:hover:not(:focus, :active),
+  .na-message-box .na-compose-pop[data-panel="skill"][data-glide] .skill-results button:hover:not(:focus, :active) { background: transparent; }
 }
 @media (forced-colors: active) {
   .skill-picker .skill-results button[data-skill-result]:focus-visible,

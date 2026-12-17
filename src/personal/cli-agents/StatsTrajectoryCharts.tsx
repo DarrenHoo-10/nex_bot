@@ -746,7 +746,7 @@ function TrendTable({ points, labels, values }: {
     <details className="na-trend-table" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>数据明细</summary>
       {open && <div className="na-table-wrap">
-        <table className="na-stats-table">
+        <table className="na-stats-table records-table rt-compact">
           <thead><tr><th>时间</th>{labels.map((label, i) => <th className="num" key={i}>{label}</th>)}</tr></thead>
           <tbody>{points.map((point, i) => (
             <tr key={point.bucket}>

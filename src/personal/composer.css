@@ -1,0 +1,211 @@
+/* Composers (docs/plans/2026-12-16-tone-ui-redesign.md §9.5), after beautifului.dev's prompt bar:
+   two rows on every screen (user, 12-16) — the message above, + · model · context · mic · send
+   below — with square controls, an ink send, and menus that rise from the composer with one
+   gliding highlight. NexBot's `.composer` and NexAgent's `.na-message-box` share it. */
+
+/* The composer's own edge shows focus; a ring around the field inside it doubles it. */
+:is(.rk-workspace .composer, .na-stage .cli-app .na-message-box) > textarea:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
+
+/* ---------- Controls: 32px squares; ink send ---------- */
+:is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger) {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted-foreground);
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), scale 150ms var(--ease-out);
+}
+:is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger) svg { width: 18px; height: 18px; stroke-width: 2; }
+:is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger):is(:hover:not(:disabled), [aria-expanded="true"]) {
+  background: var(--wash);
+  color: var(--foreground);
+}
+:is(.rk-workspace .composer .composer-model-trigger, .na-stage .cli-app .na-message-box .na-model-button) {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--foreground) 78%, transparent);
+}
+:is(.rk-workspace .composer .composer-model-trigger, .na-stage .cli-app .na-message-box .na-model-button):hover:not(:disabled) {
+  background: var(--wash);
+  color: var(--foreground);
+}
+:is(.rk-workspace .composer .composer-context-trigger, .na-stage .cli-app .na-message-box .na-context) {
+  height: 32px;
+  padding: 0 7px;
+  border-radius: 10px;
+}
+:is(.rk-workspace .composer .send, .na-stage .cli-app .na-message-box :is(button.primary, .na-stop)) {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0;
+  border-radius: 10px;
+  transition: background-color 200ms var(--ease-out), color 200ms var(--ease-out), scale 150ms var(--ease-out);
+}
+:is(.rk-workspace .composer .send, .na-stage .cli-app .na-message-box button.primary) > svg:not(.na-busy-icon) {
+  width: 17px;
+  height: 17px;
+  stroke-width: 2.4;
+}
+:is(.rk-workspace .composer :is(.send, .composer-add), .na-stage .cli-app .na-message-box :is(button.primary, .na-stop, .na-add-trigger)):active:not(:disabled) {
+  scale: 0.94;
+  transition-duration: 90ms;
+}
+
+/* ---------- Attachments pop in above the message ---------- */
+.rk-workspace .composer :is(.attachment-file-draft, .attachment-thumb-tile),
+.na-stage .cli-app .na-message-box .na-file-chip {
+  animation: tone-pop-in 200ms var(--ease-out) both;
+}
+
+/* ---------- Menus rise from the composer ---------- */
+.rk-workspace :is(.composer-popover, .at-menu),
+.na-stage .cli-app .na-compose-pop {
+  transform-origin: bottom left;
+  animation: tone-pop-up 200ms var(--ease-spring) both;
+}
+@keyframes tone-pop-up { from { opacity: 0; translate: 0 6px; scale: 0.97; } }
+
+/* NexBot's @ mention list: the same floating card, a neutral selection instead of lavender. */
+.rk-workspace .composer-area > .at-menu {
+  padding: 4px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: var(--shadow-float);
+}
+.rk-workspace .composer-area > .at-menu button { border-radius: 9px; }
+.rk-workspace .composer-area > .at-menu button:is(.selected, :hover) { background: var(--wash); }
+
+/* One highlight glides between rows (ui/glide.ts sets --glide-* and data-glide). */
+:is(.composer-popover, .model-menu, .na-compose-pop, .at-menu)[data-glide] { isolation: isolate; }
+.at-menu[data-glide] { position: relative; }
+:is(.composer-popover, .model-menu, .na-compose-pop, .at-menu)[data-glide]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: -1;
+  width: var(--glide-w);
+  height: var(--glide-h);
+  border-radius: 8px;
+  background: var(--wash);
+  pointer-events: none;
+  transform: translate(var(--glide-x), var(--glide-y));
+  transition: transform 220ms var(--ease-out), width 220ms var(--ease-out), height 220ms var(--ease-out);
+}
+:is(.composer-popover, .model-menu, .na-compose-pop, .at-menu)[data-glide="fresh"]::before {
+  transition: none;
+  animation: tone-fade 140ms var(--ease-out) both;
+}
+:is(.composer-popover, .model-menu, .na-compose-pop, .at-menu)[data-glide]
+  :is(.model-menu-row, [data-skill-result], [role="menuitem"], [role="menuitemradio"], .na-add-menu > button, .na-permission-menu > button, .at-menu > button):hover:not(.selected, [aria-selected="true"], [aria-checked="true"]) {
+  background: transparent;
+}
+
+/* ---------- Phones: touch-sized controls ---------- */
+@media (max-width: 720px) {
+  :is(.rk-workspace .composer .composer-add, .na-stage .cli-app .na-message-box .na-add-trigger),
+  :is(.rk-workspace .composer .send, .na-stage .cli-app .na-message-box :is(button.primary, .na-stop)) {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.composer-popover, .model-menu, .na-compose-pop, .at-menu)[data-glide]::before { transition: none; }
+  .rk-workspace :is(.composer-popover, .at-menu),
+  .na-stage .cli-app .na-compose-pop,
+  .rk-workspace .composer :is(.attachment-file-draft, .attachment-thumb-tile),
+  .na-stage .cli-app .na-message-box .na-file-chip { animation: none; }
+}
+
+/* ---------- 定时任务 from one sentence (§11.10) ---------- */
+.rk-workspace .routine-popover { padding: 12px; }
+.rk-workspace .routine-sentence { display: grid; gap: 10px; }
+.rk-workspace .routine-sentence-field { position: relative; }
+.rk-workspace .routine-sentence-field > input,
+.rk-workspace .routine-sentence-mirror {
+  box-sizing: border-box;
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font: inherit;
+  font-size: 14px;
+  line-height: 38px;
+  letter-spacing: normal;
+  white-space: pre;
+}
+.rk-workspace .routine-sentence-field > input {
+  position: relative;
+  z-index: 1;
+  border-color: var(--input, var(--border));
+  background: transparent;
+  color: var(--foreground);
+  outline: none;
+  box-shadow: none;
+}
+.rk-workspace .routine-sentence-field > input:focus-visible { border-color: var(--border-hover, var(--ring)); box-shadow: 0 0 0 3px var(--wash); }
+.rk-workspace .routine-sentence-field > input::placeholder { color: var(--muted-foreground); }
+/* The marked copy sits under the field: same metrics, its text invisible, the time tinted. */
+.rk-workspace .routine-sentence-mirror {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: var(--trough, var(--secondary));
+  color: transparent;
+  pointer-events: none;
+}
+.rk-workspace .routine-sentence-mirror mark {
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--foreground) 11%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--foreground) 11%, transparent);
+  color: transparent;
+  animation: tone-fade 200ms var(--ease-out) both;
+}
+.rk-workspace .routine-sentence-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.rk-workspace .routine-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--wash);
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  animation: tone-pop-in 200ms var(--ease-out) both;
+}
+.rk-workspace .routine-tag.is-time { background: var(--primary); color: var(--primary-foreground, #fff); }
+.rk-workspace .routine-sentence-action { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.rk-workspace .routine-sentence-foot { display: flex; align-items: center; gap: 10px; }
+.rk-workspace .routine-sentence-foot p { flex: 1; min-width: 0; margin: 0; color: var(--muted-foreground); font-size: 12px; line-height: 1.45; }
+.rk-workspace .routine-sentence-foot p.is-error { color: var(--destructive, #ce2d32); }
+.rk-workspace .routine-popover .routine-sentence-foot .primary {
+  flex: none;
+  justify-content: center;
+  width: auto;
+  min-height: 0;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 9px;
+  background: var(--primary);
+  color: var(--primary-foreground, #fff);
+  font-size: 13px;
+}
+.rk-workspace .routine-popover .routine-sentence-foot .primary:not(:disabled):hover { background: color-mix(in srgb, var(--primary) 88%, var(--background)); }
+.rk-workspace .routine-popover .routine-sentence-foot .primary:disabled { opacity: 0.4; }
+.rk-workspace .routine-sentence.is-saved { display: flex; align-items: center; gap: 8px; min-height: 40px; font-size: 13.5px; font-weight: 500; animation: tone-fade 200ms var(--ease-out) both; }
+.rk-workspace .routine-sentence.is-saved small { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: 12.5px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+.rk-workspace .routine-sentence.is-saved svg { color: var(--done); }

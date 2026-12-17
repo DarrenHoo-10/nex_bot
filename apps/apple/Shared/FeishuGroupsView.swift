@@ -33,7 +33,7 @@ struct FeishuAvatar: View {
                 image.resizable().scaledToFill()
             } else {
                 Text(String(app.displayName.prefix(1)))
-                    .font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(.white)
+                    .font(Theme.font(size * 0.42, weight: .semibold)).foregroundStyle(.white)
                     .frame(width: size, height: size).background(Color(hex: 0x3370FF), in: Circle())
             }
         }
@@ -202,8 +202,8 @@ struct FeishuGroupsView: View {
                 HStack(spacing: 12) {
                     FeishuGroupAvatar(workspace: workspace, group: group)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(group.name).font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.foreground)
-                        Text(group.summary(showConnection: false)).font(.system(size: 12)).foregroundStyle(Theme.muted).multilineTextAlignment(.leading)
+                        Text(group.name).font(Theme.font(14, weight: .medium)).foregroundStyle(Theme.foreground)
+                        Text(group.summary(showConnection: false)).font(Theme.font(12)).foregroundStyle(Theme.muted).multilineTextAlignment(.leading)
                     }
                     Spacer(minLength: 0)
                     if !group.claimed { Text("未开放").font(.caption).foregroundStyle(Theme.muted) }

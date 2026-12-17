@@ -1,4 +1,5 @@
 import { canonical, hash, optionalText, text, type CoreStore, type Row } from "./store.ts";
+import { MEMORY_DOC_MAX_CHARS } from "./wiki-kb.ts";
 import { projectQuery } from "./hindsight-bridge.ts";
 import { checkSkillVersion } from "./skills.ts";
 import { computerOperations } from "./computer.ts";
@@ -24,11 +25,13 @@ import {
   type SecretRef,
 } from "../../shared/secrets.ts";
 import { Vault } from "./vault.ts";
+import { validatePlanProposal, validatePlanUpdate } from "./task-plans.ts";
+import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
 
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
 export const isSkillMutation = (action: string) => skillMutationActions.some(name => name === action);
-export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt"] as const;
+export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.assign", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -100,7 +103,7 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     }
     if (action === "routine.save" && args.routineId !== undefined && !store.get("SELECT id FROM agent_routines WHERE id=? AND deleted_at IS NULL", text(args.routineId, 100))) throw new Error("例行任务不存在");
   } else if (action === "memory.write") {
-    text(args.title, 200); text(args.content, 20_000);
+    text(args.title, 200); text(args.content, MEMORY_DOC_MAX_CHARS);
     if (args.scope !== undefined && args.scope !== "bot" && args.scope !== "workspace" && args.scope !== "context") throw new Error("记忆范围无效");
     if(args.scope==='context')text(args.content,6000);
   } else if (action === "memory.topic") {
@@ -124,6 +127,10 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
     if (args.modelId !== undefined) text(args.modelId, 200);
   }
   else if (action === 'html.render') htmlRenderContent(args.content);
+  else if (action === "plan.propose") validatePlanProposal(args);
+  else if (action === "plan.update") validatePlanUpdate(args);
+  else if (action === "ask.choice") validateAskChoice(args);
+  else if (action === "ask.connect") validateAskConnect(args);
   else if (action.startsWith("skill.")) {
     if (args.botId !== undefined && args.botId !== botId) throw new Error("只能管理自己的技能");
     if (action === "skill.read") text(args.skillId, 80);
@@ -163,7 +170,8 @@ export function evaluateTool(store: CoreStore, botId: string, args: Record<strin
   dangerousEffect(args, connectorTool);
 
   const approvalMode = store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", botId)?.mode;
-  let approvalRequired = (action === "secret.delete" || action === "skill.delete") && approvalMode === "standard";
+  // A proposed plan is the user's go-ahead, so it waits for them whatever the mode.
+  let approvalRequired = action === "plan.propose" || ((action === "secret.delete" || action === "skill.delete") && approvalMode === "standard");
   let secretOriginMismatch = false;
   const secretMismatchScenes: string[] = [];
   const secretRefs = validateSecretReferences(store, action, args);
@@ -279,9 +287,16 @@ export function directory(store: CoreStore) {
   const bots = store.all("SELECT b.id,b.name,b.instructions,b.version,p.version policy_version,p.policy_json,x.expertise_json FROM bots b JOIN bot_policies p ON p.bot_id=b.id JOIN bot_public_profiles x ON x.bot_id=b.id WHERE b.status='active' AND b.workspace_id=? AND b.owner_user_id=? ORDER BY b.created_at,b.id", store.workspace, store.owner);
   // What each assistant looks after (section 7): the names of the top-level user topics it is steward of, nothing below them.
   const access = new TopicAccess(store), duties = new Map(bots.map((bot) => [String(bot.id), access.responsibilities(String(bot.id))]));
-  const revision = hash(canonical({ bots, grants: grantVersions, duties: [...duties] }));
+  // The main Agent is the user's default entry; the project directories an Agent looks after route coding work to it.
+  const main = store.get("SELECT bot_id FROM agent_roles WHERE workspace_id=? AND owner_user_id=? AND role='main'", store.workspace, store.owner)?.bot_id ?? null;
+  const projectRows = store.all("SELECT p.bot_id,p.device_id,p.cwd,p.label,d.name device_name FROM bot_projects p JOIN devices d ON d.id=p.device_id AND d.status!='revoked' WHERE p.workspace_id=? AND p.owner_user_id=? ORDER BY p.created_at,p.id", store.workspace, store.owner);
+  const projects = new Map<string, Array<{ device: string; cwd: string; label: string }>>();
+  for (const row of projectRows) projects.set(String(row.bot_id), [...(projects.get(String(row.bot_id)) ?? []), { device: String(row.device_name ?? row.device_id), cwd: String(row.cwd), label: String(row.label) }]);
+  const revision = hash(canonical({ bots, grants: grantVersions, duties: [...duties], main, projects: projectRows }));
   return bots.map((bot) => ({ id: bot.id, bot_id: bot.id, name: bot.name, instructions: bot.instructions, description: bot.instructions, version: bot.version,
     expertise: JSON.parse(String(bot.expertise_json)), capabilities: policyTools(bot),
+    ...(bot.id === main ? { role: "main" as const } : {}),
+    ...(projects.get(String(bot.id))?.length ? { projects: projects.get(String(bot.id))! } : {}),
     ...(duties.get(String(bot.id))?.length ? { responsibilities: duties.get(String(bot.id)) } : {}),
     availability: store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot.id) ? "busy" : "ready", profile_version: bot.version, capability_version: bot.policy_version, directory_version: revision }));
 }

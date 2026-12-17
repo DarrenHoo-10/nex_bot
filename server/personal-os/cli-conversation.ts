@@ -5,6 +5,7 @@ import {
   type CliItem, type CliTurnInfo,
 } from "../../shared/cli-agents.ts";
 import { fileName, parseFileRef } from "../../shared/cli-files.ts";
+import { collectTurnPlan } from "../../shared/cli-session-activity.ts";
 
 export interface ProjectedTurn {
   /** The native anchor, not a timestamp or a position in a rolling page. */
@@ -63,6 +64,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
   const state = interrupted ? "aborted" : failed && !active ? "failed" : active ? "running" : "ended";
   let preview: string | undefined, provisionalId: string | undefined;
   let progress: Extract<CliItem, { kind: "assistant" }> | undefined;
+  const abortedAssistants: Extract<CliItem, { kind: "assistant" }>[] = [];
   const revision = createHash("sha256");
   for (const item of raw) {
     if (item.kind === "turn" || (item.kind === "user" && isInterruptRecord(item.text))) continue;
@@ -75,6 +77,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
           items.push({ kind: "assistant", id, ts, seq, turnId, text: replyPhase ? truncateUtf8(text.trim(), TURN_PREVIEW_MAX) : text });
         }
         progress = undefined;
+        abortedAssistants.length = 0;
         preview = undefined;
       }
       items.push({ ...item, turnId });
@@ -83,18 +86,29 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
     if (item.kind === "assistant") {
       if (item.replyPhase === "artifact" || item.replyPhase === "final") {
         progress = undefined;
+        abortedAssistants.length = 0;
         items.push({ ...item, turnId });
+        continue;
+      }
+      // While the turn is actively streaming, render every intermediate assistant
+      // text block in the main conversation stream so earlier paragraphs stay visible;
+      // once the turn completes cleanly, only the final conclusion stays in `items`.
+      if (active && !explicit && !interrupted && !failed && item.text.trim()) {
+        if (!item.replyPhase && item === tail) provisionalId = item.id;
+        items.push({ ...item, turnId, ...(item.replyPhase === "commentary" ? { replyPhase: undefined } : {}) });
+        details.push(item);
+        revision.update(detailSignature(item));
         continue;
       }
       // Unmarked engines can extend the same message. Keep its ID when it becomes final;
       // a subsequent operation moves the tentative text to the log instead.
       if (!explicit && !interrupted && !failed && !item.replyPhase && item === tail && item.text.trim()) {
-        if (active) provisionalId = item.id;
-        items.push({ ...item, turnId, ...(!active ? { replyPhase: "final" as const } : {}) });
+        items.push({ ...item, turnId, replyPhase: "final" as const });
         continue;
       }
       if (item.text.trim()) {
         progress = item;
+        if (interrupted) abortedAssistants.push(item);
         if (active && !explicit) preview = truncateUtf8(item.text.trim(), TURN_PREVIEW_MAX);
       }
     }
@@ -113,6 +127,15 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
     details.push(item);
     revision.update(detailSignature(item));
   }
+  if (interrupted && abortedAssistants.length) {
+    // Keep all streaming paragraphs that were visible right before interrupt instead of collapsing them.
+    for (const assistant of abortedAssistants) {
+      const { id, ts, seq, text } = assistant;
+      items.push({ kind: "assistant", id, ts, seq, turnId, text });
+    }
+    abortedAssistants.length = 0;
+    progress = undefined;
+  }
   if (interrupted) items.push({ kind: "notice", id: last.id, ts: last.ts, seq: last.seq, turnId, level: "info", text: "已中断" });
   if (!items.length) {
     items.push({ kind: "turn", id: first.id, ts: first.ts, seq: first.seq, turnId, phase: active ? "started" : "ended" });
@@ -122,6 +145,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
   // Keep that snapshot separate from the native start/end markers hidden by projection.
   const closed = last.kind === "turn" && last.phase !== "started";
   const marked = first.kind === "turn" && first.phase === "started";
+  const plan = collectTurnPlan(raw, active);
   const info: CliTurnInfo = {
     state, startedAt: first.ts, ...(active ? {} : { endedAt: last.ts }),
     ...(marked || closed ? { nativeComplete: closed } : {}),
@@ -129,6 +153,7 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
     ...(provisionalId ? { provisionalId } : preview ? { preview } : {}),
     ...(tool?.kind === "tool" ? { activity: activityLabel(tool) } : {}),
     ...(pages.size ? { pages: [...pages.values()].reverse().slice(0, 20) } : {}),
+    ...(plan ? { plan } : {}),
   };
   if (touched.size) {
     const reply = items.flatMap(item => item.kind === "assistant" ? [item.text] : []).join("\n").toLowerCase();

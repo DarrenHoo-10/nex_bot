@@ -56,6 +56,14 @@ struct ComposerTextEditorChecks {
         editor.paste(nil)
         precondition(pasted.count == 2 && pasted[1].1 == file.lastPathComponent && pasted[1].0 == Data([0xFF, 0xD8, 0xFF, 0xD9]),
                      "A copied picture file is attached with its name and bytes")
-        print("ComposerTextEditor: 7 checks passed")
+        var longPasted: [String] = []
+        editor.onPasteLongText = { longPasted.append($0); return true }
+        let longText = "  line1\n    " + String(repeating: "a", count: 205)
+        editor.string = "existing"
+        editor.pasteboard.clearContents()
+        editor.pasteboard.setString(longText, forType: .string)
+        editor.paste(nil)
+        precondition(longPasted == [longText] && editor.string == "existing", "A plain-text paste > 200 chars triggers onPasteLongText without mutating existing text")
+        print("ComposerTextEditor: 8 checks passed")
     }
 }

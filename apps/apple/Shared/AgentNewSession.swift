@@ -106,13 +106,13 @@ private struct AgentBranchPicker: View {
                     Spacer(minLength: 0)
                     if isCreated && !selection.isEmpty {
                         Text("新建")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(Theme.font(10.5, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentAccent)
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     } else if isCurrent {
                         Text("当前")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(Theme.font(10.5, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentAccent)
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -134,7 +134,7 @@ private struct AgentBranchPicker: View {
                         Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
                         TextField(allowCreate ? "搜索分支或输入新分支名…" : "搜索分支…", text: $query)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 12.5))
+                            .font(Theme.font(12.5))
                             .autocorrectionDisabled()
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
@@ -169,14 +169,14 @@ private struct AgentBranchPicker: View {
                                             Spacer(minLength: 0)
                                             if option.isCurrent {
                                                 Text("当前")
-                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .font(Theme.font(10.5, weight: .semibold))
                                                     .foregroundStyle(Theme.nexAgentAccent)
                                                     .padding(.horizontal, 6).padding(.vertical, 2)
                                                     .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                             }
                                             if let busy {
                                                 Text(busy)
-                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .font(Theme.font(10.5, weight: .semibold))
                                                     .foregroundStyle(Theme.nexAgentMuted)
                                                     .lineLimit(1)
                                                     .padding(.horizontal, 6).padding(.vertical, 2)
@@ -239,7 +239,7 @@ private struct AgentPickChip<Label: View>: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         HStack(spacing: 6) { label() }
-            .font(.system(size: 13, weight: .medium))
+            .font(Theme.font(13, weight: .medium))
             .foregroundStyle(dashed ? Theme.nexAgentMuted : Theme.nexAgentInk)
             .lineLimit(1)
             .padding(.horizontal, 10).frame(height: 34)
@@ -256,7 +256,6 @@ struct AgentNewSessionPage: View {
     let target: AgentNewTarget
     var onOpenStatsDate: ((String) -> Void)? = nil
     let started: (CliSessionKey) -> Void
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var calendarDays: [CliStatsCalendarDay] = []
     @State private var streakDays = 0
     #if os(iOS)
@@ -291,6 +290,9 @@ struct AgentNewSessionPage: View {
     @StateObject private var dictation = DictationController()
     private var dictating: Bool { dictation.isActive }
     @State private var message = ""
+    @State private var textCards: [PastedTextCard] = []
+    @State private var previewingPastedCard: PastedTextCard?
+    @State private var suppressPasteDetect = false
     @State private var chosenModel = ""
     @State private var effort = ""
     private static let savedPermissionsKey = "nexagent.new-session.permissions"
@@ -409,8 +411,10 @@ struct AgentNewSessionPage: View {
         }
         return selectedBranch.isEmpty ? "分支、Worktree 与权限" : "分支 · \(selectedBranch)"
     }
-    private var text: String { message.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var tooLong: Bool { text.utf8.count > CoreClient.cliMaxSendBytes }
+    private var fullMessage: String {
+        textCards.isEmpty ? message.trimmingCharacters(in: .whitespacesAndNewlines) : PastedTextCard.combine(draft: message, cards: textCards)
+    }
+    private var tooLong: Bool { fullMessage.utf8.count > CoreClient.cliMaxSendBytes }
     private var canChoose: Bool { device?.cliAgents?.features.contains("launchOptions") == true }
     private var canChoosePermissions: Bool { !permissionModes.isEmpty }
     private var fallbackModel: String { catalog.current ?? "" }
@@ -429,44 +433,72 @@ struct AgentNewSessionPage: View {
     private var resolvedEffort: String? {
         CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: selectedEffort)
     }
-    private var ready: Bool { blocker == nil && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: text, engine: engine) == nil }
+    private var ready: Bool { blocker == nil && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: fullMessage, engine: engine) == nil }
     private var status: String? {
         if deviceId.isEmpty { return "等待电脑连接" }
-        if CliCompact.instructions(in: text, engine: engine) != nil { return "仅可在已有会话中压缩上下文" }
+        if CliCompact.instructions(in: fullMessage, engine: engine) != nil { return "仅可在已有会话中压缩上下文" }
         return blocker ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         #if os(macOS)
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("新建会话").font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                Spacer()
-            }
-            .workspaceHeaderRow()
-            .background(Theme.nexAgentCanvas)
-            Divider().overlay(Theme.nexAgentBorder)
-
-            ScrollView {
-                VStack(spacing: 20) {
-                    VStack(spacing: 14) {
-                        brandHeader
-                        if !calendarDays.isEmpty {
-                            AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true, onSelectDate: onOpenStatsDate)
-                                .frame(maxWidth: 780)
-                                .padding(.horizontal, 20)
-                        }
-                    }
-                    composerStage
-                    Spacer(minLength: 24)
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("新建会话").font(Theme.font(15, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                    Spacer()
                 }
-                .padding(.top, 28)
-                .frame(maxWidth: .infinity)
+                .workspaceHeaderRow()
+                .background(Theme.nexAgentCanvas)
+                Divider().overlay(Theme.nexAgentBorder)
+
+                ScrollView {
+                    VStack(spacing: 20) {
+                        VStack(spacing: 14) {
+                            brandHeader
+                            if !calendarDays.isEmpty {
+                                AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true, onSelectDate: onOpenStatsDate)
+                                    .frame(maxWidth: 780)
+                                    .padding(.horizontal, 20)
+                            }
+                        }
+                        composerStage
+                        Spacer(minLength: 24)
+                    }
+                    .padding(.top, 28)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let card = previewingPastedCard {
+                Rectangle().fill(Theme.nexAgentBorder).frame(width: 1)
+                PastedTextPreviewPane(
+                    card: card,
+                    surface: .nexAgent,
+                    onShowInInput: {
+                        suppressPasteDetect = true
+                        message = PastedTextCard.appendToDraft(message, cardText: card.text)
+                        textCards.removeAll { $0.id == card.id }
+                        previewingPastedCard = nil
+                        focused = true
+                    },
+                    onClose: { previewingPastedCard = nil }
+                )
+                .frame(width: 360)
             }
         }
         .background(Theme.nexAgentCanvas)
         .modifier(newSessionLifecycle)
+        .onChange(of: message) { oldText, newText in
+            if suppressPasteDetect {
+                suppressPasteDetect = false
+            } else if !dictating, let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
+                suppressPasteDetect = true
+                message = oldText
+                textCards.append(PastedTextCard(text: pasted))
+            }
+        }
         .task(id: client?.statsCache.generation) {
             calendarDays = []
             streakDays = 0
@@ -556,6 +588,31 @@ struct AgentNewSessionPage: View {
         .sheet(isPresented: presenting(.model)) {
             AgentComposerModelOptions(catalog: catalog, model: $chosenModel, levels: effortLevels, selection: selectedEffort) { effort = $0 }
         }
+        .sheet(item: $previewingPastedCard) { card in
+            PastedTextPreviewPane(
+                card: card,
+                surface: .nexAgent,
+                onShowInInput: {
+                    suppressPasteDetect = true
+                    message = PastedTextCard.appendToDraft(message, cardText: card.text)
+                    textCards.removeAll { $0.id == card.id }
+                    previewingPastedCard = nil
+                    focused = true
+                },
+                onClose: { previewingPastedCard = nil }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .onChange(of: message) { oldText, newText in
+            if suppressPasteDetect {
+                suppressPasteDetect = false
+            } else if !dictating, let pasted = PastedTextCard.detectInsertedPaste(old: oldText, new: newText) {
+                suppressPasteDetect = true
+                message = oldText
+                textCards.append(PastedTextCard(text: pasted))
+            }
+        }
         .modifier(newSessionLifecycle)
         #endif
     }
@@ -564,7 +621,7 @@ struct AgentNewSessionPage: View {
         HStack(spacing: 9) {
             BrandMark(size: 32, agent: true)
             Text("NexAgent")
-                .font(.system(size: 20, weight: .bold))
+                .font(Theme.font(20, weight: .semibold))
                 .foregroundStyle(Theme.nexAgentInk)
         }
         .frame(maxWidth: .infinity, alignment: .center)
@@ -604,7 +661,7 @@ struct AgentNewSessionPage: View {
             model: model,
             engines: engines,
             picker: picker,
-            onPickSkill: { skill in message = skill.adding(to: message, engine: engine); focused = true },
+            onPickSkill: { skill in suppressPasteDetect = true; message = skill.adding(to: message, engine: engine); focused = true },
             onPickerChange: { next in
                 if next != .options {
                     branchListExpanded = false
@@ -725,7 +782,7 @@ struct AgentNewSessionPage: View {
                 AgentPickChip(active: picker == .directory, dashed: dir == nil) {
                     Image(systemName: "folder").foregroundStyle(Theme.nexAgentMuted)
                     Text(dir.map { CliPaths.name($0.path) } ?? "选择目录")
-                    if dir?.create == true { Text("新建").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.success).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.successSoft, in: RoundedRectangle(cornerRadius: 5)) }
+                    if dir?.create == true { Text("新建").font(Theme.font(10.5, weight: .semibold)).foregroundStyle(Theme.success).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.successSoft, in: RoundedRectangle(cornerRadius: 5)) }
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                 }
             }
@@ -842,7 +899,7 @@ struct AgentNewSessionPage: View {
                 }
             })) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Worktree").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                    Text("Worktree").font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                     if !git { Text("不是 Git 仓库").font(.caption).foregroundStyle(Theme.nexAgentMuted) }
                 }
             }
@@ -855,7 +912,7 @@ struct AgentNewSessionPage: View {
                         Spacer(minLength: 0)
                         if branchInfo?.dirty == true {
                             Text("有未提交改动")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(Theme.font(11, weight: .semibold))
                                 .foregroundStyle(Theme.approval)
                                 .padding(.horizontal, 7).padding(.vertical, 2)
                                 .background(Theme.approvalSoft, in: Capsule())
@@ -901,7 +958,7 @@ struct AgentNewSessionPage: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("工作树名称").font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentMuted)
                     TextField("留空将随机命名", text: $newWorktreeName)
-                        .textFieldStyle(.roundedBorder).font(.system(size: 13))
+                        .textFieldStyle(.roundedBorder).font(Theme.font(13))
                         .onChange(of: newWorktreeName) { _, next in
                             if next.count > CliWorktrees.nameMaxLength {
                                 newWorktreeName = String(next.prefix(CliWorktrees.nameMaxLength))
@@ -966,7 +1023,7 @@ struct AgentNewSessionPage: View {
                                         .font(.system(size: 12.5))
                                         .foregroundStyle(chosen ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                                     Text(CliPermissions.label(engine: engine, mode: mode))
-                                        .font(.system(size: 13, weight: chosen ? .semibold : .regular))
+                                        .font(Theme.font(13, weight: chosen ? .semibold : .regular))
                                         .foregroundStyle(chosen ? Theme.nexAgentAccent : Theme.nexAgentInk)
                                     Spacer()
                                     if chosen {
@@ -990,11 +1047,11 @@ struct AgentNewSessionPage: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Text(title)
-                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                    .font(Theme.font(12.5, weight: active ? .semibold : .medium))
                     .foregroundStyle(active ? Theme.nexAgentInk : Theme.nexAgentMuted)
                 if count > 0 {
                     Text("\(count)")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(Theme.font(10.5, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentAccent)
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Theme.nexAgentSoft, in: Capsule())
@@ -1017,7 +1074,7 @@ struct AgentNewSessionPage: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
                     TextField("搜索常用工作树…", text: $namedQuery)
-                        .textFieldStyle(.plain).font(.system(size: 12.5)).autocorrectionDisabled()
+                        .textFieldStyle(.plain).font(Theme.font(12.5)).autocorrectionDisabled()
                     if !namedQuery.isEmpty {
                         Button { namedQuery = "" } label: {
                             Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
@@ -1038,7 +1095,7 @@ struct AgentNewSessionPage: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                            Text("去新建工作树").font(.system(size: 12.5, weight: .semibold))
+                            Text("去新建工作树").font(Theme.font(12.5, weight: .semibold))
                         }
                         .foregroundStyle(Theme.nexAgentAccent)
                         .frame(maxWidth: .infinity).frame(height: 32)
@@ -1057,7 +1114,7 @@ struct AgentNewSessionPage: View {
                         if editingNamedId == item.id {
                             HStack(spacing: 6) {
                                 TextField("显示名称", text: $editingNamedText)
-                                    .textFieldStyle(.roundedBorder).font(.system(size: 12.5))
+                                    .textFieldStyle(.roundedBorder).font(Theme.font(12.5))
                                     .onSubmit { Task { await saveRename(item) } }
                                 Button("保存") { Task { await saveRename(item) } }
                                     .font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentAccent)
@@ -1079,7 +1136,7 @@ struct AgentNewSessionPage: View {
                                             Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
                                         }
                                         Text(item.name)
-                                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                            .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
                                             .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentInk)
                                             .lineLimit(1).truncationMode(.tail)
                                         if isSelected && worktreeDirty {
@@ -1162,7 +1219,7 @@ struct AgentNewSessionPage: View {
                         Spacer(minLength: 0)
                         if worktreeDirty {
                             Text("有未提交改动")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(Theme.font(11, weight: .semibold))
                                 .foregroundStyle(Theme.approval)
                                 .padding(.horizontal, 7).padding(.vertical, 2)
                                 .background(Theme.approvalSoft, in: Capsule())
@@ -1256,8 +1313,26 @@ struct AgentNewSessionPage: View {
     private var box: some View {
         DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: ready) {
             VStack(alignment: .leading, spacing: 10) {
+                PastedTextCardStrip(
+                    cards: textCards,
+                    surface: .nexAgent,
+                    selectedID: previewingPastedCard?.id,
+                    disabled: blocker != nil,
+                    onPreview: { previewingPastedCard = $0 },
+                    onShowInInput: { card in
+                        suppressPasteDetect = true
+                        message = PastedTextCard.appendToDraft(message, cardText: card.text)
+                        textCards.removeAll { $0.id == card.id }
+                        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+                        focused = true
+                    },
+                    onRemove: { card in
+                        textCards.removeAll { $0.id == card.id }
+                        if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
+                    }
+                )
                 TextField("要做什么？", text: $message, axis: .vertical)
-                    .lineLimit(3...8).textFieldStyle(.plain).font(.system(size: 15))
+                    .lineLimit(3...8).textFieldStyle(.plain).font(Theme.font(15))
                     .focused($focused)
                     .disabled(blocker != nil)
                     .onSubmit(start)
@@ -1272,7 +1347,9 @@ struct AgentNewSessionPage: View {
                         onError: { imageError = $0 }
                     )
                     #if os(macOS)
-                    .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError)
+                    .agentImagePaste(active: focused && blocker == nil, images: $images, error: $imageError) { longText in
+                        textCards.append(PastedTextCard(text: longText))
+                    }
                     #endif
                 AgentImageDrafts(images: $images)
                 if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
@@ -1289,7 +1366,7 @@ struct AgentNewSessionPage: View {
                                 }
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
                             }
-                            .font(.system(size: 13)).foregroundStyle(Theme.nexAgentInk)
+                            .font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
                             .padding(.horizontal, 8).frame(height: 30)
                             .background(picker == .model ? Theme.nexAgentInset : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .contentShape(Rectangle())
@@ -1314,7 +1391,7 @@ struct AgentNewSessionPage: View {
                                 Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                             }
-                            .font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentMuted)
+                            .font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted)
                             .padding(.horizontal, 8).frame(height: 30)
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
@@ -1326,17 +1403,19 @@ struct AgentNewSessionPage: View {
                     if let client {
                         DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start) { imageError = $0 }
                     }
-                    Button(action: start) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 28)) }
-                        .buttonStyle(.plain).foregroundStyle(ready ? Theme.nexAgentSolid : Theme.offline)
-                        .fixedSize().disabled(dictating || !ready).accessibilityLabel("开始会话")
+                    ComposerSendButton(
+                        mode: ready && !dictating ? .ready : .disabled,
+                        helpText: "开始会话 (Return)",
+                        accessibilityLabelText: "开始会话",
+                        action: start
+                    )
+                    .fixedSize()
                 }
             }
         }
         .padding(14)
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(focused && !dictating ? Theme.nexAgentAccent.opacity(0.65) : Theme.nexAgentBorderStrong, lineWidth: 1))
-        .shadow(color: Theme.shadowInk.opacity(focused && !dictating ? 0.06 : 0.035), radius: focused && !dictating ? 8 : 5, y: 2)
-        .dictationComposerChrome(controller: dictation, accent: Theme.nexAgentAccent, cornerRadius: 18)
+        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous), fill: Theme.card)
+        .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
     }
 
     private func label(_ id: String) -> String { CliLaunches.modelDisplayLabel(catalog.models, id: id) }
@@ -1356,7 +1435,7 @@ struct AgentNewSessionPage: View {
         if let chosenPermissions { Self.savePermission(chosenPermissions, for: engine) }
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
-                                                message: text, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
+                                                message: fullMessage, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
                                                 permissions: chosenPermissions, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
                                                 worktreeName: wtName,
@@ -1491,7 +1570,7 @@ struct AgentMacModelPopover: View {
             }
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                TextField("搜索模型…", text: $query).textFieldStyle(.plain).font(.system(size: 12.5))
+                TextField("搜索模型…", text: $query).textFieldStyle(.plain).font(Theme.font(12.5))
                 if !query.isEmpty {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
                 }
@@ -1525,9 +1604,9 @@ struct AgentMacModelPopover: View {
         } label: {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 12.5, weight: on ? .semibold : .regular)).foregroundStyle(on ? Theme.nexAgentAccent : Theme.nexAgentInk).lineLimit(1)
+                    Text(title).font(Theme.font(12.5, weight: on ? .semibold : .regular)).foregroundStyle(on ? Theme.nexAgentAccent : Theme.nexAgentInk).lineLimit(1)
                     if let subtitle {
-                        Text(subtitle).font(.system(size: 10.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                        Text(subtitle).font(Theme.font(10.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 4)
@@ -1690,10 +1769,10 @@ struct AgentDirectoryBrowser: View {
             VStack(alignment: .leading, spacing: 10) {
                 #if os(iOS)
                 HStack(spacing: 8) {
-                    Text("选择目录").font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                    Text("选择目录").font(Theme.font(16, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                     if model.devices.count == 1, let d = model.device(deviceId) {
                         Label(d.name, systemImage: "desktopcomputer")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(Theme.font(11.5, weight: .medium))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(1)
                             .padding(.horizontal, 8).padding(.vertical, 3)
@@ -1716,7 +1795,7 @@ struct AgentDirectoryBrowser: View {
                     Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(Theme.nexAgentMuted)
                     TextField(current.isEmpty ? "搜索最近目录或输入路径" : "搜索、新建文件夹或输入路径", text: $query)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 13.5))
+                        .font(Theme.font(13.5))
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -1751,12 +1830,12 @@ struct AgentDirectoryBrowser: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 3) {
                                 Button("全部") { go("") }.buttonStyle(.plain)
-                                    .font(.system(size: 12.5, weight: current.isEmpty ? .semibold : .medium))
+                                    .font(Theme.font(12.5, weight: current.isEmpty ? .semibold : .medium))
                                     .foregroundStyle(current.isEmpty ? Theme.nexAgentInk : Theme.nexAgentMuted)
                                 ForEach(Array(CliPaths.crumbs(current).enumerated()), id: \.offset) { index, crumb in
                                     Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.5))
                                     Button(crumb.label) { go(crumb.path) }.buttonStyle(.plain)
-                                        .font(.system(size: 12.5, weight: index == CliPaths.crumbs(current).count - 1 ? .semibold : .medium))
+                                        .font(Theme.font(12.5, weight: index == CliPaths.crumbs(current).count - 1 ? .semibold : .medium))
                                         .foregroundStyle(index == CliPaths.crumbs(current).count - 1 ? Theme.nexAgentInk : Theme.nexAgentMuted)
                                         .id(index)
                                 }
@@ -1784,7 +1863,7 @@ struct AgentDirectoryBrowser: View {
                     ForEach(rows) { row in
                         if let heading = row.sectionTitle {
                             Text(heading)
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(Theme.font(11, weight: .semibold))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
                         }
@@ -1804,10 +1883,10 @@ struct AgentDirectoryBrowser: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     if current.isEmpty {
-                        Text("选择一个文件夹").font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentMuted)
+                        Text("选择一个文件夹").font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted)
                     } else {
                         Text(CliPaths.name(current))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(Theme.font(13, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(1)
                         if let parent = CliPaths.parent(current) {
@@ -1821,7 +1900,7 @@ struct AgentDirectoryBrowser: View {
                 }
                 Spacer(minLength: 4)
                 Button(missing ? "新建并使用" : "使用此目录") { choose(AgentDirChoice(path: current, create: missing)) }
-                    .buttonStyle(.borderedProminent).tint(Theme.nexAgentSolid).disabled(current.isEmpty)
+                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(current.isEmpty)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -1845,7 +1924,7 @@ struct AgentDirectoryBrowser: View {
                 HStack(spacing: 6) {
                     ForEach(model.devices) { d in
                         Button { deviceId = d.id; go("") } label: {
-                            Label(d.name + (d.online ? "" : "（离线）"), systemImage: "desktopcomputer").font(.system(size: 12, weight: d.id == deviceId ? .semibold : .medium))
+                            Label(d.name + (d.online ? "" : "（离线）"), systemImage: "desktopcomputer").font(Theme.font(12, weight: d.id == deviceId ? .semibold : .medium))
                                 .foregroundStyle(d.id == deviceId ? Theme.nexAgentAccent : Theme.nexAgentInk)
                                 .padding(.horizontal, 10).padding(.vertical, 5)
                                 .background(d.id == deviceId ? Theme.nexAgentSoft : .clear, in: Capsule())
@@ -1946,7 +2025,7 @@ struct AgentDirectoryBrowser: View {
                     Spacer(minLength: 4)
                 case .folder(let git, let recent, _):
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(row.name).font(.system(size: 13.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        Text(row.name).font(Theme.font(13.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                         if recent, let parent = CliPaths.parent(row.path) {
                             Text(parent).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).truncationMode(.middle)
                         }
@@ -1954,7 +2033,7 @@ struct AgentDirectoryBrowser: View {
                     Spacer(minLength: 4)
                     if git {
                         Text("Git")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(Theme.font(10.5, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentAccent)
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -1962,7 +2041,7 @@ struct AgentDirectoryBrowser: View {
                     Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.45))
                 }
             }
-            .font(.system(size: 13.5))
+            .font(Theme.font(13.5))
             #if os(iOS)
             .padding(.horizontal, 8).padding(.vertical, 7)
             #else

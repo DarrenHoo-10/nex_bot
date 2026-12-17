@@ -6,6 +6,7 @@ import type { CliTeamRunView } from "./team";
 import { dropMissingTranscripts, forgetTranscript } from "./transcript-cache";
 import { useCliRequests } from "./use-requests";
 import { mergeRun, useCliTeams } from "./use-teams";
+import type { AttentionSnapshot } from "./attention";
 
 const BACKGROUND_GRACE_MS = 120_000;
 
@@ -13,6 +14,7 @@ const BACKGROUND_GRACE_MS = 120_000;
 export function useWorkbench(stream: CliStream, active: boolean) {
   const [devices, setDevices] = useState<CliDeviceView[]>([]);
   const [sessions, setSessions] = useState<CliSessionView[]>([]);
+  const [attention, setAttention] = useState<AttentionSnapshot>();
   const [tree, setTree] = useState<CliWorkbenchSession[]>([]);
   const [runs, updateRuns] = useState<CliTeamRunView[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -107,8 +109,10 @@ export function useWorkbench(stream: CliStream, active: boolean) {
   }, [reload, stream, teams.index]);
 
   useEffect(() => {
+    setAttention(undefined);
     const off = stream.on((event) => {
       if (event.type === "status") {
+        if (event.status !== "open") setAttention(undefined);
         setStatus(event.status === "closed" && event.code === undefined ? "idle" : event.status);
         if (event.code === CLOSE_UNAUTHORIZED) window.dispatchEvent(new Event("nex-session-expired"));
         return;
@@ -116,7 +120,13 @@ export function useWorkbench(stream: CliStream, active: boolean) {
       if (event.type !== "message") return;
       const message = event.message;
       const revision = versions.current;
-      if (message.type === "list") {
+      if (message.type === "attention") {
+        setAttention({
+          byKey: new Map(message.sessions.map(view => [view.key, view])),
+          needsYou: message.needsYou,
+          unread: message.unread,
+        });
+      } else if (message.type === "list") {
         revision.list++;
         revision.requests++;
         setDevices(message.devices);
@@ -185,6 +195,6 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     };
   }, [active, stream, reload]);
 
-  return { devices, sessions, setSessions, tree, teams, requests, loaded, error, setError, status, reload,
+  return { devices, sessions, setSessions, attention, tree, teams, requests, loaded, error, setError, status, reload,
     pendingRemoval, removeFromDirectory, actionError, setActionError };
 }

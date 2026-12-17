@@ -126,7 +126,7 @@ html.nex-float-host, .nex-float-host body, .nex-float-host #root, .float-stage.w
   position: relative; flex: none; display: flex; flex-flow: row wrap; gap: 4px; width: calc(100% - 24px); margin: 8px 12px 12px;
   padding: 8px; border-radius: 14px; border: 1px solid var(--float-line); background: var(--float-solid); box-shadow: 0 2px 6px #192e5007;
 }
-.float-conversation form.na-message-box:focus-within { border-color: color-mix(in srgb, var(--float-blue) 42%, transparent); box-shadow: 0 0 0 2px var(--brand-soft); }
+.float-conversation form.na-message-box:focus-within { border-color: var(--float-line); box-shadow: 0 2px 6px #192e5007; }
 .float-conversation .na-message-box textarea { flex-basis: 100%; min-height: 29px; max-height: min(25vh, 130px); line-height: 1.55; padding: 2px 4px; font-size: 14px; }
 .float-conversation .cli-composer-actions { display: flex; align-items: center; justify-content: start; width: 100%; gap: 3px; }
 .float-conversation .cli-composer-actions button { height: 31px; min-height: 31px; padding: 5px; border-radius: 8px; color: var(--float-sub); }

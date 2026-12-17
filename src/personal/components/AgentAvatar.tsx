@@ -1,13 +1,13 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { plushArt, plushEyes } from "../../../shared/plush-art";
 import type { RecordRow } from "../api";
-import { appearanceOf, customAvatarUrl, type Appearance, type CompanionState } from "../avatars/appearance";
+import { appearanceOf, customAvatarUrl, firstCreatedBotId, type Appearance, type CompanionState } from "../avatars/appearance";
 
 export function AgentAvatar({ bot, allBots, size = 36, large, working, state, appearance, animate = false, podium = false }: {
   bot?: RecordRow; allBots?: RecordRow[]; size?: number; large?: boolean; working?: boolean;
   state?: CompanionState; appearance?: Appearance; animate?: boolean; podium?: boolean;
 }) {
-  const look = appearance ?? appearanceOf(bot, String(allBots?.[0]?.id ?? ""));
+  const look = appearance ?? appearanceOf(bot, firstCreatedBotId(allBots));
   const status = state ?? (working ? "working" : "idle");
   const dimension = large ? Math.max(64, size) : size;
   const [visible, setVisible] = useState(!document.hidden);

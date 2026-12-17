@@ -1,0 +1,573 @@
+/* Request cards (docs/plans/2026-12-16-tone-ui-redesign.md §9.4). NexAgent's question and
+   permission dialogs and NexBot's tool approval share one look: quiet rows, one ink button,
+   a muted way out, and ↩ on the action Enter takes. Imported into the tone layer, so it
+   overrides the older island rules in theme.css and request-modal.css. */
+
+/* ---------- NexAgent dialog shell ---------- */
+.na-stage .cli-app .cli-request.na-ask.is-modal {
+  max-width: 520px;
+  /* the inline island's padding and grid gaps do not apply to the dialog */
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border: 0;
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-float);
+  animation: tone-rise 280ms var(--ease-out) both;
+}
+.na-stage .cli-app .na-ask .na-request-modal-head {
+  padding: 14px 12px 2px 18px;
+  border-bottom: 0;
+}
+.na-stage .cli-app .na-ask .na-request-modal-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--na-muted);
+}
+.na-stage .cli-app .na-ask.is-permission .na-request-modal-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--na-ink);
+}
+.na-stage .cli-app .na-ask .na-island-q-tag {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--na-inset);
+  color: var(--na-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.na-stage .cli-app .na-ask .na-island-queue-badge {
+  border: 0;
+  font-family: inherit;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.na-stage .cli-app .na-ask .na-request-collapse-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--na-muted);
+}
+.na-stage .cli-app .na-ask .na-request-collapse-btn:hover {
+  background: var(--na-hover);
+  color: var(--na-ink);
+}
+.na-stage .cli-app .na-ask .na-request-modal-body {
+  padding: 8px 18px 16px;
+  gap: 10px;
+}
+
+/* ---------- Questions: one at a time, the stack slides ---------- */
+.na-stage .cli-app .na-ask .na-island-questions {
+  display: block;
+  position: relative;
+}
+.na-stage .cli-app .na-ask-viewport[data-sliding] { overflow: hidden; }
+.na-stage .cli-app .na-ask-slide.is-out {
+  position: absolute;
+  inset: 0 0 auto 0;
+  pointer-events: none;
+}
+.na-stage .cli-app .na-ask .na-island-q { gap: 10px; }
+.na-stage .cli-app .na-ask .na-island-q-head {
+  padding: 0;
+  align-items: flex-start;
+}
+.na-stage .cli-app .na-ask .na-island-q-text {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: -0.005em;
+}
+.na-stage .cli-app .na-ask .na-island-q-hint {
+  margin-top: 3px;
+  font-size: 12px;
+}
+
+/* Options are quiet rows; one highlight glides under the pointer (useHoverLens). */
+.na-stage .cli-app .na-ask-options {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  gap: 1px;
+  margin: 0 -8px;
+}
+.na-stage .cli-app .na-ask-options > .hover-lens {
+  border-radius: 10px;
+  background: var(--na-hover);
+  box-shadow: none;
+}
+.na-stage .cli-app .na-ask-options:not(.has-lens) > .hover-lens { display: none; }
+.na-stage .cli-app .na-ask .na-island-opt-row {
+  align-items: center;
+  gap: 4px;
+  border-radius: 10px;
+}
+@media (hover: hover) {
+  .na-stage .cli-app .na-ask-options:not(.has-lens) > .na-island-opt-row:hover { background: var(--na-hover); }
+}
+.na-stage .cli-app .na-ask .cli-choice.na-island-opt,
+.na-stage .cli-app .na-ask .cli-choice.na-island-opt:hover,
+.na-stage .cli-app .na-ask .cli-choice.na-island-opt[data-checked="1"] {
+  gap: 10px;
+  padding: 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+}
+.na-stage .cli-app .na-ask .cli-choice.na-island-opt:has(input:focus-visible) {
+  outline: 2px solid var(--na-accent);
+  outline-offset: -2px;
+}
+.na-stage .cli-app .na-ask .na-island-opt-label {
+  font-size: 14px;
+  font-weight: 450;
+  line-height: 1.4;
+  color: color-mix(in srgb, var(--na-ink) 80%, transparent);
+  transition: color 200ms var(--ease-out);
+}
+.na-stage .cli-app .na-ask .na-island-opt[data-checked="1"] .na-island-opt-label { color: var(--na-ink); }
+.na-stage .cli-app .na-ask .na-island-opt-copy small {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.na-stage .cli-app .na-ask .na-island-detail-btn,
+.na-stage .cli-app .na-ask .na-island-detail-btn:hover {
+  min-width: 0;
+  height: 26px;
+  margin-right: 4px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--na-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.na-stage .cli-app .na-ask .na-island-detail-btn:hover { background: var(--na-hover); color: var(--na-ink); }
+
+/* Marks: a ring that fills with ink; the dot and the tick spring in. */
+.na-stage .cli-app .na-ask .na-island-mark,
+.na-stage .cli-app .na-ask .na-island-mark[data-multi="1"] {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--na-ink) 24%, transparent);
+  color: var(--na-send-fg);
+  transition: background-color 200ms var(--ease-out), box-shadow 200ms var(--ease-out);
+}
+.na-stage .cli-app .na-ask .na-island-mark[data-multi="1"] { border-radius: 5px; }
+.na-stage .cli-app .na-ask .na-island-mark > i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  scale: 0;
+  transition: scale 240ms var(--ease-spring);
+}
+.na-stage .cli-app .na-ask .na-island-mark > svg {
+  opacity: 0;
+  scale: 0.5;
+  transition: opacity 160ms var(--ease-out), scale 240ms var(--ease-spring);
+}
+.na-stage .cli-app .na-ask [data-checked="1"] > .na-island-mark,
+.na-stage .cli-app .na-ask .na-island-opt[data-checked="1"] .na-island-mark {
+  background: var(--na-accent-solid);
+  box-shadow: none;
+}
+.na-stage .cli-app .na-ask [data-checked="1"] .na-island-mark > i { scale: 1; }
+.na-stage .cli-app .na-ask [data-checked="1"] .na-island-mark > svg { opacity: 1; scale: 1; }
+
+/* The free answer is the last row: type straight into it. */
+.na-stage .cli-app .na-ask .na-ask-other {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 8px;
+  cursor: text;
+}
+.na-stage .cli-app .na-ask .na-ask-other .na-island-other-input,
+.na-stage .cli-app .na-ask .na-ask-other .na-island-other-input:focus {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 14px;
+}
+.na-stage .cli-app .na-ask .na-ask-free {
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--na-line-strong);
+  font-size: 14px;
+}
+.na-stage .cli-app .na-ask .na-ask-free:focus {
+  border-color: color-mix(in srgb, var(--na-ink) 34%, transparent);
+  box-shadow: 0 0 0 3px var(--na-hover);
+}
+
+/* ---------- Permission body ---------- */
+.na-stage .cli-app .na-ask .na-island-perm-cmd-box {
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--na-inset);
+}
+.na-stage .cli-app .na-ask .na-island-perm-cmd-box .na-island-summary { line-height: 1.55; }
+
+/* ---------- Footer: step counter on the left, actions on the right ---------- */
+.na-stage .cli-app .na-ask .na-request-modal-foot {
+  position: static;
+  margin: 0;
+  padding: 10px 12px 12px 14px;
+  border-top: 1px solid var(--na-line);
+  background: transparent;
+}
+.na-stage .cli-app .na-ask .na-request-modal-foot-hint {
+  padding-left: 4px;
+  font-size: 12.5px;
+}
+.na-stage .cli-app .na-ask-steps {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.na-stage .cli-app .na-ask-nav {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--na-muted);
+  cursor: pointer;
+  transition: color 120ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+.na-stage .cli-app .na-ask-nav:hover:enabled { background: var(--na-hover); color: var(--na-ink); }
+.na-stage .cli-app .na-ask-nav:disabled { opacity: 0.3; cursor: default; }
+.na-stage .cli-app .na-ask .na-island-q-step {
+  /* inline, not flex: a flex box would drop the spaces around "/" */
+  display: inline-block;
+  padding: 0 2px;
+  border-radius: 0;
+  background: transparent;
+  color: var(--na-muted);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+/* ---------- Actions (NexAgent dialogs) ---------- */
+.na-stage .cli-app .na-ask .cli-request-actions.na-island-pill {
+  gap: 4px;
+  padding: 0;
+  background: transparent;
+}
+.na-stage .cli-app .na-ask .cli-request-actions.na-island-pill button.conversation-action {
+  min-width: 0;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  --action-surface: transparent;
+  --action-hover: var(--na-hover);
+  --action-pressed: var(--na-control);
+  --action-ink: var(--na-ink);
+}
+.na-stage .cli-app .na-ask .cli-request-actions.na-island-pill button.conversation-action[data-tone="dark"] { --action-ink: var(--na-muted); }
+.na-stage .cli-app .na-ask .cli-request-actions.na-island-pill button.conversation-action[data-tone="dark"]:hover:enabled { color: var(--na-ink); }
+.na-stage .cli-app .na-ask .cli-request-actions.na-island-pill button.conversation-action:last-child {
+  padding: 0 14px;
+  font-weight: 550;
+  --action-surface: var(--na-accent-solid);
+  --action-hover: var(--na-accent-solid-hover);
+  --action-pressed: var(--na-accent-solid-active);
+  --action-ink: var(--na-send-fg);
+}
+
+/* ↩ marks the action Enter takes; touch screens have no Enter key to hint at. */
+:is(.rk-workspace, .cli-app) button.conversation-action[data-key]::after {
+  content: attr(data-key);
+  margin-left: 2px;
+  font-size: 12px;
+  font-weight: 400;
+  opacity: 0.55;
+}
+@media (hover: none) {
+  :is(.rk-workspace, .cli-app) button.conversation-action[data-key]::after { content: none; }
+}
+
+/* ---------- Answered: one line pops in, then leaves ---------- */
+.na-stage .cli-app .cli-request.na-island.is-resolved {
+  gap: 8px;
+  padding: 5px 14px 5px 6px;
+  border: 0;
+  background: var(--na-paper);
+  box-shadow: var(--na-card-shadow);
+  font-size: 12.5px;
+  animation: tone-pop-in 260ms var(--ease-out) both;
+}
+.na-stage .cli-app .na-island.is-resolved .na-island-dot,
+.na-stage .cli-app .na-island.is-resolved[data-tone] .na-island-dot {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--na-inset);
+  color: var(--na-muted);
+}
+.na-stage .cli-app .na-island.is-resolved[data-tone="ok"] .na-island-dot {
+  background: var(--done);
+  color: var(--on-done);
+}
+.na-stage .cli-app .na-island.is-resolved .na-island-resolved-name { font-weight: 500; }
+@keyframes tone-pop-in { from { opacity: 0; scale: 0.96; translate: 0 4px; } }
+
+/* ---------- Lapsed: an expired request keeps its place and offers one way on (§11) ---------- */
+.na-stage .cli-app .cli-request.na-island.is-lapsed {
+  /* closed cards are dimmed elsewhere; this one still asks for something */
+  opacity: 1;
+  width: min(560px, 100%);
+  padding: 0;
+  display: grid;
+  border: 0;
+  border-radius: 14px;
+  background: var(--na-paper);
+  box-shadow: var(--na-card-shadow);
+  animation: tone-pop-in 260ms var(--ease-out) both;
+}
+.na-stage .cli-app .lapsed-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  background: color-mix(in srgb, #c98a12 12%, var(--na-paper));
+  color: color-mix(in srgb, #9a6a0a 88%, var(--na-ink));
+  font-size: 12px;
+  font-weight: 500;
+}
+.na-stage .cli-app[data-dark="1"] .lapsed-strip { background: color-mix(in srgb, #ffc53d 14%, var(--na-paper)); color: #ffd27a; }
+.na-stage .cli-app .lapsed-body { display: grid; gap: 4px; padding: 10px 14px 4px; min-width: 0; }
+.na-stage .cli-app .lapsed-body strong { overflow: hidden; color: var(--na-ink); font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.na-stage .cli-app .lapsed-body code { overflow: hidden; color: var(--na-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; background: none; padding: 0; }
+.na-stage .cli-app .lapsed-foot { display: flex; justify-content: flex-end; gap: 4px; padding: 6px 10px 10px; }
+.na-stage .cli-app .lapsed-foot button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--na-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.na-stage .cli-app .lapsed-foot button:hover { background: var(--na-hover); color: var(--na-ink); }
+.na-stage .cli-app .lapsed-foot .lapsed-retry { background: var(--na-accent-solid); color: var(--na-send-fg); }
+.na-stage .cli-app .lapsed-foot .lapsed-retry:hover { background: var(--na-accent-solid-hover); color: var(--na-send-fg); }
+
+/* ---------- Phones: the dialog is a bottom sheet ---------- */
+@media (max-width: 720px) {
+  .na-stage .cli-app .cli-request.na-ask.is-modal {
+    max-width: 100%;
+    border-radius: 22px 22px 0 0;
+    animation: tone-sheet-up 320ms var(--ease-out) both;
+  }
+  .na-stage .cli-app .na-ask .na-request-modal-head { padding: 8px 10px 2px 16px; }
+  .na-stage .cli-app .na-ask .na-request-modal-body { padding: 8px 16px 14px; }
+  .na-stage .cli-app .na-ask .na-request-modal-foot { padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .na-stage .cli-app .na-ask .na-island-q-text { font-size: 14.5px; }
+  .na-stage .cli-app .na-ask .na-island-opt-label,
+  .na-stage .cli-app .na-ask .na-ask-other .na-island-other-input { font-size: 14px; }
+  .na-stage .cli-app .na-ask .cli-choice.na-island-opt { padding: 9px 8px; }
+}
+@keyframes tone-sheet-up { from { translate: 0 32px; opacity: 0; } }
+
+/* ---------- NexBot tool approval: the same card above the composer ---------- */
+.rk-workspace .composer-area > .approval {
+  display: grid;
+  gap: 4px;
+  margin: 0 4px 10px;
+  padding: 14px 16px 12px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px var(--border-strong), 0 1px 2px rgba(26, 26, 23, 0.05), 0 12px 32px -10px rgba(26, 26, 23, 0.12);
+  color: var(--foreground);
+  animation: tone-rise 260ms var(--ease-out) both;
+}
+.rk-workspace[data-dark="1"] .composer-area > .approval {
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 12px 32px -10px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+.rk-workspace .composer-area > .approval > strong { font-size: 14px; font-weight: 600; }
+.rk-workspace .composer-area > .approval > small { margin: 0; font-size: 13px; color: var(--muted-foreground); }
+.rk-workspace .composer-area > .approval details { margin-top: 2px; }
+.rk-workspace .composer-area > .approval summary {
+  width: fit-content;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+}
+.rk-workspace .composer-area > .approval summary:hover { color: var(--foreground); }
+.rk-workspace .composer-area > .approval pre {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--secondary);
+  font-size: 12px;
+}
+.rk-workspace .composer-area > .approval .actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 8px;
+}
+.rk-workspace .composer-area > .approval .actions button.conversation-action {
+  min-width: 0;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  --action-surface: transparent;
+  --action-hover: var(--wash);
+  --action-pressed: var(--wash);
+  --action-ink: var(--foreground);
+}
+/* The markup lists 允许一次 · 始终允许 · 拒绝; read it as 拒绝 · 始终允许 · 允许一次 with the ink one last. */
+.rk-workspace .composer-area > .approval .actions button.conversation-action[data-tone="dark"] { order: -1; --action-ink: var(--muted-foreground); }
+.rk-workspace .composer-area > .approval .actions button.conversation-action[data-tone="dark"]:hover:enabled { color: var(--foreground); }
+.rk-workspace .composer-area > .approval .actions button.conversation-action:first-child {
+  order: 1;
+  padding: 0 14px;
+  font-weight: 550;
+  --action-surface: var(--primary);
+  --action-hover: color-mix(in srgb, var(--primary) 88%, var(--background));
+  --action-pressed: var(--primary);
+  --action-ink: var(--primary-foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .na-stage .cli-app .cli-request.na-ask.is-modal,
+  .na-stage .cli-app .cli-request.na-island.is-resolved,
+  .rk-workspace .composer-area > .approval { animation: none; }
+  .na-stage .cli-app .na-ask .na-island-mark > :is(i, svg) { transition: none; }
+}
+
+/* ---------- NexBot asks under a reply: recommendation and connection request (§11.11–11.12) ---------- */
+.rk-workspace .ask-cards { display: grid; gap: 10px; width: min(460px, 100%); margin: 8px 0 2px; }
+.rk-workspace .ask-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 12%, transparent), 0 1px 2px rgba(26, 26, 23, 0.05), 0 8px 22px -12px rgba(26, 26, 23, 0.18);
+  animation: tone-pop-in 240ms var(--ease-out) both;
+}
+.rk-workspace .ask-card > header { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 13.5px; }
+.rk-workspace .ask-card > header strong { min-width: 0; font-weight: 600; line-height: 1.4; }
+.rk-workspace .ask-card > header > svg { flex: none; color: var(--muted-foreground); }
+.rk-workspace .ask-note { margin: 0; color: var(--muted-foreground); font-size: 12.5px; line-height: 1.55; }
+
+.rk-workspace .ask-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 0;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--foreground);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
+}
+.rk-workspace .ask-option:not(:disabled):hover { background: var(--wash); }
+.rk-workspace .ask-option:disabled { cursor: default; }
+.rk-workspace .ask-option-copy { display: grid; flex: 1; gap: 2px; min-width: 0; }
+.rk-workspace .ask-option-copy strong { font-size: 13.5px; font-weight: 500; }
+.rk-workspace .ask-option-copy small { color: var(--muted-foreground); font-size: 12px; line-height: 1.45; }
+.rk-workspace .ask-option > svg { flex: none; color: var(--muted-foreground); }
+.rk-workspace .ask-option[data-chosen] > svg { color: var(--done); }
+.rk-workspace .ask-option.is-best { padding: 11px 12px; background: var(--trough, var(--secondary)); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 16%, transparent); }
+.rk-workspace .ask-option.is-best:not(:disabled):hover { box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 30%, transparent); background: var(--trough, var(--secondary)); }
+.rk-workspace .ask-option.is-best .ask-option-copy strong { font-size: 14px; font-weight: 600; }
+.rk-workspace .ask-best-tag { justify-self: start; margin-bottom: 2px; padding: 1px 7px; border-radius: 999px; background: var(--primary); color: var(--primary-foreground, #fff); font-size: 11px; font-weight: 500; }
+.rk-workspace .ask-option-go { flex: none; height: 28px; padding: 0 11px; border-radius: 8px; background: var(--primary); color: var(--primary-foreground, #fff); font-size: 12.5px; font-weight: 500; line-height: 28px; }
+.rk-workspace .ask-others { display: grid; gap: 1px; margin: 0 -4px; }
+.rk-workspace .ask-card[data-settled] .ask-option:not([data-chosen]) { opacity: 0.55; }
+.rk-workspace .ask-card[data-settled] .ask-option[data-chosen] { opacity: 1; }
+
+.rk-workspace .ask-connect-mark { display: grid; flex: none; place-items: center; width: 24px; height: 24px; border-radius: 7px; background: var(--trough, var(--secondary)); color: var(--foreground); box-shadow: inset 0 0 0 0.5px color-mix(in oklab, var(--foreground) 14%, transparent); }
+.rk-workspace .ask-sources { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.rk-workspace .ask-sources li {
+  overflow: hidden;
+  padding: 5px 9px;
+  border-left: 2px solid color-mix(in oklab, var(--foreground) 22%, transparent);
+  border-radius: 0 6px 6px 0;
+  background: var(--trough, var(--secondary));
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rk-workspace .ask-connect footer { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
+.rk-workspace .ask-connect footer button { height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; }
+.rk-workspace .ask-connect footer .ask-quiet { border: 0; background: transparent; color: var(--muted-foreground); }
+.rk-workspace .ask-connect footer .ask-quiet:not(:disabled):hover { background: var(--wash); color: var(--foreground); }
+.rk-workspace .ask-connect[data-settled] { opacity: 0.7; }
+
+/* Pending connection requests stack: the first in front, the edges of the rest behind it. */
+.rk-workspace .ask-stack { display: grid; gap: 6px; }
+.rk-workspace .ask-stack-cards { position: relative; display: grid; gap: 10px; isolation: isolate; }
+.rk-workspace .ask-stack-cards[data-stacked] { padding-bottom: calc(var(--ask-behind, 1) * 6px); }
+.rk-workspace .ask-stack-cards[data-stacked]::before,
+.rk-workspace .ask-stack-cards[data-stacked]::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 24px;
+  border-radius: 0 0 14px 14px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 12%, transparent), 0 4px 10px -6px rgba(26, 26, 23, 0.16);
+}
+.rk-workspace .ask-stack-cards[data-stacked]::before { bottom: calc(var(--ask-behind, 1) * 6px - 6px); }
+.rk-workspace .ask-stack-cards[data-stacked]::after { left: 20px; right: 20px; opacity: calc(var(--ask-behind, 1) - 1); }
+.rk-workspace .ask-stack-more { justify-self: start; height: 26px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--muted-foreground); font-size: 12.5px; }
+.rk-workspace .ask-stack-more:hover { background: var(--wash); color: var(--foreground); }
+@media (prefers-reduced-motion: reduce) { .rk-workspace .ask-card { animation: none; } }

@@ -359,14 +359,17 @@ public final class ConversationStore {
     /// Sends `text` (default: the draft) with the ready ``attachments``. The text may be empty when files are attached.
     /// Returns true when Core accepted it. On failure the draft and files stay and calling again with the same text and
     /// the same files reuses the same `clientId` and attachment ids, so a retry is never a duplicate. Files are cleared only
-    /// after success. Returns false while a file is uploading.
+    /// after success. Returns false while a file is uploading. A `plain` send (the answer a card under a reply sends) is
+    /// only the text, to the main chat, whatever files or job reply target the composer holds.
     @discardableResult
-    public func send(text override: String? = nil) async -> Bool {
+    public func send(text override: String? = nil, preserveWhitespace: Bool = false, plain: Bool = false) async -> Bool {
         let submittedDraft = draft
-        let text = (override ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
-        let ids = readyAttachments.map(\.id)
-        guard (!text.isEmpty || !ids.isEmpty), !isSending, !isUploadingAttachments else { return false }
-        if let job = replyJob { return await reply(to: job, text: text, override: override, submittedDraft: submittedDraft) }
+        let raw = override ?? draft
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = trimmed.isEmpty ? "" : (preserveWhitespace ? raw : trimmed)
+        let ids = plain ? [] : readyAttachments.map(\.id)
+        guard (!trimmed.isEmpty || !ids.isEmpty), !isSending, plain || !isUploadingAttachments else { return false }
+        if !plain, let job = replyJob { return await reply(to: job, text: text, override: override, submittedDraft: submittedDraft) }
         if pending?.text != text || pending?.attachmentIDs != ids { pending = (text, ids, UUID().uuidString) }
         let clientID = pending!.clientID
         if focusedMessageID != nil { workspace.leaveHistory(botID) }

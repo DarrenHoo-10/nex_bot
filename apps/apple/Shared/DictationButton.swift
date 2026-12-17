@@ -420,15 +420,23 @@ struct DictationButton: View {
     @GestureState private var dragging = false
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var scenePhase
+    @State private var hovering = false
 
     var body: some View {
         ZStack {
             if controller.isFinishing { ProgressView().controlSize(.small) }
             else { Image(systemName: "mic") }
         }
+        #if os(macOS)
+        .frame(width: 32, height: 32)
+        .foregroundStyle(controller.isActive ? Theme.brand : (hovering ? Theme.foreground : Theme.muted))
+        .background(hovering ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+        .onHover { hovering = $0 }
+        #else
         .frame(width: 34, height: 34)
         .foregroundStyle(controller.isActive ? Theme.brand : Theme.muted)
-        .contentShape(Rectangle())
+        #endif
+        .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         .modifier(pointerInput)
         .focused($focused)
         .onChange(of: focused) { _, value in

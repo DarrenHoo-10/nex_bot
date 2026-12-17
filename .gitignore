@@ -60,3 +60,6 @@ apps/apple/build/
 # Local verification evidence dumps (screenshots, captured bundles)
 output/
 .pnpm-store/
+
+# Typefaces fetched at build time by scripts/fetch-apple-fonts.mjs (MiSans may not be redistributed on its own)
+apps/apple/Shared/Fonts/

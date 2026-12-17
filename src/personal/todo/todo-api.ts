@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import type { TodoItem } from "../../../shared/personal-todos";
+import type { TodoItem, TodoSaveInput } from "../../../shared/personal-todos";
 import { userErrorText } from "../../lib/http-errors";
 import { api, type State } from "../api";
+
+export type { TodoSaveInput };
 
 export type TodoAction = "begin" | "start" | "stop" | "complete" | "reopen" | "delete";
 export type TodoVersion = Pick<TodoItem, "id" | "version">;

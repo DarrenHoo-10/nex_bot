@@ -9,7 +9,9 @@ struct ConnectedView: View {
     @State private var preferences = ContactPreferences()
     @State private var updater = IOSAppUpdater()
     @State private var update: ClientUpdateOffer?
+    @State private var mainBotOpened = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("nexbot.skippedUpdate") private var skipped = ""
     @State private var agents: CliAgentsModel
     @Environment(\.openURL) private var openURL
@@ -32,16 +34,28 @@ struct ConnectedView: View {
             .environment(preferences)
             .environment(updater)
             .modifier(DailyTodoPresentation(workspace: workspace) { id in
+                mainBotOpened = true
                 nav.rootTab = .bot
                 nav.selectedTodo = id
                 nav.push(.todos)
             })
             // iOS cannot install itself: tell the person once per version and link the installer.
             .task(id: scenePhase) { await pollUpdates() }
-            .alert("新版本 \(update?.version ?? "") 可用", isPresented: Binding(get: { update != nil }, set: { if !$0 { update = nil } })) {
-                Button("下载") { if let url = update?.url { openURL(url) }; update = nil }
-                Button("稍后", role: .cancel) { skipped = update?.version ?? ""; update = nil }
-            }
+            .iosToneConfirmSheet(
+                // Swiping the sheet away counts as 稍后: this version is not offered again.
+                isPresented: Binding(get: { update != nil }, set: { if !$0 { if let version = update?.version { skipped = version }; update = nil } }),
+                title: "新版本 \(update?.version ?? "") 可用",
+                confirmTitle: "下载",
+                cancelTitle: "稍后",
+                onCancel: {
+                    skipped = update?.version ?? ""
+                    update = nil
+                },
+                onConfirm: {
+                    if let url = update?.url { openURL(url) }
+                    update = nil
+                }
+            )
         #if DEBUG
             .task { await DebugHooks.runCommands(model: model, workspace: workspace, nav: nav) }
         #endif
@@ -69,6 +83,9 @@ struct ConnectedView: View {
     private var workspaceBoundContacts: some View {
         ContactsView(model: model, workspace: workspace, agents: agents, nav: nav)
             .task(id: workspace.connection) { syncAgentStream() }
+            .onChange(of: workspace.state != nil, initial: false) { _, ready in
+                if ready { openMainBotIfNeeded() }
+            }
             .onChange(of: chatVisible, initial: true, handleChatVisibleChange)
             .onChange(of: workspace.contentCacheScope, initial: false, handleCacheScopeChange)
     }
@@ -92,7 +109,8 @@ struct ConnectedView: View {
         syncAgentStream()
     }
 
-    private func handleNavPathChange(_: [Navigation.Route], _: [Navigation.Route]) {
+    private func handleNavPathChange(_: [Navigation.Route], _ next: [Navigation.Route]) {
+        if !next.contains(.library) { nav.libraryItemID = nil }
         syncAgentStream()
     }
 
@@ -121,6 +139,7 @@ struct ConnectedView: View {
         }
         AgentNotifier.shared.activeBotID = { nav.rootTab != .bot || nav.path.last == .library ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
         AgentNotifier.shared.onOpenBot = { botID in
+            mainBotOpened = true
             nav.rootTab = .bot
             preferences.selectedAgentID = botID
             workspace.showLatest(botID: botID)
@@ -128,6 +147,7 @@ struct ConnectedView: View {
             nav.openChat(botID)
         }
         AgentNotifier.shared.onOpenCliSession = { key in
+            mainBotOpened = true
             nav.rootTab = .agent
             nav.path = []
             agents.start()
@@ -139,6 +159,22 @@ struct ConnectedView: View {
         }
         Task { _ = await AgentNotifier.requestAuthorization() }
         syncAgentStream()
+        openMainBotIfNeeded()
+    }
+
+    private func openMainBotIfNeeded() {
+        guard workspace.state != nil, !mainBotOpened else { return }
+        mainBotOpened = true
+        let hasFocusedTarget = workspace.bots.contains { workspace.conversation(for: $0.id).focusedMessageID != nil }
+        guard nav.rootTab == .bot, nav.path.isEmpty, !hasFocusedTarget else { return }
+        guard let main = workspace.bots.first(where: \.isMain) else { return }
+        preferences.selectedAgentID = main.id
+        workspace.select(main.id)
+        if sizeClass == .regular {
+            nav.path = []
+        } else {
+            nav.path = [.chat(main.id)]
+        }
     }
 
     private func pollUpdates() async {
@@ -172,7 +208,7 @@ struct NoticeBanner: View {
             Text(text).font(.footnote).foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 14).padding(.vertical, 7)
-        .glass(Capsule(), strong: true, lift: .card)
+        .iosToneFloatingSurface(Capsule())
         .frame(maxWidth: .infinity).padding(.vertical, 4)
     }
 }

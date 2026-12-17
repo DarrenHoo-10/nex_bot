@@ -23,6 +23,10 @@ struct AgentSettingsTab: View {
                 IdentityField(workspace: workspace, botID: botID)
             }
 
+            group("主 Bot") {
+                MainBotField(workspace: workspace, botID: botID)
+            }
+
             group("用量") {
                 let usage = state?.usage(botID: botID)
                 row("累计调用") { Text("\(usage?.calls ?? 0) 次").font(.footnote) }
@@ -49,12 +53,14 @@ struct AgentSettingsTab: View {
                     .disabled(archiving)
             }
         }
-        .alert("归档这个 Agent？", isPresented: $confirmArchive) {
-            Button("取消", role: .cancel) {}
-            Button("确认", role: .destructive) { Task { await archive() } }
-        } message: {
-            Text("保留消息与记忆，停用例行任务。")
-        }
+        .iosToneConfirmSheet(
+            isPresented: $confirmArchive,
+            title: "归档这个 Agent？",
+            message: "保留消息与记忆，停用例行任务。",
+            confirmTitle: "确认",
+            destructive: true,
+            onConfirm: { Task { await archive() } }
+        )
         .errorAlert($errorText)
         .debugCommand { command, _ in
             switch command {
@@ -77,7 +83,7 @@ struct AgentSettingsTab: View {
 
     private func group<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.footnote.weight(.bold))
+            Text(title).font(.footnote.weight(.semibold))
             content()
         }
     }
@@ -128,8 +134,7 @@ private struct NameField: View {
                 .font(.subheadline).focused($focused).disabled(pending).submitLabel(.done)
                 .onSubmit { Task { await save() } }
                 .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Theme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
+                .iosToneInset(radius: IOSToneRadius.md)
                 .accessibilityLabel("助手名称")
             if let errorText { Text(errorText).font(.footnote).foregroundStyle(Theme.danger) }
             HStack(spacing: 8) {
@@ -192,8 +197,7 @@ private struct IdentityField: View {
             TextField("填写身份、职责与沟通方式", text: $draft, axis: .vertical)
                 .lineLimit(5...10).font(.subheadline).focused($focused).disabled(pending)
                 .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Theme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
+                .iosToneInset(radius: IOSToneRadius.md)
                 .accessibilityLabel("bot身份信息")
             if let errorText { Text(errorText).font(.footnote).foregroundStyle(Theme.danger) }
             HStack(spacing: 8) {
@@ -211,5 +215,54 @@ private struct IdentityField: View {
         defer { pending = false }
         do { try await workspace.updateIdentity(botID: botID, name: bot.name, instructions: draft); editing = false }
         catch { errorText = message(of: error) }
+    }
+}
+
+/// Main Bot toggle in 设置 tab (web `MainAgentField`).
+private struct MainBotField: View {
+    let workspace: WorkspaceStore
+    let botID: String
+    @State private var pending = false
+    @State private var errorText: String?
+
+    private var isMain: Bool { workspace.bot(botID)?.isMain == true }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if isMain {
+                Text("当前为主 Bot")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.muted)
+            } else {
+                Button("设为主 Bot") {
+                    Task { await promote() }
+                }
+                .buttonStyle(PillButtonStyle())
+                .disabled(pending)
+            }
+            if let errorText {
+                Text(errorText)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.danger)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle()
+        .onChange(of: botID) { _, _ in
+            errorText = nil
+        }
+    }
+
+    private func promote() async {
+        guard !pending else { return }
+        pending = true
+        errorText = nil
+        defer { pending = false }
+        do {
+            try await workspace.setMainBot(botID: botID)
+        } catch {
+            errorText = message(of: error)
+        }
     }
 }

@@ -260,14 +260,14 @@ struct ToolStepDetailView: View {
                     ForEach(blocks) { block in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(block.label)
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(Theme.font(10.5, weight: .semibold))
                                 .foregroundStyle(Theme.muted)
                             if block.mono {
                                 ToolCodeBlock(text: block.text, maxHeight: 180)
                                     .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             } else {
                                 Text(block.text)
-                                    .font(.system(size: 12))
+                                    .font(Theme.font(12))
                                     .foregroundStyle(Theme.foreground)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -291,7 +291,7 @@ private struct ToolPreviewImageBlock: View {
         if let decoded = decodeImage() {
             VStack(alignment: .leading, spacing: 4) {
                 Text("观测画面")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(Theme.font(10.5, weight: .semibold))
                     .foregroundStyle(Theme.muted)
                 decoded
                     .resizable()
@@ -335,7 +335,7 @@ struct InlineToolStepsList: View {
                         HStack(alignment: .center, spacing: 7) {
                             Circle().fill(dotColor(step.status)).frame(width: 6, height: 6)
                             Text(step.label)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(Theme.font(12, weight: .medium))
                                 .foregroundStyle(Theme.foreground)
                             if !step.summary.isEmpty {
                                 Text(step.summary)
@@ -348,7 +348,7 @@ struct InlineToolStepsList: View {
                             }
                             Spacer(minLength: 4)
                             Text(ToolLabels.statusText(step.status))
-                                .font(.system(size: 11))
+                                .font(Theme.font(11))
                                 .foregroundStyle(statusInk(step.status))
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 9, weight: .semibold))

@@ -15,9 +15,9 @@ struct SettingsView: View {
                         HStack(spacing: 12) {
                             Image(systemName: item.icon)
                                 .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(Theme.brand)
+                                .foregroundStyle(Theme.foreground)
                                 .frame(width: 32, height: 32)
-                                .background(Theme.wash, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                             Text(item.rawValue)
                                 .font(.body)
                                 .foregroundStyle(Theme.foreground)
@@ -29,20 +29,20 @@ struct SettingsView: View {
                         .padding(.horizontal, 14).padding(.vertical, 12)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .iosTonePress(.row)
                     if index < SettingsCategory.allCases.count - 1 {
-                        Divider().overlay(Theme.border).padding(.leading, 58)
+                        Divider().overlay(Theme.hairline).padding(.leading, 58)
                     }
                 }
             }
             .cardStyle()
             .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 32)
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(Theme.background, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
     }
 }
 
@@ -52,8 +52,11 @@ struct SettingsDetailView: View {
     let workspace: WorkspaceStore
     let category: SettingsCategory
     @State private var confirmLogout = false
+    @State private var confirmDelete = false
+    @State private var deleting = false
     @State private var revoking: ClientSession?
     @State private var errorText: String?
+    @State private var methodsRefresh = 0
     @State private var statsEndNonce = 0
     @State private var sessionsLoaded = false
     @State private var sessionsFailed = false
@@ -72,16 +75,16 @@ struct SettingsDetailView: View {
             } else {
                 settingsScroll
                     .refreshable {
-                        if category == .account { await load() }
+                        if category == .account { methodsRefresh += 1; await load() }
                         await workspace.refresh()
                     }
             }
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .navigationTitle(category.rawValue)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(Theme.background, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
         .onAppear {
             workspace.setResourceVisible("settings", category == .connectors || category == .devices)
         }
@@ -90,14 +93,6 @@ struct SettingsDetailView: View {
         .errorAlert($errorText)
         .onDebugUI { cmd, _ in if cmd == "settingslogout" { confirmLogout = true } }
         .sheet(isPresented: $confirmLogout) { LogoutConfirmationSheet(model: model, isPresented: $confirmLogout) }
-        .confirmationDialog("撤销该设备的登录？", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }), titleVisibility: .visible, presenting: revoking) { session in
-            Button("撤销「\(session.name)」", role: .destructive) {
-                Task {
-                    do { try await workspace.revokeSession(session.sessionID) }
-                    catch { errorText = coreMessage(error) }
-                }
-            }
-        }
     }
 
     private var settingsScroll: some View {
@@ -141,11 +136,12 @@ struct SettingsDetailView: View {
                 FactRow(title: "本次登录有效期", value: model.credential.map { Self.date(Date(timeIntervalSince1970: $0.expiresAt / 1000)) } ?? "—")
             }
             .padding(.horizontal, 14).cardStyle()
+            AccountMethodsSection(workspace: workspace, refresh: methodsRefresh).id(ObjectIdentifier(workspace))
             DailyPanelToggle(workspace: workspace)
             HStack {
                 Text("登录设备").font(.subheadline.weight(.semibold))
                 Spacer()
-                if sessionsLoaded { Text("\(activeSessions.count) 个有效登录").font(.caption).foregroundStyle(Theme.muted) }
+                if sessionsLoaded { Text("\(activeSessions.count) 个有效登录").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted) }
             }
             VStack(spacing: 10) {
                 ForEach(activeSessions) { session in sessionCard(session) }
@@ -153,6 +149,38 @@ struct SettingsDetailView: View {
                 else if !sessionsLoaded { Text("正在加载登录设备…").font(.footnote).foregroundStyle(Theme.muted) }
                 else if activeSessions.filter({ $0.sessionID != workspace.currentSessionID }).isEmpty { Text("暂无其他有效登录。").font(.footnote).foregroundStyle(Theme.muted) }
             }
+            .iosToneConfirmSheet(
+                item: $revoking,
+                title: { _ in "撤销该设备的登录？" },
+                confirmTitle: { "撤销「\($0.name)」" },
+                destructive: true,
+                onConfirm: { session in
+                    Task {
+                        do { try await workspace.revokeSession(session.sessionID) }
+                        catch { errorText = coreMessage(error) }
+                    }
+                }
+            )
+            Button(deleting ? "正在注销…" : "注销账号") { confirmDelete = true }
+                .buttonStyle(PillButtonStyle(danger: true)).disabled(deleting)
+                .padding(.top, 12)
+        }
+        .iosToneConfirmSheet(
+            isPresented: $confirmDelete,
+            title: "注销账号",
+            message: "注销后账号立即失效，所有数据将被删除且无法恢复。",
+            confirmTitle: "注销",
+            destructive: true,
+            onConfirm: deleteAccount
+        )
+    }
+
+    /// Success replaces the whole connected UI with the login screen; Core's refusal (the owner account) is shown.
+    private func deleteAccount() {
+        deleting = true
+        Task {
+            do { try await model.deleteAccount() } catch { errorText = coreMessage(error) }
+            deleting = false
         }
     }
 

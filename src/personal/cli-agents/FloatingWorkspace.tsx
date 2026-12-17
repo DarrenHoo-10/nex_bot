@@ -169,7 +169,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
             transferComposerDraft(active.key, next, true);
             setSelected(value => value === active.key ? next : value);
           }}
-          onFloatSent={() => { if (!pin.current && currentKey.current === active.key) show("compact"); }}/>
+          onFloatSent={() => {}}/>
       </div> : <div className="float-list">
         {!loaded && <div className="float-empty" role="status">正在读取会话…</div>}
         {loaded && !rows.length && !error && <div className="float-empty">暂无会话<button type="button" onClick={bridge.main}>打开 NexBot</button></div>}

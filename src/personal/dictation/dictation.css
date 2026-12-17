@@ -33,10 +33,29 @@
   cursor: not-allowed;
 }
 
-.dictation-control .dictation-key:hover:not([aria-disabled="true"]),
+.dictation-control .dictation-key:hover:not([aria-disabled="true"]) {
+  color: var(--foreground, var(--na-ink, currentColor));
+  background: var(--wash, var(--na-hover, rgba(26, 26, 23, 0.045)));
+}
+
 .dictation-control .dictation-key[aria-pressed="true"] {
   color: var(--na-accent, var(--brand, #3569e8));
   background: var(--na-soft, var(--brand-soft, rgba(53, 105, 232, 0.11)));
+}
+
+/* Desktop composers use 32px squares beside the send key (composer.css, Tone §9.5). */
+.composer .dictation-control .dictation-key,
+.na-message-box .dictation-control .dictation-key {
+  border-radius: 10px;
+}
+@media (min-width: 721px) {
+  .composer .dictation-control .dictation-key,
+  .na-message-box .dictation-control .dictation-key {
+    width: 32px;
+    min-width: 32px;
+    height: 32px;
+    min-height: 32px;
+  }
 }
 
 /* Mobile idle press-to-talk bar overlaid cleanly over the empty unfocused textarea */

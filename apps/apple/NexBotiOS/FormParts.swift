@@ -28,14 +28,18 @@ struct InlineBanner: View {
     let text: String
     var tone: StatusChip.Tone = .bad
     var body: some View {
-        let color: Color = tone == .bad ? Theme.danger : tone == .warn ? Theme.approval : tone == .good ? Theme.success : Theme.muted
+        let color: Color = tone == .bad ? Theme.danger : tone == .warn ? Theme.approval : tone == .good ? Theme.done : Theme.muted
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: tone == .good ? "checkmark.circle" : "exclamationmark.triangle").foregroundStyle(color)
+            if tone == .good {
+                IOSToneDoneCheckmark(size: 16).padding(.top, 1)
+            } else {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(color)
+            }
             Text(text).font(.footnote).foregroundStyle(tone == .bad ? Theme.danger : Theme.foreground).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 }
@@ -50,32 +54,32 @@ struct FormField<Content: View>: View {
             Text(title).font(.footnote.weight(.semibold))
             content
                 .padding(.horizontal, 12).padding(.vertical, 11)
-                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .iosToneInset(radius: IOSToneRadius.md)
             if let hint { Text(hint).font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true) }
         }
     }
 }
 
-/// Full-width primary action button with tactile press feedback.
+/// Full-width primary action button with tactile press feedback (ink fill per Tone UI).
 struct PrimaryButton: View {
     let title: String
     var busy = false
-    /// Kept for call-site compatibility; primary actions use NexBot Bright Blue.
+    /// Kept for call-site compatibility; primary actions use ink per Tone UI.
     var brand = true
     let action: () -> Void
     @Environment(\.isEnabled) private var enabled
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                if busy { ProgressView().tint(Color.white) }
+                if busy { ProgressView().tint(Theme.onInk) }
                 Text(title).font(.subheadline.weight(.semibold))
             }
-            .foregroundStyle(Color.white)
+            .foregroundStyle(Theme.onInk)
             .frame(maxWidth: .infinity).padding(.vertical, 13)
-            .background(Theme.brand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             .opacity(enabled ? 1 : 0.4)
         }
-        .plainActionFeedback()
+        .iosTonePress(.button)
     }
 }
 
@@ -101,7 +105,7 @@ struct PageHeading: View {
     var body: some View {
         if showTitle || (detail != nil && !(detail ?? "").isEmpty) {
             VStack(alignment: .leading, spacing: 4) {
-                if showTitle { Text(title).font(.title3.weight(.bold)) }
+                if showTitle { Text(title).font(.title3.weight(.semibold)) }
                 if let detail, !detail.isEmpty {
                     Text(detail).font(.footnote).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 }

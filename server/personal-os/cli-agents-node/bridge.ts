@@ -24,6 +24,7 @@ import {
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
   HERDR_CORE_VERSION,
+  isHiddenQueueCommand,
   MAX_ITEMS_PER_MESSAGE,
   MAX_SESSIONS,
   MAX_SEND_TEXT,
@@ -406,6 +407,8 @@ export class CliAgentBridge {
   private readonly pendingTeamCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingSecretCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingTodoCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
+  private readonly pendingMemoryCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
+  private readonly pendingKbCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
   private readonly states = new Map<string, CliSessionWire["state"]>();
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
@@ -720,6 +723,8 @@ export class CliAgentBridge {
     this.failPendingTeamCalls("设备与 Core 断开连接，请运行 `nex status` 确认状态");
     this.failPendingSecretCalls("设备与 Core 断开连接");
     this.failPendingTodoCalls("设备与 Core 断开连接");
+    this.failPendingMemoryCalls("设备与 Core 断开连接");
+    this.failPendingKbCalls("设备与 Core 断开连接");
   }
 
   /** Core asked for the whole list again, or the link was just re-established. */
@@ -769,6 +774,8 @@ export class CliAgentBridge {
     this.failPendingTeamCalls("本机控制已停止");
     this.failPendingSecretCalls("本机控制已停止");
     this.failPendingTodoCalls("本机控制已停止");
+    this.failPendingMemoryCalls("本机控制已停止");
+    this.failPendingKbCalls("本机控制已停止");
     if (hooks) this.track(hooks.close());
     for (const claim of this.pending.splice(0)) claim.waiter?.(null);
     for (const driver of this.drivers.values()) {
@@ -836,6 +843,12 @@ export class CliAgentBridge {
       case "cli.todo.result":
         this.onTodoResult(message);
         return;
+      case "cli.memory.result":
+        this.onMemoryResult(message);
+        return;
+      case "cli.kb.result":
+        this.onKbResult(message);
+        return;
     }
   }
 
@@ -876,6 +889,48 @@ export class CliAgentBridge {
   private failPendingTodoCalls(error: string): void {
     for (const [callId, entry] of Array.from(this.pendingTodoCalls)) {
       this.pendingTodoCalls.delete(callId);
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error });
+    }
+  }
+
+  private onMemoryResult(message: Extract<CoreCliMessage, { type: "cli.memory.result" }>): void {
+    const entry = this.pendingMemoryCalls.get(message.callId);
+    if (!entry) return;
+    this.pendingMemoryCalls.delete(message.callId);
+    clearTimeout(entry.timer);
+    entry.resolve({
+      ok: message.ok,
+      ...(message.text !== undefined ? { text: message.text } : {}),
+      ...(message.data !== undefined ? { data: message.data } : {}),
+      ...(message.error !== undefined ? { error: message.error } : {}),
+    });
+  }
+
+  private failPendingMemoryCalls(error: string): void {
+    for (const [callId, entry] of Array.from(this.pendingMemoryCalls)) {
+      this.pendingMemoryCalls.delete(callId);
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error });
+    }
+  }
+
+  private onKbResult(message: Extract<CoreCliMessage, { type: "cli.kb.result" }>): void {
+    const entry = this.pendingKbCalls.get(message.callId);
+    if (!entry) return;
+    this.pendingKbCalls.delete(message.callId);
+    clearTimeout(entry.timer);
+    entry.resolve({
+      ok: message.ok,
+      ...(message.text !== undefined ? { text: message.text } : {}),
+      ...(message.data !== undefined ? { data: message.data } : {}),
+      ...(message.error !== undefined ? { error: message.error } : {}),
+    });
+  }
+
+  private failPendingKbCalls(error: string): void {
+    for (const [callId, entry] of Array.from(this.pendingKbCalls)) {
+      this.pendingKbCalls.delete(callId);
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error });
     }
@@ -967,6 +1022,50 @@ export class CliAgentBridge {
       const sent = this.sendJson({ type: "cli.todo.call", callId, ref, command, args });
       if (!sent) {
         this.pendingTodoCalls.delete(callId);
+        clearTimeout(timer);
+        resolve({ ok: false, error: "当前电脑未连接到 Core" });
+      }
+    });
+  }
+
+  private callCoreMemory(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+    if (this.detached || !this.link_) {
+      return Promise.resolve({ ok: false, error: "当前电脑未连接到 Core" });
+    }
+    const callId = randomUUID();
+    const timeoutMs = command === "delete" ? 550_000 : 60_000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingMemoryCalls.delete(callId)) return;
+        resolve({ ok: false, error: "记忆请求响应超时" });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingMemoryCalls.set(callId, { resolve, timer });
+      const sent = this.sendJson({ type: "cli.memory.call", callId, ref, command, args });
+      if (!sent) {
+        this.pendingMemoryCalls.delete(callId);
+        clearTimeout(timer);
+        resolve({ ok: false, error: "当前电脑未连接到 Core" });
+      }
+    });
+  }
+
+  private callCoreKb(ref: CliSessionRef, command: string, args: Record<string, unknown>): Promise<HookTeamResult> {
+    if (this.detached || !this.link_) {
+      return Promise.resolve({ ok: false, error: "当前电脑未连接到 Core" });
+    }
+    const callId = randomUUID();
+    const timeoutMs = command === "delete" ? 550_000 : 60_000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingKbCalls.delete(callId)) return;
+        resolve({ ok: false, error: "知识库请求响应超时" });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingKbCalls.set(callId, { resolve, timer });
+      const sent = this.sendJson({ type: "cli.kb.call", callId, ref, command, args });
+      if (!sent) {
+        this.pendingKbCalls.delete(callId);
         clearTimeout(timer);
         resolve({ ok: false, error: "当前电脑未连接到 Core" });
       }
@@ -1292,6 +1391,8 @@ export class CliAgentBridge {
           teamCall: (ref, command, args) => this.callCoreTeam(ref, command, args),
           secretCall: (ref, command, args) => this.callCoreSecret(ref, command, args),
           todoCall: (ref, command, args) => this.callCoreTodo(ref, command, args),
+          memoryCall: (ref, command, args) => this.callCoreMemory(ref, command, args),
+          kbCall: (ref, command, args) => this.callCoreKb(ref, command, args),
           platform: this.platform,
           ...(this.options.hookSocketDir ? { socketDir: this.options.hookSocketDir } : {}),
           ...(this.options.hookTtlMs ? { ttlMs: this.options.hookTtlMs } : {}),
@@ -3456,7 +3557,9 @@ export class CliAgentBridge {
     const hc = await this.requireHc();
     try {
       const result = await hc.sendGuarded({ terminal: address, text: terminalText });
-      return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started: result.started === true };
+      // Local `/model` and `/effort` switches echo in the PTY without opening an LLM turn.
+      const started = !isHiddenQueueCommand(terminalText) && result.started === true;
+      return { turn: Number.isSafeInteger(result.turn) && result.turn >= 0 ? result.turn : 0, started };
     } catch (error) {
       if ((error as { kind?: string }).kind === "hc_draft") throw new OpFailure("busy", "电脑上有人正在输入");
       if (hcErrorCode(error) === "stopped") this.scheduleRefresh();

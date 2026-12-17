@@ -1,0 +1,390 @@
+import Foundation
+
+// Agent area phase 2: attention phases, responsible Bot / dispatch metadata, sorting,
+// section counts, status badges, seen deduplication and keyboard stepping.
+// Port of `shared/cli-agents.ts` (`CliAttention*`), `SessionList.tsx` and `SessionOwner.tsx`.
+
+/// What the Agent area shows about a session beyond its own runtime state.
+public enum CliAttentionPhase: String, Sendable, Hashable, Codable, CaseIterable {
+    case error
+    case needsYou = "needs_you"
+    case decide
+    case done
+    case working
+    case dispatched
+    case reviewing
+    case idle
+}
+
+/// Active dispatch status carried on `CliAttentionView`.
+public enum CliAttentionDispatchStatus: String, Sendable, Hashable, Codable {
+    case running
+    case reviewing
+    case needsUser = "needs_user"
+}
+
+/// An active Bot dispatch attached to a CLI session.
+public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
+    public var id: String
+    public var botId: String
+    public var title: String
+    public var status: CliAttentionDispatchStatus
+    public var reworkCount: Int
+    public var question: String?
+    public var doneWhen: [String]
+
+    public init(
+        id: String,
+        botId: String,
+        title: String,
+        status: CliAttentionDispatchStatus,
+        reworkCount: Int = 0,
+        question: String? = nil,
+        doneWhen: [String] = []
+    ) {
+        self.id = id
+        self.botId = botId
+        self.title = title
+        self.status = status
+        self.reworkCount = max(0, reworkCount)
+        self.question = question
+        self.doneWhen = doneWhen
+    }
+
+    enum CodingKeys: String, CodingKey { case id, botId, title, status, reworkCount, question, doneWhen }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let botId = try c.decode(String.self, forKey: .botId)
+        guard !id.isEmpty, !botId.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "empty dispatch id or botId")
+        }
+        self.id = id
+        self.botId = botId
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.status = try c.decode(CliAttentionDispatchStatus.self, forKey: .status)
+        self.reworkCount = max(0, try c.decodeIfPresent(Int.self, forKey: .reworkCount) ?? 0)
+        self.question = try c.decodeIfPresent(String.self, forKey: .question)
+        self.doneWhen = try c.decodeIfPresent([String].self, forKey: .doneWhen) ?? []
+    }
+}
+
+/// The Bot responsible for a CLI session.
+public struct CliAttentionOwner: Sendable, Hashable, Decodable {
+    public var botId: String
+    public var name: String
+    public var origin: BotLinkOrigin
+
+    public init(botId: String, name: String, origin: BotLinkOrigin) {
+        self.botId = botId
+        self.name = name
+        self.origin = origin
+    }
+
+    enum CodingKeys: String, CodingKey { case botId, name, origin }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let botId = try c.decode(String.self, forKey: .botId)
+        guard !botId.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .botId, in: c, debugDescription: "empty owner botId")
+        }
+        let rawOrigin = try c.decode(String.self, forKey: .origin)
+        guard let origin = BotLinkOrigin(rawValue: rawOrigin) else {
+            throw DecodingError.dataCorruptedError(forKey: .origin, in: c, debugDescription: "unknown owner origin")
+        }
+        self.botId = botId
+        self.name = try c.decode(String.self, forKey: .name)
+        self.origin = origin
+    }
+}
+
+/// One session entry in the `attention` WebSocket snapshot.
+public struct CliAttentionView: Sendable, Hashable, Decodable {
+    public var key: CliSessionKey
+    public var phase: CliAttentionPhase
+    /// Smaller first: error 0, needs_you 10, decide 11, done 20, working 30, dispatched 31, reviewing 32, idle 40.
+    public var rank: Int
+    /// Counted in the Agent badge: error, needs_you, decide.
+    public var counted: Bool
+    /// Core epoch milliseconds when the session entered `phase`.
+    public var since: Int
+    public var owner: CliAttentionOwner?
+    public var dispatch: CliAttentionDispatch?
+    /// Last turn's error text, only kept when `phase == .error`.
+    public var error: String?
+
+    public init(
+        key: CliSessionKey,
+        phase: CliAttentionPhase,
+        rank: Int,
+        counted: Bool,
+        since: Int,
+        owner: CliAttentionOwner? = nil,
+        dispatch: CliAttentionDispatch? = nil,
+        error: String? = nil
+    ) {
+        self.key = key
+        self.phase = phase
+        self.rank = rank
+        self.counted = counted
+        self.since = since
+        self.owner = owner
+        self.dispatch = dispatch
+        self.error = phase == .error ? error : nil
+    }
+
+    enum CodingKeys: String, CodingKey { case key, phase, rank, counted, since, owner, dispatch, error }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let key = try c.decode(String.self, forKey: .key)
+        guard !key.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .key, in: c, debugDescription: "empty session key")
+        }
+        let phase = try c.decode(CliAttentionPhase.self, forKey: .phase)
+        let rank = try c.decode(Int.self, forKey: .rank)
+        let counted = try c.decode(Bool.self, forKey: .counted)
+        let since = try c.decode(Int.self, forKey: .since)
+        guard rank >= 0, since >= 0 else {
+            throw DecodingError.dataCorruptedError(forKey: .rank, in: c, debugDescription: "negative rank or since")
+        }
+        self.key = key
+        self.phase = phase
+        self.rank = rank
+        self.counted = counted
+        self.since = since
+        self.owner = try? c.decodeIfPresent(CliAttentionOwner.self, forKey: .owner)
+        self.dispatch = try? c.decodeIfPresent(CliAttentionDispatch.self, forKey: .dispatch)
+        let rawError = try? c.decodeIfPresent(String.self, forKey: .error)
+        self.error = phase == .error ? rawError : nil
+    }
+}
+
+/// Latest `attention` push keyed for fast lookups in the list and session detail.
+public struct CliAttentionSnapshot: Sendable, Equatable {
+    public var byKey: [CliSessionKey: CliAttentionView]
+    public var needsYou: Int
+    public var unread: Int
+
+    public init(byKey: [CliSessionKey: CliAttentionView], needsYou: Int, unread: Int) {
+        self.byKey = byKey
+        self.needsYou = max(0, needsYou)
+        self.unread = max(0, unread)
+    }
+
+    public init(sessions: [CliAttentionView], needsYou: Int, unread: Int) {
+        var map: [CliSessionKey: CliAttentionView] = [:]
+        map.reserveCapacity(sessions.count)
+        for view in sessions {
+            map[view.key] = view
+        }
+        self.init(byKey: map, needsYou: needsYou, unread: unread)
+    }
+}
+
+/// Anchor keeping the currently selected session at the index it held when selected.
+public struct CliAttentionPin: Sendable, Equatable {
+    public var key: CliSessionKey
+    public var index: Int
+    public var filter: CliAttentionFilter?
+    public var filterIndex: Int
+
+    public init(
+        key: CliSessionKey,
+        index: Int,
+        filter: CliAttentionFilter? = nil,
+        filterIndex: Int? = nil
+    ) {
+        self.key = key
+        self.index = index
+        self.filter = filter
+        self.filterIndex = filterIndex ?? index
+    }
+}
+
+/// Semantic tone for an attention status pill.
+public enum CliAttentionTone: String, Sendable, Equatable {
+    case danger
+    case warn
+    case bot
+    case muted
+}
+
+/// Visual status representation for a `CliAttentionView`.
+public enum CliAttentionBadge: Sendable, Equatable {
+    case tag(text: String, tone: CliAttentionTone)
+    case doneDot
+}
+
+/// Indicator dot shown on the folded 「需要关注」/「进行中」 heading.
+public enum CliAttentionFoldedIndicator: Sendable, Equatable {
+    case none
+    case needsYou
+    case done
+}
+
+/// Deduplication identity for a seen mark: one per `(session key, phase since)`.
+public struct CliAttentionSeenKey: Sendable, Hashable {
+    public let key: CliSessionKey
+    public let since: Int
+
+    public init(key: CliSessionKey, since: Int) {
+        self.key = key
+        self.since = since
+    }
+}
+
+/// Tracks `(key, since)` pairs already sent to `POST /api/cli-agents/seen`.
+/// Concurrent calls for the same pair deduplicate; `rollback(_:)` re-enables retry after failure.
+public struct CliAttentionSeenTracker: Sendable, Equatable {
+    private var recorded: Set<CliAttentionSeenKey> = []
+
+    public init() {}
+
+    public mutating func begin(_ view: CliAttentionView) -> CliAttentionSeenKey? {
+        guard view.phase == .done || view.phase == .error else { return nil }
+        let token = CliAttentionSeenKey(key: view.key, since: view.since)
+        guard recorded.insert(token).inserted else { return nil }
+        return token
+    }
+
+    public mutating func rollback(_ token: CliAttentionSeenKey) {
+        recorded.remove(token)
+    }
+
+    public mutating func reset() {
+        recorded.removeAll()
+    }
+}
+
+/// Pure logic for Agent area phase 2 (sorting, selection pin, section header count, badges, keyboard cycling).
+public enum CliAttention {
+    /// Fallback rank for a live session missing from the snapshot (matches Web `left?.rank ?? 30`).
+    public static let defaultRank = 30
+
+    /// True when the snapshot puts `key` in any non-idle phase.
+    public static func needsAttention(_ key: CliSessionKey, in attention: CliAttentionSnapshot?) -> Bool {
+        guard let phase = attention?.byKey[key]?.phase else { return false }
+        return phase != .idle
+    }
+
+    /// Orders the 「需要关注」/「进行中」 section:
+    /// - Without snapshot: newest `lastActivityAt` first, pin cleared.
+    /// - With snapshot: `rank` ascending, then `since` (or `lastActivityAt`) descending;
+    ///   the selected session keeps the index it had when first selected (even after `seen` turns it idle)
+    ///   until selection changes.
+    public static func orderActive(
+        _ sessions: [CliSession],
+        attention: CliAttentionSnapshot?,
+        selectedKey: CliSessionKey?,
+        pin: CliAttentionPin?,
+        allSessions: [CliSessionKey: CliSession] = [:]
+    ) -> (sessions: [CliSession], nextPin: CliAttentionPin?) {
+        guard let attention else {
+            return (sessions.sorted { $0.lastActivityAt > $1.lastActivityAt }, nil)
+        }
+        var sorted = sessions.sorted { a, b in
+            let left = attention.byKey[a.key]
+            let right = attention.byKey[b.key]
+            let leftRank = left?.rank ?? defaultRank
+            let rightRank = right?.rank ?? defaultRank
+            if leftRank != rightRank { return leftRank < rightRank }
+            let leftSince = left?.since ?? a.lastActivityAt
+            let rightSince = right?.since ?? b.lastActivityAt
+            if leftSince != rightSince { return leftSince > rightSince }
+            return a.lastActivityAt > b.lastActivityAt
+        }
+
+        let activePin: CliAttentionPin? = (pin?.key == selectedKey) ? pin : nil
+        guard let selectedKey else {
+            return (sorted, nil)
+        }
+        if let selectedIndex = sorted.firstIndex(where: { $0.key == selectedKey }) {
+            if let anchor = activePin {
+                if anchor.index != selectedIndex {
+                    let current = sorted.remove(at: selectedIndex)
+                    sorted.insert(current, at: min(max(0, anchor.index), sorted.count))
+                }
+                return (sorted, anchor)
+            }
+            return (sorted, CliAttentionPin(key: selectedKey, index: selectedIndex))
+        }
+        if let anchor = activePin, let held = allSessions[selectedKey] {
+            sorted.insert(held, at: min(max(0, anchor.index), sorted.count))
+            return (sorted, anchor)
+        }
+        return (sorted, nil)
+    }
+
+    /// Number displayed on the 「需要关注」/「进行中」 section heading.
+    public static func sectionCount(activeCount: Int, folded: Bool, attention: CliAttentionSnapshot?) -> Int {
+        if folded, let needsYou = attention?.needsYou, needsYou > 0 {
+            return needsYou
+        }
+        return activeCount
+    }
+
+    /// Indicator dot on the folded section heading (`waiting` amber takes precedence over `done` blue).
+    public static func foldedIndicator(
+        active: [CliSession],
+        attention: CliAttentionSnapshot?,
+        legacyWaiting: (CliSession) -> Bool
+    ) -> CliAttentionFoldedIndicator {
+        if let attention {
+            if active.contains(where: { attention.byKey[$0.key]?.counted == true }) {
+                return .needsYou
+            }
+            if active.contains(where: { attention.byKey[$0.key]?.phase == .done }) {
+                return .done
+            }
+            return .none
+        }
+        return active.contains(where: legacyWaiting) ? .needsYou : .none
+    }
+
+    /// Status pill or blue dot for a session's attention phase. Nil for `working` and `idle`.
+    public static func badge(for view: CliAttentionView, asked: Int = 0) -> CliAttentionBadge? {
+        switch view.phase {
+        case .error:
+            return .tag(text: "出错", tone: .danger)
+        case .needsYou:
+            return .tag(text: asked > 1 ? "等你处理 \(asked)" : "等你处理", tone: .warn)
+        case .decide:
+            return .tag(text: "待你决定", tone: .warn)
+        case .dispatched:
+            let count = view.dispatch?.reworkCount ?? 0
+            return .tag(text: count > 0 ? "返工 \(count)/2" : "派活中", tone: .bot)
+        case .reviewing:
+            return .tag(text: "待验收", tone: .muted)
+        case .done:
+            return .doneDot
+        case .working, .idle:
+            return nil
+        }
+    }
+
+    /// Steps through `visibleKeys` by `delta` (+1 down, -1 up), wrapping around at both ends.
+    public static func stepSession(
+        visibleKeys: [CliSessionKey],
+        selectedKey: CliSessionKey?,
+        delta: Int
+    ) -> CliSessionKey? {
+        guard !visibleKeys.isEmpty, delta != 0 else { return nil }
+        if let selectedKey, let index = visibleKeys.firstIndex(of: selectedKey) {
+            let count = visibleKeys.count
+            let next = ((index + delta) % count + count) % count
+            return visibleKeys[next]
+        }
+        return delta > 0 ? visibleKeys.first : visibleKeys.last
+    }
+
+    /// Bot candidates for setting/changing session ownership: excludes `currentBotId` and places the main Bot first.
+    public static func ownerChoices(bots: [Bot], excluding currentBotId: String?) -> [Bot] {
+        let filtered = bots.filter { $0.id != currentBotId }
+        let main = filtered.filter(\.isMain)
+        let rest = filtered.filter { !$0.isMain }
+        return main + rest
+    }
+}

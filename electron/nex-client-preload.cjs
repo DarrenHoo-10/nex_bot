@@ -25,6 +25,9 @@ contextBridge.exposeInMainWorld("nex", {
   rememberLogin: (session) => ipcRenderer.invoke("client:remember-login", session),
   forgetLogin: () => ipcRenderer.invoke("client:forget-login"),
   connect: (settings) => ipcRenderer.invoke("client:connect", settings),
+  loginMethods: (origin) => ipcRenderer.invoke("client:login-methods", origin),
+  startLogin: (settings) => ipcRenderer.invoke("client:login-start", settings),
+  cancelLogin: () => ipcRenderer.invoke("client:cancel-login"),
   connection: () => ipcRenderer.invoke("client:connection"),
   cancelResume: () => ipcRenderer.invoke("client:cancel-resume"),
   disconnect: () => ipcRenderer.invoke("client:disconnect"),
@@ -39,6 +42,7 @@ contextBridge.exposeInMainWorld("nex", {
   checkUpdate: () => ipcRenderer.invoke("client:update-check"),
   installUpdate: () => ipcRenderer.invoke("client:update-install"),
   copySensitive: (text) => ipcRenderer.invoke("client:copy-sensitive", text),
+  showLinkContextMenu: (target) => ipcRenderer.invoke("client:link-context-menu", target),
   copyImage: (payload) => ipcRenderer.invoke("client:copy-image", payload),
   setContentProtection: (on) => ipcRenderer.invoke("client:content-protection", on),
   onUpdateState: (callback) => {

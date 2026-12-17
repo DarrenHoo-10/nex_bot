@@ -1,20 +1,25 @@
 import SwiftUI
+import AppKit
 import NexClientKit
 
-/// The sidebar of the web UI: brand, search, contacts and the account card. It collapses to an avatar-only dock
-/// (`UIState.railOpen`, persisted under `nexbot.rail`).
+/// Persistent Mac sidebar matching `ContactSidebar.tsx`, `ModeSwitch.tsx` and `WorkspaceAccount.tsx`:
+/// `Bot | Agent` segmented switch at the top, search + directory in the middle, account row at the bottom.
+/// Collapses to a compact vertical dock (`UIState.railOpen`, persisted under `nexbot.rail`).
 struct ContactsList: View {
     let workspace: WorkspaceStore
     let agents: CliAgentsModel
+    let botUnread: Int
+    let agentWaiting: Int
     @Environment(UIState.self) private var ui
     @Environment(AppModel.self) private var model
     @Environment(ContactPreferences.self) private var preferences
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
+    @State private var searchKeyboard = ConversationSearchKeyboard()
+    @State private var searchArrows = SearchArrowKeyMonitor()
     @State private var groupTarget: NativeGroupTarget?
-    @State private var showCreateHub = false
     @State private var pendingCreatedGroupID: String?
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
 
     private var collapsed: Bool { !ui.railOpen }
     private var query: String { ui.contactSearch }
@@ -25,27 +30,33 @@ struct ContactsList: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
-            if ui.agentsVisible && !collapsed {
-                let _ = nexAgentSkinRaw
-                let canViewTimeline = workspace.state?.workspaceAdmin == true
-                AgentSessionList(
-                    model: agents,
-                    selected: ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline) ? agents.selectedKey : nil,
-                    onSelect: { key in ui.agentTimeline = false; ui.agentComposing = nil; agents.select(key) },
-                    onCreate: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(session: agents.selected) },
-                    onNew: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
-                    onTimeline: canViewTimeline ? { ui.agentComposing = nil; ui.agentTimeline = true } : nil,
-                    timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil
-                )
+            if ui.agentsVisible {
+                if collapsed {
+                    Spacer(minLength: 0)
+                    dockAgentAdd
+                } else {
+                    let canViewTimeline = workspace.state?.workspaceAdmin == true
+                    AgentSessionList(
+                        model: agents,
+                        selected: ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline) && !ui.agentBoard ? agents.selectedKey : nil,
+                        onSelect: { key in ui.agentTimeline = false; ui.agentBoard = false; ui.agentComposing = nil; agents.select(key) },
+                        onCreate: { ui.agentTimeline = false; ui.agentBoard = false; ui.agentComposing = AgentNewTarget(session: agents.selected) },
+                        onNew: { ui.agentTimeline = false; ui.agentBoard = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
+                        onTimeline: canViewTimeline ? { ui.agentComposing = nil; ui.agentBoard = false; ui.agentTimeline = true } : nil,
+                        timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil,
+                        onBoard: { ui.agentComposing = nil; ui.agentTimeline = false; ui.agentBoard = true },
+                        boardSelected: ui.agentBoard && ui.agentComposing == nil,
+                        shortcutsEnabled: ui.agentComposing == nil
+                    )
+                    .transition(.opacity)
+                }
             } else {
-                searchField
-                VStack(spacing: collapsed ? 0 : 2) {
+                searchRow
+                VStack(spacing: collapsed ? 2 : 2) {
                     WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
                                         summary: workspace.state?.todoSummary) { ui.page = .todos }
-                    if !ui.agentsVisible {
-                        WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
-                            ui.page = .library
-                        }
+                    WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
+                        ui.page = .library
                     }
                 }
                 .disabled(workspace.state == nil)
@@ -53,9 +64,9 @@ struct ContactsList: View {
                     HStack {
                         Text("对话")
                         Spacer()
-                        Text("\(workspace.bots.count)")
+                        Text("\(workspace.bots.count)").monospacedDigit()
                     }
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted)
+                    .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                     .padding(.horizontal, WorkspaceDirectory.labelInset)
                     .frame(minHeight: WorkspaceDirectory.labelHeight)
                     .padding(.top, WorkspaceDirectory.gap)
@@ -64,11 +75,11 @@ struct ContactsList: View {
                 if workspace.state == nil {
                     VStack(spacing: 10) {
                         ProgressView()
-                        if !collapsed { Text(workspace.notice ?? "正在连接…").font(.system(size: 12)).foregroundStyle(Theme.muted) }
+                        if !collapsed { Text(workspace.notice ?? "正在连接…").font(Theme.font(12)).foregroundStyle(Theme.muted) }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if searching {
                     NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupTarget = $0 }
-                    ConversationSearchResults(workspace: workspace, query: trimmedQuery)
+                    ConversationSearchResults(workspace: workspace, query: trimmedQuery, keyboard: searchKeyboard)
                         .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
                 } else {
                     let g = groups
@@ -79,9 +90,9 @@ struct ContactsList: View {
                             section("我的 Agent", g.rest, showHeader: false)
                             if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
                                 VStack(spacing: 8) {
-                                    Text("你的 Agent 会出现在这里").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                                    Button { AgentUI.shared.createAgent() } label: {
-                                        Text("创建第一个 Agent").font(.system(size: 12)).foregroundStyle(Theme.brand).contentShape(Rectangle())
+                                    Text("你的 Agent 会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                                    Button { AgentUI.shared.createMainBot() } label: {
+                                        Text("创建主 Bot").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -90,23 +101,27 @@ struct ContactsList: View {
                         }
                     }
                     .scrollIndicators(.never)
-                    .padding(.horizontal, collapsed ? -11 : 0)
+                    .padding(.horizontal, collapsed ? -8 : 0)
+                    .transition(.opacity)
                     if collapsed { dockAdd }
                 }
             }
-            Spacer(minLength: 0)
+            if !(ui.agentsVisible && collapsed) {
+                Spacer(minLength: 0)
+            }
+            accountRow
         }
-        .padding(.horizontal, collapsed ? 11 : WorkspaceDirectory.inset).padding(.bottom, 10)
+        .padding(.horizontal, collapsed ? 8 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
-        .sheet(isPresented: $showCreateHub, onDismiss: {
+        .sheet(item: Bindable(AgentUI.shared).createHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
                 groupTarget = NativeGroupTarget(id: id)
             }
-        }) {
-            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
+        }) { launch in
+            CreateHubSheet(workspace: workspace, initialMode: launch.initialMode, main: launch.isMain) { id in
                 ui.page = .conversation
                 preferences.selectedAgentID = id
                 workspace.select(id)
@@ -126,68 +141,145 @@ struct ContactsList: View {
         #endif
     }
 
-    // MARK: Top
+    // MARK: Top (Bot | Agent switch)
 
-    private var topBar: some View {
-        HStack(spacing: 6) {
-            if !collapsed {
-                brandTitle
-                Spacer(minLength: 0)
-                if !ui.agentsVisible {
-                    addMenu.disabled(workspace.state == nil)
-                }
+    @ViewBuilder private var topBar: some View {
+        if collapsed {
+            VStack(spacing: 8) {
+                SidebarModeSwitch(
+                    active: ui.rootTab,
+                    botUnread: botUnread,
+                    agentWaiting: agentWaiting,
+                    compact: true
+                ) { ui.selectTab($0) }
+                RailIconButton(symbol: "sidebar.left", label: "展开左栏") { ui.railOpen = true }
+                    .accessibilityIdentifier("rail-toggle")
             }
-            roundButton(collapsed ? "sidebar.left" : "sidebar.leading", collapsed ? "展开左栏" : "收起左栏") { ui.railOpen.toggle() }
-                .accessibilityIdentifier("rail-toggle")
+            .frame(maxWidth: .infinity)
+            .padding(.top, 10)
+            .padding(.bottom, 10)
+        } else {
+            HStack(spacing: 6) {
+                SidebarModeSwitch(
+                    active: ui.rootTab,
+                    botUnread: botUnread,
+                    agentWaiting: agentWaiting,
+                    compact: false
+                ) { ui.selectTab($0) }
+                RailIconButton(symbol: "sidebar.leading", label: "收起左栏") { ui.railOpen = false }
+                    .accessibilityIdentifier("rail-toggle")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .workspaceHeaderRow(leading: 0, trailing: 0)
         }
-        .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
-        .workspaceHeaderRow(leading: collapsed ? 0 : 4, trailing: 0)
     }
 
-    private var brandTitle: some View {
-        let isAgent = ui.agentsVisible
-        return HStack(spacing: 8) {
-            BrandMark(size: 26, agent: isAgent)
-            Text(isAgent ? "NexAgent" : "NexBot")
-                .font(.system(size: 15.5, weight: .bold))
-                .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 6).padding(.vertical, 4)
-    }
+    // MARK: Search & create
 
-    private func roundButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
-        RailRoundButton(symbol: symbol, label: label, action: action)
-    }
-
-    @ViewBuilder private var searchField: some View {
+    @ViewBuilder private var searchRow: some View {
         if collapsed {
             Button { focusSearchOnOpen = !ui.agentsVisible; ui.railOpen = true } label: {
                 Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(Theme.muted)
-                    .frame(width: 40, height: 36).background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous)).contentShape(Rectangle())
+                    .frame(width: 38, height: 34)
+                    .recessedSurface(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain).help("搜索会话记录").accessibilityLabel("搜索会话记录")
+            .buttonStyle(TonePressStyle(.icon)).help("搜索会话记录").accessibilityLabel("搜索会话记录")
             .padding(.bottom, 6)
         } else {
-            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                TextField("搜索会话记录", text: Bindable(ui).contactSearch).textFieldStyle(.plain).font(.system(size: 12.5)).accessibilityLabel("搜索会话记录")
-                    .focused($searchFocused)
-                    .onChange(of: query) { if query.count > ConversationSearch.maxLength { ui.contactSearch = String(query.prefix(ConversationSearch.maxLength)) } }
-                if !query.isEmpty {
-                    Button { ui.contactSearch = "" } label: {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.muted).contentShape(Rectangle())
+            let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+            HStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundStyle(Theme.muted)
+                    TextField("搜索会话记录", text: Bindable(ui).contactSearch)
+                        .textFieldStyle(.plain)
+                        .focusEffectDisabled()
+                        .font(Theme.font(13))
+                        .accessibilityLabel("搜索会话记录")
+                        .focused($searchFocused)
+                        .onSubmit {
+                            if searching { _ = searchKeyboard.handle(.enter) }
+                        }
+                        // The field editor keeps ↑↓ for itself, so a key monitor takes them while the field has focus.
+                        .onChange(of: searchFocused, initial: true) { _, focused in
+                            if focused {
+                                // Only a shown result list registers a handler, so this is a no-op while not searching.
+                                let keyboard = searchKeyboard
+                                searchArrows.install { up in keyboard.handle(up ? .up : .down) }
+                            } else {
+                                searchArrows.remove()
+                            }
+                        }
+                        .onDisappear { searchArrows.remove() }
+                        .onKeyPress(.escape) {
+                            guard !ui.contactSearch.isEmpty else { return .ignored }
+                            ui.contactSearch = ""
+                            return .handled
+                        }
+                        .onExitCommand {
+                            if !ui.contactSearch.isEmpty { ui.contactSearch = "" }
+                        }
+                        .onChange(of: query) { if query.count > ConversationSearch.maxLength { ui.contactSearch = String(query.prefix(ConversationSearch.maxLength)) } }
+                    if !query.isEmpty {
+                        Button { ui.contactSearch = "" } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.muted).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help("清空搜索").accessibilityLabel("清空搜索")
                     }
-                    .buttonStyle(.plain).help("清空搜索").accessibilityLabel("清空搜索")
                 }
+                .padding(.horizontal, 10).frame(minHeight: WorkspaceDirectory.actionHeight)
+                .background {
+                    if searchFocused {
+                        shape.fill(Theme.card)
+                    } else {
+                        shape.fill(Color.clear).recessedSurface(shape)
+                    }
+                }
+                .overlay(shape.strokeBorder(searchFocused ? Theme.borderStrong : .clear, lineWidth: 0.5))
+                .overlay(shape.stroke(searchFocused ? Theme.wash : .clear, lineWidth: 3))
+
+                RailIconButton(symbol: "plus", label: "新建") { AgentUI.shared.createHub = .menu }
+                    .disabled(workspace.state == nil)
             }
-            .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
-            .background(searchFocused ? Theme.card : Theme.wash, in: shape)
-            .overlay(shape.strokeBorder(searchFocused ? Theme.brand : .clear, lineWidth: 1))
-            .overlay(shape.stroke(searchFocused ? Theme.brandSoft : .clear, lineWidth: 3))
             .padding(.bottom, WorkspaceDirectory.gap)
         }
+    }
+
+    // MARK: Bottom account row
+
+    private var accountRow: some View {
+        let userName = workspace.account?.displayName ?? "NexorAI 账号"
+        let initial = workspace.account?.initial ?? "N"
+        let connected = workspace.connection == .connected
+        return HStack(spacing: 4) {
+            WorkspaceAccountTrigger(
+                userName: userName,
+                initial: initial,
+                connected: connected,
+                compact: collapsed,
+                expanded: ui.accountMenuOpen
+            ) {
+                ui.accountMenuOpen.toggle()
+            }
+            .popover(isPresented: Bindable(ui).accountMenuOpen, arrowEdge: collapsed ? .trailing : .top) {
+                AccountMenu(
+                    userName: userName,
+                    initial: initial,
+                    connected: connected,
+                    appearanceRaw: $appearanceRaw,
+                    openSettings: { ui.openSettings() },
+                    logout: {
+                        ui.accountMenuOpen = false
+                        ui.logoutConfirmOpen = true
+                    }
+                )
+            }
+            if !collapsed {
+                RailIconButton(symbol: "gearshape", label: "设置") { ui.openSettings() }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: collapsed ? .center : .leading)
+        .padding(.top, 8)
     }
 
     // MARK: Contacts
@@ -195,7 +287,7 @@ struct ContactsList: View {
     @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool) -> some View {
         if !bots.isEmpty {
             if !collapsed && showHeader {
-                Text(title).font(.system(size: 11)).foregroundStyle(Theme.muted)
+                Text(title).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 2)
             }
             ForEach(bots) { bot in
@@ -214,30 +306,147 @@ struct ContactsList: View {
                                    selected: selected)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TonePressStyle(.row))
                 .help(collapsed ? bot.name : "")
-                .accessibilityLabel(bot.name)
+                .accessibilityLabel(bot.isMain ? "\(bot.name)，主 Bot" : bot.name)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
     }
 
-    private var addMenu: some View {
-        Button { showCreateHub = true } label: {
-            Image(systemName: "plus").font(.system(size: 15)).foregroundStyle(Theme.foreground)
-                .frame(width: 40, height: 40)
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.muted.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("新建").accessibilityLabel("新建")
+    private var dockAdd: some View {
+        RailIconButton(symbol: "plus", label: "新建", size: 36) { AgentUI.shared.createHub = .menu }
+            .disabled(workspace.state == nil)
+            .padding(.top, 4)
     }
 
-    private var dockAdd: some View {
-        addMenu.disabled(workspace.state == nil)
-        .padding(.top, 4).padding(.bottom, 6)
+    private var dockAgentAdd: some View {
+        RailIconButton(symbol: "plus", label: "新建会话", size: 36) {
+            ui.agentTimeline = false
+            ui.agentBoard = false
+            ui.agentComposing = AgentNewTarget(session: agents.selected)
+        }
+        .disabled(agents.devices.isEmpty)
+        .padding(.top, 4)
     }
 }
+
+// MARK: - Mode Switch
+
+private struct SidebarModeSwitch: View {
+    let active: UIState.RootTab
+    let botUnread: Int
+    let agentWaiting: Int
+    let compact: Bool
+    let onSelect: (UIState.RootTab) -> Void
+
+    private func badgeCount(for mode: UIState.RootTab) -> Int {
+        switch mode {
+        case .bot: active != .bot ? botUnread : 0
+        case .agent: active != .agent ? agentWaiting : 0
+        }
+    }
+
+    private func badgeText(_ count: Int) -> String {
+        count > 99 ? "99+" : "\(count)"
+    }
+
+    var body: some View {
+        ToneSegmentedControl(
+            options: UIState.RootTab.allCases,
+            selection: active,
+            vertical: compact,
+            expandItems: !compact,
+            onSelect: onSelect
+        ) { mode, selected in
+            let count = badgeCount(for: mode)
+            if compact {
+                ZStack {
+                    BrandMark(size: 16, agent: mode == .agent)
+                }
+                .frame(width: 34, height: 34)
+                .overlay(alignment: .topTrailing) {
+                    if count > 0 {
+                        Circle()
+                            .fill(Theme.brand)
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
+                            .offset(x: -4, y: 4)
+                    }
+                }
+                .help(mode.rawValue)
+                .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
+            } else {
+                HStack(spacing: 6) {
+                    BrandMark(size: 16, agent: mode == .agent)
+                    Text(mode.rawValue)
+                        .font(Theme.font(13, weight: .medium))
+                        .foregroundStyle(selected ? Theme.foreground : Theme.muted)
+                        .lineLimit(1)
+                    if count > 0 {
+                        Text(badgeText(count))
+                            .font(Theme.font(11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Theme.onInk)
+                            .frame(minWidth: 18, minHeight: 18)
+                            .padding(.horizontal, count > 9 ? 5 : 0)
+                            .background(Theme.brand, in: Capsule())
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 30)
+                .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
+            }
+        }
+        .accessibilityLabel("切换 Bot 或 Agent")
+    }
+}
+
+// MARK: - Account Row Trigger
+
+private struct WorkspaceAccountTrigger: View {
+    let userName: String
+    let initial: String
+    let connected: Bool
+    let compact: Bool
+    let expanded: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 10) {
+                PersonAvatar(initial: initial, size: 28, online: connected)
+                if !compact {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(userName)
+                            .font(Theme.font(14, weight: .medium))
+                            .foregroundStyle(Theme.foreground)
+                            .lineLimit(1)
+                        if !connected {
+                            Text("正在重新连接…")
+                                .font(Theme.font(12))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.horizontal, compact ? 6 : 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
+            .background(hovering || expanded ? Theme.wash : .clear, in: shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(TonePressStyle(.row))
+        .onHover { hovering = $0 }
+        .help(compact ? userName : "")
+        .accessibilityLabel("\(userName)，账号菜单")
+    }
+}
+
+// MARK: - Sidebar Buttons & Rows
 
 private struct WorkspaceRailButton: View {
     let title: String
@@ -246,11 +455,10 @@ private struct WorkspaceRailButton: View {
     let collapsed: Bool
     var summary: TodoSummary? = nil
     let action: () -> Void
-    @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         let count = summary?.total ?? 0
         Button(action: action) {
             HStack(spacing: 10) {
@@ -262,29 +470,24 @@ private struct WorkspaceRailButton: View {
                         }
                     }
                 if !collapsed {
-                    Text(title).font(.system(size: 13, weight: active ? .semibold : .medium)).lineLimit(1)
+                    Text(title).font(Theme.font(13.5, weight: active ? .semibold : .medium)).lineLimit(1)
                     Spacer(minLength: 0)
                     if let summary { TodoCountBadge(count: summary.total, attention: summary.attention).fixedSize() }
                 }
             }
-            .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
+            .foregroundStyle(active ? Theme.foreground : (hovering ? Theme.foreground : Theme.muted))
             .padding(.horizontal, collapsed ? 0 : WorkspaceDirectory.labelInset)
             .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight)
             .background {
                 if active {
-                    if scheme == .dark {
-                        shape.fill(Theme.sidebarAccent).overlay(shape.strokeBorder(Theme.brand.opacity(0.32), lineWidth: 1))
-                    } else {
-                        shape.fill(Theme.card).overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
-                            .shadow(color: Theme.shadowInk.opacity(0.05), radius: 6, y: 2)
-                    }
+                    shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
                 } else if hovering {
-                    shape.fill(Theme.wash)
+                    shape.fill(Theme.hoverLens)
                 }
             }
             .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TonePressStyle(.row))
         .onHover { hovering = $0 }
         .help(collapsed ? title : "")
         .accessibilityLabel(count > 0 ? "\(title)，\(count) 项需要处理" : title)
@@ -292,21 +495,24 @@ private struct WorkspaceRailButton: View {
     }
 }
 
-/// Round rail buttons turn to a soft wash on hover.
-private struct RailRoundButton: View {
+/// Square icon button in the sidebar (32×32 default, 10pt radius, wash on hover).
+private struct RailIconButton: View {
     let symbol: String
     let label: String
+    var size: CGFloat = 32
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 14)).foregroundStyle(Theme.foreground)
-                .frame(width: 30, height: 30)
-                .background(hovering ? Theme.wash : .clear, in: Circle())
-                .contentShape(Circle())
+            Image(systemName: symbol).font(.system(size: 14, weight: .medium))
+                .foregroundStyle(hovering ? Theme.foreground : Theme.muted)
+                .frame(width: size, height: size)
+                .background(hovering ? Theme.wash : .clear, in: shape)
+                .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TonePressStyle(.icon))
         .onHover { hovering = $0 }
         .help(label).accessibilityLabel(label)
     }
@@ -329,22 +535,29 @@ struct ContactRow: View {
     let phrase: String
     let selected: Bool
     @Environment(ContactPreferences.self) private var preferences
-    @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
 
     private var hasLifecycleMenu: Bool { bot.row.int("memory_epoch") != nil }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         HStack(spacing: 10) {
             // Sidebar contacts move only while thinking or working; idle and approval stay still.
             AgentAvatar(appearance: appearance, state: state, size: 40, animated: preferences.motionEnabled && (state == .thinking || state == .working))
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(bot.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(bot.name)
+                        .font(Theme.font(14, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    if bot.isMain { MainBotBadge() }
                     Spacer(minLength: 4)
                     ZStack(alignment: .trailing) {
                         if let at = bot.lastMessageAt {
-                            Text(TimeFormat.formatShortTime(at)).font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
+                            Text(TimeFormat.formatShortTime(at))
+                                .font(Theme.font(12).monospacedDigit())
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize()
                                 .opacity(hovering && hasLifecycleMenu ? 0 : 1)
                         }
                         if hasLifecycleMenu {
@@ -357,39 +570,32 @@ struct ContactRow: View {
                 }
                 HStack(spacing: 6) {
                     if !phrase.isEmpty {
-                        Text(phrase).font(.system(size: 11.5)).foregroundStyle(Theme.brand).lineLimit(1)
+                        Text(phrase).font(Theme.font(13)).foregroundStyle(Theme.foreground).lineLimit(1)
                     } else {
-                        Text(Self.preview(bot)).font(.system(size: 11.5)).foregroundStyle(Theme.muted).lineLimit(1)
+                        Text(Self.preview(bot)).font(Theme.font(13)).foregroundStyle(Theme.muted).lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     if bot.unreadCount > 0 {
                         Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
-                            .font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.primaryForeground)
-                            .frame(minWidth: 18, minHeight: 18).padding(.horizontal, bot.unreadCount > 9 ? 4 : 0)
+                            .font(Theme.font(11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Theme.onInk)
+                            .frame(minWidth: 18, minHeight: 18).padding(.horizontal, bot.unreadCount > 9 ? 5 : 0)
                             .background(Theme.brand, in: Capsule())
                             .accessibilityLabel("\(bot.unreadCount) 条未读")
                     }
                 }
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 9)
+        .padding(.horizontal, 8).padding(.vertical, 8)
         .background {
-            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
             if selected {
-                if scheme == .dark {
-                    shape.fill(Theme.sidebarAccent)
-                        .overlay(shape.strokeBorder(Theme.brand.opacity(0.32), lineWidth: 1))
-                } else {
-                    shape.fill(Theme.card)
-                        .overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
-                        .shadow(color: Theme.shadowInk.opacity(0.055), radius: 8, y: 3)
-                }
+                shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
             } else if hovering {
-                shape.fill(Theme.wash)
+                shape.fill(Theme.hoverLens)
             }
         }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
+        .padding(.vertical, 1)
+        .contentShape(shape)
         .onHover { hovering = $0 }
     }
 
@@ -404,7 +610,7 @@ struct ContactRow: View {
     }
 }
 
-/// The collapsed rail: only the avatar, an accent bar on the selected Agent and a dot when there are unread messages.
+/// The collapsed rail: compact avatar tile with raised selection and an unread dot.
 struct DockRow: View {
     let bot: Bot
     let appearance: AgentAppearance
@@ -414,25 +620,51 @@ struct DockRow: View {
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
-        ZStack(alignment: .leading) {
-            AgentAvatar(appearance: appearance, state: state, size: 40, animated: preferences.motionEnabled && (state == .thinking || state == .working))
-                .padding(5)
-                .background { if selected { shape.fill(Theme.glassStrong).overlay(shape.strokeBorder(Theme.glassEdge)) } else if hovering { shape.fill(Theme.wash) } }
-                .overlay(alignment: .topTrailing) {
-                    if bot.unreadCount > 0 {
-                        Circle().fill(Theme.identityAccent).frame(width: 9, height: 9)
-                            .overlay(Circle().strokeBorder(Theme.card, lineWidth: 2)).padding(.top, 5).padding(.trailing, 7)
-                            .accessibilityLabel("\(bot.unreadCount) 条未读")
-                    }
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous)
+        AgentAvatar(appearance: appearance, state: state, size: 38, animated: preferences.motionEnabled && (state == .thinking || state == .working))
+            .padding(5)
+            .background {
+                if selected {
+                    shape.fill(Color.clear).raisedSurface(shape, fill: Theme.selectedRow)
+                } else if hovering {
+                    shape.fill(Theme.hoverLens)
                 }
-                .frame(maxWidth: .infinity)
-            if selected {
-                Capsule().fill(Theme.identityAccent).frame(width: 3, height: 22).padding(.leading, 0)
             }
+            .overlay(alignment: .topTrailing) {
+                if bot.unreadCount > 0 {
+                    Circle().fill(Theme.brand).frame(width: 9, height: 9)
+                        .overlay(Circle().strokeBorder(Theme.sidebar, lineWidth: 1.5))
+                        .padding(.top, 4).padding(.trailing, 4)
+                        .accessibilityLabel("\(bot.unreadCount) 条未读")
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 2)
+            .contentShape(shape)
+            .onHover { hovering = $0 }
+    }
+}
+
+/// ↑ / ↓ for the sidebar search results while the search field has focus. The field editor consumes arrow keys before
+/// `onKeyPress` sees them, so a local key monitor takes them first; any other key, or a modified arrow, passes through.
+@MainActor
+final class SearchArrowKeyMonitor {
+    private var token: Any?
+
+    func install(_ onArrow: @escaping @MainActor (_ up: Bool) -> Bool) {
+        remove()
+        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let code = event.keyCode
+            guard code == 125 || code == 126 else { return event }
+            let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            guard flags.isEmpty else { return event }
+            let handled = MainActor.assumeIsolated { onArrow(code == 126) }
+            return handled ? nil : event
         }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+    }
+
+    func remove() {
+        if let token { NSEvent.removeMonitor(token) }
+        token = nil
     }
 }

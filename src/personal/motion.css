@@ -1,0 +1,318 @@
+/* ============================================================================
+   Tone interactions (2026-12-16), imported into the `tone` layer.
+   Segmented thumb, gliding hover, rolling text, streaming edge, comet ring,
+   mode switch, theme reveal and the sidebar's account row.
+   Plan: docs/plans/2026-12-16-tone-ui-redesign.md §3. Components: src/personal/ui/motion.tsx
+   ============================================================================ */
+
+:is(.workspace-stage, .rk-workspace)[data-dark="0"] { --done: #1a1a17; --on-done: #fdfdfc; --lens: rgba(255, 255, 255, 0.62); }
+:is(.workspace-stage, .rk-workspace)[data-dark="1"] { --done: #3dd68c; --on-done: #111110; --lens: rgba(255, 255, 255, 0.05); }
+@property --comet { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+
+/* ---------- Segmented control: recessed trough, one raised thumb that stretches across ---------- */
+.seg {
+  position: relative;
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--trough);
+  box-shadow: var(--recessed);
+  isolation: isolate;
+}
+.seg > .seg-thumb {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: -1;
+  border-radius: 999px;
+  background: var(--card);
+  box-shadow: var(--shadow-raised);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms var(--ease-out);
+}
+[data-dark="1"] .seg > .seg-thumb { background: #2a2a27; box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05); }
+.seg > button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 200ms var(--ease-out), scale 200ms var(--ease-release, var(--ease-out));
+}
+.seg > button:hover, .seg > button[aria-pressed="true"] { color: var(--foreground); }
+.seg > button:active { scale: 0.96; transition-duration: 90ms; }
+.seg.seg-vertical { flex-direction: column; }
+
+/* ---------- Sidebar head: Bot | Agent ---------- */
+.rk-workspace .workspace-brand.side-switch { gap: 6px; padding: 0; }
+.rk-workspace .side-switch .mode-switch { flex: 1; min-width: 0; }
+.rk-workspace .mode-switch > button { flex: 1; min-width: 0; height: 30px; padding: 0 8px; }
+.rk-workspace .mode-switch .nex-brand-mark { width: 16px; height: 16px; flex: none; }
+.rk-workspace .mode-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--brand);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+[data-dark="1"] .mode-badge { color: #111110; }
+.rk-workspace .mode-switch.is-compact > button { width: 34px; height: 34px; padding: 0; }
+.rk-workspace .mode-switch.is-compact .mode-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 8px;
+  height: 8px;
+  padding: 0;
+  box-shadow: 0 0 0 2px var(--sidebar);
+}
+.app.rk-workspace[data-left="closed"] .workspace-brand.side-switch { flex-direction: column; height: auto; min-height: 0; gap: 8px; padding-top: 10px; margin-bottom: 10px; }
+.rk-workspace .sidebar-search-row { display: flex; align-items: center; gap: 4px; flex: none; margin: 0 0 var(--directory-gap, 6px); }
+.rk-workspace .sidebar-search-row > .sidebar-search { flex: 1; min-width: 0; margin: 0; }
+.rk-workspace .sidebar-create { width: 32px; height: 32px; flex: none; border-radius: 10px; color: var(--muted-foreground); }
+
+/* ---------- Account row and menu ---------- */
+.rk-workspace .contact-sidebar > .workspace-account {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-top: auto;
+  padding: 8px 0 0;
+}
+.rk-workspace .workspace-account-name {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--foreground);
+  text-align: left;
+}
+.rk-workspace .workspace-account-name:hover, .rk-workspace .workspace-account-name[aria-expanded="true"] { background: var(--wash); }
+.rk-workspace .workspace-account-copy { display: grid; min-width: 0; }
+.rk-workspace .workspace-account-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; }
+.rk-workspace .workspace-account-copy small { color: var(--muted-foreground); font-size: 12px; }
+.rk-workspace .workspace-account .account-avatar { width: 28px; height: 28px; flex: 0 0 28px; font-size: 12px; font-weight: 600; }
+.rk-workspace .workspace-account-settings { width: 32px; height: 32px; flex: none; border-radius: 10px; color: var(--muted-foreground); }
+.rk-workspace .workspace-account-settings[aria-current="page"] { background: var(--wash); color: var(--foreground); }
+.app.rk-workspace[data-left="closed"] .workspace-account { justify-content: center; }
+.app.rk-workspace[data-left="closed"] .workspace-account-name { flex: none; justify-content: center; padding: 6px; }
+
+.acct-menu {
+  position: fixed;
+  z-index: 80;
+  width: 312px;
+  padding: 6px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--card) 88%, transparent);
+  box-shadow: var(--shadow-float);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  backdrop-filter: blur(24px) saturate(165%);
+  color: var(--foreground);
+  font-size: 14px;
+  transform-origin: bottom left;
+  animation: tone-menu-in 240ms var(--ease-spring) both;
+}
+@keyframes tone-menu-in { from { opacity: 0; translate: 0 6px; scale: 0.97; } }
+.acct-menu > * { animation: tone-fade-up 260ms var(--ease-out) both; }
+.acct-menu > :nth-child(3) { animation-delay: 30ms; }
+.acct-menu > :nth-child(4) { animation-delay: 46ms; }
+.acct-menu > :nth-child(6) { animation-delay: 62ms; }
+@keyframes tone-fade-up { from { opacity: 0; translate: 0 4px; } }
+.acct-menu hr { height: 1px; margin: 4px 6px; border: 0; background: var(--border); }
+.acct-menu .acct-head { display: flex; align-items: center; gap: 12px; padding: 8px 10px; }
+.acct-menu .acct-head .account-avatar { display: grid; place-items: center; width: 38px; height: 38px; flex: none; border-radius: 50%; background: var(--primary); color: var(--primary-foreground); font-size: 15px; font-weight: 600; }
+.acct-menu .acct-head strong { display: block; font-weight: 600; }
+.acct-menu .acct-head span { color: var(--muted-foreground); font-size: 13px; }
+.acct-menu > button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.acct-menu > button:hover, .acct-menu > button:focus-visible { background: var(--wash); outline: none; }
+.acct-menu > button > svg { color: var(--muted-foreground); }
+.acct-menu > button.is-danger, .acct-menu > button.is-danger > svg { color: var(--destructive, #ce2d32); }
+.acct-menu .acct-mode { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 0 4px 0 10px; }
+.acct-menu .acct-mode > svg { color: var(--muted-foreground); }
+.acct-menu .acct-mode .grow { flex: 1; }
+.acct-menu .acct-mode .seg > button { height: 26px; padding: 0 9px; font-size: 12px; }
+.acct-menu .acct-confirm { display: flex; align-items: center; gap: 6px; min-height: 40px; padding: 2px 4px 2px 10px; font-size: 13px; color: var(--muted-foreground); }
+.acct-menu .acct-confirm span { flex: 1; }
+.acct-menu .acct-confirm .danger { height: 30px; padding: 0 12px; border: 0; border-radius: 9px; background: var(--destructive, #ce2d32); color: #fff; font-weight: 500; }
+.rk-workspace .me-menu-appearance { cursor: default; }
+.rk-workspace .me-menu-appearance .seg > button { height: 26px; padding: 0 9px; font-size: 12px; }
+
+/* ---------- Hover lens: one highlight glides between rows ---------- */
+.hover-lens {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  z-index: -1;
+  border-radius: 12px;
+  background: var(--lens);
+  box-shadow: 0 0 0 0.5px rgba(26, 26, 23, 0.06);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 220ms var(--ease-out), width 220ms var(--ease-out), height 220ms var(--ease-out), opacity 160ms var(--ease-out);
+}
+[data-dark="1"] .hover-lens { box-shadow: none; }
+.hover-lens[data-on] { opacity: 1; }
+.contact-sidebar:not(.has-lens) > .hover-lens { display: none; }
+.rk-workspace .contact-sidebar.has-lens { isolation: isolate; }
+.rk-workspace .contact-sidebar.has-lens :is(.contact-item, .cli-row, .conversation-search-result):not(.is-selected):hover { background: transparent; }
+.rk-workspace .contact-sidebar.has-lens .cli-row:has(> [aria-current="true"]):hover { background: var(--na-paper, var(--card)); }
+
+/* ---------- Sidebar conversation search: the lens marks the hovered or ↑↓ row ---------- */
+.rk-workspace .conversation-search-results { padding: 2px 0 8px; }
+.rk-workspace .conversation-search-result { padding: 10px 12px; animation: tone-fade 200ms var(--ease-out) both; }
+.rk-workspace .conversation-search-result:focus-visible { outline: none; }
+.rk-workspace .contact-sidebar:not(.has-lens) .conversation-search-result[aria-selected="true"] { background: var(--lens); }
+.rk-workspace .conversation-search-result p { margin-top: 4px; font-size: 12.5px; line-height: 1.55; -webkit-line-clamp: 2; }
+.rk-workspace .conversation-search-result mark {
+  padding: 0 1px;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--foreground) 9%, transparent);
+  color: var(--foreground);
+  font-weight: 500;
+}
+.rk-workspace .search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 28px 12px;
+  text-align: center;
+  animation: tone-fade 250ms var(--ease-out) both;
+}
+.rk-workspace .search-empty > span {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin-bottom: 6px;
+  border-radius: 9px;
+  background: var(--trough, var(--secondary));
+  color: var(--muted-foreground);
+  box-shadow: inset 0 0 0 0.5px color-mix(in oklab, var(--foreground) 10%, transparent);
+}
+.rk-workspace .search-empty strong { font-size: 13px; font-weight: 500; color: var(--foreground); }
+.rk-workspace .search-empty small { font-size: 12px; color: var(--muted-foreground); }
+
+/* ---------- Rolling text ---------- */
+.roll { display: inline-grid; max-width: 100%; overflow: hidden; vertical-align: bottom; }
+.roll > span, .roll[data-out]::before { grid-area: 1 / 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.roll > span.in { animation: tone-roll-in 360ms var(--ease-out) both; }
+.roll[data-out]::before { content: attr(data-out); animation: tone-roll-out 300ms var(--ease-out) both; }
+.roll[data-dir="down"] > span.in { animation-name: tone-roll-in-down; }
+.roll[data-dir="down"][data-out]::before { animation-name: tone-roll-out-down; }
+@keyframes tone-roll-in { from { opacity: 0; translate: 0 0.8em; } }
+@keyframes tone-roll-out { to { opacity: 0; translate: 0 -0.8em; } }
+@keyframes tone-roll-in-down { from { opacity: 0; translate: 0 -0.8em; } }
+@keyframes tone-roll-out-down { to { opacity: 0; translate: 0 0.8em; } }
+
+/* ---------- Streaming reply: new words settle in from a faint tint, a steady caret follows ----------
+   No blur: on dense CJK glyphs it reads as a smear (user, 12-16). Words start visible, so the caret
+   never sits after an invisible gap. */
+.streaming-md-blocks .sw { animation: tone-word-in 220ms var(--ease-out) both; }
+@keyframes tone-word-in { from { opacity: 0.2; } }
+.rk-workspace .message.streaming .bubble { position: relative; }
+.stream-edge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 1.4em;
+  opacity: 0;
+  pointer-events: none;
+  /* Position follows the text directly: a transition would drag the caret across a line break. */
+  transition: opacity 160ms var(--ease-out);
+}
+.stream-edge[data-on] { opacity: 1; }
+
+.stream-caret { position: absolute; left: 2px; top: 0.16em; bottom: 0.16em; width: 2px; border-radius: 1px; background: var(--foreground); }
+.stream-edge[data-idle] .stream-caret { animation: tone-caret-out 1s steps(1) 2, tone-fade-away 200ms 2s forwards; }
+@keyframes tone-caret-out { 50% { opacity: 0; } }
+@keyframes tone-fade-away { to { opacity: 0; } }
+
+/* New messages rise in; history does not. */
+.rk-workspace :is(.message[data-message-id^="optimistic:"], .message.streaming, .message.processing-message) { animation: tone-msg-in 280ms var(--ease-out) both; }
+@keyframes tone-msg-in { from { opacity: 0; translate: 0 8px; } }
+
+/* ---------- Comet ring around a working assistant or a running session (::after is the session's status dot) ---------- */
+.rk-workspace .contact-item[data-working] > .agent-glyph,
+.rk-workspace .na-engine[data-tone="running"] { position: relative; }
+.rk-workspace .contact-item[data-working] > .agent-glyph::before,
+.rk-workspace .na-engine[data-tone="running"]::before {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: conic-gradient(from var(--comet), transparent 0deg, transparent 80deg, color-mix(in srgb, var(--foreground) 30%, transparent) 250deg, var(--foreground) 360deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1.9px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1.9px));
+  animation: tone-comet 1.1s linear infinite;
+  pointer-events: none;
+}
+.rk-workspace .na-engine[data-tone="running"]::before { inset: -4px; }
+@keyframes tone-comet { to { --comet: 360deg; } }
+
+/* ---------- Switching Bot / Agent: the list fades, the content slides in from its side ---------- */
+.nex-app-shell[data-mode-enter] .contact-groups { animation: tone-fade 220ms var(--ease-out) both; }
+.nex-app-shell[data-mode-enter="right"] .app > main { animation: tone-enter-right 320ms var(--ease-spring) both; }
+.nex-app-shell[data-mode-enter="left"] .app > main { animation: tone-enter-left 320ms var(--ease-spring) both; }
+@keyframes tone-enter-right { from { opacity: 0; translate: 10px 0; } }
+@keyframes tone-enter-left { from { opacity: 0; translate: -10px 0; } }
+
+/* ---------- Theme reveal: the new palette expands from the pressed control ---------- */
+:root.theme-reveal *, :root.theme-reveal *::before, :root.theme-reveal *::after { transition: none !important; }
+:root.theme-reveal::view-transition-old(root),
+:root.theme-reveal::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+
+@media (prefers-reduced-motion: reduce) {
+  .seg > button:active { scale: none; }
+  .hover-lens { transition: opacity 120ms linear; }
+  .roll > span.in, .roll[data-out]::before { animation: none; }
+  .roll[data-out]::before { content: none; }
+  .stream-edge { transition: opacity 120ms linear; }
+  .streaming-md-blocks .sw { animation: none; }
+  .rk-workspace :is(.message[data-message-id^="optimistic:"], .message.streaming, .message.processing-message),
+  .nex-app-shell[data-mode-enter] .app > main { animation: tone-fade 160ms linear both; }
+  .rk-workspace .contact-item[data-working] > .agent-glyph::before,
+  .rk-workspace .na-engine[data-tone="running"]::before { animation-duration: 3s; }
+  .acct-menu, .acct-menu > * { animation: tone-fade 120ms linear both; }
+}

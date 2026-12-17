@@ -173,7 +173,7 @@ private struct ChatMarkdownBlock: View {
             .padding(.vertical, 7)
             .frame(maxWidth: onAccent ? nil : .infinity, alignment: .leading)
             .background(
-                onAccent ? Color.white.opacity(0.08) : Theme.wash,
+                onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.wash,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
             .overlay(alignment: .leading) {
@@ -194,7 +194,7 @@ private struct ChatMarkdownBlock: View {
                 .padding(.vertical, 6)
         case .literal(let text):
             Text(text)
-                .font(.system(size: fontSize))
+                .font(Theme.font(fontSize))
                 .foregroundStyle(ink)
                 .lineSpacing(fontSize * 0.46)
                 .fixedSize(horizontal: false, vertical: true)
@@ -224,7 +224,7 @@ private struct ChatMarkdownBlock: View {
                 content: content,
                 fontSize: fontSize * scale,
                 strong: true,
-                boldWeight: clamped == 1 ? .bold : .semibold,
+                boldWeight: .semibold,
                 lineSpacingFactor: 0.22
             )
             .tracking(clamped <= 2 ? -0.2 : -0.1)
@@ -255,19 +255,30 @@ private struct ChatMarkdownBlock: View {
                 let alignBaseline = item.checked == nil && startsWithTextBlock(item.blocks.first)
                 HStack(alignment: alignBaseline ? .firstTextBaseline : .top, spacing: 8) {
                     if let checked = item.checked {
-                        Image(systemName: checked ? "checkmark.square.fill" : "square")
-                            .foregroundStyle(onAccent ? .white : (checked ? Theme.brand : Theme.muted))
+                        Group {
+                            if onAccent {
+                                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                    .foregroundStyle(Theme.onUserBubble)
+                            } else if checked {
+                                Image(systemName: "checkmark.square.fill")
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(Theme.onDone, Theme.done)
+                            } else {
+                                Image(systemName: "square")
+                                    .foregroundStyle(Theme.muted)
+                            }
+                        }
                             .font(.system(size: fontSize))
                             .frame(width: fontSize + 2, height: fontSize * 1.45)
                             .accessibilityLabel(checked ? "已完成" : "未完成")
                     } else if let start {
                         Text("\(start + itemIndex).")
-                            .font(.system(size: fontSize * 0.94, weight: .medium).monospacedDigit())
+                            .font(Theme.font(fontSize * 0.94, weight: .medium).monospacedDigit())
                             .foregroundStyle(markerColor)
                             .frame(minWidth: max(fontSize * 1.25, 18), alignment: .trailing)
                     } else {
                         Text(bulletGlyph)
-                            .font(.system(size: bulletSize, weight: .medium))
+                            .font(Theme.font(bulletSize, weight: .medium))
                             .foregroundStyle(markerColor)
                             .frame(width: 12, alignment: .center)
                     }
@@ -298,92 +309,27 @@ private struct ChatMarkdownCodeBlock: View {
     let text: String
     let fontSize: CGFloat
     @Environment(\.chatOnAccent) private var onAccent
-    @State private var copied = false
 
     private var langLabel: String {
         (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var showHeader: Bool {
-        !onAccent && (!langLabel.isEmpty || text.contains("\n"))
-    }
-
     var body: some View {
-        let codeSize = max(11.5, fontSize - 1.5)
-        let cardFill = onAccent ? Color.white.opacity(0.14) : Theme.secondary
-        let cardBorder = onAccent ? Color.white.opacity(0.22) : Theme.border
-
-        VStack(alignment: .leading, spacing: 0) {
-            if showHeader {
-                HStack(spacing: 8) {
-                    if !langLabel.isEmpty {
-                        Text(langLabel)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Theme.muted)
+        let lower = langLabel.lowercased()
+        if !onAccent && (lower == "diff" || lower == "patch" || (lower.isEmpty && TextDiff.looksLikePatch(text))) {
+            let files = TextDiff.parsePatch(text)
+            if !files.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                        DiffBlockView(file: file, fontSize: fontSize)
                     }
-                    Spacer(minLength: 8)
-                    copyButton
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                Rectangle()
-                    .fill(Theme.border)
-                    .frame(height: 1)
+            } else {
+                CodeBlockView(code: text, language: langLabel, fontSize: fontSize, onAccent: onAccent)
             }
-
-            HStack(alignment: .top, spacing: 0) {
-                ScrollView(.horizontal, showsIndicators: true) {
-                    Text(text)
-                        .font(.system(size: codeSize, design: .monospaced))
-                        .foregroundStyle(onAccent ? .white : Theme.foreground)
-                        .lineSpacing(4.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                }
-                if !onAccent && !showHeader {
-                    copyButton
-                        .padding(.trailing, 10)
-                        .padding(.top, 9)
-                }
-            }
+        } else {
+            CodeBlockView(code: text, language: langLabel, fontSize: fontSize, onAccent: onAccent)
         }
-        .frame(maxWidth: onAccent ? nil : .infinity, alignment: .leading)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: 1)
-        )
-    }
-
-    private var copyButton: some View {
-        Button {
-            #if os(macOS)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            #else
-            UIPasteboard.general.string = text
-            #endif
-            copied = true
-            Task {
-                try? await Task.sleep(for: .milliseconds(1400))
-                copied = false
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11))
-                Text(copied ? "已复制" : "复制")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .foregroundStyle(copied ? Theme.success : Theme.muted)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(copied ? "已复制代码" : "复制代码")
     }
 }
 
@@ -606,10 +552,10 @@ private struct ChatMarkdownTable: View {
     }
 
     private func tableCard(columnWidths: [CGFloat], totalWidth: CGFloat) -> some View {
-        let borderColor = onAccent ? Color.white.opacity(0.28) : Theme.borderStrong
-        let headerDivider = onAccent ? Color.white.opacity(0.26) : Theme.borderStrong
-        let rowDivider = onAccent ? Color.white.opacity(0.14) : Theme.border
-        let cardBackground = onAccent ? Color.white.opacity(0.08) : Theme.card
+        let borderColor = onAccent ? Theme.onUserBubble.opacity(0.28) : Theme.borderStrong
+        let headerDivider = onAccent ? Theme.onUserBubble.opacity(0.26) : Theme.borderStrong
+        let rowDivider = onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.border
+        let cardBackground = onAccent ? Theme.onUserBubble.opacity(0.08) : Theme.card
 
         return VStack(alignment: .leading, spacing: 0) {
             if !table.header.isEmpty {
@@ -636,11 +582,11 @@ private struct ChatMarkdownTable: View {
     private func tableRow(_ cells: [[ChatInline]], columnWidths: [CGFloat], isHeader: Bool, rowIndex: Int) -> some View {
         let padH = ChatTableLayout.cellPaddingH
         let padV: CGFloat = isHeader ? 10 : 9
-        let columnDivider = onAccent ? Color.white.opacity(0.14) : Theme.border
+        let columnDivider = onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.border
         let rowFill: Color = if isHeader {
-            onAccent ? Color.white.opacity(0.16) : Theme.secondary
+            onAccent ? Theme.onUserBubble.opacity(0.14) : Theme.secondary
         } else if rowIndex % 2 == 1 {
-            onAccent ? Color.white.opacity(0.05) : Theme.secondary.opacity(0.38)
+            onAccent ? Theme.onUserBubble.opacity(0.05) : Theme.secondary.opacity(0.38)
         } else {
             .clear
         }
@@ -700,6 +646,11 @@ private struct ChatMarkdownTable: View {
 }
 
 private struct ChatMarkdownInline: View {
+    private struct CopyableLink: Hashable {
+        let label: String
+        let target: String
+    }
+
     let content: [ChatInline]
     let fontSize: CGFloat
     var strong = false
@@ -710,13 +661,95 @@ private struct ChatMarkdownInline: View {
     @Environment(\.chatLocalFileLinks) private var localFiles
 
     var body: some View {
-        Text(Self.attributed(content, size: fontSize, bold: strong, boldWeight: boldWeight, onAccent: onAccent, files: localFiles))
-            .font(.system(size: fontSize))
+        let textView = Text(Self.attributed(content, size: fontSize, bold: strong, boldWeight: boldWeight, onAccent: onAccent, files: localFiles))
+            .font(Theme.font(fontSize))
             .foregroundStyle(ink)
             .lineSpacing(fontSize * lineSpacingFactor)
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
+        #if os(macOS)
+        let links = Self.extractLinks(content, files: localFiles)
+        if links.isEmpty {
+            textView
+        } else {
+            textView.contextMenu {
+                if links.count == 1, let only = links.first {
+                    Button {
+                        Self.copyToPasteboard(only.target)
+                    } label: {
+                        Label("复制链接", systemImage: "link")
+                    }
+                } else {
+                    ForEach(links, id: \.self) { link in
+                        Button {
+                            Self.copyToPasteboard(link.target)
+                        } label: {
+                            Label("复制链接：\(Self.shortLabel(link))", systemImage: "link")
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    Self.copyToPasteboard(Self.plainText(content))
+                } label: {
+                    Label("复制文本", systemImage: "doc.on.doc")
+                }
+            }
+        }
+        #else
+        textView
+        #endif
     }
+
+    #if os(macOS)
+    private static func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private static func shortLabel(_ link: CopyableLink) -> String {
+        let raw = link.label.isEmpty ? link.target : link.label
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.count > 40 ? String(cleaned.prefix(39)) + "…" : cleaned
+    }
+
+    private static func extractLinks(_ nodes: [ChatInline], files: Bool) -> [CopyableLink] {
+        var out: [CopyableLink] = []
+        var seen = Set<String>()
+        func add(label: String, target: String) {
+            guard !target.isEmpty, seen.insert(target).inserted else { return }
+            out.append(CopyableLink(label: label, target: target))
+        }
+        func walk(_ list: [ChatInline]) {
+            for node in list {
+                switch node {
+                case .code(let text):
+                    let matched = files ? (CliFileRefs.parse(text) != nil) : FilePathMatcher.isFilePath(text)
+                    if matched { add(label: text, target: text) }
+                case .emphasis(let children), .strong(let children), .strikethrough(let children):
+                    walk(children)
+                case .link(let destination, let children):
+                    let label = plainText(children)
+                    if let destination {
+                        if AttachmentLink.inlineID(from: destination) != nil {
+                            add(label: label, target: destination)
+                        } else if let url = URL(string: destination), Markdown.isOpenable(url) {
+                            add(label: label, target: url.absoluteString)
+                        } else if files, let ref = CliFileRefs.parse(destination, loose: true) {
+                            let target = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+                            add(label: label, target: target.isEmpty ? ref.path : target)
+                        }
+                    }
+                    walk(children)
+                case .text, .image:
+                    break
+                }
+            }
+        }
+        walk(nodes)
+        return out
+    }
+    #endif
 
     nonisolated static func plainText(_ nodes: [ChatInline]) -> String {
         nodes.map { node in
@@ -750,12 +783,12 @@ private struct ChatMarkdownInline: View {
             var part: AttributedString
             switch node {
             case .text(let text):
-                part = files ? ChatLinks.linkedText(text, matches: CliFileRefs.find(in: text), color: onAccent ? .white : Theme.brandInk) : AttributedString(text)
+                part = files ? ChatLinks.linkedText(text, matches: CliFileRefs.find(in: text), color: onAccent ? Theme.onUserBubble : Theme.brandInk) : AttributedString(text)
             case .image(let destination, let alt):
                 part = AttributedString(alt.isEmpty ? "图片" : alt)
                 if files, let destination, let url = fileLink(destination, label: alt) {
                     part.link = url
-                    part.foregroundColor = onAccent ? .white : Theme.brandInk
+                    part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
                     part.underlineStyle = .single
                 }
             case .code(let text):
@@ -766,10 +799,10 @@ private struct ChatMarkdownInline: View {
                     : (FilePathMatcher.isFilePath(text) ? ChatLinks.url(forPath: text) : nil)
                 if let url = fileURL {
                     part.link = url
-                    part.foregroundColor = onAccent ? .white : Theme.brandInk
-                    part.backgroundColor = onAccent ? Color.white.opacity(0.22) : Theme.brandSoft
+                    part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
+                    part.backgroundColor = onAccent ? Theme.onUserBubble.opacity(0.18) : Theme.brandSoft
                 } else {
-                    part.backgroundColor = onAccent ? Color.white.opacity(0.20) : Theme.wash
+                    part.backgroundColor = onAccent ? Theme.onUserBubble.opacity(0.16) : Theme.wash
                 }
             case .emphasis(let children):
                 part = attributed(children, size: size, bold: bold, boldWeight: boldWeight, italic: true, onAccent: onAccent, files: files)
@@ -786,14 +819,14 @@ private struct ChatMarkdownInline: View {
                     if let url = URL(string: destination), Markdown.isOpenable(url) { part.link = url }
                     else { part.link = fileLink(destination, label: plainText(children), allowPaths: files) }
                     if part.link != nil {
-                        part.foregroundColor = onAccent ? .white : Theme.brandInk
+                        part.foregroundColor = onAccent ? Theme.onUserBubble : Theme.brandInk
                         part.underlineStyle = .single
                     }
                 }
             }
             switch node {
             case .text, .image:
-                var font = Font.system(size: size, weight: bold ? boldWeight : .regular)
+                var font = Theme.font(size, weight: bold ? boldWeight : .regular)
                 if italic { font = font.italic() }
                 part.font = font
             default:

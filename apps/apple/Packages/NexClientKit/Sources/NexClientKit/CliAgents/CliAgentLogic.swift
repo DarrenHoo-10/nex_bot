@@ -545,11 +545,13 @@ public enum CliTranscript {
             let failed = tail?.kind == .notice && tail?.level == .error
             let state: CliTurnInfo.State = interrupted ? .aborted : live ? .running : failed ? .failed : .ended
             var provisionalId: String?
+            var abortedAssistants: [CliItem] = []
             for var item in pending {
                 switch item.kind {
                 case .turn: continue
                 case .user:
                     if isInterruptRecord(item.text) { continue }
+                    abortedAssistants.removeAll()
                 case .tool, .thinking:
                     details.append(item)
                     continue
@@ -558,24 +560,41 @@ public enum CliTranscript {
                     if item.level == .info && !CliCompact.isNotice(item.text) { details.append(item); continue }
                 case .assistant:
                     if item.replyPhase != "final", item.replyPhase != "artifact" {
-                        guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id,
-                              !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        let nonEmpty = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if live, !hasFinal, !interrupted, !failed, nonEmpty {
+                            if item.replyPhase == nil, item.id == tail?.id { provisionalId = item.id }
                             details.append(item)
-                            continue
+                            if item.replyPhase == "commentary" { item.replyPhase = nil }
+                        } else {
+                            guard item.replyPhase == nil, !hasFinal, !interrupted, !failed, item.id == tail?.id, nonEmpty else {
+                                if interrupted, nonEmpty { abortedAssistants.append(item) }
+                                details.append(item)
+                                continue
+                            }
+                            item.replyPhase = "final"
                         }
-                        if live { provisionalId = item.id } else { item.replyPhase = "final" }
+                    } else {
+                        abortedAssistants.removeAll()
                     }
                 }
                 item.turnId = id
                 appendVisible(item, to: &visible)
             }
+            if interrupted {
+                for var kept in abortedAssistants {
+                    kept.turnId = id
+                    kept.replyPhase = nil
+                    appendVisible(kept, to: &visible)
+                }
+            }
             if interrupted, let last = pending.last {
                 visible.append(CliItem(id: last.id, ts: last.ts, kind: .notice, text: "已中断", turnId: id))
             }
             if !visible.isEmpty || !details.isEmpty || live {
+                let hasVisibleAssistant = visible.contains { $0.kind == .assistant }
                 let info = CliTurnInfo(state: state, startedAt: first.ts, endedAt: live ? nil : pending.last?.ts,
                                        hasDetails: !details.isEmpty, revision: "",
-                                       preview: live && !hasFinal ? details.last(where: { $0.kind == .assistant })?.text : nil,
+                                       preview: live && !hasFinal && !hasVisibleAssistant ? details.last(where: { $0.kind == .assistant })?.text : nil,
                                        provisionalId: provisionalId)
                 turns.append(CliConversationTurn(id: id, info: info, items: visible, localDetails: details))
             }
@@ -1439,15 +1458,21 @@ public struct CliRequestStore: Sendable, Equatable {
         }
     }
 
-    /// The cards shown above the box: open ones, and closed ones for `closedShowMs` after they closed. Open cards first.
+    /// The cards shown above the box: open ones, closed ones for `closedShowMs` after they closed, and timed-out
+    /// requests indefinitely until retried or dismissed (§11). Open cards first.
     /// Closed `secret-reveal` cards stay mounted for 35 s so the user's 30 s countdown finishes cleanly.
     public static let revealClosedShowMs = 35_000
-    private static func closedDuration(for record: CliRequestRecord) -> Int {
-        record.view.kind == .secretReveal ? revealClosedShowMs : closedShowMs
+    private static func closedDuration(for record: CliRequestRecord) -> Int? {
+        if record.by == .timeout { return nil }
+        return record.view.kind == .secretReveal ? revealClosedShowMs : closedShowMs
     }
 
     public func shown(_ key: CliSessionKey, now: Int) -> [CliRequestRecord] {
-        let list = (records[key] ?? []).filter { !$0.closed || now < ($0.closedAt ?? 0) + Self.closedDuration(for: $0) }
+        let list = (records[key] ?? []).filter { record in
+            guard record.closed else { return true }
+            guard let duration = Self.closedDuration(for: record) else { return true }
+            return now < (record.closedAt ?? 0) + duration
+        }
         return list.filter { !$0.closed } + list.filter(\.closed)
     }
 
@@ -1471,7 +1496,13 @@ public struct CliRequestStore: Sendable, Equatable {
         var next: Int?
         for list in records.values {
             for r in list {
-                let at = r.closed ? (r.closedAt ?? 0) + Self.closedDuration(for: r) + 1 : r.view.expiresAt + Self.expiryGraceMs + 1
+                let at: Int
+                if r.closed {
+                    guard let duration = Self.closedDuration(for: r) else { continue }
+                    at = (r.closedAt ?? 0) + duration + 1
+                } else {
+                    at = r.view.expiresAt + Self.expiryGraceMs + 1
+                }
                 if at <= now { continue }
                 if next == nil || at < next! { next = at }
             }

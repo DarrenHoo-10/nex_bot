@@ -5,18 +5,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RegenerationEditor } from "./SentMessageActions";
 import { extractRestoredAttachments } from "./composer-additions";
 import { CliApiError, type CliQueueEntry } from "./api";
-import { QueuedMessage, type QueuedMessageProps } from "./QueuedMessage";
+import { QueueTray, type QueueTrayProps } from "./QueuedMessage";
+import { isVisibleQueueEntry } from "./use-queue";
 
 let root: Root;
 let container: HTMLDivElement;
 
 const queueBox = () => container.querySelector<HTMLTextAreaElement>("textarea[aria-label=编辑排队消息]")!;
-const buttons = (label: string) => [...container.querySelectorAll("button")].filter((b) => b.getAttribute("aria-label") === label || b.textContent?.trim() === label);
+const buttons = (label: string) => [...document.querySelectorAll("button")].filter((b) => b.getAttribute("aria-label") === label || b.textContent?.trim() === label);
 const entry = (over: Partial<CliQueueEntry> = {}): CliQueueEntry => ({
   id: "e1", seq: 1, text: "排队的消息", status: "pending", version: 3, createdAt: 1, updatedAt: 1, ...over,
 });
-const showQueued = (props: Partial<QueuedMessageProps>) => act(async () => {
-  root.render(createElement(QueuedMessage, { entry: entry(), engine: "claude", ...props }));
+const showQueued = (props: Partial<QueueTrayProps> & { entry?: CliQueueEntry }) => act(async () => {
+  const { entry: single, entries, ...rest } = props;
+  root.render(createElement(QueueTray, { entries: entries ?? [single ?? entry()], engine: "claude", ...rest }));
 });
 const clickAction = (label: string) => act(async () => { buttons(label)[0].click(); });
 const changeQueueDraft = (value: string) => act(async () => {
@@ -37,33 +39,49 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-describe("a queued message in the transcript", () => {
-  const actions = () => ({ onEdit: vi.fn(async () => {}), onWithdraw: vi.fn(async () => {}), onSteer: vi.fn(async () => {}), steerLabel: "取消提问并引导" });
+describe("a queued message in the docked tray", () => {
+  const actions = () => ({ onEdit: vi.fn(async () => {}), onWithdraw: vi.fn(async () => {}), onSteer: vi.fn(async () => {}), onOpenInSide: vi.fn(async () => {}), steerLabel: "取消提问并引导" });
 
-  it("offers the supplied steer action and pencil; withdraw is inside the editor", async () => {
+  it("offers inline steer, direct trash withdraw, and a more menu for edit / side chat / close queue", async () => {
     const props = actions();
     await showQueued(props);
     expect(container.textContent).toContain(entry().text);
-    expect(container.textContent).toContain("排队中");
-    expect(buttons("撤销排队")).toHaveLength(0);
+    expect(buttons("撤销排队")).toHaveLength(1);
     await clickAction(props.steerLabel);
     expect(props.onSteer).toHaveBeenCalledWith("e1", 3);
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    expect(buttons("编辑消息")).toHaveLength(1);
+    expect(buttons("在侧边聊天中打开")).toHaveLength(1);
+    expect(buttons("关闭排队")).toHaveLength(1);
+    await clickAction("编辑消息");
     expect(queueBox().value).toBe(entry().text);
     await clickAction("撤销排队");
     expect(props.onWithdraw).toHaveBeenCalledWith("e1", 3);
     expect(props.onEdit).not.toHaveBeenCalled();
   });
 
+  it("opens in side chat and closes queue via the more menu", async () => {
+    const props = actions();
+    await showQueued(props);
+    await clickAction("更多操作");
+    await clickAction("在侧边聊天中打开");
+    expect(props.onOpenInSide).toHaveBeenCalledWith(entry());
+    await clickAction("更多操作");
+    await clickAction("关闭排队");
+    expect(props.onWithdraw).toHaveBeenCalledWith("e1", 3);
+  });
+
   it("discards a canceled edit and prevents saving an empty replacement", async () => {
     const props = actions();
     await showQueued(props);
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
     await changeQueueDraft("   ");
     expect(buttons("保存修改")[0].disabled).toBe(true);
     await clickAction("取消修改");
     expect(queueBox()).toBeNull();
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
     expect(queueBox().value).toBe(entry().text);
     expect(props.onEdit).not.toHaveBeenCalled();
     expect(props.onWithdraw).not.toHaveBeenCalled();
@@ -75,7 +93,8 @@ describe("a queued message in the transcript", () => {
     await showQueued({ ...props, entry: entry({ status: "failed" }) });
     expect(container.textContent).toContain("发送失败");
     expect(buttons(props.steerLabel)).toHaveLength(0);
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
     await changeQueueDraft("改好的排队内容");
     await clickAction("保存修改");
     expect(container.querySelector("[role=alert]")?.textContent).toBe("保存失败");
@@ -95,7 +114,7 @@ describe("a queued message in the transcript", () => {
     const props = { ...actions(), engine: "codex" };
     await showQueued({ ...props, entry: entry({ status: "failed", errorCode: "read_only", errorMessage: "Codex 输入框可能有草稿" }) });
     expect(container.querySelector("output")?.textContent).toBe("Codex 输入框可能有草稿");
-    expect(buttons("编辑排队消息")).toHaveLength(1);
+    expect(buttons("更多操作")).toHaveLength(1);
     await showQueued({ ...props, entry: entry({ status: "uncertain" }) });
     expect(container.querySelector("output")?.textContent).toBe("Codex 投递待确认，请勿重复发送");
     expect(container.querySelector("button")).toBeNull();
@@ -104,7 +123,8 @@ describe("a queued message in the transcript", () => {
   it("keeps the draft copyable but not writable if delivery wins the edit race", async () => {
     const props = actions();
     await showQueued(props);
-    await clickAction("编辑排队消息");
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
     await changeQueueDraft("尚未保存的修改");
     await showQueued({ ...props, entry: entry({ status: "sent", version: 4 }) });
     expect(queueBox().value).toBe("尚未保存的修改");
@@ -115,6 +135,14 @@ describe("a queued message in the transcript", () => {
     await clickAction("关闭");
     expect(queueBox()).toBeNull();
     expect(props.onEdit).not.toHaveBeenCalled();
+  });
+
+  it("hides internal /model and /effort setup commands from visible queued bubbles", () => {
+    expect(isVisibleQueueEntry(entry({ text: "/effort xhigh" }))).toBe(false);
+    expect(isVisibleQueueEntry(entry({ text: "/model sonnet" }))).toBe(false);
+    expect(isVisibleQueueEntry(entry({ text: "  /effort high  " }))).toBe(false);
+    expect(isVisibleQueueEntry(entry({ text: "/effort xhigh\n额外说明" }))).toBe(true);
+    expect(isVisibleQueueEntry(entry({ text: "这里如果没有就不要渲染" }))).toBe(true);
   });
 });
 

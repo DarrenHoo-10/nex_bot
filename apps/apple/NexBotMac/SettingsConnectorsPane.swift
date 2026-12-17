@@ -95,12 +95,12 @@ struct SettingsConnectorsPane: View {
                 Image(systemName: "powerplug").font(.system(size: 14)).foregroundStyle(Theme.muted)
                     .frame(width: 38, height: 38).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(c.name).font(.system(size: 16, weight: .bold))
-                    Text(c.statusChip).font(.system(size: 10, weight: .medium)).foregroundStyle(chipColor(c))
+                    Text(c.name).font(Theme.font(16, weight: .semibold))
+                    Text(c.statusChip).font(Theme.font(10, weight: .medium)).foregroundStyle(chipColor(c))
                 }
                 Spacer()
                 Button("编辑") { editor = Editor(id: c.id, existing: c) }.buttonStyle(.plain)
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted).padding(.top, 6)
+                    .font(Theme.font(11)).foregroundStyle(Theme.muted).padding(.top, 6)
             }
             VStack(alignment: .leading, spacing: 12) {
                 MBInfoRow(label: "服务地址", value: c.url, mono: true)
@@ -116,7 +116,7 @@ struct SettingsConnectorsPane: View {
             }
             .padding(.top, 20)
             if let error = c.error {
-                Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled)
+                Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled)
                     .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                     .background(Theme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .padding(.top, 14)
@@ -136,14 +136,14 @@ struct SettingsConnectorsPane: View {
     private func catalog(_ c: ConnectorView) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("工具目录").font(.system(size: 12, weight: .bold))
+                Text("工具目录").font(Theme.font(12, weight: .semibold))
                 Spacer()
-                Text("\(c.tools.count)").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                Text("\(c.tools.count)").font(Theme.font(10)).foregroundStyle(Theme.muted)
             }
             .padding(.bottom, 12)
             Hairline()
             if c.tools.isEmpty {
-                Text("测试连接后，工具会显示在这里。").font(.system(size: 12)).foregroundStyle(Theme.muted).padding(.top, 14)
+                Text("测试连接后，工具会显示在这里。").font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top, 14)
             }
             ForEach(c.tools) { tool in
                 let key = c.id + "/" + tool.name
@@ -152,8 +152,8 @@ struct SettingsConnectorsPane: View {
                     Button { if open { openTools.remove(key) } else { openTools.insert(key) } } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(tool.name).font(.system(size: 11, weight: .semibold))
-                                Text(tool.displayDescription).font(.system(size: 11)).foregroundStyle(Theme.muted).multilineTextAlignment(.leading)
+                                Text(tool.name).font(Theme.font(11, weight: .semibold))
+                                Text(tool.displayDescription).font(Theme.font(11)).foregroundStyle(Theme.muted).multilineTextAlignment(.leading)
                             }
                             Spacer()
                             Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold))
@@ -177,7 +177,7 @@ struct SettingsConnectorsPane: View {
     @ViewBuilder private func removal(_ c: ConnectorView) -> some View {
         if confirmingRemove {
             VStack(alignment: .leading, spacing: 12) {
-                Text("移除连接器？").font(.system(size: 12, weight: .semibold))
+                Text("移除连接器？").font(Theme.font(12, weight: .semibold))
                 HStack(spacing: 8) {
                     MBButton(title: "确认移除", kind: .danger, busy: busy) {
                         perform(nil) { try await workspace.removeConnector(c.id); goBack() }
@@ -187,7 +187,7 @@ struct SettingsConnectorsPane: View {
             }
         } else {
             Button { confirmingRemove = true } label: {
-                HStack(spacing: 6) { Image(systemName: "trash").font(.system(size: 11)); Text("移除连接器").font(.system(size: 12)) }
+                HStack(spacing: 6) { Image(systemName: "trash").font(.system(size: 11)); Text("移除连接器").font(Theme.font(12)) }
                     .foregroundStyle(Theme.danger).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -268,10 +268,10 @@ private struct ConnectorEditor: View {
                 MBInput(label: "Bearer Token（选填）", text: $token,
                         placeholder: existing?.hasToken == true ? "留空保留原令牌；更换地址时需重新填写" : "服务无需认证时留空", secure: true)
                 if existing?.hasToken == true {
-                    Toggle("清除已保存的令牌", isOn: $clearToken).toggleStyle(.checkbox).font(.system(size: 12))
+                    Toggle("清除已保存的令牌", isOn: $clearToken).toggleStyle(.checkbox).font(Theme.font(12))
                 }
-                Text("地址由后端 Core 访问。本机地址指后端所在的电脑。").font(.system(size: 10)).foregroundStyle(Theme.muted)
-                if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+                Text("地址由后端 Core 访问。本机地址指后端所在的电脑。").font(Theme.font(10)).foregroundStyle(Theme.muted)
+                if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
                 HStack(spacing: 8) {
                     MBButton(title: busy ? "保存中…" : "保存连接器", kind: .primary, busy: busy, enabled: valid, action: submit)
                     MBButton(title: "取消", enabled: !busy, action: close)

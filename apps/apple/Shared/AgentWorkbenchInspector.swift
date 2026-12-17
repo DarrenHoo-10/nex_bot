@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import SwiftUI
 import NexClientKit
 
@@ -31,6 +34,7 @@ struct AgentWorkbenchInspector: View {
     @Binding var tab: AgentWorkbenchTab
     @Binding var noteDraft: AgentNoteDraft?
     @Binding var notes: [CliNote]
+    @Binding var sideChatPrefill: String?
     var onNoteSaved: () -> Void = {}
     var executionTarget: CliAgentsModel.ExecutionTarget? = nil
     var onOpenTerminal: (() -> Void)? = nil
@@ -43,9 +47,9 @@ struct AgentWorkbenchInspector: View {
                     Button { tab = item } label: {
                         HStack(spacing: 4) {
                             Image(systemName: item.icon).font(.system(size: 11))
-                            Text(item.rawValue).font(.system(size: 12, weight: tab == item ? .semibold : .regular))
+                            Text(item.rawValue).font(Theme.font(12, weight: tab == item ? .semibold : .regular))
                             if item == .notes && !notes.isEmpty {
-                                Text("\(notes.count)").font(.system(size: 10, weight: .semibold))
+                                Text("\(notes.count)").font(Theme.font(10, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentAccent)
                             }
                         }
@@ -75,7 +79,7 @@ struct AgentWorkbenchInspector: View {
                 case .notes:
                     AgentNotesPane(model: model, session: session, draft: $noteDraft, notes: $notes, onSaved: onNoteSaved)
                 case .sideChats:
-                    AgentSideChatsPane(model: model, session: session)
+                    AgentSideChatsPane(model: model, session: session, prefill: $sideChatPrefill)
                 case .execution:
                     if let executionTarget {
                         AgentExecutionDetails(model: model, session: session, target: executionTarget)
@@ -209,7 +213,7 @@ private struct AgentGitInfoPane: View {
                     Button(action: onOpenTerminal) {
                         HStack(spacing: 7) {
                             Image(systemName: "terminal").font(.system(size: 13, weight: .semibold))
-                            Text("打开远程终端").font(.system(size: 13, weight: .semibold))
+                            Text("打开远程终端").font(Theme.font(13, weight: .semibold))
                             Spacer()
                             Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).opacity(0.7)
                         }
@@ -224,7 +228,7 @@ private struct AgentGitInfoPane: View {
 
                 HStack {
                     Label("Git 工作区", systemImage: "arrow.triangle.branch")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(Theme.font(13, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentInk)
                     Spacer()
                     Button { Task { await load() } } label: {
@@ -244,7 +248,7 @@ private struct AgentGitInfoPane: View {
                             .fill(deviceOnline ? Theme.success : Theme.offline)
                             .frame(width: 7, height: 7)
                         Text(deviceName.isEmpty ? "—" : deviceName)
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(Theme.font(12.5, weight: .medium))
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -260,7 +264,7 @@ private struct AgentGitInfoPane: View {
                     infoRow(label: "目录", value: CliSessions.folderLabel(session.cwd), help: session.cwd)
                     HStack(spacing: 6) {
                         Text("分支").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
-                        Text(branchName).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        Text(branchName).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                         if let head = git?.head, !head.isEmpty {
                             Text(head).font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(Theme.nexAgentMuted)
@@ -286,7 +290,7 @@ private struct AgentGitInfoPane: View {
                         Button { filesExpanded.toggle() } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: filesExpanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                Text("更改").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                                Text("更改").font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                                 Text("\(git.files.count) 个文件").font(.caption).foregroundStyle(Theme.nexAgentMuted)
                                 Spacer()
                                 if let added = git.added { Text("+\(added)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.success) }
@@ -303,7 +307,8 @@ private struct AgentGitInfoPane: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(git.files, id: \.self) { file in
                                         // Git lists paths from the top of the working tree
-                                        Button { openFile?.open(CliFileRef(path: CliFileRefs.resolve(base: git.worktree ?? session.cwd, path: file))) } label: {
+                                        let resolvedPath = CliFileRefs.resolve(base: git.worktree ?? session.cwd, path: file)
+                                        Button { openFile?.open(CliFileRef(path: resolvedPath)) } label: {
                                             Text(file)
                                                 .font(.system(size: 11.5, design: .monospaced))
                                                 .foregroundStyle(Theme.nexAgentInk)
@@ -315,6 +320,16 @@ private struct AgentGitInfoPane: View {
                                         .buttonStyle(.plain)
                                         .disabled(openFile == nil)
                                         .help(file)
+                                        #if os(macOS)
+                                        .contextMenu {
+                                            Button {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(resolvedPath, forType: .string)
+                                            } label: {
+                                                Label("复制链接", systemImage: "link")
+                                            }
+                                        }
+                                        #endif
                                     }
                                 }
                                 .padding(.top, 4)
@@ -369,10 +384,20 @@ private struct AgentGitInfoPane: View {
     private func activityCard(title: String, symbol: String, entries: [CliSessionActivity.Entry]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("\(title) (\(entries.count))", systemImage: symbol)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(Theme.font(12.5, weight: .semibold))
                 .foregroundStyle(Theme.nexAgentInk)
             ForEach(entries) { entry in
                 HStack(alignment: .top, spacing: 6) {
+                    if entry.state == "已完成" {
+                        ZStack {
+                            Circle().fill(Theme.done)
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(Theme.onDone)
+                        }
+                        .frame(width: 14, height: 14)
+                        .padding(.top, 1)
+                    }
                     Text(entry.title)
                         .font(.caption)
                         .foregroundStyle(entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentInk)
@@ -380,7 +405,7 @@ private struct AgentGitInfoPane: View {
                         .lineLimit(2)
                     Spacer(minLength: 4)
                     Text(entry.state)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(Theme.font(10, weight: .medium))
                         .foregroundStyle(entry.state == "失败" ? Theme.danger : entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentAccent)
                         .padding(.horizontal, 6).padding(.vertical, 1.5)
                         .background((entry.state == "失败" ? Theme.danger : entry.state == "已完成" ? Theme.nexAgentMuted : Theme.nexAgentAccent).opacity(0.12), in: Capsule())
@@ -395,7 +420,7 @@ private struct AgentGitInfoPane: View {
     private func infoRow(label: String, value: String, help: String? = nil) -> some View {
         HStack(spacing: 6) {
             Text(label).font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
-            Text(value).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
+            Text(value).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1).truncationMode(.middle)
                 .help(help ?? value)
             Spacer(minLength: 0)
         }
@@ -495,7 +520,7 @@ private struct AgentNotesPane: View {
 
                 TextField("添加批注或笔记…", text: $newBody, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .lineLimit(2...5)
                     .onSubmit { if canSaveNew { Task { await saveNew() } } }
                     .padding(8)
@@ -509,7 +534,7 @@ private struct AgentNotesPane: View {
                     Spacer()
                     Button(saving ? "保存中…" : "保存笔记") { Task { await saveNew() } }
                         .buttonStyle(.borderedProminent)
-                        .tint(Theme.nexAgentSolid)
+                        .tint(Theme.brand)
                         .controlSize(.small)
                         .disabled(!canSaveNew)
                 }
@@ -530,21 +555,21 @@ private struct AgentNotesPane: View {
     private func noteCard(_ note: CliNote, index: Int) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Text("\(index).")
-                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .font(Theme.font(12.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(Color(hex: 0x0B84FF))
                 .frame(minWidth: 18, alignment: .leading)
             VStack(alignment: .leading, spacing: 3) {
                 if !note.quote.isEmpty {
                     Text("所选文本:")
-                        .font(.system(size: 11.5))
+                        .font(Theme.font(11.5))
                         .foregroundStyle(Theme.nexAgentMuted)
                     Text(note.quote)
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .foregroundStyle(Theme.nexAgentInk)
                         .lineLimit(3)
                 }
                 Text("用户评论:")
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .padding(.top, note.quote.isEmpty ? 0 : 6)
                 if editing?.id == note.id {
@@ -559,18 +584,18 @@ private struct AgentNotesPane: View {
                     }
                     TextField("编辑注释", text: $editBody, axis: .vertical)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .padding(7)
                         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8))
                     HStack {
                         Spacer()
                         Button("取消") { editing = nil; conflictRemoteBody = nil }.buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
                         Button("保存") { Task { await saveEdit(note) } }
-                            .buttonStyle(.borderedProminent).tint(Theme.nexAgentSolid).controlSize(.mini)
+                            .buttonStyle(.borderedProminent).tint(Theme.brand).controlSize(.mini)
                             .disabled(editBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 } else {
-                    Text(note.body).font(.system(size: 13)).foregroundStyle(Theme.nexAgentInk)
+                    Text(note.body).font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -681,6 +706,7 @@ private struct AgentNotesPane: View {
 private struct AgentSideChatsPane: View {
     let model: CliAgentsModel
     let session: CliSession
+    @Binding var prefill: String?
 
     @State private var selectedSideKey: CliSessionKey?
     @State private var awaitingNewSideKey: CliSessionKey?
@@ -712,12 +738,12 @@ private struct AgentSideChatsPane: View {
                     .labelsHidden()
                 } else {
                     Text(activeSide.map { model.displayTitle(for: $0) } ?? "侧边私聊")
-                        .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        .font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                 }
                 Spacer()
                 Button { Task { await createSide() } } label: {
                     Label(creating ? "创建中…" : "新建侧聊", systemImage: "plus")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(Theme.font(11.5, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -766,6 +792,10 @@ private struct AgentSideChatsPane: View {
         }
         .onAppear {
             if selectedSideKey == nil { selectedSideKey = sides.first?.key }
+            consumePrefill()
+        }
+        .onChange(of: prefill) { _, _ in
+            consumePrefill()
         }
         .onChange(of: session.key) { _, _ in
             selectedSideKey = sides.first?.key
@@ -779,22 +809,33 @@ private struct AgentSideChatsPane: View {
             }
             if selectedSideKey == nil {
                 selectedSideKey = keys.first
-            } else if let current = selectedSideKey, current != awaitingNewSideKey, !keys.contains(current) {
+            } else if let current = selectedSideKey,
+                      current != awaitingNewSideKey,
+                      current != sendingKey,
+                      !keys.contains(current) {
                 selectedSideKey = keys.first
             }
         }
     }
 
-    private func createSide() async {
+    private func consumePrefill() {
+        guard let text = prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
+        prefill = nil
+        Task { await createSide(prefill: text) }
+    }
+
+    private func createSide(prefill initialText: String? = nil) async {
         creating = true; error = ""
         let reqId = pendingCreateRequestId ?? UUID().uuidString
         pendingCreateRequestId = reqId
         defer { creating = false }
         do {
-            let key = try await model.forkWorkbenchSession(session, title: "侧聊", kind: .side, requestId: reqId)
+            let title = initialText.map { String($0.prefix(24)) } ?? "侧聊"
+            let key = try await model.forkWorkbenchSession(session, title: title, kind: .side, requestId: reqId)
             pendingCreateRequestId = nil
             awaitingNewSideKey = key
             selectedSideKey = key
+            if let initialText { drafts[key] = initialText }
         } catch {
             if let status = CoreError.wrap(error).status, (400..<500).contains(status) {
                 pendingCreateRequestId = nil
@@ -804,7 +845,7 @@ private struct AgentSideChatsPane: View {
     }
 
     private func sendSide(_ side: CliSession) async {
-        let targetKey = side.key
+        var targetKey = side.key
         let raw = drafts[targetKey] ?? ""
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, sendingKey == nil else { return }
@@ -824,11 +865,28 @@ private struct AgentSideChatsPane: View {
             ids = (text, UUID().uuidString, UUID().uuidString)
             pendingSendIds[targetKey] = ids
         }
+        let wasStopped = side.state == .stopped
         do {
+            // Auto-continue a stopped side chat while keeping the side-chat pane open and pinned to the promoted key.
+            if wasStopped {
+                let nextKey = try await model.continueSession(targetKey)
+                if nextKey != targetKey {
+                    let oldKey = targetKey
+                    awaitingNewSideKey = nextKey
+                    selectedSideKey = nextKey
+                    if drafts[nextKey] == nil { drafts[nextKey] = drafts[oldKey] ?? raw }
+                    drafts[oldKey] = nil
+                    pendingSendIds[nextKey] = ids
+                    pendingSendIds[oldKey] = nil
+                    targetKey = nextKey
+                    sendingKey = nextKey
+                }
+            }
             let result = try await model.sendIdempotent(targetKey, text: text, clientMessageId: ids.clientMessageId, requestId: ids.requestId)
             if result.dispatched || result.enqueued {
                 pendingSendIds[targetKey] = nil
                 if drafts[targetKey] == raw { drafts[targetKey] = "" }
+                selectedSideKey = targetKey
             } else {
                 pendingSendIds[targetKey] = nil
                 self.error = "发送结果待确认，可重试发送"
@@ -850,56 +908,178 @@ private struct AgentSideChatBody: View {
     @Binding var error: String
     let sending: Bool
     let onSend: () -> Void
+    @State private var following = true
+    @State private var dismissedRequests: Set<String> = []
+
+    private var isActiveTurn: Bool {
+        side.online && (side.state == .running || side.state == .waiting)
+    }
+
+    private static func activeTurnStartIndex(in items: [CliItem]) -> Int {
+        for index in items.indices.reversed() {
+            let item = items[index]
+            if item.kind == .turn {
+                if item.phase == .started { return index }
+                return items.count
+            }
+        }
+        if let lastUser = items.lastIndex(where: { $0.kind == .user && !$0.queued && !$0.id.hasPrefix("guide:") }) {
+            return lastUser
+        }
+        return 0
+    }
+
+    private static func latestStreamingItem(in activeItems: ArraySlice<CliItem>) -> CliItem? {
+        for item in activeItems.reversed() {
+            switch item.kind {
+            case .user, .turn:
+                continue
+            case .assistant:
+                if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return item }
+            case .tool:
+                return item
+            case .thinking:
+                return item
+            case .notice:
+                if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return item }
+            }
+        }
+        return nil
+    }
+
+    private static func toolActivityLabel(_ item: CliItem) -> String {
+        let lower = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let verb: String
+        if lower.contains("bash") || lower.contains("shell") || lower.contains("exec") || lower.contains("terminal") || lower.contains("command") {
+            verb = "运行命令"
+        } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") || lower.contains("replace") || lower.contains("create") {
+            verb = "修改文件"
+        } else if lower.contains("read") || lower.contains("view") || lower.contains("cat") || lower == "ls" || lower.contains("list") {
+            verb = "读取文件"
+        } else if lower.contains("grep") || lower.contains("glob") || lower.contains("search") || lower.contains("find") || lower.contains("web") || lower.contains("fetch") {
+            verb = "搜索内容"
+        } else {
+            verb = item.name.isEmpty ? "执行工具" : item.name
+        }
+        let summary = CliTranscript.toolSummary(item.input)
+        return summary.isEmpty ? verb : "\(verb) · \(summary)"
+    }
+
+    private static func thinkingPreview(_ text: String) -> String {
+        for line in text.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return ""
+    }
 
     var body: some View {
         let issue = CliCompact.instructions(in: draft, engine: side.engine).flatMap { model.compactBlocker(side, instructions: $0) }
         let canSend = !sending && issue == nil && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let transcript = model.transcript(side.key)
-        let turns = CliTranscript.conversation(transcript.items, active: side.state == .running || side.state == .waiting)
-        let items = turns.flatMap(\.items).filter {
-            $0.kind == .user || $0.kind == .assistant || ($0.kind == .notice && CliCompact.isNotice($0.text))
+        let all = transcript.items
+        let turns = CliTranscript.conversation(all, active: isActiveTurn)
+        let activeTurn = isActiveTurn && turns.last?.showsProgress == true ? turns.last : nil
+        let completedTurns = activeTurn != nil ? Array(turns.dropLast()) : turns
+        let completedItems = completedTurns.flatMap(\.items).filter {
+            $0.kind == .user || $0.kind == .assistant || ($0.kind == .notice && !$0.text.isEmpty)
         }
-        let pages = Dictionary(uniqueKeysWithValues: turns.compactMap { turn -> (String, [String])? in
+        let activeUsers = activeTurn?.items.filter { $0.kind == .user } ?? []
+        let liveItem: CliItem? = {
+            guard isActiveTurn else { return nil }
+            if let activeTurn {
+                if let reply = activeTurn.items.last(where: { $0.kind == .assistant && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                    return reply
+                }
+                if let details = activeTurn.localDetails, let item = Self.latestStreamingItem(in: details[...]) {
+                    return item
+                }
+                if let preview = activeTurn.preview {
+                    return CliItem(id: "preview:" + activeTurn.id, ts: activeTurn.info.startedAt, kind: .assistant, text: preview, turnId: activeTurn.id)
+                }
+                return nil
+            }
+            let activeStart = Self.activeTurnStartIndex(in: all)
+            return activeStart < all.count ? Self.latestStreamingItem(in: all[activeStart...]) : nil
+        }()
+        let liveActivityLabel: String? = {
+            guard let activity = activeTurn?.info.activity, !activity.isEmpty else { return nil }
+            return activity
+        }()
+        let pages = Dictionary(uniqueKeysWithValues: completedTurns.compactMap { turn -> (String, [String])? in
             guard transcript.loaded, let reply = turn.items.last(where: { $0.kind == .assistant }) else { return nil }
             return (reply.id, AgentFileTools.pages(for: turn))
         })
-        let cards = model.shownCards(side.key)
+        let cards = model.shownCards(side.key).filter { !dismissedRequests.contains($0.view.id) }
+        let dismissLapsed: () -> Void = {
+            for record in cards where model.cardState(record) == .expired {
+                dismissedRequests.insert(record.view.id)
+            }
+        }
+        let isEmpty = completedItems.isEmpty && activeUsers.isEmpty && liveItem == nil && !isActiveTurn
+        let scrollToken = "\(all.count)|\(all.last?.id ?? "")|\(all.last?.text.count ?? 0)|\(activeTurn?.info.revision ?? "")|\(isActiveTurn)"
+
         VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if items.isEmpty {
-                        Text("侧聊已就绪，在这里提问不会干扰主会话。")
-                            .font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 12)
-                    } else {
-                        ForEach(items) { item in
-                            if item.kind == .notice {
-                                Text(item.text).font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity)
-                            } else if item.kind == .user {
-                                HStack {
-                                    Spacer(minLength: 28)
-                                    Text(ChatLinks.sentFileText(item.text, enabled: !item.queued))
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(Theme.nexAgentInk)
-                                        .textSelection(.enabled)
-                                        .padding(.horizontal, 12).padding(.vertical, 8)
-                                        .background(Theme.nexAgentUserBubble, in: Bubble.user)
-                                        .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder))
-                                }
+            ScrollViewReader { proxy in
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            if isEmpty {
+                                Text("侧聊已就绪，在这里提问不会干扰主会话。")
+                                    .font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.top, 12)
                             } else {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    AgentByline(engine: side.engine, ts: item.ts)
-                                    MarkdownText(source: item.text, fontSize: 13)
-                                    if let paths = pages[item.id], !paths.isEmpty { AgentPageCards(paths: paths) }
+                                ForEach(completedItems) { item in
+                                    if item.kind == .notice {
+                                        Text(item.text)
+                                            .font(.caption)
+                                            .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentMuted)
+                                            .frame(maxWidth: .infinity, alignment: .center)
+                                    } else if item.kind == .user {
+                                        sideUserBubble(item)
+                                    } else {
+                                        sideAssistantCard(item: item, pages: pages[item.id], pending: false)
+                                    }
                                 }
-                                .padding(10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+
+                                ForEach(activeUsers) { item in
+                                    sideUserBubble(item)
+                                }
+
+                                if isActiveTurn {
+                                    liveStreamingView(liveItem, activityLabel: liveActivityLabel)
+                                }
                             }
+                            Color.clear.frame(height: 1).id("side-bottom")
+                                .onAppear { following = true }
+                                .onDisappear { following = false }
                         }
+                        .padding(12)
+                    }
+                    .defaultScrollAnchor(.bottom)
+                    .onAppear { following = true; proxy.scrollTo("side-bottom", anchor: .bottom) }
+                    .onChange(of: scrollToken) { _, _ in
+                        if following { proxy.scrollTo("side-bottom", anchor: .bottom) }
+                    }
+
+                    if !following && !isEmpty {
+                        Button {
+                            following = true
+                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("side-bottom", anchor: .bottom) }
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.nexAgentInk)
+                                .frame(width: 30, height: 30)
+                                .background(Theme.nexAgentSurface, in: Circle())
+                                .overlay(Circle().strokeBorder(Theme.nexAgentBorderStrong))
+                                .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 10)
+                        .accessibilityLabel("滚动到底部")
                     }
                 }
-                .padding(12)
             }
 
             if !cards.isEmpty {
@@ -914,7 +1094,28 @@ private struct AgentSideChatBody: View {
                             AgentRequestCard(
                                 model: model,
                                 record: record,
-                                queueCount: model.cardState(record) == .pending ? pendingCards.count : 1
+                                queueCount: model.cardState(record) == .pending ? pendingCards.count : 1,
+                                onRetry: {
+                                    dismissLapsed()
+                                    let retryText = "刚才的请求过期了，我没来得及处理。请重新发起。"
+                                    // A stopped side chat has to continue first; the pane's own send does that and follows
+                                    // the continued session's key. It sends the draft, so only while the draft is empty.
+                                    if side.state == .stopped, draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        draft = retryText
+                                        onSend()
+                                        return
+                                    }
+                                    Task {
+                                        do {
+                                            _ = try await model.send(side.key, text: retryText)
+                                        } catch {
+                                            self.error = CliErrorText.text(for: error, fallback: "发送失败")
+                                        }
+                                    }
+                                },
+                                onDismiss: {
+                                    dismissedRequests.insert(record.view.id)
+                                }
                             )
                         }
                     }
@@ -929,21 +1130,22 @@ private struct AgentSideChatBody: View {
             }
             if let issue, !sending, !model.hasCompact(side.key) { Text(issue).font(.caption).foregroundStyle(Theme.danger) }
             HStack(spacing: 6) {
-                TextField("在侧聊中提问…", text: $draft, axis: .vertical)
+                TextField(side.state == .stopped ? "输入消息以继续侧聊…" : "在侧聊中提问…", text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .lineLimit(1...4)
                     .padding(8)
                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9))
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.nexAgentBorder))
-                    .onSubmit { if canSend { onSend() } }
-                Button(action: onSend) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
+                    .onSubmit { if canSend { dismissLapsed(); onSend() } }
+                ComposerSendButton(
+                    mode: canSend ? .ready : .disabled,
+                    accessibilityLabelText: "发送",
+                    size: 28
+                ) {
+                    dismissLapsed()
+                    onSend()
                 }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
             }
             .padding(10)
             .background(Theme.nexAgentSurface)
@@ -951,5 +1153,92 @@ private struct AgentSideChatBody: View {
         .agentFileLinks(model: model, key: side.key)
         .onAppear { model.openSession(side.key) }
         .onDisappear { model.closeSession(side.key) }
+    }
+
+    private func sideUserBubble(_ item: CliItem) -> some View {
+        HStack {
+            Spacer(minLength: 28)
+            Text(ChatLinks.sentFileText(item.text, enabled: !item.queued))
+                .font(Theme.font(13))
+                .foregroundStyle(Theme.nexAgentInk)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Theme.nexAgentUserBubble, in: Bubble.user)
+                .overlay(Bubble.user.strokeBorder(Theme.nexAgentUserBubbleBorder))
+        }
+    }
+
+    private func sideAssistantCard(item: CliItem, pages: [String]?, pending: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                AgentByline(engine: side.engine, ts: item.ts)
+                if pending {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            MarkdownText(source: item.text, fontSize: 13, pending: pending)
+            if let pages, !pages.isEmpty { AgentPageCards(paths: pages) }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+    }
+
+    @ViewBuilder
+    private func liveStreamingView(_ item: CliItem?, activityLabel: String? = nil) -> some View {
+        if let item {
+            switch item.kind {
+            case .assistant:
+                sideAssistantCard(item: item, pages: nil, pending: true)
+            case .tool:
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.mini)
+                    Text(Self.toolActivityLabel(item))
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.nexAgentAccent)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+            case .thinking:
+                let preview = Self.thinkingPreview(item.text)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text("正在思考…")
+                            .font(Theme.font(12, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentAccent)
+                    }
+                    if !preview.isEmpty {
+                        Text(preview)
+                            .font(.caption)
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+            case .notice:
+                Text(item.text)
+                    .font(.caption)
+                    .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentMuted)
+            case .user, .turn:
+                EmptyView()
+            }
+        } else {
+            HStack(spacing: 7) {
+                ProgressView().controlSize(.mini)
+                Text(activityLabel ?? (side.state == .waiting ? "等待处理…" : "执行中…"))
+                    .font(Theme.font(12))
+                    .foregroundStyle(Theme.nexAgentMuted)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+        }
     }
 }

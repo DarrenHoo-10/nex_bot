@@ -5,7 +5,7 @@
 /.open-next
 /out
 /build
-/public/app-icon.svg
+/public/nexbot-mark.svg
 /public/screenshots
 *.tsbuildinfo
 .DS_Store

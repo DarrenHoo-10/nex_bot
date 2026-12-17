@@ -1,0 +1,186 @@
+/* Structured summary, blocker highlight, and expandable detail styles for TeamMessageCard. */
+
+.na-team-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.na-team-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 23px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--na-inset);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.na-team-meta-label {
+  flex: none;
+  color: var(--na-muted);
+  font-size: 11px;
+  font-weight: 550;
+}
+
+.na-team-meta-value {
+  min-width: 0;
+  color: var(--na-ink);
+  font-weight: 580;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.na-team-meta-role {
+  flex: none;
+  color: var(--na-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.na-team-kv-list {
+  display: grid;
+  gap: 7px;
+}
+
+.na-team-kv {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px 9px;
+}
+
+.na-team-kv-label {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--tc-badge-bg);
+  color: var(--tc-badge-fg);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+
+.na-team-kv-value {
+  min-width: 0;
+  font-size: 13.5px;
+  line-height: 1.62;
+  color: var(--na-ink);
+  overflow-wrap: anywhere;
+}
+
+.na-team-kv-value.is-goal {
+  font-weight: 580;
+}
+
+.na-team-blocker-box {
+  display: grid;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, #c2362e 22%, transparent);
+  border-left: 3px solid #c2362e;
+  background: #fdf3f2;
+}
+
+.cli-app[data-dark="1"] .na-team-blocker-box {
+  border-color: rgba(248, 113, 113, 0.28);
+  border-left-color: #f58c86;
+  background: rgba(239, 68, 68, 0.13);
+}
+
+.na-team-blocker-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px 8px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.na-team-blocker-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: #a1251f;
+  white-space: nowrap;
+}
+
+.na-team-blocker-label[data-kind="help"] {
+  color: #9a5508;
+}
+
+.cli-app[data-dark="1"] .na-team-blocker-label {
+  color: #fbb3af;
+}
+
+.cli-app[data-dark="1"] .na-team-blocker-label[data-kind="help"] {
+  color: #f8ce8c;
+}
+
+.na-team-blocker-text {
+  min-width: 0;
+  color: var(--na-ink);
+  overflow-wrap: anywhere;
+}
+
+.na-team-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+.na-team-card-toggle,
+.na-stage .cli-app .na-team-card-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tc-badge-fg);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.na-team-card-toggle:hover,
+.na-stage .cli-app .na-team-card-toggle:hover {
+  background: var(--tc-badge-bg);
+}
+
+.na-team-card-details {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--tc-divider);
+}
+
+.na-team-card-details-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--na-muted);
+}
+
+@media (max-width: 480px) {
+  .na-team-kv,
+  .na-team-blocker-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
+  }
+}

@@ -1,6 +1,8 @@
 import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { CoreStore, hash, id, now, optionalText, text, canonical, type Row } from "./store.ts";
+import { taskReferences } from "./task-references.ts";
+import { askFromCall, type TaskAsk } from "./task-asks.ts";
 import { conversationAudience, type Audience } from "./memory-scope.ts";
 import { entryPage, entryText } from './context-tools.ts';
 import type { TaskRuntime } from "./runtime.ts";
@@ -49,6 +51,12 @@ const computerOpLabels: Record<string, string> = {
   clipboard_write: "写入剪贴板",
   run_steps: "批量操作",
 };
+/** A screen a device.computer / device.phone call returned that the preview may show. */
+export function isScreenImage(value: unknown): value is { mimeType: string; data: string } {
+  if (!value || typeof value !== "object") return false;
+  const { mimeType, data } = value as { mimeType?: unknown; data?: unknown };
+  return typeof mimeType === "string" && mimeType.startsWith("image/") && typeof data === "string" && data.length > 0 && data.length <= 2_800_000;
+}
 export function summarizeComputerCall(args: Record<string, unknown>): string {
   const op = String(args.operation || "");
   const label = computerOpLabels[op] ?? op;
@@ -74,6 +82,8 @@ export class AgentModule {
   onPublished?: (botId: string, event: PublishedMessage) => void;
   /** Background jobs; set by the app once the job module exists. */
   jobs?: JobModule;
+  /** Runs inside the archive transaction: the Agent's main role, projects, session links and open dispatches end (bot-links.ts). */
+  onArchive?: (botId: string) => void;
   constructor(readonly store: CoreStore, readonly runtime: TaskRuntime) {
     store.transaction(() => {
       for (const bot of store.all("SELECT id FROM bots WHERE status!='deleted'")) this.ensure(String(bot.id));
@@ -201,7 +211,8 @@ export class AgentModule {
     });
     // Explicitly selecting full mode authorizes pending effects too, with the
     // existing per-call digest/grant checks. Never revive rejected/unknown work.
-    if (mode === "full") for (const approval of this.store.all("SELECT a.*,t.task_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE t.bot_id=? AND t.status='awaiting_approval' AND a.status='pending'", botId)) {
+    // A plan is the user's own go-ahead, not an effect the mode can approve for them.
+    if (mode === "full") for (const approval of this.store.all("SELECT a.*,t.task_id FROM approvals a JOIN tool_calls t ON t.id=a.tool_call_id WHERE t.bot_id=? AND t.status='awaiting_approval' AND a.status='pending' AND t.tool_name<>'plan.propose'", botId)) {
       try { this.runtime.decide(String(approval.id), String(approval.argument_hash), true); } catch { this.runtime.cancel(String(approval.task_id), "操作权限已变化，旧操作已停止，请重新发送要求"); }
     }
     this.runtime.changed();
@@ -216,6 +227,7 @@ export class AgentModule {
       for (const job of this.jobs?.openFor(botId) ?? []) this.store.run("UPDATE agent_jobs SET stopped_at=? WHERE id=? AND stopped_at IS NULL", now(), job.id);
       this.store.run("UPDATE agent_routines SET enabled=0,version=version+1 WHERE bot_id=?", botId);
       this.store.run("UPDATE routine_occurrences SET status='cancelled',reason='助手已归档',finished_at=? WHERE status='pending' AND routine_id IN (SELECT id FROM agent_routines WHERE bot_id=?)", now(), botId);
+      this.onArchive?.(botId);
       this.store.audit("agent.archive", "bot", botId, { version: version + 1 });
     });
     this.runtime.changed();
@@ -239,8 +251,9 @@ export class AgentModule {
       return messageId;
     });
   }
-  /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card). */
-  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session): { taskId: string; conversationId: string } | null {
+  /** Appends a deduplicated system activity input to wake an assistant's conversation (e.g. after a secret fill card).
+   * `display` is what the chat shows when the model needs more than the user should read. */
+  systemInput(botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId = this.store.session, display?: string): { taskId: string; conversationId: string } | null {
     content = text(content);
     sourceKey = text(sourceKey, 200);
     if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, this.store.workspace, this.store.owner)) {
@@ -265,7 +278,7 @@ export class AgentModule {
       if (!this.store.get("SELECT conversation_id FROM agent_topics WHERE conversation_id=?", targetConv)) {
         this.store.run("UPDATE agent_inboxes SET active_task_id=? WHERE bot_id=?", acceptedTaskId, botId);
       }
-      this.publish(botId, "system", "activity", content, sourceKey, acceptedTaskId, null, now(), targetConv);
+      this.publish(botId, "system", "activity", display ? text(display) : content, sourceKey, acceptedTaskId, null, now(), targetConv);
       return acceptedTaskId;
     });
     this.runtime.input(targetConv, content, sourceKey, sessionId, "system");
@@ -275,6 +288,17 @@ export class AgentModule {
   active(botId: string) {
     // Only direct owner work can be steered by the primary conversation.
     return this.store.get("SELECT t.* FROM tasks t JOIN agent_task_links l ON l.task_id=t.id WHERE l.bot_id=? AND l.origin='owner' AND NOT EXISTS(SELECT 1 FROM agent_topics p WHERE p.conversation_id=t.conversation_id) AND t.ended_at IS NULL ORDER BY t.created_at LIMIT 1", botId);
+  }
+  /** Returns this Agent's open main conversation, creating and binding it when absent (e.g. a fresh replacement). */
+  mainConversation(botId: string): string {
+    return this.store.transaction(() => {
+      this.ensure(botId);
+      const bound = this.store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", botId);
+      if (bound) return String(bound.conversation_id);
+      const conversationId = this.store.createConversation(botId, "连续对话");
+      this.store.run("INSERT INTO assistant_conversations VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET conversation_id=excluded.conversation_id", botId, conversationId);
+      return conversationId;
+    });
   }
   send(botId: string, content: string, clientId: string, sessionId?: string): {taskId:string;conversationId:string;messageId:string};
   send(botId: string, content: string, clientId: string, sessionId: string | undefined, options: TopicInputOptions): {taskId:string|null;conversationId:string;messageId:string;queued?:boolean};
@@ -293,9 +317,7 @@ export class AgentModule {
       const receipt = this.store.get("SELECT * FROM agent_input_receipts WHERE bot_id=? AND client_message_id=?", botId, clientId);
       if (receipt) { if (receipt.request_hash !== digest) throw new Error("同一消息 ID 的内容不同"); return { taskId: String(receipt.task_id), conversationId: String(receipt.conversation_id), replay: true }; }
       const active = this.active(botId);
-      const bound = this.store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", botId);
-      const conversationId = active ? String(active.conversation_id) : bound ? String(bound.conversation_id) : this.store.createConversation(botId, "连续对话");
-      if (!active) this.store.run("INSERT INTO assistant_conversations VALUES(?,?) ON CONFLICT(bot_id) DO UPDATE SET conversation_id=excluded.conversation_id", botId, conversationId);
+      const conversationId = active ? String(active.conversation_id) : this.mainConversation(botId);
       const taskId = this.store.accept(conversationId, content, clientId, sessionId);
       this.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", taskId, botId, "owner", `owner-task:${taskId}`);
       this.store.insert("agent_input_receipts", { bot_id: botId, client_message_id: clientId, request_hash: digest, task_id: taskId, conversation_id: conversationId });
@@ -730,7 +752,11 @@ export class AgentModule {
                       ELSE t.title END todo_title
           FROM tool_calls c LEFT JOIN todo_tool_receipts r ON r.call_id=c.id AND c.status='succeeded'
           LEFT JOIN todos t ON t.id=r.todo_id AND t.workspace_id=? AND t.owner_user_id=?
-          WHERE c.task_id=? AND c.retention_stage<2 ORDER BY c.created_at,c.rowid`, this.store.workspace, this.store.owner, String(projected.task_id));
+          WHERE c.task_id=? AND c.retention_stage<2 AND c.tool_name NOT LIKE 'plan.%' AND c.tool_name NOT LIKE 'ask.%' ORDER BY c.created_at,c.rowid`, this.store.workspace, this.store.owner, String(projected.task_id));
+        // ask.choice / ask.connect show as cards under the reply, not as steps (§11.11–11.12).
+        const asks = this.store.all("SELECT id,tool_name,arguments_json FROM tool_calls WHERE task_id=? AND retention_stage<2 AND tool_name IN ('ask.choice','ask.connect') AND status='succeeded' ORDER BY created_at,rowid", String(projected.task_id))
+          .map((call) => askFromCall({ id: call.id, tool_name: call.tool_name, arguments_json: call.arguments_json })).filter((ask): ask is TaskAsk => !!ask);
+        if (asks.length) projected = { ...projected, asks };
         if (calls.length) {
           const cards = new Map<string, { id: string; action: "save" | "delete" }>();
           for (const c of calls) {
@@ -741,10 +767,15 @@ export class AgentModule {
             }
           }
           const todos = [...cards.values()];
+          // What the lookups of this task returned, as cards under the reply (§9.6). The message that started
+          // the task (written in the same transaction) and any sent while it ran are the question, not material.
+          const startedAt = Number(this.store.get("SELECT created_at FROM tasks WHERE id=?", String(projected.task_id))?.created_at ?? 0);
+          const references = taskReferences(calls, startedAt ? startedAt - 5_000 : Infinity);
           projected = {
             ...projected,
             ...(todos.length ? { todo: todos.at(-1) } : {}),
             ...(todos.length > 1 ? { todos } : {}),
+            ...(references ? { references } : {}),
             tool_steps: calls.map((c) => {
               let summary = String(c.todo_title ?? c.target_id ?? "");
               try {
@@ -779,19 +810,25 @@ export class AgentModule {
                   summary = summary ? `${summary} · ${secretNote}` : secretNote;
                 }
               } catch { /* ignore */ }
-              let preview = "";
-              // Phone screens are available on explicit detail requests, not in the message feed.
-              if (c.result_json && c.tool_name !== "device.phone") {
-                try {
-                  const parsed = JSON.parse(String(c.result_json));
-                  const { images: _images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
-                  if (typeof rest.masked === "number" && rest.masked > 0) {
-                    summary = summary ? `${summary} · 已遮挡 ${rest.masked} 处` : `已遮挡 ${rest.masked} 处`;
+              let preview = "", screen = false;
+              if (c.result_json) {
+                let parsed: unknown, valid = true;
+                try { parsed = JSON.parse(String(c.result_json)); } catch { valid = false; }
+                const { images, ...rest } = (valid && parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
+                // Only a flag: the screen itself is fetched through /api/preview when the card shows it (§11.8).
+                screen = valid && (c.tool_name === "device.computer" || c.tool_name === "device.phone") && Array.isArray(images) && images.some(isScreenImage);
+                // Phone screens are available on explicit detail requests, not in the message feed.
+                if (c.tool_name !== "device.phone") {
+                  if (!valid) preview = String(c.result_json).slice(0, 1600);
+                  else {
+                    if (typeof rest.masked === "number" && rest.masked > 0) {
+                      summary = summary ? `${summary} · 已遮挡 ${rest.masked} 处` : `已遮挡 ${rest.masked} 处`;
+                    }
+                    preview = JSON.stringify(rest, null, 2).slice(0, 1600);
                   }
-                  preview = JSON.stringify(rest, null, 2).slice(0, 1600);
-                } catch { preview = String(c.result_json).slice(0, 1600); }
+                }
               }
-              return { id: String(c.id), tool_name: String(c.tool_name), status: String(c.status), summary, preview, created_at: Number(c.created_at) };
+              return { id: String(c.id), tool_name: String(c.tool_name), status: String(c.status), summary, preview, created_at: Number(c.created_at), ...(screen ? { screen: true } : {}) };
             }),
           };
         }
@@ -804,6 +841,6 @@ export class AgentModule {
     const mainUnread = "(SELECT COUNT(*) FROM " + visibleInbox + " m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))";
     const topicUnread = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND m.role!='user' AND m.source_key NOT LIKE 'stock-history:%')";
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
-    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at");
+    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at,EXISTS(SELECT 1 FROM agent_roles r WHERE r.bot_id=b.id AND r.role='main' AND r.workspace_id=b.workspace_id AND r.owner_user_id=b.owner_user_id) is_main FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY is_main DESC,b.created_at");
   }
 }

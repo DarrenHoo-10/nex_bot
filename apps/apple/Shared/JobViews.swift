@@ -61,14 +61,14 @@ struct JobMarkerView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("已交给后台").font(.system(size: 12)).foregroundStyle(Theme.muted)
+            Text("已交给后台").font(Theme.font(12)).foregroundStyle(Theme.muted)
             Button(action: open) {
-                Text(job?.title ?? message.jobTitle).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                Text(job?.title ?? message.jobTitle).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
                     .padding(.horizontal, 9).padding(.vertical, 3)
                     .background(Theme.card, in: Capsule()).overlay(Capsule().strokeBorder(Theme.border))
             }
             .buttonStyle(.plain).accessibilityLabel("查看后台任务：\(job?.title ?? message.jobTitle)")
-            if let at = message.createdAt { Text(TimeFormat.formatTime(at)).font(.system(size: 10.5)).foregroundStyle(Theme.muted) }
+            if let at = message.createdAt { Text(TimeFormat.formatTime(at)).font(Theme.font(10.5)).foregroundStyle(Theme.muted) }
         }
         .frame(maxWidth: .infinity).padding(.vertical, 6)
     }
@@ -105,7 +105,7 @@ struct JobReportCard<Media: View>: View {
             HStack(spacing: 10) {
                 Button(action: open) {
                     Text(job?.title ?? message.jobTitle)
-                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.foreground)
+                        .font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.foreground)
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(threadColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
@@ -114,7 +114,7 @@ struct JobReportCard<Media: View>: View {
                     Spacer(minLength: 0)
                     HStack(spacing: 5) {
                         Circle().frame(width: 5, height: 5).accessibilityHidden(true)
-                        Text(job.stageText).font(.system(size: 11.5, weight: .semibold))
+                        Text(job.stageText).font(Theme.font(11.5, weight: .semibold))
                     }
                     .foregroundStyle(jobStageInk(job.stage)).fixedSize()
                 }
@@ -124,7 +124,7 @@ struct JobReportCard<Media: View>: View {
                 let failure = splitJobFailure(bodyText)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(failure.lead)
-                        .font(.system(size: 14))
+                        .font(Theme.font(14))
                         .foregroundStyle(Theme.foreground)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
@@ -385,7 +385,7 @@ struct JobDetailView: View {
                         if let brief {
                             DisclosureGroup("任务书") {
                                 Text(brief.content)
-                                    .font(.system(size: 13))
+                                    .font(Theme.font(13))
                                     .foregroundStyle(Theme.muted)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -445,11 +445,11 @@ struct JobDetailView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             if let bot {
-                AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(job?.title ?? "后台任务")
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(Theme.font(14.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                     .lineLimit(1)
                 if let bot {
@@ -458,7 +458,7 @@ struct JobDetailView: View {
             }
             if let job {
                 Text(job.stageText)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(Theme.font(11, weight: .semibold))
                     .foregroundStyle(jobStageInk(job.stage))
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(jobStageInk(job.stage).opacity(0.12), in: Capsule())
@@ -467,7 +467,7 @@ struct JobDetailView: View {
             Spacer(minLength: 8)
             if job?.isOpen == true {
                 Button(stopping ? "停止中…" : "停止") { Task { await stop() } }
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.danger)
                     .padding(.horizontal, 10).frame(height: 30)
                     .background(Theme.danger.opacity(0.10), in: Capsule())
@@ -475,7 +475,7 @@ struct JobDetailView: View {
                     .disabled(stopping)
             }
             Button("关闭") { dismiss() }
-                .font(.system(size: 12.5, weight: .medium))
+                .font(Theme.font(12.5, weight: .medium))
                 .foregroundStyle(Theme.foreground)
                 .padding(.horizontal, 12).frame(height: 30)
                 .background(Theme.secondary, in: Capsule())
@@ -497,7 +497,7 @@ struct JobDetailView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text("\(steps.count) 项操作")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Theme.font(12, weight: .medium))
                             .foregroundStyle(Theme.muted)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
@@ -526,13 +526,13 @@ struct JobDetailView: View {
         case .user(let pending):
             VStack(alignment: .trailing, spacing: 4) {
                 MarkdownText(source: entry.content, hug: true)
-                    .environment(\.chatInk, .white)
+                    .environment(\.chatInk, Theme.onUserBubble)
                     .environment(\.chatOnAccent, true)
                     .padding(.horizontal, 15).padding(.vertical, 9)
-                    .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
+                    .background(Theme.userBubble, in: Bubble.user)
                     .opacity(pending ? 0.78 : 1)
                 if pending {
-                    Text("发送中…").font(.system(size: 10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
+                    Text("发送中…").font(Theme.font(10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
                 }
             }
             .padding(.leading, 56)
@@ -541,7 +541,7 @@ struct JobDetailView: View {
         case .assistant(let progress, let question):
             HStack(alignment: .bottom, spacing: 8) {
                 if let bot {
-                    AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), size: 26)
+                    AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), size: 26)
                         .padding(.bottom, 18)
                 } else {
                     Color.clear.frame(width: 26, height: 1)
@@ -556,16 +556,16 @@ struct JobDetailView: View {
                         }
                         if let question, !question.isEmpty {
                             Text(question)
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(Theme.font(14, weight: .semibold))
                                 .foregroundStyle(Theme.foreground)
                                 .textSelection(.enabled)
                         }
                     }
                     .padding(.horizontal, 15).padding(.vertical, 10)
-                    .cardSurface(Bubble.assistant(tail: true))
+                    .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
                     if entry.at > 0 {
                         Text(TimeFormat.formatShortTime(Date(timeIntervalSince1970: entry.at)))
-                            .font(.system(size: 10.5).monospacedDigit())
+                            .font(Theme.font(10.5).monospacedDigit())
                             .foregroundStyle(Theme.muted)
                             .padding(.horizontal, 4)
                     }
@@ -580,7 +580,7 @@ struct JobDetailView: View {
         let streaming = detail?.streaming ?? ""
         return HStack(alignment: .bottom, spacing: 8) {
             if let bot {
-                AgentAvatar(appearance: AgentAppearance.of(bot, firstID: workspace.bots.first?.id), state: .working, size: 26)
+                AgentAvatar(appearance: AgentAppearance.of(bot, in: workspace.bots), state: .working, size: 26)
                     .padding(.bottom, 16)
             } else {
                 Color.clear.frame(width: 26, height: 1)
@@ -594,14 +594,14 @@ struct JobDetailView: View {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text(job?.progress ?? "子代理正在工作…")
-                            .font(.system(size: 12.5))
+                            .font(Theme.font(12.5))
                             .foregroundStyle(Theme.muted)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .cardSurface(Bubble.assistant(tail: true))
                 }
                 if !streaming.isEmpty {
-                    Text("正在回复…").font(.system(size: 11)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
+                    Text("正在回复…").font(Theme.font(11)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
                 }
             }
         }
@@ -621,7 +621,7 @@ struct JobDetailView: View {
                 .focused($composerFocused)
                 .lineLimit(1...5)
                 .textFieldStyle(.plain)
-                .font(.system(size: 14))
+                .font(Theme.font(14))
                 .disabled(job == nil || stopped)
                 .dictationHoldField(
                     controller: dictation,
@@ -664,8 +664,8 @@ struct JobDetailView: View {
             }
         }
         .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 6)
-        .glass(RoundedRectangle(cornerRadius: 24, style: .continuous), strong: true)
-        .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 24)
+        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
+        .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
         .onChange(of: jobID) { dictation.cancel() }
         .frame(maxWidth: Theme.readingWidth)
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -747,7 +747,7 @@ struct JobListEntry: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(job.stageText)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(Theme.font(11, weight: .medium))
                     .foregroundStyle(jobStageInk(job.stage))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)

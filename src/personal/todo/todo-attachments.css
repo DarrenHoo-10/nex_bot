@@ -1,0 +1,196 @@
+.todo-attachments {
+  margin-top: 22px;
+}
+
+.todo-attachment-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  gap: 8px;
+}
+
+.todo-app .todo-attachment-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 0;
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--wash);
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.todo-app .todo-attachment-thumb:hover {
+  border-color: color-mix(in srgb, var(--identity-accent) 48%, var(--hair));
+  transform: translateY(-1px);
+}
+
+.todo-attachment-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.todo-attachment-failed {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  padding: 6px;
+  color: var(--muted-foreground);
+  font-size: 10px;
+  text-align: center;
+  overflow: hidden;
+}
+
+.todo-attachment-failed span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo-attachment-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.todo-attachment-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--hair);
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 11.5px;
+  text-decoration: none;
+  overflow: hidden;
+}
+
+.todo-attachment-file span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(10, 14, 22, 0.84);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.todo-lightbox-frame {
+  position: relative;
+  max-width: min(92vw, 1120px);
+  max-height: 90dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.todo-lightbox-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  max-height: calc(90dvh - 56px);
+}
+
+.todo-lightbox-img {
+  display: block;
+  max-width: min(86vw, 1080px);
+  max-height: calc(90dvh - 64px);
+  border-radius: 12px;
+  object-fit: contain;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.todo-lightbox-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: rgba(20, 24, 34, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f4f6fa;
+  font-size: 12px;
+}
+
+.todo-lightbox-count {
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(244, 246, 250, 0.78);
+}
+
+.todo-lightbox-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f4f6fa;
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.todo-lightbox-action:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.todo-lightbox-close {
+  width: 30px;
+  padding: 0;
+}
+
+.todo-lightbox-nav {
+  position: fixed;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 50%;
+  background: rgba(20, 24, 34, 0.78);
+  color: #f4f6fa;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.todo-lightbox-nav:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.todo-lightbox-nav.is-prev {
+  left: 16px;
+}
+
+.todo-lightbox-nav.is-next {
+  right: 16px;
+}

@@ -4,14 +4,19 @@ import NexClientKit
 @main
 struct NexBotApp: App {
     @State private var model = AppModel()
-    @AppStorage(AppearanceMode.key) private var appearance = AppearanceMode.system.rawValue
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        Self.migrateLegacyAppearanceIfNeeded()
+        AppFonts.register()
+    }
 
     var body: some Scene {
         WindowGroup {
             RootView(model: model)
                 .tint(Theme.brand)
-                .preferredColorScheme(AppearanceMode(rawValue: appearance)?.scheme)
+                .preferredColorScheme(AppAppearance(rawValue: appearance)?.colorScheme)
                 .task { await model.start() }
                 .onChange(of: scenePhase) { _, phase in
                     // Brief `.inactive` transitions (Control Center, Face ID, system sheets) keep SSE alive.
@@ -19,6 +24,14 @@ struct NexBotApp: App {
                     else if phase == .background { model.setForeground(false) }
                 }
         }
+    }
+
+    private static func migrateLegacyAppearanceIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: AppAppearance.storageKey) == nil,
+              let legacy = defaults.string(forKey: "nexbot.dark"),
+              AppAppearance(rawValue: legacy) != nil else { return }
+        defaults.set(legacy, forKey: AppAppearance.storageKey)
     }
 }
 
@@ -28,7 +41,7 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            Theme.background.ignoresSafeArea()
+            Theme.canvas.ignoresSafeArea()
             content
         }
     }

@@ -39,14 +39,23 @@ export function compactScreenFailure(screen: string): boolean {
   return screen.split(/\r?\n/).slice(-12).some(line => COMPACT_ERROR.test(line.replace(/^[\s⎿●■✖✗]+/u, "")));
 }
 
+const CLAUDE_DIVIDER_LINE = /^[─━═-]{3,}$/;
+const CLAUDE_STATUS_LINE = /^(?:>>|⏵⏵|⏸|\?\s*for shortcuts\b|(?:bypass permissions|accept edits|plan mode|shift\+tab to cycle|context left|auto-compact)\b)/i;
+const CLAUDE_PLACEHOLDER_TEXT = /^(?:Try\s+["“].+["”]|Ask\s+Claude\b.*|Type\s+a\s+message\b.*)$/i;
+
 /** A nonempty line, including a wrapped continuation below the chevron,
  * might be the person's draft. Do not clear it or try a probe keystroke. */
 export function emptyClaudePrompt(screen: string): boolean {
-  const lines = screen.trimEnd().split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(-6);
-  const box = lines.findLastIndex(line => /^[❯>]/.test(line));
-  return box >= 0 && /^[❯>]$/.test(lines[box]) &&
-    (!lines[box + 1] || /^(?:[─━═-]{3,}|\? for shortcuts)$/.test(lines[box + 1])) &&
-    !/esc to (?:interrupt|cancel)|enter to (?:confirm|continue)/i.test(lines.join("\n"));
+  const lines = screen.trimEnd().split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(-10);
+  if (!lines.length) return false;
+  if (/esc to (?:interrupt|cancel)|enter to (?:confirm|continue)/i.test(lines.join("\n"))) return false;
+  // Exclude bottom mode/status lines such as `>> bypass permissions on (shift+tab to cycle)`.
+  const box = lines.findLastIndex(line => /^❯(?:\s|$)/.test(line) || (/^>(?!>)(?:\s|$)/.test(line) && !CLAUDE_STATUS_LINE.test(line)));
+  if (box < 0) return false;
+  const rest = lines[box].replace(/^[❯>]\s*/, "").trim();
+  if (rest && !CLAUDE_PLACEHOLDER_TEXT.test(rest)) return false;
+  const next = lines[box + 1];
+  return !next || CLAUDE_DIVIDER_LINE.test(next) || CLAUDE_STATUS_LINE.test(next) || /shift\+tab to cycle|\?\s*for shortcuts/i.test(next);
 }
 
 type Outcome = "complete" | "failed" | "unknown";

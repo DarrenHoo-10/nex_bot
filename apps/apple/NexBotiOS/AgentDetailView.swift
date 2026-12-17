@@ -42,20 +42,32 @@ struct AgentDetailView: View {
             .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 32)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background { WorkspaceSurface(kind: .stage) }
+        .background(Theme.canvas.ignoresSafeArea())
         .navigationTitle("助手详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .refreshable { await workspace.refresh() }
         .sheet(item: $sheet) { sheet in
             switch sheet {
-            case .occurrence(let o): RoutineOccurrenceDetailView(workspace: workspace, occurrence: o)
+            case .occurrence(let o):
+                RoutineOccurrenceDetailView(workspace: workspace, occurrence: o)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(IOSToneRadius.xl)
             case .avatar: AvatarPickerSheet(workspace: workspace, botID: botID)
             case .identity: AgentEditorSheet(workspace: workspace, botID: botID)
-            case .routine(let routine): RoutinePlanDetailView(workspace: workspace, routine: routine)
-            case .job(let id): JobDetailView(workspace: workspace, jobID: id)
+            case .routine(let routine):
+                RoutinePlanDetailView(workspace: workspace, routine: routine)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(IOSToneRadius.xl)
+            case .job(let id):
+                JobDetailView(workspace: workspace, jobID: id)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(IOSToneRadius.xl)
             }
         }
         .errorAlert($errorText)
@@ -97,17 +109,17 @@ struct AgentDetailView: View {
                     if case .plush = workspace.appearance(of: bot) {
                         workspace.avatar(of: bot, size: 144, animated: true)
                     } else {
-                        HeroHalo(accent: workspace.appearance(of: bot).accent) { workspace.avatar(of: bot, size: 96, animated: true) }
+                        workspace.avatar(of: bot, size: 96, animated: true)
                     }
                 }
-                .buttonStyle(.plain)
+                .iosTonePress(.button)
                 .accessibilityLabel("更换 \(bot.name) 的头像")
             }
             Button { sheet = .identity } label: {
-                Text(bot?.name ?? "").font(.system(size: 20, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
+                Text(bot?.name ?? "").font(Theme.font(20, weight: .semibold)).tracking(-0.3).lineLimit(2).multilineTextAlignment(.center)
                     .padding(.horizontal, 8).padding(.vertical, 2).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .iosTonePress(.button)
             .accessibilityLabel("修改 \(bot?.name ?? "") 的名称")
             HStack(spacing: 6) {
                 Circle().fill(heroDot).frame(width: 7, height: 7).overlay(Circle().stroke(heroDot.opacity(0.2), lineWidth: 3))
@@ -120,12 +132,12 @@ struct AgentDetailView: View {
             let pinned = preferences.isPinned(botID)
             Button { preferences.togglePin(botID) } label: {
                 Image(systemName: pinned ? "pin.fill" : "pin").font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(pinned ? Theme.background : Theme.foreground)
+                    .foregroundStyle(pinned ? Theme.onInk : Theme.foreground)
                     .frame(width: 36, height: 36)
-                    .background { Circle().fill(pinned ? Theme.foreground : .clear) }
-                    .glass(Circle())
+                    .iosToneRaised(Circle(), fill: pinned ? Theme.ink : Theme.card)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .iosTonePress(.icon)
             .accessibilityLabel(pinned ? "取消置顶" : "置顶联系人")
         }
     }
@@ -134,11 +146,11 @@ struct AgentDetailView: View {
 
     private func title(_ text: String, trailing: (icon: String, label: String, action: () -> Void)? = nil) -> some View {
         HStack {
-            Text(text).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.muted)
+            Text(text).font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.muted)
             Spacer()
             if let trailing {
                 Button(action: trailing.action) { Image(systemName: trailing.icon).font(.system(size: 15, weight: .medium)).frame(width: 32, height: 28) }
-                    .buttonStyle(.plain).foregroundStyle(Theme.foreground).accessibilityLabel(trailing.label)
+                    .iosTonePress(.icon).foregroundStyle(Theme.foreground).accessibilityLabel(trailing.label)
             }
         }
         .padding(.horizontal, 2).padding(.top, 8)
@@ -152,17 +164,19 @@ struct AgentDetailView: View {
 
         AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
 
+        BotWorkLinksSection(workspace: workspace, botID: botID).id(botID)
+
         let openJobs = state?.openJobs(botID: botID) ?? []
         if !openJobs.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 title("后台任务")
                 VStack(spacing: 0) {
                     ForEach(Array(openJobs.enumerated()), id: \.element.id) { index, job in
-                        if index > 0 { Divider().overlay(Theme.border).padding(.leading, 14) }
+                        if index > 0 { Divider().overlay(Theme.hairline).padding(.leading, 14) }
                         JobListEntry(job: job) { sheet = .job(job.id) }
                     }
                 }
-                .background(Theme.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .cardStyle(radius: IOSToneRadius.lg)
                 .accessibilityLabel("后台任务列表")
             }
         }
@@ -176,16 +190,16 @@ struct AgentDetailView: View {
                     Spacer()
                 }
                 .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 10)
-                .background(Theme.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .cardStyle(radius: IOSToneRadius.lg)
             } else {
                 title("定时任务")
                 VStack(spacing: 0) {
                     ForEach(Array(routines.enumerated()), id: \.element.id) { index, routine in
-                        if index > 0 { Divider().overlay(Theme.border).padding(.leading, 14) }
+                        if index > 0 { Divider().overlay(Theme.hairline).padding(.leading, 14) }
                         routineRow(routine)
                     }
                 }
-                .background(Theme.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .cardStyle(radius: IOSToneRadius.lg)
                 .accessibilityLabel("定时任务列表")
             }
         }

@@ -22,7 +22,7 @@ export function channelOrigin(store: CoreStore, taskId: string, lookup: (id: str
 export function appOnlyApproval(tool: unknown, args: unknown, snapshot: unknown) {
   try {
     const policy = JSON.parse(String(snapshot ?? "{}"));
-    return String(tool).startsWith("secret.") || policy.secretOriginMismatch === true || policy.rememberDisabled === true
+    return String(tool).startsWith("secret.") || String(tool).startsWith("plan.") || policy.secretOriginMismatch === true || policy.rememberDisabled === true
       || String(args).includes("{{secret:") || secretRefsIn(JSON.parse(String(args))).length > 0;
   } catch { return true; }
 }

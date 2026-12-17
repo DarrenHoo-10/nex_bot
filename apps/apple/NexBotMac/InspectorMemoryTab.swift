@@ -34,9 +34,9 @@ struct InspectorMemoryTab: View {
                     }
                 }
                 ForEach(shown) { memory in memoryCard(memory) }
-                if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+                if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
                 Text("消息与工作记录自动保存。长期记忆可在这里维护，也可以让 Agent 帮你记住。")
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    .font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(alignment: .leading, spacing: 10) {
@@ -47,7 +47,7 @@ struct InspectorMemoryTab: View {
             if let engine = state?.memoryEngine, let sync = state?.sync {
                 MemoryWorkbench(workspace: workspace, botID: botID, forgotten: $forgotten)
                     .id("\(botID)|\(engine.revision)|\(sync.bootId)|\(sync.privacyEpoch)")
-                Text(engine.footnote).font(.system(size: 11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                Text(engine.footnote).font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
         }
         .alert("撤回这条记忆？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
@@ -58,7 +58,7 @@ struct InspectorMemoryTab: View {
 
     private func scopePill(_ title: String, _ value: Filter, _ active: Filter) -> some View {
         Button { filter = value } label: {
-            Text(title).font(.system(size: 11)).foregroundStyle(active == value ? Theme.primaryForeground : Theme.foreground)
+            Text(title).font(Theme.font(11)).foregroundStyle(active == value ? Theme.primaryForeground : Theme.foreground)
                 .padding(.horizontal, 10).frame(height: 24)
                 .background(active == value ? Theme.primary : Theme.secondary, in: Capsule())
                 .contentShape(Capsule())
@@ -68,14 +68,14 @@ struct InspectorMemoryTab: View {
 
     private func memoryCard(_ memory: Memory) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(memory.title).font(.system(size: 12, weight: .semibold))
+            Text(memory.title).font(Theme.font(12, weight: .semibold))
             Text(memory.scopeLabel + (memory.updatedAt.map { " · \(TimeFormat.formatShortTime($0))" } ?? ""))
-                .font(.system(size: 10)).foregroundStyle(Theme.muted)
-            Text(memory.content).font(.system(size: 12)).foregroundStyle(Theme.foreground).textSelection(.enabled)
+                .font(Theme.font(10)).foregroundStyle(Theme.muted)
+            Text(memory.content).font(Theme.font(12)).foregroundStyle(Theme.foreground).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Button { agentUI.editMemory(botID: botID, existing: memory) } label: {
-                    Text("编辑").font(.system(size: 11)).foregroundStyle(Theme.foreground)
+                    Text("编辑").font(Theme.font(11)).foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 10).frame(height: 24)
                         .background(Theme.card, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.border))
@@ -114,7 +114,7 @@ private struct JournalRow: View {
             Button { open.toggle() } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0)).foregroundStyle(Theme.muted)
-                    Text(String(entry.objective.prefix(100))).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.foreground)
+                    Text(String(entry.objective.prefix(100))).font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.foreground)
                         .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
@@ -122,8 +122,8 @@ private struct JournalRow: View {
             }
             .buttonStyle(.plain)
             if open {
-                Text(entry.result).font(.system(size: 12)).foregroundStyle(Theme.foreground).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                if let at = entry.createdAt { Text(TimeFormat.formatTime(at)).font(.system(size: 10)).foregroundStyle(Theme.muted) }
+                Text(entry.result).font(Theme.font(12)).foregroundStyle(Theme.foreground).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if let at = entry.createdAt { Text(TimeFormat.formatTime(at)).font(Theme.font(10)).foregroundStyle(Theme.muted) }
             }
         }
         .fieldCard()
@@ -142,12 +142,12 @@ struct PreviewCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.displayTitle).font(.system(size: 12, weight: .semibold)).lineLimit(2)
-                    Text(item.subtitle).font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(2).truncationMode(.middle)
+                    Text(item.displayTitle).font(Theme.font(12, weight: .semibold)).lineLimit(2)
+                    Text(item.subtitle).font(Theme.font(10)).foregroundStyle(Theme.muted).lineLimit(2).truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
                 Button(action: copy) {
-                    Text(copied ? "已复制" : "复制").font(.system(size: 11)).foregroundStyle(Theme.foreground)
+                    Text(copied ? "已复制" : "复制").font(Theme.font(11)).foregroundStyle(Theme.foreground)
                         .padding(.horizontal, 9).frame(height: 24)
                         .background(Theme.card, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.border))
@@ -166,7 +166,7 @@ struct PreviewCard: View {
                     Button { showArguments.toggle() } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).rotationEffect(.degrees(showArguments ? 90 : 0))
-                            Text("调用参数").font(.system(size: 11))
+                            Text("调用参数").font(Theme.font(11))
                         }
                         .foregroundStyle(Theme.muted).contentShape(Rectangle())
                     }
@@ -214,10 +214,10 @@ private struct MemoryWorkbench: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("查找与综合").font(.system(size: 12, weight: .bold))
-                Text("问题或主题").font(.system(size: 11, weight: .medium))
+                Text("查找与综合").font(Theme.font(12, weight: .semibold))
+                Text("问题或主题").font(Theme.font(11, weight: .medium))
                 TextField("例如：我之前确定了哪些项目约束？", text: $query)
-                    .textFieldStyle(.plain).font(.system(size: 12))
+                    .textFieldStyle(.plain).font(Theme.font(12))
                     .padding(.horizontal, 10).frame(height: 34)
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
@@ -229,17 +229,17 @@ private struct MemoryWorkbench: View {
                     if busy { ProgressView().controlSize(.small) }
                 }
                 Text("只检索当前 Agent 的私有记忆与共享记忆。综合会调用你配置的模型。")
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    .font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 let line = status.isEmpty ? forgotten : status
-                if !line.isEmpty { Text(line).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.foreground).textSelection(.enabled).accessibilityLabel("状态 \(line)") }
+                if !line.isEmpty { Text(line).font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.foreground).textSelection(.enabled).accessibilityLabel("状态 \(line)") }
                 ForEach(answers) { answer in answerCard(answer) }
                 ForEach(facts) { fact in factCard(fact) }
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("彻底遗忘").font(.system(size: 12, weight: .bold))
+                Text("彻底遗忘").font(Theme.font(12, weight: .semibold))
                 Text("按上面输入的主题预览清理范围。相关原文、已记录的同伴副本和综合结果一起清理，受影响的工作会停止。")
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    .font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                 action("预览遗忘范围", disabled: empty || busy, action: previewForgetScope)
             }
         }
@@ -251,7 +251,7 @@ private struct MemoryWorkbench: View {
 
     private func action(_ title: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.foreground)
+            Text(title).font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.foreground)
                 .padding(.horizontal, 12).frame(height: 28)
                 .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .opacity(disabled ? 0.45 : 1).contentShape(Rectangle())
@@ -263,8 +263,8 @@ private struct MemoryWorkbench: View {
 
     private func factCard(_ fact: MemoryFact) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(fact.caption).font(.system(size: 10)).foregroundStyle(Theme.muted)
-            Text(fact.text).font(.system(size: 12)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(fact.caption).font(Theme.font(10)).foregroundStyle(Theme.muted)
+            Text(fact.text).font(Theme.font(12)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             refs(fact.refs, label: { fact.refs.count > 1 ? "原文来源 \($0 + 1)" : "查看原文" })
         }
         .fieldCard()
@@ -272,8 +272,8 @@ private struct MemoryWorkbench: View {
 
     private func answerCard(_ answer: MemoryAnswer) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(answer.caption).font(.system(size: 10)).foregroundStyle(Theme.muted)
-            Text(answer.text).font(.system(size: 12)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(answer.caption).font(Theme.font(10)).foregroundStyle(Theme.muted)
+            Text(answer.text).font(Theme.font(12)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             refs(answer.refs, label: { "来源 \($0 + 1)" })
         }
         .fieldCard()
@@ -283,11 +283,11 @@ private struct MemoryWorkbench: View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(refs.enumerated()), id: \.offset) { index, ref in
                 Button { expand(ref) } label: {
-                    Text(label(index)).font(.system(size: 11)).foregroundStyle(Theme.brand).contentShape(Rectangle())
+                    Text(label(index)).font(Theme.font(11)).foregroundStyle(Theme.brand).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 if let text = expanded[ref] {
-                    Text(text).font(.system(size: 11)).foregroundStyle(Theme.foreground).textSelection(.enabled)
+                    Text(text).font(Theme.font(11)).foregroundStyle(Theme.foreground).textSelection(.enabled)
                         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
                         .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .fixedSize(horizontal: false, vertical: true)

@@ -11,10 +11,19 @@ enum CreateHubMode: Hashable {
     case group
 }
 
+enum CreateHubLaunch: String, Identifiable, Hashable {
+    case menu
+    case mainBot
+    var id: String { rawValue }
+    var initialMode: CreateHubMode { self == .mainBot ? .bot : .menu }
+    var isMain: Bool { self == .mainBot }
+}
+
 /// Unified Liquid Glass modal for creating an assistant or a group in place.
 struct CreateHubSheet: View {
     let workspace: WorkspaceStore
     var initialMode: CreateHubMode = .menu
+    var main = false
     var onBotCreated: (String) -> Void
     var onGroupCreated: (String) -> Void
 
@@ -48,11 +57,13 @@ struct CreateHubSheet: View {
     init(
         workspace: WorkspaceStore,
         initialMode: CreateHubMode = .menu,
+        main: Bool = false,
         onBotCreated: @escaping (String) -> Void,
         onGroupCreated: @escaping (String) -> Void
     ) {
         self.workspace = workspace
         self.initialMode = initialMode
+        self.main = main
         self.onBotCreated = onBotCreated
         self.onGroupCreated = onGroupCreated
         _mode = State(initialValue: initialMode)
@@ -63,6 +74,7 @@ struct CreateHubSheet: View {
 
     private var busy: Bool { saving || uploading }
     private var canGoBack: Bool { initialMode == .menu && mode != .menu }
+    private var botTitle: String { main ? "创建主 Bot" : "创建助手" }
 
     private var shownCustomID: String? {
         if case .custom(let id) = appearance { return id }
@@ -110,7 +122,7 @@ struct CreateHubSheet: View {
                     entryBody
                 case .bot:
                     botBody
-                    footer(submitTitle: saving ? "创建中…" : "创建助手", disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    footer(submitTitle: saving ? "创建中…" : botTitle, disabled: busy || botName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                         Task { await createBot() }
                     }
                 case .group:
@@ -188,8 +200,8 @@ struct CreateHubSheet: View {
             Spacer()
 
             if mode != .menu {
-                Text(mode == .bot ? "创建助手" : "新建群组")
-                    .font(.system(size: 15, weight: .semibold))
+                Text(mode == .bot ? botTitle : "新建群组")
+                    .font(Theme.font(15, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
             }
 
@@ -265,11 +277,11 @@ struct CreateHubSheet: View {
                     .frame(height: 86)
                     .padding(.bottom, 10)
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(Theme.font(15, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                     .padding(.bottom, 4)
                 Text(subtitle)
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)
             }
@@ -347,7 +359,7 @@ struct CreateHubSheet: View {
                     }
 
                     Text(stageLabel)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(Theme.font(12, weight: .semibold))
                         .foregroundStyle(Theme.muted)
 
                     avatarDock
@@ -356,17 +368,17 @@ struct CreateHubSheet: View {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("名字").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                            Text("名字").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                             Spacer()
                             if !botName.isEmpty {
                                 Text("\(botName.count)/80")
-                                    .font(.system(size: 11).monospacedDigit())
+                                    .font(Theme.font(11).monospacedDigit())
                                     .foregroundStyle(Theme.muted.opacity(0.75))
                             }
                         }
-                        TextField("给新助手起个名字", text: $botName)
+                        TextField(main ? "给主 Bot 起个名字" : "给新助手起个名字", text: $botName)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 15, weight: .medium))
+                            .font(Theme.font(15, weight: .medium))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 11)
                             .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -379,21 +391,21 @@ struct CreateHubSheet: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("身份与职责").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                            Text("身份与职责").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                             Spacer()
-                            Text("选填").font(.system(size: 11)).foregroundStyle(Theme.muted.opacity(0.75))
+                            Text("选填").font(Theme.font(11)).foregroundStyle(Theme.muted.opacity(0.75))
                         }
                         ZStack(alignment: .topLeading) {
                             if botInstructions.isEmpty {
                                 Text("角色、职责或偏好的沟通方式")
-                                    .font(.system(size: 13.5))
+                                    .font(Theme.font(13.5))
                                     .foregroundStyle(Theme.muted.opacity(0.65))
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 11)
                                     .allowsHitTesting(false)
                             }
                             TextEditor(text: $botInstructions)
-                                .font(.system(size: 13.5))
+                                .font(Theme.font(13.5))
                                 .scrollContentBackground(.hidden)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
@@ -407,7 +419,7 @@ struct CreateHubSheet: View {
 
                 if let errorText {
                     Text(errorText)
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .foregroundStyle(Theme.danger)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -563,7 +575,7 @@ struct CreateHubSheet: View {
                     } else {
                         HStack(spacing: -12) {
                             ForEach(pickedBots.prefix(5)) { bot in
-                                AgentAvatar(appearance: .of(bot, firstID: workspace.bots.first?.id), size: 42)
+                                AgentAvatar(appearance: .of(bot, in: workspace.bots), size: 42)
                                     .padding(4)
                                     .background(Theme.card, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.border, lineWidth: 1))
@@ -576,7 +588,7 @@ struct CreateHubSheet: View {
                     TextField("输入群组名称", text: $groupName)
                         .textFieldStyle(.plain)
                         .multilineTextAlignment(.center)
-                        .font(.system(size: 15.5, weight: .medium))
+                        .font(Theme.font(15.5, weight: .medium))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 11)
                         .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -589,16 +601,16 @@ struct CreateHubSheet: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("群成员").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.muted)
+                        Text("群成员").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
                         Spacer()
-                        Text("已选 \(members.count)").font(.system(size: 11.5)).foregroundStyle(Theme.muted.opacity(0.8))
+                        Text("已选 \(members.count)").font(Theme.font(11.5)).foregroundStyle(Theme.muted.opacity(0.8))
                     }
 
                     VStack(spacing: 7) {
                         ForEach(workspace.bots) { bot in
                             GroupMemberRosterRow(
                                 bot: bot,
-                                appearance: .of(bot, firstID: workspace.bots.first?.id),
+                                appearance: .of(bot, in: workspace.bots),
                                 selected: members.contains(bot.id),
                                 isManager: members.contains(bot.id) && managers.contains(bot.id),
                                 disabled: busy,
@@ -608,7 +620,7 @@ struct CreateHubSheet: View {
                         }
                         if workspace.bots.isEmpty {
                             Text("暂无可用助手")
-                                .font(.system(size: 13))
+                                .font(Theme.font(13))
                                 .foregroundStyle(Theme.muted)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 16)
@@ -618,7 +630,7 @@ struct CreateHubSheet: View {
 
                 if let errorText {
                     Text(errorText)
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .foregroundStyle(Theme.danger)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -638,7 +650,7 @@ struct CreateHubSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                     .buttonStyle(.plain)
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(Theme.font(13.5, weight: .medium))
                     .foregroundStyle(Theme.foreground)
                     .padding(.horizontal, 16)
                     .frame(height: 38)
@@ -647,11 +659,11 @@ struct CreateHubSheet: View {
 
                 Button(submitTitle, action: submit)
                     .buttonStyle(.plain)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(Theme.font(13.5, weight: .semibold))
+                    .foregroundStyle(Theme.primaryForeground)
                     .padding(.horizontal, 20)
                     .frame(height: 38)
-                    .background(Theme.primary.opacity(disabled ? 0.4 : 1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(Theme.primary.opacity(disabled ? 0.4 : 1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .disabled(disabled)
                     .keyboardShortcut(.defaultAction)
             }
@@ -713,11 +725,21 @@ struct CreateHubSheet: View {
         errorText = nil
         defer { saving = false }
         do {
-            let id = try await workspace.createAgent(
-                name: String(trimmed.prefix(80)),
-                instructions: botInstructions,
-                appearance: appearance
-            )
+            let trimmedName = String(trimmed.prefix(80))
+            let id: String
+            if main {
+                id = try await workspace.createMainAgent(
+                    name: trimmedName,
+                    instructions: botInstructions,
+                    appearance: appearance
+                )
+            } else {
+                id = try await workspace.createAgent(
+                    name: trimmedName,
+                    instructions: botInstructions,
+                    appearance: appearance
+                )
+            }
             dismiss()
             onBotCreated(id)
         } catch {
@@ -775,7 +797,7 @@ struct GroupMemberRosterRow: View {
                     }
                     AgentAvatar(appearance: appearance, size: 32)
                     Text(bot.name)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(Theme.font(13.5, weight: .medium))
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -791,7 +813,7 @@ struct GroupMemberRosterRow: View {
                         Image(systemName: "shield")
                             .font(.system(size: 10, weight: .semibold))
                         Text(isManager ? "管理员" : "管理")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(Theme.font(11, weight: .semibold))
                     }
                     .foregroundStyle(isManager ? Color(hex: 0x189284) : Theme.muted)
                     .padding(.horizontal, 9)

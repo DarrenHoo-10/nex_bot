@@ -275,6 +275,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var input: String
     public var status: CliToolStatus
     public var output: String?
+    public var edits: [CliToolEdit]?
     public var level: CliNoticeLevel
     public var replyPhase: String?
     public var phase: CliTurnPhase
@@ -283,15 +284,15 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
     public var turnInfo: CliTurnInfo?
 
     public init(id: String, ts: Int, kind: CliItemKind, text: String = "", images: [String] = [], queued: Bool = false, name: String = "",
-                input: String = "", status: CliToolStatus = .running, output: String? = nil, level: CliNoticeLevel = .info, phase: CliTurnPhase = .started,
+                input: String = "", status: CliToolStatus = .running, output: String? = nil, edits: [CliToolEdit]? = nil, level: CliNoticeLevel = .info, phase: CliTurnPhase = .started,
                 taskEnd: CliTaskEnd? = nil, seq: Int? = nil, turnId: String? = nil, turnInfo: CliTurnInfo? = nil) {
         self.id = id; self.ts = ts; self.seq = seq; self.kind = kind; self.text = text; self.images = images; self.queued = queued; self.name = name
         self.turnId = turnId; self.turnInfo = turnInfo
         self.queuedByUser = nil
-        self.input = input; self.status = status; self.output = output; self.level = level; self.phase = phase; self.taskEnd = taskEnd
+        self.input = input; self.status = status; self.output = output; self.edits = edits; self.level = level; self.phase = phase; self.taskEnd = taskEnd
     }
 
-    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, images, queued, queuedByUser, name, input, status, output, level, phase, replyPhase, taskEnd, turnId, turnInfo }
+    enum CodingKeys: String, CodingKey { case id, ts, seq, kind, text, images, queued, queuedByUser, name, input, status, output, edits, level, phase, replyPhase, taskEnd, turnId, turnInfo }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -301,7 +302,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
         turnId = try c.decodeIfPresent(String.self, forKey: .turnId)
         turnInfo = try c.decodeIfPresent(CliTurnInfo.self, forKey: .turnInfo)
         kind = try c.decode(CliItemKind.self, forKey: .kind)
-        text = ""; images = []; queued = false; queuedByUser = nil; name = ""; input = ""; status = .running; output = nil; level = .info; phase = .started; taskEnd = nil
+        text = ""; images = []; queued = false; queuedByUser = nil; name = ""; input = ""; status = .running; output = nil; edits = nil; level = .info; phase = .started; taskEnd = nil
         switch kind {
         case .user:
             text = try c.decode(String.self, forKey: .text)
@@ -323,6 +324,9 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
             input = try c.decode(String.self, forKey: .input)
             status = try c.decode(CliToolStatus.self, forKey: .status)
             output = try c.decodeIfPresent(String.self, forKey: .output)
+            if let rawEdits = try? c.decodeIfPresent(JSONValue.self, forKey: .edits) {
+                edits = CliToolEdits.parseToolEdits(rawEdits)
+            }
         case .notice:
             level = try c.decode(CliNoticeLevel.self, forKey: .level)
             text = try c.decode(String.self, forKey: .text)
@@ -824,6 +828,12 @@ public struct CliQueuedEntry: Decodable, Identifiable, Equatable, Sendable {
     public let status: String
     public var command: String? = nil
     public var isCompact: Bool { command == "compact" }
+    /// Internal setup slash commands (`/model`, `/effort`) queued alongside a message without creating a visible user turn.
+    public var isHiddenCommand: Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(of: #"^/(?:model|effort)[ \t]+\S[^\r\n]*$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+    public var isHiddenInQueue: Bool { isCompact || isHiddenCommand }
     public var createdAt: Int? = nil
     public var seq: Int? = nil
     public var clientMessageId: String? = nil
@@ -872,6 +882,7 @@ public enum CliServerMessage: Sendable {
     case requests(key: CliSessionKey, requests: [CliRequest])
     case requestResolved(key: CliSessionKey, id: String, by: CliResolvedBy)
     case telemetry(key: CliSessionKey, telemetry: CliSessionTelemetry?)
+    case attention(sessions: [CliAttentionView], needsYou: Int, unread: Int)
     case pong
 
     private struct Envelope: Decodable { let type: String }
@@ -886,6 +897,7 @@ public enum CliServerMessage: Sendable {
     private struct RequestsBody: Decodable { let key: String; let requests: LossyList<CliRequest> }
     private struct ResolvedBody: Decodable { let key: String; let id: String; let by: CliResolvedBy }
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
+    private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
 
     /// Nil for anything that is not a known, well-formed message.
@@ -926,6 +938,9 @@ public enum CliServerMessage: Sendable {
         case "requests": return body(RequestsBody.self).map { b in .requests(key: b.key, requests: b.requests.values.filter { $0.key == b.key }) }
         case "request.resolved": return body(ResolvedBody.self).map { .requestResolved(key: $0.key, id: $0.id, by: $0.by) }
         case "telemetry": return body(TelemetryBody.self).map { .telemetry(key: $0.key, telemetry: $0.telemetry) }
+        case "attention":
+            guard let b = body(AttentionBody.self), b.needsYou >= 0, b.unread >= 0 else { return nil }
+            return .attention(sessions: b.sessions.values, needsYou: b.needsYou, unread: b.unread)
         case "pong": return .pong
         default: return nil
         }

@@ -7,6 +7,7 @@ import com.nexorai.nexbot.data.ConnectionStore
 import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.notifications.Notifier
 import java.util.ArrayDeque
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -108,7 +109,10 @@ class RepositoryTest {
     // only accepts loopback or a private address, so name the fixture by IP.
     private fun origin(): String = "http://127.0.0.1:${server.port}"
 
-    private fun repository(notifier: Notifier = Notifier.None): Repository = Repository(
+    private fun repository(
+        notifier: Notifier = Notifier.None,
+        openBrowser: (String) -> Boolean = { true },
+    ): Repository = Repository(
         store = store,
         notifier = notifier,
         clientFactory = { address -> CoreClient(address) },
@@ -118,6 +122,7 @@ class RepositoryTest {
         snapshotMinIntervalMs = 1,
         tickMs = 3_600_000,
         backgroundGraceMs = 1,
+        openBrowser = openBrowser,
     )
 
     private fun json(body: String): MockResponse = MockResponse()
@@ -125,7 +130,14 @@ class RepositoryTest {
         .setHeader("Content-Type", "application/json; charset=utf-8")
         .setBody(body)
 
-    private fun identityBody() = """{"version":1,"coreId":"core-1","loginRequired":true,"initialized":true,"loginMethods":["password"]}"""
+    private fun identityBody(methods: String = """["password"]""") =
+        """{"version":1,"coreId":"core-1","loginRequired":true,"initialized":true,"loginMethods":$methods}"""
+
+    private fun choiceBody(provider: String, expiresAt: Long = System.currentTimeMillis() + 60_000) =
+        """{"status":"choose_account","provider":"$provider","transactionId":"tx-c","bindingToken":"bind-c","stepId":"step-c","expiresAt":$expiresAt}"""
+
+    private fun browserStartBody() =
+        """{"transactionId":"tx-b","bindingToken":"bind-b","authorizeUrl":"https://user.example.test/nexbot/authorize?state=s","expiresAt":${System.currentTimeMillis() + 600_000},"pollIntervalSeconds":1}"""
 
     private fun resumeBody() = """{"authenticated":true,"protocol":"native-v1","sessionId":"s1","coreId":"core-1","expiresAt":${System.currentTimeMillis() + 3_600_000}}"""
 
@@ -226,6 +238,195 @@ class RepositoryTest {
         val requests = requestsFor("/api/auth/", wanted = 2)
         assertEquals(listOf("/api/auth/start", "/api/auth/respond"), requests.map { it.path })
         assertTrue(requests.last().body.readUtf8().contains("\"password\":\" synthetic password \""))
+        repo.close()
+    }
+
+    @Test
+    fun `a phone login survives a wrong code and finishes on the same transaction`() = runBlocking {
+        fixture.enqueue(json(identityBody("""["password","sms"]""")))
+        fixture.enqueue(
+            json("""{"transactionId":"tx-s","bindingToken":"bind-s","stepId":"step-s","challenge":"sms_otp","expiresAt":${System.currentTimeMillis() + 600_000},"resendAfterSeconds":60}"""),
+        )
+        val repo = repository()
+        repo.start()
+        await(repo) { it.phase == Repository.Phase.Login }
+
+        repo.sendSmsCode(origin(), " 13800000000 ")
+        val sent = await(repo) { it.sms != null && !it.busy }
+        assertEquals("13800000000", sent.sms?.account)
+        assertTrue(sent.sms!!.resendAt > System.currentTimeMillis() + 50_000)
+
+        fixture.enqueue(
+            MockResponse().setResponseCode(401)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"验证码错误"}"""),
+        )
+        repo.verifySmsCode(origin(), "13800000000", "000000")
+        val wrong = await(repo) { it.error != null && !it.busy }
+        assertEquals("验证码错误", wrong.error)
+        assertEquals(Repository.Phase.Login, wrong.phase)
+
+        fixture.enqueue(json(sessionBody()))
+        fixture.enqueue(json(stateBody(bots = listOf(bot("bot-1", "Ada")))))
+        repo.verifySmsCode(origin(), "13800000000", "123456")
+        await(repo) { it.phase == Repository.Phase.Ready && it.bots.any { bot -> bot.id == "bot-1" } }
+        assertEquals("token-1", store.saved?.token)
+        assertEquals("13800000000", store.saved?.account)
+        val requests = requestsFor("/api/auth/", wanted = 3)
+        assertEquals(listOf("/api/auth/start", "/api/auth/respond", "/api/auth/respond"), requests.map { it.path })
+        val start = requests[0].body.readUtf8()
+        assertTrue(start.contains("\"method\":\"sms\""), start)
+        assertTrue(start.contains("\"account\":\"13800000000\""), start)
+        val retry = requests[2].body.readUtf8()
+        assertTrue(retry.contains("\"transactionId\":\"tx-s\""), retry)
+        assertTrue(retry.contains("\"code\":\"123456\""), retry)
+        repo.close()
+    }
+
+    @Test
+    fun `verified phone can retry the original password without a new SMS`() = runBlocking {
+        fixture.enqueue(json(identityBody("""["password","sms"]""")))
+        fixture.enqueue(json("""{"transactionId":"tx-s","bindingToken":"bind-s","stepId":"step-s","challenge":"sms_otp"}"""))
+        fixture.enqueue(json(choiceBody("phone")))
+        val repo = repository()
+        repo.start()
+        await(repo) { it.phase == Repository.Phase.Login }
+        repo.sendSmsCode(origin(), "13800000000")
+        await(repo) { it.sms != null }
+        repo.verifySmsCode(origin(), "13800000000", "123456")
+        val choice = await(repo) { it.choiceProvider == "phone" }
+        assertNull(choice.sms)
+        assertNull(store.saved)
+
+        fixture.enqueue(json("""{"error":"邮箱或密码错误"}""").setResponseCode(401))
+        repo.linkAccount("owner@example.test", "wrong")
+        val refused = await(repo) { it.error != null && !it.busy }
+        assertEquals("phone", refused.choiceProvider)
+        assertNull(store.saved)
+        fixture.enqueue(json(sessionBody()))
+        fixture.enqueue(json(stateBody()))
+        repo.linkAccount(" owner@example.test ", " synthetic password ")
+        assertNull(await(repo) { it.phase == Repository.Phase.Ready }.choiceProvider)
+        assertEquals("owner@example.test", store.saved?.account)
+        assertEquals("token-1", store.saved?.token)
+        val requests = requestsFor("/api/auth/", wanted = 4)
+        assertEquals(listOf("/api/auth/start") + List(3) { "/api/auth/respond" }, requests.map { it.path })
+        for ((request, password) in requests.drop(2).zip(listOf("wrong", " synthetic password "))) {
+            assertNull(request.getHeader("Authorization"))
+            assertEquals(
+                """{"transactionId":"tx-c","bindingToken":"bind-c","stepId":"step-c","choice":"link","email":"owner@example.test","password":"$password"}""",
+                request.body.readUtf8(),
+            )
+        }
+        repo.close()
+    }
+
+    @Test
+    fun `browser choice ends polling and registers only on confirmation`() = runBlocking {
+        fixture.enqueue(json(identityBody("""["browser:apple"]""")))
+        fixture.enqueue(json(browserStartBody()))
+        fixture.enqueue(json(choiceBody("apple")))
+        val repo = repository()
+        repo.start()
+        await(repo) { it.phase == Repository.Phase.Login }
+        repo.startBrowserLogin(origin(), "apple")
+        await(repo) { it.browserLogin == "apple" }
+        repo.wakeBrowserLogin()
+        assertNull(await(repo) { it.choiceProvider == "apple" }.browserLogin)
+        assertNull(store.saved)
+        fixture.enqueue(json(sessionBody()))
+        fixture.enqueue(json(stateBody()))
+        repo.registerAccount()
+        await(repo) { it.phase == Repository.Phase.Ready }
+        assertEquals("token-1", store.saved?.token)
+        val requests = requestsFor("/api/auth/", wanted = 3)
+        assertEquals(listOf("/api/auth/start", "/api/auth/poll", "/api/auth/respond"), requests.map { it.path })
+        assertEquals("""{"transactionId":"tx-c","bindingToken":"bind-c","stepId":"step-c","choice":"register"}""", requests.last().body.readUtf8())
+        repo.close()
+    }
+
+    @Test
+    fun `cancelled and expired choices cannot register`() = runBlocking {
+        val repo = repository()
+        repo.start()
+        await(repo) { it.phase == Repository.Phase.Login }
+        for (expired in listOf(false, true)) {
+            fixture.enqueue(json(identityBody("""["browser:google"]""")))
+            fixture.enqueue(json(browserStartBody()))
+            fixture.enqueue(json(if (expired) choiceBody("google", 1) else choiceBody("google")))
+            repo.startBrowserLogin(origin(), "google")
+            await(repo) { it.browserLogin == "google" }
+            repo.wakeBrowserLogin()
+            if (expired) await(repo) { it.error?.contains("过期") == true }
+            else {
+                await(repo) { it.choiceProvider == "google" }
+                repo.cancelAccountChoice()
+            }
+            repo.registerAccount()
+            assertNull(repo.state.value.choiceProvider)
+            assertEquals(Repository.Phase.Login, repo.state.value.phase)
+            assertNull(store.saved)
+        }
+        assertTrue(drainRequests().none { it.path == "/api/auth/respond" })
+        repo.close()
+    }
+
+    @Test
+    fun `a browser login opens the page and polls until Core hands over the session`() = runBlocking {
+        val opened = Collections.synchronizedList(mutableListOf<String>())
+        fixture.enqueue(json(identityBody("""["password","sms","browser:google","browser:apple"]""")))
+        fixture.enqueue(json(browserStartBody()))
+        fixture.enqueue(
+            MockResponse().setResponseCode(202)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"status":"pending"}"""),
+        )
+        fixture.enqueue(json(sessionBody()))
+        fixture.enqueue(json(stateBody(bots = listOf(bot("bot-1", "Ada")))))
+        val repo = repository(openBrowser = { url -> opened.add(url) })
+        repo.start()
+        await(repo) { it.phase == Repository.Phase.Login }
+
+        repo.startBrowserLogin(origin(), "google")
+        await(repo) { it.browserLogin == "google" }
+        assertEquals(listOf("https://user.example.test/nexbot/authorize?state=s"), opened.toList())
+        // What nexbot://auth/complete does: poll now instead of after the interval.
+        repo.wakeBrowserLogin()
+        await(repo) { it.phase == Repository.Phase.Ready && it.bots.any { bot -> bot.id == "bot-1" } }
+        assertEquals("token-1", store.saved?.token)
+        assertEquals("", store.saved?.account)
+        val requests = requestsFor("/api/auth/", wanted = 3)
+        assertEquals(listOf("/api/auth/start", "/api/auth/poll", "/api/auth/poll"), requests.map { it.path })
+        val start = requests[0].body.readUtf8()
+        assertTrue(start.contains("\"method\":\"browser\""), start)
+        assertTrue(start.contains("\"provider\":\"google\""), start)
+        assertTrue(start.contains("\"appReturn\":true"), start)
+        assertTrue(requests[2].body.readUtf8().contains("\"bindingToken\":\"bind-b\""))
+        repo.close()
+    }
+
+    @Test
+    fun `a refused browser login stops polling and shows Core's message`() = runBlocking {
+        fixture.enqueue(json(identityBody("""["password","browser:google"]""")))
+        fixture.enqueue(json(browserStartBody()))
+        fixture.enqueue(
+            MockResponse().setResponseCode(410)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"登录已取消"}"""),
+        )
+        val repo = repository()
+        repo.start()
+        await(repo) { it.phase == Repository.Phase.Login }
+
+        repo.startBrowserLogin(origin(), "google")
+        await(repo) { it.browserLogin == "google" }
+        repo.wakeBrowserLogin()
+        val failed = await(repo) { it.error != null }
+        assertEquals("登录已取消", failed.error)
+        assertNull(failed.browserLogin)
+        assertEquals(Repository.Phase.Login, failed.phase)
+        delay(1_500)
+        assertEquals(1, drainRequests().count { it.path == "/api/auth/poll" })
         repo.close()
     }
 

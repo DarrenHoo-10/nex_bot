@@ -1,14 +1,30 @@
 import SwiftUI
 import NexClientKit
 
-/// The "我的" root tab screen on iOS: account summary card, Settings entry, theme toggle, and logout.
+/// The "我的" root tab screen on iOS: account summary card, Settings entry, appearance selector, and logout.
 struct MeView: View {
     let model: AppModel
     let workspace: WorkspaceStore
     @Environment(Navigation.self) private var nav
-    @Environment(\.colorScheme) private var colorScheme
-    @AppStorage(AppearanceMode.key) private var mode = AppearanceMode.system.rawValue
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @State private var confirmLogout = false
+
+    private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .system }
+
+    private var appearanceBinding: Binding<AppAppearance> {
+        Binding(
+            get: { appearance },
+            set: { appearanceRaw = $0.rawValue }
+        )
+    }
+
+    private var appearanceIcon: String {
+        switch appearance {
+        case .system: "circle.lefthalf.filled"
+        case .light: "sun.max"
+        case .dark: "moon"
+        }
+    }
 
     var body: some View {
         ScrollView {
@@ -22,6 +38,7 @@ struct MeView: View {
             .frame(maxWidth: 520)
             .frame(maxWidth: .infinity)
         }
+        .background(Theme.canvas)
         .sheet(isPresented: $confirmLogout) {
             LogoutConfirmationSheet(model: model, isPresented: $confirmLogout)
         }
@@ -62,15 +79,25 @@ struct MeView: View {
             ) {
                 nav.openSettings()
             }
-            Divider().overlay(Theme.border).padding(.leading, 58)
-            row(
-                icon: colorScheme == .dark ? "sun.max" : "moon",
-                title: colorScheme == .dark ? "切换浅色模式" : "切换深色模式",
-                trailing: .value(colorScheme == .dark ? "深色" : "浅色")
-            ) {
-                mode = (colorScheme == .dark ? AppearanceMode.light : .dark).rawValue
+            Divider().overlay(Theme.hairline).padding(.leading, 58)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    rowIcon(appearanceIcon, danger: false)
+                    Text("外观")
+                        .font(.body)
+                        .foregroundStyle(Theme.foreground)
+                    Spacer(minLength: 0)
+                }
+                IOSToneSegmentedControl(
+                    items: AppAppearance.allCases,
+                    selection: appearanceBinding,
+                    label: \.label
+                )
+                .accessibilityLabel("外观")
             }
-            Divider().overlay(Theme.border).padding(.horizontal, 12).padding(.vertical, 4)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
+            Divider().overlay(Theme.hairline).padding(.horizontal, 12).padding(.vertical, 4)
             row(
                 icon: "rectangle.portrait.and.arrow.right",
                 title: "退出当前账号",
@@ -86,6 +113,17 @@ struct MeView: View {
 
     private enum Trailing { case none, chevron, value(String) }
 
+    private func rowIcon(_ icon: String, danger: Bool) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(danger ? Theme.danger : Theme.foreground)
+            .frame(width: 32, height: 32)
+            .background(
+                danger ? Theme.danger.opacity(0.10) : Theme.inset,
+                in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+            )
+    }
+
     private func row(
         icon: String,
         title: String,
@@ -95,14 +133,7 @@ struct MeView: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(danger ? Theme.danger : Theme.brand)
-                    .frame(width: 32, height: 32)
-                    .background(
-                        danger ? Theme.danger.opacity(0.10) : Theme.wash,
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    )
+                rowIcon(icon, danger: danger)
                 Text(title)
                     .font(.body)
                     .foregroundStyle(danger ? Theme.danger : Theme.foreground)
@@ -124,6 +155,6 @@ struct MeView: View {
             .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.row)
     }
 }

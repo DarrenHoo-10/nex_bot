@@ -4,6 +4,8 @@
 import type { CliContextUsage, CliEngine, CliPermissionMode, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
+import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
+import { parseNexKbArgs } from "./cli-kb-args.mjs";
 
 export type CliTeamRunStatus = "active" | "paused" | "finished" | "cancelled";
 export type CliTeamWorkerStatus = "starting" | "running" | "waiting" | "reported" | "stopped" | "failed";
@@ -182,6 +184,72 @@ export interface CliTeamFindingCount {
   count: number;
 }
 
+export type CliTeamCardKind =
+  | "task"
+  | "report"
+  | "review"
+  | "followup"
+  | "question"
+  | "answer"
+  | "nudge"
+  | "escalation"
+  | "done";
+
+export const CLI_TEAM_CARD_KINDS: readonly CliTeamCardKind[] = [
+  "task",
+  "report",
+  "review",
+  "followup",
+  "question",
+  "answer",
+  "nudge",
+  "escalation",
+  "done",
+];
+
+export interface CliTeamCard {
+  kind: CliTeamCardKind;
+  heading: string;
+  subtitle?: string;
+  actorEngine?: CliEngine;
+  actorLabel?: string;
+  targetEngine?: CliEngine;
+  targetLabel?: string;
+  targetSessionKey?: CliSessionKey;
+  sourceSessionKey?: CliSessionKey;
+  role?: string;
+  /** Assigned worker name on dispatch / follow-up cards (e.g. "agy-1"). */
+  assignee?: string;
+  /** Reporting or escalating worker name (e.g. "codex-1"). */
+  workerName?: string;
+  /** Corresponding task title for both dispatch and report cards. */
+  taskTitle?: string;
+  /** Concise task goal for dispatch cards. */
+  goal?: string;
+  outcome?: "succeeded" | "failed";
+  /** Concise summary ("摘要" / "简报") rendered directly on dispatch, report, review, and escalation cards. */
+  brief?: string;
+  /** Blocker or failure reason highlighted on failed/blocked/escalation cards. */
+  blocker?: string;
+  /** Assistance or decision needed from the lead/user when blocked or escalated. */
+  needsHelp?: string;
+  /** Severity breakdown for review cards (e.g., 2 P1, 1 P2). */
+  findingCounts?: CliTeamFindingCount[];
+  body?: string;
+  files?: string[];
+  findings?: CliTeamFinding[];
+}
+
+export interface CliTeamTaskBrief {
+  goal?: string;
+  brief: string;
+}
+
+export interface CliTeamBlockerInfo {
+  blocker?: string;
+  needsHelp?: string;
+}
+
 export function isRunLive(status: CliTeamRunStatus): boolean {
   return status === "active" || status === "paused";
 }
@@ -207,9 +275,23 @@ export function visibleTeamWorkers<T extends Pick<CliTeamWorkerView, "status"> &
 // Concise report/review briefing extraction (shared by Core & Web UI)
 
 const TEAM_HEADER_LINE_RE = /^\s*\[NexAgent team\]\s+From\s+[^\n]+(?:\r?\n)*/;
+const TEAM_WORKER_RULES_RE = /^\s*协作规则\s*[:：]\s*(?:\r?\n-\s[^\n]*)+(?:\r?\n)*/;
+const TEAM_POINTER_LINE_RE = /^\s*\[NexAgent\]\s+(?:The lead assigned you a task\.[\s\S]*|You have \d+ new team messages?\.[\s\S]*)$/;
 const TEAM_FOOTER_LINE_RE = /(?:\r?\n)+(?:如需跟进请运行|如果修改请运行|主控提示（|答复方式：|完成后请(?:再次)?运行|全部完成后运行)[^\n]*\s*$/;
 const REVIEW_STOP_HEADING_RE = /^(?:#{1,6}\s*|\*\*)?(?:验证范围|测试范围|测试情况|测试结果|复现环境|环境说明|验证记录|检查范围|详细过程|详细日志|verification(?:\s+scope)?|test(?:ing)?(?:\s+scope|\s+plan)?|environment)\b/i;
 const REPORT_STOP_HEADING_RE = /^(?:#{1,6}\s*|\*\*)?(?:验证范围|详细日志|完整输出|修改细节|verification(?:\s+scope)?|detailed\s+logs?|raw\s+output)\b/i;
+const TASK_META_LINE_RE = /^(?:任务|目录|工作目录|基线提交(?:（[^）]*）)?|工人代号|角色)\s*[:：]\s*[^\n]*$/;
+const TASK_SPEC_HEADING_RE = /^#{1,6}\s*(?:当前任务\s*[:：].*|任务说明|任务详情)\s*$/;
+const TASK_GOAL_LINE_RE = /^(?:[-*•]\s*|\d+[.)、]\s*)?(?:\*\*)?(?:任务目标|目标|目的|goal|objective)\s*[:：]\s*(.+)$/i;
+const TASK_GOAL_HEADING_RE = /^#{1,6}\s*(?:任务目标|目标|目的|goal|objective)\b/i;
+const TASK_ACTION_PREFIX_RE = /^(?:\*\*)?(?:任务内容|要做什么|工作内容|执行内容|具体任务|修改要求|要求|摘要|简报|说明|scope|summary|tasks?)\s*[:：]\s*(.+)$/i;
+const TASK_STOP_HEADING_RE = /^(?:#{1,6}\s*|\*\*)?(?:约束|限制|注意事项|输出要求|汇报要求|验证范围|验收标准|参考资料|背景细节|constraints?|notes?|references?)\b/i;
+const BLOCKER_LINE_RE = /^(?:[-*•]\s*|\d+[.)、]\s*)?(?:\*\*)?(?:阻塞原因|失败原因|异常原因|报错原因|卡点|阻塞|blocker|blocked(?:\s+by)?|failure(?:\s+reason)?)\s*[:：]\s*(.+)$/i;
+const BLOCKER_HEADING_RE = /^#{1,6}\s*(?:阻塞原因|失败原因|异常原因|阻塞|卡点|blocker|blocked(?:\s+by)?)\b/i;
+const NEEDS_HELP_LINE_RE = /^(?:[-*•]\s*|\d+[.)、]\s*)?(?:\*\*)?(?:需要协助|需协助|需要支持|需要确认|需要决策|需要主控|待确认|协助需求|请求协助|needs?(?:\s+help|\s+assistance|\s+input|\s+decision)?|help\s+needed|action\s+needed)\s*[:：]\s*(.+)$/i;
+const NEEDS_HELP_HEADING_RE = /^#{1,6}\s*(?:需要协助|需协助|需要支持|需要确认|需要决策|协助需求|needs?\s+help|help\s+needed|action\s+needed)\b/i;
+const BLOCKER_HINT_RE = /(?:阻塞|失败|无法|未能|超时|缺少|缺失|拒绝|不可达|报错|错误|异常|未通过|中断|停止|未汇报|待确认|blocked|failed|error|timeout|missing|denied|cannot)/i;
+const NEEDS_HELP_HINT_RE = /(?:需要[^。！？\n]{0,16}(?:协助|确认|支持|决策|提供|授权)|请(?:确认|协助|提供|决定|处理)|等待[^。！？\n]{0,16}(?:确认|处理|回复)|needs?\s+(?:help|input|decision|approval)|please\s+(?:confirm|provide|approve))/i;
 const FINDING_LINE_RE = /^\s*(?:\d+[.)、]|[-*•])\s*(?:\*\*)?(?:\[(P[0-3]|critical|high|medium|low|阻塞|严重|高|中|低)\]|(P[0-3]|critical|high|medium|low)(?=(?:\*\*)?[\s:：\-–—）)\u4e00-\u9fff])|(阻塞|严重|高|中|低)(?=优先级|(?:\*\*)?[\s:：\-–—）)]))/i;
 const CONCLUSION_LINE_RE = /^(?:\*\*)?(?:交付结论|审查结论|复审结论|总体结论|结论|摘要|简报|总结|summary|verdict|conclusion)\s*[:：]\s*(.+)$/i;
 
@@ -235,10 +317,16 @@ export function normalizeFindingSeverity(raw: string): { severity: string; label
   return { severity: clean || "medium", label: TEAM_FINDING_SEVERITY_LABEL[clean] ?? raw.trim().toUpperCase() };
 }
 
-/** Strips machine-directed `[NexAgent team] From ...` headers and command hint footers. */
+/** Returns true when `text` is only a machine-directed pointer line (`Run nex task` / `Run nex inbox`). */
+export function isTeamPointerLine(text: string): boolean {
+  return TEAM_POINTER_LINE_RE.test(text.trim());
+}
+
+/** Strips machine-directed `[NexAgent team] From ...` headers, worker-rules preambles, and command hint footers. */
 export function stripTeamMessageFraming(text: string): string {
   let out = text.trim();
   out = out.replace(TEAM_HEADER_LINE_RE, "");
+  out = out.replace(TEAM_WORKER_RULES_RE, "");
   // Strip one or more trailing command-hint lines added for the receiving LLM.
   for (let i = 0; i < 3; i++) {
     const next = out.replace(TEAM_FOOTER_LINE_RE, "");
@@ -408,6 +496,260 @@ export function buildTeamReportBrief(input: {
   };
 }
 
+function normalizeComparable(text: string): string {
+  return stripMarkdownLine(text).replace(/[。！？.!?；;：:]+$/g, "").toLowerCase();
+}
+
+/** Builds a concise task goal & action summary ("目标" + "要做什么") for dispatch and follow-up cards. */
+export function buildTeamTaskBrief(input: {
+  title?: string;
+  goal?: string;
+  brief?: string;
+  body?: string;
+}): CliTeamTaskBrief {
+  const cleanTitle = input.title ? stripMarkdownLine(input.title) : "";
+  const cleanedBody = input.body && !isTeamPointerLine(input.body) ? stripTeamMessageFraming(input.body) : "";
+  const explicitGoal = input.goal ? clipBriefText(stripMarkdownLine(stripTeamMessageFraming(input.goal)), 140) : "";
+  const explicitBrief = input.brief ? stripTeamMessageFraming(input.brief) : "";
+
+  const contentLines: string[] = [];
+  let inCode = false;
+  let pastLeadingMeta = false;
+  for (const raw of cleanedBody.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("```")) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode || !trimmed) continue;
+    if (!pastLeadingMeta && (TASK_META_LINE_RE.test(trimmed) || TASK_SPEC_HEADING_RE.test(trimmed))) {
+      continue;
+    }
+    pastLeadingMeta = true;
+    contentLines.push(trimmed);
+  }
+
+  let goal = explicitGoal;
+  let goalLineIndex = -1;
+  if (!goal) {
+    for (let i = 0; i < contentLines.length; i++) {
+      const line = contentLines[i]!;
+      const inline = TASK_GOAL_LINE_RE.exec(line);
+      if (inline?.[1]) {
+        const extracted = stripMarkdownLine(inline[1]);
+        if (extracted) {
+          goal = clipBriefText(extracted, 140);
+          goalLineIndex = i;
+          break;
+        }
+      }
+      if (TASK_GOAL_HEADING_RE.test(line)) {
+        for (let j = i + 1; j < contentLines.length; j++) {
+          const candidate = contentLines[j]!;
+          if (/^#{1,6}\s/.test(candidate)) break;
+          const clean = stripMarkdownLine(candidate.replace(/^\s*(?:[-*•]|\d+[.)、])\s+/, ""));
+          if (clean) {
+            goal = clipBriefText(clean, 140);
+            goalLineIndex = j;
+            break;
+          }
+        }
+        if (goal) break;
+      }
+    }
+  }
+  if (!goal && cleanTitle) {
+    goal = clipBriefText(cleanTitle, 120);
+  }
+
+  if (explicitBrief) {
+    const lines = explicitBrief
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 4);
+    return {
+      ...(goal ? { goal } : {}),
+      brief: clipBriefText(lines.join("\n"), 320),
+    };
+  }
+
+  const comparableGoal = goal ? normalizeComparable(goal) : "";
+  const comparableTitle = cleanTitle ? normalizeComparable(cleanTitle) : "";
+  const picked: string[] = [];
+  let inGoalSection = false;
+  for (let i = 0; i < contentLines.length; i++) {
+    const line = contentLines[i]!;
+    const isHeading = /^#{1,6}\s/.test(line);
+    if (isHeading) {
+      if (TASK_GOAL_HEADING_RE.test(line)) {
+        inGoalSection = true;
+        continue;
+      }
+      inGoalSection = false;
+      if (TASK_STOP_HEADING_RE.test(line)) {
+        if (picked.length > 0) break;
+        continue;
+      }
+      if (picked.length > 0) break;
+      continue;
+    }
+    if (i === goalLineIndex || inGoalSection) continue;
+    if (TASK_STOP_HEADING_RE.test(line)) {
+      if (picked.length > 0) break;
+      continue;
+    }
+    const clean = stripMarkdownLine(line);
+    if (!clean) continue;
+    const comparable = normalizeComparable(clean);
+    if (comparable && (comparable === comparableGoal || comparable === comparableTitle)) continue;
+
+    const isBullet = /^\s*(?:[-*•]|\d+[.)、])\s+/.test(line);
+    if (isBullet) {
+      const bulletBody = stripMarkdownLine(line.replace(/^\s*(?:[-*•]|\d+[.)、])\s+/, ""));
+      if (!bulletBody) continue;
+      const firstSentence = bulletBody.split(/(?<=[。！？；])\s*|(?<=[.!?])\s+/)[0] ?? bulletBody;
+      picked.push(`- ${clipBriefText(firstSentence, 95)}`);
+    } else {
+      const prefix = TASK_ACTION_PREFIX_RE.exec(clean);
+      const sentence = prefix?.[1]?.trim() || clean;
+      picked.push(clipBriefText(sentence, 140));
+    }
+    if (picked.length >= 3) break;
+  }
+
+  if (!picked.length && contentLines.length > 0) {
+    const fallbackLine = contentLines.find((line, idx) => {
+      if (idx === goalLineIndex || /^#{1,6}\s/.test(line)) return false;
+      const clean = stripMarkdownLine(line);
+      return Boolean(clean) && normalizeComparable(clean) !== comparableGoal;
+    });
+    if (fallbackLine) {
+      picked.push(clipBriefText(stripMarkdownLine(fallbackLine.replace(/^\s*(?:[-*•]|\d+[.)、])\s+/, "")), 160));
+    }
+  }
+
+  return {
+    ...(goal ? { goal } : {}),
+    brief: clipBriefText(picked.join("\n"), 280),
+  };
+}
+
+/** Extracts concise blocker reason ("阻塞原因") and assistance needed ("需要协助") for report/escalation cards. */
+export function extractTeamBlockerInfo(input: {
+  blocker?: string;
+  needsHelp?: string;
+  body?: string;
+  brief?: string;
+  kind?: CliTeamCardKind;
+  outcome?: "succeeded" | "failed";
+}): CliTeamBlockerInfo {
+  let blocker = input.blocker ? clipBriefText(stripMarkdownLine(stripTeamMessageFraming(input.blocker)), 180) : undefined;
+  let needsHelp = input.needsHelp ? clipBriefText(stripMarkdownLine(stripTeamMessageFraming(input.needsHelp)), 180) : undefined;
+
+  const sources = [input.body, input.brief]
+    .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0 && !isTeamPointerLine(entry))
+    .map((entry) => stripTeamMessageFraming(entry));
+
+  const scanExplicit = (text: string) => {
+    const lines: string[] = [];
+    let inCode = false;
+    for (const raw of text.split(/\r?\n/)) {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith("```")) {
+        inCode = !inCode;
+        continue;
+      }
+      if (!inCode && trimmed) lines.push(trimmed);
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (!blocker) {
+        const inline = BLOCKER_LINE_RE.exec(line);
+        if (inline?.[1]) {
+          const clean = stripMarkdownLine(inline[1]);
+          if (clean) blocker = clipBriefText(clean, 180);
+        } else if (BLOCKER_HEADING_RE.test(line)) {
+          for (let j = i + 1; j < lines.length; j++) {
+            const candidate = lines[j]!;
+            if (/^#{1,6}\s/.test(candidate)) break;
+            const clean = stripMarkdownLine(candidate.replace(/^\s*(?:[-*•]|\d+[.)、])\s+/, ""));
+            if (clean) {
+              blocker = clipBriefText(clean, 180);
+              break;
+            }
+          }
+        }
+      }
+      if (!needsHelp) {
+        const inline = NEEDS_HELP_LINE_RE.exec(line);
+        if (inline?.[1]) {
+          const clean = stripMarkdownLine(inline[1]);
+          if (clean) needsHelp = clipBriefText(clean, 180);
+        } else if (NEEDS_HELP_HEADING_RE.test(line)) {
+          for (let j = i + 1; j < lines.length; j++) {
+            const candidate = lines[j]!;
+            if (/^#{1,6}\s/.test(candidate)) break;
+            const clean = stripMarkdownLine(candidate.replace(/^\s*(?:[-*•]|\d+[.)、])\s+/, ""));
+            if (clean) {
+              needsHelp = clipBriefText(clean, 180);
+              break;
+            }
+          }
+        }
+      }
+      if (blocker && needsHelp) break;
+    }
+  };
+
+  for (const src of sources) {
+    scanExplicit(src);
+    if (blocker && needsHelp) break;
+  }
+
+  const isBlockedOrFailed = input.outcome === "failed" || input.kind === "escalation";
+  if (isBlockedOrFailed && (!blocker || !needsHelp)) {
+    const candidateLines: string[] = [];
+    for (const src of sources) {
+      let inCode = false;
+      for (const raw of src.split(/\r?\n/)) {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith("```")) {
+          inCode = !inCode;
+          continue;
+        }
+        if (inCode || !trimmed || /^#{1,6}\s/.test(trimmed)) continue;
+        candidateLines.push(trimmed);
+      }
+    }
+    if (!blocker) {
+      const hint = candidateLines.find((line) => !NEEDS_HELP_LINE_RE.test(line) && !FINDING_LINE_RE.test(line) && BLOCKER_HINT_RE.test(line));
+      const fallback = hint ?? candidateLines.find((line) => !NEEDS_HELP_LINE_RE.test(line));
+      if (fallback) {
+        const clean = stripMarkdownLine(fallback.replace(/^\s*(?:[-*•]|\d+[.)、])\s+/, ""));
+        if (clean) blocker = clipBriefText(clean, 160);
+      }
+    }
+    if (!needsHelp) {
+      const comparableBlocker = blocker ? normalizeComparable(blocker) : "";
+      const helpLine = candidateLines.find((line) => {
+        if (!NEEDS_HELP_HINT_RE.test(line)) return false;
+        const clean = stripMarkdownLine(line.replace(/^\s*(?:[-*•]|\d+[.)、])\s+/, ""));
+        return Boolean(clean) && normalizeComparable(clean) !== comparableBlocker;
+      });
+      if (helpLine) {
+        const clean = stripMarkdownLine(helpLine.replace(/^\s*(?:[-*•]|\d+[.)、])\s+/, ""));
+        if (clean) needsHelp = clipBriefText(clean, 160);
+      }
+    }
+  }
+
+  return {
+    ...(blocker ? { blocker } : {}),
+    ...(needsHelp ? { needsHelp } : {}),
+  };
+}
+
 export function isCliTeamCommand(value: unknown): value is CliTeamCommand {
   return typeof value === "string" && (CLI_TEAM_COMMANDS as readonly string[]).includes(value);
 }
@@ -442,7 +784,9 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (SHELL_META_RE.test(trimmed) || ESCAPED_QUOTE_RE.test(trimmed)) return null;
 
   const tokens: string[] = [];
+  const unquotedBackslash: boolean[] = [];
   let current = "";
+  let currentHasUnquotedBackslash = false;
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i]!;
@@ -458,15 +802,36 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
     if (/\s/.test(ch)) {
       if (current) {
         tokens.push(current);
+        unquotedBackslash.push(currentHasUnquotedBackslash);
         current = "";
+        currentHasUnquotedBackslash = false;
       }
       continue;
     }
+    if (ch === "\\") currentHasUnquotedBackslash = true;
     current += ch;
   }
   if (quote !== null) return null;
-  if (current) tokens.push(current);
+  if (current) {
+    tokens.push(current);
+    unquotedBackslash.push(currentHasUnquotedBackslash);
+  }
   if (tokens.length === 0) return null;
+
+  // Reject unquoted backslashes conservatively (POSIX shells interpret them as escapes that could
+  // hide a `--file` option outside `fileArgs`), permitting only unambiguous Windows paths already
+  // bound to `--file` / `--findings`.
+  const SAFE_WIN_PATH_RE = /^(?:[A-Za-z]:\\|\.\\|\.\.\\)[^\s]+$/;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!unquotedBackslash[i]) continue;
+    const tok = tokens[i]!;
+    const prev = i > 0 ? tokens[i - 1] : undefined;
+    const isFileFlagVal = (prev === "--file" || prev === "--findings") && SAFE_WIN_PATH_RE.test(tok) && !tok.includes("\\-");
+    const isEqFileFlagVal =
+      (tok.startsWith("--file=") && SAFE_WIN_PATH_RE.test(tok.slice("--file=".length)) && !tok.includes("\\-")) ||
+      (tok.startsWith("--findings=") && SAFE_WIN_PATH_RE.test(tok.slice("--findings=".length)) && !tok.includes("\\-"));
+    if (!isFileFlagVal && !isEqFileFlagVal) return null;
+  }
 
   const bin = tokens[0]!;
   if (!PURE_NEX_BIN_RE.test(bin)) return null;
@@ -490,6 +855,26 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       subcommand: parsedTodo.sub ? `todo ${parsedTodo.sub}` : "todo",
       tokens,
       fileArgs: parsedTodo.fileArgs,
+    };
+  }
+  if (sub === "memory") {
+    const parsedMemory = parseNexMemoryArgs(tokens.slice(2));
+    if (!parsedMemory.ok) return null;
+    return {
+      bin,
+      subcommand: parsedMemory.sub ? `memory ${parsedMemory.sub}` : "memory",
+      tokens,
+      fileArgs: parsedMemory.fileArgs,
+    };
+  }
+  if (sub === "kb") {
+    const parsedKb = parseNexKbArgs(tokens.slice(2));
+    if (!parsedKb.ok) return null;
+    return {
+      bin,
+      subcommand: parsedKb.sub ? `kb ${parsedKb.sub}` : "kb",
+      tokens,
+      fileArgs: parsedKb.fileArgs,
     };
   }
   if (sub !== "--help" && sub !== "-h" && !isCliTeamCommand(sub)) {

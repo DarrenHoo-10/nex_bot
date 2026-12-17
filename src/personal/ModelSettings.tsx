@@ -5,6 +5,7 @@ import { api, modelName, str, type Connection, type State } from "./api";
 import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
 import { ImageModelSettings } from "./ImageModelSettings";
 import { MemoryDashboard, useMemorySettings, type MemorySettings } from "./MemoryDashboard";
+import { LibraryPreferences } from "./LibraryPreferences";
 import { ProviderSettings } from "./ProviderSettings";
 import { RetrievalSettings } from "./RetrievalSettings";
 import { SummarySettings } from "./SummarySettings";
@@ -38,6 +39,7 @@ export function ModelSettingsPanels({ state, refresh, sectionId, category, openM
     <section id={`${sectionId}-memory`} hidden={category !== "memory"} aria-label="长期记忆" className="preferences-panel">
       <div className="preferences-panel-heading"><h2>长期记忆</h2></div>
       <MemoryDashboard state={state} active={category === "memory"} memory={memory} onConfigure={() => { setTab("general"); openModels(); }}/>
+      <LibraryPreferences active={category === "memory"}/>
     </section>
   </>;
 }

@@ -84,6 +84,8 @@ const flush = () => act(async () => { await new Promise((resolve) => setTimeout(
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
 const button = (label: string) => [...container.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === label || entry.getAttribute("aria-label") === label) ?? null;
 const push = (message: unknown) => act(async () => { socket.push(message); });
+/** A single choice shows its pick for a moment before the next question comes in. */
+const advance = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 480)); });
 const submit = (form: Element) => act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
 
 interface Rows { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; requests?: CliRequestView[] }
@@ -250,19 +252,23 @@ describe("request cards in the workspace", () => {
   it("steps through multi-question cards one at a time, auto-advances on single choice, and lets the user go back", async () => {
     await open();
     await push({ type: "requests", key: KEY, requests: [questionRequest({ id: "q1" })] });
-    // Step 1 of 2: only the first question is rendered; "下一题" is disabled until chosen
+    // Step 1 of 2: only the first question is live; moving on waits for an answer
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("1 / 2");
     expect(container.querySelector(".na-island-q-text")?.textContent).toBe("用哪个框架？");
-    expect(button("上一题")).toBeNull();
+    expect(button("上一题")!.hasAttribute("disabled")).toBe(true);
     expect(button("提交")).toBeNull();
     expect(button("下一题")!.hasAttribute("disabled")).toBe(true);
+    expect(button("继续")!.hasAttribute("disabled")).toBe(true);
 
-    // Picking a single-choice preset auto-advances to Step 2 of 2
+    // Picking a single-choice preset shows the pick, then advances to Step 2 of 2
     const step1Inputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
     await click(step1Inputs[1]); // Vue
+    expect(container.querySelector(".na-island-q-step")?.textContent).toBe("1 / 2");
+    expect(step1Inputs[1].checked).toBe(true);
+    await advance();
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 2");
     expect(container.querySelector(".na-island-q-text")?.textContent).toBe("要哪些功能？");
-    expect(button("上一题")).not.toBeNull();
+    expect(button("上一题")!.hasAttribute("disabled")).toBe(false);
     expect(button("提交")!.hasAttribute("disabled")).toBe(true);
 
     // Going back preserves the previous answer and changing it auto-advances again
@@ -271,6 +277,7 @@ describe("request cards in the workspace", () => {
     const backInputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
     expect(backInputs[1].checked).toBe(true);
     await click(backInputs[0]); // React -> auto-advances back to step 2
+    await advance();
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 2");
 
     // Step 2 is multi-select: select both checkboxes and submit
@@ -300,11 +307,11 @@ describe("request cards in the workspace", () => {
         }),
       ],
     });
-    expect(container.querySelector(".na-island-other-trigger")).toBeNull();
+    expect(container.querySelector(".na-island-other-input")).toBeNull();
     await click(container.querySelectorAll<HTMLInputElement>(".cli-request input")[0]);
+    await advance();
     // Step 2: optional 0-option question shows direct text input and "跳过"
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 3");
-    expect(container.querySelector(".na-island-other-trigger")).toBeNull();
     expect(container.querySelector<HTMLInputElement>(".na-island-other-input")).not.toBeNull();
     expect(button("跳过")!.hasAttribute("disabled")).toBe(false);
     await click(button("跳过"));
@@ -322,7 +329,7 @@ describe("request cards in the workspace", () => {
     expect(fixture.answerRequest).toHaveBeenCalledWith("q-strict", "allow", { "严格单选？": "是", "必填文本？": "完成" }, undefined);
   });
 
-  it("supports custom '其他' input for single-choice and multi-choice questions", async () => {
+  it("takes a typed answer from the last row of a single-choice question", async () => {
     await open();
     await push({
       type: "requests",
@@ -343,15 +350,16 @@ describe("request cards in the workspace", () => {
         }),
       ],
     });
-    const otherButton = container.querySelector(".na-island-other-trigger")!;
-    await click(otherButton);
     expect(button("提交")!.hasAttribute("disabled")).toBe(true);
+    const radios = [...container.querySelectorAll<HTMLInputElement>('.cli-request input[type="radio"]')];
+    await click(radios[0]); // React, then typing replaces it
     const customInput = container.querySelector<HTMLInputElement>(".na-island-other-input")!;
     expect(customInput).not.toBeNull();
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(customInput, "SolidJS");
       customInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    expect(radios[0].checked).toBe(false);
     expect(button("提交")!.hasAttribute("disabled")).toBe(false);
     await click(button("提交"));
     await flush();

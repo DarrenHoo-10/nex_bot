@@ -17,15 +17,18 @@ import { recallSchema, WORKING_NOTE_TOKENS } from "./recall-schema.ts";
 import { routineSchema } from "./routine-schema.ts";
 import { memoryAlertSchema, memoryClassSchema, memoryCleanupSchema, memoryFallbackSchema, nexagentMemorySchema, rebuildMemories, topicSchema } from "./topic-schema.ts";
 import { memoryLibrarySchema } from "./memory-library-schema.ts";
+import { applyUnifiedMemorySchema, memoryVectorsV96Sql, unifiedMemorySchemaSql } from "./unified-memory-schema.ts";
 import { applyTreeSchema, treeMigrationSql } from "./topic-tree-schema.ts";
 import { accessMigrationSql, applyAccessSchema, applyResidentSchema, residentMigrationSql } from "./topic-access-schema.ts";
 import { clipTokens, tokens } from "./token-estimate.ts";
 import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
-import { todoInboxSchema, todoSchema } from "./todo-schema.ts";
+import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
+import { botLinkSchema } from "./cli-agents/bot-link-schema.ts";
+import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
 import { reasoningLevels, parseReasoningChoice, parseReasoningLevels, resolveReasoning } from "./reasoning.ts";
@@ -147,8 +150,8 @@ export class CoreStore {
         this.insert("schema_migrations", { version: 4, checksum: hash(lifecycle), applied_at: now() });
       });
     }
-    // Preserve the policy sets and checksums used by historical migrations.
-    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && !action.startsWith("group.") && !isSkillMutation(action));
+    // Preserve the policy sets and checksums used by historical migrations (tools added later stay out of them).
+    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "cli.review" && action !== "cli.assign" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=5")) {
       const clientSql = readFileSync(new URL("./client-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {
@@ -920,6 +923,30 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(schema);
       this.run(backfill, connection, connection);
       this.insert("schema_migrations", { version: 95, checksum: hash(schema + backfill), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=96")) {
+      this.db.exec("PRAGMA foreign_keys=OFF");
+      try {
+        this.transaction(() => {
+          applyUnifiedMemorySchema(this.db);
+          if (this.get("PRAGMA foreign_key_check")) throw new Error("统一记忆与知识库迁移外键校验失败");
+          this.insert("schema_migrations", { version: 96, checksum: hash(unifiedMemorySchemaSql + memoryVectorsV96Sql), applied_at: now() });
+        });
+      } finally {
+        this.db.exec("PRAGMA foreign_keys=ON");
+      }
+    }
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=97")) this.transaction(() => {
+      this.db.exec(todoAttachmentsSchema);
+      this.insert("schema_migrations", { version: 97, checksum: hash(todoAttachmentsSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=98")) this.transaction(() => {
+      this.db.exec(botLinkSchema);
+      this.insert("schema_migrations", { version: 98, checksum: hash(botLinkSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=99")) this.transaction(() => {
+      this.db.exec(cliAttentionSchema);
+      this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

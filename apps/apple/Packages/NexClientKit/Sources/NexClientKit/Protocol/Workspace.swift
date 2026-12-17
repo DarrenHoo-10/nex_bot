@@ -43,6 +43,25 @@ public struct Bot: RowBacked {
     private func jsonField(_ key: String) -> JSONValue? { parseJSONText(row.string(key)) }
     /// First visible character, for avatar initials.
     public var initials: String { String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
+    /// The user's designated main Bot (`is_main`). Core lists it first.
+    public var isMain: Bool { row.bool("is_main") ?? false }
+    /// When the Bot was created (`created_at`), nil on older Cores.
+    public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
+    /// Folders this Bot looks after (`projects`). Only the workspace owner gets them; nil from older Cores or other accounts.
+    public var projects: [BotProject]? { row["projects"]?.arrayValue.map { $0.compactMap(\.objectValue).map(BotProject.init) } }
+    /// Earliest-created Bot's id (stable default-avatar anchor unaffected by main-Bot pinning), falling back to `bots.first?.id`.
+    public static func firstCreatedID(in bots: [Bot]) -> String? {
+        var bestID: String?
+        var bestAt = Double.infinity
+        for bot in bots {
+            guard let at = bot.row.double("created_at"), at.isFinite else { continue }
+            if bestID == nil || at < bestAt {
+                bestAt = at
+                bestID = bot.id
+            }
+        }
+        return bestID ?? bots.first?.id
+    }
 }
 
 /// A pending approval (`approvals[]`). Decide with the committed ``argumentHash``.
@@ -68,6 +87,8 @@ public struct Approval: RowBacked {
     /// True when Core disables "始终允许" (e.g. cross-origin secret usage).
     public var rememberDisabled: Bool { row.bool("remember_disabled") ?? false }
     public var canRemember: Bool { !rememberDisabled && rememberLabel != nil }
+    /// True when this pending approval is a task plan proposal (`plan.propose`).
+    public var isPlanProposal: Bool { toolName == "plan.propose" }
 }
 
 public struct ApprovalRule: RowBacked {
@@ -107,15 +128,21 @@ public struct AgentTask: RowBacked {
 public struct CliAgentsSummary: Codable, Sendable, Hashable {
     public var waiting: Int
     public var running: Int
-    public init(waiting: Int = 0, running: Int = 0) {
+    /// Sessions that need the user (error, needs_you, decide). Nil from Cores without attention tracking.
+    public var needsYou: Int?
+    public init(waiting: Int = 0, running: Int = 0, needsYou: Int? = nil) {
         self.waiting = waiting
         self.running = running
+        self.needsYou = needsYou
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         waiting = c.lenient(.init("waiting"))?.intValue ?? 0
         running = c.lenient(.init("running"))?.intValue ?? 0
+        needsYou = c.lenient(.init("needsYou"))?.intValue
     }
+    /// The Agent tab badge: what needs the user, or the waiting count from older Cores.
+    public var badge: Int { needsYou ?? waiting }
 }
 
 /// `GET /api/state`. Unknown fields are ignored; collections are typed wrappers over open rows (`row` keeps every column).
@@ -131,6 +158,8 @@ public struct WorkspaceState: Codable, Sendable {
     public var occurrences: [RoutineOccurrence]
     /// Background jobs, open first then recent (`jobs`). Empty on Cores that predate them.
     public var jobs: [Job] = []
+    /// Task plans of the open assistant's recent tasks (`plans`). Empty on older Cores.
+    public var plans: [NexBotPlan] = []
     public var devices: [Device]
     public var delegations: [Delegation]
     public var onlineDevices: [String]
@@ -172,7 +201,7 @@ public struct WorkspaceState: Codable, Sendable {
     /// `imageModelSelection`: the models offered for image generation (always a list; OpenAI-compatible connections only).
     public var imageModelSelection: ModelVisibility = ModelVisibility(models: [])
 
-    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, wecom: WecomState? = nil, jobs: [Job] = []) {
+    public init(sync: SyncIdentity, bots: [Bot] = [], approvals: [Approval] = [], tasks: [AgentTask] = [], conversations: [Row] = [], routines: [Routine] = [], occurrences: [RoutineOccurrence] = [], devices: [Device] = [], delegations: [Delegation] = [], onlineDevices: [String] = [], connectors: [ConnectorView] = [], memories: [Memory] = [], journal: [JournalEntry] = [], usage: [Usage] = [], config: ModelConfig? = nil, node: NodeState? = nil, memoryEngine: MemoryEngineStatus? = nil, memoryPlugin: MemoryPluginState? = nil, directory: [Row] = [], hostDeviceID: String? = nil, address: String = "", dataDir: String = "", runtime: String = "", lanEnabled: Bool = false, modelVisibility: ModelVisibility = ModelVisibility(), feishu: FeishuState? = nil, wecom: WecomState? = nil, jobs: [Job] = [], plans: [NexBotPlan] = []) {
         self.sync = sync; self.bots = bots; self.approvals = approvals; self.tasks = tasks; self.conversations = conversations
         self.routines = routines; self.occurrences = occurrences; self.devices = devices; self.delegations = delegations; self.onlineDevices = onlineDevices
         self.connectors = connectors; self.memories = memories; self.journal = journal; self.usage = usage; self.config = config; self.node = node
@@ -180,6 +209,7 @@ public struct WorkspaceState: Codable, Sendable {
         self.address = address; self.dataDir = dataDir; self.runtime = runtime; self.lanEnabled = lanEnabled; self.modelVisibility = modelVisibility; self.feishu = feishu
         self.wecom = wecom
         self.jobs = jobs
+        self.plans = plans
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -192,6 +222,7 @@ public struct WorkspaceState: Codable, Sendable {
         conversations = rows("conversations"); routines = rows("routines").map(Routine.init); occurrences = rows("occurrences").map(RoutineOccurrence.init)
         delegations = rows("delegations").map(Delegation.init)
         jobs = rows("jobs").map(Job.init)
+        plans = rows("plans").map(NexBotPlan.init)
         onlineDevices = c.lenient(.init("onlineDevices"))?.arrayValue?.compactMap(\.stringValue) ?? []
         let online = Set(onlineDevices)
         devices = rows("devices").map { Device(row: $0, online: online.contains($0.string("id") ?? "")) }
@@ -251,6 +282,13 @@ public struct WorkspaceState: Codable, Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
     public func jobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID } }
+    /// Task plans belonging to `botID`.
+    public func plans(botID: String) -> [NexBotPlan] { plans.filter { $0.botID == botID } }
+    /// Matching plan for a pending `plan.propose` approval, falling back to parsing its arguments.
+    public func plan(for approval: Approval) -> NexBotPlan? {
+        guard approval.isPlanProposal else { return nil }
+        return plans.first(where: { $0.approvalID == approval.id }) ?? NexBotPlan.fromApproval(approval)
+    }
     /// Jobs that still need the assistant or the user.
     public func openJobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID && $0.isOpen } }
     public func job(_ id: String) -> Job? { jobs.first { $0.id == id } }
@@ -287,6 +325,8 @@ public struct ToolStep: RowBacked {
     public var summary: String { row.string("summary") ?? "" }
     public var preview: String { row.string("preview") ?? "" }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
+    /// `device.computer` / `device.phone`: Core sets `screen: true` when the step returned a screen image.
+    public var screen: Bool { row.bool("screen") ?? false }
     /// Collapsed row label, e.g. 检索记忆.
     public var label: String { ToolLabels.label(for: toolName) }
 }
@@ -329,6 +369,10 @@ public struct AgentMessage: RowBacked {
     }
     /// Structured secret fill/reveal card projected by Core on `secret:*` messages.
     public var secretCard: SecretCardView? { row["secret"].flatMap(SecretCardView.decode(from:)) }
+    /// Material the assistant's lookups returned for this reply (`references`).
+    public var references: TaskReferences? { TaskReferences(row: row["references"]?.objectValue) }
+    /// Recommendation / connection cards under this reply (`asks`).
+    public var asks: [TaskAsk] { row["asks"]?.arrayValue?.compactMap(\.objectValue).compactMap(TaskAsk.init(row:)) ?? [] }
     /// The report text without its first line, which repeats the title.
     public var jobReportBody: String {
         guard content.hasPrefix("后台任务「"), let end = content.firstIndex(of: "\n") else { return content.hasPrefix("后台任务「") ? "" : content }

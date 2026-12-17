@@ -47,17 +47,6 @@ private struct ShelfSearch: Equatable {
     let retry: Int
 }
 
-struct LibraryAppearancePicker: View {
-    @AppStorage("nexbot.dark") private var appearance = "system"
-    var body: some View {
-        Picker("外观", selection: $appearance) {
-            Text("跟随系统").tag("system")
-            Text("浅色").tag("light")
-            Text("深色").tag("dark")
-        }
-    }
-}
-
 struct LibraryNotice: View {
     let model: LibraryModel
     var body: some View {
@@ -83,12 +72,17 @@ struct MemoryBookshelf: View {
     @State private var collapsed = false
     @State private var sort = ShelfSort.original
     @State private var grid = true
-    @State private var confirmComposition = false
     @State private var query = ""
     @State private var hits: [LibrarySearchHit]?
     @State private var searchError: String?
     @State private var retry = 0
     @State private var selection: ShelfItem?
+    @State private var showingCreateBook = false
+    @State private var newBookTitle = ""
+    @State private var newBookDesc = ""
+    @State private var newBookContent = ""
+    @State private var creatingBook = false
+    @State private var createBookError: String?
     @FocusState private var searching: Bool
 
     private var books: [LibraryBookSummary] {
@@ -138,10 +132,7 @@ struct MemoryBookshelf: View {
         .libraryBack(back)
         .libraryFind(enabled: visible && !browsing && !searching && selection == nil) { searching = true }
         .sheet(item: $selection) { selected in LibraryItemSheet(model: model, itemID: selected.id) }
-        .alert("开启后台整理？", isPresented: $confirmComposition) {
-            Button("取消", role: .cancel) {}
-            Button("开启") { changeOption(true) }
-        } message: { Text("后台整理章节会额外调用记忆模型。") }
+        .sheet(isPresented: $showingCreateBook) { createBookSheet }
         .onChange(of: shelf.revision) { _, _ in
             selection = nil
             if case .contributor(let name) = section, !contributors.contains(where: { $0.name == name }) { select(.books) }
@@ -167,7 +158,7 @@ struct MemoryBookshelf: View {
                     HStack(spacing: 8) {
                         Image(systemName: "chevron.left").font(.caption)
                         BrandMark(size: 29)
-                        Text("NexBot").font(.system(size: 19, weight: .bold))
+                        Text("NexBot").font(Theme.font(19, weight: .semibold))
                     }
                 }
                 .accessibilityLabel("返回 NexBot")
@@ -187,16 +178,15 @@ struct MemoryBookshelf: View {
                     }
                 }
             }
-            Divider()
-            HStack {
-                if let name = model.workspace.account?.displayName, !name.isEmpty {
+            if let name = model.workspace.account?.displayName, !name.isEmpty {
+                Divider()
+                HStack {
                     Text(verbatim: String(name.prefix(1))).font(.headline).foregroundStyle(Theme.brandInk)
                         .frame(width: 32, height: 32).background(Theme.brandSoft, in: Circle())
                     Text(verbatim: name).font(.body.weight(.medium)).lineLimit(1)
-                }
-                Spacer()
-                options
-            }.padding(.horizontal, 6).padding(.bottom, 16)
+                    Spacer()
+                }.padding(.horizontal, 6).padding(.bottom, 16)
+            }
         }
         .buttonStyle(.plain).padding(.horizontal, 13).background(Theme.background)
         .overlay(alignment: .trailing) { Divider() }
@@ -225,7 +215,7 @@ struct MemoryBookshelf: View {
                             if name == "NexAgent" { Image(systemName: "terminal") }
                             else { Text(verbatim: String(name.prefix(1))) }
                         }
-                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.brandInk)
+                        .font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.brandInk)
                         .frame(width: 26, height: 26).background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8))
                     } else { Image(systemName: value.icon).frame(width: 26) }
                     Text(verbatim: value.title).lineLimit(1)
@@ -235,7 +225,7 @@ struct MemoryBookshelf: View {
                             .font(.subheadline).monospacedDigit().foregroundStyle(Theme.muted)
                     }
                 }
-                .font(.system(size: 15, weight: active ? .semibold : .regular))
+                .font(Theme.font(15, weight: active ? .semibold : .regular))
                 .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
                 .padding(.horizontal, 11).frame(minHeight: 44)
                 .background(active ? Theme.card : Color.clear, in: RoundedRectangle(cornerRadius: 11))
@@ -245,20 +235,51 @@ struct MemoryBookshelf: View {
         }
     }
 
-    @ViewBuilder private var menuOptions: some View {
-        Button { Task { await model.refresh() } } label: { Label("刷新知识库", systemImage: "arrow.clockwise") }
-        LibraryAppearancePicker()
-        Toggle("后台整理章节（额外调用记忆模型）", isOn: Binding(get: { shelf.composeEnabled }, set: { enabled in
-            if enabled { confirmComposition = true } else { changeOption(false) }
-        }))
-        .disabled(model.savingOption || (!shelf.enabled && !shelf.composeEnabled))
-    }
-
-    private func changeOption(_ enabled: Bool) { Task { await model.setComposition(enabled) } }
-
-    private var options: some View {
-        Menu { menuOptions } label: { Image(systemName: "gearshape").frame(width: 36, height: 40) }
-            .libraryMenuStyle().accessibilityLabel("知识库设置").help("知识库设置")
+    private var createBookSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("新建知识库").font(.headline)
+                Spacer()
+                Button("取消") { showingCreateBook = false }.buttonStyle(.plain)
+            }
+            TextField("书名（例如：前端规范）", text: $newBookTitle).textFieldStyle(.roundedBorder)
+            TextField("简介（可选）", text: $newBookDesc).textFieldStyle(.roundedBorder)
+            TextEditor(text: $newBookContent)
+                .font(.system(.body, design: .monospaced))
+                .frame(minHeight: 160)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.border, lineWidth: 1))
+            if let createBookError {
+                Text(createBookError).font(.footnote).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button(creatingBook ? "创建中…" : "创建") {
+                    let trimmed = newBookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { createBookError = "请填写书名"; return }
+                    creatingBook = true; createBookError = nil
+                    let desc = newBookDesc.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let body = newBookContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        defer { creatingBook = false }
+                        do {
+                            let created = try await model.workspace.client.createLibraryBook(
+                                title: trimmed,
+                                description: desc.isEmpty ? nil : desc,
+                                indexContent: body.isEmpty ? "# \(trimmed)\n\n待补充索引与专题页。" : body
+                            )
+                            showingCreateBook = false
+                            await model.refresh()
+                            open(LibraryRoute(bookID: created.bookId))
+                        } catch {
+                            createBookError = CoreError.wrap(error).message
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent).disabled(creatingBook)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 340, idealWidth: 480)
     }
 
     private var navigationMenu: some View {
@@ -271,9 +292,10 @@ struct MemoryBookshelf: View {
                     }
                 }
             }
-            Divider()
-            if collapsed { Button("展开导航") { collapsed = false } }
-            menuOptions
+            if collapsed {
+                Divider()
+                Button("展开导航") { collapsed = false }
+            }
         } label: { Image(systemName: "line.3.horizontal").frame(width: 36, height: 44) }
         .libraryMenuStyle().accessibilityLabel("知识库导航")
     }
@@ -287,13 +309,17 @@ struct MemoryBookshelf: View {
                     navigationMenu
                 }
                 Text(verbatim: section == .books ? "知识库" : section.title)
-                    .font(.system(size: compact ? 20 : 26, weight: .bold)).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
+                    .font(Theme.font(compact ? 20 : 26, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
                 if section == .books, !browsing {
                     Text("\(books.count) 本书 · \(chapters.count) 章").font(.subheadline)
                         .foregroundStyle(Theme.muted).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
                 }
                 Spacer(minLength: 0)
                 if !browsing && !compact { searchBox.frame(minWidth: 150, idealWidth: 250, maxWidth: 300) }
+                Button {
+                    newBookTitle = ""; newBookDesc = ""; newBookContent = ""; createBookError = nil; showingCreateBook = true
+                } label: { Image(systemName: "plus").frame(width: 35, height: 40).contentShape(Rectangle()) }
+                .buttonStyle(.plain).help("新建知识库").accessibilityLabel("新建知识库")
                 if section == .books && !browsing && term.isEmpty { viewOptions }
             }
             if !browsing && compact { searchBox }

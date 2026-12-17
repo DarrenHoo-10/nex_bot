@@ -1,27 +1,27 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDownWideNarrow, ArrowLeft, BookOpen, Bot, Check, ChevronRight, History, Inbox, Layers, LayoutGrid,
-  List, LockKeyhole, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, Search, Settings, SquareTerminal, Star, X,
+  List, LockKeyhole, Menu, PanelLeftClose, PanelLeftOpen, Plus, Search, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { LibraryBookSummary, LibrarySearchHit, MemoryShelf } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { BrandMark } from "./components/BrandMark";
 import { libraryCovers } from "./library-covers";
 import {
-  ChapterStar, fullDate, Highlight, LibraryStatus, postLibrary, shortDate, ThemeChoices, useLibraryControls,
-  type LibraryControls, type LibrarySettings, type ReadingTarget, type UpdateReading,
+  ChapterStar, fullDate, Highlight, LibraryStatus, postLibrary, shortDate, useLibraryControls,
+  type LibraryControls, type ReadingTarget, type UpdateReading,
 } from "./library-ui";
 
 interface Props {
   active: boolean;
   shelf: MemoryShelf;
-  userName: string;
   controls: LibraryControls;
-  settings: LibrarySettings;
+  /** NexBot's own account row (name → account menu, gear → Settings); the library has no settings of its own. */
+  account(compact: boolean): ReactNode;
   onExit(): void;
   onSettings(): void;
+  /** Reloads the shelf, e.g. after a new book is created. */
   refresh(): void;
-  compose(enabled: boolean): Promise<void>;
   update: UpdateReading;
   checkAccess(error: unknown): boolean;
   open(target: ReadingTarget): void;
@@ -79,14 +79,18 @@ function useSearch(query: string, revision: string, active: boolean, checkAccess
   return { results: current, retry: () => setAttempt(value => value + 1) };
 }
 
-export function LibraryShelf({ active, shelf, controls, userName, settings, onExit, onSettings, refresh, compose, update, checkAccess, open, browse }: Props) {
+export function LibraryShelf({ active, shelf, controls, account, onExit, onSettings, refresh, update, checkAccess, open, browse }: Props) {
   const [area, setArea] = useState<Area>("home");
   const [order, setOrder] = useState<Order>("default");
   const [list, setList] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const [menu, setMenu] = useState<"nav" | "sort" | "settings">();
-  const [composing, setComposing] = useState(false);
+  const [menu, setMenu] = useState<"nav" | "sort" | "create">();
   const [query, setQuery] = useState("");
+  const [newTitle, setNewTitle] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [newContent, setNewContent] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const lastOpened = useRef<HTMLElement | null>(null);
@@ -185,7 +189,7 @@ export function LibraryShelf({ active, shelf, controls, userName, settings, onEx
 
   return <div className="lib-shelf" hidden={!active} data-collapsed={collapsed} data-menu={menu}>
     {menu === "nav" && <button type="button" className="lib-veil" aria-label="关闭侧栏" onClick={dismiss}/>}
-    <aside className="lib-rail" aria-label="知识库导航" inert={menu === "settings" || menu === "sort"}>
+    <aside className="lib-rail" aria-label="知识库导航" inert={menu === "sort"}>
       <div className="lib-brand">
         <button type="button" title="返回 NexBot" aria-label="返回 NexBot" onClick={onExit}><ArrowLeft size={16}/><BrandMark size={34}/><strong>NexBot</strong></button>
         <button className="lib-icon lib-collapse" type="button" aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
@@ -200,13 +204,9 @@ export function LibraryShelf({ active, shelf, controls, userName, settings, onEx
       {contributors.length > 0 && <><h2>记忆来源</h2><nav className="lib-contributors" aria-label="按来源查看">
         {contributors.map(([name, amount]) => chooseArea({ contributor: name }, name, name === "NexAgent" ? SquareTerminal : Bot, String(amount)))}
       </nav></>}
-      <div className="lib-account">
-        <span className="lib-avatar" aria-hidden="true">{[...userName][0]}</span><strong translate="no">{userName}</strong>
-        <button type="button" className="lib-icon" aria-label="刷新知识库" title="刷新知识库" onClick={refresh}><RefreshCw size={16}/></button>
-        <button type="button" className="lib-icon" aria-label="知识库设置" title="知识库设置" onClick={() => setMenu("settings")}><Settings size={17}/></button>
-      </div>
+      <div className="lib-account">{account(collapsed)}</div>
     </aside>
-    <div className="lib-collection" inert={menu === "nav" || menu === "settings"}>
+    <div className="lib-collection" inert={menu === "nav"}>
       {menu === "sort" && <button type="button" className="lib-veil" aria-label="关闭排序" onClick={dismiss}/>}
       <header className="lib-topbar">
         <button type="button" className="lib-icon lib-mobile" ref={menuButton} aria-expanded={menu === "nav"} aria-label="打开侧栏" onClick={() => setMenu("nav")}><Menu size={19}/></button>
@@ -219,6 +219,9 @@ export function LibraryShelf({ active, shelf, controls, userName, settings, onEx
             }}/>
           {query ? <button type="button" className="lib-icon" aria-label="清空搜索" onClick={clear}><X size={15}/></button> : <kbd>/</kbd>}
         </div>
+        <button type="button" className="lib-icon" aria-label="新建知识库" title="新建知识库" onClick={() => {
+          setNewTitle(""); setNewDesc(""); setNewContent(""); setCreateError(""); setMenu("create");
+        }}><Plus size={18}/></button>
         {area === "home" && !needle && books.length > 0 && <>
           <div className="lib-sort">
             <button type="button" className="lib-icon" aria-label="排序" title="排序" aria-expanded={menu === "sort"} onClick={() => setMenu(menu === "sort" ? undefined : "sort")}><ArrowDownWideNarrow size={18}/></button>
@@ -278,16 +281,35 @@ export function LibraryShelf({ active, shelf, controls, userName, settings, onEx
         </div>
       </div>
     </div>
-    {menu === "settings" && <>
-      <button type="button" className="lib-veil" aria-label="关闭知识库设置" onClick={dismiss}/>
-      <section className="lib-settings" aria-label="知识库设置" role="dialog" aria-modal="true">
-        <div className="lib-panel-heading"><h2>知识库设置</h2><button ref={closeMenu} type="button" className="lib-icon" aria-label="关闭" onClick={dismiss}><X size={18}/></button></div>
-        <ThemeChoices {...settings}/>
-        <label className="lib-preference">后台整理章节（额外调用记忆模型）
-          <input type="checkbox" checked={shelf.composeEnabled} disabled={composing || (!shelf.enabled && !shelf.composeEnabled)}
-            onChange={event => { setComposing(true); void compose(event.target.checked).finally(() => setComposing(false)); }}/>
-        </label>
-        <button type="button" className="lib-link" onClick={onSettings}>长期记忆设置<ChevronRight size={14}/></button>
+    {menu === "create" && <>
+      <button type="button" className="lib-veil lib-shaded" aria-label="关闭新建知识库" onClick={dismiss}/>
+      <section className="lib-editor-modal" role="dialog" aria-modal="true" aria-label="新建知识库">
+        <div className="lib-panel-heading"><h2>新建知识库</h2><button className="lib-icon" type="button" aria-label="关闭" onClick={dismiss} ref={closeMenu}><X size={18}/></button></div>
+        <div className="lib-editor-body">
+          <label className="lib-field"><span>书名</span><input value={newTitle} maxLength={200} placeholder="例如：前端规范" onChange={e => setNewTitle(e.target.value)}/></label>
+          <label className="lib-field"><span>简介（可选）</span><input value={newDesc} maxLength={500} onChange={e => setNewDesc(e.target.value)}/></label>
+          <label className="lib-field"><span>索引页正文（Markdown）</span><textarea rows={10} value={newContent} placeholder="可先写总览并用 [[专题页]] 建立互链" onChange={e => setNewContent(e.target.value)}/></label>
+          {createError && <p className="lib-editor-error" role="alert">{createError}</p>}
+        </div>
+        <div className="lib-editor-actions">
+          <div className="lib-editor-spacer"/>
+          <button type="button" disabled={creating} onClick={dismiss}>取消</button>
+          <button type="button" className="lib-primary" disabled={creating} onClick={() => {
+            if (!newTitle.trim()) { setCreateError("请填写书名"); return; }
+            setCreating(true); setCreateError("");
+            void postLibrary("create-book", {
+              title: newTitle.trim(),
+              ...(newDesc.trim() ? { description: newDesc.trim() } : {}),
+              indexContent: newContent.trim() || `# ${newTitle.trim()}\n\n待补充索引与专题页。`,
+            }).then(res => {
+              dismiss();
+              refresh();
+              open({ bookId: res.bookId, ...(res.warnings[0] ? { notice: res.warnings[0] } : {}) });
+            }).catch((error: unknown) => {
+              if (!checkAccess(error)) setCreateError(userErrorText(error, "创建失败"));
+            }).finally(() => setCreating(false));
+          }}>{creating ? "创建中…" : "创建"}</button>
+        </div>
       </section>
     </>}
   </div>;

@@ -19,15 +19,15 @@ struct LogoutConfirmation: View {
                 Image(systemName: "rectangle.portrait.and.arrow.right").font(.system(size: 19, weight: .regular)).foregroundStyle(Theme.brand)
                     .frame(width: 44, height: 44)
                     .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                Text("退出当前账号？").font(.system(size: 20, weight: .bold)).padding(.top, 18)
-                Text("退出后需要重新登录。你的聊天和助手会保留。").font(.system(size: 12)).foregroundStyle(Theme.muted).padding(.top, 12)
+                Text("退出当前账号？").font(Theme.font(20, weight: .semibold)).padding(.top, 18)
+                Text("退出后需要重新登录。你的聊天和助手会保留。").font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top, 12)
                 if let error {
-                    Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger).padding(.top, 12).accessibilityIdentifier("logout-error")
+                    Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger).padding(.top, 12).accessibilityIdentifier("logout-error")
                 }
                 HStack(spacing: 10) {
                     Spacer()
                     Button(action: close) {
-                        Text("取消").font(.system(size: 12)).foregroundStyle(Theme.foreground)
+                        Text("取消").font(Theme.font(12)).foregroundStyle(Theme.foreground)
                             .padding(.horizontal, 18).frame(height: 38)
                             .background(Theme.card, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.border))
@@ -37,7 +37,7 @@ struct LogoutConfirmation: View {
                     .focused($cancelFocused).focusEffectDisabled()
                     .keyboardShortcut(.defaultAction)
                     Button(action: run) {
-                        Text(pending ? "正在退出…" : "退出登录").font(.system(size: 12, weight: .medium)).foregroundStyle(.white)
+                        Text(pending ? "正在退出…" : "退出登录").font(Theme.font(12, weight: .medium)).foregroundStyle(.white)
                             .padding(.horizontal, 18).frame(height: 38)
                             .background(Theme.brand, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .opacity(pending ? 0.7 : 1)

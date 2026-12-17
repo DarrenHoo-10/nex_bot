@@ -42,7 +42,7 @@ struct SessionFindBar: View {
 
                 TextField("在会话中查找…", text: $query)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .foregroundStyle(ink)
                     .focused($focused)
                     .frame(minWidth: 150, idealWidth: 200, maxWidth: 260)
@@ -71,7 +71,7 @@ struct SessionFindBar: View {
                             } else {
                                 Image(systemName: "clock.arrow.circlepath").font(.system(size: 10.5))
                             }
-                            Text("更早").font(.system(size: 11))
+                            Text("更早").font(Theme.font(11))
                         }
                         .foregroundStyle(muted)
                         .padding(.horizontal, 6).padding(.vertical, 3)
@@ -117,7 +117,7 @@ struct SessionFindBar: View {
 
             if let snippet = activeSnippet, !snippet.text.isEmpty {
                 Text(highlightedSnippet(snippet))
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(muted)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -146,7 +146,7 @@ struct SessionFindBar: View {
         if let range = Range(startIdx..<endIdx, in: attributed) {
             attributed[range].foregroundColor = ink
             attributed[range].backgroundColor = Color.orange.opacity(0.28)
-            attributed[range].font = .system(size: 11.5, weight: .semibold)
+            attributed[range].font = Theme.font(11.5, weight: .semibold)
         }
         return attributed
     }

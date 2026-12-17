@@ -12,7 +12,7 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("设置").font(.system(size: 28, weight: .bold))
+            Text("设置").font(Theme.font(28, weight: .semibold))
             HStack(alignment: .top, spacing: 44) {
                 VStack(spacing: 4) {
                     ForEach(SettingsCategory.allCases, id: \.self) { item in
@@ -21,7 +21,7 @@ struct SettingsView: View {
                 }
                 .frame(width: 192)
                 ZStack(alignment: .topLeading) {
-                    pane(.account) { scroll { AccountPane { confirmingLogout = true } } }
+                    pane(.account) { scroll { AccountPane(active: category == .account) { confirmingLogout = true } } }
                     if let ws = model.workspace {
                         pane(.model) { scroll { SettingsModelPane(workspace: ws, active: category == .model) } }
                         pane(.memory) { scroll { SettingsMemoryPane(workspace: ws, active: category == .memory) } }
@@ -90,8 +90,8 @@ func stamp(_ date: Date) -> String {
     VStack(alignment: .leading, spacing: 8) {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(title).font(.system(size: 20, weight: .bold))
-                if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Theme.muted) }
+                Text(title).font(Theme.font(20, weight: .semibold))
+                if let detail { Text(detail).font(Theme.font(12)).foregroundStyle(Theme.muted) }
             }
             Spacer()
             trailing()
@@ -102,8 +102,8 @@ func stamp(_ date: Date) -> String {
 
 @MainActor func infoRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 0) {
-        Text(label).font(.system(size: 12)).foregroundStyle(Theme.muted).frame(width: 136, alignment: .leading)
-        Text(value).font(.system(size: 12, design: mono ? .monospaced : .default)).textSelection(.enabled)
+        Text(label).font(Theme.font(12)).foregroundStyle(Theme.muted).frame(width: 136, alignment: .leading)
+        Text(value).font(mono ? .system(size: 12, design: .monospaced) : Theme.font(12)).textSelection(.enabled)
         Spacer()
     }
 }
@@ -118,15 +118,15 @@ private struct SettingsNavItem: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: item.icon).font(.system(size: 13.5, weight: selected ? .semibold : .regular)).frame(width: 18)
-                Text(item.rawValue).font(.system(size: 13, weight: selected ? .semibold : .regular))
+                Text(item.rawValue).font(Theme.font(13, weight: selected ? .semibold : .regular))
                 Spacer()
             }
-            .foregroundStyle(selected ? Theme.brandInk : (hovering ? Theme.foreground : Theme.muted))
+            .foregroundStyle(selected ? Theme.foreground : (hovering ? Theme.foreground : Theme.muted))
             .padding(.horizontal, 12).frame(height: 40)
-            .background(selected ? Theme.brandSoft : (hovering ? Theme.wash : .clear), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(selected ? Theme.wash : (hovering ? Theme.hoverLens : .clear), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TonePressStyle(.row))
         .onHover { hovering = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -139,7 +139,7 @@ private struct OutlineButton: View {
     @State private var hovering = false
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 12, weight: .medium))
+            Text(title).font(Theme.font(12, weight: .medium))
                 .foregroundStyle(danger ? (hovering ? .white : Theme.danger) : Theme.foreground)
                 .padding(.horizontal, 14).frame(height: 34)
                 .background(danger && hovering ? Theme.danger : (hovering ? Theme.wash : Theme.card), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -153,7 +153,12 @@ private struct OutlineButton: View {
 
 private struct AccountPane: View {
     @Environment(AppModel.self) private var model
+    @Environment(LocalDeviceController.self) private var device
+    let active: Bool
     let requestLogout: () -> Void
+    @State private var confirmingDelete = false
+    @State private var deleting = false
+    @State private var deleteError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -163,10 +168,10 @@ private struct AccountPane: View {
                     HStack(spacing: 14) {
                         PersonAvatar(initial: model.workspace?.account?.initial ?? "N", size: 46, online: false)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(model.workspace?.account?.displayName ?? "NexorAI 用户").font(.system(size: 15, weight: .semibold))
+                            Text(model.workspace?.account?.displayName ?? "NexorAI 用户").font(Theme.font(15, weight: .semibold))
                             if let credential = model.credential {
                                 Text("本次登录有效期至 \(stamp(Date(timeIntervalSince1970: credential.expiresAt / 1000)))")
-                                    .font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                                    .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
                             }
                         }
                         Spacer()
@@ -175,9 +180,36 @@ private struct AccountPane: View {
                 }
             }
             if let workspace = model.workspace {
+                if active { AccountMethodsSection(workspace: workspace).id(ObjectIdentifier(workspace)) }
                 DailyPanelToggle(workspace: workspace)
                 SessionsSection(workspace: workspace)
+                VStack(alignment: .leading, spacing: 8) {
+                    OutlineButton(title: deleting ? "正在注销…" : "注销账号", danger: true) { confirmingDelete = true }
+                        .disabled(deleting)
+                    if let deleteError { Text(deleteError).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+                }
+                .padding(.top, 8)
             }
+        }
+        .alert("注销账号", isPresented: $confirmingDelete) {
+            Button("取消", role: .cancel) {}
+            Button("注销", role: .destructive, action: deleteAccount)
+        } message: {
+            Text("注销后账号立即失效，所有数据将被删除且无法恢复。")
+        }
+    }
+
+    /// Like 退出登录 once Core accepted: the login is cleared, then the updater and this Mac's executor stop.
+    /// Core's refusal (the owner account) is shown under the button.
+    private func deleteAccount() {
+        deleting = true; deleteError = nil
+        Task {
+            do {
+                try await model.deleteAccount()
+                AppUpdater.shared.stop()
+                await device.stop(revoke: true)
+            } catch { deleteError = message(of: error) }
+            deleting = false
         }
     }
 }
@@ -217,9 +249,9 @@ private struct SessionsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("登录设备").font(.system(size: 13.5, weight: .semibold))
+                Text("登录设备").font(Theme.font(13.5, weight: .semibold))
                 Spacer()
-                Text("\(orderedSessions.count) 个有效登录").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.brandInk)
+                Text("\(orderedSessions.count) 个有效登录").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.brandInk)
                     .padding(.horizontal, 10).padding(.vertical, 3).background(Theme.brandSoft, in: Capsule())
             }
             if !orderedSessions.isEmpty {
@@ -235,14 +267,14 @@ private struct SessionsSection: View {
                                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 8) {
-                                        Text(session.name.isEmpty ? "未命名设备" : session.name).font(.system(size: 13, weight: .semibold))
+                                        Text(session.name.isEmpty ? "未命名设备" : session.name).font(Theme.font(13, weight: .semibold))
                                         if current {
-                                            Text("当前设备").font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.brandInk)
+                                            Text("当前设备").font(Theme.font(10.5, weight: .medium)).foregroundStyle(Theme.brandInk)
                                                 .padding(.horizontal, 8).padding(.vertical, 2).background(Theme.brandSoft, in: Capsule())
                                         }
                                     }
                                     if let expires = session.expiresAt {
-                                        Text("到期时间：\(stamp(expires))").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                                        Text("到期时间：\(stamp(expires))").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
                                     }
                                 }
                                 Spacer()
@@ -254,10 +286,10 @@ private struct SessionsSection: View {
                     }
                 }
             }
-            if loadFailed { Text("登录设备暂时无法加载，请稍后重新打开设置。").font(.system(size: 12)).foregroundStyle(Theme.muted) }
-            else if !loaded && orderedSessions.isEmpty { Text("正在加载登录设备…").font(.system(size: 12)).foregroundStyle(Theme.muted) }
-            else if orderedSessions.isEmpty { Text("暂无有效登录设备。").font(.system(size: 12)).foregroundStyle(Theme.muted) }
-            if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger) }
+            if loadFailed { Text("登录设备暂时无法加载，请稍后重新打开设置。").font(Theme.font(12)).foregroundStyle(Theme.muted) }
+            else if !loaded && orderedSessions.isEmpty { Text("正在加载登录设备…").font(Theme.font(12)).foregroundStyle(Theme.muted) }
+            else if orderedSessions.isEmpty { Text("暂无有效登录设备。").font(Theme.font(12)).foregroundStyle(Theme.muted) }
+            if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger) }
         }
         .task { load() }
         .confirmationDialog("撤销该设备的登录？", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }), titleVisibility: .visible, presenting: revoking) { session in

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { ArrowLeft, ChevronLeft, FileText, Layers, LockKeyhole, MessageSquare, RefreshCw, Search, Settings, UserRound, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { ArrowLeft, ChevronLeft, FileText, Layers, List, LockKeyhole, MessageSquare, RefreshCw, Search, Settings, Table2, UserRound, X } from "lucide-react";
 import type { LibraryBook, LibraryReadingUpdate, MemoryLibraryItem, MemoryLibrarySnapshot, MemoryShelf } from "../../shared/memory-library";
 import { userErrorText } from "../lib/http-errors";
 import { api } from "./api";
@@ -9,24 +9,32 @@ import {
   fullDate, Highlight, LibraryStatus, origins, postLibrary, shortDate, statusOf, useLibraryControls, useLibrarySettings,
   type LibraryControls, type ReadingTarget,
 } from "./library-ui";
+import { SegmentedControl } from "./ui/motion";
+import { SortHeader, Tag, useSortedRows, type SortValue, type TagTone } from "./ui/records-table";
 
 interface Props {
   backRef: RefObject<(() => boolean) | undefined>;
-  userName: string;
+  /** NexBot's account row for the shelf's rail; `compact` when the rail is folded. */
+  account(compact: boolean): ReactNode;
+  /** NexBot's appearance; the library has none of its own. */
+  dark: boolean;
   blocked: boolean;
   onExit(): void;
   onSettings(): void;
+  /** opens on this memory (`document:<id>` / `memory:<id>`), e.g. from a reply's reference card */
+  initialItem?: string;
 }
-interface MemoryTarget { pending?: boolean; itemId?: string; query?: string }
+/** `fromReply`: opened from a reply's reference card, so going back returns to the conversation. */
+interface MemoryTarget { pending?: boolean; itemId?: string; query?: string; fromReply?: boolean }
 
 // The entire tree is keyed by workspace, boot and privacy epoch in AgentDesktop.
-export function MemoryLibrary({ backRef, userName, blocked, onExit, onSettings }: Props) {
+export function MemoryLibrary({ backRef, account, dark, blocked, onExit, onSettings, initialItem }: Props) {
   const [shelf, setShelf] = useState<MemoryShelf | null>(); // null: pre-shelf Core
   const [failure, setFailure] = useState("");
   const [notice, setNotice] = useState("");
   const [refreshId, setRefreshId] = useState(0);
   const [stack, setStack] = useState<ReadingTarget[]>([]);
-  const [memories, setMemories] = useState<MemoryTarget>();
+  const [memories, setMemories] = useState<MemoryTarget | undefined>(() => initialItem ? { itemId: initialItem, fromReply: true } : undefined);
   const controls = useRef<LibraryControls["current"]>(undefined);
   const writes = useRef(new AbortController());
   const shelfRead = useRef<AbortController | undefined>(undefined);
@@ -133,15 +141,6 @@ export function MemoryLibrary({ backRef, userName, blocked, onExit, onSettings }
     }
   }, [checkAccess, refresh]);
 
-  const compose = async (composeEnabled: boolean) => {
-    const { signal } = writes.current;
-    try {
-      await postLibrary("options", { composeEnabled }, signal);
-      if (!signal.aborted) setShelf(value => value && { ...value, composeEnabled });
-    } catch (error) {
-      if (!signal.aborted && !checkAccess(error)) setNotice(userErrorText(error, "设置保存失败"));
-    }
-  };
 
   // A freshly opened book may be newer than the shelf. Retain metadata only.
   const opened = useCallback((book: LibraryBook, expectedRevision: string) => {
@@ -150,8 +149,18 @@ export function MemoryLibrary({ backRef, userName, blocked, onExit, onSettings }
       return {
         id: book.id, title: book.title, revision: book.revision, scope: book.scope, updatedAt: book.updatedAt,
         cover: book.cover, position: book.position,
-        chapters: book.chapters.map(({ id, title, revision, updatedAt, contributors, saved, unread }) =>
-          ({ id, title, revision, updatedAt, contributors, saved, unread })),
+        ...(book.bookSlug ? { bookSlug: book.bookSlug } : {}),
+        ...(book.wikiBook ? { wikiBook: true } : {}),
+        ...(book.editable ? { editable: true } : {}),
+        chapters: book.chapters.map(({ id, title, revision, updatedAt, contributors, saved, unread, documentId, pageSlug, version, summary, isIndex }) =>
+          ({
+            id, title, revision, updatedAt, contributors, saved, unread,
+            ...(documentId ? { documentId } : {}),
+            ...(pageSlug ? { pageSlug } : {}),
+            ...(version !== undefined ? { version } : {}),
+            ...(summary ? { summary } : {}),
+            ...(isIndex ? { isIndex: true } : {}),
+          })),
       };
     }) }));
   }, []);
@@ -164,7 +173,7 @@ export function MemoryLibrary({ backRef, userName, blocked, onExit, onSettings }
   const back = () => {
     if (controls.current?.back()) return true;
     if (target) setStack(current => current.slice(0, -1));
-    else if (memories) setMemories(undefined);
+    else if (memories && !memories.fromReply) setMemories(undefined);
     else return false;
     return true;
   };
@@ -192,16 +201,16 @@ export function MemoryLibrary({ backRef, userName, blocked, onExit, onSettings }
     return () => window.removeEventListener("keydown", keyDown);
   });
 
-  return <section className="memory-library" aria-label="知识库" inert={blocked} data-library-dark={prefs.dark}>
+  return <section className="memory-library" aria-label="知识库" inert={blocked} data-library-dark={dark}>
     {shelf === undefined ? <div className="lib-gate">
       <button className="lib-link" type="button" onClick={onExit}><ArrowLeft size={17}/>返回 NexBot</button>
       <LibraryStatus error={failure} retry={refresh}/>
     </div> : <>
-      {shelf && <LibraryShelf active={!target && !memories} shelf={shelf} userName={userName} controls={controls} settings={prefs}
-        onExit={onExit} onSettings={onSettings} refresh={refresh} compose={compose} update={update} checkAccess={checkAccess}
+      {shelf && <LibraryShelf active={!target && !memories} shelf={shelf} controls={controls} account={account}
+        onExit={onExit} onSettings={onSettings} refresh={refresh} update={update} checkAccess={checkAccess}
         open={entry => setStack([entry])} browse={setMemories}/>}
       {(shelf === null || memories) && <MemoryBrowser key={shelf === null ? "legacy" : "all"} revision={refreshId} controls={controls}
-        target={memories} onSettings={onSettings} onBack={shelf === null ? onExit : () => setMemories(undefined)} checkAccess={checkAccess}/>}
+        target={memories} onSettings={onSettings} onBack={shelf === null || memories?.fromReply ? onExit : () => setMemories(undefined)} checkAccess={checkAccess}/>}
       {target && summary && <LibraryReader key={`${stack.length}:${target.bookId}`} target={target} summary={summary} blocked={blocked}
         controls={controls} settings={prefs} update={update} opened={opened} checkAccess={checkAccess} refresh={refresh}
         backLabel={stack.length > 1 ? "返回文档" : target.query ? "搜索结果" : target.chapterId ? "返回" : "书架"}
@@ -242,6 +251,73 @@ function searchMemories(items: MemoryLibraryItem[], filter: Filter, query: strin
   });
 }
 
+type MemoryResult = ReturnType<typeof searchMemories>[number];
+type MemoryView = "list" | "table";
+const VIEW_KEY = "nexbot.memoryView";
+const KIND_TONE: Record<MemoryLibraryItem["kind"], TagTone> = { core: "ink", topic: "violet", fact: "amber", experience: "teal", document: "blue" };
+const MEMORY_SORT: Record<"title" | "kind" | "owner" | "origin" | "updated", (row: MemoryResult) => SortValue> = {
+  title: ({ item }) => item.title,
+  kind: ({ item }) => types[item.kind].label,
+  owner: ({ item }) => scopeText(item),
+  origin: ({ item }) => item.origin === "core" ? undefined : origins[item.origin],
+  updated: ({ item }) => item.updatedAt,
+};
+
+// The table view needs room for its columns; narrower screens keep the list.
+const wideQuery = "(min-width: 900px)";
+const subscribeWide = (onChange: () => void) => {
+  const query = window.matchMedia?.(wideQuery);
+  query?.addEventListener("change", onChange);
+  return () => query?.removeEventListener("change", onChange);
+};
+const useWideLibrary = () => useSyncExternalStore(subscribeWide, () => window.matchMedia?.(wideQuery).matches ?? false);
+
+function OwnerTags({ item }: { item: MemoryLibraryItem }) {
+  if (item.scope === "workspace") return <Tag tone="green">工作区共享</Tag>;
+  return <span className="rt-tags">
+    {item.scope === "restricted" && <Tag tone="rose">受限</Tag>}
+    {item.assistants.map(name => <Tag key={name} tone="gray"><span translate="no">{name}</span></Tag>)}
+  </span>;
+}
+
+/** All memories as rows (§9.7): sortable by title, type, owner, source and date; a row opens beside the table. */
+function MemoryTable({ results, currentId, query, open }: {
+  results: readonly MemoryResult[]; currentId?: string; query: string; open(id: string, from: HTMLButtonElement): void;
+}) {
+  const { sorted, sort, toggle } = useSortedRows(results, MEMORY_SORT);
+  const pending = results.filter(({ item }) => item.pending).length;
+  return <div className="library-list library-table" role="region" aria-label="记忆表格">
+    <table className="records-table">
+      <thead><tr>
+        <th className="rt-num" aria-label="序号">#</th>
+        <SortHeader label="标题" column="title" sort={sort} toggle={toggle}/>
+        <SortHeader label="类型" column="kind" sort={sort} toggle={toggle}/>
+        <SortHeader label="归属" column="owner" sort={sort} toggle={toggle}/>
+        <SortHeader label="来源" column="origin" sort={sort} toggle={toggle}/>
+        <SortHeader label="更新" column="updated" sort={sort} toggle={toggle} numeric/>
+      </tr></thead>
+      <tbody>{sorted.map(({ item }, index) => {
+        const { label, icon: Icon } = types[item.kind];
+        return <tr key={item.id} aria-selected={item.id === currentId} onClick={event => {
+          const button = event.currentTarget.querySelector<HTMLButtonElement>(".rt-title");
+          if (button) open(item.id, button);
+        }}>
+          <td className="rt-num">{index + 1}</td>
+          <td><button type="button" className="rt-title" onClick={event => { event.stopPropagation(); open(item.id, event.currentTarget); }}>
+            <Icon size={14} aria-label={label}/><span translate="no"><Highlight text={item.title} query={query}/></span>
+            {item.scope === "restricted" && <LockKeyhole size={12} aria-label="受限"/>}
+          </button></td>
+          <td><Tag tone={KIND_TONE[item.kind]}>{label}</Tag></td>
+          <td><OwnerTags item={item}/></td>
+          <td>{item.origin === "core" ? null : <Tag tone="gray">{origins[item.origin]}</Tag>}</td>
+          <td className="num"><time title={fullDate.format(item.updatedAt)}>{shortDate.format(item.updatedAt)}</time></td>
+        </tr>;
+      })}</tbody>
+      <tfoot><tr><td colSpan={6}>共 <strong>{results.length}</strong> 条{pending ? ` · 待整理 ${pending} 条` : ""}</td></tr></tfoot>
+    </table>
+  </div>;
+}
+
 function MemoryBrowser({ controls, onBack, onSettings, revision, target, checkAccess }: {
   controls: LibraryControls; onBack(): void; onSettings(): void; revision: number; target?: MemoryTarget; checkAccess(error: unknown): boolean;
 }) {
@@ -252,6 +328,10 @@ function MemoryBrowser({ controls, onBack, onSettings, revision, target, checkAc
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>(target?.pending ? "pending" : "all");
   const [selectedId, setSelectedId] = useState("");
+  const wide = useWideLibrary();
+  const [viewChoice, setViewChoice] = useState<MemoryView>(() => { try { return localStorage.getItem(VIEW_KEY) === "table" ? "table" : "list"; } catch { return "list"; } });
+  const view: MemoryView = wide ? viewChoice : "list";
+  const chooseView = (next: MemoryView) => { setViewChoice(next); try { localStorage.setItem(VIEW_KEY, next); } catch { /* private mode */ } };
   const backButton = useRef<HTMLButtonElement>(null);
   const lastOpened = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -277,7 +357,7 @@ function MemoryBrowser({ controls, onBack, onSettings, revision, target, checkAc
   const refresh = () => setAttempt(value => value + 1);
   const changeQuery = (value: string) => { setQuery(value); setSelectedId(""); };
   const reset = () => { changeQuery(""); setFilter("all"); input.current?.focus(); };
-  const backLabel = target?.itemId ? "搜索结果" : target ? "返回书架" : "返回 NexBot";
+  const backLabel = target?.fromReply ? "返回对话" : target?.itemId ? "搜索结果" : target ? "返回书架" : "返回 NexBot";
 
   useLayoutEffect(() => {
     if (selectedId) backButton.current?.focus();
@@ -306,12 +386,16 @@ function MemoryBrowser({ controls, onBack, onSettings, revision, target, checkAc
         <LibraryStatus error={error} retry={refresh} empty={!loading ? "记忆已失效" : undefined}/>}
     </article>;
   }
-  return <div className="library-layout" data-reading={!!selected}>
+  return <div className="library-layout" data-reading={!!selected} data-view={view}>
     <div className="library-tools">
       <div className="library-title">
         <button type="button" className="icon-button" aria-label={backLabel} title={backLabel} onClick={onBack}><ArrowLeft size={18}/></button>
         <h1>{target ? "全部记忆" : "知识库"}</h1>
         {snapshot && <span role="status">{results.length} 条</span>}
+        {wide && <span className="library-view"><SegmentedControl label="记忆视图" value={view} onChange={chooseView} options={[
+          { value: "list", label: <List size={15} aria-hidden="true"/>, ariaLabel: "列表", title: "列表" },
+          { value: "table", label: <Table2 size={15} aria-hidden="true"/>, ariaLabel: "表格", title: "表格" },
+        ]}/></span>}
         <button type="button" className="icon-button library-refresh" aria-label="刷新知识库" title="刷新知识库" disabled={loading} onClick={refresh}><RefreshCw size={16}/></button>
         <button type="button" className="icon-button" aria-label="长期记忆设置" title="长期记忆设置" onClick={onSettings}><Settings size={17}/></button>
       </div>
@@ -327,6 +411,8 @@ function MemoryBrowser({ controls, onBack, onSettings, revision, target, checkAc
         }}>{filters[key]}</button>)}
       </div>
     </div>
+    {view === "table" ? <MemoryTable results={results} currentId={current?.item.id} query={query}
+      open={(id, from) => { lastOpened.current = from; setSelectedId(id); }}/> :
     <div className="library-list" key={`${filter}:${query}`} role="group" aria-label="记忆列表" aria-busy={loading}>
       {results.map(({ item, snippet }) => {
         const { label, icon: Icon } = types[item.kind];
@@ -340,7 +426,7 @@ function MemoryBrowser({ controls, onBack, onSettings, revision, target, checkAc
           <span className="library-snippet" translate="no"><Highlight text={snippet} query={query}/></span>
         </button>;
       })}
-    </div>
+    </div>}
     {current ? <article className="library-page" key={current.item.id} aria-label={current.item.title}>
       <button type="button" className="library-back" ref={backButton} onClick={() => setSelectedId("")}><ChevronLeft size={18}/>记忆列表</button>
       <MemoryPage item={current.item} showEvidence={current.showEvidence} query={query}/>

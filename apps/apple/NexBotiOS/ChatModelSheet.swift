@@ -59,14 +59,14 @@ struct ChatModelSheet: View {
                         if usable.count > 1 { Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(Theme.muted) }
                     }
                     .padding(.horizontal, 14).frame(height: 44)
-                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .iosToneInset(radius: IOSToneRadius.md)
                 }
                 .disabled(usable.count < 2).padding(.horizontal, 16).accessibilityLabel("供应商：\(viewed?.name ?? "")")
                 if !offered.isEmpty && viewed?.id == current?.id { effort }
                 if composer || models.count > 8 || !query.isEmpty {
                     TextField("搜索模型", text: $query).textInputAutocapitalization(.never).autocorrectionDisabled()
                         .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .iosToneInset(radius: IOSToneRadius.md)
                         .padding(.horizontal, 16).padding(.top, 10)
                 }
                 ScrollView {
@@ -75,13 +75,13 @@ struct ChatModelSheet: View {
                             Button { pick(model) } label: {
                                 HStack(spacing: 8) {
                                     Text(viewed?.displayName(model) ?? model).font(.body).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle)
-                                    if viewed?.options[model]?.imageInput == true { Text("视觉").font(.caption2).foregroundStyle(Theme.muted).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 4)) }
+                                    if viewed?.options[model]?.imageInput == true { Text("视觉").font(.caption2).foregroundStyle(Theme.muted).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.sm, style: .continuous)) }
                                     Spacer()
                                     if viewed?.id == current?.id && model == chosenModel { Image(systemName: "checkmark").foregroundStyle(Theme.brand) }
                                 }
                                 .padding(.horizontal, 16).frame(minHeight: 46).contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .iosTonePress(.row)
                         }
                         if !loadError.isEmpty { Text(loadError).font(.footnote).foregroundStyle(Theme.danger).padding(16) }
                         if loadingCatalog && models.isEmpty { ProgressView().padding(20) }
@@ -94,14 +94,14 @@ struct ChatModelSheet: View {
                 }
             }
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .onAppear { viewedID = current?.id ?? "" }
         .task(id: viewed?.id) { await loadCatalog() }
     }
 
     private var effort: some View {
         ChatEffortChoices(levels: offered.map(\.rawValue), selection: resolved,
-                          label: ReasoningLevel.label, tint: composer ? .blue : Theme.brand, choose: commitLevel)
+                          label: ReasoningLevel.label, tint: Theme.brand, choose: commitLevel)
             .padding(.horizontal, 16).padding(.vertical, 6)
     }
 

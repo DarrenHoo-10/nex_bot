@@ -385,7 +385,6 @@ struct AgentTelemetryControl: View {
     var onCompact: (() -> Void)? = nil
     var compactDisabled = false
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var open = false
     @State private var selectedAccountID: String?
 
@@ -398,7 +397,6 @@ struct AgentTelemetryControl: View {
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         HStack(spacing: 4) {
             #if os(macOS)
             if let telemetry, telemetry.showsQuota {
@@ -466,7 +464,7 @@ struct AgentTelemetryControl: View {
             open.toggle()
         } label: {
             HStack(spacing: 3, content: content)
-                .font(.system(size: 11.5).monospacedDigit())
+                .font(Theme.font(11.5).monospacedDigit())
                 .padding(.horizontal, 7).padding(.vertical, 4)
                 .background(open ? Theme.nexAgentSoft : Theme.nexAgentInset.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
         }
@@ -491,7 +489,6 @@ struct AgentTelemetryPopover: View {
     var compactDisabled = false
     @Environment(\.dismiss) private var dismiss
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var hoveredWindowId: String?
     @State private var expandedWindows: Set<String> = []
     @State private var refreshingQuotas = false
@@ -506,7 +503,7 @@ struct AgentTelemetryPopover: View {
         case .high:
             LinearGradient(colors: [Color(hex: 0xFBBF24), Color(hex: 0xD97706), Color(hex: 0x9A3412)], startPoint: .top, endPoint: .bottom)
         default:
-            LinearGradient(colors: [Theme.nexAgentAccent2, Theme.nexAgentAccent, Theme.nexAgentSolid], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [Theme.nexAgentAccent2, Theme.nexAgentAccent, Theme.brandInk], startPoint: .top, endPoint: .bottom)
         }
     }
 
@@ -546,7 +543,6 @@ struct AgentTelemetryPopover: View {
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         ViewThatFits(in: .vertical) {
             popoverContent.fixedSize(horizontal: false, vertical: true)
             GeometryReader { available in
@@ -589,9 +585,9 @@ struct AgentTelemetryPopover: View {
         let speed = telemetry?.displayTps
         return VStack(spacing: 8) {
             HStack {
-                Text("CTX").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.nexAgentMuted)
+                Text("CTX").font(Theme.font(10, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                 Spacer()
-                Text(share == nil ? "--" : "\(pct)%").font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(Theme.nexAgentInk)
+                Text(share == nil ? "--" : "\(pct)%").font(Theme.font(12, weight: .semibold).monospacedDigit()).foregroundStyle(Theme.nexAgentInk)
             }
             ZStack(alignment: .trailing) {
                 HStack(spacing: 4) {
@@ -635,7 +631,7 @@ struct AgentTelemetryPopover: View {
                         Spacer()
                         ForEach(ticks, id: \.0) { tick in
                             Text("-\(tick.1)")
-                                .font(.system(size: 9.5).monospacedDigit())
+                                .font(Theme.font(9.5).monospacedDigit())
                                 .foregroundStyle(Theme.nexAgentMuted)
                             Spacer()
                         }
@@ -645,7 +641,7 @@ struct AgentTelemetryPopover: View {
             }
             if let speed {
                 Text("\(AgentComposerTelemetrySnapshot.formatTps(speed)) tok/s")
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .font(Theme.font(11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(Theme.nexAgentMuted)
             }
         }
@@ -658,12 +654,12 @@ struct AgentTelemetryPopover: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Text(contextTitle)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(Theme.font(12.5, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                 Spacer()
                 if let usage {
                     Text(share != nil ? "\(pct)%" : CliContext.tokens(usage.used))
-                        .font(.system(size: 13.5, weight: .bold).monospacedDigit())
+                        .font(Theme.font(13.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(Theme.nexAgentInk)
                 }
             }
@@ -681,7 +677,7 @@ struct AgentTelemetryPopover: View {
                 if let usage {
                     let limit = share == nil ? "" : " / \(CliContext.tokens(usage.window ?? 0))"
                     Text("已用 \(CliContext.tokens(usage.used))\(limit) tokens")
-                        .font(.system(size: 11.5).monospacedDigit())
+                        .font(Theme.font(11.5).monospacedDigit())
                         .minimumScaleFactor(0.85)
                 } else {
                     Text("暂无记录").font(.caption)
@@ -690,10 +686,10 @@ struct AgentTelemetryPopover: View {
                     Spacer(minLength: 0)
                     Button { dismiss(); onCompact() } label: {
                         Text("压缩")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white)
+                            .font(Theme.font(12, weight: .medium))
+                            .foregroundStyle(Theme.onInk)
                             .frame(width: 44, height: 24)
-                            .background(Color(hex: 0x221E29), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .background(Theme.ink, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             #if os(iOS)
                             .frame(height: 44)
                             #endif
@@ -743,7 +739,7 @@ struct AgentTelemetryPopover: View {
             Text("采样于 " + stamp).fixedSize()
             Text(stamp).minimumScaleFactor(0.85)
         }
-        .font(.system(size: 11).monospacedDigit())
+        .font(Theme.font(11).monospacedDigit())
         .foregroundStyle(Theme.nexAgentMuted)
         .accessibilityLabel("采样于 " + stamp)
     }
@@ -756,9 +752,9 @@ struct AgentTelemetryPopover: View {
         let status = refreshingQuotas ? "正在刷新" : (telemetry.quotaMessage ?? account?.statusLabel)
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
-                Text("账号额度").font(.system(size: 12, weight: .semibold)).fixedSize()
+                Text("账号额度").font(Theme.font(12, weight: .semibold)).fixedSize()
                 if let label = status {
-                    Text(label).font(.system(size: 10.5, weight: .medium))
+                    Text(label).font(Theme.font(10.5, weight: .medium))
                         .foregroundStyle(color)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(color.opacity(0.12), in: Capsule()).fixedSize()
@@ -827,10 +823,10 @@ struct AgentTelemetryPopover: View {
         HStack(spacing: 7) {
             if let engine = account.engine { AgentEngineIcon(engine: engine, tone: .idle, size: 20, showStatusDot: false) }
             VStack(alignment: .leading, spacing: 2) {
-                Text(account.title).font(.system(size: 12, weight: .semibold))
+                Text(account.title).font(Theme.font(12, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                 if !account.details.isEmpty {
-                    Text(account.details).font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(2)
+                    Text(account.details).font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(2)
                 }
             }
             Spacer(minLength: 0)
@@ -851,12 +847,12 @@ struct AgentTelemetryPopover: View {
         let row = VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(win.label)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(2)
                 Spacer(minLength: 8)
                 Text("剩余 " + win.remainingText)
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .font(Theme.font(11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(Theme.nexAgentInk)
                     .fixedSize()
             }
@@ -871,7 +867,7 @@ struct AgentTelemetryPopover: View {
             .frame(height: 6)
             if expanded, let resetsIn = win.resetsIn {
                 Text("\(resetsIn) 后重置")
-                    .font(.system(size: 11.5).monospacedDigit())
+                    .font(Theme.font(11.5).monospacedDigit())
                     .foregroundStyle(Theme.nexAgentMuted)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -890,7 +886,7 @@ struct AgentTelemetryPopover: View {
         .overlay(alignment: .topTrailing) {
             if showReset, let resetsIn = win.resetsIn {
                 Text("\(resetsIn) 后重置")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .font(Theme.font(11, weight: .medium).monospacedDigit())
                     .foregroundStyle(Theme.nexAgentInk)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -942,7 +938,7 @@ struct AgentTelemetryPopover: View {
                 .foregroundStyle(Theme.nexAgentInk)
                 .multilineTextAlignment(.trailing)
         }
-        .font(.system(size: 12).monospacedDigit())
+        .font(Theme.font(12).monospacedDigit())
     }
 
     private func statusColor(_ tone: String) -> Color {

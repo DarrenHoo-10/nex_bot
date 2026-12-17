@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// Which `/api/state` projection to fetch.
 public enum StateView: String, Sendable { case full, summary }
@@ -20,6 +21,26 @@ public struct CoreClient: Sendable {
     public let statsCache = CliStatsCache()
     let session: URLSession
     static let refuser = RedirectRefuser()
+    private static let logger = Logger(subsystem: "cn.nexorai.nexbot", category: "CoreClient")
+
+    static func requestID(from response: HTTPURLResponse?) -> String? {
+        guard let headers = response?.allHeaderFields else { return nil }
+        for (key, value) in headers {
+            if let name = key as? String, name.caseInsensitiveCompare("x-request-id") == .orderedSame,
+               let text = value as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
+    }
+
+    static func logFailure(method: String, path: String, error: CoreError) {
+        guard !error.isCancellation else { return }
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let summary = error.diagnosticSummary
+        logger.error("[\(ts, privacy: .public)] \(method, privacy: .public) \(path, privacy: .public) failed: \(summary, privacy: .public)")
+    }
 
     /// An ephemeral session without cookie or cache storage. Tests pass `protocolClasses` to stub the network.
     public static func makeSession(protocolClasses: [AnyClass]? = nil) -> URLSession {
@@ -59,10 +80,18 @@ public struct CoreClient: Sendable {
     func getData(_ path: String, query: [(String, String)] = [], timeout: TimeInterval = 60) async throws -> (data: Data, headers: [String: String]) {
         let r = try request(path, query: query, body: nil, timeout: timeout)
         let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(for: r, delegate: Self.refuser) } catch { throw CoreError.wrap(error) }
+        do { (data, response) = try await session.data(for: r, delegate: Self.refuser) } catch {
+            let wrapped = CoreError.wrap(error)
+            Self.logFailure(method: r.httpMethod ?? "GET", path: path, error: wrapped)
+            throw wrapped
+        }
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
-        guard (200..<300).contains(status) else { throw Self.httpError(status: status, data: data) }
+        guard (200..<300).contains(status) else {
+            let err = Self.httpError(status: status, data: data, requestID: Self.requestID(from: http))
+            Self.logFailure(method: r.httpMethod ?? "GET", path: path, error: err)
+            throw err
+        }
         var headers: [String: String] = [:]
         for (k, v) in http?.allHeaderFields ?? [:] { if let k = k as? String, let v = v as? String { headers[k.lowercased()] = v } }
         return (data, headers)
@@ -75,6 +104,17 @@ public struct CoreClient: Sendable {
     /// POST whose response body is ignored.
     public func post<B: Encodable>(_ path: String, body: B, timeout: TimeInterval = 15) async throws {
         _ = try await post(path, body: body, as: Empty.self, timeout: timeout)
+    }
+
+    /// POST that returns the 2xx status with the raw body, for endpoints whose success statuses differ
+    /// (`/api/auth/poll` answers 202 while pending). Non-2xx throws like ``post(_:body:as:timeout:)``.
+    func postForStatus<B: Encodable>(_ path: String, body: B, timeout: TimeInterval = 15) async throws -> (status: Int, data: Data) {
+        let r = try request(path, query: [], body: JSONEncoder().encode(body), method: "POST", timeout: timeout)
+        let data: Data, response: URLResponse
+        do { (data, response) = try await session.data(for: r, delegate: Self.refuser) } catch { throw CoreError.wrap(error) }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else { throw Self.httpError(status: status, data: data) }
+        return (status, data)
     }
 
     public func patch<T: Decodable & Sendable, B: Encodable>(_ path: String, body: B, as: T.Type = T.self, timeout: TimeInterval = 15) async throws -> T {
@@ -103,18 +143,34 @@ public struct CoreClient: Sendable {
     }
 
     func send<T: Decodable & Sendable>(_ request: URLRequest, as: T.Type) async throws -> T {
+        let method = request.httpMethod ?? "GET"
+        let path = request.url?.path ?? ""
         let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(for: request, delegate: Self.refuser) } catch { throw CoreError.wrap(error) }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else { throw Self.httpError(status: status, data: data) }
-        do { return try JSONDecoder().decode(T.self, from: data) } catch { throw CoreError.wrap(error) }
+        do { (data, response) = try await session.data(for: request, delegate: Self.refuser) } catch {
+            let wrapped = CoreError.wrap(error)
+            Self.logFailure(method: method, path: path, error: wrapped)
+            throw wrapped
+        }
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let err = Self.httpError(status: status, data: data, requestID: Self.requestID(from: http))
+            Self.logFailure(method: method, path: path, error: err)
+            throw err
+        }
+        do { return try JSONDecoder().decode(T.self, from: data) } catch {
+            let wrapped = CoreError.wrap(error)
+            Self.logFailure(method: method, path: path, error: wrapped)
+            throw wrapped
+        }
     }
 
-    static func httpError(status: Int, data: Data) -> CoreError {
+    static func httpError(status: Int, data: Data, requestID: String? = nil) -> CoreError {
         let body = try? JSONDecoder().decode(JSONValue.self, from: data)
         // a proxy's HTML page (Core restarting) has no `error`: the status says what happened
         let message = body?["error"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? CoreError.statusText(status)
-        return CoreError(kind: .http, message: message, status: status, code: body?["code"]?.stringValue)
+        let resolvedRequestID = requestID ?? body?["requestId"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        return CoreError(kind: .http, message: message, status: status, code: body?["code"]?.stringValue, requestID: resolvedRequestID)
     }
 
     /// Opens a long-lived SSE response. The request timeout is long because Core sends no heartbeat.
@@ -124,13 +180,20 @@ public struct CoreClient: Sendable {
         if let lastEventID { r.setValue(lastEventID, forHTTPHeaderField: "Last-Event-ID") }
         do {
             let (bytes, response) = try await session.bytes(for: r, delegate: Self.refuser)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
             guard (200..<300).contains(status) else {
                 var data = Data(); for try await b in bytes { data.append(b); if data.count > 4096 { break } }
-                throw Self.httpError(status: status, data: data)
+                let err = Self.httpError(status: status, data: data, requestID: Self.requestID(from: http))
+                Self.logFailure(method: "GET", path: path, error: err)
+                throw err
             }
             return bytes
-        } catch { throw CoreError.wrap(error) }
+        } catch {
+            let wrapped = CoreError.wrap(error)
+            if wrapped.kind != .http { Self.logFailure(method: "GET", path: path, error: wrapped) }
+            throw wrapped
+        }
     }
 }
 
@@ -223,6 +286,9 @@ extension CoreClient {
     }
     public func clientSessions() async throws -> ClientSessionList { try await get("/api/clients") }
     public func authStatus() async throws -> AccountStatus { try await get("/api/auth/status") }
+    /// `POST /api/account/delete` (注销账号) with the current session. 202: the account is disabled at once and its data
+    /// deleted in the background; every session, this one included, is revoked. 403: the owner of this Core cannot delete it.
+    public func deleteAccount() async throws { try await post("/api/account/delete", body: AccountDeleteBody(), timeout: 40) }
     public func revoke(sessionID: String) async throws { try await post("/api/clients/revoke", body: RevokeBody(sessionId: sessionID)) }
     public func deleteDevice(deviceID: String?, sessionID: String?) async throws {
         try await post("/api/devices/delete", body: DeleteDeviceBody(deviceId: deviceID, sessionId: sessionID))

@@ -5,9 +5,11 @@ import { Episodes } from "./episodes.ts";
 import { CoreMemory } from "./core-memory.ts";
 import { dropVectors } from "./retrieval-index.ts";
 import { forgetBotAccess, forgetBotTree, forgetTopic } from "./topic-tree.ts";
+import { expandSupersedeChain, findDocMirrorMemoryIds, retractWorkspaceMemoriesTx } from "./unified-memory.ts";
+import { refreshBookLinksTx } from "./wiki-kb.ts";
 
 /** `memories`: topic entries whose own text matches the selector (a plan journaled before topics existed has none). */
-export interface ForgetPlan { sources: string[]; documents: string[]; messages: string[]; tasks: string[]; bots: string[]; banks: string[]; hashes: string[]; memories?: string[]; selectorHash: string; revision: string }
+export interface ForgetPlan { sources: string[]; documents: string[]; messages: string[]; tasks: string[]; bots: string[]; banks: string[]; hashes: string[]; memories?: string[]; workspaceMemories?: string[]; kbBooks?: string[]; matchedKbBooks?: string[]; selectorHash: string; revision: string }
 const redacted = "[已遗忘]";
 export class MemoryPrivacy {
   readonly episodes: Episodes;
@@ -21,9 +23,39 @@ export class MemoryPrivacy {
       : this.store.all("SELECT d.*,c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.bot_id=? OR d.scope='workspace'", botId);
     if (document && !docs.some((d) => d.id === document)) throw new Error("记忆不存在");
     const messages = this.store.all("SELECT * FROM agent_messages WHERE bot_id=?", botId);
-    const matches = (row: Row) => String(row.content).normalize("NFKC").toLocaleLowerCase().includes(query) || String(row.title ?? "").normalize("NFKC").toLocaleLowerCase().includes(query);
+    const matchesText = (value: unknown) => String(value ?? "").normalize("NFKC").toLocaleLowerCase().includes(query);
+    const matchesTags = (rawTagsJson: unknown) => {
+      try {
+        const parsed = JSON.parse(String(rawTagsJson ?? "[]"));
+        return Array.isArray(parsed) && parsed.some((tag) => typeof tag === "string" && matchesText(tag));
+      } catch {
+        return false;
+      }
+    };
+    const matches = (row: Row) => matchesText(row.content) || matchesText(row.title) || matchesText(row.summary) || matchesText(row.page_slug);
     const documents = new Set(docs.filter((d) => document ? d.id === document : matches(d)).map((d) => String(d.id)));
     if (!document) for (const version of this.store.all("SELECT v.* FROM memory_document_versions v JOIN memory_documents d ON d.id=v.document_id WHERE d.bot_id=? OR d.scope='workspace'", botId)) if (matches(version)) documents.add(String(version.document_id));
+    const matchedBooks = new Set<string>();
+    if (!document) {
+      for (const b of this.store.all("SELECT id, slug, title, description FROM kb_books WHERE workspace_id=? AND owner_user_id=? AND (bot_id=? OR scope='workspace')", this.store.workspace, this.store.owner, botId)) {
+        if (matchesText(b.title) || matchesText(b.description) || matchesText(b.slug)) {
+          matchedBooks.add(String(b.id));
+        }
+      }
+    }
+    const workspaceMemorySeeds = new Set<string>();
+    if (!document) {
+      for (const wm of this.store.all("SELECT id, title, content, tags_json FROM workspace_memories WHERE workspace_id=? AND owner_user_id=? AND (scope!='bot' OR bot_id=?)", this.store.workspace, this.store.owner, botId)) {
+        if (matchesText(wm.title) || matchesText(wm.content) || matchesTags(wm.tags_json)) {
+          workspaceMemorySeeds.add(String(wm.id));
+        }
+      }
+      for (const wv of this.store.all("SELECT v.memory_id, v.title, v.content, v.tags_json FROM workspace_memory_versions v JOIN workspace_memories m ON m.id=v.memory_id WHERE m.workspace_id=? AND m.owner_user_id=? AND (m.scope!='bot' OR m.bot_id=?)", this.store.workspace, this.store.owner, botId)) {
+        if (matchesText(wv.title) || matchesText(wv.content) || matchesTags(wv.tags_json)) {
+          workspaceMemorySeeds.add(String(wv.memory_id));
+        }
+      }
+    }
     const messageIds = new Set(document ? [] : messages.filter(matches).map((m) => String(m.id)));
     // Archives of closed episodes are derived from the conversation. One that matches, or that a matching memory
     // rests on, is forgotten with the assistant's other derived data (redact removes every archive of a reached assistant).
@@ -84,8 +116,69 @@ export class MemoryPrivacy {
     const hashes = new Set(all.filter((s) => sources.has(String(s.id))).map((s) => String(s.content_hash)));
     for (const doc of docs) if (documents.has(String(doc.id))) hashes.add(hash(String(doc.content)));
     for (const message of this.store.all("SELECT id,content FROM agent_messages")) if (messageIds.has(String(message.id))) hashes.add(hash(String(message.content)));
-    const result = { sources: [...sources].sort(), documents: [...documents].sort(), messages: [...messageIds].sort(), tasks: [...tasks].sort(), banks: [...banks].sort(), bots: [...bots].sort(), hashes: [...hashes].sort(), memories: [...topics].sort(), selectorHash: hash(canonical({ botId, document, query })) };
-    const revision = hash(canonical({ ...result, sources: all.filter((s) => sources.has(String(s.id))), docs: this.store.all("SELECT id,version,content_hash FROM memory_documents"), seqs: this.store.all("SELECT bot_id,next_seq FROM agent_inboxes") }));
+    for (const docId of documents) {
+      for (const mirrorId of findDocMirrorMemoryIds(this.store, docId)) workspaceMemorySeeds.add(mirrorId);
+    }
+    const workspaceMemories = expandSupersedeChain(this.store, workspaceMemorySeeds).sort();
+    // Derive books that will have zero active pages left once `documents` are forgotten (including books
+    // that were already soft-deleted earlier and still hold plaintext title/description/slug),
+    // distinguishing them from books that keep surviving pages and only swap index_document_id.
+    const docList = [...documents];
+    const touchedBookIds = new Set<string>();
+    if (docList.length) {
+      const ph = docList.map(() => "?").join(",");
+      for (const row of this.store.all(`SELECT DISTINCT book_id FROM memory_documents WHERE id IN (${ph}) AND book_id IS NOT NULL`, ...docList)) {
+        touchedBookIds.add(String(row.book_id));
+      }
+    }
+    const emptiedBooks = new Set<string>();
+    for (const bid of touchedBookIds) {
+      const remainingActive = this.store
+        .all("SELECT id FROM memory_documents WHERE book_id=? AND status='active'", bid)
+        .filter((r) => !documents.has(String(r.id)));
+      if (remainingActive.length === 0) {
+        emptiedBooks.add(bid);
+      }
+    }
+    const matchedKbBooks = [...matchedBooks].sort();
+    const kbBooks = [...new Set([...matchedBooks, ...emptiedBooks])].sort();
+    const result = {
+      sources: [...sources].sort(),
+      documents: [...documents].sort(),
+      messages: [...messageIds].sort(),
+      tasks: [...tasks].sort(),
+      banks: [...banks].sort(),
+      bots: [...bots].sort(),
+      hashes: [...hashes].sort(),
+      memories: [...topics].sort(),
+      ...(workspaceMemories.length ? { workspaceMemories } : {}),
+      ...(kbBooks.length ? { kbBooks, matchedKbBooks } : {}),
+      selectorHash: hash(canonical({ botId, document, query })),
+    };
+    const wmSnapshot = workspaceMemories.length
+      ? this.store.all(
+          `SELECT id, status, version, content_hash FROM workspace_memories
+           WHERE id IN (${workspaceMemories.map(() => "?").join(",")}) ORDER BY id`,
+          ...workspaceMemories,
+        )
+      : [];
+    const kbSnapshot = kbBooks.length
+      ? this.store.all(
+          `SELECT id, status, version, slug, title FROM kb_books
+           WHERE id IN (${kbBooks.map(() => "?").join(",")}) ORDER BY id`,
+          ...kbBooks,
+        )
+      : [];
+    const revision = hash(
+      canonical({
+        ...result,
+        sources: all.filter((s) => sources.has(String(s.id))),
+        docs: this.store.all("SELECT id,version,content_hash FROM memory_documents"),
+        seqs: this.store.all("SELECT bot_id,next_seq FROM agent_inboxes"),
+        wmSnapshot,
+        kbSnapshot,
+      }),
+    );
     return { ...result, revision };
   }
   persist(plan: ForgetPlan) {
@@ -121,20 +214,102 @@ export class MemoryPrivacy {
     this.store.run('DELETE FROM assistant_topics WHERE topic_id=?',key);
     this.store.run('DELETE FROM assistant_memories WHERE id=?',key);
   }
+  /** Allocates a conflict-free, replay-idempotent redacted slug inside the write lock so UNIQUE(workspace_id, owner_user_id, slug) WHERE status='active' can never fail. */
+  private allocateRedactedBookSlug(bookId: string): string {
+    const existing = this.store.get("SELECT slug, workspace_id, owner_user_id FROM kb_books WHERE id=?", bookId);
+    const ws = String(existing?.workspace_id ?? this.store.workspace);
+    const owner = String(existing?.owner_user_id ?? this.store.owner);
+    const base = `redacted-${hash(bookId).slice(0, 16)}`;
+    if (existing && String(existing.slug ?? "").startsWith(base)) return String(existing.slug);
+    let candidate = base;
+    let suffix = 2;
+    while (
+      this.store.get(
+        "SELECT 1 FROM kb_books WHERE workspace_id=? AND owner_user_id=? AND slug=? AND status='active' AND id!=?",
+        ws,
+        owner,
+        candidate,
+        bookId,
+      )
+    ) {
+      candidate = `${base}-${suffix++}`;
+    }
+    return candidate;
+  }
+
   redact(plan: ForgetPlan, ruleId: string, assistantLifecycle = false) {
     this.store.transaction(() => {
       this.store.run("UPDATE memory_privacy_maintenance SET active=1 WHERE id=1");
       for (const digest of plan.hashes) this.store.run("INSERT OR IGNORE INTO memory_tombstones VALUES(?)", digest);
       for (const source of plan.sources) this.store.run("UPDATE memory_source_registry SET status='retracted' WHERE id=?", source);
+      const affectedWorkspaceMemories = new Set<string>(plan.workspaceMemories ?? []);
+      const affectedBooks = new Set<string>(plan.kbBooks ?? []);
+      const metadataMatchedBooks = new Set<string>(plan.matchedKbBooks !== undefined ? plan.matchedKbBooks : (plan.kbBooks ?? []));
+      const survivingBooks = new Set<string>();
+      const emptiedBooks = new Set<string>();
       for (const document of plan.documents) {
-        this.store.run("UPDATE memory_documents SET version=version+CASE WHEN status='active' THEN 1 ELSE 0 END,status='deleted',title=?,updated_at=? WHERE id=?", redacted, now(), document);
+        const docBook = this.store.get("SELECT book_id FROM memory_documents WHERE id=?", document);
+        this.store.run("UPDATE memory_documents SET version=version+CASE WHEN status='active' THEN 1 ELSE 0 END,status='deleted',title=?,summary='',page_slug=NULL,updated_at=? WHERE id=?", redacted, now(), document);
         this.store.run("UPDATE memory_content SET content='' WHERE document_id=?", document);
         this.store.run("UPDATE memory_document_versions SET content='',title=? WHERE document_id=?", redacted, document);
         this.store.run("DELETE FROM memory_search WHERE document_id=?", document);
         dropVectors(this.store, "document", document);
         this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", document);
         this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", document);
+        this.store.run("DELETE FROM kb_links WHERE from_document_id=? OR to_document_id=?", document, document);
+        if (docBook?.book_id) {
+          const bid = String(docBook.book_id);
+          const remaining = this.store.all("SELECT id FROM memory_documents WHERE book_id=? AND status='active' ORDER BY page_order ASC, created_at ASC", bid);
+          if (!remaining.length) {
+            affectedBooks.add(bid);
+            emptiedBooks.add(bid);
+            survivingBooks.delete(bid);
+            this.store.run("UPDATE kb_books SET status='deleted', title=?, description='', slug=?, index_document_id=NULL, updated_at=?, version=version+1 WHERE id=?", redacted, this.allocateRedactedBookSlug(bid), now(), bid);
+          } else {
+            survivingBooks.add(bid);
+            this.store.run("UPDATE kb_books SET index_document_id=CASE WHEN index_document_id=? THEN ? ELSE index_document_id END, updated_at=?, version=version+1 WHERE id=?", document, remaining[0]!.id, now(), bid);
+          }
+        }
+        for (const mirrorId of findDocMirrorMemoryIds(this.store, document)) affectedWorkspaceMemories.add(mirrorId);
         this.store.run("UPDATE memory_publications SET revoked_at=? WHERE document_id=? OR source_id IN (SELECT id FROM memory_source_registry WHERE source_kind='document' AND original_id=?)", now(), document, document);
+      }
+      // Refresh kb_links on surviving Wiki books so replacement index links become kind='index' and resolved titles rebuild edges.
+      for (const bid of survivingBooks) {
+        if (!emptiedBooks.has(bid)) refreshBookLinksTx(this.store, bid);
+      }
+      for (const bookId of metadataMatchedBooks) {
+        if (emptiedBooks.has(bookId)) continue;
+        this.store.run("UPDATE kb_books SET title=?, description='', slug=?, updated_at=?, version=version+1 WHERE id=?", redacted, this.allocateRedactedBookSlug(bookId), now(), bookId);
+      }
+      const retractedWorkspaceMemoryIds = expandSupersedeChain(this.store, affectedWorkspaceMemories);
+      retractWorkspaceMemoriesTx(this.store, retractedWorkspaceMemoryIds, "redact");
+      // Scrub details_json of existing memory/KB audit_records scoped strictly by workspace_id, entity_type, entity_id, and action
+      // so unrelated entities (such as bots or devices sharing an ID with a custom documentId) are never touched.
+      for (const docId of plan.documents) {
+        this.store.run(
+          "UPDATE audit_records SET details_json='{}' WHERE workspace_id=? AND entity_type='memory' AND entity_id=? AND action IN ('memory.write','memory.delete','kb.page.create','kb.page.update','kb.page.delete')",
+          this.store.workspace,
+          docId,
+        );
+      }
+      for (const bookId of affectedBooks) {
+        this.store.run(
+          "UPDATE audit_records SET details_json='{}' WHERE workspace_id=? AND entity_type='kb_book' AND entity_id=? AND action IN ('kb.book.create','kb.book.delete')",
+          this.store.workspace,
+          bookId,
+        );
+        this.store.run(
+          "UPDATE audit_records SET details_json='{}' WHERE workspace_id=? AND entity_type='memory' AND action IN ('kb.page.create','kb.page.update','kb.page.delete') AND json_extract(details_json, '$.bookId')=?",
+          this.store.workspace,
+          bookId,
+        );
+      }
+      for (const memId of retractedWorkspaceMemoryIds) {
+        this.store.run(
+          "UPDATE audit_records SET details_json='{}' WHERE workspace_id=? AND entity_type='workspace_memory' AND entity_id=? AND action IN ('workspace_memory.create','workspace_memory.update','workspace_memory.supersede','workspace_memory.delete')",
+          this.store.workspace,
+          memId,
+        );
       }
       for (const message of plan.messages) this.store.run("UPDATE agent_messages SET content=? WHERE id=?", redacted, message);
       for (const task of plan.tasks) {
@@ -211,7 +386,16 @@ export class MemoryPrivacy {
       new CoreMemory(this.store).dropRefs(forgotten);
       if (!assistantLifecycle) this.store.run("INSERT INTO memory_forget_rules VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,completed_at=excluded.completed_at", ruleId, plan.selectorHash, JSON.stringify(plan), plan.banks.length ? "cleaning" : "completed", now(), plan.banks.length ? null : now());
       this.store.run("UPDATE memory_privacy_maintenance SET active=0 WHERE id=1");
-      if (!assistantLifecycle) this.store.audit("memory.forget", "forget", ruleId, { documents: plan.documents.length, messages: plan.messages.length, banks: plan.banks.length });
+      if (!assistantLifecycle) {
+        this.store.audit("memory.forget", "forget", ruleId, {
+          documents: plan.documents.length,
+          messages: plan.messages.length,
+          tasks: plan.tasks.length,
+          banks: plan.banks.length,
+          workspaceMemories: plan.workspaceMemories?.length ?? 0,
+          kbBooks: plan.kbBooks?.length ?? 0,
+        });
+      }
     });
   }
 }

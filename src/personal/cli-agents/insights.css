@@ -1,0 +1,99 @@
+/* 洞察: insight cards in the statistics overview (docs/plans/2026-12-16-tone-ui-redesign.md §11.9).
+   Imported into the tone layer. */
+.na-insights { display: grid; gap: 10px; min-width: 0; }
+.na-insights > header { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.na-insights > header strong { color: var(--na-ink); font-size: var(--stats-heading, 15px); font-weight: 600; }
+.na-insights-count {
+  min-width: 20px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--na-inset);
+  color: var(--na-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.na-insights-nav { display: inline-flex; gap: 2px; margin-left: auto; }
+.na-insights-nav button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--na-ink);
+  cursor: pointer;
+}
+.na-insights-nav button:hover:not(:disabled) { background: var(--na-inset); }
+.na-insights-nav button:disabled { color: var(--na-muted); opacity: 0.45; cursor: default; }
+
+.na-insights-track {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(216px, calc((100% - 24px) / 3));
+  gap: 12px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+.na-insights-track::-webkit-scrollbar { display: none; }
+@container (max-width: 640px) { .na-insights-track { grid-auto-columns: minmax(200px, 78%); } }
+
+.na-insight {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 14px 15px 15px;
+  border: 1px solid var(--na-line);
+  border-radius: 12px;
+  background: var(--na-paper);
+  scroll-snap-align: start;
+  animation: tone-fade-up 320ms var(--ease-out) both;
+}
+.na-insight:nth-child(2) { animation-delay: 40ms; }
+.na-insight:nth-child(3) { animation-delay: 80ms; }
+.na-insight-title { color: var(--na-muted); font-size: 12.5px; font-weight: 500; }
+.na-insight-value {
+  overflow: hidden;
+  color: var(--na-ink);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.na-insight-sub { overflow: hidden; color: var(--na-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+.na-insight-chart { position: relative; height: 36px; margin-top: auto; padding-top: 10px; box-sizing: content-box; }
+.na-insight-chart.is-line > div { position: relative; height: 36px; }
+.na-insight-chart.is-line svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.na-insight-chart.is-line polyline { fill: none; stroke: var(--na-ink); stroke-width: 1.5px; stroke-linejoin: round; stroke-linecap: round; }
+.na-insight-chart.is-line polygon { fill: color-mix(in oklab, var(--na-ink) 7%, transparent); stroke: none; }
+.na-insight-chart.is-line i {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--na-ink);
+  box-shadow: 0 0 0 2px var(--na-paper);
+  translate: -50% -50%;
+}
+.na-insight-chart.is-bars { display: flex; align-items: flex-end; gap: 2px; }
+.na-insight-chart.is-bars span { flex: 1; min-width: 2px; max-width: 12px; border-radius: 2px; background: color-mix(in oklab, var(--na-ink) 16%, transparent); }
+.na-insight-chart.is-bars span[data-mark] { background: var(--na-ink); }
+.na-insight-chart.is-share { display: flex; align-items: flex-end; gap: 2px; height: 8px; padding-top: 38px; }
+.na-insight-chart.is-share span { height: 8px; border-radius: 2px; background: color-mix(in oklab, var(--na-ink) 14%, transparent); }
+.na-insight-chart.is-share span:first-child { background: var(--na-ink); }
+.na-insight-chart.is-share span:nth-child(2) { background: color-mix(in oklab, var(--na-ink) 45%, transparent); }
+.na-insight-chart.is-share span:nth-child(3) { background: color-mix(in oklab, var(--na-ink) 26%, transparent); }
+.na-insight-chart.is-dots { display: flex; align-items: flex-end; gap: 4px; height: 10px; padding-top: 36px; }
+.na-insight-chart.is-dots span { flex: 1 1 0; min-width: 0; max-width: 10px; aspect-ratio: 1; border-radius: 50%; background: var(--na-inset); box-shadow: inset 0 0 0 1px var(--na-line); }
+.na-insight-chart.is-dots span[data-on] { background: var(--done, var(--na-ink)); box-shadow: none; }
+
+@media (prefers-reduced-motion: reduce) { .na-insight { animation: none; } }

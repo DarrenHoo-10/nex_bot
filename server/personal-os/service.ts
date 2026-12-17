@@ -25,6 +25,21 @@ export function serviceOptions(args: string[], env: NodeJS.ProcessEnv = process.
   } else if (env.NEX_IDENTITY_FIXTURE_URL) throw new Error("生产后端不能覆盖内置用户中心");
   return { command, dir, host, port, publicOrigin: value("public-origin") ?? env.NEX_CORE_PUBLIC_ORIGIN, trustProxy: args.includes("--trust-proxy") || env.NEX_CORE_TRUST_PROXY === "1", accountWorkspaces: args.includes("--account-workspaces") || env.NEX_CORE_ACCOUNT_WORKSPACES === "1", jsonInput: args.includes("--input-json"), ...(fixtureOrigin ? { fixtureOrigin } : {}) };
 }
+/** Shared with the user center (USER_SERVICE_NEXBOT_CORE_SECRET there); signs client addresses and enables phone login. */
+export function userServiceSecretFromEnvironment(env = process.env) {
+  const raw = env.NEX_CORE_USER_SERVICE_SECRET?.trim();
+  if (!raw) return undefined;
+  if (!/^(?:[0-9a-f]{2}){32,}$/i.test(raw)) throw new Error("NEX_CORE_USER_SERVICE_SECRET 必须是至少 32 字节的十六进制密钥");
+  return Buffer.from(raw, "hex");
+}
+/** Upper bound on account workspaces; unset means no limit. */
+export function maxWorkspacesFromEnvironment(env = process.env) {
+  const raw = env.NEX_CORE_MAX_WORKSPACES?.trim();
+  if (!raw) return undefined;
+  const value = Number(raw);
+  if (!/^[0-9]+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) throw new Error("NEX_CORE_MAX_WORKSPACES 必须是正整数");
+  return value;
+}
 export function serviceVault(dir: string, supplied = process.env.NEX_CORE_VAULT_KEY): Buffer {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (supplied) {
@@ -91,7 +106,7 @@ export async function runService(options: ServiceOptions) {
       ? (await import(new URL("./workspaces" + extension, import.meta.url).href) as typeof import("./workspaces.ts")).createWorkspaceService
       : (await import(new URL("./index" + extension, import.meta.url).href) as { createPersonalApp: typeof createPersonalApp }).createPersonalApp;
     const resources = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-    app = await start({ retrieval: retrievalDefaultsFromEnvironment(), gmail: gmailFromEnvironment(), github: githubFromEnvironment(), attachmentObjects: OssAttachmentObjects.fromEnvironment(), releaseMirror: OssReleaseMirror.fromEnvironment(), dir: options.dir, key, token: randomBytes(32).toString("base64url"), strictPort: true, host: options.command === "init" ? "127.0.0.1" : options.host, port: options.command === "init" ? 0 : options.port,
+    app = await start({ userServiceSecret: userServiceSecretFromEnvironment(), maxWorkspaces: maxWorkspacesFromEnvironment(), retrieval: retrievalDefaultsFromEnvironment(), gmail: gmailFromEnvironment(), github: githubFromEnvironment(), attachmentObjects: OssAttachmentObjects.fromEnvironment(), releaseMirror: OssReleaseMirror.fromEnvironment(), dir: options.dir, key, token: randomBytes(32).toString("base64url"), strictPort: true, host: options.command === "init" ? "127.0.0.1" : options.host, port: options.command === "init" ? 0 : options.port,
       publicOrigin: options.command === "init" ? undefined : options.publicOrigin, trustProxy: options.command === "init" ? false : options.trustProxy, uiDir: path.join(resources, "ui"), ...(options.fixtureOrigin ? { identity: { fixtureOrigin: options.fixtureOrigin } } : {}) });
     if (stopping) return;
     if (options.command === "init") {

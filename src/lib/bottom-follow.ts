@@ -294,13 +294,18 @@ export function useTranscriptScroll({
     if (!scroller || !content || observeKey === null || typeof ResizeObserver === "undefined") return;
 
     const observer = new ResizeObserver(() => {
-      if (!followingRef.current || anchorRef.current) return;
-      scrollToTail("auto");
+      if (anchorRef.current) return;
+      if (followingRef.current) {
+        scrollToTail("auto");
+      } else {
+        const distance = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+        updatePill(distance, false);
+      }
     });
     observer.observe(content);
     observer.observe(scroller);
     return () => observer.disconnect();
-  }, [contentRef, observeKey, scrollRef, scrollToTail]);
+  }, [contentRef, observeKey, scrollRef, scrollToTail, updatePill]);
 
   return {
     followingRef,

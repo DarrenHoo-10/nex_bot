@@ -4,27 +4,47 @@ import NexClientKit
 /// Pending approvals, reached from the banner on the contacts list.
 struct ApprovalsView: View {
     let workspace: WorkspaceStore
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var selectedApproval: Approval?
+    @State private var sheetError: String?
     @State private var errorText: String?
+
+    private var isPhone: Bool { sizeClass != .regular }
 
     var body: some View {
         List(workspace.approvals) { approval in
+            let botName = workspace.bot(approval.botID)?.name ?? ""
             let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
-            ApprovalCard(approval: approval, botName: workspace.bot(approval.botID)?.name ?? "", jobTitle: jobTitle) { allow, remember in await decide(approval, allow, remember: remember) }
-                .listRowBackground(Color.clear).listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                .swipeActions(edge: .trailing) {
-                    Button("拒绝", role: .destructive) { Task { await decide(approval, false) } }
-                }
-                .swipeActions(edge: .leading) {
-                    Button("允许一次") { Task { await decide(approval, true) } }.tint(Theme.success)
-                    if approval.rememberLabel != nil {
-                        Button("始终允许") { Task { await decide(approval, true, remember: true) } }.tint(Theme.brand)
+            Group {
+                if isPhone {
+                    Button {
+                        sheetError = nil
+                        selectedApproval = approval
+                    } label: {
+                        summaryRow(approval, botName: botName, jobTitle: jobTitle)
+                    }
+                    .iosTonePress(.row)
+                } else {
+                    ApprovalCard(approval: approval, botName: botName, jobTitle: jobTitle) { allow, remember in
+                        await decide(approval, allow, remember: remember, inSheet: false)
                     }
                 }
+            }
+            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            .swipeActions(edge: .trailing) {
+                Button("拒绝", role: .destructive) { Task { await decide(approval, false, inSheet: false) } }
+            }
+            .swipeActions(edge: .leading) {
+                Button(approval.isPlanProposal ? "批准" : "允许一次") { Task { await decide(approval, true, inSheet: false) } }.tint(Theme.done)
+                if approval.canRemember && !approval.isPlanProposal {
+                    Button("始终允许") { Task { await decide(approval, true, remember: true, inSheet: false) } }.tint(Theme.brand)
+                }
+            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .background(Theme.canvas)
         .overlay {
             if workspace.state != nil && workspace.approvals.isEmpty {
                 ContentUnavailableView("没有待审批事项", systemImage: "checkmark.shield")
@@ -34,12 +54,79 @@ struct ApprovalsView: View {
         .navigationTitle("待你批准")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(Theme.background, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
+        .sheet(item: $selectedApproval) { item in
+            let current = workspace.approvals.first(where: { $0.id == item.id }) ?? item
+            let botName = workspace.bot(current.botID)?.name ?? ""
+            let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == current.taskID })?.title
+            IOSTonePromptSheet(
+                title: current.isPlanProposal ? "计划审批" : "待你批准",
+                subtitle: botName.isEmpty ? nil : botName,
+                errorText: sheetError
+            ) {
+                ApprovalCard(approval: current, botName: botName, jobTitle: jobTitle, embeddedInSheet: true) { allow, remember in
+                    await decide(current, allow, remember: remember, inSheet: true)
+                }
+            }
+        }
+        .onChange(of: workspace.approvals.map(\.id)) { _, ids in
+            if let current = selectedApproval, !ids.contains(current.id) {
+                selectedApproval = nil
+                sheetError = nil
+            }
+        }
         .errorAlert($errorText)
     }
 
-    private func decide(_ approval: Approval, _ allow: Bool, remember: Bool = false) async {
-        do { try await workspace.decide(approval, allow: allow, remember: remember) }
-        catch { errorText = (error as? CoreError)?.message ?? error.localizedDescription }
+    private func summaryRow(_ approval: Approval, botName: String, jobTitle: String?) -> some View {
+        let title = approval.isPlanProposal
+            ? (NexBotPlan.fromApproval(approval)?.title ?? approval.title)
+            : (approval.rememberLabel ?? approval.title)
+        let meta = [botName.isEmpty ? nil : botName, jobTitle.map { "后台任务「\($0)」" }].compactMap { $0 }.joined(separator: " · ")
+        return HStack(spacing: 12) {
+            Image(systemName: approval.isPlanProposal ? "checklist" : "checkmark.shield")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Theme.brand)
+                .frame(width: 34, height: 34)
+                .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(Theme.font(14.5, weight: .semibold))
+                    .foregroundStyle(Theme.foreground)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if !meta.isEmpty {
+                    Text(meta)
+                        .font(Theme.font(12.5))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            Text("等你批准")
+                .font(Theme.font(12, weight: .medium))
+                .foregroundStyle(Theme.brandInk)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.muted)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle(radius: IOSToneRadius.lg)
+        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
+    }
+
+    private func decide(_ approval: Approval, _ allow: Bool, remember: Bool = false, inSheet: Bool) async {
+        do {
+            try await workspace.decide(approval, allow: allow, remember: remember)
+            if inSheet {
+                sheetError = nil
+                selectedApproval = nil
+            }
+        } catch {
+            let text = (error as? CoreError)?.message ?? error.localizedDescription
+            if inSheet { sheetError = text } else { errorText = text }
+        }
     }
 }

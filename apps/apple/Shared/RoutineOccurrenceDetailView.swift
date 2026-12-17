@@ -299,16 +299,30 @@ func workDurationMs(steps: [ToolStep], endedAt: Date?) -> Int? {
 
 struct MoreContent<Content: View>: View {
     var durationMs: Int? = nil
+    var initialExpanded: Bool = false
     var forceOpen: Bool = false
-    @State private var expanded = false
+    @State private var expanded: Bool
     @ViewBuilder let content: () -> Content
+
+    init(
+        durationMs: Int? = nil,
+        initialExpanded: Bool = false,
+        forceOpen: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.durationMs = durationMs
+        self.initialExpanded = initialExpanded
+        self.forceOpen = forceOpen
+        self._expanded = State(initialValue: initialExpanded || forceOpen)
+        self.content = content
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() } } label: {
                 HStack(spacing: 5) {
                     Text(CliTranscript.formatWorkDuration(durationMs) ?? "更多内容")
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .foregroundStyle(Theme.muted)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .medium))
@@ -321,6 +335,9 @@ struct MoreContent<Content: View>: View {
             .buttonStyle(.plain)
             .accessibilityValue(expanded ? "已展开" : "已收起")
             if expanded { content() }
+        }
+        .onChange(of: initialExpanded) { old, next in
+            if !old && next { expanded = true }
         }
         .onChange(of: forceOpen, initial: true) { _, open in
             if open { expanded = true }

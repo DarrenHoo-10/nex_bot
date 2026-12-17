@@ -22,7 +22,8 @@ struct FeishuDetailView: View {
     private var showAdd: Bool { apps.isEmpty || adding || job?.isRunning == true || job?.stage == "error" }
 
     var body: some View {
-        ScrollView {
+        Group {
+            ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let errorText { InlineBanner(text: errorText) }
                 if showAdd { setup }
@@ -41,11 +42,11 @@ struct FeishuDetailView: View {
             .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 32)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .navigationTitle("飞书")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(Theme.background, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
         .toolbar {
             if !apps.isEmpty && !showAdd {
                 ToolbarItem(placement: .topBarTrailing) { Button("添加飞书应用", systemImage: "plus") { adding = true; errorText = nil } }
@@ -55,9 +56,14 @@ struct FeishuDetailView: View {
         .sheet(isPresented: $manual) {
             FeishuManualSheet(workspace: workspace, botID: botID) { manual = false }
         }
-        .confirmationDialog("移除「\(confirmingRemove?.displayName ?? "")」？", isPresented: Binding(get: { confirmingRemove != nil }, set: { if !$0 { confirmingRemove = nil } }), titleVisibility: .visible) {
-            Button("确认移除", role: .destructive) { if let app = confirmingRemove { run { try await workspace.removeFeishu(appID: app.id) } } }
         }
+        .iosToneConfirmSheet(
+            item: $confirmingRemove,
+            title: { "移除「\($0.displayName)」？" },
+            confirmTitle: { _ in "确认移除" },
+            destructive: true,
+            onConfirm: { app in run { try await workspace.removeFeishu(appID: app.id) } }
+        )
         .task(id: feishu?.needsPolling == true) { await poll() }
         .onChange(of: apps.count) { old, new in if new > old { adding = false; selectedBotID = "" } }
     }
@@ -77,7 +83,7 @@ struct FeishuDetailView: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .iosTonePress(.row)
                 Menu {
                     if app.status == "error" { Button("重新连接") { run { try await workspace.setFeishuEnabled(appID: app.id, true) } } }
                     if !app.ownerBound { Button("绑定主人") { run { bindCodes[app.id] = try await workspace.startFeishuBind(appID: app.id) } } }
@@ -208,11 +214,11 @@ struct FeishuAppScreen: View {
                 Text("应用已移除").font(.footnote).foregroundStyle(Theme.muted).padding(.top, 40).frame(maxWidth: .infinity)
             }
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(Theme.background, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
     }
 
     private func run(_ work: @escaping () async throws -> Void) {
@@ -225,49 +231,215 @@ struct FeishuAppScreen: View {
     }
 }
 
+private struct FeishuFieldNoteIOS: Equatable {
+    let text: String
+    let isError: Bool
+}
+
 // 使用已有应用（兜底）：粘贴 App ID / Secret，主人稍后用绑定码绑定。
 private struct FeishuManualSheet: View {
     let workspace: WorkspaceStore
     let botID: String
     let close: () -> Void
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var appID = ""
     @State private var secret = ""
     @State private var brand = "feishu"
     @State private var busy = false
     @State private var errorText: String?
+    @State private var notes: [FeishuCredentialField: FeishuFieldNoteIOS] = [:]
+    @State private var programmatic: [FeishuCredentialField: String] = [:]
+    @FocusState private var focusedField: FeishuCredentialField?
+
+    private var consoleURL: URL {
+        URL(string: brand == "lark" ? "https://open.larksuite.com/app" : "https://open.feishu.cn/app")!
+    }
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("应用凭据") {
-                    TextField("App ID (cli_xxx)", text: $appID).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("App Secret", text: $secret)
-                    Picker("品牌", selection: $brand) {
-                        Text("飞书").tag("feishu"); Text("Lark").tag("lark")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("品牌").font(.footnote.weight(.semibold))
+                        Picker("品牌", selection: $brand) {
+                            Text("飞书").tag("feishu")
+                            Text("Lark").tag("lark")
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(busy)
+                    }
+                    credField(
+                        field: .appId,
+                        title: "App ID",
+                        subtitle: "凭证与基础信息",
+                        placeholder: "cli_…",
+                        secure: false,
+                        text: $appID
+                    )
+                    credField(
+                        field: .appSecret,
+                        title: "App Secret",
+                        subtitle: nil,
+                        placeholder: "32 位字母和数字",
+                        secure: true,
+                        text: $secret
+                    )
+                    if let errorText { InlineBanner(text: errorText) }
+                    PrimaryButton(title: busy ? "连接中…" : "保存并连接", busy: busy, brand: true) {
+                        submit()
+                    }
+                    .disabled(busy || botID.isEmpty)
+                    HStack {
+                        Button { openURL(consoleURL) } label: {
+                            HStack(spacing: 4) {
+                                Text("打开开发者后台")
+                                Image(systemName: "arrow.up.right").font(.caption)
+                            }
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                        }
+                        .iosTonePress(.button)
+                        Spacer()
                     }
                 }
-                Section {
-                    Button(busy ? "保存中…" : "保存并连接") { Task { await save() } }.disabled(busy || appID.isEmpty || secret.isEmpty || botID.isEmpty)
-                    Button("取消", role: .cancel) { close() }
-                }
-                if let errorText { Section { Text(errorText).font(.footnote).foregroundStyle(Theme.danger) } }
+                .padding(16)
             }
+            .background(Theme.canvas)
             .navigationTitle("使用已有应用")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarRole(.editor)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("返回") { close() }.disabled(busy)
+                }
+            }
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(IOSToneRadius.xl)
+        .onChange(of: appID) { oldValue, newValue in
+            if consumeProgrammatic(.appId, value: newValue) { return }
+            handleChange(field: .appId, old: oldValue, new: newValue)
+        }
+        .onChange(of: secret) { oldValue, newValue in
+            if consumeProgrammatic(.appSecret, value: newValue) { return }
+            handleChange(field: .appSecret, old: oldValue, new: newValue)
+        }
     }
 
-    private func save() async {
+    private func credField(
+        field: FeishuCredentialField,
+        title: String,
+        subtitle: String?,
+        placeholder: String,
+        secure: Bool,
+        text: Binding<String>
+    ) -> some View {
+        let note = notes[field]
+        let isError = note?.isError == true
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).font(.footnote.weight(.semibold))
+                Spacer(minLength: 8)
+                if let subtitle {
+                    Text(subtitle).font(.caption).foregroundStyle(Theme.muted)
+                }
+            }
+            Group {
+                if secure {
+                    SecureField(placeholder, text: text)
+                } else {
+                    TextField(placeholder, text: text)
+                }
+            }
+            .font(.body.monospaced())
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .textContentType(.oneTimeCode)
+            .focused($focusedField, equals: field)
+            .disabled(busy)
+            .padding(.horizontal, 12).padding(.vertical, 11)
+            .background(Theme.inset, in: shape)
+            .overlay(shape.strokeBorder(isError ? Theme.danger.opacity(0.75) : Theme.hairline, lineWidth: isError ? 1 : 0.5))
+            if let note {
+                Text(note.text)
+                    .font(.caption)
+                    .foregroundStyle(note.isError ? Theme.danger : Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func setFieldProgrammatically(_ field: FeishuCredentialField, to value: String) {
+        switch field {
+        case .appId:
+            guard appID != value else { return }
+            programmatic[.appId] = value
+            appID = value
+        case .appSecret:
+            guard secret != value else { return }
+            programmatic[.appSecret] = value
+            secret = value
+        }
+    }
+
+    private func consumeProgrammatic(_ field: FeishuCredentialField, value: String) -> Bool {
+        if programmatic[field] == value {
+            programmatic.removeValue(forKey: field)
+            return true
+        }
+        programmatic.removeValue(forKey: field)
+        return false
+    }
+
+    private func handleChange(field: FeishuCredentialField, old: String, new: String) {
+        if CredentialShapes.isPasteLikeChange(old: old, new: new),
+           let kind = CredentialShapes.feishuKind(new),
+           kind != field {
+            setFieldProgrammatically(field, to: old)
+            setFieldProgrammatically(kind, to: new.trimmingCharacters(in: .whitespacesAndNewlines))
+            let targetLabel = kind == .appId ? "App ID" : "App Secret"
+            notes = [kind: FeishuFieldNoteIOS(text: "这是 \(targetLabel)，已移到这里", isError: false)]
+            focusedField = kind
+            return
+        }
+        if notes[field] != nil {
+            notes.removeValue(forKey: field)
+        }
+    }
+
+    private func submit() {
+        guard !busy, !botID.isEmpty else { return }
+        let appProblem = CredentialShapes.feishuProblem(.appId, appID)
+        let secretProblem = CredentialShapes.feishuProblem(.appSecret, secret)
+        var found: [FeishuCredentialField: FeishuFieldNoteIOS] = [:]
+        if let appProblem { found[.appId] = FeishuFieldNoteIOS(text: appProblem, isError: true) }
+        if let secretProblem { found[.appSecret] = FeishuFieldNoteIOS(text: secretProblem, isError: true) }
+        notes = found
+        if appProblem != nil || secretProblem != nil {
+            focusedField = appProblem != nil ? .appId : .appSecret
+            return
+        }
         busy = true; errorText = nil
-        defer { busy = false }
-        do {
-            _ = try await workspace.saveFeishuApp(appID: appID.trimmingCharacters(in: .whitespaces), secret: secret.trimmingCharacters(in: .whitespaces), brand: brand, botID: botID)
-            await workspace.refresh()
-            close()
-        } catch { errorText = coreMessage(error) }
+        let trimmedID = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await workspace.saveFeishuApp(appID: trimmedID, secret: trimmedSecret, brand: brand, botID: botID)
+                await workspace.refresh()
+                close()
+            } catch {
+                let text = coreMessage(error)
+                if let field = CredentialShapes.feishuErrorField(text) {
+                    notes = [field: FeishuFieldNoteIOS(text: text, isError: true)]
+                    focusedField = field
+                } else {
+                    errorText = text
+                }
+                await workspace.refresh()
+            }
+        }
     }
 }
 
@@ -281,11 +453,11 @@ struct FeishuQRView: View {
             if let image = Self.qrImage(text) {
                 Image(uiImage: image).interpolation(.none).resizable().frame(width: size, height: size)
                     .padding(10)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
+                    .background(.white, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
             } else {
                 Text("二维码生成失败").font(.footnote).foregroundStyle(Theme.muted)
-                    .frame(width: size, height: size).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(width: size, height: size).background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             }
         }
     }

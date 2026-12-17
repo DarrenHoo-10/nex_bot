@@ -159,15 +159,15 @@ struct DeviceSummaryBar: View {
                         .fill(Theme.success)
                         .frame(width: 7, height: 7)
                     Text("\(onlineCount) 台在线")
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .foregroundStyle(Theme.muted)
                         .monospacedDigit()
                     if activeAgentCount > 0 {
                         Text("·")
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                         Text("运行中 Agent \(activeAgentCount)")
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                             .monospacedDigit()
                     }
@@ -298,13 +298,13 @@ struct DeviceComputerCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(device.name)
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(Theme.font(14, weight: .semibold))
                             .foregroundStyle(Theme.foreground)
                             .lineLimit(1)
                             .truncationMode(.tail)
                         if isCurrent {
                             Text("本机")
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(Theme.font(10.5, weight: .medium))
                                 .foregroundStyle(Theme.brandInk)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -314,7 +314,7 @@ struct DeviceComputerCard: View {
                         }
                         if highLoad {
                             Text("高负载")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(Theme.font(10.5, weight: .semibold))
                                 .foregroundStyle(Theme.danger)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -325,7 +325,7 @@ struct DeviceComputerCard: View {
                     }
                     if !subtitle.isEmpty {
                         Text(subtitle)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -339,7 +339,7 @@ struct DeviceComputerCard: View {
                             .fill(Theme.success)
                             .frame(width: 6, height: 6)
                         Text("在线")
-                            .font(.system(size: isCompact ? 11 : 11.5, weight: .medium))
+                            .font(Theme.font(isCompact ? 11 : 11.5, weight: .medium))
                             .lineLimit(1)
                     }
                     .foregroundStyle(Theme.success)
@@ -370,7 +370,7 @@ struct DeviceComputerCard: View {
                 telemetryBlock(t)
             } else {
                 Text("等待负载上报…")
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.muted)
                     .frame(maxWidth: .infinity, minHeight: 58)
                     .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -380,7 +380,7 @@ struct DeviceComputerCard: View {
                 HStack(spacing: 6) {
                     if device.activeSessions > 0 {
                         Text("\(device.activeSessions) 个 Agent 运行中")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(Theme.font(11, weight: .medium))
                             .foregroundStyle(Theme.brandInk)
                             .lineLimit(1)
                             .padding(.horizontal, 7)
@@ -389,14 +389,14 @@ struct DeviceComputerCard: View {
                             .fixedSize(horizontal: true, vertical: false)
                     } else {
                         Text("Agent 空闲")
-                            .font(.system(size: 11.5))
+                            .font(Theme.font(11.5))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     if !engines.isEmpty {
                         Text("· \(engines.prefix(3).joined(separator: " / "))")
-                            .font(.system(size: 11.5))
+                            .font(Theme.font(11.5))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -405,7 +405,7 @@ struct DeviceComputerCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if let t = telemetry {
                     Text(DevicePresentation.formatUptime(t.uptimeSec))
-                        .font(.system(size: 11.5))
+                        .font(Theme.font(11.5))
                         .foregroundStyle(Theme.muted)
                         .monospacedDigit()
                         .lineLimit(1)
@@ -435,7 +435,7 @@ struct DeviceComputerCard: View {
                 HStack(spacing: 8) {
                     HStack(alignment: .firstTextBaseline, spacing: isCompact ? 5 : 6) {
                         Text("CPU")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(Theme.font(11.5, weight: .semibold))
                             .foregroundStyle(Theme.foreground.opacity(0.82))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -489,7 +489,7 @@ struct DeviceComputerCard: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text("内存")
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -512,7 +512,7 @@ struct DeviceComputerCard: View {
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(diskLabel)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -558,13 +558,13 @@ struct DeviceClientRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(device.name)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(Theme.font(13.5, weight: .semibold))
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     if device.isCurrent {
                         Text("当前设备")
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(Theme.font(10.5, weight: .medium))
                             .foregroundStyle(Theme.brandInk)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -578,7 +578,7 @@ struct DeviceClientRow: View {
                         .fill(Theme.success)
                         .frame(width: 6, height: 6)
                     Text("在线")
-                        .font(.system(size: 11.5))
+                        .font(Theme.font(11.5))
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
                 }
@@ -591,7 +591,7 @@ struct DeviceClientRow: View {
                         Image(systemName: "trash")
                             .font(.system(size: 11, weight: .medium))
                         Text(deleting ? "删除中…" : "删除")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Theme.font(12, weight: .medium))
                             .lineLimit(1)
                     }
                     .foregroundStyle(Theme.danger)

@@ -28,8 +28,8 @@ private struct AgentChip: View {
 
     var body: some View {
         Button(action: action) {
-            Text(text).font(.system(size: 12)).lineLimit(1)
-                .foregroundStyle(on ? Color.white : Theme.foreground)
+            Text(text).font(Theme.font(12)).lineLimit(1)
+                .foregroundStyle(on ? Theme.onInk : Theme.foreground)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(on ? Theme.nexAgentSolid : Theme.wash, in: Capsule())
         }
@@ -52,9 +52,9 @@ struct AgentByline: View {
     var body: some View {
         HStack(spacing: 6) {
             AgentEngineIcon(engine: engine, tone: .idle, size: 17, showStatusDot: false)
-            Text(agentName(engine)).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+            Text(agentName(engine)).font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
             if let timeText {
-                Text(timeText).font(.system(size: 11)).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
+                Text(timeText).font(Theme.font(11)).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
             }
         }
     }
@@ -380,7 +380,7 @@ private struct LiveWorkingCommandText: View {
         Group {
             if reduceMotion {
                 Text(displayedText)
-                    .font(.system(size: 13, weight: .regular))
+                    .font(Theme.font(13, weight: .regular))
                     .foregroundStyle(mutedColor)
                     .lineLimit(1)
             } else {
@@ -390,7 +390,7 @@ private struct LiveWorkingCommandText: View {
                     let base = mutedColor.opacity(0.88)
                     let peak = inkColor
                     Text(displayedText)
-                        .font(.system(size: 13, weight: .regular))
+                        .font(Theme.font(13, weight: .regular))
                         .lineLimit(1)
                         .foregroundStyle(
                             LinearGradient(
@@ -658,7 +658,7 @@ struct AgentForkSheet: View {
     var body: some View {
         let title = itemId == nil ? "交给助手" : "分支到新聊天"
         AgentSheetFrame(title: title) {
-            Text(CliSessions.title(session)).font(.system(size: 13)).foregroundStyle(Theme.muted).lineLimit(2)
+            Text(CliSessions.title(session)).font(Theme.font(13)).foregroundStyle(Theme.muted).lineLimit(2)
             OutlineFlow {
                 ForEach(workspace.bots, id: \.id) { bot in AgentChip(text: bot.name, on: bot.id == botId) { botId = bot.id } }
             }
@@ -667,7 +667,7 @@ struct AgentForkSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }.buttonStyle(.bordered)
                 Button(busy ? "正在创建…" : title) { Task { await fork() } }
-                    .buttonStyle(.borderedProminent).tint(Theme.nexAgentSolid).disabled(busy || botId.isEmpty)
+                    .buttonStyle(.borderedProminent).tint(Theme.brand).disabled(busy || botId.isEmpty)
             }
         }
         .onAppear {
@@ -712,7 +712,7 @@ struct AgentSupervisionSheet: View {
                 Button("重试") { Task { await load() } }.buttonStyle(.bordered)
             }
             if !error.isEmpty { Text(error).font(.footnote).foregroundStyle(Theme.danger) }
-            HStack { Spacer(); Button("完成") { dismiss() }.buttonStyle(.borderedProminent).tint(Theme.nexAgentSolid) }
+            HStack { Spacer(); Button("完成") { dismiss() }.buttonStyle(.borderedProminent).tint(Theme.brand) }
         }
         .task { await load() }
     }

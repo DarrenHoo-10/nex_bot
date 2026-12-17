@@ -22,13 +22,20 @@ import type { CliStream } from "./stream";
 import { SessionInfoCard } from "./SessionInfoCard";
 import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type GuideMessage, type PendingSend } from "./transcript";
 import { TranscriptView } from "./TranscriptView";
+import { QueueTray } from "./QueuedMessage";
 import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
 import { TeamPanel } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
 import type { BackStep } from "../android-back";
+import type { CliAttentionView } from "./attention";
+import { SessionOwner, type OwnerActions } from "./SessionOwner";
+import type { PastedTextCard } from "../paste-cards";
 
-export interface SessionPaneProps {
+export interface SessionPaneProps extends OwnerActions {
   session: CliSessionView;
+  attention?: CliAttentionView;
+  onOpenBot?(botId: string): void;
+  reportDraft?: boolean;
   device?: CliDeviceView;
   stream: CliStream;
   /** a continued session gets a new key */
@@ -80,15 +87,14 @@ export interface SessionPaneProps {
   companionsEnabled?: boolean;
   /** Keep the composer focused when opening right after a new-session send. */
   autoFocusComposer?: boolean;
+  /** Opens a pasted long-text card in the right-side preview window. */
+  onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
-const queuePauseReasons: Record<string, string> = {
-  stopped: "（已停止）", uncertain: "（结果待确认）", failed: "（有失败条目）", device_offline: "（电脑离线）",
-};
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onChangeOwner, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -175,7 +181,13 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const uploadId = useRef<string | undefined>(undefined);
   // handled cards show their outcome for a moment, then leave the space above the box;
   // pending requests are presented strictly one at a time in FIFO order
-  const cards = shownCards(requests, now);
+  // A lapsed request stays until it is retried, dismissed, or the next message makes it moot (§11).
+  const [dismissedRequests, setDismissedRequests] = useState<ReadonlySet<string>>(() => new Set());
+  const cards = shownCards(requests, now).filter((record) => !dismissedRequests.has(record.view.id));
+  const dismissLapsed = () => setDismissedRequests((current) => {
+    const lapsed = cards.filter((record) => cardState(record, now) === "expired").map((record) => record.view.id);
+    return lapsed.length ? new Set([...current, ...lapsed]) : current;
+  });
   const pendingCards = cards.filter((record) => cardState(record, now) === "pending");
   const visibleCards = pendingCards.length > 0
     ? [pendingCards[0]!, ...cards.filter((record) => cardState(record, now) !== "pending" && record.view.kind === "secret-reveal")]
@@ -431,6 +443,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   }
 
   async function send(text:string, delivery?:"send"|"queue"|"steer") {
+    dismissLapsed();
     const known = new Set(items.map((item) => item.id));
     const localId = uploadId.current;
     const echoId = localId ?? crypto.randomUUID();
@@ -449,7 +462,7 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
     }
     noteTurnSend();
     // the message and the dots show before any request leaves
-    if (!compact || onFloatSent || localId) setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
+    setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
     setAwaiting({ known, resuming: session.state === "stopped" && !replacementKey.current });
     try { return await deliver(text, known, delivery, echoId); }
     catch (cause) { dropPending(echoId); setAwaiting(current => current?.known === known ? null : current); throw cause; }
@@ -558,6 +571,23 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
   const fixtureEntries = useMemo(() => details?.queue?.map((row, index): CliQueueEntry => ({
     ...row, seq: index + 1, status: "pending", version: 1, createdAt: 0, updatedAt: 0,
   })), [details?.queue]);
+  const allQueueEntries = review ? fixtureEntries : chatEntries;
+  const trayEntries = useMemo(
+    () => (allQueueEntries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guidedSet.has(entry.id)),
+    [allQueueEntries, guidedSet],
+  );
+  const queuePausedNotice = Boolean(!review && effectiveQueue?.paused && !compactPaused && (compactEntry || trayEntries.length > 0));
+  const hasQueueTray = trayEntries.length > 0 || queuePausedNotice || Boolean(queueError);
+  async function openQueuedInSide(entry: CliQueueEntry) {
+    if (!onSideOpen) return;
+    if (review) {
+      await review.run("unqueue", session.key, { id: entry.id });
+    } else {
+      await withdrawQueued(entry.id, entry.version);
+      await refreshQueue();
+    }
+    await onSideOpen("", entry.text);
+  }
   async function resume() {
     setQueueError("");
     try { await resumeQueue(session.key); await refreshQueue(); }
@@ -618,6 +648,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           <PanelRightOpen size={17}/>
         </button>}
       </header>}
+      {attention && (attention.owner || attention.dispatch) && <SessionOwner key={attention.dispatch?.id ?? session.key}
+        view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onChangeOwner={onChangeOwner} onCancelDispatch={onCancelDispatch}/>}
       {!compact && workerBinding ? (
         <div className="na-worker-banner" role="region" aria-label="协作工人信息">
           <button
@@ -653,18 +685,9 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       <div className="cli-pane-main">
       <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={review ? fixtureEntries : chatEntries}
-          queueActions={{ steerLabel, onSteer: review ? undefined : guideEntry,
-            onEdit: review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } },
-            onWithdraw: review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } },
-          }}
-          queueNotice={<>
-            {!review && effectiveQueue?.paused && !compactPaused && (compactEntry || effectiveQueue.entries.some(isVisibleQueueEntry)) && <div className="na-queued-paused" role="status">
-              队列已暂停{queuePauseReasons[effectiveQueue.pauseReason ?? ""]}
-              <button type="button" disabled={!shown.online} onClick={() => void resume()}>继续队列</button>
-            </div>}
-            {queueError && <div className="cli-notice" role="alert">{queueError}<button type="button" onClick={() => setQueueError("")}>关闭</button></div>}
-          </>} pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes} />
+        <TranscriptView compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries}
+          pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
+          onStop={session.state === "running" ? () => review ? interruptSession(session.key) : stop() : undefined} />
         {showTeamControl && teamRuns ? (
           <div
             ref={teamLayer}
@@ -711,6 +734,8 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
               now={now}
               onAnswer={onAnswer}
               queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
+              onRetry={() => void send("刚才的请求过期了，我没来得及处理。请重新发起。")}
+              onDismiss={() => setDismissedRequests((current) => new Set(current).add(record.view.id))}
             />
           ))}
         </div>
@@ -743,21 +768,40 @@ export function SessionPane({ session, device, stream, onKeyChange, onBack, back
           {compactEntry.status === "pending" ? "撤销" : compactEntry.status === "failed" ? "取消" : "关闭"}
         </button>}
       </div>}
-      <Composer
-        session={shown} inputRef={composerInput} notes={notes} onNotes={updateNotes}
-        onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
-        compactOutstanding={compactOutstanding}
-        features={features} launch={launch} onLaunch={chooseLaunch}
-        permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
-        onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
-        onTakeover={onForkTakeover ? takeover : undefined}
-        onInterrupt={() => review ? interruptSession(session.key) : stop()}
-        steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
-        telemetry={telemetry}
-        companionsEnabled={companionsEnabled}
-        autoFocus={autoFocusComposer}
-        celebrateNonce={celebrateNonce}
-      />
+      <div className="na-composer-dock">
+        <QueueTray
+          entries={trayEntries}
+          engine={session.engine}
+          steerLabel={steerLabel}
+          paused={queuePausedNotice}
+          pauseReason={effectiveQueue?.pauseReason}
+          online={shown.online}
+          error={queueError}
+          onDismissError={() => setQueueError("")}
+          onResume={resume}
+          onSteer={review ? undefined : guideEntry}
+          onEdit={review ? undefined : async (id, version, text) => { try { await editQueued(id, version, text); } finally { await refreshQueue(); } }}
+          onWithdraw={review ? id => review.run("unqueue", session.key, { id }) : async (id, version) => { try { await withdrawQueued(id, version); } finally { await refreshQueue(); } }}
+          onOpenInSide={!compact && onSideOpen ? openQueuedInSide : undefined}
+        />
+        <Composer
+          session={shown} inputRef={composerInput} notes={notes} onNotes={updateNotes}
+          draftStream={reportDraft ? stream : undefined}
+          onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
+          compactOutstanding={compactOutstanding}
+          features={features} launch={launch} onLaunch={chooseLaunch}
+          permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
+          onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
+          onTakeover={onForkTakeover ? takeover : undefined}
+          onInterrupt={() => review ? interruptSession(session.key) : stop()}
+          steerQuestionId={steerQuestionId} interruptWaiting={interruptWaiting}
+          telemetry={telemetry}
+          companionsEnabled={companionsEnabled !== false && !hasQueueTray}
+          autoFocus={autoFocusComposer}
+          celebrateNonce={celebrateNonce}
+          onInspectPaste={onInspectPaste}
+        />
+      </div>
     </section>
   );
 }

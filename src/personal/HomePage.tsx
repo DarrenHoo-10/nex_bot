@@ -195,7 +195,8 @@ function ProductFeatures() {
 
 function showLogin(dialog: HTMLDialogElement) {
   if (!dialog.open) dialog.showModal();
-  dialog.querySelector<HTMLInputElement>('input[name="email"]')?.focus({ preventScroll: true });
+  // The first field is the phone number when phone login is offered, else the email.
+  dialog.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
 }
 
 type HomePageProps = { login: ReactNode; signedIn?: false } | { login?: never; signedIn: true };

@@ -101,6 +101,14 @@ describe("how a card reads", () => {
     expect(nextExpiry(resolveRequest(store, KEY, "b", "terminal"), NOW)).toBe(NOW + 9_000 + EXPIRY_GRACE_MS + 1);
   });
 
+  it("keeps a request that timed out until it is retried or dismissed", () => {
+    const store = resolveRequest(setPending(EMPTY_STORE, KEY, [req("a")]), KEY, "a", "timeout");
+    const records = store.get(KEY)!;
+    const closedAt = records[0].closedAt!;
+    expect(shownCards(records, closedAt + CLOSED_SHOW_MS * 100).map((record) => record.view.id)).toEqual(["a"]);
+    expect(nextExpiry(store, closedAt)).toBeNull();
+  });
+
   it("shows a handled card for a moment above the box, then lets it go", () => {
     let store = setPending(EMPTY_STORE, KEY, [req("a"), req("b")]);
     store = markAnswered(store, KEY, "a", "allow");

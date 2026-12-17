@@ -19,6 +19,8 @@ import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
 import { CliAgentTeamScheduler } from "./cli-agents/team.ts";
 import { CliSecretService } from "./cli-agents/secrets.ts";
 import { CliTodoService } from "./cli-agents/todos.ts";
+import { CliMemoryKbService } from "./cli-agents/memory-kb.ts";
+import { normalizeProjectKey } from "./unified-memory.ts";
 import { cliErrorResult, CliAgentRoutes, readCliAttachment } from "./cli-agents/routes.ts";
 import { SITE_PREFIX, fileSessionKey, type FileBytes } from "./cli-agents/files.ts";
 import {
@@ -36,6 +38,8 @@ import { customAvatarId } from "../../shared/personal-appearance.ts";
 import { CliAgentSupervisor } from "./cli-agents/supervisor.ts";
 import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
+import { BotLinks } from "./cli-agents/bot-links.ts";
+import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
 import { ComputerPreviewHub } from "./computer-preview.ts";
 import { DictationStream } from "./dictation/stream.ts";
@@ -44,7 +48,7 @@ import type { DictationProvider } from "./dictation/provider.ts";
 import { installUpgrade } from "./upgrade.ts";
 import { DeviceNode } from "./node.ts";
 import { MessageActions } from "./message-actions.ts";
-import { AgentModule } from "./agents.ts";
+import { AgentModule, isScreenImage } from "./agents.ts";
 import { TodoModule, TodoConflict } from "./todos.ts";
 import { MemoryHealth, type MemoryAlert } from "./memory-health.ts";
 import { MemoryBookshelf } from "./memory-bookshelf.ts";
@@ -58,6 +62,7 @@ import { CoreIdentity } from "./identity.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { ClientSync } from "./sync.ts";
 import { directory } from "./policy.ts";
+import { taskPlans } from "./task-plans.ts";
 import { HindsightClient } from "./hindsight.ts";
 import { ExternalMemoryPlugin } from "./memory-plugin.ts";
 import { ConnectorModule } from "./connectors.ts";
@@ -89,7 +94,7 @@ export interface AppOptions {
   dictationProvider?: DictationProvider | null;
   /** Disposable test fixtures only: shorter live computer preview timers. */
   computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number };
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -99,7 +104,7 @@ export async function createPersonalApp(options: AppOptions) {
   const clients = new ClientIdentity(store, options.publicCoreId), sync = new ClientSync(store);
   const finance = new StockFinance(store, clients, options.stock ?? stockConnectionFromEnv());
   const downloads = new ClientDownloadsSource(options.clientDownloads), updates = new ClientUpdateSource(options.releaseMirror);
-  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin);
+  const identity = options.identity === false ? undefined : new CoreIdentity(store, clients, options.identity?.fixtureOrigin, { userServiceSecret: options.userServiceSecret });
   const localSession = (token: string) => token.startsWith("stock_") ? finance.locallyAllowed(token)
     : identity ? identity.locallyAllowed(token) : clients.authenticate(token);
   const authenticate = async (token: string) => {
@@ -234,13 +239,36 @@ export async function createPersonalApp(options: AppOptions) {
   runtime.memory.personal.health = health;
   // What the user decides in NexAgent coding sessions becomes part of their memory (docs/plans/memory-v2.md section 8).
   const nexagentMemory = new NexAgentMemory(store, runtime.memory);
-  runtime.memory.personal.external = () => nexagentMemory.process();
+  runtime.memory.personal.external = async () => await nexagentMemory.tick();
   const bookshelf = new MemoryBookshelf(runtime.memory);
   runtime.memory.personal.composeLibrary = (settings, signal) => bookshelf.composer.process(settings, signal);
-  // What the coding agents remember about a repository, read-only, for memory.search with `project` (docs/plans/memory-v2.md section 8).
+  // Unified coding-agent & project memory recall: query ONLY the requested project's unified memories first,
+  // falling back to legacy Hindsight read-only bridge only while a bridge is configured and no project hits exist.
   const bridge = bridgeFromEnvironment();
+  runtime.projectMemory = async (project, query) => {
+    const localProjectKey = normalizeProjectKey(project, { fromPath: true });
+    if (localProjectKey) {
+      const native = await runtime.memory.unified.recall(query, {
+        projectKey: localProjectKey,
+        projectOnly: true,
+        includeKb: false,
+        limit: 8,
+      });
+      if (native.hits.length) {
+        return native.hits.map((h) => {
+          const raw = h.title ? `${h.title}：${h.content}` : h.content;
+          return {
+            text: raw.length > 500 ? `${raw.slice(0, 499)}…` : raw,
+            type: h.kind,
+            when: h.updatedAt ? new Date(h.updatedAt).toISOString().slice(0, 10) : undefined,
+          };
+        });
+      }
+    }
+    if (bridge) return await projectKnowledge(bridge, project, query);
+    return [];
+  };
   if (bridge) {
-    runtime.projectMemory = (project, query) => projectKnowledge(bridge, project, query);
     // The banks of the projects the user worked on in NexAgent this week are watched too: a bank that stopped taking
     // memories becomes a todo, as Core's own conditions do (memory-health.ts).
     health.external = async () => {
@@ -265,7 +293,7 @@ export async function createPersonalApp(options: AppOptions) {
     otherChannelGroup: taskId => wecom.isGroupTask(taskId),
     profileAssets: options.uiDir ? { uiDir: options.uiDir, publicOrigin: options.publicOrigin } : options.feishu?.profileAssets,
     ownershipAllowed: options.feishu?.ownershipAllowed ?? ((appId: string) => finance.mayUseChannel(appId)),
-  });
+  }, files);
   feishu.vault = vault;
   runtime.externalChannel = taskId => wecom.isExternalTask(taskId) ? "wecom" : feishu.isExternalTask(taskId) ? "feishu" : undefined;
   agents.onProfileChanged = botId => feishu.queueProfile(botId);
@@ -298,17 +326,35 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.vault = vault;
   gateway.externalChannel = runtime.externalChannel;
   // Agent mode: terminal coding-agent sessions on the user's devices (cli-agents/).
-  const { pingMs, pongTimeoutMs, reauthMs, ...hubTuning } = options.cliAgents ?? {};
+  const { pingMs, pongTimeoutMs, reauthMs, attentionDebounceMs, inputGuard, ...hubTuning } = options.cliAgents ?? {};
   const cliHub = new CliAgentHub(store, gateway, () => changed(), hubTuning);
   gateway.cli = cliHub;
+  const cliInputGuard = new CliInputGuard(inputGuard);
+  cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
-  runtime.cliExecutor = cliToolExecutor(cliHub, store);
+  // Which Agent looks after which sessions and projects, and the work Agents hand to sessions (bot-links.ts).
+  let notifyAttention: (() => void) | undefined;
+  const botLinks = new BotLinks(store, cliHub, {
+    systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
+    mainConversation: (botId) => agents.mainConversation(botId),
+    publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
+    changed: (scope) => { notifyAttention?.(); if (scope !== "dispatch") changed(); },
+  });
+  const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
+  notifyAttention = () => cliAttention.notify();
+  gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
+  agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
+  runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
+  const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
+  cliHub.setAutoContextProvider((cwd, prompt, signal) =>
+    nexagentMemory.autoContext(cwd, prompt, prompt.trim() ? "recall" : "index", signal),
+  );
   const inFlightWakeups = new Set<string>();
   let wakeupScheduled = false;
   const wakeupPage = 50;
@@ -401,7 +447,10 @@ export async function createPersonalApp(options: AppOptions) {
     });
   };
   runtime.onIdle = () => {
-    if (closing || !vault.hasPendingWakeups()) return;
+    if (closing) return;
+    // A dispatch result postponed for a busy conversation goes out once it is idle.
+    botLinks.drain();
+    if (!vault.hasPendingWakeups()) return;
     // A task ended: conversations postponed as busy may be idle now.
     vault.expediteBotWakeups();
     void drainVaultWakeups();
@@ -430,7 +479,7 @@ export async function createPersonalApp(options: AppOptions) {
     if (!ownerIdentity) return null;
     return tokendance.bootstrapCollector(ownerIdentity, deviceName);
   };
-  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId });
+  const cliRoutes = new CliAgentRoutes(cliHub, store, { agents, supervisor: cliSupervisor, workbench: cliWorkbench, images: cliImages, teams: cliTeams, tokendance, devices: coreDevices, hostDeviceId: () => gateway.hostDeviceId, attention: cliAttention, inputGuard: cliInputGuard });
   // The Host a browser may address, and the Origin its pages then carry. Shared by the HTTP routes and the stream socket.
   const hostAllowed = (host: string | undefined) => {
     if (!host) return false;
@@ -446,7 +495,7 @@ export async function createPersonalApp(options: AppOptions) {
     return { ok: true, sessionId: String(session.id), expiresAt: Number(session.expires_at) } as const;
   }
   const cliStream = new CliAgentStream(cliHub, {
-    hostAllowed, originFor, pingMs, pongTimeoutMs, reauthMs,
+    hostAllowed, originFor, pingMs, pongTimeoutMs, reauthMs, attention: cliAttention,
     authorize: async (token: string): Promise<StreamAuth> => {
       try { return ownerSocketSession(await authenticate(token)); } catch { return { ok: false, status: 503 }; }
     },
@@ -477,6 +526,8 @@ export async function createPersonalApp(options: AppOptions) {
   }
   const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, computerPreview: computerPreview.handleUpgrade, dictation: dictation.handleUpgrade });
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
+  // A plan waits for its owner to approve it in the app: never from Feishu, a group, a background job or a public topic.
+  runtime.planAllowed = task => runtime.taskOrigin(task) === "owner" && !runtime.isExternalTask(task) && !groups.isExecution(task) && !runtime.isTopicTask(task);
   runtime.phoneAllowed = task => {
     if (runtime.taskOrigin(task) !== "owner" || runtime.isExternalTask(task) || groups.isExecution(task) || runtime.isTopicTask(task)?.audience === "public") return false;
     // A system notification can enter an existing owner chat. Require an actual client input.
@@ -532,7 +583,7 @@ export async function createPersonalApp(options: AppOptions) {
       hostDeviceId: gateway.hostDeviceId,
       memoryEngine: { ...runtime.memory.ledger.status(), service: memoryPlugin.status().status },
       memoryPlugin: memoryPlugin.status(),
-      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
+      bots: ((projects) => agents.contacts(scoped).map((bot) => ({ ...bot, ...(projects ? { projects: (projects.get(String(bot.id)) ?? []).map(({ id, deviceId, cwd, label }) => ({ id, deviceId, cwd, label })) } : {}), ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })))(session.user_id === store.owner ? botLinks.projectsByBot() : null),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
@@ -540,18 +591,20 @@ export async function createPersonalApp(options: AppOptions) {
         const mismatch = snapshot.secretOriginMismatch === true;
         return {
           ...approval,
-          remember_disabled: mismatch,
+          remember_disabled: mismatch || approval.tool_name === "plan.propose",
           remember_label: approvalRuleLabel(store, approvalRuleScope(parsedArgs), { secretOriginMismatch: mismatch, secretMismatchScenes: snapshot.secretMismatchScenes }),
           display_arguments_json: JSON.stringify(formatSecretRefsForDisplay(store, parsedArgs)),
         };
       }),
       ...(settings ? { directory: directory(store) } : {}),
+      // Plan progress rides on state: it changes with each tool call, after its message was published.
+      plans: chat ? taskPlans(store, tasks.filter(task => !scoped || !botId || task.bot_id === botId)) : [],
       routines: work ? routines.list().filter(row => !scoped || !botId || row.bot_id === botId) : [],
       occurrences: work ? routines.occurrences().filter(row => !scoped || !botId || row.bot_id === botId) : [],
       jobs: chat ? jobs.list().filter(job => !scoped || job.botId === botId || job.endedAt == null) : [],
       ...(view !== "full" ? {} : { journal: store.all("SELECT * FROM agent_journal WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100") }),
       onlineDevices: [...gateway.sockets.keys()],
-      cliAgents: cliHub.summary(),
+      cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
       ...(session.user_id === store.owner ? { todoSummary: todos.summary() } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
@@ -801,7 +854,7 @@ export async function createPersonalApp(options: AppOptions) {
       Readable.fromWeb(found.response.body as import("node:stream/web").ReadableStream).on("error", () => response.destroy()).pipe(response);
       return;
     }
-    if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: ["password"] } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
+    if (url.pathname === "/api/client/identity" && request.method === "GET") { json(response, 200, identity ? { ...identity.publicConfiguration(), version: 1, coreId: clients.coreId(), loginMethods: await identity.loginMethods() } : { version: 1, coreId: clients.coreId(), mode: "local-owner", loginMethods: ["one-time-code"] }); return; }
     if (identity && url.pathname === "/api/auth/status" && request.method === "GET") { json(response, 200, await identity.status(token, bootstrap)); return; }
     if (identity && ["/api/auth/logout", "/api/client/logout"].includes(url.pathname) && request.method === "POST") {
       const session = identity.locallyAllowed(token); if (session) { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); computerPreview.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); }
@@ -820,9 +873,49 @@ export async function createPersonalApp(options: AppOptions) {
       if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
       throttleLogin(remoteAddress);
       const data = await body(request);
-      if (url.pathname.endsWith("/start")) { json(response, 200, identity.start(data, bootstrap)); return; }
-      const login = await identity.respond(data, bootstrap);
+      // The user center rate-limits logins per client; Core signs the address it saw.
+      if (url.pathname.endsWith("/start")) {
+        const client = { ip: remoteAddress };
+        json(response, 200, data.method === "sms" ? await identity.startSms(data, client) : data.method === "browser" ? await identity.startBrowser(data, requestOrigin) : data.method === "apple" ? await identity.startApple(data) : identity.start(data, bootstrap));
+        return;
+      }
+      const login = await identity.respondLogin(data, bootstrap, { ip: remoteAddress });
+      if ("status" in login) { json(response, 200, login); return; }
       setCookie(response, login.token, requestOrigin, login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, login); return;
+    }
+    if (identity && url.pathname === "/api/auth/poll" && request.method === "POST") {
+      // Polling only reads a transaction this client holds the binding token for; it does not spend the login budget.
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号登录须使用 HTTPS Core 地址");
+      const result = await identity.pollBrowser(await body(request));
+      if ("pending" in result) { json(response, 202, { status: "pending" }); return; }
+      if ("status" in result.login) { json(response, 200, result.login); return; }
+      setCookie(response, result.login.token, requestOrigin, result.login.expiresAt); runtime.startRecovered(); changed(); json(response, 200, result.login); return;
+    }
+    if (identity && url.pathname === "/api/auth/callback" && request.method === "GET") {
+      // Settings use a wake-up page only. The authenticated client must poll the
+      // user center and explicitly confirm; a browser URL cannot bind anything.
+      const binding = url.searchParams.has("binding");
+      const { ok, appReturn } = binding ? { ok: false, appReturn: url.searchParams.get("app") === "1" } : await identity.browserCallback(url.searchParams, { ip: remoteAddress });
+      const title = binding ? "返回 NexBot" : ok ? "授权完成" : "登录未完成";
+      const note = binding ? "请回到账号设置查看授权结果。" : ok ? "请返回 NexBot 继续。" : "请回到 NexBot 重新登录。";
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" });
+      response.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${appReturn ? '<meta http-equiv="refresh" content="0;url=nexbot://auth/complete">' : ""}<title>${title} · NexBot</title><body style="font:16px system-ui;margin:80px auto;padding:24px;max-width:420px"><h1>${title}</h1><p>${note}</p>${appReturn ? '<p><a href="nexbot://auth/complete">返回 NexBot</a></p>' : ""}</body></html>`);
+      return;
+    }
+    if (identity && url.pathname.startsWith("/api/account/") && request.method === "POST" && url.pathname !== "/api/account/delete") {
+      const action = url.pathname.slice("/api/account/".length);
+      if (action !== "methods" && action !== "link/start" && action !== "link/poll" && action !== "link/confirm") throw new IdentityError(404, "未知账号操作");
+      if (!privateRemote && !requestOrigin.startsWith("https:")) throw new IdentityError(426, "远程账号绑定须使用 HTTPS Core 地址");
+      if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") throw new IdentityError(403, "无效的账号请求");
+      if (action === "link/start" || action === "link/confirm") throttleLogin(remoteAddress);
+      const result = await identity.accountAction(action, token, await body(request), requestOrigin, { ip: remoteAddress });
+      json(response, 200, result); return;
+    }
+    if (identity && url.pathname === "/api/account/delete" && request.method === "POST") {
+      if (!request.headers["content-type"]?.startsWith("application/json") || request.headers["sec-fetch-site"] === "cross-site") { json(response, 403, { error: "Invalid request" }); return; }
+      if ((await body(request)).confirm !== "DELETE") { json(response, 400, { error: "请确认注销" }); return; }
+      await identity.deleteAccount(token, { ip: remoteAddress });
+      response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 202, { status: "deleting" }); return;
     }
     if (url.pathname === "/api/client/login" && request.method === "POST") {
       if (identity) throw new IdentityError(410, "请使用 NexorAI 账号登录");
@@ -978,7 +1071,101 @@ export async function createPersonalApp(options: AppOptions) {
         const data = request.method === "POST" ? await body(request) : {};
         if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
         const path = url.pathname.slice("/api/memory/library/".length);
+        const written = await bookshelf.handleWrite(request.method ?? "GET", path, data);
+        if (written !== undefined) { changed(); json(response, 200, written); return; }
         json(response, 200, bookshelf.handle(request.method ?? "GET", path, url.searchParams, data)); return;
+      }
+      if (url.pathname === "/api/memory/items" || url.pathname.startsWith("/api/memory/items/") || url.pathname === "/api/memory/auto-context") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "此账号没有管理记忆的权限");
+        if (mutating && (request.headers["sec-fetch-site"] === "cross-site" || !request.headers["content-type"]?.startsWith("application/json"))) throw new IdentityError(403, "请求来源无效");
+        const data = request.method === "POST" ? await body(request) : {};
+        if (mutating && (await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
+        if (url.pathname === "/api/memory/auto-context" && request.method === "POST") {
+          const mode = data.mode === "recall" || data.mode === "none" ? data.mode : "index";
+          const contextText = await nexagentMemory.autoContext(data.cwd, typeof data.prompt === "string" ? data.prompt : undefined, mode);
+          json(response, 200, { text: contextText }); return;
+        }
+        const sub = url.pathname === "/api/memory/items" ? "" : url.pathname.slice("/api/memory/items/".length);
+        if (request.method === "GET" && sub === "") {
+          const rawProject = url.searchParams.get("project");
+          json(response, 200, {
+            items: runtime.memory.unified.list({
+              projectKey: rawProject === "all" ? null : rawProject,
+              allScopes: url.searchParams.get("all") === "1" || rawProject === "all",
+              projectOnly: url.searchParams.get("projectOnly") === "1",
+              limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : 50,
+            }),
+          }); return;
+        }
+        if (request.method === "GET" && sub === "status") {
+          json(response, 200, runtime.memory.unified.status()); return;
+        }
+        if (request.method === "POST" && sub === "recall") {
+          const rawProject = typeof data.project === "string" ? data.project.trim() : undefined;
+          json(response, 200, await runtime.memory.unified.recall(text(data.query, 1000), {
+            projectKey: rawProject === "all" ? null : rawProject,
+            allScopes: data.all === true || rawProject === "all",
+            projectOnly: data.projectOnly === true,
+            includeKb: data.includeKb === true,
+            limit: typeof data.limit === "number" ? data.limit : 10,
+          })); return;
+        }
+        if (request.method === "POST" && sub === "create") {
+          const sourceKind = typeof data.sourceKind === "string" && data.sourceKind.trim() ? data.sourceKind.trim().slice(0, 48) : "ui";
+          if (sourceKind === "session_auto" && !store.get("SELECT enabled FROM workspace_memory_settings WHERE id=1")?.enabled) {
+            json(response, 200, { created: false, skipped: "memory_disabled" }); return;
+          }
+          const rawExplicitProject = typeof data.project === "string" ? data.project.trim() : "";
+          if (rawExplicitProject.toLowerCase() === "all") {
+            json(response, 400, { error: "不能使用 project=all 创建记忆" }); return;
+          }
+          const normalizedProject = rawExplicitProject
+            ? normalizeProjectKey(rawExplicitProject)
+            : typeof data.cwd === "string" && data.cwd.trim()
+              ? (() => {
+                  const p = projectOf(data.cwd);
+                  return p === "未知项目" ? null : normalizeProjectKey(p, { fromPath: true });
+                })()
+              : null;
+          if (sourceKind === "session_auto" && data.scope !== "workspace" && !normalizedProject) {
+            json(response, 200, { created: false, skipped: "no_project" }); return;
+          }
+          const created = await runtime.memory.unified.create({
+            content: text(data.content, 10_000),
+            ...(typeof data.title === "string" ? { title: data.title } : {}),
+            ...(normalizedProject ? { projectKey: normalizedProject } : rawExplicitProject ? { projectKey: rawExplicitProject } : {}),
+            ...(typeof data.scope === "string" ? { scope: data.scope as "workspace" | "project" | "bot" } : {}),
+            ...(typeof data.botId === "string" ? { botId: data.botId } : {}),
+            ...(typeof data.kind === "string" ? { kind: data.kind as "fact" | "decision" | "rule" | "lesson" | "observation" } : {}),
+            ...(Array.isArray(data.tags) ? { tags: data.tags.filter((v): v is string => typeof v === "string") } : {}),
+            sourceKind,
+            actor: "owner",
+          });
+          changed(); json(response, 200, created); return;
+        }
+        if (request.method === "POST" && sub === "update") {
+          const updated = await runtime.memory.unified.update({
+            id: text(data.id, 100),
+            ...(typeof data.title === "string" ? { title: data.title } : {}),
+            ...(typeof data.content === "string" ? { content: data.content } : {}),
+            ...(typeof data.expectedVersion === "number" ? { expectedVersion: data.expectedVersion } : {}),
+            supersede: data.supersede === true,
+            actor: "owner",
+          });
+          changed(); json(response, 200, updated); return;
+        }
+        if (request.method === "POST" && sub === "delete") {
+          const deleted = runtime.memory.unified.delete(
+            text(data.id, 100),
+            typeof data.expectedVersion === "number" ? data.expectedVersion : undefined,
+            "owner",
+          );
+          changed(); json(response, 200, deleted); return;
+        }
+        if (request.method === "POST" && sub === "embed") {
+          json(response, 200, await runtime.memory.unified.embedPending(typeof data.limit === "number" ? data.limit : 64)); return;
+        }
+        throw new IdentityError(404, "记忆接口不存在");
       }
       if (url.pathname === "/api/memory/core" && request.method === "GET") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取核心记忆的权限" }); return; }
@@ -1223,6 +1410,10 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/routines/occurrence" && request.method === "GET") {
         json(response, 200, routines.occurrence(text(url.searchParams.get("id"), 256))); return;
       }
+      if (url.pathname === "/api/bots/links" && request.method === "GET") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        json(response, 200, botLinks.view(text(url.searchParams.get("botId"), 100))); return;
+      }
       if (url.pathname === "/api/jobs/detail" && request.method === "GET") {
         json(response, 200, jobs.detail(text(url.searchParams.get("id"), 100))); return;
       }
@@ -1281,7 +1472,7 @@ export async function createPersonalApp(options: AppOptions) {
               const { images, ...rest } = (parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
               if ((call.tool_name === "device.computer" || call.tool_name === "device.phone") && Array.isArray(images)) {
                 const imgs = images
-                  .filter((img): img is { mimeType: string; data: string } => !!img && typeof img === "object" && typeof (img as { mimeType?: unknown }).mimeType === "string" && typeof (img as { data?: unknown }).data === "string" && (img as { data: string }).data.length <= 2_800_000)
+                  .filter(isScreenImage)
                   .slice(0, 1)
                   .map((img) => ({ mimeType: img.mimeType, data: img.data }));
                 if (imgs.length) previewImages = imgs;
@@ -1515,7 +1706,39 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, result); return;
       }
       if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return; }
-      if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
+      if (url.pathname === "/api/bots") {
+        if (data.main !== undefined && typeof data.main !== "boolean") throw new Error("main 须为布尔值");
+        if (data.main === true && session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId);
+        if (data.main === true) botLinks.setMain(botId);
+        changed(); json(response, 200, { id: botId }); return;
+      }
+      if (url.pathname === "/api/bots/main") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        botLinks.setMain(text(data.botId, 100)); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/bots/projects/add") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const projectId = botLinks.addProject(text(data.botId, 100), data.deviceId, data.cwd, data.label); json(response, 200, { id: projectId }); return;
+      }
+      if (url.pathname === "/api/bots/projects/remove") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        botLinks.removeProject(data.id); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/bots/sessions/link") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        botLinks.link(text(data.botId, 100), text(data.key, 400), "linked"); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/bots/sessions/unlink") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        botLinks.unlink(text(data.key, 400)); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/bots/dispatches/cancel") {
+        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
+        const result = botLinks.cancelDispatch({ id: data.id, key: data.key });
+        cliAttention.flush();
+        json(response, 200, { ok: true, ...result }); return;
+      }
       if (url.pathname === "/api/bots/update") {
         agents.updateProfile(data); json(response, 200, { ok: true }); return;
       }
@@ -1655,7 +1878,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1688,6 +1911,7 @@ export async function createPersonalApp(options: AppOptions) {
   vault.purge();
   runtime.startRecovered();
   void drainVaultWakeups();
+  botLinks.recover();
   runtime.scheduleStartupMaintenance();
   routines.start();
   monitors.start();
@@ -1705,7 +1929,7 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliSupervisor, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
@@ -1716,7 +1940,7 @@ export async function createPersonalApp(options: AppOptions) {
     await runtime.memory.personal.close();
     await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode and computer preview streams end their own.
-    computerPreview.close(); cliStream.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); await cliHub.close();
+    computerPreview.close(); cliStream.close(); cliMemoryKb.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
     await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
     try { archiveUploads.close(); } finally { store.close(); }

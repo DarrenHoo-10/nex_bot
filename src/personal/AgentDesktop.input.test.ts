@@ -7,7 +7,7 @@ import type { TodoItem } from "../../shared/personal-todos";
 
 const fixture = vi.hoisted(() => ({ api: vi.fn(), desktop: undefined as { platform?: string; minimize?: ReturnType<typeof vi.fn> } | undefined }));
 vi.mock("./api", async (original) => ({ ...await original<typeof import("./api")>(), api: fixture.api, get desktop() { return fixture.desktop; } }));
-vi.mock("./auth", () => ({ useAccount: () => ({ status: {}, logout: vi.fn() }), AccountControls: () => null }));
+vi.mock("./auth", () => ({ useAccount: () => ({ status: {}, logout: vi.fn() }), AccountControls: () => null, AccountDeletion: () => null }));
 vi.mock("../../shared/html-preview", async (original) => {
   const actual = await original<typeof import("../../shared/html-preview")>();
   return { ...actual, htmlPreviewParts: vi.fn(actual.htmlPreviewParts) };
@@ -299,6 +299,81 @@ it("opens assistant details from its own button and switches assistants only aft
   expect(fixture.api.mock.calls.some(([route]) => route.startsWith("agents/messages?bot=other"))).toBe(true);
 });
 
+it("opens the main Agent once at startup and then keeps the user's pick", async () => {
+  state = { ...state, bots: [{ id: "main", name: "总管", instructions: "", is_main: 1 }, ...state.bots] };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "main-agent" })); });
+  expect(localStorage.getItem("nexbot.selectedAgent")).toBe("main");
+  expect(container.querySelector('.contact-item[data-agent="main"] .bot-link-main-badge')?.getAttribute("aria-label")).toBe("主 Bot");
+  expect(container.querySelector('.contact-item[data-agent="agent"] .bot-link-main-badge')).toBeNull();
+  await act(async () => { container.querySelector<HTMLButtonElement>('.contact-item[data-agent="agent"]')!.click(); });
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(localStorage.getItem("nexbot.selectedAgent")).toBe("agent");
+});
+
+it("opens the main Agent without loading or marking the previous Agent's messages read", async () => {
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  state = { ...state, bots: [
+    { ...state.bots[0], unread_count: 1 },
+    { id: "main", name: "总管", instructions: "", is_main: 1 },
+  ] };
+  const message = { id: "m1", seq: 9, role: "assistant", kind: "message", content: "未读消息", created_at: 100 };
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockClear().mockImplementation(async (route: string) => route.startsWith("agents/messages?")
+    ? { messages: [message], sync, streaming: [], hasMore: false } : fallback(route));
+  expect(localStorage.getItem("nexbot.selectedAgent")).toBe("agent");
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "main-unread" })); });
+  expect(fixture.api.mock.calls.some(([route]) => route.startsWith("agents/messages?bot=agent&"))).toBe(false);
+  expect(fixture.api).not.toHaveBeenCalledWith("agents/read", expect.objectContaining({ botId: "agent" }));
+  expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "main", seq: 9, conversationId: undefined });
+});
+
+it("opens an Agent session from the inspector in the Agent area", async () => {
+  vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 1; addEventListener() {} removeEventListener() {} send() {} close() {} });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ devices: [], sessions: [], requests: [], runs: [], workbench: [], queues: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  const linked = { key: "dev1:claude:s1", deviceId: "dev1", engine: "claude", title: "修复登录", cwd: "/srv/app", state: "idle", online: true, lastActivityAt: 1, origin: "linked", dispatch: null };
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => route === "bots/links?botId=agent" ? { projects: [], sessions: [linked], candidates: [] }
+    : route === "clients" ? { sessions: [] } : fallback(route));
+  await import("./cli-agents/CliAgentsWorkspace");
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "inspector-session" })); });
+  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle")!;
+  if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => toggle.click());
+  const picked: unknown[] = [];
+  const listen = (event: Event) => picked.push({
+    key: (event as CustomEvent).detail,
+    pane: JSON.parse(sessionStorage.getItem("nexbot.cliOpenPane") ?? "null"),
+  });
+  window.addEventListener("nex-cli-select", listen);
+  try {
+    const row = container.querySelector<HTMLButtonElement>("#assistant-inspector .bot-link-open")!;
+    expect(row.textContent).toContain("修复登录");
+    await act(async () => row.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:claude:s1");
+    expect(picked).toEqual([{ key: linked.key, pane: { key: linked.key, at: expect.any(Number) } }]);
+    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+  } finally { window.removeEventListener("nex-cli-select", listen); }
+});
+
+it("guides an empty workspace to create its main Agent", async () => {
+  state = { ...state, bots: [] };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "no-agents" })); });
+  expect(container.querySelector(".welcome h1")?.textContent).toBe("创建你的主 Bot");
+  expect(container.querySelector(".sidebar-empty button")?.textContent).toBe("创建主 Bot");
+  await act(async () => { container.querySelector<HTMLButtonElement>(".welcome button.primary")!.click(); });
+  const dialog = container.querySelector("dialog.create-hub-dialog")!;
+  expect(dialog.getAttribute("aria-label")).toBe("创建主 Bot");
+  const name = dialog.querySelector<HTMLInputElement>('input[name="name"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "总管");
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const fallback = fixture.api.getMockImplementation()!;
+  fixture.api.mockImplementation(async (route: string) => route === "bots" ? { id: "new-main" } : fallback(route));
+  await act(async () => { dialog.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+  expect(fixture.api).toHaveBeenCalledWith("bots", expect.objectContaining({ name: "总管", main: true }));
+});
+
 describe("Personal composer (Web, Electron and Android WebView)", () => {
   it("updates the selected model before Core confirms it, then rolls back a rejected choice", async () => {
     HTMLElement.prototype.showPopover ??= function () {};
@@ -566,6 +641,8 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
       return {};
     });
     await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    // The live reply plays out at a reading pace (StreamingEdge); wait for the whole of it.
+    await act(async () => { for (let i = 0; i < 40 && !(container.querySelector(".transcript")?.textContent ?? "").includes("另一段"); i++) await new Promise((resolve) => setTimeout(resolve, 50)); });
     const transcript = container.querySelector(".transcript")!.textContent ?? "";
     expect(transcript.split("完整回复").length - 1).toBe(1);
     expect(transcript).toContain("另一段");
@@ -905,20 +982,20 @@ describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
     await act(async () => { more.click(); });
     expect(more.parentElement?.textContent).toContain("正在记录偏好");
     expect(more.parentElement?.querySelector('[title="复制内容"]')).toBeNull();
-    const row = container.querySelector<HTMLButtonElement>(".step-row");
+    const row = container.querySelector<HTMLButtonElement>(".step-list .step-row");
     expect(row?.textContent).toContain("写入长期记忆");
     expect(container.querySelector('[data-right="closed"]')).not.toBeNull();
     await act(async () => { row!.click(); });
     expect(container.querySelector(".message-tools")).toBeNull();
-    const detail = container.querySelector(".step-detail");
+    const detail = container.querySelector(".step-list .step-detail");
     expect(detail?.textContent).toContain("写入内容");
     expect(detail?.textContent).toContain("报告用中文写，先给结论再给依据。");
     expect(detail?.textContent).not.toContain("saved");
     expect(fixture.api.mock.calls.some(([route]) => String(route).startsWith("preview?callId=call1"))).toBe(true);
     expect(container.querySelector(".preview-card")).toBeNull();
     expect(container.querySelector('[data-right="closed"]')).not.toBeNull();
-    await act(async () => { container.querySelector<HTMLButtonElement>(".step-row")!.click(); });
-    expect(container.querySelector(".step-detail")).toBeNull();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".step-list .step-row")!.click(); });
+    expect(container.querySelector(".step-list .step-detail")).toBeNull();
   });
 });
 
@@ -1142,14 +1219,12 @@ it("scrolls to the latest message by default when there are no unread messages, 
     expect(container.querySelector('[data-unread-target="true"]')).toBeNull();
     expect(transcriptTop()).toBe(400);
 
-    // Open Settings via the Me tab and return to the Bot tab: the newly mounted transcript must jump to bottom again.
-    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-rail [data-tab="me"]')!.click(); });
-    const settingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
-    await act(async () => { settingsBtn.click(); });
+    // Open Settings from the sidebar's account row and return through Bot: the newly mounted transcript must jump to bottom again.
+    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-settings")!.click(); });
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
-    expect(container.querySelector(".contact-sidebar")).toBeNull();
+    expect(container.querySelector(".workspace-tabs-rail")).toBeNull();
 
-    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-rail [data-tab="bot"]')!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('.side-switch [data-tab="bot"]')!.click(); });
     expect(container.querySelector('[data-page="agent"]')).toBeTruthy();
     expect(transcriptTop()).toBe(400);
   } finally {
@@ -1201,13 +1276,11 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
       headers: { "Content-Type": "application/json" },
     }),
   );
-  const clickTab = async (tab: "bot" | "agent" | "me") => {
-    await act(async () => { container.querySelector<HTMLButtonElement>(`.workspace-tabs-rail [data-tab="${tab}"]`)!.click(); });
+  const clickTab = async (tab: "bot" | "agent") => {
+    await act(async () => { container.querySelector<HTMLButtonElement>(`.side-switch [data-tab="${tab}"]`)!.click(); });
   };
-  const openSettingsFromMe = async () => {
-    await clickTab("me");
-    const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
-    await act(async () => { openSettingsBtn.click(); });
+  const openSettingsFromAccount = async () => {
+    await act(async () => { container.querySelector<HTMLButtonElement>(".workspace-account-settings")!.click(); });
   };
   try {
     await import("./cli-agents/CliAgentsWorkspace");
@@ -1246,16 +1319,16 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
     expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     expect(directoryReads()).toBe(1);
 
-    // Open Me tab and Settings: Me hides the contact sidebar and Settings returns cleanly to Me.
-    await openSettingsFromMe();
+    // Settings from the account row keeps the NexAgent session list beside it and returns cleanly to NexAgent.
+    await openSettingsFromAccount();
     expect(container.querySelector('[data-page="settings"]')).toBeTruthy();
     expect(container.querySelector(".preferences-page")).toBeTruthy();
-    expect(container.querySelector(".contact-sidebar")).toBeNull();
+    expect(container.querySelector(".contact-sidebar .agent-session-groups")?.textContent).toContain("修复登录");
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
-    expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".me-page")).toBeTruthy();
+    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
+    expect(container.querySelector(".me-page")).toBeNull();
 
-    // Switching back to the Agent tab restores NexAgent cleanly without refetching the directory.
+    // Choosing Agent again keeps NexAgent as it is, without refetching the directory.
     await clickTab("agent");
     expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
     expect(container.querySelector('[data-page="agent"]')).toBeNull();
@@ -1472,8 +1545,7 @@ describe("Web todo surfaces", () => {
       await click(container.querySelector<HTMLButtonElement>(`.period-switch [aria-label="${view}"]`)!);
       expect(container.querySelector(".unscheduled-tray")?.textContent).toContain("收件箱条目");
     }
-    await click(container.querySelector<HTMLButtonElement>('.workspace-tabs-rail [data-tab="me"]')!);
-    await click(button(container.querySelector(".me-menu-card")!, "设置"));
+    await click(container.querySelector<HTMLButtonElement>(".workspace-account-settings")!);
     const preference = container.querySelector<HTMLInputElement>(".preferences-page .todo-preference input")!;
     expect(preference.closest("label")?.textContent).toBe("每天首次打开时显示");
     expect(preference.checked).toBe(false);

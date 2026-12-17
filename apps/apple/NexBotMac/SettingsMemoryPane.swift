@@ -12,6 +12,9 @@ struct SettingsMemoryPane: View {
             MBCard {
                 MemorySettingsSection(workspace: workspace, active: active, onConfigure: { category = .model })
             }
+            MBCard {
+                LibraryPreferencesSection(workspace: workspace, active: active)
+            }
             if !workspace.bots.isEmpty {
                 MBCard { CoreMemorySection(workspace: workspace, active: active) }
             }

@@ -19,6 +19,7 @@ final class AgentUI {
     static let shared = AgentUI()
 
     var editor: AgentEditorRequest?
+    var createHub: CreateHubLaunch?
     var avatar: BotRef?
     var policy: BotRef?
     var memory: MemoryRequest?
@@ -27,21 +28,36 @@ final class AgentUI {
     var previewBotID: String?
     /// The message each agent's composer is quoting.
     var quotes: [String: QuoteDraft] = [:]
+    /// Long plain-text pastes (> 200 chars) held as cards above each agent's composer.
+    var pastedTextCards: [String: [PastedTextCard]] = [:]
     /// The background job whose details are open.
     var job: JobSheetItem?
     /// Keeps the hover actions (引用 / 复制) of every message visible; set by a DEBUG command for screenshots.
     var alwaysShowActions = false
 
     func createAgent() { editor = .create }
+    func createMainBot() { createHub = .mainBot }
     func editIdentity(_ botID: String) { editor = .edit(botID) }
     func pickAvatar(_ botID: String) { avatar = BotRef(id: botID) }
     func editPolicy(_ botID: String) { policy = BotRef(id: botID) }
     func editMemory(botID: String, existing: Memory? = nil) { memory = MemoryRequest(botID: botID, existing: existing) }
 
     var reader: (botID: String, target: ChatFileTarget)?
+    var pastedTextPreview: (botID: String, cardID: UUID)?
 
     func previewFile(_ path: String, botID: String) {
+        pastedTextPreview = nil
         reader = (botID, .path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path)))
+    }
+
+    func previewAttachment(id: String, name: String, botID: String) {
+        pastedTextPreview = nil
+        reader = (botID, .attachment(AttachmentLink(id: id, name: name)))
+    }
+
+    func previewPastedText(_ cardID: UUID, botID: String) {
+        reader = nil
+        pastedTextPreview = (botID, cardID)
     }
 
     /// Opens a tool step: device.read with a summary previews that path; otherwise the call record, falling back to the step's own preview.
@@ -80,7 +96,7 @@ struct DialogButton: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 12, weight: kind == .secondary ? .regular : .semibold))
+            Text(title).font(Theme.font(12, weight: kind == .secondary ? .regular : .semibold))
                 .foregroundStyle(kind == .secondary ? Theme.foreground : kind == .primary ? Theme.primaryForeground : .white)
                 .padding(.horizontal, 16).frame(height: 32)
                 .background(background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -110,9 +126,9 @@ struct DialogHeader: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 6) {
                 if let eyebrow {
-                    Text(eyebrow).font(.system(size: 10, weight: .regular)).tracking(1.5).foregroundStyle(Theme.muted)
+                    Text(eyebrow).font(Theme.font(10, weight: .regular)).tracking(1.5).foregroundStyle(Theme.muted)
                 }
-                Text(title).font(.system(size: 17, weight: .bold))
+                Text(title).font(Theme.font(17, weight: .semibold))
             }
             Spacer()
             Button(action: close) {
@@ -125,7 +141,7 @@ struct DialogHeader: View {
 
 struct FieldLabel: View {
     let text: String
-    var body: some View { Text(text).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.foreground) }
+    var body: some View { Text(text).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground) }
 }
 
 /// Bordered single-line field.
@@ -135,7 +151,7 @@ struct DialogTextField: View {
 
     var body: some View {
         TextField(placeholder, text: $text)
-            .textFieldStyle(.plain).font(.system(size: 13))
+            .textFieldStyle(.plain).font(Theme.font(13))
             .padding(.horizontal, 12).frame(height: 36)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
@@ -150,13 +166,13 @@ struct DialogTextEditor: View {
 
     var body: some View {
         TextEditor(text: $text)
-            .font(.system(size: 13)).scrollContentBackground(.hidden)
+            .font(Theme.font(13)).scrollContentBackground(.hidden)
             .padding(.horizontal, 8).padding(.vertical, 6)
             .frame(height: height)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
-                    Text(placeholder).font(.system(size: 13)).foregroundStyle(Theme.muted).padding(.horizontal, 13).padding(.vertical, 14).allowsHitTesting(false)
+                    Text(placeholder).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.horizontal, 13).padding(.vertical, 14).allowsHitTesting(false)
                 }
             }
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
@@ -189,7 +205,7 @@ struct LinkButton: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 11)).foregroundStyle(Theme.muted).contentShape(Rectangle())
+            Text(title).font(Theme.font(11)).foregroundStyle(Theme.muted).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

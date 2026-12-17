@@ -33,14 +33,14 @@ struct ConversationView: View {
     private var dropHighlight: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.brand, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
             .background(Theme.brand.opacity(0.05)).padding(8).allowsHitTesting(false)
-            .overlay { Label("松开以添加文件", systemImage: "paperclip").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.brand) }
+            .overlay { Label("松开以添加文件", systemImage: "paperclip").font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.brand) }
     }
 
     private var conversation: ConversationStore { workspace.conversation(for: botID) }
     private var bot: Bot? { workspace.bot(botID) }
     private var isActive: Bool { activeState == .key && scenePhase == .active }
     private var isMainChatActive: Bool { isActive && openTopicID == nil }
-    private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID } }
+    private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
 
     /// `version:updated_at` of every memory this agent can see; a change makes the 已更新记忆 pill appear.
     private var memorySignatures: [String: String] {
@@ -126,7 +126,7 @@ struct ConversationView: View {
                 if !memoryNotice.isEmpty {
                     HStack(spacing: 5) {
                         Image(systemName: "sparkles").font(.system(size: 10))
-                        Text("已更新记忆：\(memoryNotice)").font(.system(size: 11.5)).lineLimit(1)
+                        Text("已更新记忆：\(memoryNotice)").font(Theme.font(11.5)).lineLimit(1)
                     }
                     .foregroundStyle(Theme.identityAccent).padding(.horizontal, 12).frame(height: 28)
                     .glass(Capsule(), strong: true, lift: .card).frame(maxWidth: 240)
@@ -139,14 +139,14 @@ struct ConversationView: View {
 
             Button { switchingAssistant.toggle() } label: {
                 HStack(spacing: 7) {
-                    Text(bot?.name ?? "NexBot").font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                    Text(bot?.name ?? "NexBot").font(Theme.font(15, weight: .semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
                     if let bot { AgentAvatar(appearance: workspace.appearance(bot), size: 30) }
                 }
                 .padding(.leading, 12).padding(.trailing, 5).padding(.vertical, 4)
-                .glass(Capsule())
+                .background(switchingAssistant ? Theme.wash : .clear, in: Capsule())
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TonePressStyle(.button))
             .help("切换助手").accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
             .popover(isPresented: $switchingAssistant, arrowEdge: .bottom) {
                 AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
@@ -161,9 +161,9 @@ struct ConversationView: View {
     private var noModelBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Text(ToolLabels.noModelBanner).font(.system(size: 12)).foregroundStyle(Theme.foreground)
+                Text(ToolLabels.noModelBanner).font(Theme.font(12)).foregroundStyle(Theme.foreground)
                 Button { modelChooserOpen.toggle() } label: {
-                    Text("选择模型").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.primaryForeground)
+                    Text("选择模型").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.primaryForeground)
                         .padding(.horizontal, 10).frame(height: 24)
                         .background(Theme.primary, in: RoundedRectangle(cornerRadius: 7, style: .continuous)).contentShape(Rectangle())
                 }
@@ -185,10 +185,10 @@ struct ConversationView: View {
     private func waitingLine(_ peerID: String) -> some View {
         HStack(spacing: 8) {
             Circle().fill(Theme.approval).frame(width: 6, height: 6)
-            Text("\(workspace.bot(peerID)?.name ?? "同伴") 等待你的批准").font(.system(size: 11)).foregroundStyle(Theme.muted)
+            Text("\(workspace.bot(peerID)?.name ?? "同伴") 等待你的批准").font(Theme.font(11)).foregroundStyle(Theme.muted)
             Spacer()
             Button { workspace.select(peerID) } label: {
-                Text("前往处理").font(.system(size: 11)).foregroundStyle(Theme.brand).contentShape(Rectangle())
+                Text("前往处理").font(Theme.font(11)).foregroundStyle(Theme.brand).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -205,13 +205,11 @@ struct NoAgentsWelcome: View {
     var body: some View {
         VStack(spacing: 14) {
             BrandMark(size: 64)
-            Text("创建你的第一个 Agent").font(.system(size: 22, weight: .bold))
-            Text("给它一个名字，身份与职责可以之后补充。消息、记忆和工作会持续保留。")
-                .font(.system(size: 13)).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: 380)
-            Button { AgentUI.shared.createAgent() } label: {
+            Text("创建你的主 Bot").font(Theme.font(22, weight: .semibold))
+            Button { AgentUI.shared.createMainBot() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                    Text("创建 Agent").font(.system(size: 13, weight: .semibold))
+                    Text("创建主 Bot").font(Theme.font(13, weight: .semibold))
                 }
                 .foregroundStyle(Theme.primaryForeground).padding(.horizontal, 18).frame(height: 38)
                 .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).contentShape(Rectangle())
@@ -252,12 +250,21 @@ private struct MessageList: View {
     @Environment(\.colorScheme) private var scheme
 
     private var botID: String { conversation.botID }
+    private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
+    private var livePlans: [NexBotPlan] {
+        var list = botPlans.filter(\.isLive)
+        let covered = Set(list.compactMap(\.approvalID))
+        for approval in workspace.approvals where approval.botID == botID && approval.isPlanProposal && !covered.contains(approval.id) {
+            if let fallback = NexBotPlan.fromApproval(approval) { list.append(fallback) }
+        }
+        return list
+    }
     private var tasks: [AgentTask] {
         let excluded = conversation.topicActiveTaskIDs
         return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
     }
     private var processing: Bool {
-        workspace.connection == .connected && conversation.streaming.isEmpty
+        workspace.connection == .connected && conversation.streaming.isEmpty && livePlans.isEmpty
             && (conversation.isSending || tasks.contains { ["queued", "running", "cancelling"].contains($0.status) })
     }
 
@@ -267,8 +274,11 @@ private struct MessageList: View {
     private var focusKey: String { "\(focusedID ?? "")|\(conversation.isLoaded)" }
     private var loadKey: String { "\(botID)|\(conversation.isLoaded)|\(conversation.unreadJumpRevision)" }
 
+    private var livePlansKey: String {
+        livePlans.map { "\($0.id):\($0.status.rawValue):\($0.doneCount):\($0.currentStepNumber)" }.joined(separator: ",")
+    }
     private var tailKey: String {
-        "\(conversation.messages.last?.seq ?? 0)|\(conversation.topics.count)|\(conversation.optimisticMessages.count)|\(conversation.streaming.map { $0.text.count }.reduce(0, +))|\(workspace.approvals.count)|\(conversation.activeTask?.id ?? "")|\(processing)"
+        "\(conversation.messages.last?.seq ?? 0)|\(conversation.topics.count)|\(conversation.optimisticMessages.count)|\(conversation.streaming.map { $0.text.count }.reduce(0, +))|\(workspace.approvals.count)|\(livePlansKey)|\(conversation.activeTask?.id ?? "")|\(processing)"
     }
 
     /// Centers the searched message. Row heights are estimated until laid out, so the jump is repeated once they are known.
@@ -310,6 +320,22 @@ private struct MessageList: View {
 
     var body: some View {
         let items = conversation.timelineItems
+        let endedByTaskID: [String: NexBotPlan] = Dictionary(
+            botPlans.filter { !$0.isLive }.map { ($0.taskID, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let planBeforeMessageID: [String: NexBotPlan] = {
+            var result: [String: NexBotPlan] = [:]
+            var placed: Set<String> = []
+            for item in items {
+                if case .message(let m) = item, m.role == "assistant", let taskID = m.taskID,
+                   let plan = endedByTaskID[taskID], !placed.contains(taskID) {
+                    placed.insert(taskID)
+                    result[m.id] = plan
+                }
+            }
+            return result
+        }()
         let findMatches: [TranscriptSearchMatch] = findOpen ? TranscriptSearch.search(searchEntries(from: items), query: findQuery) : []
         let findIndex: Int = {
             guard !findMatches.isEmpty else { return 0 }
@@ -365,12 +391,17 @@ private struct MessageList: View {
                                 guard message.isJobReport, let jobID = message.jobID else { return false }
                                 return conversation.messages.contains { $0.seq > message.seq && $0.isFromUser && $0.jobID == jobID }
                             }()
+                            let askAnswer = nextUserAnswer(after: message, in: conversation.messages, optimistic: conversation.optimisticMessages)
                             VStack(alignment: .leading, spacing: 0) {
                                 if focusedID == nil && message.id == conversation.unreadAnchorID {
                                     UnreadDivider()
                                 }
+                                if let endedPlan = planBeforeMessageID[message.id] {
+                                    NexBotPlanCard(plan: endedPlan)
+                                        .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
+                                }
                                 MessageRow(message: message, bot: bot, workspace: workspace, actionMessageID: $actionMessageID, joined: joined,
-                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply,
+                                           groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply, askAnswer: askAnswer,
                                            onOpenImage: onOpenImage,
                                            onOpenGallery: { clickedLink, clickedImage, clickedData in
                                                openConversationGallery(messageID: message.id, link: clickedLink, image: clickedImage, data: clickedData)
@@ -426,20 +457,33 @@ private struct MessageList: View {
                     ForEach(conversation.optimisticMessages) { optimistic in
                         VStack(alignment: .trailing, spacing: 4) {
                             if let title = optimistic.replyJobTitle {
-                                Text("回复后台任务：\(title)").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                                Text("回复后台任务：\(title)").font(Theme.font(11)).foregroundStyle(Theme.muted)
                             }
                             ChatMarkdown(source: optimistic.text, hug: true)
-                                .environment(\.chatInk, .white).environment(\.chatOnAccent, true)
+                                .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                                 .padding(.horizontal, 16).padding(.vertical, 9)
-                                .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
+                                .background(Theme.userBubble, in: Bubble.user)
                                 .opacity(0.8)
-                            Text(optimistic.accepted ? "已发送，等待同步…" : "发送中…").font(.system(size: 10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
+                            Text(optimistic.accepted ? "已发送，等待同步…" : "发送中…").font(Theme.font(10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
                         }
                         .padding(.leading, 56).padding(.top, 14)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     ForEach(conversation.streaming, id: \.taskId) { stream in
-                        StreamingReply(workspace: workspace, bot: bot, stream: stream)
+                        StreamingReply(workspace: workspace, bot: bot, stream: stream, showStatus: !livePlans.contains(where: { $0.taskID == stream.taskId }))
+                    }
+                    ForEach(livePlans) { plan in
+                        NexBotPlanCard(
+                            plan: plan,
+                            onDecide: { allow in
+                                guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
+                                try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
+                            },
+                            onStop: {
+                                try await workspace.cancelTask(plan.taskID)
+                            }
+                        )
+                        .padding(.leading, 34).padding(.trailing, 34).padding(.top, 14)
                     }
                     if processing {
                         NexBotThinkingRow(
@@ -451,15 +495,15 @@ private struct MessageList: View {
                     if let error = conversation.sendError {
                         HStack(spacing: 8) {
                             Label(error, systemImage: "exclamationmark.triangle.fill")
-                                .font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled)
+                                .font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled)
                             if case .acceptedSyncFailed = conversation.sendStatus {
                                 Button("重新同步") { Task { await workspace.refresh() } }
                                     .buttonStyle(.link)
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(Theme.font(12, weight: .medium))
                             } else if conversation.sendStatus != nil && conversation.canSend {
                                 Button("重试") { Task { await conversation.send() } }
                                     .buttonStyle(.link)
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(Theme.font(12, weight: .medium))
                             }
                         }
                     }
@@ -490,9 +534,9 @@ private struct MessageList: View {
                 if !conversation.isLoaded {
                     VStack(spacing: 10) {
                         ProgressView().controlSize(.large)
-                        Text("正在载入历史会话…").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                        Text("正在载入历史会话…").font(Theme.font(12)).foregroundStyle(Theme.muted)
                     }
-                } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty && conversation.streaming.isEmpty && !processing {
+                } else if conversation.timelineItems.isEmpty && conversation.optimisticMessages.isEmpty && conversation.streaming.isEmpty && livePlans.isEmpty && !processing {
                     welcome
                 }
             }
@@ -507,7 +551,7 @@ private struct MessageList: View {
                             Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(showBadge ? Theme.primaryForeground : Theme.brand)
                             Text(focusedID != nil ? "返回最新消息" : (showBadge ? "\(unseenCount) 条新消息" : "回到底部"))
-                                .font(.system(size: 12.5, weight: showBadge ? .semibold : .medium))
+                                .font(Theme.font(12.5, weight: showBadge ? .semibold : .medium))
                                 .foregroundStyle(showBadge ? Theme.primaryForeground : Theme.foreground)
                         }
                         .padding(.horizontal, 12).frame(height: 34)
@@ -684,12 +728,12 @@ private struct MessageList: View {
         let instructions = bot?.instructions ?? ""
         return VStack(spacing: 12) {
             if let bot { AgentAvatar(appearance: workspace.appearance(bot), state: workspace.companionState(botID), size: 84, animated: preferences.motionEnabled) }
-            Text("长期陪伴，随时开始").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.brand)
+            Text("长期陪伴，随时开始").font(Theme.font(11, weight: .medium)).foregroundStyle(Theme.brand)
                 .padding(.horizontal, 12).padding(.vertical, 4).background(Theme.brandSoft, in: Capsule())
-            Text(bot?.name ?? "").font(.system(size: 22, weight: .bold))
+            Text(bot?.name ?? "").font(Theme.font(22, weight: .semibold))
             Text(instructions.isEmpty ? "我是你的专属智能同伴。你可以直接向我提问、安排定时任务，或输入 @ 让我与团队其他成员协作。" : instructions)
-                .font(.system(size: 13)).foregroundStyle(Theme.foreground).multilineTextAlignment(.center).lineLimit(6).frame(maxWidth: 460)
-            Text("直接发消息，让我帮你安排任务。").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                .font(Theme.font(13)).foregroundStyle(Theme.foreground).multilineTextAlignment(.center).lineLimit(6).frame(maxWidth: 460)
+            Text("直接发消息，让我帮你安排任务。").font(Theme.font(11)).foregroundStyle(Theme.muted)
             HStack(spacing: 8) {
                 chip("sparkles", "添加长期记忆") { AgentUI.shared.editMemory(botID: botID) }
                 if let peer = peers.first {
@@ -705,7 +749,7 @@ private struct MessageList: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: symbol).font(.system(size: 11))
-                Text(title).font(.system(size: 12))
+                Text(title).font(Theme.font(12))
             }
             .foregroundStyle(Theme.foreground).padding(.horizontal, 12).frame(height: 30)
             .background(Theme.card, in: Capsule()).overlay(Capsule().strokeBorder(Theme.border)).contentShape(Capsule())
@@ -730,7 +774,7 @@ private struct MessageList: View {
 private struct DayDivider: View {
     let label: String
     var body: some View {
-        Text(label).font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(Theme.muted)
+        Text(label).font(Theme.font(11, weight: .medium).monospacedDigit()).foregroundStyle(Theme.muted)
             .frame(maxWidth: .infinity).padding(.top, 18).padding(.bottom, 4)
     }
 }
@@ -740,7 +784,7 @@ private struct UnreadDivider: View {
         HStack(spacing: 10) {
             Rectangle().fill(Theme.brand.opacity(0.24)).frame(height: 1)
             Text("以下为未读消息")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(Theme.font(11.5, weight: .medium))
                 .foregroundStyle(Theme.brand)
                 .padding(.horizontal, 10).padding(.vertical, 3)
                 .background(Theme.brandSoft, in: Capsule())
@@ -786,6 +830,7 @@ private struct MessageRow: View {
     /// Last message of its group: it carries the avatar and the time.
     var groupEnd = true
     var hasJobReply = false
+    var askAnswer: String? = nil
     let onOpenImage: (ChatImagePreview) -> Void
     var onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)? = nil
     let onOpenVideo: (ChatVideoPreview) -> Void
@@ -844,7 +889,7 @@ private struct MessageRow: View {
         } else if message.role == "system" {
             VStack(alignment: .leading) {
                 if !message.streamProgress.isEmpty { MoreContent { MarkdownText(source: message.streamProgress) } }
-                Text(message.content).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                Text(message.content).font(Theme.font(12)).foregroundStyle(Theme.muted)
                     .frame(maxWidth: .infinity).textSelection(.enabled)
             }
         } else if message.isFromUser {
@@ -873,7 +918,7 @@ private struct MessageRow: View {
         let media = parsed.links.filter(\.isMedia), files = parsed.links.filter { !$0.isMedia }
         return VStack(alignment: .trailing, spacing: 6) {
             if message.jobID != nil {
-                Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                Text("回复后台任务：\(message.jobID.flatMap { workspace.state?.job($0)?.title } ?? message.jobTitle)").font(Theme.font(11)).foregroundStyle(Theme.muted)
             }
             if !media.isEmpty {
                 VStack(alignment: .trailing, spacing: 8) {
@@ -884,10 +929,9 @@ private struct MessageRow: View {
             }
             if !parsed.body.isEmpty {
                 ChatMarkdown(source: parsed.body, hug: true)
-                    .environment(\.chatInk, .white).environment(\.chatOnAccent, true)
+                    .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
                     .padding(.horizontal, 16).padding(.vertical, 9)
-                    .background(userBubbleGradient(accentHex: accentHex, dark: scheme == .dark), in: Bubble.user)
-                    .shadow(color: Color(hex: accentHex).opacity(0.26), radius: 9, y: 6)
+                    .background(Theme.userBubble, in: Bubble.user)
                     .chatActionTrigger(message.id, active: $actionMessageID)
             }
             ForEach(files) { link in
@@ -906,25 +950,46 @@ private struct MessageRow: View {
             if message.role == "peer" {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 22) }
-                    Text("\(peer?.name ?? "Agent") · \(message.kind == "request" ? "发来任务" : "返回结果")").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.muted)
+                    Text("\(peer?.name ?? "Agent") · \(message.kind == "request" ? "发来任务" : "返回结果")").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted)
                 }
                 .padding(.leading, 4)
             }
             if !message.streamProgress.isEmpty || !message.toolSteps.isEmpty {
                 MoreContent(durationMs: workDurationMs(steps: message.toolSteps, endedAt: message.createdAt)) {
-                    if !message.streamProgress.isEmpty { MarkdownText(source: message.streamProgress) }
+                    if !message.streamProgress.isEmpty {
+                        let firstLine = message.streamProgress.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+                        NexBotThinkingSection(preview: firstLine) {
+                            MarkdownText(source: message.streamProgress)
+                        }
+                    }
                     if !message.toolSteps.isEmpty {
-                        InlineToolStepsList(workspace: workspace, steps: message.toolSteps) { path in
+                        NexBotToolStepsList(workspace: workspace, steps: message.toolSteps) { path in
                             AgentUI.shared.previewFile(path, botID: botID)
                         }
                     }
                 }
             }
+            if let screenStep = message.toolSteps.last(where: \.screen) {
+                AgentScreenView(
+                    workspace: workspace,
+                    step: screenStep,
+                    live: message.toolSteps.contains { $0.status == "executing" || $0.status == "running" }
+                ) { data, _ in
+                    guard let image = NSImage(data: data) else { return }
+                    let filename = screenStep.toolName == "device.phone" ? "手机画面.png" : "电脑画面.png"
+                    onOpenImage(ChatImagePreview(
+                        image: image,
+                        animationData: data,
+                        copyData: { data },
+                        save: { _ = try FilePanels.save(data, suggested: filename) }
+                    ))
+                }
+            }
             if !message.content.isEmpty {
                 if message.kind == "error" {
-                    Text(message.content).font(.system(size: 14)).foregroundStyle(Theme.danger).textSelection(.enabled)
+                    Text(message.content).font(Theme.font(14)).foregroundStyle(Theme.danger).textSelection(.enabled)
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .cardSurface(Bubble.assistant(tail: groupEnd))
+                        .background(Theme.assistantBubble, in: Bubble.assistant(tail: groupEnd))
                         .chatActionTrigger(message.id, active: $actionMessageID)
                 } else {
                     let media = AttachmentLink.embeddedImages(message.content)
@@ -939,6 +1004,22 @@ private struct MessageRow: View {
                     if !body.isEmpty { replyCard(body).chatActionTrigger(message.id, active: $actionMessageID) }
                 }
             }
+            if message.role == "assistant", let refs = message.references {
+                MessageReferencesView(
+                    references: refs,
+                    onOpenLibrary: { ui.openLibrary(itemID: $0) },
+                    onOpenAttachment: { id, name in AgentUI.shared.previewAttachment(id: id, name: name, botID: botID) }
+                )
+            }
+            if message.role == "assistant", !message.asks.isEmpty {
+                AskCardsView(
+                    asks: message.asks,
+                    answer: askAnswer,
+                    busy: workspace.conversation(for: botID).isSending,
+                    onAnswer: { text in await workspace.conversation(for: botID).send(text: text, plain: true) },
+                    onConnect: { ui.openSettings(for: $0) }
+                )
+            }
             if message.role != "assistant" || groupEnd || actionsVisible { meta }
         }
     }
@@ -950,8 +1031,7 @@ private struct MessageRow: View {
         } else {
             ChatMarkdown(source: body, hug: true)
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .cardSurface(Bubble.assistant(tail: groupEnd && message.role == "assistant"))
-                .overlay { if message.role == "peer" { Bubble.assistant(tail: false).strokeBorder(Theme.border) } }
+                .background(Theme.assistantBubble, in: Bubble.assistant(tail: groupEnd && message.role == "assistant"))
         }
     }
 
@@ -972,15 +1052,15 @@ private struct MessageRow: View {
             }
             .buttonStyle(.plain).help("复制内容")
         }
-        .font(.system(size: 11)).foregroundStyle(Theme.muted)
+        .font(Theme.font(11)).foregroundStyle(Theme.muted)
     }
 
     private var meta: some View {
         HStack(spacing: 10) {
-            if !message.isFromUser, groupEnd || message.role != "assistant", let at = message.createdAt { Text(TimeFormat.formatShortTime(at)).font(.system(size: 10.5).monospacedDigit()).help(TimeFormat.formatTime(at)) }
+            if !message.isFromUser, groupEnd || message.role != "assistant", let at = message.createdAt { Text(TimeFormat.formatShortTime(at)).font(Theme.font(10.5).monospacedDigit()).help(TimeFormat.formatTime(at)) }
             if actionsVisible { actions }
         }
-        .font(.system(size: 10.5)).foregroundStyle(Theme.muted)
+        .font(Theme.font(10.5)).foregroundStyle(Theme.muted)
         .padding(.horizontal, 4).frame(minHeight: 18)
     }
 
@@ -1009,18 +1089,18 @@ private struct MessageRow: View {
 
     private func marker(_ direction: String) -> some View {
         HStack(spacing: 8) {
-            Text(direction == "received" ? "消息来自" : "已发消息给").font(.system(size: 12)).foregroundStyle(Theme.muted)
+            Text(direction == "received" ? "消息来自" : "已发消息给").font(Theme.font(12)).foregroundStyle(Theme.muted)
             Button { if let peer { workspace.select(peer.id) } } label: {
                 HStack(spacing: 6) {
                     if let peer { AgentAvatar(appearance: workspace.appearance(peer), size: 20) }
-                    Text(peer?.name ?? "Agent").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.foreground)
+                    Text(peer?.name ?? "Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Theme.wash, in: Capsule()).contentShape(Capsule())
             }
             .buttonStyle(.plain).disabled(peer == nil).accessibilityLabel("打开 \(peer?.name ?? "Agent") 的消息")
             if let at = message.createdAt {
-                Text(TimeFormat.formatTime(at)).font(.system(size: 10)).foregroundStyle(Theme.muted)
+                Text(TimeFormat.formatTime(at)).font(Theme.font(10)).foregroundStyle(Theme.muted)
                     .help(at.formatted(date: .numeric, time: .standard))
             }
         }
@@ -1030,9 +1110,9 @@ private struct MessageRow: View {
     private var repliedCard: some View {
         AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(bot?.name ?? "Agent").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
+                Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
                 FoldedReply(content: message.content, recipient: peer?.name ?? "Agent", pending: false)
-                if let at = message.createdAt { Text(TimeFormat.formatTime(at)).font(.system(size: 10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4) }
+                if let at = message.createdAt { Text(TimeFormat.formatTime(at)).font(Theme.font(10.5)).foregroundStyle(Theme.muted).padding(.horizontal, 4) }
             }
         }
     }
@@ -1049,12 +1129,12 @@ private struct FoldedReply: View {
         VStack(alignment: .leading, spacing: 8) {
             Button { open.toggle() } label: {
                 HStack(spacing: 6) {
-                    Text("\(pending ? "正在回复给" : "已回复给")\(recipient)").font(.system(size: 12, weight: .medium))
+                    Text("\(pending ? "正在回复给" : "已回复给")\(recipient)").font(Theme.font(12, weight: .medium))
                     Text("·")
                     Text(open ? "收起" : "展开")
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(open ? 180 : 0))
                 }
-                .font(.system(size: 12)).foregroundStyle(Theme.foreground).contentShape(Rectangle())
+                .font(Theme.font(12)).foregroundStyle(Theme.foreground).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             if open { ChatMarkdown(source: content, pending: pending) }
@@ -1068,6 +1148,7 @@ private struct StreamingReply: View {
     let workspace: WorkspaceStore
     let bot: Bot?
     let stream: NexClientKit.StreamingText
+    var showStatus = true
 
     var body: some View {
         let link = workspace.state?.delegations.first { $0.childTaskID == stream.taskId }
@@ -1076,7 +1157,7 @@ private struct StreamingReply: View {
             if link != nil {
                 AssistantFrame(workspace: workspace, bot: bot, showAvatar: true, avatarLift: 0, state: bot.map { workspace.companionState($0.id) } ?? .idle) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(bot?.name ?? "Agent").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
+                        Text(bot?.name ?? "Agent").font(Theme.font(11.5, weight: .semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
                         FoldedReply(content: stream.text, recipient: peer?.name ?? "Agent", pending: true)
                     }
                 }
@@ -1085,12 +1166,14 @@ private struct StreamingReply: View {
                     VStack(alignment: .leading, spacing: 4) {
                         ChatMarkdown(source: stream.text, hug: true, pending: true)
                             .padding(.horizontal, 16).padding(.vertical, 10)
-                            .cardSurface(Bubble.assistant(tail: true))
-                        HStack(spacing: 8) {
-                            Text("正在回复…").font(.system(size: 11)).foregroundStyle(Theme.muted)
-                            TypingDots()
+                            .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
+                        if showStatus {
+                            HStack(spacing: 8) {
+                                Text("正在回复…").font(Theme.font(11)).foregroundStyle(Theme.muted)
+                                TypingDots()
+                            }
+                            .padding(.horizontal, 6)
                         }
-                        .padding(.horizontal, 6)
                     }
                 }
             }
@@ -1118,7 +1201,7 @@ private struct OptionalGlassCapsule: ViewModifier {
     let enabled: Bool
     @ViewBuilder func body(content: Content) -> some View {
         if enabled { content.glass(Capsule(), strong: true, lift: .card) }
-        else { content.shadow(color: Theme.brand.opacity(0.28), radius: 8, y: 4) }
+        else { content.shadow(color: Theme.shadowInk.opacity(0.20), radius: 8, y: 4) }
     }
 }
 

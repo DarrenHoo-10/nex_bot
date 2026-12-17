@@ -1,15 +1,15 @@
 // Floating collaboration ("协作") panel anchored to the lead session header.
 import { useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Pause, Play, Square, XCircle } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Eye, PanelRight, Pause, Play, Square, XCircle } from "lucide-react";
 import { cliPermissionLabel, type CliSessionKey } from "../../../shared/cli-agents";
 import { userErrorText } from "../../lib/http-errors";
 import { HarnessMark } from "./tokendance/HarnessMark";
+import { useCliSessionActions } from "./session-actions";
 import {
   isRunLive,
   isWorkerLive,
   TEAM_RUN_STATUS_LABEL,
   TEAM_WORKER_STATUS_LABEL,
-  visibleTeamWorkers,
   type CliTeamRunView,
   type CliTeamWorkerView,
 } from "./team";
@@ -22,6 +22,19 @@ export interface TeamPanelProps {
   onResume(runId: string): Promise<void>;
   onCancel(runId: string): Promise<void>;
   onStopWorker(runId: string, workerName: string): Promise<void>;
+  onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
+  onPin?(key: CliSessionKey): void;
+}
+
+/** Keep failed workers visible in the panel so users can see why they failed; hide unused cancelled placeholders. */
+function panelWorkers(workers: readonly CliTeamWorkerView[]): CliTeamWorkerView[] {
+  return workers.filter((worker) => worker.unused !== true);
+}
+
+function failedReason(worker: CliTeamWorkerView): string {
+  const summary = worker.summary?.trim();
+  if (summary) return summary;
+  return worker.sessionKey ? "已失败" : "启动失败";
 }
 
 function workerTone(status: CliTeamWorkerView["status"]): string {
@@ -54,6 +67,8 @@ function WorkerRow({
   busyKey,
   onOpen,
   onStop,
+  onPeek,
+  onPin,
 }: {
   worker: CliTeamWorkerView;
   runId: string;
@@ -62,14 +77,21 @@ function WorkerRow({
   busyKey: string | null;
   onOpen(key: CliSessionKey): void;
   onStop(runId: string, name: string): void;
+  onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
+  onPin?(key: CliSessionKey): void;
 }) {
   const tone = workerTone(worker.status);
   const ctx = contextPercent(worker);
   const canStop = allowStop && isWorkerLive(worker.status);
   const stopping = busyKey === `stop:${runId}:${worker.name}`;
   const permLabel = cliPermissionLabel(worker.engine, worker.permissions);
+  const reason = worker.status === "failed" ? failedReason(worker) : null;
   return (
-    <div className="na-team-worker-item" data-active={worker.sessionKey === selectedKey ? "1" : undefined}>
+    <div
+      className="na-team-worker-item"
+      data-active={worker.sessionKey === selectedKey ? "1" : undefined}
+      data-tone={tone}
+    >
       <button
         type="button"
         className="na-team-worker-open"
@@ -94,9 +116,34 @@ function WorkerRow({
             {worker.findingsCount ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{worker.findingsCount} 个问题</span></> : null}
             {ctx ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{ctx}</span></> : null}
           </span>
+          {reason ? (
+            <span className="na-team-worker-reason" title={reason}>{reason}</span>
+          ) : null}
         </span>
       </button>
       <div className="na-team-worker-slot">
+        {worker.sessionKey && onPeek ? (
+          <button
+            type="button"
+            className="na-team-worker-action"
+            aria-label="速览"
+            title="速览"
+            onClick={(event) => onPeek(worker.sessionKey!, event.currentTarget)}
+          >
+            <Eye size={13} aria-hidden="true" />
+          </button>
+        ) : null}
+        {worker.sessionKey && onPin ? (
+          <button
+            type="button"
+            className="na-team-worker-action"
+            aria-label="在右侧打开"
+            title="在右侧打开"
+            onClick={() => onPin(worker.sessionKey!)}
+          >
+            <PanelRight size={13} aria-hidden="true" />
+          </button>
+        ) : null}
         {canStop ? (
           <button
             type="button"
@@ -108,9 +155,9 @@ function WorkerRow({
           >
             <Square size={11} fill="currentColor" aria-hidden="true" />
           </button>
-        ) : (
+        ) : worker.sessionKey ? (
           <ChevronRight size={14} className="na-team-worker-chevron" aria-hidden="true" />
-        )}
+        ) : null}
       </div>
     </div>
   );
@@ -122,12 +169,16 @@ function HistoryRunItem({
   selectedKey,
   busyKey,
   onOpenSession,
+  onPeek,
+  onPin,
 }: {
   run: CliTeamRunView;
   workers: readonly CliTeamWorkerView[];
   selectedKey: CliSessionKey;
   busyKey: string | null;
   onOpenSession(key: CliSessionKey): void;
+  onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
+  onPin?(key: CliSessionKey): void;
 }) {
   return (
     <details className="na-team-history-run">
@@ -152,6 +203,8 @@ function HistoryRunItem({
               busyKey={busyKey}
               onOpen={onOpenSession}
               onStop={() => undefined}
+              onPeek={onPeek}
+              onPin={onPin}
             />
           ))}
         </div>
@@ -168,16 +221,22 @@ export function TeamPanel({
   onResume,
   onCancel,
   onStopWorker,
+  onPeek: peekProp,
+  onPin: pinProp,
 }: TeamPanelProps) {
+  // inside the Agent workspace the panel gets peek / open-on-the-right from context unless given explicitly
+  const actions = useCliSessionActions();
+  const onPeek = peekProp ?? actions?.openPeek;
+  const onPin = pinProp ?? actions?.pin;
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [error, setError] = useState("");
 
   const activeRun = runs.find((run) => isRunLive(run.status));
-  const activeWorkers = activeRun ? visibleTeamWorkers(activeRun.workers) : [];
+  const activeWorkers = activeRun ? panelWorkers(activeRun.workers) : [];
   const historyRuns = runs
     .filter((run) => run.id !== activeRun?.id)
-    .map((run) => ({ run, workers: visibleTeamWorkers(run.workers) }))
+    .map((run) => ({ run, workers: panelWorkers(run.workers) }))
     .filter((entry) => entry.workers.length > 0);
 
   async function runAction(key: string, fn: () => Promise<void>) {
@@ -234,6 +293,8 @@ export function TeamPanel({
                   busyKey={busyKey}
                   onOpen={onOpenSession}
                   onStop={(runId, name) => void runAction(`stop:${runId}:${name}`, () => onStopWorker(runId, name))}
+                  onPeek={onPeek}
+                  onPin={onPin}
                 />
               ))}
             </div>
@@ -312,6 +373,8 @@ export function TeamPanel({
                     selectedKey={selectedKey}
                     busyKey={busyKey}
                     onOpenSession={onOpenSession}
+                    onPeek={onPeek}
+                    onPin={onPin}
                   />
                 ))}
               </div>
@@ -326,6 +389,8 @@ export function TeamPanel({
                   selectedKey={selectedKey}
                   busyKey={busyKey}
                   onOpenSession={onOpenSession}
+                  onPeek={onPeek}
+                  onPin={onPin}
                 />
               ))}
             </div>
