@@ -310,9 +310,12 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   /** a Claude in a NexBot terminal switches at once (/model, /effort); anything else on its next start */
   const switchesNow=!draft && !starter && mode.kind==="send" && !mode.outside && session.engine==="claude";
   const managedProtocol = !draft && (session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background"));
-  const protocolModelBlocked = !starter && !draft && (session.engine === "agy" || session.engine === "zcode") && session.state !== "stopped" && (!managedProtocol || session.state !== "idle");
+  // External idle agy/zcode sessions without a host-only route are resumed into a managed process on send.
+  const takeoverProtocol = !draft && ((session.engine === "agy" && session.sendVia !== "acp") || (session.engine === "zcode" && !session.sendVia));
+  const configurableProtocol = managedProtocol || takeoverProtocol;
+  const protocolModelBlocked = !starter && !draft && (session.engine === "agy" || session.engine === "zcode") && session.state !== "stopped" && (!configurableProtocol || session.state !== "idle");
   const pickerOff=(!launchOptions && !switchesNow) || protocolModelBlocked;
-  const pickerNote=protocolModelBlocked ? (managedProtocol ? "会话空闲时可更改模型" : session.engine === "agy" ? "可在终端里更改模型" : "当前无法更改模型") : pickerOff ? "电脑端版本过旧，升级后可用" : "";
+  const pickerNote=protocolModelBlocked ? (configurableProtocol ? "会话空闲时可更改模型" : "当前无法更改模型") : pickerOff ? "电脑端版本过旧，升级后可用" : "";
   const canOpenModelMenu = true;
   function choose(next:LaunchChoice){if(draft)draft.configure(next.model,next.effort);else onLaunch?.(next)}
   function configure(nextModel:string,nextEffort:string) {

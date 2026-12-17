@@ -766,7 +766,9 @@ export class ZcodeRuntime {
     const result = this.readModels();
     this.catalog = { until: now + MODEL_TTL, result };
     try {
-      return await result;
+      const catalog = await result;
+      if (!catalog.models.length && this.catalog?.result === result) this.catalog = undefined;
+      return catalog;
     } catch (error) {
       if (this.catalog?.result === result) this.catalog = undefined;
       throw error;

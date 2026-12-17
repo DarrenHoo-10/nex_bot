@@ -157,6 +157,10 @@ private extension CliSession {
     var managedProtocol: Bool {
         (engine == .agy && sendVia == "acp") || (engine == .zcode && sendVia == "host" && liveIn == .background)
     }
+    /// External idle `agy` / `zcode` session without a host-only route; can be resumed into a managed process on send.
+    var canTakeOverProtocol: Bool {
+        (engine == .agy && sendVia != "acp") || (engine == .zcode && sendVia == nil)
+    }
 }
 
 private extension CliItem {
@@ -1826,6 +1830,8 @@ private struct AgentTranscript: View {
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
     @State private var following = true
+    @State private var userScrolledUp = false
+    @State private var initialScrollSettled = false
     private var shouldFollow: Bool { following && editing == nil && revision == nil && selectedMessageID == nil }
     @State private var visibleTurns = AgentVisibleTurnsBox()
     @State private var activeTurnID: String?
@@ -2245,8 +2251,12 @@ private struct AgentTranscript: View {
         }
         #if os(iOS)
         .scrollDismissesKeyboard(.interactively)
+        .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in userScrolledUp = true })
         #endif
         .onAppear { following = true; proxy.scrollTo("bottom", anchor: .bottom) }
+        .task(id: "\(t.epoch)|\(t.loaded)|\(!displayList.isEmpty || echo != nil || !sent.isEmpty)") {
+            await settleInitialScroll(proxy: proxy, loaded: t.loaded, hasContent: !displayList.isEmpty || echo != nil || !sent.isEmpty)
+        }
         .onChange(of: lastRegenerated) { _, _ in
             selectedMessageID = nil
             following = true
@@ -2264,6 +2274,22 @@ private struct AgentTranscript: View {
                 proxy.scrollTo(row.id, anchor: .center)
             }
         }
+    }
+
+    private func settleInitialScroll(proxy: ScrollViewProxy, loaded: Bool, hasContent: Bool) async {
+        guard hasContent, !userScrolledUp, editing == nil, revision == nil, selectedMessageID == nil else { return }
+        let delays: [UInt64] = loaded ? [0, 50_000_000, 250_000_000] : [0, 50_000_000]
+        for delay in delays {
+            if delay == 0 {
+                await Task.yield()
+            } else {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled, !userScrolledUp, editing == nil, revision == nil, selectedMessageID == nil else { return }
+            following = true
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
+        if loaded, !Task.isCancelled { initialScrollSettled = true }
     }
 
     @ViewBuilder
@@ -2299,7 +2325,7 @@ private struct AgentTranscript: View {
                     .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent).disabled(t.loadingOlder)
                     .frame(maxWidth: .infinity)
                     .onAppear {
-                        if t.view == nil && t.olderError == nil { Task { await model.loadOlder(key) } }
+                        if t.view == nil && t.olderError == nil && (initialScrollSettled || userScrolledUp) { Task { await model.loadOlder(key) } }
                     }
                 if let error = t.olderError {
                     Text(error).font(.caption).foregroundStyle(Theme.danger)
@@ -2362,8 +2388,8 @@ private struct AgentTranscript: View {
             ForEach(sent) { AgentEchoBubble(text: $0.text, messageID: "sent:\($0.id.uuidString)", localImages: $0.localImages, loadImage: model.downloadImage, loadOriginalImage: model.downloadOriginalImage, loadVideo: model.downloadVideo) }
             if progressBefore == nil { progress }
             Color.clear.frame(height: 1).id("bottom")
-                .onAppear { following = true }
-                .onDisappear { following = false }
+                .onAppear { following = true; userScrolledUp = false }
+                .onDisappear { if initialScrollSettled || userScrolledUp { following = false } }
         }
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
@@ -4666,6 +4692,8 @@ private struct AgentComposer: View {
     @State private var notesActionError = ""
     @State private var clearingNotes = false
     @State private var catalog = CliModelCatalog(models: [])
+    @State private var loadingModels = false
+    @State private var modelError = ""
     @State private var permission: (mode: CliPermissionMode, pending: Bool)?
     @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
@@ -4710,7 +4738,7 @@ private struct AgentComposer: View {
         }
         return model.compactBlocker(session, instructions: instructions)
     }
-    private var canConfigureProtocol: Bool { session.managedProtocol && session.state == .idle && canSetOnResume }
+    private var canConfigureProtocol: Bool { (session.managedProtocol || session.canTakeOverProtocol) && session.state == .idle && canSetOnResume }
     private var composerMode: CliComposerMode { CliSessions.composerMode(session) }
     private var blockedTakeoverHint: String? {
         guard case .blocked(let hint) = composerMode,
@@ -4755,7 +4783,7 @@ private struct AgentComposer: View {
     private var permissionChoice: AgentPermissionChoice? {
         let modes = CliPermissions.modes(engine: session.engine, features: features)
         guard !modes.isEmpty else { return nil }
-        let takesNow = session.state == .stopped || session.managedProtocol
+        let takesNow = session.state == .stopped || session.managedProtocol || session.canTakeOverProtocol
         return AgentPermissionChoice(engine: session.engine, modes: modes, value: effectivePermission,
                                      pending: permission?.pending == true ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : nil) { mode in
             let matchesActive: Bool
@@ -5081,9 +5109,7 @@ private struct AgentComposer: View {
             }
         }
         .task(id: canSetOnResume || canSetOnSend) {
-            guard canSetOnResume || canSetOnSend else { return }
-            let options = await model.models(deviceId: session.deviceId, engine: session.engine)
-            if !Task.isCancelled { catalog = options }
+            await reloadModels()
         }
         .onChange(of: draftPresence, initial: true) { _, state in
             syncDraftPresence(state)
@@ -5093,7 +5119,18 @@ private struct AgentComposer: View {
         }
         #if os(iOS)
         .sheet(isPresented: $showingModels) {
-            AgentComposerModelOptions(catalog: catalog, model: $chosenModel, levels: effortLevels, selection: selectedEffort, chooseEffort: setEffort)
+            AgentComposerModelOptions(
+                catalog: catalog,
+                model: $chosenModel,
+                levels: effortLevels,
+                selection: selectedEffort,
+                chooseEffort: setEffort,
+                loading: loadingModels,
+                error: modelError,
+                disabled: modelChipBlocked,
+                note: modelChipBlocked ? modelChipBlockedNote : "",
+                onRetry: { Task { await reloadModels() } }
+            )
         }
         #endif
     }
@@ -5534,17 +5571,68 @@ private struct AgentComposer: View {
         return CliLaunches.modelDisplayLabel(catalog.models, id: id)
     }
 
+    private var modelChipBlocked: Bool {
+        (session.engine == .agy || session.engine == .zcode) && session.state != .stopped && !canConfigureProtocol
+    }
+
+    private var modelChipBlockedNote: String {
+        if !canSetOnResume { return "电脑端版本过旧，升级后可用" }
+        return (session.managedProtocol || session.canTakeOverProtocol) ? "会话空闲时可更改模型" : "当前无法更改模型"
+    }
+
+    private func reloadModels() async {
+        guard canSetOnResume || canSetOnSend else { return }
+        let targetDevice = session.deviceId
+        let targetEngine = session.engine
+        loadingModels = true
+        modelError = ""
+        defer { if session.deviceId == targetDevice && session.engine == targetEngine { loadingModels = false } }
+        do {
+            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine)
+            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine else { return }
+            catalog = options
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine else { return }
+            catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
+            modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
+        }
+    }
+
+    private func retryModelsIfNeeded() {
+        if !loadingModels && (!modelError.isEmpty || catalog.models.isEmpty) {
+            Task { await reloadModels() }
+        }
+    }
+
     @ViewBuilder private var modelChip: some View {
-        if (session.engine == .agy || session.engine == .zcode) && session.state != .stopped && !canConfigureProtocol {
-            modelChipLabel
+        if modelChipBlocked {
+            #if os(iOS)
+            Button {
+                showingModels = true
+            } label: { modelChipLabel(interactive: false) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
+            #else
+            modelChipLabel(interactive: false)
+                .help(modelChipBlockedNote)
+                .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
+            #endif
         } else if canSetOnResume || canSetOnSend {
             #if os(iOS)
-            Button { showingModels = true } label: { modelChipLabel }
+            Button {
+                showingModels = true
+                retryModelsIfNeeded()
+            } label: { modelChipLabel(interactive: true) }
                 .buttonStyle(.plain)
                 .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
             #else
             if catalog.models.count > 8 {
-                Button { showingModels.toggle() } label: { modelChipLabel }
+                Button {
+                    showingModels.toggle()
+                    if showingModels { retryModelsIfNeeded() }
+                } label: { modelChipLabel(interactive: true) }
                     .buttonStyle(.plain)
                     .popover(isPresented: $showingModels, arrowEdge: .top) {
                         AgentMacModelPopover(
@@ -5554,15 +5642,25 @@ private struct AgentComposer: View {
                             levels: (canSetOnSend || canConfigureProtocol || (session.state == .stopped && canSetOnResume)) ? effortLevels : [],
                             selectedEffort: selectedEffort,
                             chooseEffort: setEffort,
-                            onDismiss: { showingModels = false }
+                            onDismiss: { showingModels = false },
+                            loading: loadingModels,
+                            error: modelError,
+                            onRetry: { Task { await reloadModels() } }
                         )
                     }
                     .frame(maxWidth: 190)
                     .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
             } else {
                 Menu {
-                    AgentMacModelMenuContent(catalog: catalog, selection: $chosenModel, fallback: session.model ?? catalog.current ?? "")
-                } label: { modelChipLabel }
+                    AgentMacModelMenuContent(
+                        catalog: catalog,
+                        selection: $chosenModel,
+                        fallback: session.model ?? catalog.current ?? "",
+                        loading: loadingModels,
+                        error: modelError,
+                        onRetry: { Task { await reloadModels() } }
+                    )
+                } label: { modelChipLabel(interactive: true) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden)
                     .frame(maxWidth: 180)
                     .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
@@ -5571,12 +5669,12 @@ private struct AgentComposer: View {
         }
     }
 
-    private var modelChipLabel: some View {
+    private func modelChipLabel(interactive: Bool) -> some View {
         HStack(spacing: 4) {
-            Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(0.78))
+            Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
             #if os(macOS)
-            if canSetOnResume || canSetOnSend {
+            if interactive && (canSetOnResume || canSetOnSend) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
             #endif
@@ -5789,7 +5887,7 @@ private struct AgentComposer: View {
                 throw CoreError(kind: .http, message: "消息和附件内容超过可发送长度", status: 400, code: "too_large")
             }
 
-            if canDispatchQueued && !wasStopped && canConfigureProtocol {
+            if ((canDispatchQueued && session.managedProtocol) || session.canTakeOverProtocol) && !wasStopped && canConfigureProtocol {
                 let previousModel = AgentDrafts.appliedModels[targetKey]
                 let requestedModel = chosenModel.isEmpty ? (previousModel == nil ? nil : catalog.current) : chosenModel
                 let level = effort == nil ? nil : resolvedEffort

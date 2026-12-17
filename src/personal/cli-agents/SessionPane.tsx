@@ -353,7 +353,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   }, [session.key, session.permissions, permission?.pending, permission?.mode]);
   const permissionModes = review || compact ? [] : cliPermissionModes(session.engine, features ?? []);
   const managedProtocol = session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background");
-  const takesNow = session.state === "stopped" || managedProtocol;
+  const takeoverProtocol = (session.engine === "agy" && session.sendVia !== "acp") || (session.engine === "zcode" && !session.sendVia);
+  const takesNow = session.state === "stopped" || managedProtocol || takeoverProtocol;
   const effectivePermission = permission?.pending ? permission.mode : (session.permissions ?? permission?.mode);
   const choosePermission = (mode: CliPermissionMode) => {
     const matchesActive = session.permissions !== undefined
@@ -484,7 +485,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       markApplied(key, launch);
       if (pendingMode) tookPermission(key, pendingMode);
     }
-    if (!direct && !review && managedProtocol && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
+    if (((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
       if (Object.keys(next).length) await continueSession(key, next);
       applied.current = JSON.stringify(launch);

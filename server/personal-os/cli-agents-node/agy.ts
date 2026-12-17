@@ -229,6 +229,7 @@ export class AgyRuntime {
   private writers: AgyWriters = { sessions: new Set(), unknown: true };
   private desktopWriters: AgyWriters = { sessions: new Set(), unknown: true };
   private writersAt = 0;
+  private writersRefresh?: Promise<void>;
   private catalog?: { until: number; result: Promise<CliModelCatalog> };
   private scans?: Promise<void>;
 
@@ -257,7 +258,8 @@ export class AgyRuntime {
         const owner = this.sessions.get(id);
         if (owner ? owner.dir === desktopDir : !this.native.get(id)?.row.transcript) this.native.set(id, entry);
       }
-      if (Date.now() - this.writersAt > 5000) await this.refreshWriters();
+      if (this.writersAt === 0) await this.refreshWriters();
+      else if (Date.now() - this.writersAt > 5000) this.scheduleWritersRefresh();
     })().finally(() => { this.scans = undefined; });
     await this.scans;
   }
@@ -326,7 +328,11 @@ export class AgyRuntime {
     if (this.catalog && this.catalog.until > now) return this.catalog.result;
     const result = this.readModels();
     this.catalog = { until: now + MODEL_TTL, result };
-    try { return await result; } catch (error) {
+    try {
+      const catalog = await result;
+      if (!catalog.models.length && this.catalog?.result === result) this.catalog = undefined;
+      return catalog;
+    } catch (error) {
       if (this.catalog?.result === result) this.catalog = undefined;
       throw error;
     }
@@ -426,6 +432,19 @@ export class AgyRuntime {
     if (this.writers.unknown || this.writers.sessions.has(id.toLowerCase())) {
       throw new AgyError("open_elsewhere", "请先退出电脑上打开此会话的 Antigravity CLI");
     }
+  }
+
+  private scheduleWritersRefresh(): void {
+    if (this.writersRefresh || this.disposed) return;
+    const prevKey = `${this.writers.unknown}:${[...this.writers.sessions].sort().join(",")}|${this.desktopWriters.unknown}:${[...this.desktopWriters.sessions].sort().join(",")}`;
+    this.writersRefresh = this.refreshWriters()
+      .then(() => {
+        if (this.disposed) return;
+        const nextKey = `${this.writers.unknown}:${[...this.writers.sessions].sort().join(",")}|${this.desktopWriters.unknown}:${[...this.desktopWriters.sessions].sort().join(",")}`;
+        if (nextKey !== prevKey) this.options.changed();
+      })
+      .catch(() => {})
+      .finally(() => { this.writersRefresh = undefined; });
   }
 
   private async refreshWriters(): Promise<void> {

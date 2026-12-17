@@ -640,6 +640,7 @@ export class CliAgentBridge {
         clearCliCache();
         this.prepared = null;
         await this.prepare();
+        if (!this.detached) void this.discovery.refresh().catch(() => {});
         return this.capability();
       } finally {
         this.reprobing = null;
