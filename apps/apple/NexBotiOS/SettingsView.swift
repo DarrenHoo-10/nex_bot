@@ -124,29 +124,75 @@ struct SettingsDetailView: View {
 
     private var account: some View {
         VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 12) {
-                AccountAvatar(size: 44, initial: accountInitial(workspace))
-                Text(workspace.account?.displayName ?? "NexorAI 用户").font(.subheadline.weight(.semibold)).lineLimit(1)
-                Spacer()
-                Button("退出登录") { confirmLogout = true }.buttonStyle(PillButtonStyle())
-            }
-            .padding(14).cardStyle()
             VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    AccountAvatar(size: 44, initial: accountInitial(workspace))
+                    Text(workspace.account?.displayName ?? "NexorAI 用户")
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button { confirmLogout = true } label: {
+                        Text("退出登录")
+                            .font(Theme.font(13, weight: .medium))
+                            .foregroundStyle(Theme.foreground)
+                            .padding(.horizontal, 13)
+                            .frame(minHeight: 32)
+                            .background(Theme.secondary, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .iosTonePress(.row)
+                }
+                .padding(.vertical, 14)
+                Divider().overlay(Theme.hairline)
                 FactRow(title: "本次登录有效期", value: model.credential.map { Self.date(Date(timeIntervalSince1970: $0.expiresAt / 1000)) } ?? "—")
             }
-            .padding(.horizontal, 14).cardStyle()
+            .padding(.horizontal, 16)
+            .cardStyle()
+
             AccountMethodsSection(workspace: workspace, refresh: methodsRefresh).id(ObjectIdentifier(workspace))
-            DailyPanelToggle(workspace: workspace)
-            HStack {
-                Text("登录设备").font(.subheadline.weight(.semibold))
-                Spacer()
-                if sessionsLoaded { Text("\(activeSessions.count) 个有效登录").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted) }
+
+            if workspace.state?.todoSummary != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("今日待办")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 4)
+                    DailyPanelToggle(workspace: workspace, inSettings: false)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .cardStyle()
+                }
             }
-            VStack(spacing: 10) {
-                ForEach(activeSessions) { session in sessionCard(session) }
-                if sessionsFailed { Text("登录设备暂时无法加载，请稍后重新打开设置。").font(.footnote).foregroundStyle(Theme.muted) }
-                else if !sessionsLoaded { Text("正在加载登录设备…").font(.footnote).foregroundStyle(Theme.muted) }
-                else if activeSessions.filter({ $0.sessionID != workspace.currentSessionID }).isEmpty { Text("暂无其他有效登录。").font(.footnote).foregroundStyle(Theme.muted) }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("登录设备")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                    Spacer()
+                    if sessionsLoaded {
+                        Text("\(activeSessions.count) 个有效登录")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                if !activeSessions.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(activeSessions.enumerated()), id: \.element.id) { index, session in
+                            if index > 0 {
+                                Divider().overlay(Theme.hairline).padding(.leading, 62).padding(.trailing, 14)
+                            }
+                            sessionRow(session)
+                        }
+                    }
+                    .cardStyle()
+                }
+
+                if sessionsFailed { Text("登录设备暂时无法加载，请稍后重新打开设置。").font(.footnote).foregroundStyle(Theme.muted).padding(.horizontal, 4) }
+                else if !sessionsLoaded { Text("正在加载登录设备…").font(.footnote).foregroundStyle(Theme.muted).padding(.horizontal, 4) }
+                else if activeSessions.filter({ $0.sessionID != workspace.currentSessionID }).isEmpty { Text("暂无其他有效登录。").font(.footnote).foregroundStyle(Theme.muted).padding(.horizontal, 4) }
             }
             .iosToneConfirmSheet(
                 item: $revoking,
@@ -206,24 +252,55 @@ struct SettingsDetailView: View {
         return "laptopcomputer"
     }
 
-    private func sessionCard(_ session: ClientSession) -> some View {
+    private func sessionRow(_ session: ClientSession) -> some View {
         let current = session.sessionID == workspace.currentSessionID
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Image(systemName: Self.deviceSymbol(session.name)).foregroundStyle(Theme.muted)
-                Text(session.name.isEmpty ? "未命名设备" : session.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                if current {
-                    Text("当前设备").font(.caption2.weight(.medium)).foregroundStyle(Theme.success)
-                        .padding(.horizontal, 8).padding(.vertical, 2).background(Theme.successSoft, in: Capsule())
+        return HStack(spacing: 12) {
+            Image(systemName: Self.deviceSymbol(session.name))
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(current ? Theme.foreground : Theme.muted)
+                .frame(width: 36, height: 36)
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(session.name.isEmpty ? "未命名设备" : session.name)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    if current {
+                        Text("当前设备")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.success)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Theme.successSoft, in: Capsule())
+                            .fixedSize()
+                    }
                 }
-                Spacer()
+                if let end = session.expiresAt {
+                    Text("到期时间：\(Self.date(end))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
             }
-            if let end = session.expiresAt { Text("到期时间：\(Self.date(end))").font(.caption).foregroundStyle(Theme.muted) }
+            .frame(maxWidth: .infinity, alignment: .leading)
             if !current {
-                Button("撤销登录") { revoking = session }.buttonStyle(PillButtonStyle(danger: true))
+                Button { revoking = session } label: {
+                    Text("撤销登录")
+                        .font(Theme.font(12, weight: .medium))
+                        .foregroundStyle(Theme.danger)
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 30)
+                        .background(Theme.danger.opacity(0.10), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.danger.opacity(0.28), lineWidth: 0.5))
+                        .contentShape(Capsule())
+                }
+                .fixedSize()
+                .iosTonePress(.row)
             }
         }
-        .padding(14).frame(maxWidth: .infinity, alignment: .leading).cardStyle()
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     // MARK: Pieces
