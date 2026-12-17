@@ -1,5 +1,6 @@
 # Verifying OpenMausBot
 
+- [底部 Tab 稳定、暖纸米白、账号/密钥页优化与 0.9.96 全量四端发布验收（2026-12-18）](release-0996-20261218.md)
 - [电脑实时预览、待办多选、排队/会话优化与 0.9.95 发布验收（Core / Windows / Mac / iPhone · 2026-12-17）](release-0995-20261217.md)
 - [Tone 界面改版、统一记忆与 0.9.94 四端发布验收（2026-12-17）](tone-ui-0994-release-20261217.md)
 - [Web 组件 Tone 风格改版第一轮 · Core / Web 部署（2026-12-16）](tone-ui-web-20261216.md)
