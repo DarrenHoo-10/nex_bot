@@ -12,7 +12,8 @@ import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
-import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions } from "./api";
+import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, materializeHandoff, switchSessionAccount } from "./api";
+import { AccountManagerDialog } from "./AccountManagerDialog";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -130,6 +131,8 @@ export interface CliAgentsWorkspaceProps {
   canViewTimeline?: boolean;
   /** Settings content shown in the main pane while keeping the NexAgent sidebar mounted. */
   settingsView?: ReactNode;
+  /** Compact read-only lock banner shown when membership is expired. */
+  readOnlyBanner?: ReactNode;
   /** Leaves Settings when the user picks a NexAgent destination from the sidebar. */
   onExitSettings?(): void;
   /** Account/workspace scope for per-account persisted UI state (e.g. pinned sessions). */
@@ -152,7 +155,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch);
-function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, onMobileViewChange, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, onMobileViewChange, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -190,6 +193,8 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
         archived: row.archived,
         id: row.id,
         version: row.version,
+        ...(row.activeAccountId ? { activeAccountId: row.activeAccountId } : {}),
+        ...(row.hasPendingHandoff ? { hasPendingHandoff: true } : {}),
       });
     }
     return map;
@@ -295,6 +300,9 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const closePeek = useCallback(() => setPeek(null), []);
   const canPin = useMinWidth(PIN_MIN_WIDTH);
   const canSpacePeek = useMinWidth(SPACE_PEEK_MIN_WIDTH);
+  const [managingAccounts, setManagingAccounts] = useState<{ deviceId: string; authAccountId?: string } | null>(null);
+  const [confirmSwitch, setConfirmSwitch] = useState<{ key: CliSessionKey; accountId: string; accountName: string; reason: "session_busy" | "handoff_start_unknown"; expectedStartOpId?: string } | null>(null);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
 
   const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false) => {
     didSelect.current=true;
@@ -361,6 +369,62 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     }
     setSelectedKey((current) => current === previous ? next : current);
   }, []);
+
+  // Follow logical workbench sessionKey changes (e.g. Scheme C cross-account handoff) without unmounting SessionPane.
+  const selectedWorkbenchRef = useRef<{ key: CliSessionKey; id: string } | null>(null);
+  useEffect(() => {
+    if (!selectedKey || isLaunchKey(selectedKey)) { selectedWorkbenchRef.current = null; return; }
+    const direct = tree.find((row) => row.sessionKey === selectedKey);
+    if (direct) {
+      selectedWorkbenchRef.current = { key: selectedKey, id: direct.id };
+      return;
+    }
+    const prev = selectedWorkbenchRef.current;
+    if (prev && prev.key === selectedKey) {
+      const moved = tree.find((row) => row.id === prev.id);
+      if (moved?.sessionKey && moved.sessionKey !== selectedKey) {
+        selectedWorkbenchRef.current = { key: moved.sessionKey, id: moved.id };
+        transferComposerDraft(selectedKey, moved.sessionKey);
+        replaceSelection(selectedKey, moved.sessionKey);
+      }
+    }
+  }, [selectedKey, tree, replaceSelection]);
+
+  useEffect(() => {
+    if (confirmSwitch && !sessions.some((s) => s.key === confirmSwitch.key)) {
+      setConfirmSwitch(null);
+      setActionError("会话状态已变化，已刷新列表");
+    }
+  }, [confirmSwitch, sessions, setActionError]);
+
+  const handleSwitchAccount = useCallback(async (session: CliSessionView, accountId: string, forceStop = false, expectedStartOpId?: string) => {
+    setSwitchingAccount(true);
+    setActionError("");
+    try {
+      await switchSessionAccount(session.key, accountId, forceStop, expectedStartOpId);
+      setConfirmSwitch(null);
+      void reload();
+    } catch (cause) {
+      const rawMsg = cause instanceof CliApiError && cause.code === "busy" ? (cause.detail || cause.message || "") : "";
+      const isUnknownStart = rawMsg === "handoff_start_unknown" || rawMsg.startsWith("handoff_start_unknown:");
+      const nextStartOpId = rawMsg.startsWith("handoff_start_unknown:") ? rawMsg.slice("handoff_start_unknown:".length) || undefined : undefined;
+      const busyReason = isUnknownStart
+        ? "handoff_start_unknown" as const
+        : (rawMsg === "session_busy" ? "session_busy" as const : null);
+      if (busyReason && (!forceStop || (busyReason === "handoff_start_unknown" && nextStartOpId !== expectedStartOpId))) {
+        const acc = devicesRef.current.find((d) => d.id === session.deviceId)?.accounts?.find((a) => a.id === accountId);
+        setConfirmSwitch({ key: session.key, accountId, accountName: acc?.name ?? "目标账号", reason: busyReason, expectedStartOpId: nextStartOpId });
+      } else {
+        if (expectedStartOpId) {
+          setConfirmSwitch(null);
+          void reload();
+        }
+        setActionError(cliErrorText(cause, "切换账号失败"));
+      }
+    } finally {
+      setSwitchingAccount(false);
+    }
+  }, [reload, setActionError]);
 
   // archived (and the older "hidden") sessions stay in the groups: the list shows them in its archive view
   // sessions still starting show first; a started one keeps its placeholder until its first message is out
@@ -666,6 +730,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                   onOpenStatsDate={onOpenStatsDate}
                   onInspectPaste={inspectPaste}
                   onShowDirectory={() => setMobileView("list")}
+                  onManageAccounts={review ? undefined : (deviceId, authAccountId) => setManagingAccounts({ deviceId, authAccountId })}
                   onLaunch={(request) => {
                     setPastePreview(null);
                     const keepFocus = Boolean(document.activeElement?.matches("textarea"));
@@ -694,8 +759,31 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                   onCancelDispatch={confirmCancelDispatch}
                   reportDraft={!!attention && status === "open"}
                   device={selectedDevice}
+                  activeAccountId={listMeta.get(paneSession.key)?.activeAccountId}
+                  hasPendingHandoff={listMeta.get(paneSession.key)?.hasPendingHandoff}
+                  onSwitchAccount={!review && !launching && !isLaunchKey(paneSession.key) && selectedDevice?.cliAgents?.features?.includes("accounts")
+                    ? (accountId) => { void handleSwitchAccount(paneSession, accountId); } : undefined}
+                  onManageAccounts={!review && selectedDevice?.cliAgents?.features?.includes("accounts")
+                    ? () => setManagingAccounts({ deviceId: selectedDevice.id }) : undefined}
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
-                  onTerminalOpen={sideChats.openTerminal}
+                  onTerminalOpen={async (launchOptions) => {
+                    if (listMeta.get(paneSession.key)?.hasPendingHandoff) {
+                      if (paneSession.engine === "agy" || paneSession.engine === "zcode") {
+                        setActionError("该引擎不支持远程终端");
+                        return;
+                      }
+                      try {
+                        const res = await materializeHandoff(paneSession.key, launchOptions);
+                        if (res.key !== paneSession.key) replaceSelection(paneSession.key, res.key);
+                        sideChats.openTerminal();
+                        return res;
+                      } catch (cause) {
+                        setActionError(cliErrorText(cause, "启动新账号终端失败"));
+                        return;
+                      }
+                    }
+                    sideChats.openTerminal();
+                  }}
                   onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
                   onSideRestore={collapsedTab ? () => sideChats.select(collapsedTab.id) : undefined}
                   sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.terminalId && t.id!==sideChats.executionId && !t.pinned).length}
@@ -842,6 +930,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
           </ExecutionDock.Provider>
           </CliFileOpenContext.Provider>
           {status === "closed" && <span className="cli-link-state" role="status">连接已断开</span>}
+          {readOnlyBanner ? <div style={{ padding: "8px 16px 12px" }}>{readOnlyBanner}</div> : null}
           {actionError && <div role="alert" className="cli-banner">
             {actionError}
             <button type="button" className="text-button" onClick={() => setActionError("")}>关闭</button>
@@ -892,6 +981,57 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
           />
         );
       })() : null}
+      {managingAccounts ? (() => {
+        const targetDevice = devices.find((d) => d.id === managingAccounts.deviceId);
+        if (!targetDevice) return null;
+        return (
+          <AccountManagerDialog
+            deviceId={targetDevice.id}
+            deviceName={targetDevice.name}
+            isCurrentDevice={!!localDeviceId && localDeviceId === targetDevice.id}
+            initialAccounts={targetDevice.accounts}
+            stream={stream}
+            initialAuthAccountId={managingAccounts.authAccountId}
+            onClose={() => setManagingAccounts(null)}
+          />
+        );
+      })() : null}
+      {confirmSwitch ? (
+        <div className="na-acc-backdrop" onClick={() => { if (!switchingAccount) setConfirmSwitch(null); }}>
+          <div className="na-acc-dialog" role="dialog" aria-modal="true" aria-label="切换账号">
+            <header className="na-acc-head">
+              <h2>切换账号</h2>
+            </header>
+            <div className="na-acc-body">
+              <div className="na-acc-card-sub">
+                {confirmSwitch.reason === "handoff_start_unknown"
+                  ? `上次切换的启动结果待确认，放弃并切换到「${confirmSwitch.accountName}」？待发消息将保留，若原进程稍后启动将自动停止并隐藏。`
+                  : `停止当前回复并切换到「${confirmSwitch.accountName}」？`}
+              </div>
+              <div className="na-acc-foot">
+                <button type="button" className="na-acc-btn" disabled={switchingAccount} onClick={() => setConfirmSwitch(null)}>取消</button>
+                <button
+                  type="button"
+                  className="na-acc-btn is-primary"
+                  disabled={switchingAccount}
+                  onClick={() => {
+                    const target = sessions.find((s) => s.key === confirmSwitch.key);
+                    if (target) {
+                      void handleSwitchAccount(target, confirmSwitch.accountId, true, confirmSwitch.expectedStartOpId);
+                    } else {
+                      setConfirmSwitch(null);
+                      setActionError("会话状态已变化，已刷新列表");
+                      void reload();
+                    }
+                  }}
+                >
+                  {switchingAccount ? "切换中…" : (confirmSwitch.reason === "handoff_start_unknown" ? "放弃并切换" : "停止并切换")}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
       {overlay}
     </div>
     </CliSessionActionsContext.Provider>

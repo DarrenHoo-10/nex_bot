@@ -40,11 +40,20 @@ const MAX_SUBSCRIPTIONS = 50;
 const MESSAGE_BYTES = 900_000;
 const SOCKET_BUFFER_MAX = 16 * 1024 * 1024;
 
+interface ResetBatch {
+  items: CliItem[];
+  more?: boolean;
+  epoch?: number;
+  view?: "conversation";
+  removeIds?: string[];
+}
+
 interface Subscription {
   ready: boolean;
   syncV2: boolean;
   view?: "conversation";
   queue: ServerMessage[];
+  resetBatch?: ResetBatch;
   off: () => void;
 }
 
@@ -60,6 +69,8 @@ interface Connection {
   offRequests: (() => void) | null;
   offWorkbench: (() => void) | null;
   offTeam: (() => void) | null;
+  offAccounts: (() => void) | null;
+  offAuth: (() => void) | null;
   sink: StreamSink;
 }
 
@@ -123,7 +134,7 @@ export class CliAgentStream {
   private attach(ws: WebSocket, sessionId: string, token: string) {
     const connection: Connection = {
       ws, sessionId, token, lastSeen: Date.now(), subscriptions: new Map(),
-      offList: null, offSummary: null, offAttention: null, offRequests: null, offWorkbench: null, offTeam: null,
+      offList: null, offSummary: null, offAttention: null, offRequests: null, offWorkbench: null, offTeam: null, offAccounts: null, offAuth: null,
       sink: undefined as unknown as StreamSink,
     };
     connection.sink = this.sinkFor(connection);
@@ -144,6 +155,8 @@ export class CliAgentStream {
     connection.offRequests?.();
     connection.offWorkbench?.();
     connection.offTeam?.();
+    connection.offAccounts?.();
+    connection.offAuth?.();
     this.hub.closeSink(connection.sink);
   }
 
@@ -210,6 +223,8 @@ export class CliAgentStream {
     connection.offRequests?.();
     connection.offWorkbench?.();
     connection.offTeam?.();
+    connection.offAccounts?.();
+    connection.offAuth?.();
     connection.offList = this.hub.onList((delta) => this.send(connection, { type: "list.delta", ...delta }));
     connection.offSummary = this.hub.onSummary((summary) => this.send(connection, { type: "summary", ...summary }));
     connection.offAttention = this.options.attention
@@ -217,6 +232,8 @@ export class CliAgentStream {
       : null;
     connection.offWorkbench = this.hub.onWorkbench((message) => this.send(connection, message));
     connection.offTeam = this.hub.onTeam((message) => this.send(connection, message));
+    connection.offAccounts = this.hub.onAccounts((message) => this.send(connection, message));
+    connection.offAuth = this.hub.onAuth((message) => this.send(connection, message));
     const { devices, sessions } = this.hub.list();
     const [first = [], ...rest] = groups(sessions);
     this.send(connection, { type: "list", devices, sessions: first, ...(rest.length ? { continues: true } : {}) });
@@ -244,25 +261,92 @@ export class CliAgentStream {
     for (const [key, requests] of this.hub.requestsByKey()) this.send(connection, { type: "requests", key, requests });
   }
 
-  private sendItems(connection: Connection, key: string, items: CliItem[], more: boolean, epoch?: number, view?: "conversation") {
-    let first = true;
-    const parts = groups(items, MAX_ITEMS_PER_MESSAGE);
-    parts.forEach((part, index) => {
-      const last = index === parts.length - 1;
+  private sendItems(connection: Connection, key: string, items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string, removeIds?: string[]) {
+    const itemParts = groups(items, MAX_ITEMS_PER_MESSAGE);
+    const removeParts = removeIds?.length ? groups(removeIds, MAX_ITEMS_PER_MESSAGE) : [];
+    const total = Math.max(itemParts.length, removeParts.length, 1);
+    for (let index = 0; index < total; index += 1) {
+      const first = index === 0;
+      const last = index === total - 1;
+      const part = itemParts[index] ?? [];
+      const rem = removeParts[index];
       this.send(connection, {
         type: "items", key: key as CliSessionKey, items: part, ...(view ? { view } : {}),
         ...(epoch !== undefined ? { epoch } : {}),
-        ...(first ? { reset: true } : {}), ...(more ? { more: true } : {}), ...(!last ? { continues: true } : {}),
+        ...(rem?.length ? { removeIds: rem } : {}),
+        ...(first ? { reset: true } : {}), ...(more ? { more: true } : {}),
+        ...((first || last) && nextBefore ? { nextBefore } : {}),
+        ...(!last ? { continues: true } : {}),
       });
-      first = false;
-    });
+    }
   }
 
   private forwardItems(connection: Connection, subscription: Subscription, key: string, message: ServerMessage) {
     if (message.type === "items" && !message.view && !subscription.syncV2 && message.removeIds?.length) {
+      subscription.resetBatch = undefined;
       // Legacy client does not understand `removeIds`: send an authoritative reset page from Core's updated cache.
       const page = this.hub.cachedPage(key);
-      this.sendItems(connection, key, page.items, page.more, page.epoch);
+      const decorated = this.hub.workbench?.decorateInitialPage?.(key, { items: [...page.items], more: page.more });
+      const items = decorated ? decorated.items : page.items;
+      const more = decorated ? decorated.more : (page.more || this.hub.workbench?.hasOlderSegments?.(key) === true);
+      const nextBefore = decorated?.nextBefore ?? this.hub.workbench?.initialNextBefore?.(key, { items: page.items, more: page.more });
+      this.sendItems(connection, key, items, more, page.epoch, undefined, nextBefore);
+      return;
+    }
+    if (message.type === "items" && message.reset) {
+      subscription.resetBatch = undefined;
+      if (message.continues) {
+        subscription.resetBatch = {
+          items: [...message.items],
+          more: message.more,
+          epoch: message.epoch,
+          view: message.view,
+          ...(message.removeIds?.length ? { removeIds: [...message.removeIds] } : {}),
+        };
+        return;
+      }
+      const decorated = this.hub.workbench?.decorateInitialPage?.(key, {
+        items: [...message.items],
+        more: message.more,
+        view: message.view,
+      });
+      if (decorated) {
+        this.sendItems(connection, key, decorated.items, decorated.more, message.epoch, message.view, decorated.nextBefore, message.removeIds);
+        return;
+      }
+    } else if (message.type === "items" && subscription.resetBatch) {
+      const batch = subscription.resetBatch;
+      const nextItemsLen = batch.items.length + message.items.length;
+      const nextRemLen = (batch.removeIds?.length ?? 0) + (message.removeIds?.length ?? 0);
+      if (batch.epoch !== message.epoch || batch.view !== message.view || nextItemsLen > 10_000 || nextRemLen > 10_000) {
+        // Mismatched epoch/view or oversized batch: discard incomplete buffer and resync from authoritative cache.
+        subscription.resetBatch = undefined;
+        if (!batch.view) {
+          const page = this.hub.cachedPage(key);
+          const decorated = this.hub.workbench?.decorateInitialPage?.(key, { items: [...page.items], more: page.more });
+          const items = decorated ? decorated.items : page.items;
+          const more = decorated ? decorated.more : (page.more || this.hub.workbench?.hasOlderSegments?.(key) === true);
+          const nextBefore = decorated?.nextBefore ?? this.hub.workbench?.initialNextBefore?.(key, { items: page.items, more: page.more });
+          this.sendItems(connection, key, items, more, page.epoch, undefined, nextBefore);
+        } else if (connection.subscriptions.get(key) === subscription) {
+          void this.subscribeSession(connection, key, undefined, subscription.syncV2, batch.view);
+        }
+        return;
+      }
+      batch.items.push(...message.items);
+      if (message.removeIds?.length) {
+        batch.removeIds = [...(batch.removeIds ?? []), ...message.removeIds];
+      }
+      if (message.continues) return;
+      subscription.resetBatch = undefined;
+      const decorated = this.hub.workbench?.decorateInitialPage?.(key, {
+        items: batch.items,
+        more: batch.more,
+        view: batch.view,
+      });
+      const items = decorated ? decorated.items : batch.items;
+      const more = decorated ? decorated.more : Boolean(batch.more);
+      this.sendItems(connection, key, items, more, batch.epoch, batch.view, decorated?.nextBefore, batch.removeIds);
       return;
     }
     this.send(connection, message);
@@ -286,25 +370,31 @@ export class CliAgentStream {
     };
     const sendPage = (page: { items: CliItem[]; epoch?: number; more?: boolean; view?: "conversation" | "detail" }) => {
       const pageView = page.view === "conversation" ? page.view : undefined;
-      const snapshot = page.items.length <= 200
-        ? page.items.map(item => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`)
+      const decorated = this.hub.workbench?.decorateInitialPage?.(key, { items: [...page.items], more: page.more, view: pageView });
+      const items = decorated ? decorated.items : page.items;
+      const snapshot = items.length <= 200
+        ? items.map(item => `${createHash("sha256").update(JSON.stringify(item)).digest("hex")}:${item.id}`)
         : null;
       guardSig = snapshot ? snapshot.join("|") : null;
       guardEpoch = page.epoch;
-      guardMore = !!page.more;
+      const hasOlder = this.hub.workbench?.hasOlderSegments?.(key) === true;
+      const nextBefore = decorated?.nextBefore ?? this.hub.workbench?.initialNextBefore?.(key, { items: page.items, more: page.more, view: pageView });
+      const effectiveMore = decorated ? decorated.more : (!!page.more || hasOlder || Boolean(nextBefore));
+      guardMore = effectiveMore;
       if (known && snapshot) {
         const have = new Set(known);
-        const missing = page.items.filter((_, index) => !have.has(snapshot[index]));
+        const missing = items.filter((_, index) => !have.has(snapshot[index]));
         const frame: ServerMessage = {
           type: "items", key: key as CliSessionKey, items: missing, view: pageView,
-          epoch: page.epoch, reset: true, more: !!page.more, snapshot,
+          epoch: page.epoch, reset: true, more: effectiveMore, snapshot,
+          ...(nextBefore ? { nextBefore } : {}),
         };
         if (snapshot.every(mark => mark.length <= 512) && Buffer.byteLength(JSON.stringify(frame)) <= MESSAGE_BYTES) {
           this.send(connection, frame);
           return;
         }
       }
-      this.sendItems(connection, key, page.items, !!page.more, page.epoch, pageView);
+      this.sendItems(connection, key, items, effectiveMore, page.epoch, pageView, nextBefore);
     };
     const ready = () => {
       subscription.ready = true;
@@ -314,7 +404,7 @@ export class CliAgentStream {
       }
     };
     try {
-      subscription.off = this.hub.subscribe(key, message => {
+      const unsub = this.hub.subscribe(key, message => {
         if (subscription.ready) {
           if (!isDuplicateReset(message)) this.forwardItems(connection, subscription, key, message);
         } else if (message.type === "items" && message.view === "conversation" && message.reset) {
@@ -325,6 +415,10 @@ export class CliAgentStream {
           ready();
         } else subscription.queue.push(message);
       }, subscription.view);
+      subscription.off = () => {
+        subscription.resetBatch = undefined;
+        unsub();
+      };
     } catch (error) { this.sendError(connection, errorCodeOf(error), undefined, key); return; }
     connection.subscriptions.set(key, subscription);
     if (subscription.ready) return;

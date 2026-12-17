@@ -266,6 +266,7 @@ struct DeviceComputerCard: View {
     let isHost: Bool
     let busy: Bool
     let onDelete: () -> Void
+    var onManageAccounts: (() -> Void)? = nil
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -403,6 +404,20 @@ struct DeviceComputerCard: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                if let onManageAccounts, device.deviceId?.isEmpty == false {
+                    Button(action: onManageAccounts) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "key").font(.system(size: 10.5))
+                            Text("账号").font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
                 if let t = telemetry {
                     Text(DevicePresentation.formatUptime(t.uptimeSec))
                         .font(Theme.font(11.5))
@@ -617,6 +632,7 @@ struct DevicesUnifiedList: View {
     let hostDeviceID: String?
     let pendingDeleteID: String?
     let onDelete: (ManagedDevice) -> Void
+    var onManageAccounts: ((ManagedDevice) -> Void)? = nil
 
     private var computers: [ManagedDevice] {
         devices.filter { $0.online && $0.isComputer }
@@ -638,7 +654,8 @@ struct DevicesUnifiedList: View {
                             isCurrent: isCurrent,
                             isHost: isHost,
                             busy: pendingDeleteID != nil,
-                            onDelete: { onDelete(device) }
+                            onDelete: { onDelete(device) },
+                            onManageAccounts: onManageAccounts.map { cb in { cb(device) } }
                         )
                     }
                 }

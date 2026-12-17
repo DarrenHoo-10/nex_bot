@@ -264,6 +264,9 @@ struct AgentNewSessionPage: View {
     #endif
     @State private var deviceId = ""
     @State private var engine: CliEngine = .claude
+    @State private var accountByKey: [String: String] = [:]
+    @State private var managingAccounts = false
+    @State private var managingAuthAccountId: String? = nil
     @State private var dir: AgentDirChoice?
     @State private var git = false
     @State private var branchInfo: CliGitBranches?
@@ -346,6 +349,22 @@ struct AgentNewSessionPage: View {
     }
 
     private var device: CliDevice? { model.device(deviceId) }
+    private var activeAccount: CliAccountView? {
+        guard supportsAccounts else { return nil }
+        return resolveCliAccount(device?.accounts, engine: engine, preferredId: accountByKey["\(deviceId)\n\(engine.rawValue)"])
+    }
+    private var accountUnauth: Bool {
+        guard let st = activeAccount?.status else { return false }
+        return st == .unauth || st == .missing || st == .conflict
+    }
+    private var accountError: String? {
+        guard accountUnauth, let acc = activeAccount else { return nil }
+        let suffix = acc.status == .unauth ? "未登录" : acc.status == .missing ? "目录缺失" : "配置冲突"
+        return "\(agentName(engine))「\(acc.name)」\(suffix)"
+    }
+    private var supportsAccounts: Bool {
+        device?.cliAgents?.features.contains("accounts") == true
+    }
     private var engines: [CliEngine] { startable.filter { device?.cliAgents?.engines.contains($0) == true && CliSessions.deviceBlocker(device, engine: $0) == nil } }
     private var blocker: String? { CliSessions.deviceBlocker(device, engine: engine) }
     private var missingPickable: Bool { device?.online == true && device?.cliAgents?.features.contains("probe") == true }
@@ -442,11 +461,11 @@ struct AgentNewSessionPage: View {
     private var resolvedEffort: String? {
         CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: selectedEffort)
     }
-    private var ready: Bool { blocker == nil && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: fullMessage, engine: engine) == nil }
+    private var ready: Bool { blocker == nil && !accountUnauth && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: fullMessage, engine: engine) == nil }
     private var status: String? {
         if deviceId.isEmpty { return "等待电脑连接" }
         if CliCompact.instructions(in: fullMessage, engine: engine) != nil { return "仅可在已有会话中压缩上下文" }
-        return blocker ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
+        return blocker ?? accountError ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
     }
 
     var body: some View {
@@ -642,11 +661,28 @@ struct AgentNewSessionPage: View {
                     if reprobable {
                         Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
                             .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
+                    } else if accountUnauth, let acc = activeAccount, supportsAccounts {
+                        Button("前往登录") {
+                            managingAuthAccountId = acc.id
+                            managingAccounts = true
+                        }
+                        .font(.caption).buttonStyle(.bordered).controlSize(.small)
                     }
                 }
                 .padding(.horizontal, 4)
             }
             box
+        }
+        .sheet(isPresented: $managingAccounts) {
+            if let dev = device {
+                CliAccountManagerSheet(
+                    client: client ?? model.currentClient(),
+                    deviceId: dev.id,
+                    deviceName: dev.name,
+                    model: model,
+                    initialAuthAccountId: managingAuthAccountId
+                )
+            }
         }
         .frame(maxWidth: 780)
         #if os(iOS)
@@ -661,6 +697,7 @@ struct AgentNewSessionPage: View {
             presentingSkills: presenting(.skills),
             deviceId: deviceId,
             engine: engine,
+            accountId: activeAccount?.id ?? "",
             dir: dir,
             launchCwd: launchCwd,
             canPickBranch: canPickBranch,
@@ -696,17 +733,18 @@ struct AgentNewSessionPage: View {
         guard !deviceId.isEmpty else { return }
         let targetDevice = deviceId
         let targetEngine = engine
+        let targetAccount = activeAccount?.id
         loadingModels = true
         modelError = ""
-        defer { if deviceId == targetDevice && engine == targetEngine { loadingModels = false } }
+        defer { if deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount { loadingModels = false } }
         do {
-            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine)
-            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine else { return }
+            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
+            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
             catalog = options
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine else { return }
+            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
             catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
         }
@@ -834,16 +872,52 @@ struct AgentNewSessionPage: View {
             Menu {
                 ForEach(startable, id: \.self) { e in
                     let installed = engines.contains(e)
-                    Button { engine = e; pickedEngine = true } label: {
-                        if e == engine && installed { Label(agentName(e), systemImage: "checkmark") }
-                        else { Text(installed ? agentName(e) : agentName(e) + (e == .agy && device?.cliAgents?.agyNeedsUpdate == true ? " · 需更新" : missingPickable ? " · 未安装" : " · 不可用")) }
+                    let accList = model.accounts(for: deviceId, engine: e)
+                    if installed && accList.count > 1 {
+                        let resolved = resolveCliAccount(accList, engine: e, preferredId: e == engine ? activeAccount?.id : accountByKey["\(deviceId)\n\(e.rawValue)"])
+                        Menu {
+                            ForEach(accList) { acc in
+                                let selected = e == engine && resolved?.id == acc.id
+                                let quotaSuffix = cliAccountQuotaSummary(acc.weekly)
+                                let stSuffix = cliAccountStatusLabel(acc.status).map { " · \($0.text)" } ?? ""
+                                Button {
+                                    engine = e
+                                    pickedEngine = true
+                                    accountByKey["\(deviceId)\n\(e.rawValue)"] = acc.id
+                                } label: {
+                                    let text = acc.name + (acc.isDefault ? " (默认)" : "") + stSuffix + quotaSuffix
+                                    if selected { Label(text, systemImage: "checkmark") } else { Text(text) }
+                                }
+                            }
+                        } label: {
+                            Text(resolved.map { "\(agentName(e)) · \($0.name)" } ?? agentName(e))
+                        }
+                    } else {
+                        Button { engine = e; pickedEngine = true } label: {
+                            if e == engine && installed { Label(agentName(e), systemImage: "checkmark") }
+                            else { Text(installed ? agentName(e) : agentName(e) + (e == .agy && device?.cliAgents?.agyNeedsUpdate == true ? " · 需更新" : missingPickable ? " · 未安装" : " · 不可用")) }
+                        }
+                        .disabled(!installed && !missingPickable)
                     }
-                    .disabled(!installed && !missingPickable)
+                }
+                if supportsAccounts {
+                    Divider()
+                    Button {
+                        managingAuthAccountId = nil
+                        managingAccounts = true
+                    } label: { Label("管理账号…", systemImage: "key") }
                 }
             } label: {
                 AgentPickChip {
                     AgentEngineIcon(engine: engine, tone: .idle, size: 17)
                     Text(agentName(engine))
+                    if model.accounts(for: deviceId, engine: engine).count > 1, let acc = activeAccount {
+                        Text(acc.name)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentAccent)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                 }
             }
@@ -1522,7 +1596,7 @@ struct AgentNewSessionPage: View {
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
                                                 message: fullMessage, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
-                                                permissions: chosenPermissions, images: images,
+                                                permissions: chosenPermissions, accountId: activeAccount?.id, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
                                                 worktreeName: wtName,
                                                 switchBranch: targetSwitchBranch,
@@ -1540,6 +1614,7 @@ private struct NewSessionLifecycleModifier: ViewModifier {
     let presentingSkills: Binding<Bool>
     let deviceId: String
     let engine: CliEngine
+    let accountId: String
     let dir: AgentDirChoice?
     let launchCwd: String
     let canPickBranch: Bool
@@ -1567,8 +1642,8 @@ private struct NewSessionLifecycleModifier: ViewModifier {
             .onChange(of: model.devices.map(\.id)) { _, _ in onDevicesChange() }
             .onChange(of: deviceId) { previous, _ in onDeviceChange(previous) }
             .onChange(of: engines) { _, available in onEnginesChange(available) }
-            // a CLI found by 重新检测 gets its own model list
-            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(engines.contains(engine))") { await onLoadModels() }
+            // a CLI found by 重新检测 or a switched account gets its own model list
+            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(accountId)\n\(engines.contains(engine))") { await onLoadModels() }
             .task(id: "\(deviceId)\n\(dir?.path ?? "")\n\(dir?.create ?? false)\n\(canPickBranch)") { await onCheckGit() }
             .task(id: selectedWorktreeKey) { await onCheckWorktreeGit() }
     }

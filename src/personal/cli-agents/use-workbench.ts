@@ -179,6 +179,10 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
         const { runs, run } = message;
         if (runs) setRuns(runs);
         else if (run) setRuns((current) => mergeRun(current, run));
+      } else if (message.type === "cli.accounts") {
+        setDevices((current) => current.map((device) => (
+          device.id === message.deviceId ? { ...device, accounts: message.accounts } : device
+        )));
       } else if (message.type === "requests" || message.type === "request.resolved") {
         revision.requests++;
       }

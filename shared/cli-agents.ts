@@ -19,8 +19,24 @@ import {
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
 import { parseToolEdits, type CliToolEdit } from "./cli-tool-edits.ts";
+import {
+  CLI_ACCOUNT_LIMITS,
+  isCliAccountId,
+  parseCliAccountUpsertInput,
+  parseCliAccountView,
+  parseCliAccountViews,
+  parseCliAuthFlowView,
+  parseCliAuthStartInput,
+  parseCliAuthSubmitInput,
+  type CliAccountUpsertInput,
+  type CliAccountView,
+  type CliAuthFlowView,
+  type CliAuthStartInput,
+  type CliAuthSubmitInput,
+} from "./cli-accounts.ts";
 
 export type { CliTeamDeviceConfig, CliTeamRunView, CliTeamStartMeta, SecretCardView };
+export * from "./cli-accounts.ts";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -254,6 +270,8 @@ export interface CliSessionWire {
   archived?: boolean;
   /** The device could not verify who writes the native session. */
   writerUnknown?: boolean;
+  /** Resolved per-device account id on nodes with the `accounts` feature. */
+  accountId?: string;
 }
 
 /** What Core sends to browsers. */
@@ -803,10 +821,10 @@ export interface CliError {
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "forkAt";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "forkAt" | "accounts";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "forkAt"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "forkAt", "accounts"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1092,6 +1110,7 @@ export interface CliDeviceView {
   name: string;
   online: boolean;
   cliAgents: CliAgentsCapability | null;
+  accounts?: CliAccountView[];
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,6 +1139,14 @@ export const CLI_OPS = [
   "delete",
   "file",
   "probe",
+  "account_upsert",
+  "account_remove",
+  "account_set_default",
+  "account_probe",
+  "auth_start",
+  "auth_submit",
+  "auth_cancel",
+  "stop_session",
 ] as const;
 export type CliOp = (typeof CLI_OPS)[number];
 
@@ -1164,9 +1191,13 @@ export interface CliOpArgs {
     permissions?: CliPermissionMode;
     /** multi-agent collaboration metadata when Core starts a worker; only sent to executors that list `team` */
     team?: CliTeamStartMeta;
+    /** per-device account id to launch under; only sent to executors that list `accounts` */
+    accountId?: string;
+    /** compact prior conversation summary injected on account-switch handoff */
+    handoffContext?: string;
   };
   /** `permissions` absent: the CLI keeps its own settings */
-  continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode };
+  continue: { ref: CliSessionRef; cols?: number; rows?: number; model?: string; effort?: string; permissions?: CliPermissionMode; accountId?: string };
   send: { ref: CliSessionRef; text: string; regenerateFrom?: string };
   compact: { ref: CliSessionRef; instructions?: string; requestedAt: number };
   /** guidance into a turn that is already running; the device only accepts it
@@ -1184,7 +1215,7 @@ export interface CliOpArgs {
   history_image: { ref: CliSessionRef; itemId: string; locator: string };
   attach: { ref: CliSessionRef; name: string; data: string };
   /** the model picker rows of one CLI on the computer */
-  models: { engine: CliEngine };
+  models: { engine: CliEngine; accountId?: string };
   skills: { engine: CliEngine; cwd: string; ref?: CliSessionRef };
   /** the sub-folders of an absolute folder; "" lists the roots (drives and the home folder) */
   dirs: { path: string };
@@ -1199,6 +1230,14 @@ export interface CliOpArgs {
   file: { ref: CliSessionRef; path: string; root?: string; maxBytes: number };
   /** look for the CLIs again; only sent to executors that list `probe` */
   probe: Record<string, never>;
+  account_upsert: CliAccountUpsertInput;
+  account_remove: { id: string };
+  account_set_default: { id: string };
+  account_probe: { id?: string; includeQuota?: boolean };
+  auth_start: CliAuthStartInput;
+  auth_submit: CliAuthSubmitInput;
+  auth_cancel: { flowId: string };
+  stop_session: { ref: CliSessionRef; force?: boolean };
 }
 
 export interface CliSearchHit {
@@ -1349,6 +1388,14 @@ export interface CliOpResult {
   file: CliFileRead;
   /** what the computer found when it looked for its CLIs again */
   probe: { capability: CliAgentsCapability };
+  account_upsert: { account: CliAccountView };
+  account_remove: { ok: true };
+  account_set_default: { ok: true };
+  account_probe: { accounts: CliAccountView[] };
+  auth_start: { flow: CliAuthFlowView };
+  auth_submit: { flow: CliAuthFlowView };
+  auth_cancel: { ok: true };
+  stop_session: { stopped: boolean };
 }
 
 /** A file the device read for `file`: its resolved absolute path, its full size and
@@ -1387,6 +1434,14 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   file: 30_000,
   // each CLI answers `--version` within 3 s; Windows first reads the PATH from the registry
   probe: 20_000,
+  account_upsert: 20_000,
+  account_remove: 10_000,
+  account_set_default: 10_000,
+  account_probe: 30_000,
+  auth_start: 20_000,
+  auth_submit: 20_000,
+  auth_cancel: 10_000,
+  stop_session: 15_000,
 };
 
 /** Operations that change state: never re-sent after a timeout or a drop.
@@ -1403,6 +1458,13 @@ export const CLI_OP_MUTATING: ReadonlySet<CliOp> = new Set<CliOp>([
   "answer",
   "archive",
   "delete",
+  "account_upsert",
+  "account_remove",
+  "account_set_default",
+  "auth_start",
+  "auth_submit",
+  "auth_cancel",
+  "stop_session",
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1430,6 +1492,12 @@ export interface CliWorkbenchSessionView {
   version: number;
   createdAt: number;
   updatedAt: number;
+  /** Currently active account id on this logical session (may differ from current native segment while pending handoff). */
+  activeAccountId?: string;
+  /** Number of native session segments linked under this logical session. */
+  segmentCount?: number;
+  /** True when an account switch is queued to start a fresh native segment on the next user message. */
+  hasPendingHandoff?: boolean;
 }
 
 /** One outbox entry as the browsers see it. Text is included: the queue list
@@ -1487,7 +1555,9 @@ export type DeviceCliMessage =
   | { type: "cli.secret.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.todo.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
   | { type: "cli.memory.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
-  | { type: "cli.kb.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> };
+  | { type: "cli.kb.call"; callId: string; ref: CliSessionRef; command: string; args: Record<string, unknown> }
+  | { type: "cli.accounts"; accounts: CliAccountView[] }
+  | { type: "cli.auth"; flow: CliAuthFlowView };
 
 /** Core -> device. `deadlineMs` is how long the device has, counted from receipt. */
 export type CoreCliMessage =
@@ -1520,7 +1590,7 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: "list"; devices: CliDeviceView[]; sessions: CliSessionView[]; continues?: boolean }
   | { type: "list.delta"; summarySettingsChanged?: boolean; upserts: CliSessionView[]; removes: CliSessionKey[]; devices?: CliDeviceView[]; continues?: boolean }
-  | { type: "items"; key: CliSessionKey; items: CliItem[]; view?: "conversation"; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean; snapshot?: string[] }
+  | { type: "items"; key: CliSessionKey; items: CliItem[]; view?: "conversation"; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; nextBefore?: string; continues?: boolean; snapshot?: string[] }
   | { type: "term.opened"; req: string; sid: number; cols: number; rows: number; observe: boolean }
   | { type: "term.size"; sid: number; cols: number; rows: number }
   | { type: "term.closed"; sid: number; reason: string }
@@ -1538,6 +1608,8 @@ export type ServerMessage =
   /** session-scoped live throughput / TTFT update (sent only to subscribers of `key`) */
   | { type: "telemetry"; key: CliSessionKey; telemetry?: CliSessionTelemetry }
   | { type: "attention"; sessions: CliAttentionView[]; needsYou: number; unread: number }
+  | { type: "cli.accounts"; deviceId: string; accounts: CliAccountView[] }
+  | { type: "cli.auth"; flow: CliAuthFlowView }
   | { type: "pong" };
 
 // ---------------------------------------------------------------------------
@@ -1743,6 +1815,7 @@ function sessionWire(value: unknown): CliSessionWire {
     lastActivityAt,
     archived: optBool(o, "archived") === true ? true : undefined,
     writerUnknown: optBool(o, "writerUnknown"),
+    accountId: present(o, "accountId") && isCliAccountId(o.accountId) ? o.accountId : undefined,
   });
 }
 
@@ -1939,12 +2012,14 @@ function capability(value: unknown): CliAgentsCapability {
 
 function deviceView(value: unknown): CliDeviceView {
   const o = rec(value);
-  return {
+  const accounts = present(o, "accounts") ? (parseCliAccountViews(o.accounts) ?? undefined) : undefined;
+  return pick({
     id: deviceIdOf(o.id),
     name: str(o.name, CLI_LIMITS.deviceName),
     online: bool(o.online),
     cliAgents: o.cliAgents === null ? null : capability(o.cliAgents),
-  };
+    accounts,
+  });
 }
 
 function cliError(value: unknown): CliError {
@@ -1996,6 +2071,9 @@ function workbenchSession(value: unknown): CliWorkbenchSessionView {
     version: int(o.version, 0, COUNTER_MAX),
     createdAt: int(o.createdAt, 0, COUNTER_MAX),
     updatedAt: int(o.updatedAt, 0, COUNTER_MAX),
+    activeAccountId: present(o, "activeAccountId") && isCliAccountId(o.activeAccountId) ? o.activeAccountId : undefined,
+    segmentCount: optInt(o, "segmentCount", 1, 10_000),
+    hasPendingHandoff: optBool(o, "hasPendingHandoff") === true ? true : undefined,
   });
 }
 
@@ -2245,6 +2323,8 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       forkAt,
       createDir,
       team,
+      accountId: present(o, "accountId") ? (isCliAccountId(o.accountId) ? o.accountId : fail()) : undefined,
+      handoffContext: optStr(o, "handoffContext", CLI_ACCOUNT_LIMITS.handoffContext, 1),
       ...launchOptions(o, engine),
     });
   },
@@ -2254,6 +2334,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       ref: target,
       cols: present(o, "cols") ? cols(o.cols) : undefined,
       rows: present(o, "rows") ? rows(o.rows) : undefined,
+      accountId: present(o, "accountId") ? (isCliAccountId(o.accountId) ? o.accountId : fail()) : undefined,
       ...launchOptions(o, target.slice(0, target.indexOf(":")) as CliEngine),
     });
   },
@@ -2262,7 +2343,10 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (!query.trim()) fail();
     return pick({ query, limit: optInt(o, "limit", 1, CLI_SEARCH.maxLimit) });
   },
-  models: (o) => ({ engine: oneOf(o.engine, CLI_ENGINES) }),
+  models: (o) => pick({
+    engine: oneOf(o.engine, CLI_ENGINES),
+    accountId: present(o, "accountId") ? (isCliAccountId(o.accountId) ? o.accountId : fail()) : undefined,
+  }),
   skills: (o) => {
     const engine = oneOf(o.engine, CLI_ENGINES);
     const cwd = str(o.cwd, CLI_LIMITS.cwd);
@@ -2289,6 +2373,17 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     return pick({ ref: ref(o.ref), path, root, maxBytes: int(o.maxBytes, 1, CLI_FILE_MAX_BYTES) });
   },
   probe: () => ({}),
+  account_upsert: (o) => parseCliAccountUpsertInput(o) ?? fail(),
+  account_remove: (o) => ({ id: isCliAccountId(o.id) ? o.id : fail() }),
+  account_set_default: (o) => ({ id: isCliAccountId(o.id) ? o.id : fail() }),
+  account_probe: (o) => pick({
+    id: present(o, "id") ? (isCliAccountId(o.id) ? o.id : fail()) : undefined,
+    includeQuota: optBool(o, "includeQuota"),
+  }),
+  auth_start: (o) => parseCliAuthStartInput(o) ?? fail(),
+  auth_submit: (o) => parseCliAuthSubmitInput(o) ?? fail(),
+  auth_cancel: (o) => ({ flowId: str(o.flowId, CLI_ACCOUNT_LIMITS.flowId, 1) }),
+  stop_session: (o) => pick({ ref: ref(o.ref), force: optBool(o, "force") }),
   history_image: (o) => {
     const locator = str(o.locator, 90);
     if (!HISTORY_IMAGE_LOCATOR.test(locator)) fail();
@@ -2420,6 +2515,14 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
     return { path, size: int(o.size, 0, Number.MAX_SAFE_INTEGER), mtime: int(o.mtime, 0, Number.MAX_SAFE_INTEGER), data, truncated: bool(o.truncated) };
   },
   probe: (o) => ({ capability: capability(o.capability) }),
+  account_upsert: (o) => ({ account: parseCliAccountView(o.account) ?? fail() }),
+  account_remove: () => ({ ok: true as const }),
+  account_set_default: () => ({ ok: true as const }),
+  account_probe: (o) => ({ accounts: parseCliAccountViews(o.accounts) ?? fail() }),
+  auth_start: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
+  auth_submit: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
+  auth_cancel: () => ({ ok: true as const }),
+  stop_session: (o) => ({ stopped: bool(o.stopped) }),
 };
 
 export interface SkillOption { name: string; description: string }
@@ -2755,6 +2858,10 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           command: str(o.command, 64, 1),
           args: plainJson(rec(o.args), 0) as Record<string, unknown>,
         };
+      case "cli.accounts":
+        return { type: "cli.accounts", accounts: parseCliAccountViews(o.accounts) ?? fail() };
+      case "cli.auth":
+        return { type: "cli.auth", flow: parseCliAuthFlowView(o.flow) ?? fail() };
       default:
         return fail();
     }
@@ -2954,6 +3061,7 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           removeIds: present(o, "removeIds") ? arr(o.removeIds, MAX_ITEMS_PER_MESSAGE).map((entry) => str(entry, CLI_LIMITS.itemId, 1)) : undefined,
           reset: optBool(o, "reset"),
           more: optBool(o, "more"),
+          nextBefore: optStr(o, "nextBefore", CLI_LIMITS.itemId + 32, 1),
           continues: optBool(o, "continues"),
           snapshot: present(o, "snapshot") ? arr(o.snapshot, 200).map(v => str(v, 512, 66)) : undefined,
         });
@@ -3021,6 +3129,10 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           needsYou: int(o.needsYou, 0, 1_000_000),
           unread: int(o.unread, 0, 1_000_000),
         };
+      case "cli.accounts":
+        return { type: "cli.accounts", deviceId: deviceIdOf(o.deviceId), accounts: parseCliAccountViews(o.accounts) ?? fail() };
+      case "cli.auth":
+        return { type: "cli.auth", flow: parseCliAuthFlowView(o.flow) ?? fail() };
       case "pong":
         return { type: "pong" };
       default:

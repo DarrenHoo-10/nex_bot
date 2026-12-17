@@ -298,6 +298,7 @@ struct AgentSessionDetail: View {
     @State private var revision: AgentRevision?
     @State private var branchingSession = false
     @State private var branchError: String?
+    @State private var terminalError: String?
     @State private var executionTarget: CliAgentsModel.ExecutionTarget?
 
     // Right side pane & Team panel state
@@ -386,6 +387,7 @@ struct AgentSessionDetail: View {
         }
         .onAppear {
             model.openSession(key)
+            consumePendingTerminal()
         }
         .onDisappear {
             model.closeSession(key)
@@ -437,6 +439,13 @@ struct AgentSessionDetail: View {
             teamPanelOpen = false
             confirmingCancelDispatch = nil
             actionError = ""
+            consumePendingTerminal()
+        }
+        .onChange(of: session?.terminal) { _, _ in
+            consumePendingTerminal()
+        }
+        .onChange(of: model.pendingTerminalKey) { _, _ in
+            consumePendingTerminal()
         }
         .alert(
             "取消派活",
@@ -473,6 +482,11 @@ struct AgentSessionDetail: View {
         } message: {
             Text(branchError ?? "")
         }
+        .alert("无法打开终端", isPresented: Binding(get: { terminalError != nil }, set: { if !$0 { terminalError = nil } })) {
+            Button("知道了", role: .cancel) { terminalError = nil }
+        } message: {
+            Text(terminalError ?? "")
+        }
         .sheet(isPresented: $forking, onDismiss: {
             forkItemId = nil
             branchedChat = nil
@@ -492,6 +506,46 @@ struct AgentSessionDetail: View {
                         openAssistant(result.botId)
                     }
                 }
+            }
+        }
+    }
+
+    private func canMaterializeTerminal(_ session: CliSession) -> Bool {
+        model.workbenchMeta[session.key]?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
+    }
+
+    private func consumePendingTerminal() {
+        guard model.pendingTerminalKey == key else { return }
+        if let session, CliSessions.canAttach(session) {
+            model.pendingTerminalKey = nil
+            openTerminalPane()
+        }
+    }
+
+    private func openTerminalOrMaterialize(_ session: CliSession, attach: Bool) {
+        if attach || !canMaterializeTerminal(session) {
+            openTerminalPane()
+            return
+        }
+        let pendingPerm = AgentDrafts.permissions[session.key]?.pending == true ? AgentDrafts.permissions[session.key]?.mode : nil
+        let pendingModel = AgentDrafts.models[session.key]
+        let pendingEffort = AgentDrafts.efforts[session.key]
+        Task {
+            do {
+                let res = try await model.materializeHandoff(session.key, effort: pendingEffort, model: pendingModel, permissions: pendingPerm)
+                AgentDrafts.adopt(from: session.key, to: res.key)
+                if let pendingPerm, res.permissions == pendingPerm {
+                    AgentDrafts.permissions[res.key] = (pendingPerm, false)
+                }
+                if res.key != key {
+                    model.pendingTerminalKey = res.key
+                    onKeyChange(res.key)
+                } else {
+                    model.pendingTerminalKey = res.key
+                    consumePendingTerminal()
+                }
+            } catch {
+                terminalError = CliErrorText.text(for: error, fallback: "无法启动待交接终端")
             }
         }
     }
@@ -899,7 +953,7 @@ struct AgentSessionDetail: View {
                 session: session,
                 tab: $inspectorTab,
                 sideChatPrefill: $sideChatPrefill,
-                onOpenTerminal: attach ? { openTerminalPane() } : nil,
+                onOpenTerminal: (attach || canMaterializeTerminal(session)) ? { openTerminalOrMaterialize(session, attach: attach) } : nil,
                 onClose: { sidePaneOpen = false }
             )
         }
@@ -1133,7 +1187,7 @@ struct AgentSessionDetail: View {
                     tab: $inspectorTab,
                     sideChatPrefill: $sideChatPrefill,
                     executionTarget: executionTarget,
-                    onOpenTerminal: attach ? { openTerminalPane() } : nil,
+                    onOpenTerminal: (attach || canMaterializeTerminal(session)) ? { openTerminalOrMaterialize(session, attach: attach) } : nil,
                     onClose: { sidePaneOpen = false }
                 )
             }
@@ -5422,7 +5476,7 @@ private struct AgentComposer: View {
                 composerFocused = true
             }
         }
-        .task(id: canSetOnResume || canSetOnSend) {
+        .task(id: "\(canSetOnResume || canSetOnSend)\n\(model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId ?? "")") {
             await reloadModels()
         }
         .onChange(of: draftPresence, initial: true) { _, state in
@@ -5479,18 +5533,23 @@ private struct AgentComposer: View {
 
     /// Anchored to the model chip like Web's menu: a popover on iPad, a sheet on iPhone.
     private var modelOptions: some View {
-        AgentComposerModelOptions(
-            catalog: catalog,
-            model: $chosenModel,
-            levels: effortLevels,
-            selection: selectedEffort,
-            chooseEffort: setEffort,
-            loading: loadingModels,
-            error: modelError,
-            disabled: modelChipBlocked,
-            note: modelChipBlocked ? modelChipBlockedNote : "",
-            onRetry: { Task { await reloadModels() } }
-        )
+        VStack(spacing: 0) {
+            AgentInspectorAccountRow(model: model, session: session)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+            AgentComposerModelOptions(
+                catalog: catalog,
+                model: $chosenModel,
+                levels: effortLevels,
+                selection: selectedEffort,
+                chooseEffort: setEffort,
+                loading: loadingModels,
+                error: modelError,
+                disabled: modelChipBlocked,
+                note: modelChipBlocked ? modelChipBlockedNote : "",
+                onRetry: { Task { await reloadModels() } }
+            )
+        }
     }
     #endif
 
@@ -5935,17 +5994,25 @@ private struct AgentComposer: View {
         guard canSetOnResume || canSetOnSend else { return }
         let targetDevice = session.deviceId
         let targetEngine = session.engine
+        let targetAccount = model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId
         loadingModels = true
         modelError = ""
-        defer { if session.deviceId == targetDevice && session.engine == targetEngine { loadingModels = false } }
+        defer {
+            if session.deviceId == targetDevice && session.engine == targetEngine &&
+                (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount {
+                loadingModels = false
+            }
+        }
         do {
-            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine)
-            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine else { return }
+            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
+            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine,
+                  (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount else { return }
             catalog = options
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine else { return }
+            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine,
+                  (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount else { return }
             catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
         }
@@ -6233,12 +6300,15 @@ private struct AgentComposer: View {
                 let level = canSetOnResume ? resolvedEffort : nil
                 let requestedModel = canSetOnResume && !chosenModel.isEmpty ? chosenModel : nil
                 let mode = pendingPermission
-                targetKey = try await model.continueSession(session.key, effort: level, model: requestedModel, permissions: mode)
-                if let mode { tookPermission(targetKey, mode) }
-                AgentDrafts.efforts[targetKey] = effort
-                AgentDrafts.appliedEfforts[targetKey] = level
-                AgentDrafts.models[targetKey] = requestedModel
-                AgentDrafts.appliedModels[targetKey] = requestedModel
+                let continued = try await model.continueSessionDetailed(session.key, effort: level, model: requestedModel, permissions: mode)
+                targetKey = continued.key
+                if continued.pendingHandoff != true {
+                    if let mode { tookPermission(targetKey, mode) }
+                    AgentDrafts.efforts[targetKey] = effort
+                    AgentDrafts.appliedEfforts[targetKey] = level
+                    AgentDrafts.models[targetKey] = requestedModel
+                    AgentDrafts.appliedModels[targetKey] = requestedModel
+                }
                 if let g = goal { AgentDrafts.goals[targetKey] = g }
             }
 
@@ -6255,31 +6325,49 @@ private struct AgentComposer: View {
                 let level = effort == nil ? nil : resolvedEffort
                 let mode = pendingPermission
                 if (requestedModel != nil && requestedModel != previousModel) || (level != nil && level != AgentDrafts.appliedEfforts[targetKey]) || mode != nil {
-                    _ = try await model.continueSession(targetKey, effort: level, model: requestedModel, permissions: mode)
-                    AgentDrafts.appliedModels[targetKey] = requestedModel
-                    AgentDrafts.appliedEfforts[targetKey] = level
-                    if let mode { tookPermission(targetKey, mode) }
+                    let continued = try await model.continueSessionDetailed(targetKey, effort: level, model: requestedModel, permissions: mode)
+                    if continued.pendingHandoff != true {
+                        AgentDrafts.appliedModels[targetKey] = requestedModel
+                        AgentDrafts.appliedEfforts[targetKey] = level
+                        if let mode { tookPermission(targetKey, mode) }
+                    }
                 }
             }
             if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.hasCompact(targetKey) {
                 let applied = AgentDrafts.appliedModels[targetKey]
                 let wanted = chosenModel.isEmpty ? (applied == nil ? nil : catalog.current) : chosenModel
-                if let wanted, wanted != applied {
-                    if queued {
-                        _ = try await model.enqueue(targetKey, text: "/model " + wanted, clientMessageId: UUID(), requestId: UUID().uuidString)
-                    } else {
-                        try await model.send(targetKey, text: "/model " + wanted)
+                let needModel = wanted != nil && wanted != applied
+                let needEffort = effort != nil && resolvedEffort != nil && AgentDrafts.appliedEfforts[targetKey] != resolvedEffort
+                if model.workbenchMeta[targetKey]?.hasPendingHandoff == true && (needModel || needEffort || pendingPermission != nil) {
+                    let continued = try await model.continueSessionDetailed(
+                        targetKey,
+                        effort: needEffort ? resolvedEffort : nil,
+                        model: needModel ? wanted : nil,
+                        permissions: pendingPermission
+                    )
+                    if continued.pendingHandoff != true {
+                        if let wanted, needModel { AgentDrafts.appliedModels[targetKey] = wanted }
+                        if let level = resolvedEffort, needEffort { AgentDrafts.appliedEfforts[targetKey] = level }
+                        if let mode = pendingPermission { tookPermission(targetKey, mode) }
                     }
-                    AgentDrafts.appliedModels[targetKey] = wanted
-                    AgentDrafts.appliedEfforts[targetKey] = nil
-                }
-                if effort != nil, let level = resolvedEffort, AgentDrafts.appliedEfforts[targetKey] != level {
-                    if queued {
-                        _ = try await model.enqueue(targetKey, text: "/effort " + level, clientMessageId: UUID(), requestId: UUID().uuidString)
-                    } else {
-                        try await model.send(targetKey, text: "/effort " + level)
+                } else {
+                    if let wanted, needModel {
+                        if queued {
+                            _ = try await model.enqueue(targetKey, text: "/model " + wanted, clientMessageId: UUID(), requestId: UUID().uuidString)
+                        } else {
+                            try await model.send(targetKey, text: "/model " + wanted)
+                        }
+                        AgentDrafts.appliedModels[targetKey] = wanted
+                        AgentDrafts.appliedEfforts[targetKey] = nil
                     }
-                    AgentDrafts.appliedEfforts[targetKey] = level
+                    if let level = resolvedEffort, needEffort {
+                        if queued {
+                            _ = try await model.enqueue(targetKey, text: "/effort " + level, clientMessageId: UUID(), requestId: UUID().uuidString)
+                        } else {
+                            try await model.send(targetKey, text: "/effort " + level)
+                        }
+                        AgentDrafts.appliedEfforts[targetKey] = level
+                    }
                 }
             }
             // Another client may have requested compaction while these files were uploaded.

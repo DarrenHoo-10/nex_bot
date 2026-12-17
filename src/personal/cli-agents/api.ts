@@ -9,6 +9,9 @@ import {
   CLI_TRANSLATION_POLICY_VERSION,
   isCliEngine,
   isCliErrorCode,
+  parseCliAccountView,
+  parseCliAccountViews,
+  parseCliAuthFlowView,
   parseCliKey,
   parseCliModelCatalog,
   parseSkillCatalog,
@@ -25,8 +28,14 @@ import {
   type CliSessionSortUpdate,
   parseCliRequestView,
   parseCliSessionView,
+  type CliAccountUpsertInput,
+  type CliAccountView,
+  type CliAuthFlowView,
+  type CliAuthStartInput,
+  type CliAuthSubmitInput,
   type CliDelivery,
   type CliDeviceView,
+  type CliPermissionMode,
   type CliEngine,
   type CliErrorCode,
   type CliForkPoint,
@@ -127,6 +136,7 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
   const record = (data && typeof data === "object" ? data : {}) as { error?: unknown; code?: unknown };
   if (!response.ok) {
     if (response.status === 401) window.dispatchEvent(new Event("nex-session-expired"));
+    if (response.status === 402) window.dispatchEvent(new CustomEvent("nex-subscription-required", { detail: record }));
     const code = isCliErrorCode(record.code) ? record.code : undefined;
     const detail = typeof record.error === "string" && record.error && !isTechnicalMessage(record.error) ? record.error : undefined;
     throw new CliApiError(detail ?? httpErrorText(response.status), code, response.status, detail);
@@ -220,7 +230,9 @@ export async function fetchTurnDetails(key: CliSessionKey, turnId: string, epoch
   const params = new URLSearchParams({ key, view: "detail", turnId, epoch: String(epoch) });
   if (before) params.set("before", before);
   const data = await call<Record<string, unknown>>(`/items?${params}`, undefined, "GET", signal);
-  if (data.view !== "detail" || data.epoch !== epoch || (data.key !== undefined && data.key !== key) || (data.turnId !== undefined && data.turnId !== turnId)) {
+  const segMatch = /^s(\d+)(?:@(\d+))?:/.exec(turnId);
+  const expectedEpoch = segMatch ? (segMatch[2] !== undefined ? Number(segMatch[2]) : undefined) : epoch;
+  if (data.view !== "detail" || (expectedEpoch !== undefined && data.epoch !== expectedEpoch) || (data.key !== undefined && data.key !== key) || (data.turnId !== undefined && data.turnId !== turnId)) {
     throw new CliApiError("本轮记录已变化");
   }
   const items = parseCliItems(data.items);
@@ -232,6 +244,7 @@ export async function fetchItems(key: CliSessionKey, before?: string, signal?: A
   items: CliItem[];
   view?: "conversation";
   more: boolean;
+  nextBefore?: string;
   epoch?: number;
   translationEnabled?: boolean;
   translationVerdicts?: Record<string, CliTranslationVerdictRecord>;
@@ -245,6 +258,7 @@ export async function fetchItems(key: CliSessionKey, before?: string, signal?: A
   return {
     items,
     more: data.more === true,
+    ...(typeof data.nextBefore === "string" && data.nextBefore ? { nextBefore: data.nextBefore } : {}),
     ...(data.view === "conversation" ? { view: data.view } : {}),
     ...(epoch !== undefined ? { epoch } : {}),
     ...(typeof data.translationEnabled === "boolean" ? { translationEnabled: data.translationEnabled } : {}),
@@ -312,10 +326,11 @@ export const startSession = (
   deviceId: string,
   engine: CliEngine,
   cwd: string,
-  options: { branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; worktreeName?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; forkAt?: CliForkPoint; createDir?: boolean } & CliLaunchOptions = {},
+  options: { accountId?: string; branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; worktreeName?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; forkAt?: CliForkPoint; createDir?: boolean } & CliLaunchOptions = {},
 ) =>
   call<{ key: CliSessionKey; cwd?: string }>("/start", {
     deviceId, engine, cwd,
+    ...(options.accountId ? { accountId: options.accountId } : {}),
     ...(options.createDir ? { createDir: true } : {}),
     ...(options.branch ? { branch: options.branch } : {}),
     ...(options.branch && options.branchDirty ? { branchDirty: options.branchDirty } : {}),
@@ -329,7 +344,7 @@ export const startSession = (
     ...(options.forkFrom && options.forkAt ? { forkAt: options.forkAt } : {}),
     ...launchBody(options),
   });
-export const continueSession = (key: CliSessionKey, options: CliLaunchOptions = {}) => call<{ key: CliSessionKey }>("/continue", { key, ...launchBody(options) });
+export const continueSession = (key: CliSessionKey, options: CliLaunchOptions & { accountId?: string } = {}) => call<{ key: CliSessionKey; pendingHandoff?: boolean }>("/continue", { key, ...(options.accountId ? { accountId: options.accountId } : {}), ...launchBody(options) });
 
 function launchBody(options: CliLaunchOptions): CliLaunchOptions {
   return {
@@ -399,12 +414,13 @@ const MODELS_TTL_MS = 60_000;
 const modelLists = new Map<string, { at: number; value: Promise<CliModelCatalog> }>();
 
 /** The rows the CLI's own `/model` picker shows on that computer. One request per computer and CLI a minute; a failure is not kept. */
-export function fetchModels(deviceId: string, engine: CliEngine): Promise<CliModelCatalog> {
-  const id = `${deviceId}
-${engine}`;
+export function fetchModels(deviceId: string, engine: CliEngine, accountId?: string): Promise<CliModelCatalog> {
+  const id = `${deviceId}\n${engine}\n${accountId ?? ""}`;
   const cached = modelLists.get(id);
   if (cached && Date.now() - cached.at < MODELS_TTL_MS) return cached.value;
-  const value = call<unknown>(`/models?deviceId=${encodeURIComponent(deviceId)}&engine=${encodeURIComponent(engine)}`, undefined, "GET").then((data) => {
+  const qs = new URLSearchParams({ deviceId, engine });
+  if (accountId) qs.set("accountId", accountId);
+  const value = call<unknown>(`/models?${qs}`, undefined, "GET").then((data) => {
     const catalog = parseCliModelCatalog(data);
     if (!catalog) throw new CliApiError("模型列表格式不对");
     return catalog;
@@ -412,6 +428,81 @@ ${engine}`;
   modelLists.set(id, { at: Date.now(), value });
   value.catch(() => { if (modelLists.get(id)?.value === value) modelLists.delete(id); });
   return value;
+}
+
+export async function fetchAccounts(deviceId: string, signal?: AbortSignal): Promise<CliAccountView[]> {
+  const data = await call<{ accounts?: unknown }>(`/accounts?deviceId=${encodeURIComponent(deviceId)}`, undefined, "GET", signal);
+  return parseCliAccountViews(data.accounts) ?? [];
+}
+
+export async function upsertAccount(deviceId: string, input: CliAccountUpsertInput): Promise<CliAccountView> {
+  const data = await call<{ account?: unknown }>("/accounts/upsert", { deviceId, ...input });
+  const parsed = parseCliAccountView(data.account);
+  if (!parsed) throw new CliApiError("账号格式不对");
+  forgetModels(deviceId);
+  return parsed;
+}
+
+export async function removeAccount(deviceId: string, id: string): Promise<{ ok: true }> {
+  const res = await call<{ ok: true }>("/accounts/remove", { deviceId, id });
+  forgetModels(deviceId);
+  return res;
+}
+
+export async function setDefaultAccount(deviceId: string, id: string): Promise<{ ok: true }> {
+  const res = await call<{ ok: true }>("/accounts/default", { deviceId, id });
+  forgetModels(deviceId);
+  return res;
+}
+
+export async function probeAccounts(deviceId: string, id?: string, includeQuota = true): Promise<CliAccountView[]> {
+  const data = await call<{ accounts?: unknown }>("/accounts/probe", { deviceId, ...(id ? { id } : {}), includeQuota });
+  return parseCliAccountViews(data.accounts) ?? [];
+}
+
+export async function authStart(deviceId: string, input: CliAuthStartInput): Promise<CliAuthFlowView> {
+  const data = await call<{ flow?: unknown }>("/auth/start", { deviceId, ...input });
+  const parsed = parseCliAuthFlowView(data.flow);
+  if (!parsed) throw new CliApiError("登录状态格式不对");
+  return parsed;
+}
+
+export async function authSubmit(deviceId: string, input: CliAuthSubmitInput): Promise<CliAuthFlowView> {
+  const data = await call<{ flow?: unknown }>("/auth/submit", { deviceId, ...input });
+  const parsed = parseCliAuthFlowView(data.flow);
+  if (!parsed) throw new CliApiError("登录状态格式不对");
+  return parsed;
+}
+
+export async function fetchAuthFlow(deviceId: string, flowId: string): Promise<CliAuthFlowView | null> {
+  const qs = new URLSearchParams({ deviceId, flowId });
+  const data = await call<{ flow?: unknown }>(`/auth/flow?${qs}`, undefined, "GET");
+  return data.flow ? parseCliAuthFlowView(data.flow) : null;
+}
+
+export function materializeHandoff(key: CliSessionKey, options?: CliLaunchOptions): Promise<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean }> {
+  return call<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean }>("/sessions/materialize-handoff", { key, ...(options ? launchBody(options) : {}) });
+}
+
+export function authCancel(deviceId: string, flowId: string): Promise<{ ok: true }> {
+  return call<{ ok: true }>("/auth/cancel", { deviceId, flowId });
+}
+
+export async function switchSessionAccount(
+  key: CliSessionKey,
+  accountId: string,
+  forceStop = false,
+  expectedStartOpId?: string,
+): Promise<{ mode: "noop" | "native" | "handoff"; session: CliWorkbenchSession }> {
+  const data = await call<{ mode: "noop" | "native" | "handoff"; session: unknown }>("/sessions/switch-account", {
+    key,
+    accountId,
+    forceStop,
+    ...(expectedStartOpId ? { expectedStartOpId } : {}),
+  });
+  const parsed = parseWorkbench(data.session);
+  if (!parsed) throw new CliApiError("会话状态格式不对");
+  return { mode: data.mode, session: parsed };
 }
 
 /** Drops a computer's model lists, so a CLI found since they were read gets its own. */
@@ -556,6 +647,9 @@ export interface CliWorkbenchSession {
   title: string;
   archived: boolean;
   version: number;
+  activeAccountId?: string;
+  segmentCount?: number;
+  hasPendingHandoff?: boolean;
 }
 
 export interface CliQueueEntry {
@@ -609,6 +703,9 @@ function parseWorkbench(value: unknown): CliWorkbenchSession | null {
     title: typeof row.title === "string" ? row.title : "",
     archived: row.archived === true,
     version: typeof row.version === "number" ? row.version : 0,
+    ...(typeof row.activeAccountId === "string" && row.activeAccountId ? { activeAccountId: row.activeAccountId } : {}),
+    ...(typeof row.segmentCount === "number" && row.segmentCount > 1 ? { segmentCount: row.segmentCount } : {}),
+    ...(row.hasPendingHandoff === true ? { hasPendingHandoff: true } : {}),
   };
 }
 

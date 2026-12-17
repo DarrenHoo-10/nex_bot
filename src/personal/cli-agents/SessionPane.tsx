@@ -55,7 +55,7 @@ export interface SessionPaneProps extends DispatchActions {
   onForkTakeover?(launch?: CliLaunchOptions): Promise<CliSessionKey>;
   onBranchReply?(itemId: string, turnId?: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
-  onTerminalOpen?():void;
+  onTerminalOpen?(launch?: CliLaunchOptions): void | Promise<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean } | void>;
   onSideRestore?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
   sideCount?:number;
@@ -91,16 +91,21 @@ export interface SessionPaneProps extends DispatchActions {
   autoFocusComposer?: boolean;
   /** Opens a pasted long-text card in the right-side preview window. */
   onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
+  activeAccountId?: string;
+  hasPendingHandoff?: boolean;
+  onSwitchAccount?(accountId: string): void;
+  onManageAccounts?(): void;
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
+  const [modelMenuSignal,setModelMenuSignal]=useState(0);
   const [teamOpen,setTeamOpen]=useState(false);
   const workspaceId=useId();
   const teamPanelId=useId();
@@ -483,10 +488,13 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     if (session.state === "stopped" && !replacementKey.current) {
       // the chosen model, effort and permission mode start the CLI (an older executor only takes a plain continue)
       const launchOptions = { ...(!review && features?.includes("launchOptions") ? options : {}), ...(pendingMode ? { permissions: pendingMode } : {}) };
-      key = (await continueSession(session.key, Object.keys(launchOptions).length ? launchOptions : undefined)).key;
+      const continued = await continueSession(session.key, Object.keys(launchOptions).length ? launchOptions : undefined);
+      key = continued.key;
       if (key !== session.key) replacementKey.current = key;
-      markApplied(key, launch);
-      if (pendingMode) tookPermission(key, pendingMode);
+      if (!continued.pendingHandoff) {
+        markApplied(key, launch);
+        if (pendingMode) tookPermission(key, pendingMode);
+      }
     }
     if (((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
@@ -494,13 +502,25 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       applied.current = JSON.stringify(launch);
       if (pendingMode) tookPermission(key, pendingMode);
     }
-    // a Claude in a NexBot terminal takes the change at once, typed as its own commands
+    // a Claude in a NexBot terminal takes the change at once, typed as its own commands.
+    // When a handoff is still pending, update via /continue instead so config commands never consume the first handoff message.
     if(!direct && delivery!=="steer" && !review && session.engine==="claude" && session.liveIn==="nexbot" && !!session.terminal && session.state!=="stopped" && applied.current!==JSON.stringify(launch)){
-      const before = JSON.parse(applied.current) as LaunchChoice;
-      for (const command of [launch.model && launch.model!==before.model ? "/model "+launch.model : "", launch.effort && launch.effort!==before.effort ? "/effort "+launch.effort : ""].filter(Boolean)) {
-        await sendMessage(key, command, { delivery: delivery ?? "send", clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+      if (hasPendingHandoff) {
+        const next: CliLaunchOptions = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
+        if (Object.keys(next).length) {
+          const updated = await continueSession(key, next);
+          if (!updated.pendingHandoff) {
+            markApplied(key, launch);
+            if (pendingMode) tookPermission(key, pendingMode);
+          }
+        }
+      } else {
+        const before = JSON.parse(applied.current) as LaunchChoice;
+        for (const command of [launch.model && launch.model!==before.model ? "/model "+launch.model : "", launch.effort && launch.effort!==before.effort ? "/effort "+launch.effort : ""].filter(Boolean)) {
+          await sendMessage(key, command, { delivery: delivery ?? "send", clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+        }
+        markApplied(key, launch);
       }
-      markApplied(key, launch);
     }
     let result: unknown;
     if(review&&details?.quote&&!details.quoteSent){
@@ -771,7 +791,25 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       {/* measured against the conversation and the request cards together, so a request does not squeeze it */}
       {!compact && <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
         onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
-        <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (()=>{setWorkspaceOpen(false);onTerminalOpen()})}/>
+        <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={onTerminalOpen && (() => {
+          setWorkspaceOpen(false);
+          const pendingMode = !review && permission?.pending ? permission.mode : undefined;
+          const options = !review && features?.includes("launchOptions")
+            ? { ...(launch.model ? { model: launch.model } : {}), ...(launch.effort ? { effort: launch.effort } : {}) }
+            : {};
+          const launchOptions: CliLaunchOptions | undefined = (pendingMode || Object.keys(options).length)
+            ? { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) }
+            : undefined;
+          void Promise.resolve(onTerminalOpen(launchOptions)).then((res) => {
+            if (!res) return;
+            if (pendingMode && res.permissions === pendingMode) tookPermission(res.key, pendingMode);
+            else if (pendingMode && res.key !== session.key) savePermission(res.key, { mode: pendingMode, pending: true });
+            if (Object.keys(options).length && res.key !== session.key) saveLaunch(res.key, launch);
+            if (Object.keys(options).length && res.applied === true) markApplied(res.key, launch);
+          });
+        })}
+          accounts={device?.accounts} activeAccountId={activeAccountId} hasPendingHandoff={hasPendingHandoff}
+          onOpenAccountSwitch={onSwitchAccount ? () => { setWorkspaceOpen(false); setModelMenuSignal((n) => n + 1); } : undefined}/>
       </div>}
       </div>
       {compactEntry && <div className="na-compact-status" role="status" aria-busy={compactBusy}>
@@ -815,6 +853,11 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           autoFocus={autoFocusComposer}
           celebrateNonce={celebrateNonce}
           onInspectPaste={onInspectPaste}
+          accounts={device?.accounts}
+          activeAccountId={activeAccountId}
+          onSwitchAccount={onSwitchAccount}
+          onManageAccounts={onManageAccounts}
+          modelMenuSignal={modelMenuSignal}
         />
       </div>
     </section>

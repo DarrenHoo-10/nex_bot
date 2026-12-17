@@ -537,6 +537,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     try {
       const page = await fetchItems(sessionKey);
       if (generation.current !== mine) return;
+      nextBeforeRef.current = page.nextBefore;
       // Pushes that arrived while the page was loading stay.
       if (streamResets.current === resetAtStart) {
         setPreview(null);
@@ -608,15 +609,26 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     };
     if (memory || !scope) open(memory);
     else void readTail(scope, sessionKey).then(open);
-    let batch: { items: CliItem[]; more?: boolean; epoch?: number; view?: "conversation" } | undefined;
-    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation") => {
+    let batch: { items: CliItem[]; more?: boolean; nextBefore?: string; epoch?: number; view?: "conversation" } | undefined;
+    const acceptPage = (items: CliItem[], more: boolean, epoch?: number, view?: "conversation", nextBefore?: string) => {
       clearTimeout(fallback);
       streamResets.current++;
       fetchedAt.current = Date.now();
       setPreview(null);
       setError("");
       setLoading(false);
-      setTranscript(current => applyTranscriptSnapshot(current, { items, more, epoch, view }));
+      setTranscript(current => {
+        const next = applyTranscriptSnapshot(current, { items, more, epoch, view });
+        const keptOldest = next.epoch === current.epoch
+          && next.view === current.view
+          && current.items.length > 0
+          && next.items.length > 0
+          && next.items[0].id === current.items[0].id;
+        if (!keptOldest || !nextBeforeRef.current) {
+          nextBeforeRef.current = nextBefore;
+        }
+        return next.more || !nextBeforeRef.current ? next : { ...next, more: true };
+      });
     };
     const off = stream.on((event) => {
       if (event.type === "status") batch = undefined;
@@ -652,11 +664,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         };
         localTail.current = tail;
         stream.updateSessionKnown(sessionKey, tail.marks);
-        acceptPage(rebuilt, message.more === true, message.epoch, message.view);
+        acceptPage(rebuilt, message.more === true, message.epoch, message.view, message.nextBefore);
         return;
       }
       if (message.reset) {
-        batch = { items: [], more: message.more, epoch: message.epoch, view: message.view };
+        batch = { items: [], more: message.more, nextBefore: message.nextBefore, epoch: message.epoch, view: message.view };
       }
       if (!batch) {
         const delta: TranscriptDelta = {
@@ -674,7 +686,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       if (message.continues) return;
       const page = batch;
       batch = undefined;
-      acceptPage(page.items, page.more === true, page.epoch ?? message.epoch, page.view ?? message.view);
+      acceptPage(page.items, page.more === true, page.epoch ?? message.epoch, page.view ?? message.view, page.nextBefore ?? message.nextBefore);
     });
     return () => {
       const last = latestTranscript.current;
@@ -736,13 +748,19 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [scrollPinNonce, scroll.pinToBottom]);
 
   const olderBusy = useRef(false);
+  const nextBeforeRef = useRef<string | undefined>(undefined);
+  useEffect(() => { nextBeforeRef.current = undefined; }, [sessionKey]);
   const loadOlder = useCallback(async () => {
     const { items, epoch, view } = latestTranscript.current;
-    const before = oldestId(items);
+    const fallbackOldest = oldestId(items.filter((item) => !item.id.startsWith("evt:")));
+    const before = nextBeforeRef.current ?? fallbackOldest;
     if (!before || !scrollRef.current || olderBusy.current) return;
+    const crossSegment = before.startsWith("seg:");
+    const isSegmentBoundary = crossSegment && before.endsWith(":");
+    const anchorOldest = oldestId(items);
     const mine = generation.current;
     const stillCurrent = () => generation.current === mine && latestTranscript.current.sessionKey === sessionKey
-      && latestTranscript.current.epoch === epoch && oldestId(latestTranscript.current.items) === before;
+      && latestTranscript.current.epoch === epoch && oldestId(latestTranscript.current.items) === anchorOldest;
     olderBusy.current = true;
     setLoadingOlder(true);
     setOlderError("");
@@ -753,7 +771,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       const cacheValid = cached && cached.view === view && (cached.epoch === undefined || epoch === 0 || cached.epoch === epoch);
       const page = cacheValid ? cached : await fetchItems(sessionKey, before);
       if (!stillCurrent()) return;
-      if (page.view !== view || (page.epoch !== undefined && epoch > 0 && page.epoch !== epoch)) {
+      if (page.view !== view || (!crossSegment && page.epoch !== undefined && epoch > 0 && page.epoch !== epoch)) {
         setOlderError("会话记录已变化，请重试");
         return;
       }
@@ -764,16 +782,18 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           ...(page.epoch !== undefined ? { epoch: page.epoch } : {}),
           ...(page.view ? { view: page.view } : {}),
           ...(page.translationVerdicts ? { translationVerdicts: page.translationVerdicts } : {}),
+          ...(page.nextBefore ? { nextBefore: page.nextBefore } : {}),
         });
       }
       const shownIds = new Set(latestTranscript.current.items.map(item => item.turnId ?? item.id));
-      if (page.more && page.items.every(item => shownIds.has(item.turnId ?? item.id))) {
+      if (!isSegmentBoundary && page.more && page.items.every(item => shownIds.has(item.turnId ?? item.id))) {
         setOlderError("历史游标未前进，请重试");
         return;
       }
+      nextBeforeRef.current = page.nextBefore;
       const older = view === "conversation" ? page.items.filter(item => !shownIds.has(item.turnId ?? item.id)) : page.items;
       scroll.capturePrependAnchor();
-      setTranscript(current => current.view === view && current.epoch === epoch && oldestId(current.items) === before
+      setTranscript(current => current.view === view && current.epoch === epoch && oldestId(current.items) === anchorOldest
         ? { ...current, items: prependItems(current.items, older), more: page.more }
         : current);
       if (page.translationVerdicts) {

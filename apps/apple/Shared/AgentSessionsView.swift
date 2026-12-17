@@ -1689,6 +1689,17 @@ struct AgentSessionList: View {
                                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                                 .lineLimit(1)
                         }
+                        if let devAccs = model.device(session.deviceId)?.accounts,
+                           devAccs.filter({ $0.engine == session.engine }).count > 1,
+                           let acc = resolveCliAccount(devAccs, engine: session.engine, preferredId: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId),
+                           !acc.isDefault {
+                            Text(acc.name)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .lineLimit(1)
+                        }
                         Spacer(minLength: 4)
                         if let context { Text(context).font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1) }
                         if let ts = teamSummary, ts.working > 0 {

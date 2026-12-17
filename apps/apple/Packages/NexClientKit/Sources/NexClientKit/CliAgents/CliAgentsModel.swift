@@ -18,7 +18,12 @@ public final class CliAgentsModel {
         }
         fileprivate var automaticPages = 0
         public fileprivate(set) var view: String?
-        fileprivate var oldestCursor: String? { view == "conversation" ? items.first?.turnId : items.first?.id }
+        fileprivate var nextBefore: String?
+        fileprivate var oldestCursor: String? {
+            if let nextBefore, !nextBefore.isEmpty { return nextBefore }
+            let real = items.first { !$0.id.hasPrefix("evt:") }
+            return view == "conversation" ? real?.turnId : real?.id
+        }
         public var items: [CliItem] = []
         public var more = false
         public var loaded = false
@@ -34,17 +39,21 @@ public final class CliAgentsModel {
             loaded ? .init(epoch: epoch, items: items, more: more) : .init()
         }
 
-        fileprivate mutating func reset(items: [CliItem], more: Bool, epoch: Int?, view: String?) {
+        fileprivate mutating func reset(items: [CliItem], more: Bool, epoch: Int?, view: String?, nextBefore: String? = nil) {
             // A server upgrade (or rollback) can change the cursor and projection without changing epoch.
             let base = self.view == view ? snapshotBase : CliTranscript.SyncState()
             if self.view != view || (epoch != nil && self.epoch != epoch) {
                 automaticPages = 0; olderError = nil; translationVerdicts = [:]
             }
             let next = CliTranscript.applySnapshot(base, items: items, more: more, epoch: epoch)
+            let keptOlder = !next.items.isEmpty && next.items.first?.id != items.first?.id
             self.view = view
             self.epoch = next.epoch
             self.items = next.items
-            self.more = next.more
+            self.more = next.more || (keptOlder && self.nextBefore != nil)
+            if !keptOlder || self.nextBefore == nil {
+                self.nextBefore = nextBefore
+            }
             loaded = true; error = nil
         }
     }
@@ -53,6 +62,8 @@ public final class CliAgentsModel {
     public static let notifyDefault = "nexbot.cliNotify"
 
     public private(set) var devices: [CliDevice] = []
+    public var pendingTerminalKey: CliSessionKey?
+    public private(set) var activeAuthFlows: [String: CliAuthFlowView] = [:]
     public private(set) var summarySettingsRevision = 0
     public private(set) var translationVersion = 0
     public private(set) var timelineRevision = 0
@@ -81,7 +92,7 @@ public final class CliAgentsModel {
     public var removalError: String?
     public private(set) var requests = CliRequestStore()
     @ObservationIgnored private var listBatch: (devices: [CliDevice], sessions: [CliSession])?
-    @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)] = [:]
+    @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?, nextBefore: String?)] = [:]
     public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:]
     private var compactRequests: [CliSessionKey: UUID] = [:]
     /// A claim can complete between two SwiftUI renders. Keep its original position and the native
@@ -263,6 +274,7 @@ public final class CliAgentsModel {
 
     private func setWorkbench(_ rows: [CliWorkbenchSession]) {
         guard workbench != rows else { return }
+        let prevMeta = workbenchMeta
         workbench = rows
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         var map: [CliSessionKey: CliWorkbenchMeta] = [:]
@@ -270,9 +282,12 @@ public final class CliAgentsModel {
             guard let key = row.sessionKey, !key.isEmpty else { continue }
             if row.deleted, workbenchMeta[key]?.deleted != true, !deletedKeys.contains(key) { discardTranscript(key) }
             let parentKey = row.parentId.flatMap { byId[$0]?.sessionKey }
-            map[key] = CliWorkbenchMeta(id: row.id, version: row.version, title: row.title, parent: parentKey, kind: row.kind, archived: row.archived, deleted: row.deleted)
+            map[key] = CliWorkbenchMeta(id: row.id, version: row.version, title: row.title, parent: parentKey, kind: row.kind, archived: row.archived, deleted: row.deleted, activeAccountId: row.activeAccountId, hasPendingHandoff: row.hasPendingHandoff == true)
         }
         workbenchMeta = map
+        if let current = selectedKey, map[current] == nil, let prevId = prevMeta[current]?.id, let movedKey = byId[prevId]?.sessionKey, !movedKey.isEmpty, movedKey != current {
+            select(movedKey)
+        }
     }
 
     public func displayTitle(for session: CliSession) -> String {
@@ -792,7 +807,10 @@ public final class CliAgentsModel {
             guard page.view == nil || page.view == "conversation", (page.epoch ?? t.epoch) >= t.epoch else { return }
             // A reset that arrived while the HTTP read was in flight is newer, even at the same epoch.
             let first = pendingSnapshots.remove(key) != nil
-            if first { t.reset(items: page.items, more: page.more, epoch: page.epoch, view: page.view) }
+            if first {
+                t.reset(items: page.items, more: page.more, epoch: page.epoch, view: page.view)
+                t.nextBefore = page.nextBefore
+            }
             if settingsVersion == translationVersion { t.translationEnabled = page.translationEnabled }
             if !page.translationVerdicts.isEmpty {
                 t.translationVerdicts.merge(page.translationVerdicts) { _, newest in newest }
@@ -879,7 +897,9 @@ public final class CliAgentsModel {
             guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
             var next = transcript(key)
             guard next.epoch == t.epoch, next.view == t.view, next.oldestCursor == before else { return }
-            let sameEpoch = next.view == nil ? (page.epoch == nil || next.epoch == 0 || page.epoch == next.epoch) : page.epoch == next.epoch
+            let crossSegment = before.hasPrefix("seg:")
+            let isSegmentBoundary = crossSegment && before.hasSuffix(":")
+            let sameEpoch = crossSegment || (next.view == nil ? (page.epoch == nil || next.epoch == 0 || page.epoch == next.epoch) : page.epoch == next.epoch)
             guard page.view == next.view, sameEpoch else {
                 transcripts[key]?.olderError = "会话记录已变化，请重试"
                 return
@@ -898,12 +918,13 @@ public final class CliAgentsModel {
                 return !shown.contains(id)
             }
             let merged = CliTranscript.prepend(next.items, older)
-            if page.more && merged.count == next.items.count {
+            if !isSegmentBoundary && page.more && merged.count == next.items.count {
                 transcripts[key]?.olderError = "更早的记录读取失败，请重试"
                 return
             }
             next.items = merged
             next.more = page.more
+            next.nextBefore = page.nextBefore
             if !page.translationVerdicts.isEmpty {
                 next.translationVerdicts.merge(page.translationVerdicts) { _, newest in newest }
             }
@@ -1070,7 +1091,21 @@ public final class CliAgentsModel {
         // A new step in the same turn schedules a trailing read. Waiting until
         // the revision stops changing would starve an actively streaming log.
         guard !Task.isCancelled, executionDetail(target) != nil else { return }
-        guard page.view == "detail", page.epoch == target.epoch, !page.more || !page.items.isEmpty,
+        let expectedDetailEpoch: Int? = {
+            guard target.turnId.hasPrefix("s") else { return target.epoch }
+            let afterS = target.turnId.dropFirst()
+            let afterSeq = afterS.drop(while: \.isNumber)
+            guard afterSeq != afterS else { return target.epoch }
+            if afterSeq.hasPrefix(":") { return nil }
+            if afterSeq.hasPrefix("@") {
+                let afterAt = afterSeq.dropFirst()
+                let epochDigits = afterAt.prefix(while: \.isNumber)
+                let afterEpoch = afterAt.drop(while: \.isNumber)
+                if !epochDigits.isEmpty, afterEpoch.hasPrefix(":"), let parsed = Int(epochDigits) { return parsed }
+            }
+            return target.epoch
+        }()
+        guard page.view == "detail", (expectedDetailEpoch == nil || page.epoch == expectedDetailEpoch), !page.more || !page.items.isEmpty,
               page.items.allSatisfy({ $0.turnId == nil || $0.turnId == target.turnId }) else { throw DetailReadError.invalidPage }
         let incoming = CliTranscript.dedupe(page.items)
         if let before {
@@ -1335,11 +1370,22 @@ public final class CliAgentsModel {
     /// Resumes a stopped session. The new key is selected.
     @discardableResult
     public func continueSession(_ key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliSessionKey {
-        let next = try await clientProvider().cliContinue(key: key, effort: effort, model: model, permissions: permissions)
-        if next != key { onSessionRekey?(key, next) }
+        try await continueSessionDetailed(key, effort: effort, model: model, permissions: permissions).key
+    }
+
+    public func continueSessionDetailed(_ key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliContinueResult {
+        let res = try await clientProvider().cliContinueDetailed(key: key, effort: effort, model: model, permissions: permissions)
+        if res.key != key { onSessionRekey?(key, res.key) }
         await refresh()
-        if selectedKey == key { select(next) }
-        return next
+        if selectedKey == key { select(res.key) }
+        return res
+    }
+
+    public func materializeHandoff(_ key: CliSessionKey, effort: String? = nil, model: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliMaterializeResult {
+        let res = try await clientProvider().cliMaterializeHandoff(key: key, effort: effort, model: model, permissions: permissions)
+        await refresh()
+        if selectedKey == key { select(res.key) }
+        return res
     }
 
     // MARK: New sessions
@@ -1408,7 +1454,8 @@ public final class CliAgentsModel {
                 let key = try await clientProvider().cliStart(deviceId: request.deviceId, engine: request.engine, cwd: request.cwd, worktreeBranch: request.branch,
                                                               requestId: entry.requestId, model: request.model, effort: request.effort, createDir: request.createDir,
                                                               permissions: request.permissions, branch: request.switchBranch, branchDirty: request.switchDirty,
-                                                              branchCreate: request.switchCreate ? true : nil, worktreeBaseBranch: request.baseBranch, worktreeName: request.worktreeName)
+                                                              branchCreate: request.switchCreate ? true : nil, worktreeBaseBranch: request.baseBranch, worktreeName: request.worktreeName,
+                                                              accountId: request.accountId)
                 try Task.checkCancellation()
                 target = key
                 updateLaunch(id) { $0.target = key }
@@ -1537,12 +1584,12 @@ public final class CliAgentsModel {
 
     /// The rows of the CLI's own `/model` picker on a computer: read from it when its executor can list them (once a minute),
     /// else the built-in suggestions. Empty catalogs are not cached so newly available or transiently empty CLIs retry on reopen.
-    public func loadModels(deviceId: String, engine: CliEngine) async throws -> CliModelCatalog {
+    public func loadModels(deviceId: String, engine: CliEngine, accountId: String? = nil) async throws -> CliModelCatalog {
         let fallback = CliModelCatalog(models: CliLaunches.fallbackModels[engine] ?? [])
         guard device(deviceId)?.cliAgents?.features.contains("models") == true else { return fallback }
-        let id = "\(deviceId)\n\(engine.rawValue)"
+        let id = "\(deviceId)\n\(engine.rawValue)\n\(accountId ?? "")"
         if let cached = catalogs[id], Self.currentMs() - cached.at < 60_000 { return cached.catalog }
-        let catalog = try await clientProvider().cliModels(deviceId: deviceId, engine: engine)
+        let catalog = try await clientProvider().cliModels(deviceId: deviceId, engine: engine, accountId: accountId)
         if !catalog.models.isEmpty {
             catalogs[id] = (Self.currentMs(), catalog)
         } else {
@@ -1551,9 +1598,23 @@ public final class CliAgentsModel {
         return catalog
     }
 
-    public func models(deviceId: String, engine: CliEngine) async -> CliModelCatalog {
+    public func models(deviceId: String, engine: CliEngine, accountId: String? = nil) async -> CliModelCatalog {
         let fallback = CliModelCatalog(models: CliLaunches.fallbackModels[engine] ?? [])
-        return (try? await loadModels(deviceId: deviceId, engine: engine)) ?? fallback
+        return (try? await loadModels(deviceId: deviceId, engine: engine, accountId: accountId)) ?? fallback
+    }
+
+    public func currentClient() -> CoreClient { clientProvider() }
+
+    public func accounts(for deviceId: String, engine: CliEngine? = nil) -> [CliAccountView] {
+        let all = device(deviceId)?.accounts ?? []
+        guard let engine else { return all }
+        return all.filter { $0.engine == engine }
+    }
+
+    public func switchAccount(key: CliSessionKey, accountId: String, forceStop: Bool = false, expectedStartOpId: String? = nil) async throws -> CliSwitchAccountResult {
+        let res = try await clientProvider().cliSwitchAccount(key: key, accountId: accountId, forceStop: forceStop, expectedStartOpId: expectedStartOpId)
+        await refresh()
+        return res
     }
 
     public func searchSessions(_ query: String) async throws -> [CliSearchHit] {
@@ -1980,6 +2041,15 @@ public final class CliAgentsModel {
             if let runs { setTeams(runs) }
             else if let run { mergeTeamRun(run) }
             scheduleBoardRefresh()
+        case .accounts(let deviceId, let accounts):
+            if let idx = devices.firstIndex(where: { $0.id == deviceId }) {
+                var copy = devices
+                copy[idx].accounts = accounts
+                devices = copy
+            }
+            for k in catalogs.keys where k.hasPrefix("\(deviceId)\n") { catalogs.removeValue(forKey: k) }
+        case .auth(let flow):
+            activeAuthFlows[flow.flowId] = flow
         case .listFragment(let devices, let sessions):
             // The selected session may be in a later frame; publishing the first chunk would unmount it.
             if let devices {
@@ -2021,7 +2091,7 @@ public final class CliAgentsModel {
             directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
-        case .cachedItems(let key, let items, let more, let snapshot, let epoch, let view):
+        case .cachedItems(let key, let items, let more, let snapshot, let epoch, let view, let nextBefore):
             fragments[key] = nil
             guard authorized, let scope = authorizedScope, view == nil || view == "conversation" else { return }
             if openGeneration[key] == nil, prefetchKey == key {
@@ -2052,7 +2122,7 @@ public final class CliAgentsModel {
             let combined = snapshot.compactMap { changed[String($0.dropFirst(65))] ?? cached[$0] }
             guard combined.count == snapshot.count else { reloadTranscript(key); return }
             pendingSnapshots.remove(key)
-            t.reset(items: combined, more: more, epoch: epoch, view: view)
+            t.reset(items: combined, more: more, epoch: epoch, view: view, nextBefore: nextBefore)
             t.translationEnabled = prior?.translationEnabled ?? t.translationEnabled
             publishTranscript(t, key: key)
             let tail = StoredTail(
@@ -2073,12 +2143,13 @@ public final class CliAgentsModel {
                 if view == nil, more, openGeneration[key] == generation { await fillEarlierTurns(key) }
                 if openGeneration[key] == generation { await refreshTranslationEnabled(key) }
             }
-        case .itemFragment(let key, let items, let reset, let more, let epoch, let removeIds, let view):
+        case .itemFragment(let key, let items, let reset, let more, let epoch, let removeIds, let view, let nextBefore):
             guard authorized, openGeneration[key] != nil || prefetchKey == key else { return }
-            if reset || fragments[key] == nil { fragments[key] = ([], reset, more, epoch, [], view) }
+            if reset || fragments[key] == nil { fragments[key] = ([], reset, more, epoch, [], view, nextBefore) }
+            else if let nextBefore { fragments[key]?.nextBefore = nextBefore }
             fragments[key]?.items.append(contentsOf: items)
             fragments[key]?.removeIds?.append(contentsOf: removeIds ?? [])
-        case .items(let key, let tail, let startsPage, let tailMore, let tailEpoch, let tailRemoveIds, let tailView):
+        case .items(let key, let tail, let startsPage, let tailMore, let tailEpoch, let tailRemoveIds, let tailView, let tailNextBefore):
             guard authorized else { return }
             if openGeneration[key] == nil, prefetchKey == key {
                 if startsPage { fragments[key] = nil }
@@ -2112,6 +2183,7 @@ public final class CliAgentsModel {
             let more = batch?.more ?? tailMore
             let epoch = batch?.epoch ?? tailEpoch
             let view = batch?.view ?? tailView
+            let nextBefore = batch?.nextBefore ?? tailNextBefore
             let removeIds = (batch?.removeIds ?? []) + (tailRemoveIds ?? [])
             var t = transcript(key)
             guard view == nil || view == "conversation", (epoch ?? t.epoch) >= t.epoch else { return }
@@ -2119,7 +2191,7 @@ public final class CliAgentsModel {
             if let tailView, tailView != view { reloadTranscript(key); return }
             let first = reset && pendingSnapshots.remove(key) != nil
             if reset {
-                t.reset(items: items, more: more ?? false, epoch: epoch, view: view)
+                t.reset(items: items, more: more ?? false, epoch: epoch, view: view, nextBefore: nextBefore)
             } else {
                 // Never apply a compact delta to a classic tail, a preview or a different incarnation.
                 if (t.loaded && t.view != view) || (view != nil && (!t.loaded || epoch != t.epoch)) {

@@ -192,7 +192,7 @@ private struct AgentGitInfoPane: View {
                     }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
                         .background(Theme.nexAgentSurface, in:RoundedRectangle(cornerRadius:10))
                 }
-                if CliSessions.canAttach(session), let onOpenTerminal {
+                if let onOpenTerminal, CliSessions.canAttach(session) || model.workbenchMeta[session.key]?.hasPendingHandoff == true {
                     Button(action: onOpenTerminal) {
                         HStack(spacing: 7) {
                             Image(systemName: "terminal").font(.system(size: 13, weight: .semibold))
@@ -244,6 +244,7 @@ private struct AgentGitInfoPane: View {
                         Spacer(minLength: 0)
                     }
                     infoRow(label: "运行工具", value: agentName(session.engine))
+                    AgentInspectorAccountRow(model: model, session: session)
                     infoRow(label: "目录", value: CliSessions.folderLabel(session.cwd), help: session.cwd)
                     HStack(spacing: 6) {
                         Text("分支").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)

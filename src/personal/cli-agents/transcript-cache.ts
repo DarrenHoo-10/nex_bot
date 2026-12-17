@@ -11,7 +11,7 @@ const PREFETCH_TIMEOUT_MS = 4000;
 type Settings = { translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
 export type StoredTail = Settings & { items: CliItem[]; marks: string[]; epoch?: number; view?: "conversation"; syncedActivityAt?: number };
 export type StoredDirectory = { devices: CliDeviceView[]; sessions: CliSessionView[]; savedAt: number };
-export type StoredOlderPage = { items: CliItem[]; more: boolean; epoch?: number; view?: "conversation"; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
+export type StoredOlderPage = { items: CliItem[]; more: boolean; epoch?: number; view?: "conversation"; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; nextBefore?: string };
 export type ReadingPosition = { id: string; offset: number };
 type MemoryPage = TranscriptSyncState & Settings & { marks: string[]; refreshedAt: number; position?: ReadingPosition };
 
@@ -167,6 +167,7 @@ export async function readOlderPage(scope: string, key: CliSessionKey, before: s
     ...(raw.epoch !== undefined ? { epoch: raw.epoch } : {}),
     ...(raw.view ? { view: raw.view } : {}),
     ...(raw.translationVerdicts ? { translationVerdicts: raw.translationVerdicts } : {}),
+    ...(typeof raw.nextBefore === "string" && raw.nextBefore ? { nextBefore: raw.nextBefore } : {}),
   };
 }
 
@@ -177,6 +178,7 @@ export function persistOlderPage(scope: string | undefined, key: CliSessionKey, 
   queueLocalCache(scope, olderPagePrefix(key) + before, {
     items,
     more: page.more,
+    ...(page.nextBefore ? { nextBefore: page.nextBefore } : {}),
     ...(page.epoch !== undefined ? { epoch: page.epoch } : {}),
     ...(page.view ? { view: page.view } : {}),
     ...(page.translationVerdicts ? { translationVerdicts: page.translationVerdicts } : {}),

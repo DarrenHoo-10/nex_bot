@@ -14,8 +14,8 @@ export class FileReadError extends Error {
 }
 
 /** Folders whose contents are credentials or repository internals. */
-const SECRET_DIRS = new Set([".git", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"]);
-const SECRET_NAMES = new Set([".credentials.json", "auth.json", ".npmrc", ".yarnrc.yml", ".netrc", "_netrc", ".pypirc", ".git-credentials", ".pgpass", ".htpasswd"]);
+const SECRET_DIRS = new Set([".git", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", "cli-accounts"]);
+const SECRET_NAMES = new Set([".credentials.json", "credentials.json", "oauth_creds.json", "auth.json", ".npmrc", ".yarnrc.yml", ".netrc", "_netrc", ".pypirc", ".git-credentials", ".pgpass", ".htpasswd"]);
 const SECRET_EXTENSIONS = /\.(?:key|pem|p12|pfx|keystore|jks|kdbx|ppk|gpg)$/i;
 const SSH_PRIVATE_KEY = /^id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?$/i;
 const ENV_FILE = /^\.env(?:\..+)?$/i;
