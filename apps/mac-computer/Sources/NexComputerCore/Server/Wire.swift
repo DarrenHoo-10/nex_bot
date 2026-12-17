@@ -5,7 +5,7 @@ import Foundation
 /// The nex-computer wire protocol, shared by the socket daemon and `stdio` mode. One JSON object per line.
 ///
 ///   request:  {"id": 1, "method": "ping" | "tools/list" | "tools/call", "params": {"name": "...", "arguments": {...}}}
-///             {"id": 2, "method": "frame/capture", "params": {"window_id": 3616}}   (preview frames, see FrameCapture)
+///             {"id": 2, "method": "frame/capture", "params": {"pid": 812, "window_id": 3616}}   (preview frames, see FrameCapture)
 ///   response: {"id": 1, "result": ...}   or   {"id": 1, "error": {"code": "...", "message": "..."}}
 ///
 /// `tools/call` results are `ToolResult.toJSON()`. Transport errors (bad JSON, unknown method) use `error`;
@@ -32,6 +32,8 @@ public enum Wire {
     public static func ping() -> JSONValue {
         [
             "version": .string(NexComputer.version),
+            "protocol_version": .int(1),
+            "capabilities": .array([.string("tools/list"), .string("tools/call"), .string("frame/capture"), .string("cancel")]),
             "pid": .int(Int(ProcessInfo.processInfo.processIdentifier)),
             "bundle_id": .from(Bundle.main.bundleIdentifier),
             "mode": .string(mode),
@@ -98,7 +100,7 @@ public enum Wire {
             } catch let error as ToolError {
                 return errorLine(id: id, code: error.code, message: error.message)
             } catch {
-                return errorLine(id: id, code: "internal_error", message: "frame capture failed: \(error)")
+                return errorLine(id: id, code: "internal_error", message: "frame capture failed")
             }
         default:
             return errorLine(id: id, code: "method_not_found", message: "unknown method \(method)")

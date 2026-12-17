@@ -187,8 +187,8 @@ public final class SnapshotStore {
     private var byId: [String: WindowSnapshot] = [:]
     private var order: [String] = []
     private var latestByWindow: [String: String] = [:]
-    private var pixel: [String: PixelGeometry] = [:]
-    private var zoom: [String: ZoomGeometry] = [:]
+    private var defaultWindowScreenshotId: [String: String] = [:]
+    private var defaultZoomScreenshotId: [String: String] = [:]
     private var desktop: (displayId: CGDirectDisplayID, geometry: PixelGeometry, at: Date)?
     private var desktopByDisplay: [CGDirectDisplayID: (geometry: PixelGeometry, at: Date)] = [:]
     private let maxScreenshotsPerScope: Int
@@ -303,6 +303,98 @@ public final class SnapshotStore {
 
     // MARK: geometries & per-screenshot binding
 
+    private func clearDefaultScreenshotLocked(key: String, fromZoom: Bool) {
+        if fromZoom {
+            defaultZoomScreenshotId.removeValue(forKey: key)
+        } else {
+            defaultWindowScreenshotId.removeValue(forKey: key)
+        }
+    }
+
+    private func clearDefaultReferencesLocked(for screenshotId: String, scope: ScreenshotScope? = nil) {
+        if let scope {
+            switch scope {
+            case .window(let pid, let wid):
+                let k = Self.key(pid, wid)
+                if defaultWindowScreenshotId[k] == screenshotId {
+                    defaultWindowScreenshotId.removeValue(forKey: k)
+                }
+            case .zoom(let pid, let wid):
+                let k = Self.key(pid, wid)
+                if defaultZoomScreenshotId[k] == screenshotId {
+                    defaultZoomScreenshotId.removeValue(forKey: k)
+                }
+            case .desktop:
+                break
+            }
+            return
+        }
+        defaultWindowScreenshotId = defaultWindowScreenshotId.filter { $0.value != screenshotId }
+        defaultZoomScreenshotId = defaultZoomScreenshotId.filter { $0.value != screenshotId }
+    }
+
+    private func purgeOtherPidRecordsLocked(windowId: CGWindowID, keepingPid pid: pid_t) {
+        var evictedIds: [String] = []
+        for (id, record) in screenshotsById {
+            switch record.scope {
+            case .window(let rPid, let rWid) where rWid == windowId && rPid != pid:
+                evictedIds.append(id)
+            case .zoom(let rPid, let rWid) where rWid == windowId && rPid != pid:
+                evictedIds.append(id)
+            default:
+                break
+            }
+        }
+        for id in evictedIds {
+            if let old = screenshotsById.removeValue(forKey: id) {
+                clearDefaultReferencesLocked(for: id, scope: old.scope)
+                let oldKey = Self.scopeKey(old.scope)
+                if let idx = screenshotOrderByScope[oldKey]?.firstIndex(of: id) {
+                    screenshotOrderByScope[oldKey]?.remove(at: idx)
+                    if screenshotOrderByScope[oldKey]?.isEmpty == true {
+                        screenshotOrderByScope.removeValue(forKey: oldKey)
+                    }
+                }
+            }
+        }
+        if !evictedIds.isEmpty {
+            let evictedSet = Set(evictedIds)
+            screenshotOrder.removeAll { evictedSet.contains($0) }
+        }
+        let suffix = ":\(windowId)"
+        let keepKey = Self.key(pid, windowId)
+        defaultWindowScreenshotId = defaultWindowScreenshotId.filter { !($0.key.hasSuffix(suffix) && $0.key != keepKey) }
+        defaultZoomScreenshotId = defaultZoomScreenshotId.filter { !($0.key.hasSuffix(suffix) && $0.key != keepKey) }
+    }
+
+    private func lookupDefaultScreenshot(
+        pid: pid_t,
+        windowId: CGWindowID,
+        fromZoom: Bool,
+        maxAge: TimeInterval,
+        now: Date
+    ) throws -> ScreenshotRecord {
+        lock.lock(); defer { lock.unlock() }
+        let k = Self.key(pid, windowId)
+        let missingMessage = fromZoom ? "Call zoom first" : "Call get_window_state with a screenshot first"
+        guard let id = fromZoom ? defaultZoomScreenshotId[k] : defaultWindowScreenshotId[k],
+              let record = screenshotsById[id]
+        else {
+            clearDefaultScreenshotLocked(key: k, fromZoom: fromZoom)
+            throw ToolError("no_screenshot_geometry", missingMessage)
+        }
+        let expectedScope: ScreenshotScope = fromZoom ? .zoom(pid: pid, windowId: windowId) : .window(pid: pid, windowId: windowId)
+        guard record.scope == expectedScope else {
+            clearDefaultScreenshotLocked(key: k, fromZoom: fromZoom)
+            throw ToolError("no_screenshot_geometry", missingMessage)
+        }
+        guard now.timeIntervalSince(record.createdAt) <= maxAge else {
+            clearDefaultScreenshotLocked(key: k, fromZoom: fromZoom)
+            throw ToolError("no_screenshot_geometry", "Screenshot geometry expired; capture a new screenshot first")
+        }
+        return record
+    }
+
     private func storeScreenshotLocked(
         scope: ScreenshotScope,
         geometry: PixelGeometry,
@@ -325,7 +417,8 @@ public final class SnapshotStore {
 
         while let list = screenshotOrderByScope[sKey], list.count > maxScreenshotsPerScope {
             let evicted = screenshotOrderByScope[sKey]!.removeFirst()
-            screenshotsById.removeValue(forKey: evicted)
+            let removed = screenshotsById.removeValue(forKey: evicted)
+            clearDefaultReferencesLocked(for: evicted, scope: removed?.scope)
             if let idx = screenshotOrder.firstIndex(of: evicted) {
                 screenshotOrder.remove(at: idx)
             }
@@ -333,6 +426,7 @@ public final class SnapshotStore {
         while screenshotOrder.count > maxScreenshotsTotal {
             let evicted = screenshotOrder.removeFirst()
             if let old = screenshotsById.removeValue(forKey: evicted) {
+                clearDefaultReferencesLocked(for: evicted, scope: old.scope)
                 let oldKey = Self.scopeKey(old.scope)
                 if let idx = screenshotOrderByScope[oldKey]?.firstIndex(of: evicted) {
                     screenshotOrderByScope[oldKey]?.remove(at: idx)
@@ -340,12 +434,14 @@ public final class SnapshotStore {
                         screenshotOrderByScope.removeValue(forKey: oldKey)
                     }
                 }
+            } else {
+                clearDefaultReferencesLocked(for: evicted)
             }
         }
         return id
     }
 
-    /// Registers a window screenshot geometry in the bounded cache and updates the latest window geometry.
+    /// Registers a window screenshot geometry in the bounded cache and updates the default window screenshot ID.
     @discardableResult
     public func registerWindowScreenshot(
         pid: pid_t,
@@ -354,16 +450,18 @@ public final class SnapshotStore {
         createdAt: Date = Date()
     ) -> String {
         lock.lock(); defer { lock.unlock() }
-        pixel[Self.key(pid, windowId)] = geometry
-        return storeScreenshotLocked(
+        purgeOtherPidRecordsLocked(windowId: windowId, keepingPid: pid)
+        let id = storeScreenshotLocked(
             scope: .window(pid: pid, windowId: windowId),
             geometry: geometry,
             windowFrame: geometry.frame,
             createdAt: createdAt
         )
+        defaultWindowScreenshotId[Self.key(pid, windowId)] = id
+        return id
     }
 
-    /// Registers a zoom screenshot geometry in the bounded cache and updates the latest zoom geometry.
+    /// Registers a zoom screenshot geometry in the bounded cache and updates the default zoom screenshot ID.
     @discardableResult
     public func registerZoomScreenshot(
         pid: pid_t,
@@ -371,13 +469,15 @@ public final class SnapshotStore {
         zoom z: ZoomGeometry
     ) -> String {
         lock.lock(); defer { lock.unlock() }
-        zoom[Self.key(pid, windowId)] = z
-        return storeScreenshotLocked(
+        purgeOtherPidRecordsLocked(windowId: windowId, keepingPid: pid)
+        let id = storeScreenshotLocked(
             scope: .zoom(pid: pid, windowId: windowId),
             geometry: z.geometry,
             windowFrame: z.windowFrame,
             createdAt: z.createdAt
         )
+        defaultZoomScreenshotId[Self.key(pid, windowId)] = id
+        return id
     }
 
     /// Registers a desktop screenshot geometry in the bounded cache and updates the latest display geometry.
@@ -449,16 +549,17 @@ public final class SnapshotStore {
             }
         }
 
+        let record = try lookupDefaultScreenshot(
+            pid: pid,
+            windowId: windowId,
+            fromZoom: fromZoom,
+            maxAge: maxAge,
+            now: now
+        )
         if fromZoom {
-            guard let z = zoomGeometry(pid: pid, windowId: windowId) else {
-                throw ToolError("no_screenshot_geometry", "Call zoom first")
-            }
-            return try translate(z.geometry, z.windowFrame, currentBounds)
+            return try translate(record.geometry, record.windowFrame, currentBounds)
         }
-        guard let g = pixelGeometry(pid: pid, windowId: windowId) else {
-            throw ToolError("no_screenshot_geometry", "Call get_window_state with a screenshot first")
-        }
-        return try translate(g, g.frame, currentBounds)
+        return try translate(record.geometry, record.windowFrame ?? record.geometry.frame, currentBounds)
     }
 
     /// Resolves desktop pixel geometry for input. When `screenshotId` is provided, validates it is a fresh
@@ -493,23 +594,113 @@ public final class SnapshotStore {
 
     public func setPixelGeometry(pid: pid_t, windowId: CGWindowID, _ g: PixelGeometry) {
         lock.lock(); defer { lock.unlock() }
-        pixel[Self.key(pid, windowId)] = g
+        purgeOtherPidRecordsLocked(windowId: windowId, keepingPid: pid)
+        let k = Self.key(pid, windowId)
+        if let id = defaultWindowScreenshotId[k],
+           var existing = screenshotsById[id],
+           existing.scope == .window(pid: pid, windowId: windowId)
+        {
+            existing.geometry = g
+            existing.windowFrame = g.frame
+            screenshotsById[id] = existing
+            return
+        }
+        let id = storeScreenshotLocked(
+            scope: .window(pid: pid, windowId: windowId),
+            geometry: g,
+            windowFrame: g.frame,
+            createdAt: Date()
+        )
+        defaultWindowScreenshotId[k] = id
     }
 
-    /// The last window screenshot's geometry. Used to map `x, y` window pixels to global points.
-    public func pixelGeometry(pid: pid_t, windowId: CGWindowID) -> PixelGeometry? {
+    /// The last window screenshot's geometry, bounded by eviction and `maxAge`. Used to map `x, y` window pixels to global points.
+    public func pixelGeometry(
+        pid: pid_t,
+        windowId: CGWindowID,
+        maxAge: TimeInterval = SnapshotStore.defaultWindowScreenshotMaxAge,
+        now: Date = Date()
+    ) -> PixelGeometry? {
         lock.lock(); defer { lock.unlock() }
-        return pixel[Self.key(pid, windowId)]
+        let k = Self.key(pid, windowId)
+        guard let id = defaultWindowScreenshotId[k] else { return nil }
+        guard let record = screenshotsById[id],
+              record.scope == .window(pid: pid, windowId: windowId),
+              now.timeIntervalSince(record.createdAt) <= maxAge
+        else {
+            defaultWindowScreenshotId.removeValue(forKey: k)
+            return nil
+        }
+        return record.geometry
     }
 
     public func setZoomGeometry(pid: pid_t, windowId: CGWindowID, _ z: ZoomGeometry) {
         lock.lock(); defer { lock.unlock() }
-        zoom[Self.key(pid, windowId)] = z
+        purgeOtherPidRecordsLocked(windowId: windowId, keepingPid: pid)
+        let k = Self.key(pid, windowId)
+        if let id = defaultZoomScreenshotId[k],
+           var existing = screenshotsById[id],
+           existing.scope == .zoom(pid: pid, windowId: windowId)
+        {
+            existing.geometry = z.geometry
+            existing.windowFrame = z.windowFrame
+            screenshotsById[id] = existing
+            return
+        }
+        let id = storeScreenshotLocked(
+            scope: .zoom(pid: pid, windowId: windowId),
+            geometry: z.geometry,
+            windowFrame: z.windowFrame,
+            createdAt: z.createdAt
+        )
+        defaultZoomScreenshotId[k] = id
     }
 
-    public func zoomGeometry(pid: pid_t, windowId: CGWindowID) -> ZoomGeometry? {
+    public func zoomGeometry(
+        pid: pid_t,
+        windowId: CGWindowID,
+        maxAge: TimeInterval = SnapshotStore.defaultWindowScreenshotMaxAge,
+        now: Date = Date()
+    ) -> ZoomGeometry? {
         lock.lock(); defer { lock.unlock() }
-        return zoom[Self.key(pid, windowId)]
+        let k = Self.key(pid, windowId)
+        guard let id = defaultZoomScreenshotId[k] else { return nil }
+        guard let record = screenshotsById[id],
+              record.scope == .zoom(pid: pid, windowId: windowId),
+              now.timeIntervalSince(record.createdAt) <= maxAge
+        else {
+            defaultZoomScreenshotId.removeValue(forKey: k)
+            return nil
+        }
+        return ZoomGeometry(geometry: record.geometry, windowFrame: record.windowFrame, createdAt: record.createdAt)
+    }
+
+    /// Removes default window and/or zoom screenshot IDs for `windowId`. When `pid` is `nil`, removes defaults
+    /// for `windowId` across all pids.
+    public func invalidateWindowGeometry(
+        pid: pid_t? = nil,
+        windowId: CGWindowID,
+        includeWindow: Bool = true,
+        includeZoom: Bool = true
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        if let pid {
+            let k = Self.key(pid, windowId)
+            if includeWindow {
+                defaultWindowScreenshotId.removeValue(forKey: k)
+            }
+            if includeZoom {
+                defaultZoomScreenshotId.removeValue(forKey: k)
+            }
+            return
+        }
+        let suffix = ":\(windowId)"
+        if includeWindow {
+            defaultWindowScreenshotId = defaultWindowScreenshotId.filter { !$0.key.hasSuffix(suffix) }
+        }
+        if includeZoom {
+            defaultZoomScreenshotId = defaultZoomScreenshotId.filter { !$0.key.hasSuffix(suffix) }
+        }
     }
 
     public func setDesktopGeometry(displayId: CGDirectDisplayID, _ g: PixelGeometry) {
@@ -552,7 +743,8 @@ public final class SnapshotStore {
     /// Test hook.
     public func reset() {
         lock.lock(); defer { lock.unlock() }
-        byId = [:]; order = []; latestByWindow = [:]; pixel = [:]; zoom = [:]; desktop = nil; desktopByDisplay = [:]
+        byId = [:]; order = []; latestByWindow = [:]; defaultWindowScreenshotId = [:]; defaultZoomScreenshotId = [:]
+        desktop = nil; desktopByDisplay = [:]
         screenshotsById = [:]; screenshotOrder = []; screenshotOrderByScope = [:]
     }
 }

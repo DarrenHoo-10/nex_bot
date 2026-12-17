@@ -1018,10 +1018,12 @@ final class ObserveTests: XCTestCase {
         XCTAssertEqual(store.pixelGeometry(pid: pid, windowId: winId)?.toGlobal(400, 300), CGPoint(x: 400, y: 300))
         XCTAssertEqual(store.zoomGeometry(pid: pid, windowId: winId)?.geometry.frame, CGRect(x: 250, y: 190, width: 100, height: 80))
 
-        // Resize -> returns .resized so observation does NOT synthesize pixel coordinates
+        // Resize -> invalidates cached window/zoom geometry and returns .resized so observation does NOT synthesize pixel coordinates
         let resizedFrame = CGRect(x: 200, y: 150, width: 600, height: 400)
         let resizedRes = ObserveTools.reconcileCachedGeometry(pid: pid, windowId: winId, currentFrame: resizedFrame, store: store)
         XCTAssertEqual(resizedRes, .resized)
+        XCTAssertNil(store.pixelGeometry(pid: pid, windowId: winId))
+        XCTAssertNil(store.zoomGeometry(pid: pid, windowId: winId))
 
         let resizedHeader = TreeFormatter.formatHeader(
             appName: "Fixture", windowTitle: "W", pid: pid, windowId: winId,
@@ -1337,7 +1339,160 @@ final class ObserveTests: XCTestCase {
         }
     }
 
+    func testDefaultScreenshotGeometryExpirationEvictionInvalidationAndPidReuse() throws {
+        let store = SnapshotStore(maxScreenshotsPerScope: 4, maxScreenshotsTotal: 2)
+        let bounds = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let geom1 = PixelGeometry(frame: bounds, imageSize: CGSize(width: 800, height: 600))
+        let zoom1 = ZoomGeometry(
+            geometry: PixelGeometry(frame: CGRect(x: 120, y: 120, width: 200, height: 150), imageSize: CGSize(width: 400, height: 300)),
+            windowFrame: bounds,
+            createdAt: t0
+        )
+
+        // Omitted screenshotId resolves while fresh, and in-place translation update preserves createdAt (does not extend TTL).
+        let winId = store.registerWindowScreenshot(pid: 10, windowId: 100, geometry: geom1, createdAt: t0)
+        let zoomId = store.registerZoomScreenshot(pid: 10, windowId: 100, zoom: zoom1)
+        let movedBounds = bounds.offsetBy(dx: 20, dy: 10)
+        let movedGeom = PixelGeometry(frame: movedBounds, imageSize: geom1.imageSize)
+        store.setPixelGeometry(pid: 10, windowId: 100, movedGeom)
+        let movedZoom = ZoomGeometry(
+            geometry: PixelGeometry(frame: zoom1.geometry.frame.offsetBy(dx: 20, dy: 10), imageSize: zoom1.geometry.imageSize),
+            windowFrame: movedBounds,
+            createdAt: t0.addingTimeInterval(50)
+        )
+        store.setZoomGeometry(pid: 10, windowId: 100, movedZoom)
+        XCTAssertEqual(store.screenshot(id: winId)?.createdAt, t0)
+        XCTAssertEqual(store.screenshot(id: zoomId)?.createdAt, t0)
+
+        let freshWin = try store.resolvePixelGeometry(
+            screenshotId: nil,
+            pid: 10,
+            windowId: 100,
+            currentBounds: movedBounds,
+            fromZoom: false,
+            maxAge: 60,
+            now: t0.addingTimeInterval(10),
+            translate: InputTarget.translated
+        )
+        XCTAssertEqual(freshWin, movedGeom)
+
+        let freshZoom = try store.resolvePixelGeometry(
+            screenshotId: nil,
+            pid: 10,
+            windowId: 100,
+            currentBounds: movedBounds,
+            fromZoom: true,
+            maxAge: 60,
+            now: t0.addingTimeInterval(55),
+            translate: InputTarget.translated
+        )
+        XCTAssertEqual(freshZoom, movedZoom.geometry)
+
+        // Expired omitted screenshotId throws no_screenshot_geometry and clears the default ID.
+        XCTAssertThrowsError(try store.resolvePixelGeometry(
+            screenshotId: nil,
+            pid: 10,
+            windowId: 100,
+            currentBounds: movedBounds,
+            fromZoom: false,
+            maxAge: 60,
+            now: t0.addingTimeInterval(61),
+            translate: InputTarget.translated
+        )) { err in
+            let toolErr = err as? ToolError
+            XCTAssertEqual(toolErr?.code, "no_screenshot_geometry")
+            XCTAssertTrue(toolErr?.message.lowercased().contains("expired") == true, "\(String(describing: toolErr))")
+        }
+        XCTAssertNil(store.pixelGeometry(pid: 10, windowId: 100, maxAge: 60, now: t0.addingTimeInterval(10)))
+
+        XCTAssertThrowsError(try store.resolvePixelGeometry(
+            screenshotId: nil,
+            pid: 10,
+            windowId: 100,
+            currentBounds: movedBounds,
+            fromZoom: true,
+            maxAge: 60,
+            now: t0.addingTimeInterval(61),
+            translate: InputTarget.translated
+        )) { err in
+            let toolErr = err as? ToolError
+            XCTAssertEqual(toolErr?.code, "no_screenshot_geometry")
+            XCTAssertTrue(toolErr?.message.lowercased().contains("expired") == true, "\(String(describing: toolErr))")
+        }
+        XCTAssertNil(store.zoomGeometry(pid: 10, windowId: 100, maxAge: 60, now: t0.addingTimeInterval(10)))
+
+        // Bounded eviction (maxScreenshotsTotal = 2) clears default references for evicted entries.
+        store.reset()
+        let evictA = store.registerWindowScreenshot(pid: 10, windowId: 101, geometry: geom1, createdAt: t0)
+        _ = store.registerWindowScreenshot(pid: 10, windowId: 102, geometry: geom1, createdAt: t0.addingTimeInterval(1))
+        _ = store.registerWindowScreenshot(pid: 10, windowId: 103, geometry: geom1, createdAt: t0.addingTimeInterval(2))
+        XCTAssertNil(store.screenshot(id: evictA))
+        XCTAssertNil(store.pixelGeometry(pid: 10, windowId: 101, maxAge: 600, now: t0.addingTimeInterval(3)))
+        XCTAssertThrowsError(try store.resolvePixelGeometry(
+            screenshotId: nil,
+            pid: 10,
+            windowId: 101,
+            currentBounds: bounds,
+            fromZoom: false,
+            now: t0.addingTimeInterval(3),
+            translate: InputTarget.translated
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "no_screenshot_geometry")
+        }
+
+        // invalidateWindowGeometry clears selectively by flag and across pids when pid == nil.
+        let wideStore = SnapshotStore(maxScreenshotsPerScope: 4, maxScreenshotsTotal: 16)
+        _ = wideStore.registerWindowScreenshot(pid: 11, windowId: 200, geometry: geom1)
+        _ = wideStore.registerZoomScreenshot(pid: 11, windowId: 200, zoom: ZoomGeometry(geometry: zoom1.geometry, windowFrame: bounds))
+        _ = wideStore.registerWindowScreenshot(pid: 11, windowId: 201, geometry: geom1)
+        wideStore.invalidateWindowGeometry(pid: 11, windowId: 200, includeWindow: false, includeZoom: true)
+        XCTAssertNotNil(wideStore.pixelGeometry(pid: 11, windowId: 200))
+        XCTAssertNil(wideStore.zoomGeometry(pid: 11, windowId: 200))
+        wideStore.invalidateWindowGeometry(pid: nil, windowId: 200, includeWindow: true, includeZoom: true)
+        XCTAssertNil(wideStore.pixelGeometry(pid: 11, windowId: 200))
+        XCTAssertNotNil(wideStore.pixelGeometry(pid: 11, windowId: 201))
+
+        // recordCapturedGeometry on resize invalidates zoom geometry while keeping the new window geometry.
+        _ = wideStore.registerWindowScreenshot(pid: 12, windowId: 202, geometry: geom1)
+        _ = wideStore.registerZoomScreenshot(pid: 12, windowId: 202, zoom: ZoomGeometry(geometry: zoom1.geometry, windowFrame: bounds))
+        let resizedGeom = PixelGeometry(frame: CGRect(x: 100, y: 100, width: 1000, height: 700), imageSize: CGSize(width: 1000, height: 700))
+        _ = ObserveTools.recordCapturedGeometry(pid: 12, windowId: 202, geometry: resizedGeom, store: wideStore)
+        XCTAssertEqual(wideStore.pixelGeometry(pid: 12, windowId: 202), resizedGeom)
+        XCTAssertNil(wideStore.zoomGeometry(pid: 12, windowId: 202))
+
+        // Window ID reuse by a different PID clears old PID's default IDs and stale records for that windowId only.
+        let oldWinId = wideStore.registerWindowScreenshot(pid: 20, windowId: 300, geometry: geom1)
+        let oldZoomId = wideStore.registerZoomScreenshot(pid: 20, windowId: 300, zoom: ZoomGeometry(geometry: zoom1.geometry, windowFrame: bounds))
+        let otherWinId = wideStore.registerWindowScreenshot(pid: 20, windowId: 301, geometry: geom1)
+        let newWinId = wideStore.registerWindowScreenshot(pid: 21, windowId: 300, geometry: resizedGeom)
+        XCTAssertNil(wideStore.pixelGeometry(pid: 20, windowId: 300))
+        XCTAssertNil(wideStore.zoomGeometry(pid: 20, windowId: 300))
+        XCTAssertNil(wideStore.screenshot(id: oldWinId))
+        XCTAssertNil(wideStore.screenshot(id: oldZoomId))
+        XCTAssertEqual(wideStore.pixelGeometry(pid: 21, windowId: 300), resizedGeom)
+        XCTAssertEqual(wideStore.screenshot(id: newWinId)?.geometry, resizedGeom)
+        XCTAssertEqual(wideStore.pixelGeometry(pid: 20, windowId: 301), geom1)
+        XCTAssertEqual(wideStore.screenshot(id: otherWinId)?.geometry, geom1)
+    }
+
     func testFrameCaptureDoesNotOverwriteSnapshotStoreGeometry() async throws {
+        func expectErrorCode(
+            _ expected: String,
+            file: StaticString = #filePath,
+            line: UInt = #line,
+            _ op: () async throws -> JSONValue
+        ) async {
+            do {
+                _ = try await op()
+                XCTFail("expected ToolError(\(expected)), succeeded instead", file: file, line: line)
+            } catch let err as ToolError {
+                XCTAssertEqual(err.code, expected, "unexpected error: \(err)", file: file, line: line)
+            } catch {
+                XCTFail("expected ToolError(\(expected)), got \(error)", file: file, line: line)
+            }
+        }
+
         let store = SnapshotStore.shared
         store.reset()
         defer { store.reset() }
@@ -1364,25 +1519,190 @@ final class ObserveTests: XCTestCase {
 
         let resWin = try await FrameCapture.capture(
             ToolArgs(["pid": 55, "window_id": 555]),
+            assertNotSelf: { _ in },
             isScreenLocked: { false },
             findWindow: { $0 == 555 ? winInfo : nil },
-            captureWindow: { _, _, _ in previewImage },
-            captureDisplay: { _, _, _ in (previewImage, desktopGeom.frame) }
+            isMinimized: { _ in false },
+            captureWindow: { _, _, _, _ in previewImage }
         )
         XCTAssertEqual(resWin["width"]?.intValue, 320)
         XCTAssertEqual(store.pixelGeometry(pid: 55, windowId: 555), inputGeom)
         XCTAssertEqual(store.screenshot(id: inputId)?.geometry, inputGeom)
 
-        let resDesk = try await FrameCapture.capture(
-            ToolArgs(["display_id": 1]),
+        // Internal display helper remains isolated from capture(_:) and leaves desktop geometry untouched.
+        let resDesk = try await FrameCapture.captureDisplayFrame(
+            displayId: 1,
             isScreenLocked: { false },
-            findWindow: { _ in nil },
-            captureWindow: { _, _, _ in nil },
             captureDisplay: { _, _, _ in (previewImage, desktopGeom.frame) }
         )
         XCTAssertEqual(resDesk["width"]?.intValue, 320)
         XCTAssertEqual(store.desktopGeometry()?.geometry, desktopGeom)
         XCTAssertEqual(store.screenshot(id: deskId)?.geometry, desktopGeom)
+
+        // display_id and missing / non-positive / overflow pid or window_id are rejected.
+        let invalidArgs: [[String: JSONValue]] = [
+            [:],
+            ["display_id": 1],
+            ["pid": 55, "window_id": 555, "display_id": 1],
+            ["window_id": 555],
+            ["pid": 55],
+            ["pid": 0, "window_id": 555],
+            ["pid": -1, "window_id": 555],
+            ["pid": 2_147_483_648, "window_id": 555],
+            ["pid": 55, "window_id": 0],
+            ["pid": 55, "window_id": -1],
+            ["pid": 55, "window_id": 4_294_967_296],
+            ["pid": 55, "window_id": 555, "max_dimension": 1.5],
+        ]
+        for raw in invalidArgs {
+            await expectErrorCode("invalid_arguments") {
+                try await FrameCapture.capture(
+                    ToolArgs(raw),
+                    assertNotSelf: { _ in XCTFail("assertNotSelf should not run for invalid args \(raw)") },
+                    isScreenLocked: { false },
+                    findWindow: { _ in XCTFail("findWindow should not run for invalid args \(raw)"); return nil },
+                    isMinimized: { _ in false },
+                    captureWindow: { _, _, _, _ in XCTFail("captureWindow should not run for invalid args \(raw)"); return previewImage }
+                )
+            }
+        }
+
+        // assertNotSelf rejects requested pid before findWindow, and returned window.pid before captureWindow.
+        await expectErrorCode("self_target") {
+            try await FrameCapture.capture(
+                ToolArgs(["pid": 99, "window_id": 555]),
+                assertNotSelf: { pid in if pid == 99 { throw ToolError("self_target", "protected") } },
+                isScreenLocked: { false },
+                findWindow: { _ in XCTFail("findWindow should not run when requested pid is self"); return winInfo },
+                isMinimized: { _ in false },
+                captureWindow: { _, _, _, _ in previewImage }
+            )
+        }
+        await expectErrorCode("self_target") {
+            let protectedWin = WindowInfo(
+                pid: 99, windowId: 555, appName: "NexBot", title: "Host",
+                bounds: bounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+            )
+            return try await FrameCapture.capture(
+                ToolArgs(["pid": 55, "window_id": 555]),
+                assertNotSelf: { pid in if pid == 99 { throw ToolError("self_target", "protected") } },
+                isScreenLocked: { false },
+                findWindow: { _ in protectedWin },
+                isMinimized: { _ in false },
+                captureWindow: { _, _, _, _ in XCTFail("captureWindow should not run for protected owner pid"); return previewImage }
+            )
+        }
+
+        // Off-screen and minimized windows fail with window_not_visible before captureWindow.
+        await expectErrorCode("window_not_visible") {
+            let hiddenWin = WindowInfo(
+                pid: 55, windowId: 555, appName: "Demo", title: "Hidden",
+                bounds: bounds, layer: 0, isOnScreen: false, zIndex: 1, alpha: 1
+            )
+            return try await FrameCapture.capture(
+                ToolArgs(["pid": 55, "window_id": 555]),
+                assertNotSelf: { _ in },
+                isScreenLocked: { false },
+                findWindow: { _ in hiddenWin },
+                isMinimized: { _ in false },
+                captureWindow: { _, _, _, _ in XCTFail("captureWindow should not run when off-screen"); return previewImage }
+            )
+        }
+        await expectErrorCode("window_not_visible") {
+            try await FrameCapture.capture(
+                ToolArgs(["pid": 55, "window_id": 555]),
+                assertNotSelf: { _ in },
+                isScreenLocked: { false },
+                findWindow: { _ in winInfo },
+                isMinimized: { _ in true },
+                captureWindow: { _, _, _, _ in XCTFail("captureWindow should not run when minimized"); return previewImage }
+            )
+        }
+
+        // Post-capture revalidation: screen lock, PID change, window disappearance, visibility loss, empty output.
+        var locked = false
+        await expectErrorCode("screen_locked") {
+            try await FrameCapture.capture(
+                ToolArgs(["pid": 55, "window_id": 555]),
+                assertNotSelf: { _ in },
+                isScreenLocked: { locked },
+                findWindow: { _ in winInfo },
+                isMinimized: { _ in false },
+                captureWindow: { _, _, _, _ in locked = true; return previewImage }
+            )
+        }
+
+        var currentWin: WindowInfo? = winInfo
+        await expectErrorCode("window_owner_pid_mismatch") {
+            try await FrameCapture.capture(
+                ToolArgs(["pid": 55, "window_id": 555]),
+                assertNotSelf: { _ in },
+                isScreenLocked: { false },
+                findWindow: { _ in currentWin },
+                isMinimized: { _ in false },
+                captureWindow: { _, _, _, _ in
+                    currentWin = WindowInfo(
+                        pid: 77, windowId: 555, appName: "Other", title: "Reused",
+                        bounds: bounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+                    )
+                    return previewImage
+                }
+            )
+        }
+
+        currentWin = winInfo
+        await expectErrorCode("window_not_found") {
+            try await FrameCapture.capture(
+                ToolArgs(["pid": 55, "window_id": 555]),
+                assertNotSelf: { _ in },
+                isScreenLocked: { false },
+                findWindow: { _ in currentWin },
+                isMinimized: { _ in false },
+                captureWindow: { _, _, _, _ in currentWin = nil; return previewImage }
+            )
+        }
+
+        var minimizedAfter = false
+        await expectErrorCode("window_not_visible") {
+            try await FrameCapture.capture(
+                ToolArgs(["pid": 55, "window_id": 555]),
+                assertNotSelf: { _ in },
+                isScreenLocked: { false },
+                findWindow: { _ in winInfo },
+                isMinimized: { _ in minimizedAfter },
+                captureWindow: { _, _, _, _ in minimizedAfter = true; return previewImage }
+            )
+        }
+
+        await expectErrorCode("encoding_failed") {
+            let emptyImage = CapturedImage(
+                jpeg: Data(),
+                width: 320, height: 240, nativeWidth: 320, nativeHeight: 240, scaleFactor: 1.0,
+                geometry: previewImage.geometry
+            )
+            return try await FrameCapture.capture(
+                ToolArgs(["pid": 55, "window_id": 555]),
+                assertNotSelf: { _ in },
+                isScreenLocked: { false },
+                findWindow: { _ in winInfo },
+                isMinimized: { _ in false },
+                captureWindow: { _, _, _, _ in emptyImage }
+            )
+        }
+
+        // captureWindow error codes propagate intact without collapsing into window_not_visible.
+        for code in ["timeout", "capture_failed", "permission_denied", "encoding_failed", "user_aborted"] {
+            await expectErrorCode(code) {
+                try await FrameCapture.capture(
+                    ToolArgs(["pid": 55, "window_id": 555]),
+                    assertNotSelf: { _ in },
+                    isScreenLocked: { false },
+                    findWindow: { _ in winInfo },
+                    isMinimized: { _ in false },
+                    captureWindow: { _, _, _, _ in throw ToolError(code, "simulated \(code)") }
+                )
+            }
+        }
     }
 
     func testTreeFormatterSafeWithHugeAndNonFiniteCoordinates() throws {

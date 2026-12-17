@@ -79,6 +79,7 @@ public enum ObserveTools {
         let dw = abs(existing.frame.width - currentFrame.width)
         let dh = abs(existing.frame.height - currentFrame.height)
         guard dw <= sizeTolerance && dh <= sizeTolerance else {
+            store.invalidateWindowGeometry(pid: pid, windowId: windowId, includeWindow: true, includeZoom: true)
             return .resized
         }
         let dx = currentFrame.minX - existing.frame.minX
@@ -108,18 +109,21 @@ public enum ObserveTools {
         store: SnapshotStore = .shared,
         sizeTolerance: CGFloat = 2.0
     ) -> String {
-        if let previous = store.pixelGeometry(pid: pid, windowId: windowId),
-           abs(previous.frame.width - geometry.frame.width) <= sizeTolerance,
-           abs(previous.frame.height - geometry.frame.height) <= sizeTolerance
-        {
-            let dx = geometry.frame.minX - previous.frame.minX
-            let dy = geometry.frame.minY - previous.frame.minY
-            if (abs(dx) > 0.01 || abs(dy) > 0.01),
-               var zoom = store.zoomGeometry(pid: pid, windowId: windowId)
-            {
-                zoom.geometry.frame = zoom.geometry.frame.offsetBy(dx: dx, dy: dy)
-                zoom.windowFrame = zoom.windowFrame?.offsetBy(dx: dx, dy: dy)
-                store.setZoomGeometry(pid: pid, windowId: windowId, zoom)
+        if let previous = store.pixelGeometry(pid: pid, windowId: windowId) {
+            let dw = abs(previous.frame.width - geometry.frame.width)
+            let dh = abs(previous.frame.height - geometry.frame.height)
+            if dw > sizeTolerance || dh > sizeTolerance {
+                store.invalidateWindowGeometry(pid: pid, windowId: windowId, includeWindow: false, includeZoom: true)
+            } else {
+                let dx = geometry.frame.minX - previous.frame.minX
+                let dy = geometry.frame.minY - previous.frame.minY
+                if (abs(dx) > 0.01 || abs(dy) > 0.01),
+                   var zoom = store.zoomGeometry(pid: pid, windowId: windowId)
+                {
+                    zoom.geometry.frame = zoom.geometry.frame.offsetBy(dx: dx, dy: dy)
+                    zoom.windowFrame = zoom.windowFrame?.offsetBy(dx: dx, dy: dy)
+                    store.setZoomGeometry(pid: pid, windowId: windowId, zoom)
+                }
             }
         }
         return store.registerWindowScreenshot(pid: pid, windowId: windowId, geometry: geometry)
@@ -640,7 +644,15 @@ public enum ObserveTools {
         }
 
         // Verify window existence and owner pid first (per spec).
-        let windowInfo = try WindowList.require(pid: pid, windowId: windowId)
+        let windowInfo: WindowInfo
+        do {
+            windowInfo = try WindowList.require(pid: pid, windowId: windowId)
+        } catch let error as ToolError {
+            if error.code == "window_id_not_found" || error.code == "window_owner_pid_mismatch" {
+                SnapshotStore.shared.invalidateWindowGeometry(pid: nil, windowId: windowId, includeWindow: true, includeZoom: true)
+            }
+            throw error
+        }
 
         var degradedReasons: [String] = []
 
@@ -735,6 +747,13 @@ public enum ObserveTools {
                 timeoutMs: timeoutMs,
                 isCancelled: { Task.isCancelled }
             )
+        }
+
+        if includeScreenshot && captured == nil {
+            if Task.isCancelled || walkResult?.truncationReason == "cancelled" {
+                throw ToolError("user_aborted", "get_window_state cancelled")
+            }
+            SnapshotStore.shared.invalidateWindowGeometry(pid: pid, windowId: windowId, includeWindow: true, includeZoom: true)
         }
 
         return try finalizeWindowObservation(

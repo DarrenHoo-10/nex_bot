@@ -681,6 +681,137 @@ public enum ScreenCapture {
         )
     }
 
+    /// Captures a single visible window for preview (`frame/capture`), returning distinct `ToolError` codes
+    /// instead of collapsing failures into `nil`.
+    public static func capturePreviewWindow(
+        _ windowInfo: WindowInfo,
+        isMinimized: Bool = false,
+        maxDimension: Int = defaultMaxDimension,
+        quality: Double = jpegQuality,
+        contentTimeoutSeconds: Double = defaultContentTimeoutSeconds,
+        imageTimeoutSeconds: Double = defaultImageTimeoutSeconds,
+        coordinator: CaptureCoordinator = .shared
+    ) async throws -> CapturedImage {
+        guard hasScreenRecordingPermission else {
+            throw ToolError(
+                "permission_denied",
+                "Screen Recording permission is required for preview capture; grant access to NexComputer in System Settings -> Privacy & Security -> Screen Recording"
+            )
+        }
+        if isScreenLocked() {
+            throw ToolError("screen_locked", "the Mac screen is locked")
+        }
+        if isMinimized || !windowInfo.isOnScreen {
+            throw ToolError("window_not_visible", "window \(windowInfo.windowId) is minimized or not on screen")
+        }
+
+        let content: SCShareableContent
+        do {
+            content = try await enumerateShareableContent(
+                coordinator: coordinator,
+                timeoutSeconds: contentTimeoutSeconds
+            )
+        } catch let err as ToolError {
+            throw err
+        } catch {
+            if isPermissionError(error) {
+                throw ToolError(
+                    "permission_denied",
+                    "Screen Recording permission denied by ScreenCaptureKit"
+                )
+            }
+            throw ToolError("capture_failed", "failed to enumerate windows for preview")
+        }
+
+        guard let scWindow = content.windows.first(where: { $0.windowID == windowInfo.windowId }) else {
+            if let found = WindowList.find(windowId: windowInfo.windowId), !found.isOnScreen {
+                throw ToolError("window_not_visible", "window \(windowInfo.windowId) is not on screen")
+            }
+            throw ToolError("window_not_found", "window \(windowInfo.windowId) no longer exists")
+        }
+        guard let ownerPid = scWindow.owningApplication?.processID, ownerPid == windowInfo.pid else {
+            throw ToolError("window_owner_pid_mismatch", "window \(windowInfo.windowId) does not belong to pid \(windowInfo.pid)")
+        }
+        guard scWindow.isOnScreen else {
+            throw ToolError("window_not_visible", "window \(windowInfo.windowId) is not on screen")
+        }
+        if isScreenLocked() {
+            throw ToolError("screen_locked", "the Mac screen is locked")
+        }
+
+        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let displayId = displayForRect(windowInfo.bounds)
+        let scale = max(Double(filter.pointPixelScale), displayScale(for: displayId))
+        let nativeW = max(1, TreeFormatter.safeRoundedInt(CGFloat(Double(windowInfo.bounds.width) * scale)))
+        let nativeH = max(1, TreeFormatter.safeRoundedInt(CGFloat(Double(windowInfo.bounds.height) * scale)))
+
+        let cfg = SCStreamConfiguration()
+        cfg.width = nativeW
+        cfg.height = nativeH
+        cfg.showsCursor = false
+        cfg.scalesToFit = true
+        cfg.ignoreShadowsSingleWindow = true
+
+        let rawImage: CGImage
+        do {
+            rawImage = try await captureSCImage(
+                filter: filter,
+                configuration: cfg,
+                coordinator: coordinator,
+                timeoutSeconds: imageTimeoutSeconds
+            )
+        } catch let err as ToolError {
+            throw err
+        } catch {
+            if isPermissionError(error) {
+                throw ToolError(
+                    "permission_denied",
+                    "Screen Recording permission denied while capturing preview window"
+                )
+            }
+            if isScreenLocked() {
+                throw ToolError("screen_locked", "the Mac screen is locked")
+            }
+            guard let found = WindowList.find(windowId: windowInfo.windowId) else {
+                throw ToolError("window_not_found", "window \(windowInfo.windowId) no longer exists")
+            }
+            if found.pid != windowInfo.pid {
+                throw ToolError("window_owner_pid_mismatch", "window \(windowInfo.windowId) does not belong to pid \(windowInfo.pid)")
+            }
+            if !found.isOnScreen {
+                throw ToolError("window_not_visible", "window \(windowInfo.windowId) is not on screen")
+            }
+            throw ToolError("capture_failed", "failed to capture preview window")
+        }
+
+        if isScreenLocked() {
+            throw ToolError("screen_locked", "the Mac screen is locked")
+        }
+
+        let (targetW, targetH) = scaledSize(width: rawImage.width, height: rawImage.height, maxDimension: maxDimension)
+        guard let finalImage = resizeCGImage(rawImage, width: targetW, height: targetH),
+              let jpeg = encodeJPEG(finalImage, quality: quality),
+              !jpeg.isEmpty
+        else {
+            throw ToolError("encoding_failed", "failed to encode preview frame")
+        }
+
+        if isScreenLocked() {
+            throw ToolError("screen_locked", "the Mac screen is locked")
+        }
+
+        let geom = PixelGeometry(frame: windowInfo.bounds, imageSize: CGSize(width: finalImage.width, height: finalImage.height))
+        return CapturedImage(
+            jpeg: jpeg,
+            width: finalImage.width,
+            height: finalImage.height,
+            nativeWidth: rawImage.width,
+            nativeHeight: rawImage.height,
+            scaleFactor: scale,
+            geometry: geom
+        )
+    }
+
     /// Captures a window at native resolution and crops to a padded region from the previous screenshot.
     public static func captureWindowZoom(
         _ windowInfo: WindowInfo,

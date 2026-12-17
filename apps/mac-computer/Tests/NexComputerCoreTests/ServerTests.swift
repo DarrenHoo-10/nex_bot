@@ -71,6 +71,10 @@ final class ServerTests: XCTestCase {
         XCTAssertEqual(resp["id"]?.intValue, 1)
         XCTAssertNil(resp["error"])
         XCTAssertEqual(resp["result"]?["version"]?.stringValue, NexComputer.version)
+        XCTAssertEqual(resp["result"]?["protocol_version"]?.intValue, 1)
+        let capabilities = (resp["result"]?["capabilities"]?.arrayValue ?? []).compactMap { $0.stringValue }
+        XCTAssertTrue(capabilities.contains("frame/capture"), "\(capabilities)")
+        XCTAssertEqual(capabilities, ["tools/list", "tools/call", "frame/capture", "cancel"])
         XCTAssertNotNil(resp["result"]?["pid"]?.intValue)
         XCTAssertNotNil(resp["result"]?["permissions"]?["accessibility"]?.boolValue)
     }
@@ -92,12 +96,31 @@ final class ServerTests: XCTestCase {
     }
 
     func testFrameCaptureValidatesArgumentsAndStaysOutOfToolsList() async throws {
-        for params in [#"{"window_id":"x"}"#, #"{"window_id":4294967296}"#, #"{"window_id":1,"max_dimension":1.5}"#,
-                       #"{"display_id":-1}"#] {
+        for params in [
+            "{}",
+            #"{"window_id":"x"}"#,
+            #"{"window_id":1}"#,
+            #"{"pid":1}"#,
+            #"{"pid":0,"window_id":1}"#,
+            #"{"pid":-1,"window_id":1}"#,
+            #"{"pid":2147483648,"window_id":1}"#,
+            #"{"pid":1,"window_id":0}"#,
+            #"{"pid":1,"window_id":-1}"#,
+            #"{"pid":1,"window_id":4294967296}"#,
+            #"{"pid":1,"window_id":1,"max_dimension":1.5}"#,
+            #"{"window_id":1,"max_dimension":1.5}"#,
+            #"{"display_id":-1}"#,
+            #"{"display_id":1}"#,
+            #"{"pid":1,"window_id":1,"display_id":1}"#,
+        ] {
             let resp = try JSONValue.parse(await Wire.handle(line: #"{"id":5,"method":"frame/capture","params":"# + params + "}"))
             XCTAssertEqual(resp["id"]?.intValue, 5)
             XCTAssertEqual(resp["error"]?["code"]?.stringValue, "invalid_arguments", params)
         }
+        let selfPid = Int(ProcessInfo.processInfo.processIdentifier)
+        let selfResp = try JSONValue.parse(await Wire.handle(line: #"{"id":5,"method":"frame/capture","params":{"pid":\#(selfPid),"window_id":1}}"#))
+        XCTAssertEqual(selfResp["id"]?.intValue, 5)
+        XCTAssertEqual(selfResp["error"]?["code"]?.stringValue, "self_target")
         let list = try JSONValue.parse(await Wire.handle(line: #"{"id":6,"method":"tools/list"}"#))
         let names = (list["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
         XCTAssertFalse(names.contains("frame/capture"))
