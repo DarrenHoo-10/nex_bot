@@ -303,7 +303,7 @@ function isRunStepsFailure(provider: ComputerTarget["provider"] | undefined, res
   if (provider === "cua" && isPlainObject(structured)) {
     if (structured.ok === false) return true;
     if (structured.failed_step !== undefined && structured.failed_step !== null) return true;
-    if (Array.isArray(structured.steps) && structured.steps.some((row) => isPlainObject(row) && row.ok === false)) {
+    if (Array.isArray(structured.steps) && structured.steps.some((row) => isPlainObject(row) && (row.ok === false || (typeof row.code === "string" && row.code.length > 0)))) {
       return true;
     }
   }
@@ -427,10 +427,23 @@ const TARGET_REVOKING_ERROR_CODES = new Set([
   "user_aborted",
 ]);
 
-const CUA_WAIT_FOR_KEYS = new Set(["role", "name", "text", "gone", "timeout_ms", "pid", "window_id", "target"]);
-const CUA_EXPECT_KEYS = new Set(["role", "name", "text", "gone", "value", "value_contains", "enabled", "selected", "timeout_ms", "pid", "window_id", "target"]);
-const CUA_CHECK_CONDITION_KEYS = new Set(["role", "name", "text", "gone", "value", "value_contains", "enabled", "selected"]);
+// CUA 0.68.0 `wait_for` and `expect` share `Check::parse` (`batch_tools/locate.rs`).
+const CUA_CHECK_KEYS = new Set([
+  "role",
+  "name",
+  "text",
+  "gone",
+  "value",
+  "value_contains",
+  "enabled",
+  "selected",
+  "timeout_ms",
+  "pid",
+  "window_id",
+  "target",
+]);
 const CUA_MAX_EXPECT_CHECKS = 4;
+const CUA_MAX_CHECK_TIMEOUT_MS = 10_000;
 
 function extractWindowFrameSize(structured: unknown): { width: number; height: number } | undefined {
   if (!isPlainObject(structured)) return undefined;
@@ -468,22 +481,58 @@ function encodeCuaCheckStep(
   if (key === "expect" && rawPreds.length > CUA_MAX_EXPECT_CHECKS) {
     throw new Error(`CUA run_steps 的 expect 最多支持 ${CUA_MAX_EXPECT_CHECKS} 个检查条件`);
   }
-  const allowedKeys = key === "wait_for" ? CUA_WAIT_FOR_KEYS : CUA_EXPECT_KEYS;
   const boundPreds = rawPreds.map((rawPred) => {
     if (!isPlainObject(rawPred)) throw new Error(`run_steps 的 ${key} 条件必须是对象`);
     if (rawPred.app !== undefined || rawPred.window !== undefined || rawPred.scope !== undefined) {
       throw new Error(`CUA run_steps 的 ${key} 条件不支持 app/window/scope，请使用 pid 和 window_id`);
     }
-    let hasCondition = false;
     for (const field of Object.keys(rawPred)) {
       if (rawPred[field] === undefined) continue;
-      if (!allowedKeys.has(field)) {
+      if (!CUA_CHECK_KEYS.has(field)) {
         throw new Error(`CUA run_steps 的 ${key} 条件不支持字段 ${field}`);
       }
-      if (CUA_CHECK_CONDITION_KEYS.has(field)) hasCondition = true;
     }
-    if (!hasCondition) {
-      throw new Error(`CUA run_steps 的 ${key} 条件至少需要指定一个断言字段`);
+    for (const strKey of ["role", "name", "text"] as const) {
+      if (rawPred[strKey] !== undefined && (typeof rawPred[strKey] !== "string" || rawPred[strKey].trim().length === 0)) {
+        throw new Error(`CUA run_steps 的 ${key} 条件字段 ${strKey} 须为非空字符串`);
+      }
+    }
+    for (const strKey of ["value", "value_contains"] as const) {
+      if (rawPred[strKey] !== undefined && typeof rawPred[strKey] !== "string") {
+        throw new Error(`CUA run_steps 的 ${key} 条件字段 ${strKey} 须为字符串`);
+      }
+    }
+    for (const boolKey of ["gone", "enabled", "selected"] as const) {
+      if (rawPred[boolKey] !== undefined && typeof rawPred[boolKey] !== "boolean") {
+        throw new Error(`CUA run_steps 的 ${key} 条件字段 ${boolKey} 须为布尔值`);
+      }
+    }
+    if (rawPred.timeout_ms !== undefined) {
+      if (
+        typeof rawPred.timeout_ms !== "number" ||
+        !Number.isSafeInteger(rawPred.timeout_ms) ||
+        rawPred.timeout_ms < 0 ||
+        rawPred.timeout_ms > CUA_MAX_CHECK_TIMEOUT_MS
+      ) {
+        throw new Error(`CUA run_steps 的 ${key} 条件 timeout_ms 须为 0 到 ${CUA_MAX_CHECK_TIMEOUT_MS} 的整数`);
+      }
+    }
+    const hasRole = rawPred.role !== undefined;
+    const hasName = rawPred.name !== undefined;
+    const hasText = rawPred.text !== undefined;
+    if (!hasRole && !hasName && !hasText) {
+      throw new Error(`CUA run_steps 的 ${key} 条件必须至少提供 role、name 或 text 选择器`);
+    }
+    const hasAttrCheck =
+      rawPred.value !== undefined ||
+      rawPred.value_contains !== undefined ||
+      rawPred.enabled !== undefined ||
+      rawPred.selected !== undefined;
+    if (rawPred.gone === true && hasAttrCheck) {
+      throw new Error(`CUA run_steps 的 ${key} 条件不能将 gone: true 与 value/value_contains/enabled/selected 同时使用`);
+    }
+    if (hasAttrCheck && !hasRole && !hasName) {
+      throw new Error(`CUA run_steps 的 ${key} 条件使用 value/value_contains/enabled/selected 时必须提供 role 或 name`);
     }
     const predIds = extractWindowTargetIds(rawPred);
     if (predIds.targetObj && predIds.targetKind !== "window") {
@@ -1637,6 +1686,12 @@ export class ComputerExecutor {
     const activeTargets = runStepsInfo ? runStepsInfo.targets : resolvedTarget ? [resolvedTarget] : [];
     const isWrite = !computerReads.includes(operation);
     const previewCallId = callId ?? "";
+    const dispatchedPreviewGen = this.currentPreviewGeneration;
+    const revokeRunStepsPreviewIfUnchanged = () => {
+      if (this.currentPreviewGeneration === dispatchedPreviewGen) {
+        this.clearPreviewTarget();
+      }
+    };
 
     // Never expose an unconfirmed target to preview capture before the driver validates it.
     let result: NativeResult;
@@ -1646,7 +1701,9 @@ export class ComputerExecutor {
         : AbortSignal.timeout(Math.max(1, timeout));
       result = await driver.callTool(operation, JSON.stringify(bounded), { signal: callSignal });
     } catch (error) {
-      if (signal?.aborted || activeTargets.length > 0) {
+      if (operation === "run_steps") {
+        revokeRunStepsPreviewIfUnchanged();
+      } else if (signal?.aborted || activeTargets.length > 0) {
         this.revokePreviewTargetFor(activeTargets, previewCallId);
       }
       if (!isWrite) throw error;
@@ -1656,7 +1713,11 @@ export class ComputerExecutor {
     }
 
     if (isWrite && result.action?.completion === 2) {
-      this.revokePreviewTargetFor(activeTargets, previewCallId);
+      if (operation === "run_steps") {
+        revokeRunStepsPreviewIfUnchanged();
+      } else {
+        this.revokePreviewTargetFor(activeTargets, previewCallId);
+      }
       this.consumeTargets(activeTargets);
       for (const t of activeTargets) if (t.windowKey) this.foregroundAllowed.delete(t.windowKey);
       return { unknown: true, error: "电脑输入结果未知；请核实，不会自动重放", images: [] };
@@ -1766,7 +1827,11 @@ export class ComputerExecutor {
     const effectiveError = result.isError || (operation === "run_steps" && isRunStepsFailure(this.activeProvider, result, structured));
     const resultErrorCode = result.errorCode ?? structuredErrorCode(structured);
     if (effectiveError || signal?.aborted) {
-      if (
+      if (operation === "run_steps") {
+        // Any failed/aborted dispatched run_steps revokes the prior preview target unless a newer call
+        // already advanced previewGeneration concurrently.
+        revokeRunStepsPreviewIfUnchanged();
+      } else if (
         signal?.aborted ||
         operation === "get_window_state" ||
         operation === "get_desktop_state" ||
@@ -1792,7 +1857,7 @@ export class ComputerExecutor {
             matchesBatch ? parameters : undefined,
           );
         } else {
-          this.clearPreviewTarget();
+          revokeRunStepsPreviewIfUnchanged();
         }
       } else {
         const lastTarget = runStepsInfo.targets.at(-1);
@@ -1804,7 +1869,7 @@ export class ComputerExecutor {
             runStepsInfo.batchWindow?.windowId === lastTarget.windowId;
           this.setPreviewWindow(previewCallId, lastTarget.pid, lastTarget.windowId, matchesBatch ? parameters : undefined);
         } else {
-          this.clearPreviewTarget();
+          revokeRunStepsPreviewIfUnchanged();
         }
       }
     } else if (resolvedTarget) {

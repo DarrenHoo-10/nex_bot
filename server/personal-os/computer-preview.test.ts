@@ -1340,6 +1340,87 @@ describe("computer preview viewer stream", () => {
     await v2.closed;
   });
 
+  it("scrubs cached frame only for matching callId on no_window and never replays frames outside allowedCallIds", async () => {
+    const f = await createFixture({ keepaliveMs: 5_000, recheckMs: 5_000, deviceResyncMinIntervalMs: 30 });
+    const dev = await connectDevice(f.origin, f.api, { name: "WinRevoke", platform: "windows", computer: true, computerPreview: true });
+    const ctx = seedTask(f.app, { status: "running" });
+    const callOld = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "succeeded", createdAt: 1000 });
+    const callNew = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "succeeded", createdAt: 2000 });
+
+    const v1 = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    const start = await until(() => dev.previewControls().find((c) => c.active === true), "stream start");
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 1,
+      callId: callNew.callId,
+      capturedAt: 100,
+      window: { pid: 1, windowId: 2, app: "Notepad", title: "New" },
+      width: 320,
+      height: 240,
+      jpeg: makeJpeg(320, 240, 11).toString("base64"),
+    });
+    await until(() => v1.bins.length === 1, "v1 received callNew frame");
+
+    // Delayed no_window for an older callId must NOT scrub callNew's cached frame or pause v1.
+    dev.send({ type: "computer.preview.paused", streamId: start.streamId, callId: callOld.callId, reason: "no_window" });
+    await wait(30);
+    expect(v1.msgs.some((m) => m.type === "state" && m.status === "paused")).toBe(false);
+    const vCheck = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => vCheck.bins.length === 1, "vCheck still receives newer cached frame");
+    vCheck.close();
+    await vCheck.closed;
+
+    // Matching no_window while callNew is allowed scrubs cache and pauses v1.
+    dev.send({ type: "computer.preview.paused", streamId: start.streamId, callId: callNew.callId, reason: "no_window" });
+    await until(() => v1.msgs.some((m) => m.type === "state" && m.status === "paused" && m.reason === "no_window"), "v1 paused on matching no_window");
+
+    // Matching no_window when callNew is no longer in allowedCallIds transitions live viewer back to waiting.
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 2,
+      callId: callNew.callId,
+      capturedAt: 200,
+      window: { pid: 1, windowId: 2, app: "Notepad", title: "New2" },
+      width: 320,
+      height: 240,
+      jpeg: makeJpeg(320, 240, 12).toString("base64"),
+    });
+    await until(() => v1.bins.length === 2, "v1 received second callNew frame");
+    const activeStream = (f.app.computerPreview as unknown as { streamsById: Map<string, { allowedCallIds: Set<string> }> }).streamsById.get(start.streamId)!;
+    activeStream.allowedCallIds.delete(callNew.callId);
+    const waitCursor = v1.msgs.length;
+    dev.send({ type: "computer.preview.paused", streamId: start.streamId, callId: callNew.callId, reason: "no_window" });
+    await until(() => v1.msgs.slice(waitCursor).some((m) => m.type === "state" && m.status === "waiting"), "v1 moved to waiting on revoked disallowed callId");
+
+    // Attach replay must re-check allowedCallIds, discard stale cached frame, and trigger resync instead of replaying it.
+    activeStream.allowedCallIds.add(callNew.callId);
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 3,
+      callId: callNew.callId,
+      capturedAt: 300,
+      window: { pid: 1, windowId: 2, app: "Notepad", title: "New3" },
+      width: 320,
+      height: 240,
+      jpeg: makeJpeg(320, 240, 13).toString("base64"),
+    });
+    await until(() => v1.bins.length === 3, "v1 received third callNew frame");
+    await wait(40);
+    activeStream.allowedCallIds.delete(callNew.callId);
+    const ctrlCursor = dev.previewControls().length;
+    const vLate = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => vLate.msgs.some((m) => m.type === "state" && m.status === "waiting"), "vLate waits instead of replaying disallowed cached frame");
+    expect(vLate.bins).toHaveLength(0);
+    await until(() => dev.previewControls().slice(ctrlCursor).some((c) => c.active === true && c.resync === true), "resync requested after discarding disallowed cached frame");
+
+    vLate.close();
+    v1.close();
+    await Promise.all([vLate.closed, v1.closed]);
+  });
+
   it("destroys pending upgrade sockets when hub.close() runs during async authorize", async () => {
     const f = await createFixture();
     let releaseAuth!: () => void;

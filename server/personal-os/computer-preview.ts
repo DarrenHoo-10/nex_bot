@@ -53,6 +53,7 @@ interface Viewer {
   lastPauseReason?: ComputerPreviewPauseReason;
   lastSentStreamId?: string;
   lastSentSeq?: number;
+  lastSentCallId?: string;
   lastResyncAt: number;
   lastSeen: number;
 }
@@ -286,6 +287,16 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     const cached = existingStream?.taskStates.get(taskId);
     const devicePrivacyPause = existingStream?.devicePrivacyPauseReason;
     let needsResync = false;
+    const cachedFrameValid = Boolean(
+      existingStream &&
+      cached?.lastFrame &&
+      isEligibleTaskStatus(String(task.status), task.ended_at) &&
+      existingStream.allowedCallIds.has(cached.lastFrame.callId) &&
+      this.verifyDeliveredCall(cached.lastFrame.callId, deviceId)?.taskId === taskId,
+    );
+    if (cached?.lastFrame && !cachedFrameValid) {
+      cached.lastFrame = undefined;
+    }
     if (devicePrivacyPause && isEligibleTaskStatus(String(task.status), task.ended_at)) {
       viewer.status = "paused";
       viewer.lastPauseReason = devicePrivacyPause;
@@ -298,7 +309,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         ...deviceFields,
       });
       this.replaySteps(viewer);
-    } else if (existingStream && cached?.lastFrame && isEligibleTaskStatus(String(task.status), task.ended_at)) {
+    } else if (existingStream && cached?.lastFrame && cachedFrameValid) {
       viewer.status = "live";
       viewer.lastApp = cached.lastFrame.app;
       viewer.lastTitle = cached.lastFrame.title;
@@ -315,6 +326,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         ws.send(cached.lastFrame.encoded, { binary: true });
         viewer.lastSentStreamId = existingStream.streamId;
         viewer.lastSentSeq = cached.lastFrame.seq;
+        viewer.lastSentCallId = cached.lastFrame.callId;
       }
     } else if (cached?.pausedReason && isEligibleTaskStatus(String(task.status), task.ended_at)) {
       viewer.status = "paused";
@@ -624,6 +636,14 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     stream.pendingResyncTimer.unref?.();
   }
 
+  private pruneDisallowedCachedFrames(stream: ActiveStream) {
+    for (const taskState of stream.taskStates.values()) {
+      if (taskState.lastFrame && !stream.allowedCallIds.has(taskState.lastFrame.callId)) {
+        taskState.lastFrame = undefined;
+      }
+    }
+  }
+
   private syncDeviceStream(deviceId: string, forceResync = false) {
     const existing = this.streamsByDevice.get(deviceId);
     const canStream = !this.closed && this.gateway.supportsComputerPreview(deviceId);
@@ -648,6 +668,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         existing.version += 1;
         existing.allowedCallIds = new Set(allowedCallIds);
         existing.allowedCallIdsKey = allowedKey;
+        this.pruneDisallowedCachedFrames(existing);
         if (canResyncNow) {
           clearTimeout(existing.pendingResyncTimer);
           existing.pendingResyncTimer = undefined;
@@ -711,6 +732,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
       stream.version += 1;
       stream.allowedCallIds = new Set(allowedCallIds);
       stream.allowedCallIdsKey = allowedKey;
+      this.pruneDisallowedCachedFrames(stream);
       if (flushResync) {
         clearTimeout(stream.pendingResyncTimer);
         stream.pendingResyncTimer = undefined;
@@ -785,6 +807,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         viewer.status = "waiting";
         viewer.lastSentStreamId = undefined;
         viewer.lastSentSeq = undefined;
+        viewer.lastSentCallId = undefined;
         needsResync = true;
         this.sendJson(viewer, {
           type: "state",
@@ -881,12 +904,17 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
           viewer.ws.send(encoded, { binary: true });
           viewer.lastSentStreamId = stream.streamId;
           viewer.lastSentSeq = frame.seq;
+          viewer.lastSentCallId = frame.callId;
         }
       }
       return;
     }
 
-    const cached = taskState.lastFrame;
+    let cached = taskState.lastFrame;
+    if (cached && !stream.allowedCallIds.has(cached.callId)) {
+      taskState.lastFrame = undefined;
+      cached = undefined;
+    }
     for (const viewer of viewers) {
       if (viewer.ws.readyState !== WebSocket.OPEN) continue;
       if (viewer.ws.bufferedAmount > PREVIEW_MAX_BUFFERED_BYTES) {
@@ -918,6 +946,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
           viewer.ws.send(cached.encoded, { binary: true });
           viewer.lastSentStreamId = stream.streamId;
           viewer.lastSentSeq = cached.seq;
+          viewer.lastSentCallId = cached.callId;
         }
         if (viewer.ws.readyState === WebSocket.OPEN && viewer.ws.bufferedAmount <= PREVIEW_MAX_BUFFERED_BYTES) {
           this.sendJson(viewer, { type: "tick", capturedAt: frame.capturedAt });
@@ -966,6 +995,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         viewer.lastTitle = undefined;
         viewer.lastSentStreamId = undefined;
         viewer.lastSentSeq = undefined;
+        viewer.lastSentCallId = undefined;
         this.sendJson(viewer, {
           type: "state",
           taskId,
@@ -994,14 +1024,31 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
       const verified = this.verifyDeliveredCall(paused.callId, deviceId);
       if (!verified) return;
       const { taskId, status, endedAt } = verified;
-      if (!inAllowed) {
-        // Explicit target-revocation pause (`no_window`) for a call already removed from allowedCallIds:
-        // scrub any cached frame referencing that exact callId without injecting new stream state.
+      if (paused.reason === "no_window") {
+        // Explicit revocation (`no_window` with callId): only scrub a cached frame whose callId matches
+        // so a delayed revocation never wipes a newer confirmed frame for the same task.
         const taskState = stream.taskStates.get(taskId);
-        if (taskState?.lastFrame?.callId === paused.callId) {
+        const matchesCached = Boolean(taskState?.lastFrame && taskState.lastFrame.callId === paused.callId);
+        const hasNewerCached = Boolean(taskState?.lastFrame && taskState.lastFrame.callId !== paused.callId);
+        if (matchesCached && taskState) {
           taskState.lastFrame = undefined;
         }
-        return;
+        if (hasNewerCached) return;
+        if (!inAllowed) {
+          for (const viewer of this.openViewersFor(taskId, deviceId)) {
+            if (viewer.ws.readyState !== WebSocket.OPEN || viewer.status !== "live") continue;
+            if (!matchesCached && viewer.lastSentCallId !== paused.callId) continue;
+            viewer.status = "waiting";
+            viewer.lastApp = undefined;
+            viewer.lastTitle = undefined;
+            viewer.lastPauseReason = undefined;
+            viewer.lastSentStreamId = undefined;
+            viewer.lastSentSeq = undefined;
+            viewer.lastSentCallId = undefined;
+            this.sendJson(viewer, { type: "state", taskId, status: "waiting", ...deviceFields });
+          }
+          return;
+        }
       }
       if (!isEligibleTaskStatus(status, endedAt)) {
         stream.taskStates.delete(taskId);
@@ -1041,6 +1088,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         viewer.lastTitle = undefined;
         viewer.lastSentStreamId = undefined;
         viewer.lastSentSeq = undefined;
+        viewer.lastSentCallId = undefined;
         this.sendJson(viewer, {
           type: "state",
           taskId,
@@ -1075,6 +1123,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         viewer.lastTitle = undefined;
         viewer.lastSentStreamId = undefined;
         viewer.lastSentSeq = undefined;
+        viewer.lastSentCallId = undefined;
         this.sendJson(viewer, {
           type: "state",
           taskId,
@@ -1106,6 +1155,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         viewer.deviceGeneration += 1;
         viewer.lastSentStreamId = undefined;
         viewer.lastSentSeq = undefined;
+        viewer.lastSentCallId = undefined;
         reboundAny = true;
         if (previousDeviceId) previousDevices.add(previousDeviceId);
         if (!this.gateway.isOnline(step.deviceId)) {
@@ -1260,6 +1310,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         viewer.deviceGeneration += 1;
         viewer.lastSentStreamId = undefined;
         viewer.lastSentSeq = undefined;
+        viewer.lastSentCallId = undefined;
         deviceChanged = true;
         if (previousDeviceId) {
           if (!this.hasOpenViewer(viewer.taskId, previousDeviceId)) {

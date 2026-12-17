@@ -950,12 +950,17 @@ public:
         return sessionState_.hasIdentity && sessionState_.identity.sameOwner(identity);
     }
 
-    void onValidationFailure(std::optional<uint64_t> generation, std::string_view errCode) noexcept {
-        if (isBoundToGeneration(generation) &&
-            (errCode == "window_not_found" || errCode == "window_owner_pid_mismatch")) {
+    // Returns true when `generation` was permanently invalidated due to missing window or owner mismatch,
+    // including on the very first validation before `boundIdentity_` has been established.
+    bool onValidationFailure(std::optional<uint64_t> generation, std::string_view errCode) noexcept {
+        bool invalidated = false;
+        if ((isCurrentGeneration(generation) || isBoundToGeneration(generation)) &&
+            (errCode == "window_not_found" || errCode == "window_owner_pid_mismatch" || errCode == "window_gone")) {
             invalidateCurrentGeneration();
+            invalidated = true;
         }
         resetSession();
+        return invalidated;
     }
 
     void invalidateForCapture(std::optional<uint64_t> generation) noexcept {
@@ -1165,8 +1170,8 @@ public:
             std::string_view errCode;
             std::string_view errMsg;
             if (!validateTargetWindow(req.pid, req.hwnd, preIdentity, errCode, errMsg)) {
-                onValidationFailure(req.generation, errCode);
-                return makeErr(errCode, errMsg);
+                const bool invalidated = onValidationFailure(req.generation, errCode);
+                return makeErr(invalidated ? "window_gone" : errCode, errMsg);
             }
 
             if (req.generation.has_value()) {
@@ -1205,8 +1210,8 @@ public:
             const bool sameSession = sessionState_.matches(preIdentity, req.generation);
             if (!sameSession) {
                 if (!startSession(preIdentity, req.generation, errCode, errMsg)) {
-                    onValidationFailure(req.generation, errCode);
-                    return makeErr(errCode, errMsg);
+                    const bool invalidated = onValidationFailure(req.generation, errCode);
+                    return makeErr(invalidated ? "window_gone" : errCode, errMsg);
                 }
             }
 
@@ -1380,8 +1385,8 @@ public:
 
             TargetIdentity postIdentity{};
             if (!validateTargetWindow(req.pid, req.hwnd, postIdentity, errCode, errMsg)) {
-                onValidationFailure(req.generation, errCode);
-                return makeErr(errCode, errMsg);
+                const bool invalidated = onValidationFailure(req.generation, errCode);
+                return makeErr(invalidated ? "window_gone" : errCode, errMsg);
             }
             if (!preIdentity.sameOwner(postIdentity)) {
                 invalidateForCapture(req.generation);
@@ -2264,8 +2269,8 @@ private:
                             replaceWithError("screen_locked", "the Windows session is locked");
                             engine.resetSession();
                         } else if (!validateTargetWindow(captureReq->pid, captureReq->hwnd, finalIdentity, errCode, errMsg)) {
-                            replaceWithError(errCode, errMsg);
-                            engine.onValidationFailure(captureReq->generation, errCode);
+                            const bool invalidated = engine.onValidationFailure(captureReq->generation, errCode);
+                            replaceWithError(invalidated ? "window_gone" : errCode, errMsg);
                         } else if (!finalIdentity.sameOwner(response.verifiedIdentity) ||
                                    !engine.matchesBoundIdentity(captureReq->generation, finalIdentity)) {
                             replaceWithError("window_gone", "window identity changed during capture");

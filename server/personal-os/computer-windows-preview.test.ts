@@ -19,7 +19,7 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-function createFakeHelperFixture(opts: { supported?: boolean; hangWindowId?: number; hangRelease?: boolean; ignoreCancel?: boolean } = {}) {
+function createFakeHelperFixture(opts: { supported?: boolean; hangWindowId?: number; hangRelease?: boolean; releaseResult?: unknown; ignoreCancel?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "nex-win-preview-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const script = path.join(root, "fake-helper.cjs");
@@ -36,6 +36,7 @@ const JPEG = ${JSON.stringify(JPEG_320_240)};
 const SUPPORTED = ${JSON.stringify(opts.supported ?? true)};
 const HANG_WID = ${JSON.stringify(opts.hangWindowId ?? -1)};
 const HANG_RELEASE = ${JSON.stringify(opts.hangRelease ?? false)};
+const RELEASE_RESULT = ${JSON.stringify("releaseResult" in opts ? opts.releaseResult : { released: true })};
 const IGNORE_CANCEL = ${JSON.stringify(opts.ignoreCancel ?? false)};
 let activeId = null;
 const rl = readline.createInterface({ input: process.stdin });
@@ -56,7 +57,7 @@ rl.on("line", (line) => {
   if (method === "release") {
     if (HANG_RELEASE) return;
     activeId = null;
-    return send({ result: { released: true } });
+    return send({ result: RELEASE_RESULT });
   }
   if (method === "cancel") {
     const cancelled = activeId === params.id;
@@ -226,6 +227,18 @@ describe("WindowsComputerPreviewDriver and ComputerExecutor integration", () => 
     expect(await dRel.probe()).toBe(true);
     await dRel.release();
     expect(dRel.supportsPreview).toBe(false);
+
+    for (const badResult of [null, { released: false }, {}]) {
+      const fBad = createFakeHelperFixture({ releaseResult: badResult });
+      const dBad = new WindowsComputerPreviewDriver(
+        { binary: fBad.binary },
+        { expectedSha256: fBad.sha256, spawnImpl: fBad.spawnImpl, releaseTimeoutMs: 200, shutdownGraceMs: 20, reprobeBaseDelayMs: 0 },
+      );
+      cleanups.push(() => dBad.shutdown());
+      expect(await dBad.probe()).toBe(true);
+      await dBad.release();
+      expect(dBad.supportsPreview).toBe(false);
+    }
 
     const fCan = createFakeHelperFixture({ hangWindowId: 999, ignoreCancel: true });
     const dCan = new WindowsComputerPreviewDriver(

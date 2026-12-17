@@ -50,13 +50,21 @@ import { ComputerPreviewStream, type SessionCheckResult, type SocketLike } from 
 import "./computer-preview.css";
 
 export const STOP_REQUEST_TIMEOUT_MS = 10_000;
+export const STOP_TRANSPORT_TIMEOUT_MS = 15_000;
 export const STOP_CONFIRM_TIMEOUT_MS = 8_000;
 export const RESYNC_BASE_COOLDOWN_MS = 2_000;
 export const RESYNC_MAX_COOLDOWN_MS = 8_000;
 const SESSION_CHECK_TIMEOUT_MS = 5_000;
 const TASK_STATUS_TIMEOUT_MS = 5_000;
 
-const inFlightStopRequests = new Map<string, Promise<void>>();
+interface InFlightStopEntry {
+  id: number;
+  promise: Promise<void>;
+  expired: boolean;
+}
+
+let nextStopRequestId = 0;
+const inFlightStopRequests = new Map<string, InFlightStopEntry>();
 
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden");
@@ -104,25 +112,64 @@ async function defaultCheckTaskStatus(taskId: string, signal?: AbortSignal): Pro
 function getOrStartStopRequest(
   taskId: string,
   onCancelTask?: (taskId: string) => Promise<unknown>,
-): Promise<void> {
+  transportTimeoutMs = STOP_TRANSPORT_TIMEOUT_MS,
+): InFlightStopEntry {
   const existing = inFlightStopRequests.get(taskId);
-  if (existing) return existing;
-  const cancel = onCancelTask ?? ((id: string) => api("cancel", { taskId: id }));
-  let req: Promise<void>;
-  try {
-    req = Promise.resolve(cancel(taskId)) as Promise<void>;
-  } catch (error) {
-    return Promise.reject(error);
-  }
-  inFlightStopRequests.set(taskId, req);
-  void req
-    .finally(() => {
-      if (inFlightStopRequests.get(taskId) === req) {
+  if (existing && !existing.expired) return existing;
+  const id = ++nextStopRequestId;
+  // Independent transport deadline decoupled from viewer unmount so a permanently wedged
+  // POST /api/cancel eventually releases the slot and lets the user issue a fresh retry.
+  const controller = new AbortController();
+  const entry: InFlightStopEntry = { id, promise: Promise.resolve(), expired: false };
+  let settledSynchronously = false;
+  entry.promise = new Promise<void>((resolve, reject) => {
+    let done = false;
+    const cleanup = () => {
+      globalThis.clearTimeout(timer);
+      if (inFlightStopRequests.get(taskId)?.id === id) {
         inFlightStopRequests.delete(taskId);
       }
-    })
-    .catch(() => undefined);
-  return req;
+    };
+    const timer = globalThis.setTimeout(() => {
+      if (done) return;
+      done = true;
+      entry.expired = true;
+      cleanup();
+      controller.abort();
+      reject(new Error("停止请求超时，请重试"));
+    }, Math.max(1, transportTimeoutMs));
+
+    let raw: Promise<unknown>;
+    try {
+      raw = Promise.resolve(onCancelTask ? onCancelTask(taskId) : api("cancel", { taskId }, controller.signal));
+    } catch (error) {
+      done = true;
+      settledSynchronously = true;
+      cleanup();
+      reject(error);
+      return;
+    }
+    void raw.then(
+      () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve();
+      },
+      (error: unknown) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+  // Guard against unhandled rejection if the viewer unmounts before the transport deadline fires.
+  void entry.promise.catch(() => undefined);
+  if (!settledSynchronously) {
+    inFlightStopRequests.set(taskId, entry);
+  }
+  return entry;
 }
 
 function terminalEndReason(status: string | undefined): ViewerEndReason | undefined {
@@ -521,6 +568,7 @@ export function ComputerPreviewViewer({
   const stopRequestTimerRef = useRef<number | undefined>(undefined);
   const stopConfirmTimerRef = useRef<number | undefined>(undefined);
   const stopAttemptRef = useRef(0);
+  const activeStopRequestIdRef = useRef(0);
   const lastResyncAtRef = useRef<number | undefined>(undefined);
   const decodeFailureCountRef = useRef(0);
   const resyncPendingRef = useRef(false);
@@ -1077,11 +1125,13 @@ export function ComputerPreviewViewer({
       void failStop(undefined, true);
     }, requestTimeout);
 
-    // 不向取消请求传递卸载或超时 AbortSignal，并复用同 taskId 的在途请求
-    const request = getOrStartStopRequest(taskId, onCancelTask);
-    void request.then(
+    // 使用独立于视图卸载的传输期限 AbortController；同 taskId 在有效期内复用，到期后清理允许全新重试
+    const entry = getOrStartStopRequest(taskId, onCancelTask);
+    const requestId = entry.id;
+    activeStopRequestIdRef.current = requestId;
+    void entry.promise.then(
       () => {
-        if (settled || isAttemptStale(attempt)) return;
+        if (settled || entry.expired || isAttemptStale(attempt) || activeStopRequestIdRef.current !== requestId) return;
         settled = true;
         const confirmAttempt = requestTimedOut ? ++stopAttemptRef.current : attempt;
         if (requestTimedOut) {
@@ -1094,10 +1144,10 @@ export function ComputerPreviewViewer({
         startConfirmTimer(confirmAttempt);
       },
       (error: unknown) => {
-        if (settled || requestTimedOut || isAttemptStale(attempt)) return;
+        if (settled || requestTimedOut || isAttemptStale(attempt) || activeStopRequestIdRef.current !== requestId) return;
         settled = true;
         clearRequestTimer();
-        void failStop(error, false);
+        void failStop(error, entry.expired);
       },
     );
   }, [

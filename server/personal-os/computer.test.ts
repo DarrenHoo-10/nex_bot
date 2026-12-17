@@ -1326,6 +1326,29 @@ describe("computer preview target and capture", () => {
     await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { text: "hi", app: "Safari" } }] }, 1000)).rejects.toThrow("app/window");
     await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: [{ text: "1" }, { text: "2" }, { text: "3" }, { text: "4" }, { text: "5" }] }] }, 1000)).rejects.toThrow("最多支持 4");
     await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: { text: "hi", pid: winB.pid, window_id: winB.window_id }, ...winA }] }, 1000)).rejects.toThrow("冲突");
+
+    // CUA 0.68.0 wait_for and expect share Check::parse (batch_tools/locate.rs).
+    await fCua.executor.execute("run_steps", {
+      ...winA,
+      steps: [
+        { wait_for: { role: "button", name: "Save", enabled: true, timeout_ms: 5000 } },
+        { wait_for: { text: "OK", gone: true } },
+        { expect: { role: "textbox", value: "", selected: false } },
+      ],
+    }, 1000);
+    const cuaCheckSteps = fCua.calls.at(-1)!.args.steps as Array<Record<string, unknown>>;
+    expect(cuaCheckSteps).toEqual([
+      { wait_for: { role: "button", name: "Save", enabled: true, timeout_ms: 5000, pid: winA.pid, window_id: winA.window_id } },
+      { wait_for: { text: "OK", gone: true, pid: winA.pid, window_id: winA.window_id } },
+      { expect: { role: "textbox", value: "", selected: false, pid: winA.pid, window_id: winA.window_id } },
+    ]);
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: { gone: true } }] }, 1000)).rejects.toThrow("role、name 或 text");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { gone: true } }] }, 1000)).rejects.toThrow("role、name 或 text");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: { role: "button", name: "OK", gone: true, enabled: false } }] }, 1000)).rejects.toThrow("gone: true");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ expect: { text: "hi", enabled: true } }] }, 1000)).rejects.toThrow("role 或 name");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { text: "hi", timeout_ms: 10001 } }] }, 1000)).rejects.toThrow("timeout_ms");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { text: "hi", timeout_ms: -1 } }] }, 1000)).rejects.toThrow("timeout_ms");
+    await expect(fCua.executor.execute("run_steps", { ...winA, steps: [{ wait_for: { text: "hi", timeout_ms: 1.5 } }] }, 1000)).rejects.toThrow("timeout_ms");
   });
 
   it("never grants preview eligibility to batch default window A when all actions operate on B without observing A", async () => {
@@ -1366,8 +1389,9 @@ describe("computer preview target and capture", () => {
     const winA = { pid: 100111, window_id: 42 };
     const winB = { pid: 100222, window_id: 84 };
     (f.executor as unknown as { activeProvider: string }).activeProvider = "cua";
-    await f.executor.execute("get_window_state", winA, 1000);
-    await f.executor.execute("get_window_state", winB, 1000);
+    await f.executor.execute("get_window_state", winA, 1000, undefined, "call-old-a");
+    await f.executor.execute("get_window_state", winB, 1000, undefined, "call-old-b");
+    const genBeforePartial = f.executor.previewGeneration;
     f.setRunStepsStructured(() => ({
       ok: false,
       failed_step: 1,
@@ -1385,9 +1409,11 @@ describe("computer preview target and capture", () => {
         { tool: "click", args: { ...winB, x: 2, y: 2 } },
       ],
       observe: {},
-    }, 1000) as { isError?: boolean };
+    }, 1000, undefined, "call-partial") as { isError?: boolean };
     expect(outcome.isError).toBe(true);
     expect(f.calls.length).toBe(callsBefore + 1); // never replayed on partial success
+    expect(f.executor.previewTarget).toBeUndefined();
+    expect(f.executor.previewGeneration).toBe(genBeforePartial + 1);
     // Observation from a failed batch must NOT refresh winA.
     await expect(f.executor.execute("click", { ...winA, x: 1, y: 1 }, 1000)).rejects.toThrow("重新观察");
     // Only winB (failed_step 1) gained foreground eligibility.
@@ -1395,5 +1421,66 @@ describe("computer preview target and capture", () => {
     await f.executor.execute("get_window_state", winB, 1000);
     await expect(f.executor.execute("click", { ...winA, x: 1, y: 1, delivery_mode: "foreground" }, 1000)).rejects.toThrow("后台输入");
     await f.executor.execute("click", { ...winB, x: 2, y: 2, delivery_mode: "foreground" }, 1000);
+  });
+
+  it("revokes prior preview target on failed, thrown, or unknown run_steps unless generation already advanced", async () => {
+    const winA = { pid: 100111, window_id: 42 };
+    const winB = { pid: 100222, window_id: 84 };
+
+    // CUA steps[i].code without isError or ok:false still revokes the prior target.
+    const fCode = fixture();
+    (fCode.executor as unknown as { activeProvider: string }).activeProvider = "cua";
+    await fCode.executor.execute("get_window_state", winA, 1000, undefined, "call-prev-code");
+    const genCode = fCode.executor.previewGeneration;
+    fCode.setRunStepsStructured(() => ({ steps: [{ index: 0, tool: "click", code: "timeout" }] }));
+    await fCode.executor.execute("run_steps", { ...winA, steps: [{ tool: "click", args: { x: 1, y: 1 } }] }, 1000, undefined, "call-run-code");
+    expect(fCode.executor.previewTarget).toBeUndefined();
+    expect(fCode.executor.previewGeneration).toBe(genCode + 1);
+
+    // Check-only run_steps throwing an exception (empty action targets) still revokes the prior target.
+    const fThrow = fixture();
+    await fThrow.executor.execute("get_window_state", winA, 1000, undefined, "call-prev-throw");
+    const genThrow = fThrow.executor.previewGeneration;
+    fThrow.interrupt();
+    expect(await fThrow.executor.execute("run_steps", { ...winA, steps: [{ expect: { text_present: "ok" } }] }, 1000, undefined, "call-run-throw")).toMatchObject({ unknown: true });
+    expect(fThrow.executor.previewTarget).toBeUndefined();
+    expect(fThrow.executor.previewGeneration).toBe(genThrow + 1);
+
+    // Unknown completion (completion=2) on run_steps targeting another window still revokes the prior target.
+    const fUnk = fixture();
+    await fUnk.executor.execute("get_window_state", winA, 1000, undefined, "call-prev-unk");
+    await fUnk.executor.execute("get_window_state", winB, 1000, undefined, "call-prev-unk-b");
+    const genUnk = fUnk.executor.previewGeneration;
+    fUnk.unknown();
+    expect(await fUnk.executor.execute("run_steps", { ...winA, steps: [{ tool: "click", args: { x: 1, y: 1 } }] }, 1000, undefined, "call-run-unk")).toMatchObject({ unknown: true });
+    expect(fUnk.executor.previewTarget).toBeUndefined();
+    expect(fUnk.executor.previewGeneration).toBe(genUnk + 1);
+
+    // A failing run_steps must NOT clear a newer preview target that completed concurrently while awaiting callTool.
+    const fConc = new ComputerExecutor();
+    let releaseRun!: () => void;
+    let runEntered!: () => void;
+    const runReady = new Promise<void>((resolve) => { runEntered = resolve; });
+    fConc.load = async () => ({
+      async callTool(name: string): Promise<NativeResult> {
+        if (name === "get_window_state") {
+          return { text: "ok", images: [], rawJson: "{}", isError: false, structuredJson: JSON.stringify({ snapshot_id: "s00000001" }) };
+        }
+        runEntered();
+        await new Promise<void>((resolve) => { releaseRun = resolve; });
+        return { text: "timeout", images: [], rawJson: "{}", isError: true, errorCode: "timeout" };
+      },
+      async listToolsJson() { return '{"tools":[]}'; },
+      async shutdown() {},
+    });
+    await fConc.execute("get_window_state", winA, 1000, undefined, "call-older");
+    const pendingRun = fConc.execute("run_steps", { ...winA, steps: [{ tool: "click", args: { x: 1, y: 1 } }] }, 5000, undefined, "call-failing-run");
+    await runReady;
+    await fConc.execute("get_window_state", winB, 1000, undefined, "call-newer");
+    const newerGen = fConc.previewGeneration;
+    releaseRun();
+    await pendingRun;
+    expect(fConc.previewTarget).toMatchObject({ callId: "call-newer", pid: winB.pid, windowId: winB.window_id });
+    expect(fConc.previewGeneration).toBe(newerGen);
   });
 });

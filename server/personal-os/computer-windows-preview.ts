@@ -545,7 +545,10 @@ export class WindowsComputerPreviewDriver {
     if (!channel) return;
     try {
       const signal = AbortSignal.any([this.stopped.signal, AbortSignal.timeout(this.releaseTimeoutMs)]);
-      await this.sendRequest("release", {}, signal, channel);
+      const reply = await this.sendRequest("release", {}, signal, channel);
+      if (!reply || typeof reply !== "object" || Array.isArray(reply) || (reply as { released?: unknown }).released !== true) {
+        throw new Error("Windows preview helper did not confirm release");
+      }
     } catch {
       if (this.channel === channel) {
         this.disconnect(new Error("Windows preview helper release failed"), true, true);

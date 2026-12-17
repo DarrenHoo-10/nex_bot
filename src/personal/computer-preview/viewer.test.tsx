@@ -16,6 +16,7 @@ import {
   RESYNC_MAX_COOLDOWN_MS,
   STOP_CONFIRM_TIMEOUT_MS,
   STOP_REQUEST_TIMEOUT_MS,
+  STOP_TRANSPORT_TIMEOUT_MS,
 } from "./ComputerPreviewViewer";
 import { CLOSE_TRY_AGAIN, CLOSE_UNAUTHORIZED, createComputerPreviewState } from "./state";
 import type { SocketLike } from "./stream";
@@ -907,14 +908,15 @@ describe("ComputerPreviewViewer", () => {
         dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
       });
       expect(cancelSignals).toHaveLength(1);
-      expect(cancelSignals[0]).toBeUndefined();
+      expect(cancelSignals[0]).toBeInstanceOf(AbortSignal);
+      expect(cancelSignals[0]?.aborted).toBe(false);
 
       // 到达默认 10s 请求超时：不中止 POST /api/cancel，仅发起状态查询并在仍 running 时允许重试
       await act(async () => {
         vi.advanceTimersByTime(STOP_REQUEST_TIMEOUT_MS);
         await vi.advanceTimersByTimeAsync(0);
       });
-      expect(cancelSignals[0]).toBeUndefined();
+      expect(cancelSignals[0]?.aborted).toBe(false);
       expect(statusSignals).toHaveLength(1);
       expect(statusSignals[0]?.aborted).toBe(false);
 
@@ -956,7 +958,7 @@ describe("ComputerPreviewViewer", () => {
       });
       root = createRoot(container);
       expect(statusSignals[1]?.aborted).toBe(true);
-      expect(cancelSignals[0]).toBeUndefined();
+      expect(cancelSignals[0]?.aborted).toBe(false);
     } finally {
       for (const resolve of cancelResolvers) {
         resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
@@ -1127,6 +1129,136 @@ describe("ComputerPreviewViewer", () => {
     } finally {
       setTimeoutSpy.mockRestore();
       clearTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("evicts wedged stop requests after STOP_TRANSPORT_TIMEOUT_MS without aborting on unmount and isolates late replies", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(20_000);
+    const sockets: FakeSocket[] = [];
+    const cancelSignals: Array<AbortSignal | undefined> = [];
+    const cancelResolvers: Array<(res: Response) => void> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/cancel") {
+        cancelSignals.push(init?.signal ?? undefined);
+        return new Promise<Response>((resolve) => {
+          cancelResolvers.push(resolve);
+        });
+      }
+      if (url === "/api/state?view=summary") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ tasks: [{ id: "t12", status: "running" }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      throw new Error(`unexpected fetch url: ${url}`);
+    });
+
+    const mountViewer = (taskId: string, extra?: { onCancelTask?: (id: string) => Promise<unknown>; stopRequestTimeoutMs?: number }) => {
+      act(() => {
+        root.render(
+          createElement(ComputerPreviewViewer, {
+            taskId,
+            deviceId: "d1",
+            deviceName: "Win",
+            onClose: vi.fn(),
+            ...extra,
+            createSocket: () => {
+              const socket = new FakeSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          }),
+        );
+      });
+      const ws = sockets[sockets.length - 1]!;
+      act(() => {
+        ws.open();
+        ws.receive(JSON.stringify({ type: "state", taskId, status: "live", deviceId: "d1" }));
+      });
+      return document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+    };
+
+    try {
+      const d1 = mountViewer("t12");
+      act(() => {
+        d1.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      expect(cancelSignals).toHaveLength(1);
+      expect(cancelSignals[0]?.aborted).toBe(false);
+
+      // Unmounting before the transport deadline must NOT abort the in-flight cancel request.
+      act(() => {
+        vi.advanceTimersByTime(4_000);
+        root.unmount();
+      });
+      root = createRoot(container);
+      expect(cancelSignals[0]?.aborted).toBe(false);
+
+      // Reaching STOP_TRANSPORT_TIMEOUT_MS aborts the wedged request and releases the slot.
+      await act(async () => {
+        vi.advanceTimersByTime(STOP_TRANSPORT_TIMEOUT_MS - 4_000);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(cancelSignals[0]?.aborted).toBe(true);
+
+      // Remounting and clicking stop after expiry starts a brand-new POST /api/cancel; stale reply is ignored.
+      const d2 = mountViewer("t12");
+      act(() => {
+        d2.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      expect(cancelSignals).toHaveLength(2);
+      expect(cancelSignals[1]?.aborted).toBe(false);
+      await act(async () => {
+        cancelResolvers[0]!(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(d2.querySelector("button.cpv-action-btn")?.textContent).toContain("正在停止…");
+      await act(async () => {
+        cancelResolvers[1]!(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(d2.querySelector("button.cpv-action-btn")?.textContent).toContain("已请求停止…");
+
+      // Custom onCancelTask hanging past STOP_TRANSPORT_TIMEOUT_MS is also evicted for fresh retry.
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      const customResolvers: Array<() => void> = [];
+      const onCancelTask = vi.fn(() => new Promise<void>((resolve) => { customResolvers.push(resolve); }));
+      const d3 = mountViewer("t13", { onCancelTask, stopRequestTimeoutMs: 1_000 });
+      act(() => {
+        d3.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      expect(onCancelTask).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        vi.advanceTimersByTime(STOP_TRANSPORT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      act(() => {
+        d3.querySelector<HTMLButtonElement>("button.cpv-action-btn")?.click();
+      });
+      expect(onCancelTask).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        customResolvers[0]!();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(d3.querySelector("button.cpv-action-btn")?.textContent).toContain("正在停止…");
+      await act(async () => {
+        customResolvers[1]!();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(d3.querySelector("button.cpv-action-btn")?.textContent).toContain("已请求停止…");
+    } finally {
+      for (const resolve of cancelResolvers) {
+        resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      }
+      fetchSpy.mockRestore();
       vi.useRealTimers();
     }
   });

@@ -378,6 +378,7 @@ interface PreviewStream {
   lastFrameSentAt?: number;
   lastPollStartedAt?: number;
   lastPausedKey?: string;
+  pendingRevokedCallIds: string[];
   inFlight: boolean;
   inFlightCallId?: string;
   inFlightTargetGeneration?: number;
@@ -448,6 +449,8 @@ export class DeviceNode {
   private prevCpuSample?: CpuSnapshot;
   private preview?: PreviewStream;
   private previewInFlight?: Promise<void>;
+  /** Highest `previewGeneration` known to have ended with `window_gone`; survives helper restarts. */
+  private invalidatedPreviewGeneration = 0;
   bridge?: CliAgentBridge;
   private clearPreviewDedup(stream: PreviewStream) {
     stream.previousHash = undefined;
@@ -468,7 +471,13 @@ export class DeviceNode {
     stream.captureAbort?.abort();
     if (!next && previous?.callId && this.isPreviewActive(stream)) {
       // Notify Core with the revoked callId so that task's cached frame is immediately scrubbed.
-      this.sendPreviewPaused(stream, "no_window", previous.callId);
+      // Under backpressure, queue it and flush on subsequent poll cycles before sending anything else.
+      if (!this.sendPreviewPaused(stream, "no_window", previous.callId)) {
+        if (!stream.pendingRevokedCallIds.includes(previous.callId)) {
+          stream.pendingRevokedCallIds.push(previous.callId);
+          if (stream.pendingRevokedCallIds.length > 16) stream.pendingRevokedCallIds.shift();
+        }
+      }
     }
     if (!stream.inFlight && this.isPreviewActive(stream)) {
       clearTimeout(stream.nextTimer);
@@ -483,6 +492,7 @@ export class DeviceNode {
       return;
     }
     this.preview = undefined;
+    stream.pendingRevokedCallIds.length = 0;
     this.clearPreviewDedup(stream);
     clearTimeout(stream.nextTimer);
     stream.nextTimer = undefined;
@@ -541,11 +551,20 @@ export class DeviceNode {
     } catch { /* ignore send errors on closing socket */ }
     return true;
   }
+  private flushPendingRevocations(stream: PreviewStream): boolean {
+    while (stream.pendingRevokedCallIds.length > 0) {
+      const revokedId = stream.pendingRevokedCallIds[0];
+      if (!this.sendPreviewPaused(stream, "no_window", revokedId)) return false;
+      stream.pendingRevokedCallIds.shift();
+    }
+    return true;
+  }
   /** Returns `true` when socket backpressure skipped sending, so callers back off instead of looping at 0ms. */
   private async pollPreviewOnce(stream: PreviewStream): Promise<boolean> {
     if (!this.isPreviewActive(stream)) return false;
     if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return true;
     stream.lastPollStartedAt = now();
+    if (!this.flushPendingRevocations(stream)) return true;
 
     const target = this.computer.previewTarget;
     const generation = this.computer.previewGeneration;
@@ -590,6 +609,15 @@ export class DeviceNode {
       stream.lastPausedKey = undefined;
       stream.lastFrameSentAt = undefined;
     }
+    if (generation <= this.invalidatedPreviewGeneration) {
+      // Generation already reported window_gone; never recapture (even after helper restart) until a new
+      // generation is confirmed by ComputerExecutor.
+      stream.resyncPending = false;
+      if (stream.lastPausedKey !== `window_gone\0${target.callId}`) {
+        void this.computer.releasePreviewSession();
+      }
+      return !this.sendPreviewPaused(stream, "window_gone", target.callId);
+    }
 
     const prevHash = stream.resyncPending ? undefined : stream.previousHash;
     const startControlVersion = stream.controlVersion;
@@ -618,8 +646,13 @@ export class DeviceNode {
       }
       const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
       if (code === "target_changed") return false;
+      const reason = mapPreviewErrorReason(error);
+      if (reason === "window_gone") {
+        this.invalidatedPreviewGeneration = Math.max(this.invalidatedPreviewGeneration, generation);
+        void this.computer.releasePreviewSession();
+      }
       stream.resyncPending = false;
-      return !this.sendPreviewPaused(stream, mapPreviewErrorReason(error), target.callId);
+      return !this.sendPreviewPaused(stream, reason, target.callId);
     } finally {
       if (stream.captureAbort === captureAbort) {
         stream.captureAbort = undefined;
@@ -797,6 +830,7 @@ export class DeviceNode {
       allowedCallIds: nextAllowed,
       resyncPending: resync,
       seq: 0,
+      pendingRevokedCallIds: [],
       inFlight: false,
     };
     this.preview = stream;

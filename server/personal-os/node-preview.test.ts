@@ -305,7 +305,7 @@ describe("DeviceNode computer preview streaming", () => {
     expect(f.paused()).toEqual([{ type: "computer.preview.paused", streamId: "stream-p", reason: "no_window" }]);
 
     // Desktop operation → desktop_scope, deduplicated.
-    await f.sendPreview("stream-p", true, { allowedCallIds: ["call-desk", "call-win"] });
+    await f.sendPreview("stream-p", true, { allowedCallIds: ["call-desk", "call-win-1", "call-win-2", "call-win-3"] });
     await f.runComputerCall("call-desk", "get_desktop_state", {});
     await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
     expect(f.paused().map((m) => [m.reason, m.callId])).toEqual([
@@ -313,11 +313,23 @@ describe("DeviceNode computer preview streaming", () => {
       ["desktop_scope", "call-desk"],
     ]);
 
-    // Window operation with a sequence of capture error codes.
+    // window_not_found and window_owner_pid_mismatch each map to window_gone and permanently ban that generation.
+    f.setCaptureHandler(() => {
+      throw Object.assign(new Error("gone"), { code: "window_not_found" });
+    });
+    await f.runComputerCall("call-win-1", "get_window_state", { pid: 812, window_id: 100 });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(f.captureCalls).toHaveLength(1);
+
+    f.setCaptureHandler(() => {
+      throw Object.assign(new Error("owner"), { code: "window_owner_pid_mismatch" });
+    });
+    await f.runComputerCall("call-win-2", "get_window_state", { pid: 812, window_id: 100 });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(f.captureCalls).toHaveLength(2);
+
+    // Non-terminal capture error codes deduplicate and retry until recovery.
     const errors: Array<Error | null> = [
-      Object.assign(new Error("gone"), { code: "window_not_found" }),
-      Object.assign(new Error("still gone"), { code: "window_not_found" }), // deduplicated
-      Object.assign(new Error("owner"), { code: "window_owner_pid_mismatch" }), // also window_gone → deduplicated
       Object.assign(new Error("hidden"), { code: "window_not_visible" }),
       Object.assign(new Error("locked"), { code: "screen_locked" }),
       Object.assign(new Error("denied"), { code: "permission_denied" }),
@@ -328,7 +340,7 @@ describe("DeviceNode computer preview streaming", () => {
     ];
     let idx = 0;
     f.setCaptureHandler((params) => {
-      const nextErr = errors[idx++] ?? null;
+      const nextErr = idx < errors.length ? errors[idx++] : errors[errors.length - 1];
       if (nextErr) throw nextErr;
       const unchanged = params.previousHash === "same-hash";
       return {
@@ -341,12 +353,16 @@ describe("DeviceNode computer preview streaming", () => {
         ...(unchanged ? {} : { mimeType: "image/jpeg", jpeg: "cmVjb3ZlcmVk" }),
       };
     });
-    await f.runComputerCall("call-win", "get_window_state", { pid: 812, window_id: 100 });
+    await f.runComputerCall("call-win-3", "get_window_state", { pid: 812, window_id: 100 });
 
-    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * errors.length);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 1; i < errors.length; i++) {
+      await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
+    }
     expect(f.paused().map((m) => m.reason)).toEqual([
       "no_window",
       "desktop_scope",
+      "window_gone",
       "window_gone",
       "window_hidden",
       "screen_locked",
@@ -356,7 +372,7 @@ describe("DeviceNode computer preview streaming", () => {
     ]);
     // On recovery, previousHash was cleared so a full frame with jpeg was sent.
     expect(f.frames()).toHaveLength(1);
-    expect(f.frames()[0]).toMatchObject({ callId: "call-win", jpeg: "cmVjb3ZlcmVk", seq: 1 });
+    expect(f.frames()[0]).toMatchObject({ callId: "call-win-3", jpeg: "cmVjb3ZlcmVk", seq: 1 });
   });
 
   it("clears previous_hash and forces a full frame when callId or windowId changes", async () => {
@@ -784,5 +800,70 @@ describe("DeviceNode computer preview streaming", () => {
     await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
     expect(f.captureCalls).toHaveLength(1);
     expect(f.frames()).toHaveLength(1);
+  });
+
+  it("keeps an invalidated previewGeneration blocked across stream restarts until a newer target is confirmed", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const f = createNodeFixture();
+    await f.runComputerCall("call-g1", "get_window_state", { pid: 812, window_id: 100 });
+    let failFirst = true;
+    f.setCaptureHandler(() => {
+      if (failFirst) {
+        failFirst = false;
+        throw Object.assign(new Error("gone"), { code: "window_not_found" });
+      }
+      return {
+        hash: "h-new",
+        unchanged: false,
+        width: 640,
+        height: 480,
+        frame: { x: 0, y: 0, width: 640, height: 480 },
+        capturedAt: now(),
+        mimeType: "image/jpeg",
+        jpeg: "bmV3",
+      };
+    });
+    await f.sendPreview("stream-g1", true, { version: 1, allowedCallIds: ["call-g1", "call-g2"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.captureCalls).toHaveLength(1);
+    expect(f.paused().at(-1)).toMatchObject({ reason: "window_gone", callId: "call-g1" });
+
+    // Even if the stream/helper restarts with resync, the invalidated generation stays blocked.
+    await f.sendPreview("stream-g1", false);
+    await f.sendPreview("stream-g2", true, { version: 1, allowedCallIds: ["call-g1", "call-g2"], resync: true });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(f.captureCalls).toHaveLength(1);
+    expect(f.frames()).toHaveLength(0);
+
+    // Confirming a newer generation resumes capture cleanly.
+    await f.runComputerCall("call-g2", "get_window_state", { pid: 812, window_id: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.captureCalls).toHaveLength(2);
+    expect(f.frames()).toHaveLength(1);
+    expect(f.frames()[0]).toMatchObject({ callId: "call-g2", jpeg: "bmV3" });
+  });
+
+  it("queues revoked callId no_window pause under backpressure and flushes it once drained", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const f = createNodeFixture();
+    await f.runComputerCall("call-rev", "get_window_state", { pid: 812, window_id: 100 });
+    await f.sendPreview("stream-rev", true, { version: 1, allowedCallIds: ["call-rev"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.frames()).toHaveLength(1);
+
+    f.ws.bufferedAmount = PREVIEW_MAX_BUFFERED_BYTES + 1;
+    f.node.computer.clearPreviewTarget();
+    expect(f.paused()).toHaveLength(0);
+
+    f.ws.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
+    expect(f.paused()[0]).toEqual({
+      type: "computer.preview.paused",
+      streamId: "stream-rev",
+      callId: "call-rev",
+      reason: "no_window",
+    });
   });
 });
