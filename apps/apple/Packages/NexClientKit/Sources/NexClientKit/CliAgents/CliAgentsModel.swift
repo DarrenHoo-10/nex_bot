@@ -80,6 +80,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var seenGeneration = 0
     public private(set) var deletedKeys: Set<CliSessionKey> = []
     private var pendingRemovals: [CliSessionKey: UUID] = [:]
+    private var pendingHides: [CliSessionKey: Int] = [:]
     public var removalError: String?
     public private(set) var requests = CliRequestStore()
     @ObservationIgnored private var listBatch: (devices: [CliDevice], sessions: [CliSession])?
@@ -212,6 +213,38 @@ public final class CliAgentsModel {
         let counts = pendingCounts
         let starting = Set(launches.compactMap(\.target))
         return launches.map(CliLaunches.row) + sessions.filter { !starting.contains($0.key) && pendingRemovals[$0.key] == nil }.map { CliSessions.asked($0, pending: counts[$0.key] ?? 0) }
+    }
+
+    /// True when the current account scope is authorized so `sessions` belongs to the active account.
+    public var isScopeAuthorized: Bool { authorized }
+
+    /// Session keys temporarily hidden while a workbench archive or delete request is in flight.
+    public var pendingRemovalKeys: Set<CliSessionKey> { Set(pendingRemovals.keys) }
+
+    /// Non-archived, non-deleted, non-side session keys currently visible for display (excludes in-flight removals and hides).
+    public var visiblePinnableSessionKeys: Set<CliSessionKey> {
+        Set(
+            displaySessions
+                .filter { !isDeleted($0) && !isArchived($0) && !isSideSession($0) && !CliLaunches.isLaunchKey($0.key) }
+                .map(\.key)
+        )
+    }
+
+    /// Authoritative session keys eligible to stay pinned in persistence (keeps sessions with in-flight removals or optimistic hides).
+    public var authoritativePinnableSessionKeys: Set<CliSessionKey> {
+        Set(
+            sessions
+                .filter { session in
+                    guard !isDeleted(session), !isSideSession(session), !CliLaunches.isLaunchKey(session.key) else {
+                        return false
+                    }
+                    if isArchived(session) && pendingHides[session.key] == nil {
+                        return false
+                    }
+                    return true
+                }
+                .map(\.key)
+        )
     }
 
     /// The launch the selection points at, while it is being started.
@@ -394,7 +427,7 @@ public final class CliAgentsModel {
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); telemetries.removeAll()
         previousRequestIds = nil; previousStates = nil
-        deletedKeys.removeAll(); pendingRemovals.removeAll(); removalError = nil
+        deletedKeys.removeAll(); pendingRemovals.removeAll(); pendingHides.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
         attention = nil
         clearBoard()
@@ -1626,6 +1659,17 @@ public final class CliAgentsModel {
         }
         let targetKeys = unique.filter { before[$0] != nil }
         guard !targetKeys.isEmpty else { return }
+        let optimisticHiddenKeys = hidden ? targetKeys.filter { before[$0] == false } : []
+        for key in optimisticHiddenKeys { pendingHides[key, default: 0] += 1 }
+        defer {
+            for key in optimisticHiddenKeys {
+                if let count = pendingHides[key], count > 1 {
+                    pendingHides[key] = count - 1
+                } else {
+                    pendingHides[key] = nil
+                }
+            }
+        }
         sessions = updated
         let client = clientProvider()
         do {
