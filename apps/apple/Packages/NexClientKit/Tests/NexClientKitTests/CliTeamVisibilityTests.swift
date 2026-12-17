@@ -9,6 +9,16 @@ final class CliTeamVisibilityTests: XCTestCase {
         return try JSONDecoder().decode(CliTeamWorkerView.self, from: Data(json.utf8))
     }
 
+    func testPendingRequestIsOptionalAndDecodesTerminalTrust() throws {
+        XCTAssertNil(try worker("").pendingRequest)
+        let current = try worker(#","pendingRequest":{"id":"q1","kind":"question","tool":"TerminalPrompt","summary":"Trust?","trust":true}"#)
+        XCTAssertEqual(current.pendingRequest?.kind, .question)
+        XCTAssertEqual(current.pendingRequest?.trust, true)
+        let permission = try worker(#","pendingRequest":{"id":"p1","kind":"permission","tool":"Bash","summary":"读取项目文件"}"#)
+        XCTAssertEqual(permission.pendingRequest?.summary, "读取项目文件")
+        XCTAssertNil(permission.pendingRequest?.trust)
+    }
+
     func testUnusedStoppedWorkerIsHidden() throws {
         let unused = try worker(#","unused":true"#)
         XCTAssertTrue(unused.unused)

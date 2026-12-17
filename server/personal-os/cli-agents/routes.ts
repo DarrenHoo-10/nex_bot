@@ -523,6 +523,15 @@ export class CliAgentRoutes {
     const teams = this.extras.teams;
     if (!teams) return cliErrorResult("not_found");
     if (route.action === "stop-worker") return { status: 200, body: { run: await teams.stopWorkerByUser(request.sessionId, route.runId, route.workerName) } };
+    if (route.action === "retry-worker") {
+      const { requestId, engine, model, effort } = request.data ?? {};
+      if (typeof requestId !== "string" || !requestId.trim() || requestId.length > 128 ||
+        (engine !== undefined && !isCliEngine(engine)) ||
+        (model !== undefined && model !== "" && !isCliModel(model)) ||
+        (effort !== undefined && (typeof effort !== "string" || effort.length > 32))) return cliErrorResult("invalid");
+      const run = await teams.retryWorkerByUser(request.sessionId, route.runId, route.workerName, { requestId, engine, model, effort });
+      return { status: 200, body: { run } };
+    }
     if (route.action === "pause") return { status: 200, body: { run: teams.pauseRun(request.sessionId, route.runId) } };
     if (route.action === "resume") return { status: 200, body: { run: teams.resumeRun(request.sessionId, route.runId) } };
     return { status: 200, body: { run: await teams.cancelRun(request.sessionId, route.runId) } };
@@ -1200,16 +1209,19 @@ const PUT_ROUTES = new Set([
 
 type TeamPostRoute =
   | { action: "pause" | "resume" | "cancel"; runId: string }
-  | { action: "stop-worker"; runId: string; workerName: string };
+  | { action: "stop-worker" | "retry-worker"; runId: string; workerName: string };
 
 const TEAM_RUN_ACTION_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/(pause|resume|cancel)$/;
-const TEAM_WORKER_STOP_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/workers\/([a-z0-9._-]{1,64})\/stop$/;
+const TEAM_WORKER_ACTION_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/workers\/([a-z0-9._-]{1,64})\/(stop|retry)$/;
 
 function parseTeamPostRoute(pathname: string): TeamPostRoute | null {
   const runMatch = TEAM_RUN_ACTION_RE.exec(pathname);
   if (runMatch) return { action: runMatch[2] as "pause" | "resume" | "cancel", runId: decodeURIComponent(runMatch[1]!) };
-  const workerMatch = TEAM_WORKER_STOP_RE.exec(pathname);
-  if (workerMatch) return { action: "stop-worker", runId: decodeURIComponent(workerMatch[1]!), workerName: decodeURIComponent(workerMatch[2]!) };
+  const workerMatch = TEAM_WORKER_ACTION_RE.exec(pathname);
+  if (workerMatch) return {
+    action: workerMatch[3] === "retry" ? "retry-worker" : "stop-worker",
+    runId: decodeURIComponent(workerMatch[1]!), workerName: decodeURIComponent(workerMatch[2]!),
+  };
   return null;
 }
 

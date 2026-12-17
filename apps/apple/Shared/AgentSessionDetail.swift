@@ -947,7 +947,9 @@ struct AgentSessionDetail: View {
                     onPause: { try await model.pauseTeam($0) },
                     onResume: { try await model.resumeTeam($0) },
                     onCancel: { try await model.cancelTeam($0) },
-                    onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) }
+                    onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
+                    onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
+                    onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) }
                 )
                 .navigationTitle("协作")
                 .navigationBarTitleDisplayMode(.inline)
@@ -1098,7 +1100,9 @@ struct AgentSessionDetail: View {
                             onPause: { try await model.pauseTeam($0) },
                             onResume: { try await model.resumeTeam($0) },
                             onCancel: { try await model.cancelTeam($0) },
-                            onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) }
+                            onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
+                            onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
+                            onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) }
                         )
                         .frame(width: 360, height: 420)
                     }

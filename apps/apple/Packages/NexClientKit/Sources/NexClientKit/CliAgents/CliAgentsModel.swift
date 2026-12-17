@@ -508,6 +508,11 @@ public final class CliAgentsModel {
         else { await refreshTeams() }
     }
 
+    public func retryTeamWorker(runId: String, workerName: String) async throws {
+        if let updated = try await clientProvider().cliRetryTeamWorker(runId: runId, workerName: workerName) { mergeTeamRun(updated) }
+        else { await refreshTeams() }
+    }
+
     public func refreshWorkbench() async { await refresh() }
 
     // MARK: Task Board
@@ -1676,9 +1681,17 @@ public final class CliAgentsModel {
     public func answer(_ request: CliRequest, decision: CliDecision, selection: CliRequestStore.Selection = [:], other: CliRequestStore.OtherAnswers = [:], always: Bool = false) async throws {
         let answers = decision == .allow && request.kind == .question ? CliRequestStore.answers(request.questions ?? [], selection, other: other) : nil
         let forSession = always && decision == .allow && request.offersAlways
-        try await clientProvider().cliAnswer(id: request.id, decision: decision, answers: answers, always: forSession)
+        try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
+    }
+
+    public func answerTeamPermission(key: CliSessionKey, id: String, decision: CliDecision) async throws {
+        try await submitAnswer(key: key, id: id, decision: decision, answers: nil, always: false)
+    }
+
+    private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws {
+        try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
         touch()
-        requests.markAnswered(request.key, request.id, decision, always: forSession)
+        requests.markAnswered(key, id, decision, always: always)
         scheduleExpiry()
     }
 

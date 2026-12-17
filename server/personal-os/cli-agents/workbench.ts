@@ -1107,7 +1107,8 @@ export class CliAgentWorkbench {
       return;
     }
     if (session.state === "running" || session.state === "waiting" || this.hub.busy(key) || this.replacingTurn.has(key)) return;
-    if (isCompact(head) && this.pendingRequests(key).length) return;
+    // A busy team send may already be queued when a startup dialog appears.
+    if ((isCompact(head) || String(head.request_id).startsWith("team-mail:")) && this.pendingRequests(key).length) return;
     const claimed = Number(this.store.run(
       "UPDATE cli_agent_outbox SET status='claimed',version=version+1,updated_at=? WHERE id=? AND status='pending'",
       now(), head.id,

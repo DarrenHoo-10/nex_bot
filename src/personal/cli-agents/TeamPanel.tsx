@@ -1,8 +1,11 @@
 // Floating collaboration ("协作") panel anchored to the lead session header.
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Eye, PanelRight, Pause, Play, Square, XCircle } from "lucide-react";
-import { cliPermissionLabel, type CliSessionKey } from "../../../shared/cli-agents";
+import { cliPermissionLabel, hasCliFeature, type CliAnswerDecision, type CliDeviceView, type CliEngine, type CliSessionKey } from "../../../shared/cli-agents";
 import { userErrorText } from "../../lib/http-errors";
+import { fetchTeamSettings } from "./api";
+import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
+import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { useCliSessionActions } from "./session-actions";
 import {
@@ -11,6 +14,7 @@ import {
   isWorkerLive,
   TEAM_RUN_STATUS_LABEL,
   TEAM_WORKER_STATUS_LABEL,
+  type CliTeamRetryOptions,
   type CliTeamRunView,
   type CliTeamWorkerView,
 } from "./team";
@@ -23,6 +27,9 @@ export interface TeamPanelProps {
   onResume(runId: string): Promise<void>;
   onCancel(runId: string): Promise<void>;
   onStopWorker(runId: string, workerName: string): Promise<void>;
+  onRetryWorker?(runId: string, workerName: string, options?: CliTeamRetryOptions): Promise<void>;
+  onAnswer?(key: CliSessionKey, id: string, decision: CliAnswerDecision): Promise<void>;
+  device?: CliDeviceView;
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
   onPin?(key: CliSessionKey): void;
 }
@@ -60,6 +67,36 @@ function contextPercent(worker: CliTeamWorkerView): string | null {
   return `${pct}%`;
 }
 
+function RetryPicker({ engines, device, disabled, onRetry, onCancel }: {
+  engines: CliEngine[];
+  device?: CliDeviceView;
+  disabled: boolean;
+  onRetry(options: CliTeamRetryOptions): void;
+  onCancel(): void;
+}) {
+  const [engine, setEngine] = useState(engines[0]!);
+  const [choice, setChoice] = useState<LaunchChoice>({ model: "", effort: "" });
+  return (
+    <div className="na-team-worker-body">
+      <div className="na-team-worker-meta">
+        <select aria-label="引擎" value={engine} disabled={disabled} onChange={(event) => {
+          setEngine(event.target.value as CliEngine);
+          setChoice({ model: "", effort: "" });
+        }}>
+          {engines.map((entry) => <option key={entry} value={entry}>{AGENT_LABEL[entry]}</option>)}
+        </select>
+        {device && hasCliFeature(device.cliAgents, "models") ? (
+          <CliModelMenu key={engine} deviceId={device.id} engine={engine} live choice={choice} onChange={setChoice} disabled={disabled} />
+        ) : null}
+      </div>
+      <div className="na-team-worker-meta">
+        <button type="button" className="text-button" disabled={disabled} onClick={() => onRetry({ engine, ...choice })}>确认重试</button>
+        <button type="button" className="text-button" disabled={disabled} onClick={onCancel}>取消</button>
+      </div>
+    </div>
+  );
+}
+
 function WorkerRow({
   worker,
   runId,
@@ -68,6 +105,8 @@ function WorkerRow({
   busyKey,
   onOpen,
   onStop,
+  onAnswer,
+  children,
   onPeek,
   onPin,
 }: {
@@ -78,6 +117,8 @@ function WorkerRow({
   busyKey: string | null;
   onOpen(key: CliSessionKey): void;
   onStop(runId: string, name: string): void;
+  onAnswer?(key: CliSessionKey, id: string, decision: CliAnswerDecision): void;
+  children?: ReactNode;
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
   onPin?(key: CliSessionKey): void;
 }) {
@@ -87,6 +128,8 @@ function WorkerRow({
   const stopping = busyKey === `stop:${runId}:${worker.name}`;
   const permLabel = cliPermissionLabel(worker.engine, worker.permissions);
   const reason = worker.status === "failed" ? failedReason(worker) : null;
+  const { pendingRequest, sessionKey } = worker;
+  const summary = pendingRequest?.trust ? "等你确认目录信任" : pendingRequest?.summary || pendingRequest?.tool;
   return (
     <div
       className="na-team-worker-item"
@@ -160,6 +203,22 @@ function WorkerRow({
           <ChevronRight size={14} className="na-team-worker-chevron" aria-hidden="true" />
         ) : null}
       </div>
+      {pendingRequest && sessionKey ? (
+        <>
+          <div className="na-team-worker-top"><strong title={pendingRequest.summary}>{summary}</strong></div>
+          <div className="na-team-worker-slot">
+            {pendingRequest.kind === "permission" && onAnswer ? (
+              <>
+                <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "allow")}>允许</button>
+                <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "deny")}>拒绝</button>
+              </>
+            ) : (
+              <button type="button" className="text-button" onClick={() => onOpen(sessionKey)}>去处理</button>
+            )}
+          </div>
+        </>
+      ) : null}
+      {children}
     </div>
   );
 }
@@ -225,6 +284,9 @@ export function TeamPanel({
   onResume,
   onCancel,
   onStopWorker,
+  onRetryWorker,
+  onAnswer,
+  device,
   onPeek: peekProp,
   onPin: pinProp,
 }: TeamPanelProps) {
@@ -234,6 +296,7 @@ export function TeamPanel({
   const onPin = pinProp ?? actions?.pin;
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [picker, setPicker] = useState<{ workerId: string; engines: CliEngine[] } | null>(null);
   const [error, setError] = useState("");
 
   const activeRun = runs.find((run) => isRunLive(run.status));
@@ -254,6 +317,31 @@ export function TeamPanel({
     } finally {
       setBusyKey(null);
     }
+  }
+
+  function retryControls(worker: CliTeamWorkerView) {
+    if (!onRetryWorker || worker.status !== "failed" || activeRun?.status !== "active") return null;
+    const retry = (options?: CliTeamRetryOptions) => void runAction(`retry:${worker.id}`, async () => {
+      await onRetryWorker(worker.runId, worker.name, options);
+      setPicker(null);
+    });
+    if (picker?.workerId === worker.id) {
+      return <RetryPicker engines={picker.engines} device={device} disabled={!!busyKey} onRetry={retry} onCancel={() => setPicker(null)} />;
+    }
+    const choose = () => void runAction(`engines:${worker.id}`, async () => {
+      const settings = await fetchTeamSettings();
+      const engines = settings.installedEngines.filter((engine) => settings.enabledEngines.includes(engine)
+        && (!device?.cliAgents || device.cliAgents.engines.includes(engine)));
+      if (!engines.length) throw new Error("没有可用的协作引擎");
+      engines.sort((a, b) => Number(a === worker.engine) - Number(b === worker.engine));
+      setPicker({ workerId: worker.id, engines });
+    });
+    return (
+      <div className="na-team-worker-meta">
+        <button type="button" className="text-button" disabled={!!busyKey} onClick={() => retry()}>重试</button>
+        <button type="button" className="text-button" disabled={!!busyKey} onClick={choose}>换引擎重试</button>
+      </div>
+    );
   }
 
   return (
@@ -297,9 +385,12 @@ export function TeamPanel({
                   busyKey={busyKey}
                   onOpen={onOpenSession}
                   onStop={(runId, name) => void runAction(`stop:${runId}:${name}`, () => onStopWorker(runId, name))}
+                  onAnswer={onAnswer && ((key, id, decision) => void runAction(`answer:${id}`, () => onAnswer(key, id, decision)))}
                   onPeek={onPeek}
                   onPin={onPin}
-                />
+                >
+                  {retryControls(worker)}
+                </WorkerRow>
               ))}
             </div>
 
