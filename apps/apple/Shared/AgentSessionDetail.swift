@@ -35,6 +35,11 @@ enum AgentDrafts {
     }
 }
 
+/// The conversation column (transcript above the composer): the composer measures the room above it here.
+private enum AgentConversationSpace {
+    static let name = "agentConversation"
+}
+
 private enum AgentSidePaneMode: Hashable {
     case terminal
     case inspector
@@ -293,6 +298,7 @@ struct AgentSessionDetail: View {
     @State private var revision: AgentRevision?
     @State private var branchingSession = false
     @State private var branchError: String?
+    @State private var terminalError: String?
     @State private var executionTarget: CliAgentsModel.ExecutionTarget?
 
     // Right side pane & Team panel state
@@ -304,14 +310,12 @@ struct AgentSessionDetail: View {
     /// Once opened for this session, the terminal view stays mounted (hidden when closed) so PTY survives tab/panel toggles.
     @State private var terminalMounted = false
     @State private var inspectorTab: AgentWorkbenchTab = .git
-    @State private var noteDraft: AgentNoteDraft?
     @State private var notes: [CliNote] = []
     @State private var sideChatPrefill: String?
     @State private var previewingPastedCard: PastedTextCard?
     @State private var expandPastedCardRequest: PastedTextCard?
     @State private var noteFocusRequest = 0
     #if os(iOS)
-    @State private var focusAfterInspector = false
     #endif
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
@@ -383,6 +387,7 @@ struct AgentSessionDetail: View {
         }
         .onAppear {
             model.openSession(key)
+            consumePendingTerminal()
         }
         .onDisappear {
             model.closeSession(key)
@@ -434,6 +439,13 @@ struct AgentSessionDetail: View {
             teamPanelOpen = false
             confirmingCancelDispatch = nil
             actionError = ""
+            consumePendingTerminal()
+        }
+        .onChange(of: session?.terminal) { _, _ in
+            consumePendingTerminal()
+        }
+        .onChange(of: model.pendingTerminalKey) { _, _ in
+            consumePendingTerminal()
         }
         .alert(
             "取消派活",
@@ -470,6 +482,11 @@ struct AgentSessionDetail: View {
         } message: {
             Text(branchError ?? "")
         }
+        .alert("无法打开终端", isPresented: Binding(get: { terminalError != nil }, set: { if !$0 { terminalError = nil } })) {
+            Button("知道了", role: .cancel) { terminalError = nil }
+        } message: {
+            Text(terminalError ?? "")
+        }
         .sheet(isPresented: $forking, onDismiss: {
             forkItemId = nil
             branchedChat = nil
@@ -489,6 +506,46 @@ struct AgentSessionDetail: View {
                         openAssistant(result.botId)
                     }
                 }
+            }
+        }
+    }
+
+    private func canMaterializeTerminal(_ session: CliSession) -> Bool {
+        model.workbenchMeta[session.key]?.hasPendingHandoff == true && session.engine != .agy && session.engine != .zcode
+    }
+
+    private func consumePendingTerminal() {
+        guard model.pendingTerminalKey == key else { return }
+        if let session, CliSessions.canAttach(session) {
+            model.pendingTerminalKey = nil
+            openTerminalPane()
+        }
+    }
+
+    private func openTerminalOrMaterialize(_ session: CliSession, attach: Bool) {
+        if attach || !canMaterializeTerminal(session) {
+            openTerminalPane()
+            return
+        }
+        let pendingPerm = AgentDrafts.permissions[session.key]?.pending == true ? AgentDrafts.permissions[session.key]?.mode : nil
+        let pendingModel = AgentDrafts.models[session.key]
+        let pendingEffort = AgentDrafts.efforts[session.key]
+        Task {
+            do {
+                let res = try await model.materializeHandoff(session.key, effort: pendingEffort, model: pendingModel, permissions: pendingPerm)
+                AgentDrafts.adopt(from: session.key, to: res.key)
+                if let pendingPerm, res.permissions == pendingPerm {
+                    AgentDrafts.permissions[res.key] = (pendingPerm, false)
+                }
+                if res.key != key {
+                    model.pendingTerminalKey = res.key
+                    onKeyChange(res.key)
+                } else {
+                    model.pendingTerminalKey = res.key
+                    consumePendingTerminal()
+                }
+            } catch {
+                terminalError = CliErrorText.text(for: error, fallback: "无法启动待交接终端")
             }
         }
     }
@@ -706,23 +763,23 @@ struct AgentSessionDetail: View {
                 revision: $revision,
                 onSelectSession: { onKeyChange($0) },
                 branching: branchingSession,
-                branch: canForkCliSession ? { _ in
+                branch: canForkCliSession ? { itemId in
                     guard !branchingSession else { return }
                     branchingSession = true
+                    // the branch ends at this reply where the computer can cut a session; older ones carry it whole
+                    let forkAt: CliForkPoint? = model.device(session.deviceId)?.cliAgents?.features.contains("forkAt") == true
+                        ? CliForkPoint(itemId: itemId, turnId: model.transcript(key).items.first { $0.id == itemId }?.turnId)
+                        : nil
                     Task {
                         defer { branchingSession = false }
                         do {
-                            let forkedKey = try await model.forkWorkbenchSession(session, title: "", kind: .fork, requestId: UUID().uuidString)
+                            let forkedKey = try await model.forkWorkbenchSession(session, title: "", kind: .fork, requestId: UUID().uuidString, forkAt: forkAt)
                             onKeyChange(forkedKey)
                         } catch {
                             branchError = CliErrorText.text(for: error, fallback: "分支会话启动失败")
                         }
                     }
-                } : nil,
-                onNote: { item in
-                    noteDraft = AgentNoteDraft(messageId: item.id, quote: item.text)
-                    openInspector(.notes)
-                }
+                } : nil
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(key)
@@ -809,7 +866,6 @@ struct AgentSessionDetail: View {
                 onPreviewPastedCard: { openPastedTextPreview($0) },
                 noteFocusRequest: noteFocusRequest,
                 editingRevision: revision != nil,
-                onOpenNotes: { openInspector(.notes) },
                 onOpenInSide: CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil ? { text in
                     sideChatPrefill = text
                     openInspector(.sideChats)
@@ -826,6 +882,7 @@ struct AgentSessionDetail: View {
             #endif
         }
         .background(Theme.nexAgentCanvas)
+        .coordinateSpace(.named(AgentConversationSpace.name))
 
         if let activeModalCard, !modalMinimized {
             #if os(iOS)
@@ -890,18 +947,13 @@ struct AgentSessionDetail: View {
         }
         .toolbar { sessionToolbar(session, teamRuns: teamRuns, sideCount: sideCount, launch: launch, regular: regular, pagedExecution: pagedExecution) }
         // iPhone only: iPad shows the workspace, pasted text and the team in the side panel or a popover.
-        .sheet(isPresented: Binding(get: { !regular && sidePaneOpen && sidePaneMode == .inspector }, set: { if !$0 { sidePaneOpen = false } }), onDismiss: {
-            if focusAfterInspector { focusAfterInspector = false; noteFocusRequest += 1 }
-        }) {
+        .sheet(isPresented: Binding(get: { !regular && sidePaneOpen && sidePaneMode == .inspector }, set: { if !$0 { sidePaneOpen = false } })) {
             AgentWorkbenchInspector(
                 model: model,
                 session: session,
                 tab: $inspectorTab,
-                noteDraft: $noteDraft,
-                notes: $notes,
                 sideChatPrefill: $sideChatPrefill,
-                onNoteSaved: { focusAfterInspector = true },
-                onOpenTerminal: attach ? { openTerminalPane() } : nil,
+                onOpenTerminal: (attach || canMaterializeTerminal(session)) ? { openTerminalOrMaterialize(session, attach: attach) } : nil,
                 onClose: { sidePaneOpen = false }
             )
         }
@@ -1135,15 +1187,9 @@ struct AgentSessionDetail: View {
                     model: model,
                     session: session,
                     tab: $inspectorTab,
-                    noteDraft: $noteDraft,
-                    notes: $notes,
                     sideChatPrefill: $sideChatPrefill,
-                    onNoteSaved: {
-                        if overlay { sidePaneOpen = false }
-                        noteFocusRequest += 1
-                    },
                     executionTarget: executionTarget,
-                    onOpenTerminal: attach ? { openTerminalPane() } : nil,
+                    onOpenTerminal: (attach || canMaterializeTerminal(session)) ? { openTerminalOrMaterialize(session, attach: attach) } : nil,
                     onClose: { sidePaneOpen = false }
                 )
             }
@@ -1313,7 +1359,7 @@ struct AgentSessionDetail: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(sidePaneOpen && sidePaneMode == .inspector ? "收起工作区面板" : "展开 Git 工作区 / 笔记 / 侧聊")
+                .help(sidePaneOpen && sidePaneMode == .inspector ? "收起工作区面板" : "展开 Git 工作区 / 侧聊")
                 .accessibilityLabel("Git 工作区")
             }
             .workspaceHeaderRow()
@@ -2429,7 +2475,7 @@ private struct AgentTranscript: View {
                 proxy: proxy
             )
         }
-        .defaultScrollAnchor(.bottom)
+        .modifier(InitialBottomScrollModifier())
         .onTapGesture { selectedMessageID = nil }
         .onKeyPress(.escape) {
             guard selectedMessageID != nil else { return .ignored }
@@ -3464,9 +3510,9 @@ private struct AgentReplyText: View {
                 quoted.text = displayedText
                 onNote(quoted)
             } label: {
-                AgentReplyActionLabel(title: "笔记", symbol: "note.text.badge.plus")
+                AgentReplyActionLabel(title: "注释", symbol: "text.bubble")
             }
-            .help("添加到会话笔记").accessibilityLabel("记笔记")
+            .help("添加注释，随下一条消息发送").accessibilityLabel("添加注释")
         }
     }
 
@@ -3717,7 +3763,7 @@ struct AgentExecutionDetails: View {
                         })
                     }
                     .coordinateSpace(name: "execution-log")
-                    .defaultScrollAnchor(.bottom)
+                    .modifier(InitialBottomScrollModifier())
                     #if os(iOS)
                     .scrollDismissesKeyboard(.interactively)
                     #endif
@@ -4959,7 +5005,6 @@ private struct AgentComposer: View {
     let onPreviewPastedCard: (PastedTextCard) -> Void
     let noteFocusRequest: Int
     let editingRevision: Bool
-    let onOpenNotes: () -> Void
     var onOpenInSide: ((String) -> Void)? = nil
     var onWillSend: (() -> Void)? = nil
     let onKeyChange: (CliSessionKey) -> Void
@@ -4981,6 +5026,13 @@ private struct AgentComposer: View {
     @State private var effort: String?
     @State private var chosenModel = ""
     @State private var showingSkills = false
+    #if os(iOS)
+    /// The context window card, drawn above the box like Web's (Android, Windows) instead of an arrowed popover.
+    @State private var contextOpen = false
+    @State private var contextAccountID: String?
+    /// How far the box's top is below the conversation's top: the card's room.
+    @State private var roomAbove: CGFloat = 0
+    #endif
     /// The picked skill as a removable chip (`/name`, Codex `$name`), sent ahead of the message as on Web.
     @State private var skill = ""
     @State private var skillQuery = ""
@@ -5308,6 +5360,10 @@ private struct AgentComposer: View {
                     .zIndex(1)
                 }
                 composerCard(running: canStop, stopped: session.state == .stopped)
+                    #if os(iOS)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(AgentConversationSpace.name)).minY } action: { roomAbove = $0 }
+                    .overlay(alignment: .topTrailing) { contextCard }
+                    #endif
                     .zIndex(2)
             }
             let issue = sending || model.hasCompact(session.key) ? error : (compactIssue ?? error)
@@ -5324,12 +5380,12 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 4)
             }
         }
-        #if os(macOS)
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
+        #if os(macOS)
         .padding(.horizontal, 18).padding(.top, showCompanions ? 18 : 4).padding(.bottom, 14)
         #else
-        .padding(.horizontal, 12).padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
+        .padding(.horizontal, 16).padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
         #endif
         .onAppear {
             AgentDrafts.adopt(from: model.launchedFrom[session.key], to: session.key)
@@ -5346,6 +5402,9 @@ private struct AgentComposer: View {
         .onChange(of: session.key) { _, nextKey in
             showingSkills = false
             skill = ""
+            #if os(iOS)
+            contextOpen = false
+            #endif
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
             permission = AgentDrafts.permissions[nextKey]
             pendingSendRetry = nil
@@ -5421,7 +5480,7 @@ private struct AgentComposer: View {
                 composerFocused = true
             }
         }
-        .task(id: canSetOnResume || canSetOnSend) {
+        .task(id: "\(canSetOnResume || canSetOnSend)\n\(model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId ?? "")") {
             await reloadModels()
         }
         .onChange(of: draftPresence, initial: true) { _, state in
@@ -5432,21 +5491,69 @@ private struct AgentComposer: View {
         }
     }
 
+    private var contextPanel: Binding<Bool>? {
+        #if os(iOS)
+        return $contextOpen
+        #else
+        return nil
+        #endif
+    }
+
     #if os(iOS)
+    /// Web's context card (Android, Windows): no arrow, right edge on the box's right edge, just above the box, as wide
+    /// as 448pt. Too tall for the room above the box (keyboard up), it scrolls. A touch anywhere above closes it, like a
+    /// click outside does on Web.
+    @ViewBuilder private var contextCard: some View {
+        if contextOpen {
+            let room = max(200, roomAbove - 10)
+            ZStack(alignment: .bottomTrailing) {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in contextOpen = false })
+                    .accessibilityHidden(true)
+                AgentTelemetryPopover(
+                    usage: session.context,
+                    modelName: chosenModel.isEmpty ? session.model : chosenModel,
+                    telemetry: telemetry,
+                    selectedAccountID: $contextAccountID,
+                    refreshQuotas: refreshQuotas,
+                    contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
+                    onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
+                    compactDisabled: compactDisabled,
+                    onClose: { contextOpen = false }
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+                .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+                .padding(.bottom, 8)
+                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .bottomTrailing)))
+            }
+            .frame(height: room, alignment: .bottomTrailing)
+            .frame(maxWidth: .infinity, alignment: .bottomTrailing)
+            // the whole layer sits on top of the box: its bottom edge on the box's top edge
+            .alignmentGuide(.top) { $0[.bottom] }
+        }
+    }
+
     /// Anchored to the model chip like Web's menu: a popover on iPad, a sheet on iPhone.
     private var modelOptions: some View {
-        AgentComposerModelOptions(
-            catalog: catalog,
-            model: $chosenModel,
-            levels: effortLevels,
-            selection: selectedEffort,
-            chooseEffort: setEffort,
-            loading: loadingModels,
-            error: modelError,
-            disabled: modelChipBlocked,
-            note: modelChipBlocked ? modelChipBlockedNote : "",
-            onRetry: { Task { await reloadModels() } }
-        )
+        VStack(spacing: 0) {
+            AgentInspectorAccountRow(model: model, session: session)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+            AgentComposerModelOptions(
+                catalog: catalog,
+                model: $chosenModel,
+                levels: effortLevels,
+                selection: selectedEffort,
+                chooseEffort: setEffort,
+                loading: loadingModels,
+                error: modelError,
+                disabled: modelChipBlocked,
+                note: modelChipBlocked ? modelChipBlockedNote : "",
+                onRetry: { Task { await reloadModels() } }
+            )
+        }
     }
     #endif
 
@@ -5639,6 +5746,10 @@ private struct AgentComposer: View {
                         .textFieldStyle(.plain)
                         .font(Theme.font(14))
                         .focused($composerFocused)
+                        #if os(iOS)
+                        // typing closes the context card, as a click outside does on Web
+                        .onChange(of: composerFocused) { _, focused in if focused { contextOpen = false } }
+                        #endif
                         .frame(minHeight: 34, alignment: .topLeading)
                         .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
                         .onSubmit { if canSend { Task { await send() } } }
@@ -5698,7 +5809,8 @@ private struct AgentComposer: View {
                             refreshQuotas: refreshQuotas,
                             contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
                             onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
-                            compactDisabled: compactDisabled
+                            compactDisabled: compactDisabled,
+                            panel: contextPanel
                         )
                         .id(session.key)
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || compactInstructions != nil,
@@ -5886,17 +5998,25 @@ private struct AgentComposer: View {
         guard canSetOnResume || canSetOnSend else { return }
         let targetDevice = session.deviceId
         let targetEngine = session.engine
+        let targetAccount = model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId
         loadingModels = true
         modelError = ""
-        defer { if session.deviceId == targetDevice && session.engine == targetEngine { loadingModels = false } }
+        defer {
+            if session.deviceId == targetDevice && session.engine == targetEngine &&
+                (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount {
+                loadingModels = false
+            }
+        }
         do {
-            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine)
-            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine else { return }
+            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
+            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine,
+                  (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount else { return }
             catalog = options
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine else { return }
+            guard !Task.isCancelled, session.deviceId == targetDevice, session.engine == targetEngine,
+                  (model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId) == targetAccount else { return }
             catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
         }
@@ -5912,7 +6032,7 @@ private struct AgentComposer: View {
         if modelChipBlocked {
             #if os(iOS)
             Button {
-                showingModels = true
+                showingModels.toggle()
             } label: { modelChipLabel(interactive: false) }
                 .buttonStyle(.plain)
                 .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
@@ -5924,8 +6044,8 @@ private struct AgentComposer: View {
         } else if canSetOnResume || canSetOnSend {
             #if os(iOS)
             Button {
-                showingModels = true
-                retryModelsIfNeeded()
+                showingModels.toggle()
+                if showingModels { retryModelsIfNeeded() }
             } label: { modelChipLabel(interactive: true) }
                 .buttonStyle(.plain)
                 .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
@@ -5936,7 +6056,7 @@ private struct AgentComposer: View {
                     if showingModels { retryModelsIfNeeded() }
                 } label: { modelChipLabel(interactive: true) }
                     .buttonStyle(.plain)
-                    .popover(isPresented: $showingModels, arrowEdge: .top) {
+                    .popover(isPresented: $showingModels, arrowEdge: .bottom) {
                         AgentMacModelPopover(
                             catalog: catalog,
                             selection: $chosenModel,
@@ -5988,8 +6108,9 @@ private struct AgentComposer: View {
         }
         #if os(iOS)
         .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 130, alignment: .leading)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 8)
         .frame(height: 34)
+        .background(showingModels ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         #else
         .padding(.horizontal, 8).frame(height: 32)
         #endif
@@ -6136,6 +6257,9 @@ private struct AgentComposer: View {
 
     private func send() async {
         guard canSend else { return }
+        #if os(iOS)
+        contextOpen = false
+        #endif
         onWillSend?()
         if let instructions = compactInstructions {
             await requestCompact(instructions: instructions)
@@ -6180,12 +6304,15 @@ private struct AgentComposer: View {
                 let level = canSetOnResume ? resolvedEffort : nil
                 let requestedModel = canSetOnResume && !chosenModel.isEmpty ? chosenModel : nil
                 let mode = pendingPermission
-                targetKey = try await model.continueSession(session.key, effort: level, model: requestedModel, permissions: mode)
-                if let mode { tookPermission(targetKey, mode) }
-                AgentDrafts.efforts[targetKey] = effort
-                AgentDrafts.appliedEfforts[targetKey] = level
-                AgentDrafts.models[targetKey] = requestedModel
-                AgentDrafts.appliedModels[targetKey] = requestedModel
+                let continued = try await model.continueSessionDetailed(session.key, effort: level, model: requestedModel, permissions: mode)
+                targetKey = continued.key
+                if continued.pendingHandoff != true {
+                    if let mode { tookPermission(targetKey, mode) }
+                    AgentDrafts.efforts[targetKey] = effort
+                    AgentDrafts.appliedEfforts[targetKey] = level
+                    AgentDrafts.models[targetKey] = requestedModel
+                    AgentDrafts.appliedModels[targetKey] = requestedModel
+                }
                 if let g = goal { AgentDrafts.goals[targetKey] = g }
             }
 
@@ -6202,31 +6329,49 @@ private struct AgentComposer: View {
                 let level = effort == nil ? nil : resolvedEffort
                 let mode = pendingPermission
                 if (requestedModel != nil && requestedModel != previousModel) || (level != nil && level != AgentDrafts.appliedEfforts[targetKey]) || mode != nil {
-                    _ = try await model.continueSession(targetKey, effort: level, model: requestedModel, permissions: mode)
-                    AgentDrafts.appliedModels[targetKey] = requestedModel
-                    AgentDrafts.appliedEfforts[targetKey] = level
-                    if let mode { tookPermission(targetKey, mode) }
+                    let continued = try await model.continueSessionDetailed(targetKey, effort: level, model: requestedModel, permissions: mode)
+                    if continued.pendingHandoff != true {
+                        AgentDrafts.appliedModels[targetKey] = requestedModel
+                        AgentDrafts.appliedEfforts[targetKey] = level
+                        if let mode { tookPermission(targetKey, mode) }
+                    }
                 }
             }
             if canDispatchQueued && !wasStopped && canSetOnSend && !compactPending && !model.hasCompact(targetKey) {
                 let applied = AgentDrafts.appliedModels[targetKey]
                 let wanted = chosenModel.isEmpty ? (applied == nil ? nil : catalog.current) : chosenModel
-                if let wanted, wanted != applied {
-                    if queued {
-                        _ = try await model.enqueue(targetKey, text: "/model " + wanted, clientMessageId: UUID(), requestId: UUID().uuidString)
-                    } else {
-                        try await model.send(targetKey, text: "/model " + wanted)
+                let needModel = wanted != nil && wanted != applied
+                let needEffort = effort != nil && resolvedEffort != nil && AgentDrafts.appliedEfforts[targetKey] != resolvedEffort
+                if model.workbenchMeta[targetKey]?.hasPendingHandoff == true && (needModel || needEffort || pendingPermission != nil) {
+                    let continued = try await model.continueSessionDetailed(
+                        targetKey,
+                        effort: needEffort ? resolvedEffort : nil,
+                        model: needModel ? wanted : nil,
+                        permissions: pendingPermission
+                    )
+                    if continued.pendingHandoff != true {
+                        if let wanted, needModel { AgentDrafts.appliedModels[targetKey] = wanted }
+                        if let level = resolvedEffort, needEffort { AgentDrafts.appliedEfforts[targetKey] = level }
+                        if let mode = pendingPermission { tookPermission(targetKey, mode) }
                     }
-                    AgentDrafts.appliedModels[targetKey] = wanted
-                    AgentDrafts.appliedEfforts[targetKey] = nil
-                }
-                if effort != nil, let level = resolvedEffort, AgentDrafts.appliedEfforts[targetKey] != level {
-                    if queued {
-                        _ = try await model.enqueue(targetKey, text: "/effort " + level, clientMessageId: UUID(), requestId: UUID().uuidString)
-                    } else {
-                        try await model.send(targetKey, text: "/effort " + level)
+                } else {
+                    if let wanted, needModel {
+                        if queued {
+                            _ = try await model.enqueue(targetKey, text: "/model " + wanted, clientMessageId: UUID(), requestId: UUID().uuidString)
+                        } else {
+                            try await model.send(targetKey, text: "/model " + wanted)
+                        }
+                        AgentDrafts.appliedModels[targetKey] = wanted
+                        AgentDrafts.appliedEfforts[targetKey] = nil
                     }
-                    AgentDrafts.appliedEfforts[targetKey] = level
+                    if let level = resolvedEffort, needEffort {
+                        if queued {
+                            _ = try await model.enqueue(targetKey, text: "/effort " + level, clientMessageId: UUID(), requestId: UUID().uuidString)
+                        } else {
+                            try await model.send(targetKey, text: "/effort " + level)
+                        }
+                        AgentDrafts.appliedEfforts[targetKey] = level
+                    }
                 }
             }
             // Another client may have requested compaction while these files were uploaded.
@@ -6353,7 +6498,7 @@ struct AgentContextRing: View {
         .buttonStyle(.plain)
         .help(CliContext.summary(usage))
         .accessibilityLabel(CliContext.summary(usage))
-        .popover(isPresented: $open, arrowEdge: .top) {
+        .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("上下文").font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
@@ -6383,5 +6528,16 @@ struct AgentContextRing: View {
         guard let usage else { return "暂无记录" }
         guard let window = usage.window else { return "已用 \(CliContext.tokens(usage.used)) tokens" }
         return "已用 \(CliContext.tokens(usage.used)) / \(CliContext.tokens(window)) tokens"
+    }
+}
+
+/// Starts long transcripts scrolled to the bottom on iOS 18+/macOS 15+ without pushing short conversations to the bottom edge.
+private struct InitialBottomScrollModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content.defaultScrollAnchor(.bottom, for: .initialOffset)
+        } else {
+            content
+        }
     }
 }

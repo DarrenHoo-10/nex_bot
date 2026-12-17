@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Globe, Laptop, Monitor, Smartphone, Terminal, Trash2 } from "lucide-react";
+import { Globe, KeyRound, Laptop, Monitor, Smartphone, Terminal, Trash2 } from "lucide-react";
+import type { CliAccountView } from "../../shared/cli-agents";
 import { inferClientPlatform, type ManagedDevicePlatform, type ManagedDeviceView } from "../../shared/device-telemetry";
 import { userErrorText } from "../lib/http-errors";
 import { useAccount } from "./auth";
 import { api, desktop, str, type LocalDeviceState, type State } from "./api";
+import { fetchAccounts } from "./cli-agents/api";
+import { AccountManagerDialog } from "./cli-agents/AccountManagerDialog";
 
 interface DeviceSession {
   session_id: string;
@@ -24,6 +27,7 @@ const ENGINE_LABELS: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
   zcode: "ZCode",
+  agy: "Antigravity CLI",
 };
 
 function platformIcon(platform: ManagedDevicePlatform) {
@@ -270,6 +274,8 @@ export function Devices({
   const [error, setError] = useState("");
   const [pendingId, setPendingId] = useState<string>();
   const [reconciling, setReconciling] = useState(false);
+  const [accountsByDevice, setAccountsByDevice] = useState<Record<string, CliAccountView[]>>({});
+  const [managingDevice, setManagingDevice] = useState<ManagedDeviceView | null>(null);
 
   const fetchDevices = useCallback(async () => {
     const results = await Promise.allSettled([
@@ -326,6 +332,24 @@ export function Devices({
   const clients = effectiveDevices.filter((d) => d.kind === "client");
   const onlineCount = effectiveDevices.length;
   const activeAgentCount = computers.reduce((sum, d) => sum + d.activeSessions, 0);
+  const computerDeviceIds = computers.map((d) => d.deviceId).filter((id): id is string => Boolean(id)).join(",");
+
+  useEffect(() => {
+    if (!active || !computerDeviceIds) return;
+    let alive = true;
+    const ids = computerDeviceIds.split(",");
+    void Promise.allSettled(ids.map(async (did) => [did, await fetchAccounts(did)] as const)).then((results) => {
+      if (!alive) return;
+      setAccountsByDevice((prev) => {
+        const next = { ...prev };
+        for (const res of results) {
+          if (res.status === "fulfilled") next[res.value[0]] = res.value[1];
+        }
+        return next;
+      });
+    });
+    return () => { alive = false; };
+  }, [active, computerDeviceIds]);
 
   const deleteDevice = async (device: ManagedDeviceView) => {
     setPendingId(device.id);
@@ -549,7 +573,28 @@ export function Devices({
                       <span className="nb-dev-engines">· {engineNames.slice(0, 3).join(" / ")}</span>
                     )}
                   </div>
-                  {t && <span className="nb-dev-uptime">{formatUptime(t.uptimeSec)}</span>}
+                  <div className="nb-dev-foot-right">
+                    {device.deviceId && (
+                      <button
+                        type="button"
+                        className="nb-dev-delete-pill is-subtle"
+                        onClick={() => setManagingDevice(device)}
+                        title="管理该电脑上的 CLI 账号"
+                      >
+                        <KeyRound size={12} aria-hidden="true" />
+                        <span>
+                          账号{(() => {
+                            const extra = (accountsByDevice[device.deviceId!] ?? []).filter((a) => !a.builtIn).length;
+                            return extra > 0 ? ` ${extra + 1}` : "";
+                          })()}
+                        </span>
+                        {(accountsByDevice[device.deviceId!] ?? []).some((a) => a.status === "unauth" || a.status === "conflict" || a.status === "missing") && (
+                          <i className="nb-dev-acc-dot" aria-hidden="true" />
+                        )}
+                      </button>
+                    )}
+                    {t && <span className="nb-dev-uptime">{formatUptime(t.uptimeSec)}</span>}
+                  </div>
                 </div>
               </article>
             );
@@ -632,6 +677,19 @@ export function Devices({
           </button>
         </section>
       ))}
+      {managingDevice?.deviceId && (
+        <AccountManagerDialog
+          deviceId={managingDevice.deviceId}
+          deviceName={managingDevice.name}
+          isCurrentDevice={managingDevice.isCurrent}
+          initialAccounts={accountsByDevice[managingDevice.deviceId]}
+          onAccountsChange={(next) => {
+            const did = managingDevice.deviceId!;
+            setAccountsByDevice((prev) => ({ ...prev, [did]: next }));
+          }}
+          onClose={() => setManagingDevice(null)}
+        />
+      )}
     </div>
   );
 }

@@ -137,15 +137,17 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var createDir: Bool
     /// nil leaves the computer's default (full access); only sent to computers that list `permissions`
     public var permissions: CliPermissionMode?
+    public var accountId: String?
     public var images: [CliImageUpload]
     public var files: [CliLaunchFile]
     public init(deviceId: String, engine: CliEngine, cwd: String, repoRoot: String? = nil, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
-                permissions: CliPermissionMode? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false,
+                permissions: CliPermissionMode? = nil, accountId: String? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false,
                 files: [CliLaunchFile] = []) {
         self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.repoRoot = repoRoot
         self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
         self.message = message; self.model = model; self.effort = effort; self.createDir = createDir
         self.permissions = permissions
+        self.accountId = accountId
         self.images = images
         self.files = files
     }

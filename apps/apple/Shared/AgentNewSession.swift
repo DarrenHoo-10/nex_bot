@@ -264,6 +264,9 @@ struct AgentNewSessionPage: View {
     #endif
     @State private var deviceId = ""
     @State private var engine: CliEngine = .claude
+    @State private var accountByKey: [String: String] = [:]
+    @State private var managingAccounts = false
+    @State private var managingAuthAccountId: String? = nil
     @State private var dir: AgentDirChoice?
     @State private var git = false
     @State private var branchInfo: CliGitBranches?
@@ -346,6 +349,22 @@ struct AgentNewSessionPage: View {
     }
 
     private var device: CliDevice? { model.device(deviceId) }
+    private var activeAccount: CliAccountView? {
+        guard supportsAccounts else { return nil }
+        return resolveCliAccount(device?.accounts, engine: engine, preferredId: accountByKey["\(deviceId)\n\(engine.rawValue)"])
+    }
+    private var accountUnauth: Bool {
+        guard let st = activeAccount?.status else { return false }
+        return st == .unauth || st == .missing || st == .conflict
+    }
+    private var accountError: String? {
+        guard accountUnauth, let acc = activeAccount else { return nil }
+        let suffix = acc.status == .unauth ? "未登录" : acc.status == .missing ? "目录缺失" : "配置冲突"
+        return "\(agentName(engine))「\(acc.name)」\(suffix)"
+    }
+    private var supportsAccounts: Bool {
+        device?.cliAgents?.features.contains("accounts") == true
+    }
     private var engines: [CliEngine] { startable.filter { device?.cliAgents?.engines.contains($0) == true && CliSessions.deviceBlocker(device, engine: $0) == nil } }
     private var blocker: String? { CliSessions.deviceBlocker(device, engine: engine) }
     private var missingPickable: Bool { device?.online == true && device?.cliAgents?.features.contains("probe") == true }
@@ -442,11 +461,11 @@ struct AgentNewSessionPage: View {
     private var resolvedEffort: String? {
         CliLaunches.resolveEffort(engine: engine, offered: offered, preferred: selectedEffort)
     }
-    private var ready: Bool { blocker == nil && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: fullMessage, engine: engine) == nil }
+    private var ready: Bool { blocker == nil && !accountUnauth && device != nil && engines.contains(engine) && dir != nil && branchError == nil && !tooLong && CliCompact.instructions(in: fullMessage, engine: engine) == nil }
     private var status: String? {
         if deviceId.isEmpty { return "等待电脑连接" }
         if CliCompact.instructions(in: fullMessage, engine: engine) != nil { return "仅可在已有会话中压缩上下文" }
-        return blocker ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
+        return blocker ?? accountError ?? branchError ?? (tooLong ? "内容太长" : nil) ?? (dir == nil ? "先选择工作目录" : nil)
     }
 
     var body: some View {
@@ -642,11 +661,28 @@ struct AgentNewSessionPage: View {
                     if reprobable {
                         Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
                             .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
+                    } else if accountUnauth, let acc = activeAccount, supportsAccounts {
+                        Button("前往登录") {
+                            managingAuthAccountId = acc.id
+                            managingAccounts = true
+                        }
+                        .font(.caption).buttonStyle(.bordered).controlSize(.small)
                     }
                 }
                 .padding(.horizontal, 4)
             }
             box
+        }
+        .sheet(isPresented: $managingAccounts) {
+            if let dev = device {
+                CliAccountManagerSheet(
+                    client: client ?? model.currentClient(),
+                    deviceId: dev.id,
+                    deviceName: dev.name,
+                    model: model,
+                    initialAuthAccountId: managingAuthAccountId
+                )
+            }
         }
         .frame(maxWidth: 780)
         #if os(iOS)
@@ -661,6 +697,7 @@ struct AgentNewSessionPage: View {
             presentingSkills: presenting(.skills),
             deviceId: deviceId,
             engine: engine,
+            accountId: activeAccount?.id ?? "",
             dir: dir,
             launchCwd: launchCwd,
             canPickBranch: canPickBranch,
@@ -696,17 +733,18 @@ struct AgentNewSessionPage: View {
         guard !deviceId.isEmpty else { return }
         let targetDevice = deviceId
         let targetEngine = engine
+        let targetAccount = activeAccount?.id
         loadingModels = true
         modelError = ""
-        defer { if deviceId == targetDevice && engine == targetEngine { loadingModels = false } }
+        defer { if deviceId == targetDevice && engine == targetEngine && activeAccount?.id == targetAccount { loadingModels = false } }
         do {
-            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine)
-            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine else { return }
+            let options = try await model.loadModels(deviceId: targetDevice, engine: targetEngine, accountId: targetAccount)
+            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
             catalog = options
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine else { return }
+            guard !Task.isCancelled, deviceId == targetDevice, engine == targetEngine, activeAccount?.id == targetAccount else { return }
             catalog = CliModelCatalog(models: CliLaunches.fallbackModels[targetEngine] ?? [])
             modelError = CliErrorText.text(for: error, fallback: "获取模型失败")
         }
@@ -834,16 +872,52 @@ struct AgentNewSessionPage: View {
             Menu {
                 ForEach(startable, id: \.self) { e in
                     let installed = engines.contains(e)
-                    Button { engine = e; pickedEngine = true } label: {
-                        if e == engine && installed { Label(agentName(e), systemImage: "checkmark") }
-                        else { Text(installed ? agentName(e) : agentName(e) + (e == .agy && device?.cliAgents?.agyNeedsUpdate == true ? " · 需更新" : missingPickable ? " · 未安装" : " · 不可用")) }
+                    let accList = model.accounts(for: deviceId, engine: e)
+                    if installed && accList.count > 1 {
+                        let resolved = resolveCliAccount(accList, engine: e, preferredId: e == engine ? activeAccount?.id : accountByKey["\(deviceId)\n\(e.rawValue)"])
+                        Menu {
+                            ForEach(accList) { acc in
+                                let selected = e == engine && resolved?.id == acc.id
+                                let quotaSuffix = cliAccountQuotaSummary(acc.weekly)
+                                let stSuffix = cliAccountStatusLabel(acc.status).map { " · \($0.text)" } ?? ""
+                                Button {
+                                    engine = e
+                                    pickedEngine = true
+                                    accountByKey["\(deviceId)\n\(e.rawValue)"] = acc.id
+                                } label: {
+                                    let text = acc.name + (acc.isDefault ? " (默认)" : "") + stSuffix + quotaSuffix
+                                    if selected { Label(text, systemImage: "checkmark") } else { Text(text) }
+                                }
+                            }
+                        } label: {
+                            Text(resolved.map { "\(agentName(e)) · \($0.name)" } ?? agentName(e))
+                        }
+                    } else {
+                        Button { engine = e; pickedEngine = true } label: {
+                            if e == engine && installed { Label(agentName(e), systemImage: "checkmark") }
+                            else { Text(installed ? agentName(e) : agentName(e) + (e == .agy && device?.cliAgents?.agyNeedsUpdate == true ? " · 需更新" : missingPickable ? " · 未安装" : " · 不可用")) }
+                        }
+                        .disabled(!installed && !missingPickable)
                     }
-                    .disabled(!installed && !missingPickable)
+                }
+                if supportsAccounts {
+                    Divider()
+                    Button {
+                        managingAuthAccountId = nil
+                        managingAccounts = true
+                    } label: { Label("管理账号…", systemImage: "key") }
                 }
             } label: {
                 AgentPickChip {
                     AgentEngineIcon(engine: engine, tone: .idle, size: 17)
                     Text(agentName(engine))
+                    if model.accounts(for: deviceId, engine: engine).count > 1, let acc = activeAccount {
+                        Text(acc.name)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentAccent)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                 }
             }
@@ -1522,7 +1596,7 @@ struct AgentNewSessionPage: View {
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
                                                 message: fullMessage, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
-                                                permissions: chosenPermissions, images: images,
+                                                permissions: chosenPermissions, accountId: activeAccount?.id, images: images,
                                                 baseBranch: wtBranch != nil && !baseBranch.isEmpty ? baseBranch : nil,
                                                 worktreeName: wtName,
                                                 switchBranch: targetSwitchBranch,
@@ -1540,6 +1614,7 @@ private struct NewSessionLifecycleModifier: ViewModifier {
     let presentingSkills: Binding<Bool>
     let deviceId: String
     let engine: CliEngine
+    let accountId: String
     let dir: AgentDirChoice?
     let launchCwd: String
     let canPickBranch: Bool
@@ -1567,8 +1642,8 @@ private struct NewSessionLifecycleModifier: ViewModifier {
             .onChange(of: model.devices.map(\.id)) { _, _ in onDevicesChange() }
             .onChange(of: deviceId) { previous, _ in onDeviceChange(previous) }
             .onChange(of: engines) { _, available in onEnginesChange(available) }
-            // a CLI found by 重新检测 gets its own model list
-            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(engines.contains(engine))") { await onLoadModels() }
+            // a CLI found by 重新检测 or a switched account gets its own model list
+            .task(id: "\(deviceId)\n\(engine.rawValue)\n\(accountId)\n\(engines.contains(engine))") { await onLoadModels() }
             .task(id: "\(deviceId)\n\(dir?.path ?? "")\n\(dir?.create ?? false)\n\(canPickBranch)") { await onCheckGit() }
             .task(id: selectedWorktreeKey) { await onCheckWorktreeGit() }
     }
@@ -1748,9 +1823,12 @@ struct AgentComposerModelOptions: View {
     var note: String = ""
     var onRetry: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var pickedProvider = ""
+    @State private var pickingProvider = false
     @State private var query = ""
 
+    private var isPopover: Bool { sizeClass == .regular }
     private var groups: [CliModelProviderGroup] { CliLaunches.providerGroups(catalog.models) }
     private var defaultProviderId: String {
         catalog.models.first { $0.id == catalog.current }?.provider ?? groups.first?.id ?? ""
@@ -1762,6 +1840,9 @@ struct AgentComposerModelOptions: View {
     }
     private var activeGroup: CliModelProviderGroup? { groups.first { $0.id == activeProviderId } ?? groups.first }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var showDefaultRow: Bool {
+        trimmedQuery.isEmpty && (activeGroup == nil || activeGroup?.id == defaultProviderId)
+    }
     private var visibleModels: [CliModelOption] {
         if !trimmedQuery.isEmpty {
             let terms = trimmedQuery.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
@@ -1773,114 +1854,301 @@ struct AgentComposerModelOptions: View {
         return activeGroup?.models ?? catalog.models
     }
 
-    private var listHeader: String? {
-        if !trimmedQuery.isEmpty { return "搜索结果" }
-        return groups.count == 1 ? groups[0].displayTitle : nil
-    }
-
     private func modelSubtitle(_ option: CliModelOption) -> String? {
         if !trimmedQuery.isEmpty, let p = option.providerLabel {
             if let badge = option.providerBadge, !badge.isEmpty { return "\(p) · \(badge)" }
             return p
         }
-        return activeGroup == nil ? option.description : nil
+        if let activeGroup, let desc = option.description, desc == activeGroup.label { return nil }
+        return option.description
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                if groups.count > 1 {
-                    let plans = groups.filter(\.isPlan)
-                    let apis = groups.filter { !$0.isPlan }
-                    Section {
-                        Picker("套餐与供应商", selection: Binding(get: { activeProviderId }, set: { pickedProvider = $0 })) {
-                            if !plans.isEmpty {
-                                Section("套餐") {
-                                    ForEach(plans) { group in Text(group.displayTitle).tag(group.id) }
-                                }
-                            }
-                            if !apis.isEmpty {
-                                Section("API") {
-                                    ForEach(apis) { group in Text(group.displayTitle).tag(group.id) }
-                                }
-                            }
-                        }
-                        .pickerStyle(.menu)
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            headerBar
+                .padding(.horizontal, 8)
+                .padding(.top, isPopover ? 8 : 16)
+                .padding(.bottom, 6)
+
+            if pickingProvider && groups.count > 1 {
+                Divider().overlay(Theme.hairline).padding(.horizontal, 10)
+                adaptiveList(providerRows)
+                    .padding(.vertical, 6)
+            } else {
                 if !levels.isEmpty {
-                    // its own group at the top of the list, like the effort block that opens Web's model menu
-                    Section {
-                        ChatEffortChoices(levels: levels, selection: selection, label: CliLaunches.effortLabel,
-                                          tint: Theme.nexAgentAccent, choose: chooseEffort)
-                            .disabled(disabled)
-                            .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 4, trailing: 14))
-                    }
+                    ChatEffortChoices(
+                        levels: levels,
+                        selection: selection,
+                        label: CliLaunches.effortLabel,
+                        tint: Theme.brand,
+                        choose: chooseEffort
+                    )
+                    .disabled(disabled)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 2)
+                    .padding(.bottom, 10)
+                    Divider().overlay(Theme.hairline).padding(.horizontal, 10)
                 }
+
                 if catalog.models.count > 8 || !trimmedQuery.isEmpty {
+                    searchBar
+                        .padding(.horizontal, 10)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
+                }
+
+                adaptiveList(modelRows)
+                    .padding(.vertical, 6)
+            }
+
+            if !note.isEmpty {
+                Divider().overlay(Theme.hairline).padding(.horizontal, 10)
+                Text(note)
+                    .font(Theme.font(12))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+            }
+        }
+        .frame(width: isPopover ? 316 : nil, alignment: .leading)
+        .frame(maxWidth: isPopover ? 316 : .infinity, maxHeight: isPopover ? nil : .infinity, alignment: .topLeading)
+        .background(Theme.nexAgentSurface)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.scrolls)
+        .presentationCornerRadius(ToneRadius.xl)
+        .animation(.easeOut(duration: 0.14), value: pickingProvider)
+    }
+
+    @ViewBuilder private var headerBar: some View {
+        if let activeGroup {
+            if groups.count > 1 {
+                let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+                Button {
+                    pickingProvider.toggle()
+                } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
-                        TextField("搜索模型", text: $query).textFieldStyle(.plain)
+                        Text(activeGroup.label)
+                            .font(Theme.font(13, weight: .semibold))
+                            .foregroundStyle(Theme.foreground)
+                            .lineLimit(1)
+                        if let badge = activeGroup.badge, !badge.isEmpty {
+                            Text(badge)
+                                .font(Theme.font(11, weight: .medium))
+                                .foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 6)
+                                .frame(height: 19)
+                                .background(Theme.nexAgentInset, in: Capsule())
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                            .rotationEffect(.degrees(pickingProvider ? 90 : 0))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 32)
+                    .background(pickingProvider ? Theme.wash : .clear, in: shape)
+                    .contentShape(shape)
+                }
+                .buttonStyle(TonePressStyle(.button))
+                .accessibilityLabel("套餐与供应商")
+            } else {
+                HStack(spacing: 6) {
+                    Text(activeGroup.label)
+                        .font(Theme.font(12, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                    if let badge = activeGroup.badge, !badge.isEmpty {
+                        Text(badge)
+                            .font(Theme.font(10.5, weight: .medium))
+                            .foregroundStyle(Theme.muted)
                     }
                 }
-                Section {
-                    if trimmedQuery.isEmpty && (activeGroup == nil || activeGroup?.id == defaultProviderId) {
-                        row("", title: "默认模型", subtitle: catalog.current.map { CliLaunches.modelDisplayLabel(catalog.models, id: $0) })
-                    }
-                    ForEach(visibleModels) { option in
-                        row(option.id, title: option.label, subtitle: modelSubtitle(option))
-                    }
-                    if loading {
-                        Text("正在获取模型…").font(.caption).foregroundStyle(Theme.muted)
-                    } else if !error.isEmpty {
-                        HStack {
-                            Text(error).font(.caption).foregroundStyle(Theme.danger)
-                            Spacer()
-                            if let onRetry {
-                                Button("重试") { onRetry() }.font(.caption.weight(.medium)).foregroundStyle(Theme.nexAgentAccent)
-                            }
-                        }
-                    } else if visibleModels.isEmpty && trimmedQuery.isEmpty {
-                        Text("暂无可用模型").font(.caption).foregroundStyle(Theme.muted)
-                    }
-                } header: {
-                    if let header = listHeader { Text(header) }
-                } footer: {
-                    if !note.isEmpty { Text(note).font(.caption).foregroundStyle(Theme.muted) }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+            }
+        } else {
+            Text("模型")
+                .font(Theme.font(12, weight: .semibold))
+                .foregroundStyle(Theme.muted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.muted)
+            TextField("搜索模型", text: $query)
+                .textFieldStyle(.plain)
+                .font(Theme.font(13.5))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空搜索")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+    }
+
+    @ViewBuilder private func adaptiveList<Content: View>(_ content: Content) -> some View {
+        let eagerStack = VStack(alignment: .leading, spacing: 2) { content }
+            .padding(.horizontal, 6)
+        if isPopover {
+            ViewThatFits(in: .vertical) {
+                eagerStack.fixedSize(horizontal: false, vertical: true)
+                ScrollView { eagerStack }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: 320)
+            }
+            .frame(maxHeight: 320)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) { content }
+                    .padding(.horizontal, 6)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder private var providerRows: some View {
+        let plans = groups.filter(\.isPlan)
+        let apis = groups.filter { !$0.isPlan }
+        ForEach(plans) { group in providerRow(group) }
+        if !plans.isEmpty && !apis.isEmpty {
+            Divider().overlay(Theme.hairline).padding(.horizontal, 10).padding(.vertical, 4)
+        }
+        ForEach(apis) { group in providerRow(group) }
+    }
+
+    private func providerRow(_ group: CliModelProviderGroup) -> some View {
+        let selected = group.id == activeGroup?.id
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        return Button {
+            pickedProvider = group.id
+            pickingProvider = false
+            query = ""
+        } label: {
+            HStack(spacing: 8) {
+                Text(group.label)
+                    .font(Theme.font(14, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(Theme.foreground)
+                    .lineLimit(1)
+                if let badge = group.badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(Theme.font(11))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.brand)
                 }
             }
-            .navigationTitle("模型").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 38)
+            .background(selected ? Theme.wash : .clear, in: shape)
+            .contentShape(shape)
         }
-        // a popover takes its ideal size; a sheet on iPhone ignores it and uses the detents
-        .frame(idealWidth: 360, idealHeight: 540)
-        .presentationDetents([.medium, .large])
+        .buttonStyle(TonePressStyle(.button))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private var modelRows: some View {
+        if showDefaultRow {
+            row("", title: "默认模型", subtitle: catalog.current.map { CliLaunches.modelDisplayLabel(catalog.models, id: $0) })
+            if !visibleModels.isEmpty {
+                Divider().overlay(Theme.hairline).padding(.horizontal, 10).padding(.vertical, 3)
+            }
+        }
+        ForEach(visibleModels) { option in
+            row(option.id, title: option.label, subtitle: modelSubtitle(option))
+        }
+        if loading {
+            Text("正在获取模型…")
+                .font(Theme.font(12.5))
+                .foregroundStyle(Theme.muted)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+        } else if !error.isEmpty {
+            HStack(spacing: 8) {
+                Text(error)
+                    .font(Theme.font(12.5))
+                    .foregroundStyle(Theme.danger)
+                Spacer(minLength: 4)
+                if let onRetry {
+                    Button("重试") { onRetry() }
+                        .font(Theme.font(12.5, weight: .medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.brand)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        } else if visibleModels.isEmpty {
+            Text(trimmedQuery.isEmpty ? "暂无可用模型" : "没有匹配的模型")
+                .font(Theme.font(12.5))
+                .foregroundStyle(Theme.muted)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+        }
     }
 
     private func row(_ id: String, title: String, subtitle: String? = nil) -> some View {
-        Button {
+        let selected = model == id
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        return Button {
             if let provider = catalog.models.first(where: { $0.id == id })?.provider, !provider.isEmpty {
                 pickedProvider = provider
             } else if id.isEmpty {
                 pickedProvider = ""
             }
             model = id
+            dismiss()
         } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).foregroundStyle(Theme.foreground)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(Theme.font(14, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
                     if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle).font(.caption).foregroundStyle(Theme.muted)
+                        Text(subtitle)
+                            .font(Theme.font(11.5))
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
                     }
                 }
-                Spacer()
-                if model == id { Image(systemName: "checkmark").foregroundStyle(Theme.nexAgentAccent) }
+                Spacer(minLength: 8)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.brand)
+                }
             }
-            .contentShape(Rectangle())
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 38)
+            .background(selected ? Theme.wash : .clear, in: shape)
+            .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TonePressStyle(.button))
         .disabled(disabled)
-        .accessibilityAddTraits(model == id ? .isSelected : [])
+        .opacity(disabled ? 0.5 : 1)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 #endif

@@ -56,6 +56,7 @@ export interface HarnessDriverHost {
   awaitRow(ref: CliSessionRef, ms: number): Promise<void>;
   scheduleRefresh(): void;
   setAgyNeedsUpdate(value: boolean): void;
+  resolveAccountDir?(engine: CliEngine, accountId?: string): string | undefined;
 }
 
 function launchOptionsOf(args: CliLaunchOptions, fallback?: CliPermissionMode): CliLaunchOptions {
@@ -373,7 +374,8 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
       return host.agy.page(row.nativeId, before ? { before } : {}, limit);
     },
     async start(args, cwd, budget) {
-      const id = await host.agy.start(cwd, launchOptionsOf(args, "ask"), args.team);
+      const dir = host.resolveAccountDir?.("agy", args.accountId);
+      const id = await host.agy.start(cwd, launchOptionsOf(args, "ask"), args.team, dir);
       const ref = cliRef("agy", id);
       await host.awaitRow(ref, budget - 1000);
       return { ref, cwd };
@@ -402,8 +404,8 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
       if (row.sendVia !== "acp") return null;
       return host.agy.interrupt(row.nativeId);
     },
-    models() {
-      return host.agy.models();
+    models(accountId?: string) {
+      return host.agy.models(host.resolveAccountDir?.("agy", accountId));
     },
     extraEnv() {
       return host.agy.proxyEnvironment();

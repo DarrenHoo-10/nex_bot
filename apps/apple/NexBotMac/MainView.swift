@@ -49,7 +49,7 @@ struct MainView: View {
     }
 
     private var mainAgentSessionKey: CliSessionKey? {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return (ui.agentComposing == nil && !ui.agentBoard && !(canViewTimeline && ui.agentTimeline)) ? agents.selectedKey : nil
     }
 
@@ -401,7 +401,7 @@ struct MainView: View {
             AgentUI.shared.pastedTextPreview = nil
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
-        .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }
+        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.contentCacheScope != nil { agents.start() } }
         .task(id: workspace.connection) {
             if workspace.connection == .connected, workspace.selectedBotID == nil {
                 let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }

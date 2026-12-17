@@ -46,11 +46,12 @@ const THREAD_COLUMNS = [
 ] as const;
 
 /** The file with the highest `<n>` in `state_<n>.sqlite` style names, or null. */
-export async function latestDb(home: string, prefix: "state" | "thread_history"): Promise<string | null> {
+export async function latestDb(home: string, prefix: "state" | "thread_history", onError?: (error: unknown) => void): Promise<string | null> {
   let names: string[];
   try {
     names = await readdir(home);
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
     return null;
   }
   const pattern = new RegExp(`^${prefix}_(\\d+)\\.sqlite$`);
@@ -113,6 +114,7 @@ export interface CodexAppDbOptions {
   maxSessions?: number;
   /** a rollout path that exists marks a chat the rollout scan already covers; tests may replace the check */
   fileExists?: (file: string) => boolean;
+  onError?: (error: unknown) => void;
 }
 
 export class CodexAppDb {
@@ -129,7 +131,7 @@ export class CodexAppDb {
 
   /** All chats that have no rollout file (or within `historyDays` when configured), newest first. */
   async scan(now: number = Date.now()): Promise<LocalSession[]> {
-    const file = await latestDb(this.home, "state");
+    const file = await latestDb(this.home, "state", this.options.onError);
     if (!file) {
       this.cache = null;
       this.nexagentNames.clear();
@@ -143,11 +145,13 @@ export class CodexAppDb {
     this.archivedIds.clear();
     try {
       rows = this.read(file, now);
-    } catch {
-      // a locked or unknown database is left alone
-      rows = [];
+    } catch (error) {
+      // a locked or unreadable database is reported and NOT cached as an empty snapshot
+      this.options.onError?.(error);
+      this.cache = null;
       this.nexagentNames.clear();
       this.archivedIds.clear();
+      return [];
     }
     this.cache = { key, at: now, rows };
     return rows;

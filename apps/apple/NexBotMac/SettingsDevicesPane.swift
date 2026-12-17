@@ -9,6 +9,7 @@ struct SettingsDevicesPane: View {
     @State private var reconcileTarget: UnknownCall?
     @State private var localReconcile: UnknownCall?
     @State private var deleteTarget: ManagedDevice?
+    @State private var accountsTarget: ManagedDevice?
     @State private var displayedDevices: [ManagedDevice] = []
     @State private var busy = false
     @State private var localPending = false
@@ -51,7 +52,8 @@ struct SettingsDevicesPane: View {
                             localDeviceID: local.deviceID,
                             hostDeviceID: state?.hostDeviceID,
                             pendingDeleteID: pendingDeleteID,
-                            onDelete: { deleteTarget = $0 }
+                            onDelete: { deleteTarget = $0 },
+                            onManageAccounts: { accountsTarget = $0 }
                         )
                     }
 
@@ -72,6 +74,16 @@ struct SettingsDevicesPane: View {
             if let call = localReconcile { localReconcileDialog(call) }
         }
         .onChange(of: workspace.managedDevices, initial: true) { syncDevices() }
+        .sheet(item: $accountsTarget) { target in
+            if let did = target.deviceId {
+                CliAccountManagerSheet(
+                    client: workspace.client,
+                    deviceId: did,
+                    deviceName: target.name,
+                    isCurrentDevice: target.isCurrent || (!local.deviceID.isEmpty && did == local.deviceID)
+                )
+            }
+        }
         .task { await poll() }
         #if DEBUG
         .task { MBDebug.start() }

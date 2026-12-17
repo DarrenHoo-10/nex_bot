@@ -29,7 +29,7 @@ import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, CircleAler
 import { agentModeAvailable, api, desktop, jobStageLabels, modelName, openJob, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
-import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache } from "./local-content-cache";
+import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope } from "./local-content-cache";
 import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, SettingsPage, type SettingsCategory } from "./panels";
 import { ProviderSettings } from "./ProviderSettings";
 import { AvatarPicker } from "./components/AvatarPicker";
@@ -375,7 +375,9 @@ function NexBotProcessingRow({ name, phrase }: { name: string; phrase: string })
 
 export function AgentDesktop() {
   const { status: accountStatus, logout } = useAccount();
+  if (accountStatus?.sessionId && !localCacheScope()) restoreLocalCacheScope(accountStatus.sessionId);
   const [state, setState] = useState<State>();
+  const [serverStateLoaded, setServerStateLoaded] = useState(false);
   const [groupSelection, setGroupSelection] = useState<{ id?: string; seq?: number }>({});
   const [page, setPage] = useState(() => {
     const params = new URLSearchParams(window.location.search);
@@ -466,6 +468,10 @@ export function AgentDesktop() {
     revealTheme(() => setThemePreference(next), origin);
   };
   const [sidebarOpen, setSidebarOpen] = useState(() => page === "agent" && !window.matchMedia("(min-width: 721px)").matches);
+  const [cliMobileList, setCliMobileList] = useState(true);
+  const handleCliMobileViewChange = useCallback((view: "list" | "pane") => {
+    setCliMobileList(view === "list");
+  }, []);
   const [rail, setRail] = useState(() => localStorage.getItem("nexbot.rail") !== "0"), [wide, setWide] = useState(() => window.matchMedia("(min-width: 721px)").matches);
   useEffect(() => { const query = window.matchMedia("(min-width: 721px)"), change = () => setWide(query.matches); query.addEventListener("change", change); return () => query.removeEventListener("change", change); }, []);
   const toggleRail = () => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; });
@@ -690,6 +696,8 @@ export function AgentDesktop() {
   const historySync = useRef<State["sync"] | undefined>(undefined);
   const sameHistory = (first: State["sync"] | undefined, second: State["sync"]) =>
     first?.coreId === second.coreId && first.bootId === second.bootId && first.privacyEpoch === second.privacyEpoch;
+  const sameDurableHistory = (first: State["sync"] | undefined, second: State["sync"]) =>
+    first?.coreId === second.coreId && first.privacyEpoch === second.privacyEpoch;
   const historyTarget=useRef<{botId:string;id:string} | undefined>(undefined),scrolledTarget=useRef("");
   const switchCached = transcriptState.key !== draftKey && !historyTarget.current
     ? (() => {
@@ -704,10 +712,15 @@ export function AgentDesktop() {
   const workspaceScope = JSON.stringify([accountStatus?.sessionId, state?.sync.coreId, state?.sync.bootId, state?.sync.privacyEpoch]);
   const statsCache = useStatsCache(workspaceScope);
   const showingAgentWorkspace = Boolean(agentSection && (page === "cli" || (page === "settings" && settingsReturnPage === "cli")));
+  const hasState = Boolean(state);
   const [visitedCliScope, setVisitedCliScope] = useState<string>();
   useEffect(() => {
-    if (showingAgentWorkspace) setVisitedCliScope(workspaceScope);
-  }, [showingAgentWorkspace, workspaceScope]);
+    if (showingAgentWorkspace) { setVisitedCliScope(workspaceScope); return; }
+    if (!agentSection || !hasState || visitedCliScope === workspaceScope || !localCacheScope()) return;
+    // Warm up the headless NexAgent stream after startup so hot sessions prefetch even on Bot/Me tabs.
+    const timer = setTimeout(() => setVisitedCliScope(workspaceScope), 1500);
+    return () => clearTimeout(timer);
+  }, [showingAgentWorkspace, hasState, workspaceScope, visitedCliScope]);
   const dailyKey = JSON.stringify([workspaceScope, summary?.date]);
   const [daily, setDaily] = useState({ key: "", open: false });
   const dailyOpen = daily.key === dailyKey && daily.open;
@@ -939,7 +952,7 @@ export function AgentDesktop() {
       const replacement=next.bots.find(bot=>bot.replaces_id===current);
       drafts.current.delete(draftKey); attachmentDrafts.current.delete(draftKey); pendingDrafts.current.delete(draftKey);
       loaded.current=undefined; historyTarget.current=undefined; setDraft(""); setPreview(undefined); setDraftPreview(undefined);
-      publishedSync.current = next.sync; setState(next); setTopicId(undefined); setTopics([]); setBotId(str((replacement??next.bots[0])?.id)); setMessages([]); setStreaming([]); releaseSend(); return;
+      publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setTopicId(undefined); setTopics([]); setBotId(str((replacement??next.bots[0])?.id)); setMessages([]); setStreaming([]); releaseSend(); return;
     }
     if(topicList && "error" in topicList)throw topicList.error;
     if (chatVisible && conversation && !topicList?.topics.some(topic => topic.conversationId === conversation)) {
@@ -962,7 +975,7 @@ export function AgentDesktop() {
       const persisted = !available && !target ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey) : undefined;
       if (!valid()) return;
       const cached = available ?? persisted;
-      const same = cached?.key === draftKey && sameHistory(cached.sync, next.sync) && cached.sync.cursor <= next.sync.cursor;
+      const same = cached?.key === draftKey && sameDurableHistory(cached.sync, next.sync) && cached.sync.cursor <= next.sync.cursor;
       let history = same ? cached.messages : [];
       // A reconnect can miss reply deltas even when there were no durable writes.
       const pending = pendingSend.current;
@@ -1092,8 +1105,119 @@ export function AgentDesktop() {
       setHistoryLoading(false);
       if (!target) markRead(current, draftKey, conversation, history);
     }
-    if (valid()) { publishedSync.current = next.sync; setState(next); setConnected(true); setError(""); setHistoryLoading(false); releaseSend(); }
+    if (valid()) { publishedSync.current = next.sync; setState(next); setServerStateLoaded(true); setConnected(true); setError(""); setHistoryLoading(false); releaseSend(); }
   }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading]);
+
+  // Hydrate cached workspace state (Bot list) and active bot preview on cold start before `/api/state` returns.
+  useEffect(() => {
+    const scope = localCacheScope();
+    if (!scope || serverStateLoaded || publishedSync.current) return;
+    let cancelled = false;
+    void readLocalCache<State>(scope, "workspace-state").then(async (cached) => {
+      if (cancelled || !cached?.bots?.length || publishedSync.current || localCacheScope() !== scope) return;
+      setState(cached);
+      const selected = botId && cached.bots.some((entry) => str(entry.id) === botId) ? botId : str(cached.bots[0]?.id);
+      if (!selected) return;
+      const preview = await readLocalCache<HistoryWindow>(scope, `history:${selected}`);
+      if (cancelled || !preview?.messages?.length || publishedSync.current || localCacheScope() !== scope) return;
+      setMessages(preview.messages, selected);
+      setHistoryLoading(false, selected);
+    });
+    return () => { cancelled = true; };
+  }, [accountStatus?.sessionId, serverStateLoaded, botId, setMessages, setHistoryLoading]);
+
+  // Persist workspace state snapshot after authoritative server reloads for fast cold-start rendering.
+  const lastSavedStateSig = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const scope = localCacheScope();
+    if (!serverStateLoaded || !state || !scope) return;
+    const sig = `${scope}\n${state.sync.cursor}\n${state.bots.map((entry) => `${str(entry.id)}|${str(entry.version)}|${str(entry.name)}|${str(entry.last_message_at)}|${str(entry.last_message)}|${str(entry.unread_count)}|${str(entry.read_seq)}`).join("\n")}`;
+    if (sig === lastSavedStateSig.current) return;
+    lastSavedStateSig.current = sig;
+    const timer = setTimeout(() => {
+      if (localCacheScope() === scope) queueLocalCache(scope, "workspace-state", state);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [serverStateLoaded, state]);
+
+  // Serially prefetch the latest messages of every non-topic Bot in the background after startup.
+  const prefetchedBots = useRef(new Map<string, string>());
+  useEffect(() => {
+    const scope = localCacheScope();
+    if (!serverStateLoaded || !state || !connected || !scope) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    const activeBot = chatVisible && !conversation ? botId : undefined;
+    const stampOf = (entry: RecordRow) => `${str(entry.last_message_at)}|${str(entry.last_message)}|${str(entry.unread_count)}|${str(entry.read_seq)}`;
+    const targets = state.bots.filter((entry) => {
+      const id = str(entry.id);
+      if (!id || str(entry.chat_mode) === "topics" || id === activeBot) return false;
+      return prefetchedBots.current.get(`${scope}\0${id}`) !== stampOf(entry);
+    });
+    if (!targets.length) return;
+    const expected = state.sync;
+    const controller = new AbortController();
+    const wait = (ms: number) => new Promise<void>((resolve) => {
+      const id = setTimeout(() => { controller.signal.removeEventListener("abort", cancel); resolve(); }, ms);
+      const cancel = () => { clearTimeout(id); resolve(); };
+      controller.signal.addEventListener("abort", cancel, { once: true });
+    });
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (const entry of targets) {
+          if (controller.signal.aborted || localCacheScope() !== scope) return;
+          if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+          const id = str(entry.id);
+          const stampKey = `${scope}\0${id}`;
+          const stamp = stampOf(entry);
+          if (prefetchedBots.current.get(stampKey) === stamp) continue;
+          try {
+            const cached = await readLocalCache<HistoryWindow>(scope, `history:${id}`);
+            if (controller.signal.aborted || localCacheScope() !== scope) return;
+            const same = cached?.key === id && sameDurableHistory(cached.sync, expected) && cached.sync.cursor <= expected.cursor;
+            let history = same ? [...cached.messages] : [];
+            let feedSync = same ? cached.sync : expected;
+            let olderEnd = same ? cached.olderEnd : undefined;
+            let pages = 0;
+            let feed: HistoryFeed | undefined = await api<HistoryFeed>(
+              historyWindowPath(id, undefined, same ? afterMessage(history.at(-1)) : latestCursor(expected.at)),
+              undefined,
+              controller.signal,
+            );
+            while (feed && !controller.signal.aborted) {
+              if (!sameDurableHistory(feed.sync, expected)) break;
+              feedSync = feed.sync;
+              if (!same && pages === 0) olderEnd = !(feed.hasOlder ?? feed.messages.length >= 40);
+              const last = Number(history.at(-1)?.seq ?? 0);
+              const added = feed.messages.filter((row) => Number(row.seq ?? 0) > last);
+              if (added.length) history = [...history, ...added];
+              pages++;
+              const nextLast = Number(feed.messages.at(-1)?.seq ?? 0);
+              if (!feed.hasMore || pages >= 5 || nextLast <= last) break;
+              feed = await api<HistoryFeed>(historyWindowPath(id, undefined, afterMessage(feed.messages.at(-1))), undefined, controller.signal);
+            }
+            if (!controller.signal.aborted && localCacheScope() === scope) {
+              queueLocalCache(scope, `history:${id}`, {
+                botId: id,
+                key: id,
+                messages: history.slice(-200),
+                sync: feedSync,
+                olderEnd: history.length <= 200 && Boolean(olderEnd),
+              });
+              prefetchedBots.current.set(stampKey, stamp);
+            }
+          } catch {
+            if (controller.signal.aborted) return;
+          }
+          await wait(350);
+        }
+      })();
+    }, 2500);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [serverStateLoaded, state, connected, chatVisible, conversation, botId]);
   const midnightReload = useRef(reload);
   useLayoutEffect(() => { midnightReload.current = reload; }, [reload]);
   const coreDate = summary?.date;
@@ -1161,14 +1285,21 @@ export function AgentDesktop() {
       const value = JSON.parse(event.data) as State["sync"] & { reset?: boolean };
       lastEvent = value;
       const generationChanged = historySync.current && !sameHistory(historySync.current, value);
-      if (generationChanged || (value.reset && (publishedSync.current?.cursor ?? 0) > value.cursor)) {
+      const durableChanged = historySync.current && !sameDurableHistory(historySync.current, value);
+      const cursorRewound = value.reset && (publishedSync.current?.cursor ?? 0) > value.cursor;
+      if (generationChanged || cursorRewound) {
         ++serial.current;
         loaded.current = undefined;
         localHistory.current.clear();
         readPositions.current.clear();
         historySync.current = undefined;
         liveOffsets.current.clear();
-        clearLocalCache();
+        if (durableChanged || cursorRewound) {
+          lastSavedStateSig.current = undefined;
+          prefetchedBots.current.clear();
+          clearLocalCache();
+        }
+        setServerStateLoaded(false);
         setState(undefined); setMessages([]); setStreaming([]); setPreview(undefined);
       }
       const changed = needed() || value.reset;
@@ -1968,7 +2099,7 @@ export function AgentDesktop() {
       if (historyPageRequest.current === key) historyPageRequest.current = undefined;
     }
     const current = loaded.current;
-    if (destination.current !== draftKey || !current || current.botId !== snapshot.botId || current.sync.coreId !== result.sync.coreId || current.sync.privacyEpoch !== result.sync.privacyEpoch || current.sync.bootId !== result.sync.bootId) return;
+    if (destination.current !== draftKey || !current || current.botId !== snapshot.botId || !sameDurableHistory(current.sync, result.sync) || (!cached && current.sync.bootId !== result.sync.bootId)) return;
     if (!cached) queueLocalCache(scope, key, { messages: result.messages, sync: result.sync, hasOlder: result.hasOlder });
     const olderEnd = !(result.hasOlder ?? result.messages.length >= 40);
     if (olderEnd) setOlderEnd(true);
@@ -2058,13 +2189,18 @@ export function AgentDesktop() {
       ? "agent"
       : "bot";
   const selectTab = (tab: WorkspaceTab) => {
-    // The incoming workspace slides in from the side its mode sits on in the switch.
-    if (tab !== activeTab && tab !== "me" && activeTab !== "me") setModeEnter({ side: tab === "agent" ? "right" : "left", at: Date.now() });
+    // The incoming workspace slides in on desktop only; mobile bottom tabs switch in place.
+    if (wide && tab !== activeTab && tab !== "me" && activeTab !== "me") setModeEnter({ side: tab === "agent" ? "right" : "left", at: Date.now() });
     if (tab === "bot") navigate("agent");
     else if (tab === "agent") navigate("cli");
     else navigate("me");
   };
-  const bottomTabs = !wide
+  const showBottomTabs = !wide && (
+    (sidebarOpen && !showingAgentWorkspace && page !== "library")
+    || page === "me"
+    || (showingAgentWorkspace && page !== "settings" && cliMobileList)
+  );
+  const bottomTabs = showBottomTabs
     ? <WorkspaceTabs active={activeTab} showAgent={agentSection} botUnread={botUnread} agentWaiting={agentWaiting} userName={userDisplayName} connected={connected} onSelect={selectTab}/>
     : null;
   // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.
@@ -2077,7 +2213,7 @@ export function AgentDesktop() {
     : null;
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={!wide && !showingAgentWorkspace ? bottomTabs : null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -2112,9 +2248,9 @@ export function AgentDesktop() {
   </> : undefined;
 
   const cliWorkspace = (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
-    key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)}
+    key={workspaceScope} active={showingAgentWorkspace} prefetch dark={dark} collapsed={railClosed} canViewTimeline={false}
     accountScope={state.sync.coreId}
-    sidebar={renderSidebar} sidebarList={wide} directoryFooter={bottomTabs} onSwitchMode={() => navigate("agent")}
+    sidebar={renderSidebar} sidebarList={wide} onMobileViewChange={handleCliMobileViewChange} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenBot={(id) => { navigate("agent"); select(id); }}
@@ -2136,10 +2272,9 @@ export function AgentDesktop() {
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("model")}/>
         : page === "settings" ? settingsMain
         : page === "me" ? <>
-          {desktop?.mode === "client" ? <header className="me-window-bar" aria-hidden="true"/> : null}
+          {desktop?.mode === "client" && desktop.platform !== "android" ? <header className="me-window-bar" aria-hidden="true"/> : null}
           {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
           <MePage userName={userDisplayName} connected={connected} theme={themePreference} onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
-          {bottomTabs}
         </> : <>
       <header>
         <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
@@ -2413,8 +2548,10 @@ export function AgentDesktop() {
     <StatsCacheContext.Provider value={statsCache}>
       <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"} data-mode-enter={modeEnter?.side}>
         <div className="nex-app-body">
-          <Suspense fallback={<div className="boot" role="status">正在加载 NexAgent…</div>}>{cliWorkspace}{main}</Suspense>
+          <Suspense fallback={showingAgentWorkspace ? <div className="boot" role="status">正在加载 NexAgent…</div> : null}>{cliWorkspace}</Suspense>
+          <Suspense fallback={null}>{main}</Suspense>
         </div>
+        {bottomTabs}
       </div>
     </StatsCacheContext.Provider>
   );

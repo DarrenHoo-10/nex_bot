@@ -36,14 +36,14 @@ struct LossyList<Element: Decodable & Sendable>: Decodable, Sendable {
 }
 
 /// How full a session's context is: the tokens its last request carried, and the window when known.
-public struct CliContextUsage: Sendable, Hashable, Decodable {
+public struct CliContextUsage: Sendable, Hashable, Codable {
     public var used: Int
     public var window: Int?
     public init(used: Int, window: Int? = nil) { self.used = used; self.window = window }
 }
 
 /// Real-time streaming decode TPS / TTFT telemetry captured by the device's stream observer.
-public struct CliSessionTelemetry: Sendable, Hashable, Decodable {
+public struct CliSessionTelemetry: Sendable, Hashable, Codable {
     public var liveTps: Double?
     public var medianTps: Double?
     public var meanTps: Double?
@@ -71,7 +71,7 @@ public struct CliSessionTelemetry: Sendable, Hashable, Decodable {
     }
 }
 
-public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
+public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var key: CliSessionKey
     public var deviceId: String
     public var hidden: Bool
@@ -106,6 +106,8 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     public var createdAt: Int? = nil
     /// User-defined sort score (higher = earlier); when nil, sessions sort by `createdAt` descending.
     public var sortOrder: Double? = nil
+    /// Configured CLI account ID owning this session, when multiple accounts exist.
+    public var accountId: String?
     /// Epoch milliseconds.
     public var lastActivityAt: Int
     /// True when the native harness has archived this session.
@@ -128,17 +130,17 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
                 waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, cliVersion: String? = nil,
                 lastActivityAt: Int = 0, createdAt: Int? = nil, sortOrder: Double? = nil, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
                 telemetry: CliSessionTelemetry? = nil, sendVia: String? = nil,
-                forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil) {
+                forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) {
         self.key = key; self.deviceId = deviceId; self.hidden = hidden; self.archived = archived; self.online = online; self.engine = engine; self.nativeId = nativeId
         self.configDir = configDir; self.cwd = cwd; self.title = title; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
         self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt; self.sortOrder = sortOrder
         self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.telemetry = telemetry; self.sendVia = sendVia
-        self.forkOf = forkOf; self.sideOf = sideOf; self.permissions = permissions
+        self.forkOf = forkOf; self.sideOf = sideOf; self.permissions = permissions; self.accountId = accountId
     }
 
     enum CodingKeys: String, CodingKey {
         case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
-        case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands
+        case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands, accountId
     }
 
     public init(from decoder: Decoder) throws {
@@ -173,10 +175,11 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
         sideOf = try? c.decodeIfPresent(String.self, forKey: .sideOf)
         permissions = try? c.decodeIfPresent(CliPermissionMode.self, forKey: .permissions)
         commands = (try c.decodeIfPresent([ChatSkill].self, forKey: .commands) ?? []).map { $0.asCommand() }
+        accountId = try? c.decodeIfPresent(String.self, forKey: .accountId)
     }
 }
 
-public struct CliTerminalCapability: Sendable, Hashable, Decodable {
+public struct CliTerminalCapability: Sendable, Hashable, Codable {
     public var name: String
     public var version: String
     public var ready: Bool
@@ -186,7 +189,7 @@ public struct CliTerminalCapability: Sendable, Hashable, Decodable {
     }
 }
 
-public struct CliCapability: Sendable, Hashable, Decodable {
+public struct CliCapability: Sendable, Hashable, Codable {
     public var engines: [CliEngine]
     public var terminal: CliTerminalCapability
     public var agyNeedsUpdate: Bool
@@ -214,21 +217,23 @@ public struct CliSearchHit: Sendable, Hashable, Decodable {
     public init(key: CliSessionKey, snippet: String) { self.key = key; self.snippet = snippet }
 }
 
-public struct CliDevice: Sendable, Hashable, Identifiable, Decodable {
+public struct CliDevice: Sendable, Hashable, Identifiable, Codable {
     public var id: String
     public var name: String
     public var online: Bool
     public var cliAgents: CliCapability?
-    public init(id: String, name: String, online: Bool, cliAgents: CliCapability? = nil) {
-        self.id = id; self.name = name; self.online = online; self.cliAgents = cliAgents
+    public var accounts: [CliAccountView]?
+    public init(id: String, name: String, online: Bool, cliAgents: CliCapability? = nil, accounts: [CliAccountView]? = nil) {
+        self.id = id; self.name = name; self.online = online; self.cliAgents = cliAgents; self.accounts = accounts
     }
-    enum CodingKeys: String, CodingKey { case id, name, online, cliAgents }
+    enum CodingKeys: String, CodingKey { case id, name, online, cliAgents, accounts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         online = try c.decode(Bool.self, forKey: .online)
         cliAgents = try? c.decodeIfPresent(CliCapability.self, forKey: .cliAgents)
+        accounts = (try? c.decodeIfPresent(LossyList<CliAccountView>.self, forKey: .accounts))?.values
     }
 }
 
@@ -581,14 +586,19 @@ public struct CliWorkbenchSession: Sendable, Hashable, Identifiable, Decodable {
     public var archived: Bool
     public var deleted: Bool
     public var version: Int
+    public var activeAccountId: String?
+    public var segmentCount: Int?
+    public var hasPendingHandoff: Bool?
 
     public init(id: String, sessionKey: CliSessionKey? = nil, deviceId: String? = nil, engine: CliEngine? = nil, cwd: String = "",
-                parentId: String? = nil, kind: CliWorkbenchKind = .main, title: String = "", archived: Bool = false, deleted: Bool = false, version: Int = 0) {
+                parentId: String? = nil, kind: CliWorkbenchKind = .main, title: String = "", archived: Bool = false, deleted: Bool = false, version: Int = 0,
+                activeAccountId: String? = nil, segmentCount: Int? = nil, hasPendingHandoff: Bool? = nil) {
         self.id = id; self.sessionKey = sessionKey; self.deviceId = deviceId; self.engine = engine; self.cwd = cwd
         self.parentId = parentId; self.kind = kind; self.title = title; self.archived = archived; self.deleted = deleted; self.version = version
+        self.activeAccountId = activeAccountId; self.segmentCount = segmentCount; self.hasPendingHandoff = hasPendingHandoff
     }
 
-    enum CodingKeys: String, CodingKey { case id, sessionKey, deviceId, engine, cwd, parentId, kind, title, archived, deleted, version }
+    enum CodingKeys: String, CodingKey { case id, sessionKey, deviceId, engine, cwd, parentId, kind, title, archived, deleted, version, activeAccountId, segmentCount, hasPendingHandoff }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -603,6 +613,9 @@ public struct CliWorkbenchSession: Sendable, Hashable, Identifiable, Decodable {
         archived = (try? c.decodeIfPresent(Bool.self, forKey: .archived)) ?? false
         deleted = (try? c.decodeIfPresent(Bool.self, forKey: .deleted)) ?? false
         version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 0
+        activeAccountId = try? c.decodeIfPresent(String.self, forKey: .activeAccountId)
+        segmentCount = try? c.decodeIfPresent(Int.self, forKey: .segmentCount)
+        hasPendingHandoff = try? c.decodeIfPresent(Bool.self, forKey: .hasPendingHandoff)
     }
 }
 
@@ -614,9 +627,11 @@ public struct CliWorkbenchMeta: Sendable, Hashable {
     public var kind: CliWorkbenchKind
     public var archived: Bool
     public var deleted: Bool
+    public var activeAccountId: String?
+    public var hasPendingHandoff: Bool
 
-    public init(id: String, version: Int, title: String, parent: CliSessionKey? = nil, kind: CliWorkbenchKind = .main, archived: Bool = false, deleted: Bool = false) {
-        self.id = id; self.version = version; self.title = title; self.parent = parent; self.kind = kind; self.archived = archived; self.deleted = deleted
+    public init(id: String, version: Int, title: String, parent: CliSessionKey? = nil, kind: CliWorkbenchKind = .main, archived: Bool = false, deleted: Bool = false, activeAccountId: String? = nil, hasPendingHandoff: Bool = false) {
+        self.id = id; self.version = version; self.title = title; self.parent = parent; self.kind = kind; self.archived = archived; self.deleted = deleted; self.activeAccountId = activeAccountId; self.hasPendingHandoff = hasPendingHandoff
     }
 }
 
@@ -737,19 +752,21 @@ public struct CliTranslationResponse: Sendable, Hashable, Codable {
 public struct CliItemsPage: Sendable, Decodable {
     public var items: [CliItem]
     public var more: Bool
+    public var nextBefore: String?
     public var epoch: Int?
     public var view: String?
     public var translationEnabled: Bool
     public var translationVerdicts: [String: CliTranslationVerdict]
-    public init(items: [CliItem], more: Bool, epoch: Int? = nil, view: String? = nil, translationEnabled: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
-        self.items = items; self.more = more; self.epoch = epoch; self.view = view; self.translationEnabled = translationEnabled; self.translationVerdicts = translationVerdicts
+    public init(items: [CliItem], more: Bool, nextBefore: String? = nil, epoch: Int? = nil, view: String? = nil, translationEnabled: Bool = false, translationVerdicts: [String: CliTranslationVerdict] = [:]) {
+        self.items = items; self.more = more; self.nextBefore = nextBefore; self.epoch = epoch; self.view = view; self.translationEnabled = translationEnabled; self.translationVerdicts = translationVerdicts
     }
-    enum CodingKeys: String, CodingKey { case items, more, epoch, view, translationEnabled, translationVerdicts }
+    enum CodingKeys: String, CodingKey { case items, more, nextBefore, epoch, view, translationEnabled, translationVerdicts }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         view = try c.decodeIfPresent(String.self, forKey: .view)
         items = (try? c.decodeIfPresent(LossyList<CliItem>.self, forKey: .items))?.values ?? []
         more = (try? c.decodeIfPresent(Bool.self, forKey: .more)) == true
+        nextBefore = try? c.decodeIfPresent(String.self, forKey: .nextBefore)
         epoch = try? c.decodeIfPresent(Int.self, forKey: .epoch)
         translationEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .translationEnabled)) == true
         translationVerdicts = (try? c.decodeIfPresent([String: CliTranslationVerdict].self, forKey: .translationVerdicts)) ?? [:]
@@ -874,12 +891,14 @@ public enum CliServerMessage: Sendable {
     case queue(CliSessionQueue)
     case workbench([CliWorkbenchSession])
     case team(runs: [CliTeamRunView]?, run: CliTeamRunView?)
+    case accounts(deviceId: String, accounts: [CliAccountView])
+    case auth(CliAuthFlowView)
     case list(devices: [CliDevice], sessions: [CliSession])
     case listFragment(devices: [CliDevice]?, sessions: [CliSession])
     case listDelta(upserts: [CliSession], removes: [CliSessionKey], devices: [CliDevice]?, summarySettingsChanged: Bool)
-    case items(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)
-    case itemFragment(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)
-    case cachedItems(key: CliSessionKey, items: [CliItem], more: Bool, snapshot: [String], epoch: Int?, view: String?)
+    case items(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?, nextBefore: String?)
+    case itemFragment(key: CliSessionKey, items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?, nextBefore: String?)
+    case cachedItems(key: CliSessionKey, items: [CliItem], more: Bool, snapshot: [String], epoch: Int?, view: String?, nextBefore: String?)
     case termOpened(req: String, sid: UInt32, cols: Int, rows: Int, observe: Bool)
     case termSize(sid: UInt32, cols: Int, rows: Int)
     case termClosed(sid: UInt32, reason: String)
@@ -894,7 +913,7 @@ public enum CliServerMessage: Sendable {
     private struct Envelope: Decodable { let type: String }
     private struct ListBody: Decodable { let devices: LossyList<CliDevice>; let sessions: LossyList<CliSession>; let continues: Bool? }
     private struct DeltaBody: Decodable { let summarySettingsChanged: Bool?; let upserts: LossyList<CliSession>; let removes: [String]; let devices: LossyList<CliDevice>?; let continues: Bool? }
-    private struct ItemsBody: Decodable { let key: String; let items: LossyList<CliItem>; let epoch: Int?; let removeIds: [String]?; let reset: Bool?; let more: Bool?; let continues: Bool?; let snapshot: [String]?; let view: String? }
+    private struct ItemsBody: Decodable { let key: String; let items: LossyList<CliItem>; let epoch: Int?; let removeIds: [String]?; let reset: Bool?; let more: Bool?; let nextBefore: String?; let continues: Bool?; let snapshot: [String]?; let view: String? }
     private struct OpenedBody: Decodable { let req: String; let sid: UInt32; let cols: Int; let rows: Int; let observe: Bool }
     private struct SizeBody: Decodable { let sid: UInt32; let cols: Int; let rows: Int }
     private struct ClosedBody: Decodable { let sid: UInt32; let reason: String }
@@ -905,6 +924,8 @@ public enum CliServerMessage: Sendable {
     private struct TelemetryBody: Decodable { let key: String; let telemetry: CliSessionTelemetry? }
     private struct AttentionBody: Decodable { let sessions: LossyList<CliAttentionView>; let needsYou: Int; let unread: Int }
     private struct TeamBody: Decodable { let runs: LossyList<CliTeamRunView>?; let run: CliTeamRunView? }
+    private struct AccountsBody: Decodable { let deviceId: String; let accounts: LossyList<CliAccountView> }
+    private struct AuthBody: Decodable { let flow: CliAuthFlowView }
 
     /// Nil for anything that is not a known, well-formed message.
     public static func parse(_ data: Data) -> CliServerMessage? {
@@ -921,6 +942,10 @@ public enum CliServerMessage: Sendable {
         case "cli.team":
             guard let b = body(TeamBody.self), b.runs != nil || b.run != nil else { return nil }
             return .team(runs: b.runs?.values, run: b.run)
+        case "cli.accounts":
+            return body(AccountsBody.self).map { .accounts(deviceId: $0.deviceId, accounts: $0.accounts.values) }
+        case "cli.auth":
+            return body(AuthBody.self).map { .auth($0.flow) }
         case "list": return body(ListBody.self).map {
             if $0.continues == true { return .listFragment(devices: $0.devices.values, sessions: $0.sessions.values) }
             return .list(devices: $0.devices.values, sessions: $0.sessions.values)
@@ -932,9 +957,9 @@ public enum CliServerMessage: Sendable {
                               summarySettingsChanged:delta.summarySettingsChanged ?? legacySignal)
         }
         case "items": return body(ItemsBody.self).map {
-            if $0.continues == true { return .itemFragment(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more, epoch: $0.epoch, removeIds: $0.removeIds, view: $0.view) }
-            if let snapshot = $0.snapshot { return .cachedItems(key: $0.key, items: $0.items.values, more: $0.more == true, snapshot: snapshot, epoch: $0.epoch, view: $0.view) }
-            return .items(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more, epoch: $0.epoch, removeIds: $0.removeIds, view: $0.view)
+            if $0.continues == true { return .itemFragment(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more, epoch: $0.epoch, removeIds: $0.removeIds, view: $0.view, nextBefore: $0.nextBefore) }
+            if let snapshot = $0.snapshot { return .cachedItems(key: $0.key, items: $0.items.values, more: $0.more == true, snapshot: snapshot, epoch: $0.epoch, view: $0.view, nextBefore: $0.nextBefore) }
+            return .items(key: $0.key, items: $0.items.values, reset: $0.reset ?? false, more: $0.more, epoch: $0.epoch, removeIds: $0.removeIds, view: $0.view, nextBefore: $0.nextBefore)
         }
         case "term.opened": return body(OpenedBody.self).map { .termOpened(req: $0.req, sid: $0.sid, cols: $0.cols, rows: $0.rows, observe: $0.observe) }
         case "term.size": return body(SizeBody.self).map { .termSize(sid: $0.sid, cols: $0.cols, rows: $0.rows) }

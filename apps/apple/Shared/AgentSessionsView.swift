@@ -66,10 +66,12 @@ struct AgentSessionsView: View {
     @State private var pushed: CliSessionKey?
     @State private var autoFocusKey: CliSessionKey?
     @State private var externalPeek: AgentPeekTarget?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+    private let isActive: Bool
+    init(model: CliAgentsModel, workspace: WorkspaceStore, isActive: Bool = true, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
         self.openModelSettings = openModelSettings
         self.model = model
         self.workspace = workspace
+        self.isActive = isActive
         self.openAssistant = openAssistant
     }
     #endif
@@ -118,7 +120,7 @@ struct AgentSessionsView: View {
 
     #if os(iOS)
     private func list(onSelect: @escaping (CliSessionKey) -> Void) -> some View {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return AgentSessionList(
             model: model,
             selected: composing == nil && !(canViewTimeline && timelineOpen) && !boardOpen ? model.selectedKey : nil,
@@ -129,14 +131,14 @@ struct AgentSessionsView: View {
             timelineSelected: canViewTimeline && timelineOpen && composing == nil,
             onBoard: { composing = nil; pushed = nil; timelineOpen = false; boardOpen = true },
             boardSelected: boardOpen && composing == nil,
-            shortcutsEnabled: pushed == nil && composing == nil && !timelineOpen && !boardOpen
+            shortcutsEnabled: isActive && pushed == nil && composing == nil && !timelineOpen && !boardOpen
         )
     }
     #endif
 
     #if os(macOS)
     private var layout: some View {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return VStack(spacing: 0) {
             Group {
                 if let target = composing {
@@ -197,7 +199,7 @@ struct AgentSessionsView: View {
             list { key in autoFocusKey = nil; model.select(key); pushed = key }
             banner
         }
-        .background { WorkspaceSurface(kind: .nexAgent) }
+        .background { WorkspaceSurface(kind: .sidebar) }
         .navigationDestination(isPresented: $timelineOpen) {
             AgentTimelineView(model: model, client: workspace.client, openModelSettings: {
                 timelineOpen = false
@@ -244,13 +246,19 @@ struct AgentSessionsView: View {
             .toolbar(.visible, for: .navigationBar)
         }
         .onAppear {
-            if let pending = model.pendingNavigationKey {
+            if isActive, let pending = model.pendingNavigationKey {
+                model.pendingNavigationKey = nil
+                pushed = pending
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if active, let pending = model.pendingNavigationKey {
                 model.pendingNavigationKey = nil
                 pushed = pending
             }
         }
         .onChange(of: model.pendingNavigationKey) { _, pending in
-            if let pending {
+            if isActive, let pending {
                 model.pendingNavigationKey = nil
                 pushed = pending
             }
@@ -1676,6 +1684,17 @@ struct AgentSessionList: View {
                         if let role = binding?.worker.role, !role.isEmpty, !activeSection, !waiting, !failedWorker {
                             Text(role)
                                 .font(Theme.font(10.5))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .lineLimit(1)
+                        }
+                        if let devAccs = model.device(session.deviceId)?.accounts,
+                           devAccs.filter({ $0.engine == session.engine }).count > 1,
+                           let acc = resolveCliAccount(devAccs, engine: session.engine, preferredId: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId),
+                           !acc.isDefault {
+                            Text(acc.name)
+                                .font(.system(size: 10.5))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))

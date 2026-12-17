@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Copy, Eye, EyeOff, KeyRound } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, KeyRound, X } from "lucide-react";
 import type { SecretCardView, SecretField } from "../../../shared/secrets";
 import { SECRET_REVEAL_DISPLAY_MS } from "../../../shared/secrets";
 import {
@@ -10,6 +10,20 @@ import {
   setRevealProtection,
   submitSecretRequest,
 } from "../secrets-client";
+
+/** Serializes revealed secret fields into a pretty-printed key/value JSON string. */
+export function formatSecretJson(fields: readonly SecretField[], values: Record<string, string>): string {
+  const ordered: Record<string, string> = {};
+  for (const field of fields) {
+    ordered[field.key] = values[field.key] ?? "";
+  }
+  for (const [key, value] of Object.entries(values)) {
+    if (!(key in ordered)) ordered[key] = value;
+  }
+  return JSON.stringify(ordered, null, 2);
+}
+
+const COPY_ALL_JSON_KEY = "__all_json__";
 
 function formatShortClock(ts?: number | null): string {
   if (!ts) return "";
@@ -329,12 +343,14 @@ export function SecretRevealCard({
   onChanged,
   onBurned,
   compact = false,
+  inModal = false,
 }: {
   card: SecretCardView;
   autoReveal?: boolean;
   onChanged?: () => void;
   onBurned?: () => void;
   compact?: boolean;
+  inModal?: boolean;
 }) {
   const [status, setStatus] = useState(card.status);
   const [revealed, setRevealed] = useState<RevealedPayload | null>(null);
@@ -489,29 +505,43 @@ export function SecretRevealCard({
   };
 
   if (revealed) {
+    const jsonPayload = formatSecretJson(card.form.fields, revealed.values);
+    const copiedAll = copiedKey === COPY_ALL_JSON_KEY;
     return (
-      <div className={`secret-card secret-reveal-card is-open ${compact ? "is-compact" : ""}`} data-secret-status="open">
+      <div className={`secret-card secret-reveal-card is-open ${compact ? "is-compact" : ""} ${inModal ? "is-modal" : ""}`} data-secret-status="open">
         <div className="secret-card-header">
-          <KeyRound size={15} className="secret-card-icon" aria-hidden="true" />
+          <span className="secret-card-icon-wrap" aria-hidden="true">
+            <KeyRound size={15} className="secret-card-icon" />
+          </span>
           <strong className="secret-card-scene">{card.scene}</strong>
           <span className="secret-countdown" role="timer" aria-live="off">
             {formatCountdown(remainingSec)}
           </span>
-          <button type="button" className="secret-btn secret-btn-ghost" onClick={burn}>
-            隐藏
-          </button>
+          {inModal ? (
+            <button type="button" className="secret-icon-btn" aria-label="关闭" onClick={burn}>
+              <X size={16} />
+            </button>
+          ) : (
+            <button type="button" className="secret-btn secret-btn-ghost" onClick={burn}>
+              隐藏
+            </button>
+          )}
         </div>
         <div className="secret-reveal-rows">
           {card.form.fields.map((field) => {
             const val = revealed.values[field.key] ?? "";
+            const showKey = field.key && field.key !== field.label;
             return (
               <div className="secret-reveal-row" key={field.key}>
-                <span className="secret-reveal-label">{field.label}</span>
+                <div className="secret-reveal-head">
+                  <span className="secret-reveal-label">{field.label}</span>
+                  {showKey ? <code className="secret-reveal-key">{field.key}</code> : null}
+                </div>
                 <code className="secret-reveal-value">{val || "（空）"}</code>
                 {val ? (
                   <button
                     type="button"
-                    className="secret-copy-btn"
+                    className={`secret-copy-btn ${copiedKey === field.key ? "is-copied" : ""}`}
                     onClick={() => void handleCopy(field.key, val)}
                   >
                     {copiedKey === field.key ? <><Check size={13} />已复制</> : <><Copy size={13} />复制</>}
@@ -522,6 +552,20 @@ export function SecretRevealCard({
           })}
         </div>
         {error ? <div className="secret-card-error" role="alert">{error}</div> : null}
+        <div className="secret-reveal-footer">
+          <button
+            type="button"
+            className={`secret-btn secret-btn-copy-json ${copiedAll ? "is-copied" : ""}`}
+            onClick={() => void handleCopy(COPY_ALL_JSON_KEY, jsonPayload)}
+          >
+            {copiedAll ? <><Check size={14} />已复制 JSON</> : <><Copy size={14} />复制 JSON</>}
+          </button>
+          {inModal ? (
+            <button type="button" className="secret-btn" onClick={burn}>
+              关闭
+            </button>
+          ) : null}
+        </div>
       </div>
     );
   }
@@ -555,13 +599,21 @@ export function SecretRevealCard({
   }
 
   return (
-    <div className={`secret-card secret-reveal-card ${compact ? "is-compact" : ""}`} data-secret-status="pending">
+    <div className={`secret-card secret-reveal-card ${compact ? "is-compact" : ""} ${inModal ? "is-modal" : ""}`} data-secret-status="pending">
       <div className="secret-card-header">
-        <KeyRound size={15} className="secret-card-icon" aria-hidden="true" />
-        <strong className="secret-card-scene">{card.scene}</strong>
-        <span className="secret-field-tags">
-          {card.form.fields.map((f) => f.label).join(" · ")}
+        <span className="secret-card-icon-wrap" aria-hidden="true">
+          <KeyRound size={15} className="secret-card-icon" />
         </span>
+        <strong className="secret-card-scene">{card.scene}</strong>
+        {inModal ? (
+          <button type="button" className="secret-icon-btn secret-modal-close" aria-label="关闭" onClick={burn}>
+            <X size={16} />
+          </button>
+        ) : (
+          <span className="secret-field-tags">
+            {card.form.fields.map((f) => f.label).join(" · ")}
+          </span>
+        )}
       </div>
       {error ? <div className="secret-card-error" role="alert">{error}</div> : null}
       <div className="secret-card-actions">
@@ -573,6 +625,11 @@ export function SecretRevealCard({
         >
           {loading ? "读取中…" : "查看"}
         </button>
+        {inModal ? (
+          <button type="button" className="secret-btn" onClick={burn}>
+            关闭
+          </button>
+        ) : null}
       </div>
     </div>
   );

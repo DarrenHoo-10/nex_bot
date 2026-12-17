@@ -1,5 +1,6 @@
 // The official CLI and its ACP server share the same on-device conversations.
 // Discover metadata here, and open transcript content only for a read/watch/search.
+import { existsSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import os from "node:os";
@@ -41,38 +42,57 @@ export async function agyProxyEnvironment(
   return systemProxyEnvironment(platform, env, run);
 }
 
-export async function agyJson(file: string): Promise<AgyRecord> {
+export async function agyJson(file: string, onError?: (error: unknown) => void): Promise<AgyRecord> {
   try {
     const info = await lstat(file);
-    if (!info.isFile() || info.size > 4 * 1024 * 1024) return {};
+    if (!info.isFile()) return {};
+    if (info.size > 4 * 1024 * 1024) {
+      onError?.(new Error(`AGY cache exceeds 4 MiB limit: ${file}`));
+      return {};
+    }
     return agyRecord(JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, "")));
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
     return {};
   }
 }
 
-export async function agyTranscript(dir: string, id: string, resolvedRoot?: string): Promise<string> {
+export async function agyTranscript(dir: string, id: string, resolvedRoot?: string, onError?: (error: unknown) => void): Promise<string> {
   if (!isAgyId(id)) return "";
   try {
     const root = resolvedRoot ?? await realpath(dir);
     if (!root) return "";
     for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
       const requested = path.join(root, "brain", id, ".system_generated", "logs", name);
-      const resolved = await realpath(requested).catch(() => "");
+      const resolved = await realpath(requested).catch((error) => {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
+        return "";
+      });
       if (resolved !== requested) continue;
-      if ((await lstat(resolved).catch(() => null))?.isFile()) return resolved;
+      const info = await lstat(resolved).catch((error) => {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
+        return null;
+      });
+      if (info?.isFile()) return resolved;
     }
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
     // A new ACP session can exist before its first transcript is exported.
   }
   return "";
 }
 
-function nativeSummaries(dir: string): { rows: AgyRecord[]; hiddenIds: Set<string> } {
+function nativeSummaries(dir: string, onError?: (error: unknown) => void): { rows: AgyRecord[]; hiddenIds: Set<string> } {
+  const dbPath = path.join(dir, "conversation_summaries.db");
+  if (!existsSync(dbPath)) return { rows: [], hiddenIds: new Set() };
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(path.join(dir, "conversation_summaries.db"), { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec("PRAGMA query_only = 1; PRAGMA busy_timeout = 50");
+    const hasSummariesTable = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'").get(),
+    );
+    if (!hasSummariesTable) return { rows: [], hiddenIds: new Set() };
     const columns = new Set(
       (db.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: unknown }>)
         .map((column) => agyString(column.name)),
@@ -103,7 +123,8 @@ function nativeSummaries(dir: string): { rows: AgyRecord[]; hiddenIds: Set<strin
     const rows = db.prepare(`SELECT conversation_id, status, not_fully_idle, killed, title, workspace_uris, last_modified_time${createdCol}
       FROM conversation_summaries ${where} ORDER BY last_modified_time DESC LIMIT ?`).all(RECENT);
     return { rows, hiddenIds };
-  } catch {
+  } catch (error) {
+    onError?.(error);
     return { rows: [], hiddenIds: new Set() };
   } finally {
     db?.close();
@@ -140,14 +161,14 @@ function parseAgyTimestamp(value: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, desktop = false): Promise<AgyNativeSession[]> {
+export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, desktop = false, onError?: (error: unknown) => void): Promise<AgyNativeSession[]> {
   const [cached, last] = await Promise.all([
-    agyJson(path.join(dir, "cache", "conversation_metadata.json")),
-    agyJson(path.join(dir, "cache", "last_conversations.json")),
+    agyJson(path.join(dir, "cache", "conversation_metadata.json"), onError),
+    agyJson(path.join(dir, "cache", "last_conversations.json"), onError),
   ]);
   const metadata = agyRecord(cached.conversations);
   const cwdById = new Map(Object.entries(last).filter((pair): pair is [string, string] => isAgyId(pair[1])).map(([cwd, id]) => [id, cwd]));
-  const { rows: summaryRows, hiddenIds } = nativeSummaries(dir);
+  const { rows: summaryRows, hiddenIds } = nativeSummaries(dir, onError);
   const summaries = new Map(summaryRows.filter((row) => isAgyId(row.conversation_id)).map((row) => [row.conversation_id as string, row]));
   const isInternalOrSubagent = (id: string) => {
     if (hiddenIds.has(id)) return true;
@@ -164,7 +185,10 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
     .filter((id) => !isInternalOrSubagent(id))
     .sort((a, b) => timestamp(b) - timestamp(a))
     .slice(0, RECENT);
-  const root = await realpath(dir).catch(() => "");
+  const root = await realpath(dir).catch((error) => {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
+    return "";
+  });
   const rows = await Promise.all(ids.map(async (id): Promise<AgyNativeSession | null> => {
     const cachedRow = agyRecord(metadata[id]);
     const summary = summaries.get(id);
@@ -174,7 +198,7 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
     // The App also has conversations without a local workspace. Keep their history
     // browsable without assigning a made-up project or launch directory.
     if (!cwd && !desktop) return null;
-    const transcript = await agyTranscript(dir, id, root);
+    const transcript = await agyTranscript(dir, id, root, onError);
     if (!transcript && !summary) return null;
     const transcriptInfo = transcript ? await lstat(transcript).catch(() => null) : null;
     const lastActivityAt = timestamp(id) || Math.trunc(transcriptInfo?.mtimeMs ?? 0);
@@ -262,20 +286,24 @@ export async function deleteAgyConversation(dir: string, id: string): Promise<vo
     rm(path.join(dir, "brain", id), { recursive: true, force: true }),
   ]);
   const dbPath = path.join(dir, "conversation_summaries.db");
-  if ((await lstat(dbPath).catch(() => null))?.isFile()) {
+  const dbStat = await lstat(dbPath).catch((error) => {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw error;
+  });
+  if (dbStat?.isFile()) {
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath);
       db.exec("PRAGMA busy_timeout = 5000");
       db.prepare("DELETE FROM conversation_summaries WHERE conversation_id = ?").run(id);
-    } catch {
-      // Ignore if SQLite summary row does not exist or DB schema differs.
+    } catch (error) {
+      if (!String(error).includes("no such table")) throw error;
     } finally {
       db?.close();
     }
   }
   const metaFile = path.join(dir, "cache", "conversation_metadata.json");
-  const meta = await agyJson(metaFile);
+  const meta = await agyJson(metaFile, (error) => { throw error; });
   if (meta.conversations && typeof meta.conversations === "object" && !Array.isArray(meta.conversations) && id in (meta.conversations as AgyRecord)) {
     const nextConvs = { ...(meta.conversations as AgyRecord) };
     delete nextConvs[id];
@@ -284,7 +312,7 @@ export async function deleteAgyConversation(dir: string, id: string): Promise<vo
     await rename(tmp, metaFile);
   }
   const lastFile = path.join(dir, "cache", "last_conversations.json");
-  const last = await agyJson(lastFile);
+  const last = await agyJson(lastFile, (error) => { throw error; });
   const matchingKeys = Object.entries(last).filter(([, value]) => value === id).map(([k]) => k);
   if (matchingKeys.length) {
     const nextLast = { ...last };

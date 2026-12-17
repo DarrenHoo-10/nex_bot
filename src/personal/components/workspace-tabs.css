@@ -295,9 +295,9 @@
 }
 
 .na-stage .cli-app .na-directory-brand strong {
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: -0.4px;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -460,6 +460,23 @@
 
 /* ---------- Mobile root adaptations (<= 720px) ---------- */
 @media (max-width: 720px) {
+  .nex-app-shell {
+    flex-direction: column;
+  }
+
+  .nex-app-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    width: 100%;
+  }
+
+  .nex-app-shell > .workspace-tabs-bottom {
+    position: relative;
+    z-index: 65;
+  }
+
   .rk-workspace .contact-sidebar.is-open {
     position: fixed;
     inset: 0;
@@ -467,12 +484,20 @@
     max-width: 100%;
     border-radius: 0;
     box-shadow: none;
-    padding: 10px 10px 0;
+    padding: 0 12px 0;
+  }
+
+  .nex-app-body .rk-workspace .contact-sidebar.is-open {
+    position: absolute;
+  }
+
+  .nex-app-body .rk-workspace .contact-sidebar.is-open {
+    position: absolute;
   }
 
   .rk-workspace .contact-sidebar.is-open .workspace-tabs-bottom {
-    margin: 0 -10px;
-    width: calc(100% + 20px);
+    margin: 0 -12px;
+    width: calc(100% + 24px);
   }
 
   .rk-workspace .sidebar-dismiss,
@@ -487,6 +512,6 @@
   }
 
   .rk-workspace .me-page {
-    padding: calc(env(safe-area-inset-top, 0px) + 20px) 14px 24px;
+    padding: calc(env(safe-area-inset-top, 0px) + 12px) 14px 24px;
   }
 }

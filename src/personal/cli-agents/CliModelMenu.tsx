@@ -1,7 +1,7 @@
 // The model and effort menu of an Agent session: the same menu as NexBot's chat
 // composer, listing the rows the CLI's own `/model` picker shows on that computer.
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { Check, ChevronDown, ChevronRight, Search } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Search, Settings2 } from "lucide-react";
 import {
   CLI_MODELS,
   CLI_REASONING_LEVELS,
@@ -9,6 +9,7 @@ import {
   cliModelProviderGroups,
   cliReasoningChoice,
   resolveCliEffort,
+  type CliAccountView,
   type CliEngine,
   type CliModelCatalog,
   type CliModelOption,
@@ -17,6 +18,7 @@ import { EffortChoices } from "../components/EffortChoices";
 import { useAnchoredPopover } from "../components/anchored-popover";
 import { useCompactComposer } from "../components/use-compact-composer";
 import { cliErrorText, fetchModels } from "./api";
+import { AccountWeeklyQuota, accountStatusMeta, engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 /** The model and reasoning effort a session runs with; empty strings leave the CLI's own default. */
 export interface LaunchChoice { model: string; effort: string }
@@ -33,15 +35,15 @@ const MODEL_CATALOG_TTL_MS = 60_000;
 const modelCatalogCache = new Map<string, { catalog: CliModelCatalog; fetchedAt: number }>();
 const modelCatalogInflight = new Map<string, Promise<CliModelCatalog>>();
 
-function loadModelCatalogCached(deviceId: string, engine: CliEngine): Promise<CliModelCatalog> {
-  const id = `${deviceId}\n${engine}`;
+function loadModelCatalogCached(deviceId: string, engine: CliEngine, accountId?: string): Promise<CliModelCatalog> {
+  const id = `${deviceId}\n${engine}\n${accountId ?? ""}`;
   const cached = modelCatalogCache.get(id);
   if (cached && Date.now() - cached.fetchedAt < MODEL_CATALOG_TTL_MS) {
     return Promise.resolve(cached.catalog);
   }
   const existing = modelCatalogInflight.get(id);
   if (existing) return existing;
-  const promise = fetchModels(deviceId, engine)
+  const promise = fetchModels(deviceId, engine, accountId)
     .then((catalog) => {
       if (catalog.models.length) modelCatalogCache.set(id, { catalog, fetchedAt: Date.now() });
       else modelCatalogCache.delete(id);
@@ -55,8 +57,8 @@ function loadModelCatalogCached(deviceId: string, engine: CliEngine): Promise<Cl
 }
 
 /** The catalog for a computer and CLI: read from the computer when it can list it, else the built-in one. */
-export function useModelCatalog(deviceId: string, engine: CliEngine, live: boolean, active = true, retryKey = 0): { catalog: CliModelCatalog; loading: boolean; error: string } {
-  const id = `${deviceId}\n${engine}`;
+export function useModelCatalog(deviceId: string, engine: CliEngine, live: boolean, active = true, accountId?: string, retryKey = 0): { catalog: CliModelCatalog; loading: boolean; error: string } {
+  const id = `${deviceId}\n${engine}\n${accountId ?? ""}`;
   const [state, setState] = useState<{ id: string; catalog?: CliModelCatalog; error?: string }>(() => {
     const cached = live && deviceId ? modelCatalogCache.get(id) : undefined;
     return cached && Date.now() - cached.fetchedAt < MODEL_CATALOG_TTL_MS ? { id, catalog: cached.catalog } : { id: "" };
@@ -65,11 +67,11 @@ export function useModelCatalog(deviceId: string, engine: CliEngine, live: boole
     if (!live || !active || !deviceId) return;
     let current = true;
     setState((prev) => (prev.id === id && prev.error ? { id } : prev));
-    loadModelCatalogCached(deviceId, engine)
+    loadModelCatalogCached(deviceId, engine, accountId)
       .then((catalog) => { if (current) setState({ id, catalog }); })
       .catch((cause: unknown) => { if (current) setState({ id, error: cliErrorText(cause, "获取模型失败") }); });
     return () => { current = false; };
-  }, [deviceId, engine, live, active, id, retryKey]);
+  }, [deviceId, engine, live, active, id, accountId, retryKey]);
   const mine = state.id === id ? state : { id };
   const fallback = useMemo(() => fallbackCatalog(engine), [engine]);
   return {
@@ -95,9 +97,13 @@ export interface CliModelMenuProps {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   anchorRef?: RefObject<HTMLElement | null>;
+  accountId?: string;
+  accounts?: readonly CliAccountView[];
+  onSwitchAccount?(accountId: string): void;
+  onManageAccounts?(): void;
 }
 
-export function CliModelMenu({ deviceId, engine, live, choice, onChange, running, disabled, note, triggerClassName = "na-model-button", open: controlledOpen, onOpenChange, anchorRef }: CliModelMenuProps) {
+export function CliModelMenu({ deviceId, engine, live, choice, onChange, running, disabled, note, triggerClassName = "na-model-button", open: controlledOpen, onOpenChange, anchorRef, accountId, accounts, onSwitchAccount, onManageAccounts }: CliModelMenuProps) {
   const compact = useCompactComposer();
   const [localOpen, setLocalOpen] = useState(false);
   const open = controlledOpen ?? localOpen;
@@ -107,9 +113,13 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
   const [pickingProvider, setPickingProvider] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
   const wasOpen = useRef(false);
+  const [pickingAccount, setPickingAccount] = useState(false);
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null);
+  const list = useMemo(() => engineAccounts(accounts, engine), [accounts, engine]);
+  const activeAcc = useMemo(() => resolveAccount(accounts, engine, accountId), [accounts, engine, accountId]);
+  const showAccountRow = list.length > 1 && Boolean(onSwitchAccount);
   // the trigger names the chosen model, so the list is read before the menu opens
-  const { catalog, loading, error } = useModelCatalog(deviceId, engine, live, true, retryKey);
+  const { catalog, loading, error } = useModelCatalog(deviceId, engine, live, true, accountId, retryKey);
   const models = catalog.models;
   useEffect(() => {
     if (open && !wasOpen.current && live && !loading && (error || !models.length)) {
@@ -120,12 +130,14 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
       setQuery("");
       setPickedProvider("");
       setPickingProvider(false);
+      setPickingAccount(false);
     }
   }, [open, live, loading, error, models.length]);
   useEffect(() => {
     setPickedProvider("");
     setPickingProvider(false);
-  }, [deviceId, engine]);
+    setPickingAccount(false);
+  }, [deviceId, engine, accountId]);
   const anchor = () => anchorRef?.current ?? trigger.current;
   useAnchoredPopover(open, panel, anchor, () => [root.current, anchorRef?.current], () => setOpen(false), 320, "start", compact);
 
@@ -212,6 +224,10 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        if (pickingAccount) {
+          setPickingAccount(false);
+          return;
+        }
         if (pickingProvider) {
           setPickingProvider(false);
           return;
@@ -220,6 +236,64 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
         anchor()?.focus();
       }
     }}>
+      {showAccountRow ? (
+        <button
+          type="button"
+          className="na-provider-trigger"
+          aria-label="切换账号"
+          aria-expanded={pickingAccount}
+          onClick={() => {
+            setPickingAccount((current) => !current);
+            setPickingProvider(false);
+          }}
+        >
+          <span className="na-provider-row-main">
+            <span className="na-provider-name">{activeAcc?.name ?? "默认账号"}</span>
+            <span className="na-provider-badge">账号</span>
+          </span>
+          <ChevronRight size={14} className="na-provider-arrow" data-open={pickingAccount || undefined}/>
+        </button>
+      ) : null}
+      {pickingAccount && showAccountRow ? (
+        <>
+          <div className="model-menu-list na-provider-list" role="listbox" aria-label="选择账号">
+            {list.map((acc) => {
+              const selected = activeAcc?.id === acc.id;
+              const st = accountStatusMeta(acc.status);
+              return (
+                <button
+                  key={acc.id}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  className="model-menu-row na-model-row na-acc-row"
+                  onClick={() => {
+                    setPickingAccount(false);
+                    setOpen(false);
+                    onSwitchAccount?.(acc.id);
+                  }}
+                >
+                  <span className="na-acc-row-main">
+                    <span className="na-acc-row-head">
+                      <span className="na-acc-row-name">{acc.name}</span>
+                      {acc.isDefault ? <span className="na-acc-tag">默认</span> : null}
+                      {st ? <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span> : null}
+                    </span>
+                    <AccountWeeklyQuota weekly={acc.weekly} compact/>
+                  </span>
+                  {selected ? <Check size={15} className="model-menu-check"/> : null}
+                </button>
+              );
+            })}
+          </div>
+          {onManageAccounts ? (
+            <button type="button" className="na-acc-manage-btn" onClick={() => { setOpen(false); onManageAccounts(); }}>
+              <Settings2 size={13}/>
+              <span>管理账号…</span>
+            </button>
+          ) : null}
+        </>
+      ) : <>
       {activeGroup ? (
         groups.length > 1 ? (
           <button
@@ -227,7 +301,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
             className="na-provider-trigger"
             aria-label="套餐与供应商"
             aria-expanded={pickingProvider}
-            onClick={() => setPickingProvider((current) => !current)}
+            onClick={() => { setPickingProvider((current) => !current); setPickingAccount(false); }}
           >
             <span className="na-provider-row-main">
               <span className="na-provider-name">{activeGroup.label}</span>
@@ -273,6 +347,7 @@ export function CliModelMenu({ deviceId, engine, live, choice, onChange, running
           {!loading && !error && !shown.length && !query && dynamicCatalog ? <div className="model-menu-status">暂无可用模型</div> : null}
           {!shown.length && query ? <div className="model-menu-status">没有匹配的模型</div> : null}
         </div>
+      </>}
       </>}
       {note ? <div className="na-model-note" role="status">{note}</div> : null}
     </div>}

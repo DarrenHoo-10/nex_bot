@@ -37,10 +37,14 @@ public final class WorkspaceStore {
     public private(set) var client: CoreClient
     /// Latest snapshot; nil until the first sync and while resyncing.
     public private(set) var state: WorkspaceState?
+    private var cachedBots: [Bot] = []
     public private(set) var sync: SyncIdentity?
     var cacheSessionID: String?
-    @ObservationIgnored var diskCacheScope: String?
-    public var contentCacheScope: String? { state == nil ? nil : diskCacheScope }
+    var diskCacheScope: String?
+    public var contentCacheScope: String? { diskCacheScope }
+    private static let savedScopePrefix = "nexbot.lastCacheScope.v1:"
+    private static let botsCacheKey = "bots-list"
+    private struct StoredBots: Codable, Sendable { var bots: [Bot]; var savedAt: Int }
     public private(set) var connection: ConnectionStatus = .connecting
     /// Human-readable status such as "正在重新同步…"; nil when healthy.
     public private(set) var notice: String?
@@ -269,7 +273,7 @@ public final class WorkspaceStore {
         return task
     }
 
-    public var bots: [Bot] { state?.bots ?? [] }
+    public var bots: [Bot] { state?.bots ?? cachedBots }
 
     public func feishuReceiverID(selection: String) -> String {
         bots.contains(where: { $0.id == selection }) ? selection : ""
@@ -277,7 +281,7 @@ public final class WorkspaceStore {
     public var approvals: [Approval] { state?.approvals ?? [] }
     public func approvalRules(botID: String) -> [ApprovalRule] { state?.approvalRules.filter { $0.botID == botID } ?? [] }
     public var pendingApprovalCount: Int { approvals.count }
-    public func bot(_ id: String) -> Bot? { state?.bots.first { $0.id == id } }
+    public func bot(_ id: String) -> Bot? { bots.first { $0.id == id } }
     public func hasTopics(for botID: String) -> Bool {
         (bot(botID)?.topicCount ?? 0) > 0
     }
@@ -290,6 +294,10 @@ public final class WorkspaceStore {
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var timerTask: Task<Void, Never>?
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
+    @ObservationIgnored private var botsSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var botPrefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSavedBotsSig: String?
+    @ObservationIgnored private var prefetchedBots: [String: String] = [:]
     @ObservationIgnored private var lastEventID: String?
     @ObservationIgnored private var lastFrame: Date?
     @ObservationIgnored private var chatVisible = true
@@ -351,6 +359,7 @@ public final class WorkspaceStore {
             armConversationEntry(botID)
         }
         selectedBotID = botID
+        if let botID { hydrateCachedHistory(for: botID) }
         if started { openStream(); scheduleRefresh(after: 0) }
     }
 
@@ -419,10 +428,22 @@ public final class WorkspaceStore {
 
     // MARK: Lifecycle
 
+    /// Re-opens the last confirmed durable scope for this login before the first Core sync returns.
+    func restoreDiskCacheScope() {
+        guard diskCacheScope == nil, let sessionID = cacheSessionID, !sessionID.isEmpty,
+              let saved = UserDefaults.standard.string(forKey: Self.savedScopePrefix + sessionID),
+              saved.utf8.count == 64,
+              saved.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
+        diskCacheScope = saved
+        Task { await LocalContentCache.shared.authorize(saved, cleanup: false) }
+        Task { [weak self] in await self?.restoreCachedBots(scope: saved) }
+    }
+
     /// Opens the event stream and the fallback timer. A warm start waits for the stream's sync revision.
     public func start() {
         guard !ended, !started else { return }
         started = true
+        restoreDiskCacheScope()
         if state == nil { connection = .connecting }
         openStream()
         midnightTask = Task { [weak self] in
@@ -553,7 +574,9 @@ public final class WorkspaceStore {
         started = false; serial += 1
         midnightTask?.cancel(); midnightTask = nil
         streamTask?.cancel(); timerTask?.cancel(); debounceTask?.cancel()
+        botsSaveTask?.cancel(); botPrefetchTask?.cancel()
         streamTask = nil; timerTask = nil; debounceTask = nil
+        botsSaveTask = nil; botPrefetchTask = nil
     }
 
     // MARK: Refresh
@@ -633,8 +656,10 @@ public final class WorkspaceStore {
 
     func handleChange(_ change: ChangeEvent) {
         scopeTodoDrafts(to: change.sync)
-        if (change.reset && change.sync.revision == nil)
-            || sync.map({ !$0.sameGeneration(as: change.sync) || $0.cursor > change.sync.cursor }) == true { clearContent() }
+        let durableChanged = (change.reset && change.sync.revision == nil)
+            || sync.map({ !$0.sameDurableStore(as: change.sync) || $0.cursor > change.sync.cursor }) == true
+        let generationChanged = sync.map({ !$0.sameGeneration(as: change.sync) }) == true
+        if durableChanged || generationChanged { clearContent(invalidateDisk: durableChanged) }
         let liveBot = chatVisible && activeTopic == nil ? selectedBotID : nil
         let liveReply = liveBot.map { state?.unfinishedTask(botID: $0) != nil || conversations[$0]?.streaming.isEmpty == false } ?? false
         if change.sync.revision == nil || sync != change.sync || (needsLiveCatchUp && liveReply) {
@@ -648,10 +673,20 @@ public final class WorkspaceStore {
     /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.
     func clearContent(invalidateDisk: Bool = true, preserveAcceptedOptimistic: Bool = false) {
         serial += 1
-        if invalidateDisk, let scope = diskCacheScope {
-            diskCacheScope = nil
-            Task { await LocalContentCache.shared.clear(scope) }
+        if invalidateDisk {
+            cachedBots = []
+            lastSavedBotsSig = nil
+            prefetchedBots.removeAll()
+            if let sessionID = cacheSessionID, !sessionID.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.savedScopePrefix + sessionID)
+            }
+            if let scope = diskCacheScope {
+                diskCacheScope = nil
+                Task { await LocalContentCache.shared.clear(scope) }
+            }
         }
+        botsSaveTask?.cancel(); botsSaveTask = nil
+        botPrefetchTask?.cancel(); botPrefetchTask = nil
         state = nil; sync = nil; sessions = []; managedDevices = []
         cliTranslationState = nil
         clearLocalAssets()
@@ -713,8 +748,9 @@ public final class WorkspaceStore {
         let showingChat = chatVisible && activeTopic == nil && nextBot?.startsNewTopic != true
         let conv = showingChat ? current.map(conversation(for:)) : nil
         let target = conv?.focusedMessageID
-        if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty, !next.sync.bootId.isEmpty {
-            let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.bootId):\(next.sync.privacyEpoch)")
+        if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty {
+            let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.privacyEpoch)")
+            UserDefaults.standard.set(scope, forKey: Self.savedScopePrefix + sessionID)
             if diskCacheScope != scope {
                 await LocalContentCache.shared.authorize(scope)
                 guard request == serial else { return }
@@ -744,7 +780,7 @@ public final class WorkspaceStore {
             let memoryHit = target == nil && conv.loadedSync?.sameGeneration(as: next.sync) == true
             let cached = !memoryHit && target == nil ? await cachedHistory(for: current) : nil
             guard request == serial, selectedBotID == current else { return }
-            let cacheHit = cached?.sync.sameGeneration(as: next.sync) == true && (cached?.sync.cursor ?? 0) <= next.sync.cursor
+            let cacheHit = cached?.sync.sameDurableStore(as: next.sync) == true && (cached?.sync.cursor ?? 0) <= next.sync.cursor
             let same = memoryHit || cacheHit
             var history = memoryHit ? conv.messages : cacheHit ? cached?.messages ?? [] : []
             let known = memoryHit ? conv.loadedSync : cacheHit ? cached?.sync : nil
@@ -835,8 +871,10 @@ public final class WorkspaceStore {
         if request == serial {
             let previousState = state
             needsLiveCatchUp = false
-            state = next; sync = next.sync; connection = .connected; notice = nil
+            state = next; cachedBots = []; sync = next.sync; connection = .connected; notice = nil
             releaseAcceptedSends(request)
+            scheduleBotsSave(next.bots)
+            scheduleBotPrefetch(bots: next.bots, sync: next.sync)
             if let previousState, let onNotify {
                 emitNotifications(previous: previousState, next: next, notify: onNotify)
             }
@@ -862,6 +900,108 @@ public final class WorkspaceStore {
         guard let scope = diskCacheScope else { return nil }
         let cached = await LocalContentCache.shared.load(Feed.self, scope: scope, key: "history:" + bot)
         return scope == diskCacheScope ? cached : nil
+    }
+
+    private func restoreCachedBots(scope: String) async {
+        guard let saved = await LocalContentCache.shared.load(StoredBots.self, scope: scope, key: Self.botsCacheKey) else { return }
+        guard state == nil, diskCacheScope == scope, cachedBots.isEmpty, !saved.bots.isEmpty else { return }
+        cachedBots = saved.bots
+        if let selectedBotID { hydrateCachedHistory(for: selectedBotID) }
+    }
+
+    private func hydrateCachedHistory(for botID: String) {
+        guard let scope = diskCacheScope else { return }
+        let conv = conversation(for: botID)
+        guard conv.messages.isEmpty, conv.loadedSync == nil else { return }
+        Task { [weak self] in
+            guard let self, let cached = await LocalContentCache.shared.load(Feed.self, scope: scope, key: "history:" + botID) else { return }
+            guard self.diskCacheScope == scope else { return }
+            self.conversation(for: botID).hydratePreview(cached.messages, hasOlder: cached.hasOlder)
+        }
+    }
+
+    private static func botStamp(_ bot: Bot) -> String {
+        "\(bot.row.int("last_message_at") ?? 0)|\(bot.lastMessage ?? "")|\(bot.unreadCount)|\(bot.readSeq)"
+    }
+
+    private static func botsSignature(_ bots: [Bot]) -> String {
+        bots.map { "\($0.id)|\($0.version)|\($0.name)|\(botStamp($0))" }.joined(separator: "\n")
+    }
+
+    private func scheduleBotsSave(_ bots: [Bot]) {
+        guard let scope = diskCacheScope else { return }
+        let sig = "\(scope)\n\(Self.botsSignature(bots))"
+        guard sig != lastSavedBotsSig else { return }
+        lastSavedBotsSig = sig
+        botsSaveTask?.cancel()
+        botsSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self, self.diskCacheScope == scope else { return }
+            let record = StoredBots(bots: bots, savedAt: Int(Date().timeIntervalSince1970 * 1000))
+            await LocalContentCache.shared.enqueue(record, scope: scope, key: Self.botsCacheKey)
+        }
+    }
+
+    /// Serially prefetches the latest messages of every non-topic Bot in the background after startup.
+    private func scheduleBotPrefetch(bots: [Bot], sync: SyncIdentity) {
+        botPrefetchTask?.cancel()
+        botPrefetchTask = nil
+        guard started, connection == .connected, let scope = diskCacheScope else { return }
+        let activeBot = chatVisible ? selectedBotID : nil
+        let targets = bots.filter { bot in
+            guard !bot.startsNewTopic, bot.id != activeBot else { return false }
+            return prefetchedBots["\(scope)\0\(bot.id)"] != Self.botStamp(bot)
+        }
+        guard !targets.isEmpty else { return }
+        botPrefetchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled, let self else { return }
+            await self.runBotPrefetch(scope: scope, sync: sync, targets: targets)
+        }
+    }
+
+    private func runBotPrefetch(scope: String, sync expected: SyncIdentity, targets: [Bot]) async {
+        for bot in targets {
+            guard !Task.isCancelled, started, connection == .connected, diskCacheScope == scope else { return }
+            if chatVisible && selectedBotID == bot.id { continue }
+            let stampKey = "\(scope)\0\(bot.id)"
+            let stamp = Self.botStamp(bot)
+            if prefetchedBots[stampKey] == stamp { continue }
+            let cached = await LocalContentCache.shared.load(Feed.self, scope: scope, key: "history:" + bot.id)
+            guard !Task.isCancelled, started, connection == .connected, diskCacheScope == scope else { return }
+            let same = cached?.sync.sameDurableStore(as: expected) == true && (cached?.sync.cursor ?? 0) <= expected.cursor
+            var history = same ? (cached?.messages ?? []) : []
+            var feedSync = same ? (cached?.sync ?? expected) : expected
+            var older = same ? cached?.hasOlder : nil
+            var pages = 0
+            do {
+                var feed = try await client.feed(
+                    bot: bot.id,
+                    after: same ? (history.last?.seq ?? 0) : nil,
+                    around: nil,
+                    at: same ? (history.last?.row.int("created_at") ?? 0) : expected.at
+                )
+                while !Task.isCancelled {
+                    guard diskCacheScope == scope else { return }
+                    guard feed.sync.sameDurableStore(as: expected) else { break }
+                    feedSync = feed.sync
+                    if !same && pages == 0 { older = feed.hasOlder ?? (feed.messages.count >= 100) }
+                    let last = history.last?.seq ?? 0
+                    history += feed.messages.filter { $0.seq > last }
+                    pages += 1
+                    guard feed.hasMore, pages < 5, let lastRow = feed.messages.last, lastRow.seq > last else { break }
+                    feed = try await client.feed(bot: bot.id, after: lastRow.seq, around: nil, at: lastRow.row.int("created_at") ?? 0)
+                }
+                if !Task.isCancelled, diskCacheScope == scope {
+                    let stored = Feed(messages: Array(history.suffix(200)), sync: feedSync, hasOlder: history.count > 200 || (older ?? false))
+                    await LocalContentCache.shared.enqueue(stored, scope: scope, key: "history:" + bot.id)
+                    prefetchedBots[stampKey] = stamp
+                }
+            } catch {
+                if Task.isCancelled { return }
+            }
+            try? await Task.sleep(for: .milliseconds(350))
+        }
     }
 
     // MARK: Actions

@@ -419,4 +419,35 @@ describe("SessionDiscovery timers", () => {
     expect(discovery.snapshot()).toHaveLength(1);
     expect(discovery.snapshot()[0].state).toBe("stopped");
   });
+
+  it("refreshWithStatus reports ok=false on scan failure and ok=true when healthy", async () => {
+    const { discovery } = make({ claudeLive: { isAlive: () => { throw new Error("boom"); }, start: { platform: "linux", run } } });
+    claudeLive(72, CID(1), "busy");
+    const bad = await discovery.refreshWithStatus();
+    expect(bad).toEqual({ ok: false, truncated: false });
+
+    const { discovery: clean } = make({ claudeLive: { isAlive: () => false, start: { platform: "linux", run } } });
+    const ok = await clean.refreshWithStatus();
+    expect(ok).toEqual({ ok: true, truncated: false });
+
+    const { discovery: capped } = make({
+      claudeLive: { isAlive: () => false, start: { platform: "linux", run } },
+      extraSources: [{
+        id: "agy",
+        scan: async () => {},
+        rows: () => Array.from({ length: 1001 }, (_, i) => ({
+          engine: "agy",
+          nativeId: `s-${i}`,
+          configDir: "/tmp/agy",
+          cwd: "/tmp",
+          title: `t-${i}`,
+          state: "stopped",
+          lastActivityAt: 1000 + i,
+          transcript: `/tmp/agy/s-${i}.jsonl`,
+        })),
+      }],
+    });
+    const capRes = await capped.refreshWithStatus();
+    expect(capRes).toEqual({ ok: true, truncated: true });
+  });
 });

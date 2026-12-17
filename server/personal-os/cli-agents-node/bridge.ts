@@ -11,7 +11,7 @@
 // CLI exits and the next message resumes the session (see sweepIdleSessions).
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, open, realpath, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -45,6 +45,7 @@ import {
   type CliItem,
   type CliLaunchOptions,
   type CliOp,
+  type CliForkPoint,
   type CliOpArgs,
   type CliOpResult,
   type CliPermissionMode,
@@ -71,7 +72,7 @@ import {
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { AgyError, AgyRuntime } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
-import { CodexDaemons, DaemonError, codexQueueEmpty, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
+import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
 import { lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
@@ -82,6 +83,10 @@ import { DeviceGit, RepoRoots } from "./device-git.ts";
 import { allHarnesses, harnessConfigEnv, harnessFor, type HarnessDriver, type HarnessWatchSource } from "./harness.ts";
 import { createDefaultHarnessDrivers } from "./harness-drivers.ts";
 import { replacementGuidance } from "./regeneration.ts";
+import { AccountConfigError, CLAUDE_STRIP_ENV_VARS, CliAccountManager, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars, type ResolvedAccount } from "./accounts.ts";
+import { normalizeFsKey } from "./codex-shadow-home.ts";
+import { CliAccountAuth } from "./account-auth.ts";
+import { createAccountQuotaProbe } from "./account-quota.ts";
 import { HookError, HookServer, TurnTracker, locateHookPlugin, platformPlugin, type HookTeamResult } from "./hooks.ts";
 import { ScreenPromptError, ScreenPrompts, parsePromptScreen, type ScreenTerminal } from "./screen-prompts.ts";
 import { CODEX_QUESTION_MAX_AGE_MS, CodexQuestionError, CodexQuestions } from "./codex-questions.ts";
@@ -188,6 +193,8 @@ export interface CliAgentBridgeOptions {
   /** How long a new Codex terminal may wait for its session file. Default 10 minutes. */
   codexClaimMs?: number;
   prepareCodexThread?: typeof prepareCodexThread;
+  /** Test seam: the app-server fork a Codex branch starts from; on failure the branch falls back to `codex fork`. */
+  forkCodexThread?: typeof forkCodexThread;
   /** Maximum time to observe the resumed composer's first usable frame / a native receipt. */
   codexInputReadyMs?: number;
   codexReceiptMs?: number;
@@ -277,6 +284,8 @@ interface TerminalInfo {
    * absent on terminals an older executor launched (see `modelPathStale`). */
   relay?: string;
   /** Last send, steer, interrupt, answer or terminal view from a user, for idle hibernation. */
+  accountId?: string | null;
+  permissions?: CliPermissionMode;
   usedAt?: number;
 }
 
@@ -345,6 +354,39 @@ const normalizeDir = (dir: string, platform: NodeJS.Platform): string => {
   const resolved = (platform === "win32" ? path.win32 : path.posix).resolve(dir).replace(/[\\/]+$/, "");
   return platform === "win32" ? resolved.toLowerCase() : resolved;
 };
+
+/** Claude's `--fork-session` writes the branch's transcript only with the next message, so a new branch showed an empty
+ * conversation. Write the records under the branch id ourselves (what the CLI would write then) and resume that copy:
+ * the history is there at once, and messages the parent adds later stay out of the branch. */
+async function copyClaudeTranscript(parentFile: string, parentId: string, childId: string, at?: CliForkPoint): Promise<void> {
+  const text = await readFile(parentFile, "utf8");
+  // a record the CLI is still appending is left out
+  let complete = text.slice(0, text.lastIndexOf("\n") + 1);
+  if (at) complete = claudeRecordsThrough(complete, at.itemId);
+  if (!complete.trim()) throw new OpFailure("invalid", "此会话还没有可分叉的记录");
+  const body = complete.split(`"sessionId":"${parentId}"`).join(`"sessionId":"${childId}"`);
+  await writeFile(path.join(path.dirname(parentFile), `${childId}.jsonl`), body, { flag: "wx" });
+}
+
+/** The records up to and including the one a reply item came from: user items are the record's uuid, assistant
+ * blocks `<uuid>:<index>`. The branch resumes from there, so the CLI continues after that reply. */
+function claudeRecordsThrough(text: string, itemId: string): string {
+  const uuid = itemId.split(":", 1)[0];
+  if (!uuid) throw new OpFailure("not_found", "找不到这条回复");
+  const lines = text.split("\n");
+  let cut = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].includes(uuid)) continue;
+    try {
+      const record = JSON.parse(lines[i]) as { uuid?: unknown };
+      if (record?.uuid === uuid) cut = i;
+    } catch {
+      // not a whole record
+    }
+  }
+  if (cut < 0) throw new OpFailure("not_found", "找不到这条回复");
+  return lines.slice(0, cut + 1).join("\n") + "\n";
+}
 
 export class CliAgentBridge {
   private readonly platform: NodeJS.Platform;
@@ -423,11 +465,35 @@ export class CliAgentBridge {
   private screenTimer: NodeJS.Timeout | null = null;
   private readonly git: DeviceGit;
   private readonly streamObserver: StreamObserver;
+  private readonly accounts: CliAccountManager;
+  private accountProbeTimer: NodeJS.Timeout | null = null;
+  private readonly accountAuth: CliAccountAuth;
   private readonly drivers: Map<CliEngine, HarnessDriver>;
 
   constructor(private readonly options: CliAgentBridgeOptions) {
     this.platform = options.platform ?? process.platform;
     this.store = new CliLocalStore(path.join(options.dir, "cli-agents.db"));
+    this.accounts = new CliAccountManager({
+      store: this.store,
+      dataDir: options.dir,
+      platform: this.platform,
+      homedir: options.homedir,
+      env: options.env,
+      findCli: (engine) => this.findCli(engine),
+      onChanged: (accounts) => {
+        this.sendJson({ type: "cli.accounts", accounts });
+      },
+      probeQuota: (resolved, executable) => createAccountQuotaProbe(this.accounts, options.env)(resolved, executable),
+    });
+    this.accountAuth = new CliAccountAuth({
+      accounts: this.accounts,
+      findCli: (engine) => this.findCli(engine),
+      env: options.env,
+      platform: this.platform,
+      onUpdate: (flow) => {
+        this.sendJson({ type: "cli.auth", flow });
+      },
+    });
     this.turns = new TurnTracker((message) => this.sendJson(message));
     this.git = new DeviceGit({ platform: this.platform, ...(options.env ? { env: options.env } : {}) });
     this.streamObserver = new StreamObserver({
@@ -537,9 +603,10 @@ export class CliAgentBridge {
             : 1000,
       log: (message) => this.log("debug", message),
     });
+    const accountRoots = !options.claudeDirs && !options.codexHomes ? this.accounts.discoveryRoots() : null;
     this.discovery = new SessionDiscovery({
-      ...(options.claudeDirs ? { claudeDirs: options.claudeDirs } : {}),
-      ...(options.codexHomes ? { codexHomes: options.codexHomes } : {}),
+      ...(options.claudeDirs ? { claudeDirs: options.claudeDirs } : accountRoots ? { extraClaudeDirs: accountRoots.claudeDirs } : {}),
+      ...(options.codexHomes ? { codexHomes: options.codexHomes } : accountRoots ? { extraCodexHomes: accountRoots.codexHomes } : {}),
       codex: { updateNames: (home, names) => updateCodexThreadNames(
         { codexPath: () => this.findCli("codex"), platform: this.platform, env: this.options.env },
         home, names, () => this.link_ !== null && !this.detached,
@@ -552,6 +619,18 @@ export class CliAgentBridge {
       ...options.discovery,
       extraSources: [this.zcode, ...(options.discovery?.extraSources ?? [])],
       nexbotTerminals: () => this.nexbotTerminals(),
+      resolveAccountId: (row) => {
+        const ref = cliRef(row.engine, row.nativeId);
+        for (const info of this.terminals.values()) {
+          if (info.engine === row.engine && info.nativeId === row.nativeId) {
+            if (info.accountId) return info.accountId;
+            break;
+          }
+        }
+        const persisted = this.store.getSessionAccount(ref);
+        if (persisted) return persisted;
+        return this.accounts.matchByConfigDir(row.engine, row.configDir);
+      },
       onChange: (diff) => this.onDiscovery(diff),
       onError: (error) => this.log("warn", `scan failed: ${String(error)}`),
     });
@@ -589,8 +668,20 @@ export class CliAgentBridge {
       awaitRow: (ref, ms) => this.awaitRow(ref, ms),
       scheduleRefresh: () => this.scheduleRefresh(),
       setAgyNeedsUpdate: (value) => { this.agyNeedsUpdate = value; },
+      resolveAccountDir: (engine, accountId) => {
+        const resolved = this.accounts.resolveById(accountId, engine);
+        return resolved?.effectiveDir;
+      },
     });
+    if (accountRoots) this.agy.setExtraDirs(accountRoots.agyDirs);
     for (const driver of options.drivers ?? []) this.drivers.set(driver.id, driver);
+  }
+
+  private syncAccountRoots(): void {
+    const roots = this.accounts.discoveryRoots();
+    this.discovery.setRoots({ claudeDirs: roots.claudeDirs, codexHomes: roots.codexHomes });
+    this.agy.setExtraDirs(roots.agyDirs);
+    if (this.discoveryStarted) void this.discovery.refresh({ flush: true }).catch(() => {});
   }
 
   private driver(engine: CliEngine): HarnessDriver | undefined {
@@ -700,6 +791,17 @@ export class CliAgentBridge {
     this.resync();
     this.flushPendingReplies();
     void this.warm();
+    if (!this.options.claudeDirs) {
+      this.sendJson({ type: "cli.accounts", accounts: this.accounts.listViews() });
+      void this.accounts.probeAll({ includeQuota: true, emit: true }).catch(() => {});
+      if (this.accountProbeTimer) clearInterval(this.accountProbeTimer);
+      this.accountProbeTimer = setInterval(() => {
+        if (this.link_ && !this.detached) {
+          void this.accounts.probeAll({ includeQuota: true, emit: true, force: true }).catch(() => {});
+        }
+      }, 30 * 60_000);
+      this.accountProbeTimer.unref?.();
+    }
     // Core dropped its copies of open approvals with the old link
     for (const driver of this.drivers.values()) driver.relink?.();
     // The hook listener comes up with the link, so terminals that survived a client restart keep forwarding;
@@ -726,6 +828,8 @@ export class CliAgentBridge {
     this.failPendingTodoCalls("设备与 Core 断开连接");
     this.failPendingMemoryCalls("设备与 Core 断开连接");
     this.failPendingKbCalls("设备与 Core 断开连接");
+    if (this.accountProbeTimer) { clearInterval(this.accountProbeTimer); this.accountProbeTimer = null; }
+    void this.accountAuth.dispose().catch(() => {});
   }
 
   /** Core asked for the whole list again, or the link was just re-established. */
@@ -750,6 +854,8 @@ export class CliAgentBridge {
     this.ledger?.close();
     this.ledger = undefined;
     this.discovery.stop();
+    if (this.accountProbeTimer) { clearInterval(this.accountProbeTimer); this.accountProbeTimer = null; }
+    await this.accountAuth.dispose().catch(() => {});
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     if (this.expiryTimer) clearTimeout(this.expiryTimer);
     if (this.graceTimer) clearTimeout(this.graceTimer);
@@ -1587,11 +1693,14 @@ export class CliAgentBridge {
       live.add(terminal.address);
       let nativeId: string | null = labels["nexbot.native"] ?? null;
       const known = this.terminals.get(terminal.address);
+      const storedRow = this.store.terminal(terminal.address);
       if (!nativeId || nativeId === PENDING_NATIVE_ID) {
-        const stored = this.store.terminal(terminal.address)?.nativeId;
+        const stored = storedRow?.nativeId;
         nativeId = known?.nativeId ?? (stored && stored !== PENDING_NATIVE_ID ? stored : null);
       }
-      const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd: terminal.cwd, registeredAt: known?.registeredAt ?? 0, seen: true,
+      const termAccountId = known?.accountId ?? storedRow?.accountId ?? null;
+      const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd: terminal.cwd, registeredAt: known?.registeredAt ?? 0, seen: true, accountId: termAccountId,
+        ...(known?.permissions ? { permissions: known.permissions } : {}),
         ...(labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: known?.firstCodexInput ?? { confirmed: false } } : {}),
         ...(known?.nativeId === nativeId && known?.codexStoppedAt ? { codexStoppedAt: known.codexStoppedAt } : {}),
         ...(labels[TEAM_RUN_LABEL] ? { teamRun: labels[TEAM_RUN_LABEL] } : {}),
@@ -1599,7 +1708,7 @@ export class CliAgentBridge {
         ...(labels[RELAY_LABEL] ? { relay: labels[RELAY_LABEL] } : {}),
       };
       this.terminals.set(terminal.address, info);
-      if (!this.store.terminal(terminal.address)) {
+      if (!storedRow) {
         this.store.upsertTerminal({ address: terminal.address, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd: terminal.cwd });
       }
     }
@@ -1956,18 +2065,48 @@ export class CliAgentBridge {
       if (entry.state === "running") return { ok: false, error: { code: "unknown", message: CLI_ERROR_TEXT.unknown } };
     }
     let reply: StoredReply;
+    let keepRunningInStore = false;
+    const budget = Math.max(1000, Math.min(message.deadlineMs, CLI_OP_TIMEOUT_MS[op]) - 300);
+    const work = this.perform(message, budget);
     try {
-      const budget = Math.max(1000, Math.min(message.deadlineMs, CLI_OP_TIMEOUT_MS[op]) - 300);
-      const result = await withDeadline(this.perform(message, budget), budget);
+      const result = await withDeadline(work, budget);
       const checked = parseCliOpResult(op, result);
       if (!checked) throw new OpFailure("unknown", "the device produced an unusable result");
       reply = { ok: true, result: checked as Record<string, unknown> };
       if (JSON.stringify(reply).length > (op === "file" ? FILE_REPLY_LIMIT : REPLY_RESULT_LIMIT)) reply = { ok: false, error: { code: "too_large", message: CLI_ERROR_TEXT.too_large } };
     } catch (error) {
+      if (error instanceof DeadlineError && mutating && op === "start") {
+        // Keep `start` running in the local store so its real outcome is persisted and pushed once it finishes.
+        keepRunningInStore = true;
+        const lateTask = work.then(
+          (res) => {
+            const checked = parseCliOpResult(op, res);
+            return checked
+              ? ({ ok: true, result: checked as Record<string, unknown> } as StoredReply)
+              : ({ ok: false, error: { code: "unknown", message: "the device produced an unusable result" } } as StoredReply);
+          },
+          (err) => ({ ok: false, error: this.failure(err) } as StoredReply),
+        ).then((late) => {
+          try {
+            if (!this.store.isClosed) {
+              this.store.finishOp(opId, late);
+            }
+            if (!this.detached) {
+              this.sendReply(opId, late);
+            }
+          } catch (err) {
+            this.log("debug", `late start settlement failed: ${String(err)}`);
+          }
+        }, () => undefined);
+        this.track(lateTask);
+      } else {
+        // Prevent unhandled rejection if `work` rejects after DeadlineError for non-start ops.
+        void work.then(() => undefined, () => undefined);
+      }
       reply = { ok: false, error: this.failure(error) };
       if (!(error instanceof OpFailure) && !(error instanceof DeadlineError)) this.log("warn", `${op} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    if (mutating) this.store.finishOp(opId, reply);
+    if (mutating && !keepRunningInStore) this.store.finishOp(opId, reply);
     return reply;
   }
 
@@ -2036,10 +2175,13 @@ export class CliAgentBridge {
         return skills;
       }
       case "models": {
-        const engine = (args as CliOpArgs["models"]).engine;
+        const query = args as CliOpArgs["models"];
+        const engine = query.engine;
         const custom = this.driver(engine)?.models;
-        if (custom) return custom();
-        return cliModels(engine, { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}), ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
+        if (custom) return custom(query.accountId);
+        const resolved = query.accountId ? this.accounts.resolveById(query.accountId, engine) : this.accounts.resolveById(undefined, engine);
+        const env = { ...(this.options.env ?? process.env), ...(resolved ? this.accounts.processEnv(resolved, this.options.env) : {}) };
+        return cliModels(engine, { platform: this.platform, env, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
       }
       case "dirs":
         return listDirs((args as CliOpArgs["dirs"]).path, { platform: this.platform, ...(this.options.homedir ? { homedir: this.options.homedir } : {}) });
@@ -2056,6 +2198,132 @@ export class CliAgentBridge {
       }
       case "probe":
         return { capability: await this.reprobe() };
+      case "account_upsert": {
+        try {
+          const account = await this.accounts.upsert(args as CliOpArgs["account_upsert"], {
+            onIdentityChange: async (targetId) => {
+              this.assertAccountIdle(targetId, "该账号仍有正在运行的会话，无法更改目录配置");
+              await this.accountAuth.cancelForAccount(targetId);
+            },
+          });
+          this.syncAccountRoots();
+          return { account };
+        } catch (error) {
+          if (error instanceof AccountConfigError) throw new OpFailure(error.code, error.message);
+          throw error;
+        }
+      }
+      case "account_remove": {
+        try {
+          const targetId = (args as CliOpArgs["account_remove"]).id;
+          this.assertAccountIdle(targetId, "该账号仍有正在运行的会话，请先停止后再移除");
+          await this.accountAuth.cancelForAccount(targetId);
+          await this.accounts.remove(targetId);
+          this.syncAccountRoots();
+          return { ok: true as const };
+        } catch (error) {
+          if (error instanceof AccountConfigError) throw new OpFailure(error.code, error.message);
+          throw error;
+        }
+      }
+      case "account_set_default": {
+        try {
+          await this.accounts.setDefault((args as CliOpArgs["account_set_default"]).id);
+          return { ok: true as const };
+        } catch (error) {
+          if (error instanceof AccountConfigError) throw new OpFailure(error.code, error.message);
+          throw error;
+        }
+      }
+      case "account_probe": {
+        const q = args as CliOpArgs["account_probe"];
+        const accounts = await this.accounts.probeAll({ id: q.id, includeQuota: q.includeQuota, emit: true, force: true });
+        return { accounts };
+      }
+      case "auth_start": {
+        try {
+          const flow = await this.accountAuth.start(args as CliOpArgs["auth_start"]);
+          return { flow };
+        } catch (error) {
+          throw new OpFailure("invalid", error instanceof Error ? error.message : "无法启动登录");
+        }
+      }
+      case "auth_submit": {
+        try {
+          const flow = await this.accountAuth.submit(args as CliOpArgs["auth_submit"]);
+          return { flow };
+        } catch (error) {
+          throw new OpFailure("invalid", error instanceof Error ? error.message : "提交失败");
+        }
+      }
+      case "auth_cancel": {
+        await this.accountAuth.cancel((args as CliOpArgs["auth_cancel"]).flowId, "cancelled");
+        return { ok: true as const };
+      }
+      case "stop_session": {
+        const q = args as CliOpArgs["stop_session"];
+        const parsed = parseCliRef(q.ref);
+        if (!parsed) throw new OpFailure("invalid");
+        return this.exclusive(q.ref, async () => {
+          const row = this.discovery.get(q.ref);
+          const externalRunning = row && row.liveIn !== "nexbot" && row.sendVia !== "acp" && row.state !== "stopped";
+          if (externalRunning) throw new OpFailure("conflict", "该会话正在外部终端运行，请先在外部结束");
+          if (row && (row.state === "running" || row.state === "waiting") && !q.force) {
+            throw new OpFailure("busy", "session_busy");
+          }
+          if (parsed.engine === "agy") {
+            const stopped = await this.agy.stopSession(parsed.nativeId);
+            if (!stopped && row && row.state !== "stopped") {
+              throw new OpFailure("unknown", "无法结束 Antigravity 会话");
+            }
+            return { stopped: true };
+          }
+          const hc = this.getHc();
+          if (hc) {
+            try {
+              const list = await hc.list({ labels: { ...HC_LABELS } });
+              this.applyTerminals(list.terminals);
+            } catch {
+              throw new OpFailure("unknown", "无法查询旧终端状态");
+            }
+          } else if (!row || (row.state !== "stopped" && row.liveIn === "nexbot")) {
+            throw new OpFailure("hc_unavailable", "终端管理器不可用");
+          }
+          const address = this.addressFor(q.ref);
+          if (!address) return { stopped: true };
+          if (!hc) throw new OpFailure("hc_unavailable", "终端管理器不可用");
+          const term = await hc.get(address).catch((err) => {
+            if (hcErrorCode(err) === "stopped") return null;
+            throw new OpFailure("unknown", "无法查询旧终端状态");
+          });
+          if (!term || term.state !== "live") {
+            this.terminalEnded(address, undefined);
+            return { stopped: true };
+          }
+          if (!term.pid) throw new OpFailure("unknown", "无法获取旧终端进程号");
+          const ok = await (this.options.endProcess ?? endProcessTree)(term.pid);
+          if (!ok) throw new OpFailure("unknown", "无法结束旧终端进程");
+          let finalState: "gone" | "exited" | "live" | "unknown" = "unknown";
+          const deadline = Date.now() + 2500;
+          while (Date.now() < deadline) {
+            try {
+              const after = await hc.get(address);
+              if (after.state !== "live") { finalState = "exited"; break; }
+              finalState = "live";
+            } catch (err) {
+              const code = hcErrorCode(err);
+              if (code === "stopped" || code === "not_found") { finalState = "gone"; break; }
+              finalState = "unknown";
+            }
+            await sleep(100);
+          }
+          if (finalState === "live" || finalState === "unknown") {
+            throw new OpFailure("unknown", finalState === "live" ? "旧终端进程未能在超时内退出" : "无法确认旧终端进程已退出");
+          }
+          this.terminalEnded(address, undefined);
+          return { stopped: true };
+        }, true);
+      }
       default:
         throw new OpFailure("invalid", "this operation is not available on this computer yet");
     }
@@ -2344,8 +2612,10 @@ export class CliAgentBridge {
    * (keeping the model it ran with) before the message goes out. The caller holds the session. */
   private async healStale(ref: CliSessionRef, budget: number): Promise<void> {
     const address = this.addressFor(ref);
-    if (!address || !(await this.retireStaleNow(ref, address))) return;
-    await this.opContinue({ ref }, Math.max(5000, budget));
+    if (!address) return;
+    const accountId = this.store.terminal(address)?.accountId ?? this.store.getSessionAccount(ref) ?? undefined;
+    if (!(await this.retireStaleNow(ref, address))) return;
+    await this.opContinue({ ref, ...(accountId ? { accountId } : {}) }, Math.max(5000, budget));
   }
 
   /** Once per bridge: other scopes' herdr-core servers without live terminals are stopped. */
@@ -2376,6 +2646,17 @@ export class CliAgentBridge {
   }
 
   private async opDelete({ ref }: CliOpArgs["delete"]): Promise<CliOpResult["delete"]> {
+    if (!this.discovery.get(ref)) {
+      const status = await this.discovery.refreshWithStatus({ flush: true });
+      if (!this.discovery.get(ref)) {
+        if (!status.ok) {
+          throw new OpFailure("unknown", "扫描会话目录失败，无法确认会话状态");
+        }
+        if (status.truncated || this.discovery.snapshot().length >= MAX_SESSIONS) {
+          throw new OpFailure("unknown", "会话列表已达上限，无法确认旧会话是否已从磁盘移除");
+        }
+      }
+    }
     const row = this.session(ref);
     const driver = this.driver(row.engine);
     if (!driver?.deleteSession) throw new OpFailure("invalid", "此工具不支持删除会话");
@@ -2696,16 +2977,109 @@ export class CliAgentBridge {
     return this.requireHc();
   }
 
-  private register(terminal: HcTerminal, engine: CliEngine, nativeId: string | null, cwd: string): TerminalInfo {
+  private register(terminal: HcTerminal, engine: CliEngine, nativeId: string | null, cwd: string, accountId?: string | null, permissions?: CliPermissionMode): TerminalInfo {
     const now = Date.now();
-    const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd, registeredAt: now, seen: false, usedAt: now,
+    const info: TerminalInfo = { address: terminal.address, instance: terminalInstance(terminal), engine, nativeId, cwd, registeredAt: now, seen: false, usedAt: now, accountId: accountId ?? null,
+      ...(permissions ? { permissions } : {}),
       ...(terminal.labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: { confirmed: false } } : {}),
       ...(terminal.labels[TEAM_RUN_LABEL] ? { teamRun: terminal.labels[TEAM_RUN_LABEL] } : {}),
       ...(terminal.labels[RELAY_LABEL] ? { relay: terminal.labels[RELAY_LABEL] } : {}),
     };
     this.terminals.set(terminal.address, info);
-    this.store.upsertTerminal({ address: terminal.address, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd });
+    this.store.upsertTerminal({ address: terminal.address, engine, nativeId: nativeId ?? PENDING_NATIVE_ID, cwd, accountId: accountId ?? null });
+    if (accountId && nativeId && nativeId !== PENDING_NATIVE_ID) {
+      this.store.setSessionAccount(cliRef(engine, nativeId), accountId);
+    }
     return info;
+  }
+
+  private resolveContinueAccount(
+    engine: CliEngine,
+    ref: CliSessionRef,
+    configDir: string,
+    explicitAccountId?: string,
+  ): ResolvedAccount | null {
+    if (explicitAccountId) {
+      const chosen = this.accounts.resolveById(explicitAccountId, engine);
+      if (!chosen) throw new OpFailure("not_found", "账号不存在");
+      if (configDir && !this.accountMatchesConfigDir(chosen, configDir)) {
+        throw new OpFailure("conflict", "目标账号与原会话不共享历史目录，无法直接恢复");
+      }
+      return chosen;
+    }
+    const persistedAccId = this.store.getSessionAccount(ref);
+    if (persistedAccId) {
+      const persisted = this.accounts.resolveById(persistedAccId, engine);
+      if (!persisted) throw new OpFailure("not_found", "该会话绑定的账号已被移除");
+      if (!configDir || this.accountMatchesConfigDir(persisted, configDir)) return persisted;
+      // Persisted binding no longer matches the session's directory: re-resolve strictly from directory.
+      const strict = this.accounts.matchByConfigDirStrict(engine, configDir);
+      if (strict.kind === "unique") {
+        this.store.setSessionAccount(ref, strict.account.row.id);
+        return strict.account;
+      }
+      throw new OpFailure(
+        "conflict",
+        strict.kind === "ambiguous"
+          ? "该目录对应多个共享账号且原绑定已失效，请显式选择账号"
+          : "会话历史目录与已绑定账号不一致，无法确认账号隔离环境",
+      );
+    }
+    const strict = this.accounts.matchByConfigDirStrict(engine, configDir);
+    if (strict.kind === "unique") return strict.account;
+    if (strict.kind === "ambiguous") {
+      throw new OpFailure("conflict", "该目录对应多个共享账号且无绑定记录，请显式选择账号");
+    }
+    return null;
+  }
+
+  private assertAccountIdle(targetId: string, message: string): void {
+    for (const [address, info] of this.terminals) {
+      const acc = info.accountId ?? this.store.terminal(address)?.accountId;
+      if (acc === targetId) throw new OpFailure("conflict", message);
+    }
+    const resolvedAgy = this.accounts.resolveById(targetId, "agy");
+    if (resolvedAgy && this.agy.hasActiveSessionForDir(resolvedAgy.effectiveDir)) {
+      throw new OpFailure("conflict", message);
+    }
+  }
+
+  private accountMatchesConfigDir(resolved: ResolvedAccount, configDir: string): boolean {
+    if (!configDir) return false;
+    const target = normalizeFsKey(configDir, this.platform);
+    if (normalizeFsKey(resolved.effectiveDir, this.platform) === target) return true;
+    if (resolved.codexLayout && normalizeFsKey(resolved.codexLayout.sharedHomePath, this.platform) === target) return true;
+    return false;
+  }
+
+  /** Returns true if a terminal's bound CODEX_HOME equals `rowConfigDir` directly or is a configured shadow home sharing it. */
+  private codexHomeMatches(boundHome: string, rowConfigDir: string): boolean {
+    if (normalizeDir(boundHome, this.platform) === normalizeDir(rowConfigDir, this.platform)) return true;
+    const boundKey = normalizeFsKey(boundHome, this.platform);
+    const rowKey = normalizeFsKey(rowConfigDir, this.platform);
+    return this.accounts.allResolved("codex").some((acc) => (
+      acc.codexLayout?.mode === "authOverlay"
+      && normalizeFsKey(acc.codexLayout.effectiveHomePath, this.platform) === boundKey
+      && normalizeFsKey(acc.codexLayout.sharedHomePath, this.platform) === rowKey
+    ));
+  }
+
+  private applyAccountEnv(plan: { env: Record<string, string>; argv: string[] }, engine: CliEngine, resolved: ResolvedAccount): void {
+    const base = this.options.env ?? process.env;
+    // Unconditionally clear host session/auth vars because a long-lived herdr-core daemon may hold
+    // stale env vars that are absent from the current Node process.env.
+    if (engine === "claude") {
+      stripEnvVars(plan.env, CLAUDE_STRIP_ENV_VARS, this.platform);
+      for (const k of CLAUDE_STRIP_ENV_VARS) plan.env[k] = "";
+    }
+    if (!resolved.row.builtIn) {
+      stripEnvVars(plan.env, HOST_AUTH_STRIP_ENV_VARS, this.platform);
+      for (const k of HOST_AUTH_STRIP_ENV_VARS) plan.env[k] = "";
+    }
+    assignEnvVars(plan.env, this.accounts.processEnv(resolved, base), this.platform);
+    if (engine === "codex") {
+      plan.argv.push(...this.accounts.extraLaunchArgs(resolved));
+    }
   }
 
   /** Waits (bounded) until the new session appears in the list, so Core knows it before the reply.
@@ -2748,7 +3122,7 @@ export class CliAgentBridge {
   /** The session a `start` forks, checked before anything is launched. A fork runs where the parent
    * does (the CLI finds a transcript by its project directory) and, unlike `continue`, may run while
    * the parent is open elsewhere: it only reads the parent's history. */
-  private forkSource(args: CliOpArgs["start"]): { nativeId: string; row: CliSessionWire } | null {
+  private forkSource(args: CliOpArgs["start"]): { nativeId: string; row: CliSessionWire; transcript: string; at?: CliForkPoint } | null {
     if (!args.forkFrom) return null;
     const parent = parseCliRef(args.forkFrom);
     if (!parent || parent.engine !== args.engine) throw new OpFailure("invalid");
@@ -2756,8 +3130,9 @@ export class CliAgentBridge {
     if (!harnessFor(args.engine)?.features.fork) throw new OpFailure("invalid", "此入口不支持分叉");
     if (args.worktree) throw new OpFailure("invalid", "分叉不能同时新建工作树");
     const row = this.session(args.forkFrom);
-    if (!this.discovery.transcriptFor(args.forkFrom)) throw new OpFailure("invalid", "此会话没有本地记录，无法分叉");
-    return { nativeId: parent.nativeId, row };
+    const transcript = this.discovery.transcriptFor(args.forkFrom);
+    if (!transcript) throw new OpFailure("invalid", "此会话没有本地记录，无法分叉");
+    return { nativeId: parent.nativeId, row, transcript, ...(args.forkAt ? { at: args.forkAt } : {}) };
   }
 
   private async opStart(args: CliOpArgs["start"], budget: number): Promise<CliOpResult["start"]> {
@@ -2802,6 +3177,15 @@ export class CliAgentBridge {
     }
     const customStart = this.driver(args.engine)?.start;
     if (customStart) {
+      if (args.engine === "agy") {
+        const resolvedAgy = this.accounts.resolveById(args.accountId, "agy");
+        if (args.accountId && !resolvedAgy) throw new OpFailure("not_found", "账号不存在");
+        if (resolvedAgy && !resolvedAgy.row.builtIn) {
+          await this.accounts.prepareForUse(resolvedAgy).catch((error) => {
+            throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
+          });
+        }
+      }
       let cwd = args.cwd;
       if (args.worktree) {
         const built = await this.git.worktree(cwd, args.worktree.branch, args.worktree.requestId, {
@@ -2816,6 +3200,18 @@ export class CliAgentBridge {
         const switched = await this.git.switchBranch(cwd, args.branch, args.branchDirty, args.branchCreate === true);
         if (!switched.ok) throw new OpFailure("invalid", switched.error);
       }
+      if (args.accountId || !this.options.claudeDirs) {
+        const resolved = this.accounts.resolveById(args.accountId, args.engine);
+        if (args.accountId && !resolved) throw new OpFailure("not_found", "账号不存在");
+        if (resolved && !resolved.row.builtIn) {
+          await this.accounts.prepareForUse(resolved).catch((error) => {
+            throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
+          });
+        }
+        const started = await customStart(args, cwd, budget);
+        if (resolved) this.store.setSessionAccount(started.ref, resolved.row.id);
+        return started;
+      }
       return customStart(args, cwd, budget);
     }
     if (args.branch) {
@@ -2826,7 +3222,9 @@ export class CliAgentBridge {
     const size = clampTermSize(args.cols, args.rows);
     const features = harnessFor(args.engine)?.features;
     const preassigned = features?.hooks === true;
-    let nativeId: string | undefined = preassigned ? randomUUID() : undefined;
+    const claudeFork = !!fork && args.engine === "claude";
+    // a Claude branch is a copied transcript under an id chosen here (see copyClaudeTranscript)
+    let nativeId: string | undefined = preassigned || claudeFork ? randomUUID() : undefined;
     const newCodex = args.engine === "codex" && !fork;
     const known = new Set<string>();
     // A worktree start builds the tree here first; the requestId dedups so a
@@ -2838,11 +3236,25 @@ export class CliAgentBridge {
           ...(args.worktree.baseBranch ? { baseBranch: args.worktree.baseBranch } : {}),
         })
       : null;
+    let resolvedAccount: ResolvedAccount | null = null;
+    if (fork) {
+      const parentRef = cliRef(fork.row.engine, fork.row.nativeId);
+      resolvedAccount = this.resolveContinueAccount(fork.row.engine, parentRef, fork.row.configDir, args.accountId);
+    } else if (args.accountId || !this.options.claudeDirs) {
+      resolvedAccount = this.accounts.resolveById(args.accountId, args.engine);
+      if (args.accountId && !resolvedAccount) throw new OpFailure("not_found", "账号不存在");
+    }
+    if (resolvedAccount && !resolvedAccount.row.builtIn) {
+      await this.accounts.prepareForUse(resolvedAccount).catch((error) => {
+        throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
+      });
+    }
+    const targetConfigDir = resolvedAccount?.effectiveDir ?? fork?.row.configDir;
     const [hc, executable, hooks, launchOptions] = await Promise.all([
       this.requireHc(),
       this.cliPath(args.engine),
       nativeId ? this.hookLaunch(nativeId) : Promise.resolve(undefined),
-      this.launchOptions(args.engine, args, fork?.row.configDir, fork?.row.model, "full"),
+      this.launchOptions(args.engine, args, targetConfigDir, fork?.row.model, "full"),
       preassigned || newCodex ? Promise.resolve() : this.discovery.refresh().then(() => {
         for (const row of this.discovery.snapshot()) if (row.engine === args.engine) known.add(cliRef(args.engine, row.nativeId));
       }),
@@ -2853,23 +3265,53 @@ export class CliAgentBridge {
       if (built.source === "failed" || !built.worktree) throw new OpFailure("invalid", built.error ?? "无法创建工作树");
       cwd = built.worktree;
     }
-    const launchContext = { platform: this.platform, env: this.options.env, homedir: this.options.homedir };
+    const isolatedBaseEnv = resolvedAccount
+      ? this.accounts.buildIsolatedEnv(resolvedAccount, this.options.env ?? process.env)
+      : this.options.env;
+    const launchContext = { platform: this.platform, env: isolatedBaseEnv, homedir: this.options.homedir };
     let noDaemon = false;
     let codexHome: string | undefined;
     if (newCodex) {
       cwd = await validateCwd(cwd, launchContext);
-      codexHome = this.launchEnvironment("codex", undefined).CODEX_HOME ?? path.join(this.options.homedir ?? os.homedir(), ".codex");
+      codexHome = resolvedAccount?.effectiveDir ?? this.launchEnvironment("codex", undefined).CODEX_HOME ?? path.join(this.options.homedir ?? os.homedir(), ".codex");
       [nativeId, noDaemon] = await Promise.all([
         (this.options.prepareCodexThread ?? prepareCodexThread)({ executable, home: codexHome, cwd }, launchContext),
         (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, launchContext),
       ]);
     }
+    // A branch shows the parent's history from its first frame: Claude resumes a copy, Codex an app-server fork.
+    // Both CLIs' own fork commands write nothing until the next message, so the branch looked empty (Claude) or never
+    // got an id at all (Codex).
+    let resumeFork = false;
+    if (fork && claudeFork && nativeId) {
+      await copyClaudeTranscript(fork.transcript, fork.nativeId, nativeId, fork.at);
+      resumeFork = true;
+    } else if (fork && args.engine === "codex") {
+      cwd = await validateCwd(cwd, launchContext);
+      const home = this.launchEnvironment("codex", fork.row.configDir).CODEX_HOME ?? fork.row.configDir;
+      // a reply's turn as items carry it: the turn's first item, `<native turn id>:started`
+      const lastTurnId = fork.at ? /^(.+):started$/.exec(fork.at.turnId ?? "")?.[1] : undefined;
+      if (fork.at && !lastTurnId) throw new OpFailure("not_found", "找不到这条回复所在的轮次");
+      const forked = await (this.options.forkCodexThread ?? forkCodexThread)({ executable, home, cwd, parentId: fork.nativeId, ...(lastTurnId ? { lastTurnId } : {}) }, launchContext)
+        .catch((error: unknown) => {
+          // `codex fork` only copies the whole thread: a branch from one reply cannot fall back to it
+          if (lastTurnId) throw new OpFailure("invalid", error instanceof DaemonError ? error.message : "这台电脑的 Codex 不支持从指定回复分支");
+          this.log("info", `Codex app-server fork unavailable, using \`codex fork\`: ${String(error)}`);
+          return null;
+        });
+      if (forked) {
+        nativeId = forked;
+        codexHome = home;
+        noDaemon = await (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, launchContext);
+        resumeFork = true;
+      }
+    }
     const plan = await planLaunch(
       {
         engine: args.engine,
-        mode: fork ? "fork" : newCodex ? "resume" : "new",
+        mode: fork && !resumeFork ? "fork" : newCodex || resumeFork ? "resume" : "new",
         nativeId,
-        ...(fork ? { forkFrom: fork.nativeId } : {}),
+        ...(fork && !resumeFork ? { forkFrom: fork.nativeId } : {}),
         key: randomBytes(4).toString("hex"),
         cwd,
         executable,
@@ -2883,6 +3325,9 @@ export class CliAgentBridge {
     if (args.team) plan.labels[TEAM_RUN_LABEL] = args.team.runId;
     if (noDaemon) plan.argv.push("--no-daemon");
     if (codexHome) plan.env.CODEX_HOME = codexHome;
+    if (resolvedAccount) {
+      this.applyAccountEnv(plan, args.engine, resolvedAccount);
+    }
     const proxyEnv = await this.applyNetwork(args.engine, plan, { writeClaudeSettings: false });
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
@@ -2907,16 +3352,19 @@ export class CliAgentBridge {
         }
       }
     }
-    // the fork reads the parent from the config home the parent lives in
-    if (fork) plan.env = { ...plan.env, ...this.launchEnvironment(args.engine, fork.row.configDir) };
+    // the fork reads the parent from the config home the parent lives in (when no account override resolved it)
+    if (fork && !resolvedAccount) plan.env = { ...plan.env, ...this.launchEnvironment(args.engine, fork.row.configDir) };
     let claudeSettingsWritten = false;
     let relayPort: number | undefined;
     if (nativeId) {
+      const observerBase = resolvedAccount
+        ? this.accounts.buildIsolatedEnv(resolvedAccount, this.options.env ?? process.env)
+        : (this.options.env ?? process.env);
       const observer = await this.streamObserver.sessionLaunchFor(
         args.engine,
         nativeId,
-        { ...(this.options.env ?? process.env), ...plan.env },
-        { claudeConfigDir: fork?.row.configDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
+        { ...observerBase, ...plan.env },
+        { claudeConfigDir: (args.engine === "claude" ? resolvedAccount?.effectiveDir : undefined) ?? fork?.row.configDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
       );
       plan.env = { ...plan.env, ...observer.env };
       relayPort = observer.port;
@@ -2931,7 +3379,7 @@ export class CliAgentBridge {
     }
     const launchedAt = Date.now();
     const terminal = await this.runTerminal(hc, args.engine, plan, size);
-    this.register(terminal, args.engine, nativeId ?? null, plan.cwd);
+    this.register(terminal, args.engine, nativeId ?? null, plan.cwd, resolvedAccount?.row.id ?? null, launchOptions.permissions);
     this.discovery.reapply({ flush: true });
     if (nativeId) {
       const ref = cliRef(args.engine, nativeId);
@@ -2942,7 +3390,10 @@ export class CliAgentBridge {
     this.pending.push(claim);
     this.armExpiry();
     const ref = await this.waitClaim(claim, Math.min(20_000, Math.max(0, budget - 3000)));
-    if (ref) return { ref, terminal: terminal.address, cwd: plan.cwd };
+    if (ref) {
+      if (resolvedAccount) this.store.setSessionAccount(ref, resolvedAccount.row.id);
+      return { ref, terminal: terminal.address, cwd: plan.cwd };
+    }
     // No session file yet: the terminal runs and is claimed once the file shows up.
     return { ref: cliRef("codex", `pending-${randomBytes(4).toString("hex")}`), terminal: terminal.address, cwd: plan.cwd };
   }
@@ -2962,13 +3413,34 @@ export class CliAgentBridge {
     if (!parsed) throw new OpFailure("invalid");
     refuseUnsupportedLaunchOptions(parsed.engine, args);
     const existing = this.session(args.ref);
-    const customContinue = await this.driver(parsed.engine)?.continueSession?.(args, existing, budget);
-    if (customContinue) return customContinue;
+    const customContinueDriver = this.driver(parsed.engine)?.continueSession;
+    if (customContinueDriver) {
+      if (parsed.engine === "agy") {
+        const chosen = this.resolveContinueAccount("agy", args.ref, existing.configDir, args.accountId);
+        if (chosen && !chosen.row.builtIn) {
+          await this.accounts.prepareForUse(chosen).catch((error) => {
+            throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
+          });
+        }
+      }
+      const customContinue = await customContinueDriver(args, existing, budget);
+      if (customContinue) return customContinue;
+    }
     const hc = await this.requireHc();
     await this.refreshTerminals();
     const mapped = this.addressFor(args.ref);
-    // already running in our terminal: the CLI keeps the model it runs with, unless it can no longer reach it
-    if (mapped && !(await this.retireStaleNow(args.ref, mapped))) return { ref: args.ref, terminal: mapped };
+    // already running in our terminal: verify the requested account AND permissions are known and match before reusing
+    if (mapped && !(await this.retireStaleNow(args.ref, mapped))) {
+      const termInfo = this.terminals.get(mapped);
+      const boundAcc = termInfo?.accountId ?? this.store.terminal(mapped)?.accountId ?? this.store.getSessionAccount(args.ref);
+      if (args.accountId && boundAcc !== args.accountId) {
+        throw new OpFailure("busy", boundAcc ? "会话仍在旧账号终端运行，请先停止旧会话" : "无法确认运行中终端的账号归属，请先停止旧会话");
+      }
+      if (args.permissions && termInfo?.permissions !== args.permissions) {
+        throw new OpFailure("busy", "运行中终端无法确认或切换权限，请先停止旧会话");
+      }
+      return { ref: args.ref, terminal: mapped };
+    }
 
     // One more look right before launching: single writer (plan 3.5).
     await this.discovery.refresh({ flush: true });
@@ -2976,12 +3448,20 @@ export class CliAgentBridge {
     const writer = this.otherWriter(row);
     if (writer === "yes") throw new OpFailure("open_elsewhere");
 
+    const resolvedContinueAccount = this.resolveContinueAccount(parsed.engine, args.ref, row.configDir, args.accountId);
+    if (resolvedContinueAccount && !resolvedContinueAccount.row.builtIn) {
+      await this.accounts.prepareForUse(resolvedContinueAccount).catch((error) => {
+        throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
+      });
+    }
+    const effectiveConfigDir = resolvedContinueAccount?.effectiveDir ?? row.configDir;
+
     const features = harnessFor(parsed.engine)?.features;
     const size = clampTermSize(undefined, undefined);
     const [executable, hooks, launchOptions, extraEnv] = await Promise.all([
       this.cliPath(parsed.engine),
       features?.hooks ? this.hookLaunch(parsed.nativeId) : Promise.resolve(undefined),
-      this.launchOptions(parsed.engine, args, row.configDir, row.model),
+      this.launchOptions(parsed.engine, args, effectiveConfigDir, row.model),
       this.driver(parsed.engine)?.extraEnv?.() ?? Promise.resolve({}),
     ]);
     const plan = await planLaunch(
@@ -2989,13 +3469,19 @@ export class CliAgentBridge {
       { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}), ...(this.options.homedir ? { homedir: this.options.homedir } : {}) },
     );
     const teamEnv = await this.teamSessionEnv(args.ref);
-    plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, row.configDir), ...extraEnv, ...teamEnv };
+    plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, effectiveConfigDir), ...extraEnv, ...teamEnv };
+    if (resolvedContinueAccount) {
+      this.applyAccountEnv(plan, parsed.engine, resolvedContinueAccount);
+    }
     const proxyEnv = await this.applyNetwork(parsed.engine, plan, { writeClaudeSettings: false });
+    const observerBase = resolvedContinueAccount
+      ? this.accounts.buildIsolatedEnv(resolvedContinueAccount, this.options.env ?? process.env)
+      : (this.options.env ?? process.env);
     const observer = await this.streamObserver.sessionLaunchFor(
       parsed.engine,
       parsed.nativeId,
-      { ...(this.options.env ?? process.env), ...plan.env },
-      { claudeConfigDir: row.configDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
+      { ...observerBase, ...plan.env },
+      { claudeConfigDir: effectiveConfigDir, cwd: plan.cwd, extraSettingsEnv: proxyEnv },
     );
     plan.env = { ...plan.env, ...observer.env };
     plan.labels[RELAY_LABEL] = observer.port ? String(observer.port) : "off";
@@ -3016,7 +3502,7 @@ export class CliAgentBridge {
       }));
     }
     const terminal = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows));
-    this.register(terminal, parsed.engine, parsed.nativeId, plan.cwd);
+    this.register(terminal, parsed.engine, parsed.nativeId, plan.cwd, resolvedContinueAccount?.row.id ?? null, launchOptions.permissions);
     if (features?.unknownWriterCheck && writer === "unknown") await this.checkEarlyExit(hc, terminal.address);
     await this.awaitRow(args.ref, budget - 1000, terminal.address);
     this.discovery.reapply({ flush: true });
@@ -3127,7 +3613,7 @@ export class CliAgentBridge {
       const label = term.labels["nexbot.native"], home = term.labels["nexbot.codex-home"];
       if (term.state !== "live" || term.address !== address || (pid !== undefined && pid !== term.pid) || term.labels.nexbot !== "1" ||
           term.labels["nexbot.engine"] !== engine || (label !== nativeId && !(engine === "codex" && label === PENDING_NATIVE_ID)) ||
-          (home && normalizeDir(home, this.platform) !== normalizeDir(configDir, this.platform))) throw new OpFailure("stopped");
+          (home && !this.codexHomeMatches(home, configDir))) throw new OpFailure("stopped");
       pid = term.pid;
       const failed = compactScreenFailure(screen.text);
       if (!idle) return { failed, frame: "" };
@@ -3238,7 +3724,7 @@ export class CliAgentBridge {
           const home = terminal.labels["nexbot.codex-home"];
           if (terminal.state !== "live" || (pid !== undefined && terminal.pid !== pid) || terminal.labels.nexbot !== "1" ||
             terminal.labels["nexbot.engine"] !== "codex" || (label !== nativeId && label !== PENDING_NATIVE_ID) ||
-            (home && row && normalizeDir(home, this.platform) !== normalizeDir(row.configDir, this.platform))) throw new OpFailure("stopped");
+            (home && row && !this.codexHomeMatches(home, row.configDir))) throw new OpFailure("stopped");
           pid = terminal.pid;
           validateTerminal?.(terminal);
           const { status } = terminal;
@@ -3309,7 +3795,7 @@ export class CliAgentBridge {
     const file = terminal.argv[0];
     const paths = this.platform === "win32" ? path.win32 : path.posix;
     const boundHome = terminal.labels["nexbot.codex-home"];
-    if (boundHome && normalizeDir(boundHome, this.platform) !== normalizeDir(row.configDir, this.platform)) throw new OpFailure("stopped", "Codex 会话目录已变化");
+    if (boundHome && !this.codexHomeMatches(boundHome, row.configDir)) throw new OpFailure("stopped", "Codex 会话目录已变化");
     const validate = (current: HcTerminal) => {
       const known = this.terminals.get(address);
       const native = current.labels["nexbot.native"];
@@ -3330,8 +3816,12 @@ export class CliAgentBridge {
       if (interrupted) throw new OpFailure("read_only", CODEX_INPUT_HINTS.queueUnknown);
       return null;
     }
+    const effectiveHome = boundHome || row.configDir;
+    const termAccId = this.store.terminal(address)?.accountId;
+    const resolvedCodex = termAccId ? this.accounts.resolveById(termAccId, "codex") : null;
+    const queueEnv = resolvedCodex ? this.accounts.buildIsolatedEnv(resolvedCodex, this.options.env ?? process.env) : this.options.env;
     if (interrupted) {
-      const empty = await (this.options.codexQueueEmpty ?? codexQueueEmpty)({ codexPath: async () => file, platform: this.platform, env: this.options.env }, row.configDir, terminal.cwd, row.nativeId).catch(() => null);
+      const empty = await (this.options.codexQueueEmpty ?? codexQueueEmpty)({ codexPath: async () => file, platform: this.platform, env: queueEnv }, effectiveHome, terminal.cwd, row.nativeId).catch(() => null);
       if (empty !== true) throw new OpFailure("read_only", empty === false ? CODEX_INPUT_HINTS.queuePending : CODEX_INPUT_HINTS.queueUnknown);
       const text = args.text.startsWith("<!-- nexagent-team:") ? TEAM_TERMINAL_INBOX_LINE : args.text;
       // A native queue payload is data. Never reinterpret it as a shell shortcut or terminal control sequence.
@@ -3342,7 +3832,7 @@ export class CliAgentBridge {
       return result;
     }
     const queued = await (this.options.managedCodexQueue ?? tryManagedCodexQueue)({
-      file, version, home: row.configDir, threadId: row.nativeId, cwd: terminal.cwd, platform: this.platform, env: this.options.env, text: args.text, onFallback,
+      file, version, home: effectiveHome, threadId: row.nativeId, cwd: terminal.cwd, platform: this.platform, env: queueEnv, text: args.text, onFallback,
     }, async () => {
       validate(await hc.get(address));
       return Math.max(1, Math.min(8_000, deadline - 150 - Date.now()));
