@@ -1046,4 +1046,113 @@ describe("computer preview viewer stream", () => {
     viewer.close();
     await viewer.closed;
   });
+
+  it("unbinds viewer, stops stream, clears cache and returns to waiting when a task's sole computer call is rejected", async () => {
+    const f = await createFixture({ keepaliveMs: 60, recheckMs: 50 });
+    const dev = await connectDevice(f.origin, f.api, { name: "RejectStreamMac", computer: true, computerPreview: true });
+
+    // Case 1: Single watched task whose sole awaiting_approval computer call is rejected.
+    const ctx = seedTask(f.app, { status: "awaiting_approval" });
+    const call = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "awaiting_approval" });
+
+    const viewer = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    const start = await until(() => dev.previewControls().find((c) => c.active === true), "stream starts on awaiting_approval");
+    await until(
+      () => viewer.msgs.some((m) => m.type === "state" && m.status === "waiting" && m.deviceId === dev.id),
+      "viewer initially bound to device",
+    );
+
+    // Send a frame so the task also has cached state and lastSentSeq on the viewer.
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 1,
+      callId: call.callId,
+      capturedAt: 1700000010000,
+      window: { pid: 10, windowId: 20, app: "Safari", title: "BeforeReject" },
+      width: 800,
+      height: 600,
+      jpeg: Buffer.from([0xff, 0xd8, 0x11, 0x22, 0xff, 0xd9]).toString("base64"),
+    });
+    await until(() => viewer.bins.length === 1, "viewer received frame before rejection");
+
+    // User rejects the sole computer call while the task continues running other tools.
+    f.app.store.run("UPDATE tool_calls SET status='rejected' WHERE id=?", call.callId);
+    f.app.store.run("UPDATE tasks SET status='running' WHERE id=?", ctx.taskId);
+
+    // Recheck unbinds viewer, stops device stream, and returns viewer to device-less waiting state.
+    await until(
+      () => dev.previewControls().some((c) => c.active === false && c.streamId === start.streamId),
+      "device stream stops after sole computer call is rejected",
+    );
+    expect(f.app.computerPreview.activeStreams).toBe(0);
+    await until(
+      () => viewer.msgs.some((m) => m.type === "state" && m.status === "waiting" && m.deviceId === undefined),
+      "viewer transitions to unbound waiting",
+    );
+    const unboundStates = viewer.msgs.filter((m) => m.type === "state" && m.status === "waiting" && m.deviceId === undefined);
+    expect(unboundStates).toHaveLength(1);
+    expect(unboundStates[0]).toEqual({ type: "state", taskId: ctx.taskId, status: "waiting" });
+    expect(viewer.ws.readyState).toBe(WebSocket.OPEN);
+
+    // Subsequent recheck ticks do not spam waiting messages or restart the stream.
+    await wait(130);
+    expect(viewer.msgs.filter((m) => m.type === "state" && m.status === "waiting" && m.deviceId === undefined)).toHaveLength(1);
+    expect(f.app.computerPreview.activeStreams).toBe(0);
+
+    // Case 2: Shared device with task B still running — rejecting task A's sole call unbinds task A without stopping task B's stream.
+    const ctxB = seedTask(f.app, { status: "running", botName: "助手B" });
+    const callB = addComputerCall(f.app, ctxB, { deviceId: dev.id, status: "executing" });
+    const callA2 = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "awaiting_approval" });
+
+    const viewerB = await connectViewer(f.origin, { taskId: ctxB.taskId, bearer: OWNER });
+    const sharedStart = await until(
+      () => dev.previewControls().find((c) => c.active === true && c.streamId !== start.streamId),
+      "shared stream started",
+    );
+    await until(
+      () => viewer.msgs.filter((m) => m.type === "state" && m.deviceId === dev.id).length >= 2,
+      "viewer re-binds to device on new call",
+    );
+    dev.send({
+      type: "computer.frame",
+      streamId: sharedStart.streamId,
+      seq: 1,
+      callId: callA2.callId,
+      capturedAt: 1700000020000,
+      window: { pid: 10, windowId: 20, app: "Safari", title: "TaskA2" },
+      width: 800,
+      height: 600,
+      jpeg: Buffer.from([0xff, 0xd8, 0x33, 0x44, 0xff, 0xd9]).toString("base64"),
+    });
+    await until(() => viewer.bins.length === 2, "viewer got frame for callA2");
+
+    // Reject callA2: viewer A unbinds to waiting, task A cache is cleared, while shared stream stays active for task B.
+    f.app.store.run("UPDATE tool_calls SET status='rejected' WHERE id=?", callA2.callId);
+    await until(
+      () => viewer.msgs.filter((m) => m.type === "state" && m.status === "waiting" && m.deviceId === undefined).length === 2,
+      "viewer A unbound again",
+    );
+    await wait(80);
+    expect(f.app.computerPreview.activeStreams).toBe(1);
+    expect(dev.previewControls().some((c) => c.active === false && c.streamId === sharedStart.streamId)).toBe(false);
+
+    // Task B keeps receiving live frames on the shared stream.
+    dev.send({
+      type: "computer.frame",
+      streamId: sharedStart.streamId,
+      seq: 2,
+      callId: callB.callId,
+      capturedAt: 1700000030000,
+      window: { pid: 11, windowId: 21, app: "Terminal", title: "TaskB" },
+      width: 800,
+      height: 600,
+      jpeg: Buffer.from([0xff, 0xd8, 0x55, 0x66, 0xff, 0xd9]).toString("base64"),
+    });
+    await until(() => viewerB.bins.length === 1, "viewer B keeps receiving frames");
+
+    viewer.close();
+    viewerB.close();
+    await Promise.all([viewer.closed, viewerB.closed]);
+  });
 });

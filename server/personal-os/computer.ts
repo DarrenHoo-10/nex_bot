@@ -72,6 +72,21 @@ const RUN_STEPS_OUTER_TARGET_KEYS = [
   "scope",
   "screenshot_id",
 ] as const;
+const RUN_STEPS_OUTER_TARGET_KEY_SET = new Set<string>(RUN_STEPS_OUTER_TARGET_KEYS);
+const RUN_STEPS_CHECK_OUTER_TARGET_KEYS = [
+  "pid",
+  "window_id",
+  "target",
+  "element_token",
+] as const;
+const RUN_STEPS_CHECK_OUTER_TARGET_KEY_SET = new Set<string>(RUN_STEPS_CHECK_OUTER_TARGET_KEYS);
+const XY_PIXEL_TOOLS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "move_cursor",
+  "scroll",
+]);
 const OBSERVATION_TTL_MS = 120_000;
 const MAX_TRACKED_SNAPSHOTS = 64;
 const MAX_TRACKED_WINDOW_META = 256;
@@ -185,11 +200,14 @@ interface ResolvedTarget {
 interface RunStepsValidation {
   targets: ResolvedTarget[];
   stepTargets: Array<ResolvedTarget | undefined>;
+  checkStepTokenTargets: Array<{ pid: number; windowId: number; windowKey: string } | undefined>;
   normalizedSteps: Array<Record<string, unknown>>;
   batchWindow?: ResolvedTarget;
   primaryWindow?: ResolvedTarget;
   allowedObservedWindowKeys: Set<string>;
   hasObserve: boolean;
+  observeAllowsSingleWindowFallback: boolean;
+  observeResolvedKey?: string;
   allowForegroundFallback: boolean;
 }
 
@@ -265,12 +283,96 @@ function checkForbiddenKeys(obj: Record<string, unknown>) {
   }
 }
 
-function hasBackgroundUnavailable(result: NativeResult): boolean {
-  return result.isError && (
-    result.errorCode === "background_unavailable" ||
-    result.text.includes("background_unavailable") ||
-    result.rawJson.includes("background_unavailable")
+function structuredErrorCode(structured: unknown): string | undefined {
+  if (!isPlainObject(structured)) return undefined;
+  return nonEmptyString(structured.error_code);
+}
+
+function hasBackgroundUnavailable(result: NativeResult, structured?: unknown): boolean {
+  if (!result.isError) return false;
+  if (result.errorCode !== undefined) return result.errorCode === "background_unavailable";
+  return structuredErrorCode(structured) === "background_unavailable";
+}
+
+function resolveRunStepsBackgroundUnavailableWindowKey(
+  result: NativeResult,
+  structured: unknown,
+  runStepsInfo: RunStepsValidation,
+): string | undefined {
+  if (!hasBackgroundUnavailable(result, structured) || !isPlainObject(structured)) return undefined;
+  const failedAt =
+    typeof structured.failed_at === "number" && Number.isSafeInteger(structured.failed_at)
+      ? structured.failed_at
+      : undefined;
+  if (failedAt === undefined || failedAt < 0 || failedAt >= runStepsInfo.stepTargets.length) return undefined;
+  const failedTarget = runStepsInfo.stepTargets[failedAt];
+  if (!failedTarget || failedTarget.kind !== "window" || !failedTarget.windowKey) return undefined;
+  if (!Array.isArray(structured.steps)) return undefined;
+  const failedRow = structured.steps.find(
+    (row): row is Record<string, unknown> => isPlainObject(row) && row.index === failedAt,
   );
+  if (!failedRow || failedRow.ok !== false || failedRow.error_code !== "background_unavailable") return undefined;
+  const expectedTool = runStepsInfo.normalizedSteps[failedAt]?.tool;
+  if (typeof expectedTool !== "string" || failedRow.tool !== expectedTool) return undefined;
+  return failedTarget.windowKey;
+}
+
+function hasNonEmptyScreenshot(result: NativeResult): boolean {
+  return Array.isArray(result.images) && result.images.some(
+    (image) => typeof image?.dataBase64 === "string" && image.dataBase64.trim().length > 0,
+  );
+}
+
+function hasObservationContent(result: NativeResult, structured: unknown): boolean {
+  return extractSnapshotId(structured) !== undefined || hasNonEmptyScreenshot(result);
+}
+
+function observationMatchesWindow(obs: Record<string, unknown>, expectedPid: number, expectedWindowId: number): boolean {
+  if (
+    obs.isError === true ||
+    (obs.error !== undefined && obs.error !== null) ||
+    (obs.error_code !== undefined && obs.error_code !== null)
+  ) {
+    return false;
+  }
+  if (obs.pid !== undefined && obs.pid !== null && positiveInt(obs.pid) !== expectedPid) {
+    return false;
+  }
+  if (obs.window_id !== undefined && obs.window_id !== null && positiveInt(obs.window_id) !== expectedWindowId) {
+    return false;
+  }
+  return true;
+}
+
+function usesPixelCoordinates(tool: string, args: Record<string, unknown>): boolean {
+  if (tool === "drag") {
+    return args.from_x !== undefined || args.from_y !== undefined || args.to_x !== undefined || args.to_y !== undefined;
+  }
+  if (XY_PIXEL_TOOLS.has(tool)) {
+    if (tool !== "scroll" && args.element_token !== undefined && args.element_token !== null) return false;
+    return args.x !== undefined || args.y !== undefined;
+  }
+  if (tool === "zoom") {
+    return (
+      args.x1 !== undefined || args.y1 !== undefined || args.x2 !== undefined || args.y2 !== undefined ||
+      args.x !== undefined || args.y !== undefined || args.width !== undefined || args.height !== undefined
+    );
+  }
+  return false;
+}
+
+function extractScreenshotId(structured: unknown): string | undefined {
+  if (!isPlainObject(structured)) return undefined;
+  const direct = nonEmptyString(structured.screenshot_id);
+  if (direct) return direct;
+  if (isPlainObject(structured.screenshot)) {
+    const nested = nonEmptyString(structured.screenshot.screenshot_id);
+    if (nested) return nested;
+  }
+  if (isPlainObject(structured.observation)) {
+    return extractScreenshotId(structured.observation);
+  }
+  return undefined;
 }
 
 function clampWindowObserveArgs(params: Record<string, unknown>): Record<string, unknown> {
@@ -290,9 +392,10 @@ function clampWindowObserveArgs(params: Record<string, unknown>): Record<string,
 
 function extractSnapshotId(structured: unknown): string | undefined {
   if (!isPlainObject(structured)) return undefined;
-  if (typeof structured.snapshot_id === "string" && structured.snapshot_id) return structured.snapshot_id;
-  if (isPlainObject(structured.observation) && typeof structured.observation.snapshot_id === "string" && structured.observation.snapshot_id) {
-    return structured.observation.snapshot_id;
+  const direct = nonEmptyString(structured.snapshot_id);
+  if (direct) return direct;
+  if (isPlainObject(structured.observation)) {
+    return nonEmptyString(structured.observation.snapshot_id);
   }
   return undefined;
 }
@@ -312,12 +415,15 @@ export class ComputerExecutor {
   private activeProvider?: ComputerTarget["provider"];
   private activeDriver?: Driver;
   private pendingDriver?: NexComputerDriver;
+  private readonly closingDrivers = new Set<Driver>();
   private loading?: Promise<Driver>;
   private closed = false;
   private readonly observed = new Map<string, number>();
   private readonly listedWindows = new Map<string, number>();
   private readonly snapshots = new Map<string, { pid: number; windowId: number; windowKey: string }>();
   private readonly windowMeta = new Map<string, { app?: string; title?: string }>();
+  private readonly windowScreenshots = new Map<string, string>();
+  private readonly zoomScreenshots = new Map<string, string>();
   private readonly foregroundAllowed = new Set<string>();
   private desktopObservedAt = 0;
   private currentPreviewTarget?: PreviewTarget;
@@ -463,14 +569,48 @@ export class ComputerExecutor {
     return driver;
   }
 
+  private isNativeProvider(): boolean {
+    return this.activeProvider === "nex-computer:embedded" || this.activeProvider === "nex-computer:standalone";
+  }
+
   private rememberSnapshot(snapshotId: string, pid: number, windowId: number) {
+    const normalizedId = snapshotId.trim().toLowerCase();
+    if (!normalizedId) return;
     const windowKey = `${pid}:${windowId}`;
-    this.snapshots.delete(snapshotId);
-    this.snapshots.set(snapshotId, { pid, windowId, windowKey });
+    this.snapshots.delete(normalizedId);
+    this.snapshots.set(normalizedId, { pid, windowId, windowKey });
     if (this.snapshots.size > MAX_TRACKED_SNAPSHOTS) {
       const oldest = this.snapshots.keys().next().value;
       if (oldest) this.snapshots.delete(oldest);
     }
+  }
+
+  private rememberScreenshot(store: Map<string, string>, windowKey: string, screenshotId: string) {
+    const normalizedId = screenshotId.trim();
+    if (!normalizedId) return;
+    store.delete(windowKey);
+    store.set(windowKey, normalizedId);
+    if (store.size > MAX_TRACKED_WINDOW_META) {
+      const oldest = store.keys().next().value;
+      if (oldest) store.delete(oldest);
+    }
+  }
+
+  private attachDefaultScreenshotId(
+    tool: string,
+    args: Record<string, unknown>,
+    target: ResolvedTarget | undefined,
+  ): Record<string, unknown> {
+    if (!this.isNativeProvider()) return args;
+    if (!target || target.kind !== "window" || !target.windowKey) return args;
+    if (args.screenshot_id !== undefined) return args;
+    if (!usesPixelCoordinates(tool, args)) return args;
+    const useZoom = tool !== "zoom" && args.from_zoom === true;
+    const remembered = useZoom
+      ? this.zoomScreenshots.get(target.windowKey)
+      : this.windowScreenshots.get(target.windowKey);
+    if (!remembered) return args;
+    return { ...args, screenshot_id: remembered };
   }
 
   private rememberWindowMeta(pid: number, windowId: number, meta: { app?: string; title?: string }) {
@@ -544,7 +684,7 @@ export class ComputerExecutor {
     if (typeof token !== "string") return undefined;
     const match = /^(s[0-9a-f]{8}):[0-9]+$/i.exec(token.trim());
     if (!match) return undefined;
-    return this.snapshots.get(match[1]);
+    return this.snapshots.get(match[1].toLowerCase());
   }
 
   private resolveWindowById(windowId: number): { pid: number; windowId: number; windowKey: string } | undefined {
@@ -578,6 +718,8 @@ export class ComputerExecutor {
     }
     const isDesktop = params.scope === "desktop" || targetKind === "desktop";
 
+    const hasElementToken = params.element_token !== undefined && params.element_token !== null;
+
     if (WINDOW_ONLY_OPERATIONS.has(operation)) {
       if (isDesktop || (targetObj && targetKind !== "window")) {
         throw new Error("请选定一个窗口，不能使用全局桌面输入");
@@ -589,20 +731,29 @@ export class ComputerExecutor {
       if (explicitPid !== undefined || explicitWindowId !== undefined) {
         throw new Error("目标冲突：桌面目标不能同时指定窗口 pid 或 window_id");
       }
+      if (hasElementToken) {
+        throw new Error("目标冲突：桌面目标不能同时指定 element_token");
+      }
       return { kind: "desktop" };
     } else if (targetObj && targetKind !== "window") {
       throw new Error("目标格式无效，target.kind 须为 window 或 desktop");
     }
 
-    const fromToken = this.resolveTargetFromToken(params.element_token);
-    if (explicitPid !== undefined && fromToken && explicitPid !== fromToken.pid) {
-      throw new Error("目标冲突：element_token 与 pid 不一致");
+    let fromToken: { pid: number; windowId: number; windowKey: string } | undefined;
+    if (hasElementToken) {
+      fromToken = this.resolveTargetFromToken(params.element_token);
+      if (!fromToken) {
+        throw new Error("element_token 对应的快照未知或已过期，请重新观察该窗口后获取新的 element_token");
+      }
+      if (explicitPid !== undefined && explicitPid !== fromToken.pid) {
+        throw new Error("目标冲突：element_token 与 pid 不一致");
+      }
+      if (explicitWindowId !== undefined && explicitWindowId !== fromToken.windowId) {
+        throw new Error("目标冲突：element_token 与 window_id 不一致");
+      }
     }
-    if (explicitWindowId !== undefined && fromToken && explicitWindowId !== fromToken.windowId) {
-      throw new Error("目标冲突：element_token 与 window_id 不一致");
-    }
-    let pid = explicitPid ?? fromToken?.pid ?? fallback?.pid;
-    const windowId = explicitWindowId ?? fromToken?.windowId ?? fallback?.windowId;
+    let pid = explicitPid ?? fromToken?.pid ?? (hasElementToken ? undefined : fallback?.pid);
+    const windowId = explicitWindowId ?? fromToken?.windowId ?? (hasElementToken ? undefined : fallback?.windowId);
     if (!pid && windowId && operation === "zoom") {
       pid = this.resolveWindowById(windowId)?.pid;
     }
@@ -647,6 +798,7 @@ export class ComputerExecutor {
   private normalizeRunStep(rawStep: Record<string, unknown>): {
     toolName?: string;
     stepArgs?: Record<string, unknown>;
+    checkTokenTarget?: { pid: number; windowId: number; windowKey: string };
     normalized: Record<string, unknown>;
   } {
     const shortcutKeys = Object.keys(rawStep).filter(
@@ -660,10 +812,16 @@ export class ComputerExecutor {
       if (shortcutKeys.length > 0) {
         throw new Error("run_steps 步骤不能同时指定 tool 与其他操作字段");
       }
-      if (rawStep.args !== undefined && !isPlainObject(rawStep.args)) {
-        throw new Error("run_steps 步骤的 args 必须是对象");
+      if (!isPlainObject(rawStep.args)) {
+        throw new Error("run_steps 的 tool 步骤必须提供对象类型的 args");
       }
-      const stepArgs: Record<string, unknown> = isPlainObject(rawStep.args) ? { ...rawStep.args } : {};
+      for (const outerKey of Object.keys(rawStep)) {
+        if (rawStep[outerKey] === undefined) continue;
+        if (outerKey !== "tool" && outerKey !== "args" && !RUN_STEPS_OUTER_TARGET_KEY_SET.has(outerKey)) {
+          throw new Error(`run_steps 步骤不支持外层动作参数 ${outerKey}，请将其放入 args`);
+        }
+      }
+      const stepArgs: Record<string, unknown> = { ...rawStep.args };
       checkForbiddenKeys(stepArgs);
       for (const key of RUN_STEPS_OUTER_TARGET_KEYS) {
         const outerVal = rawStep[key];
@@ -689,21 +847,92 @@ export class ComputerExecutor {
 
     const key = shortcutKeys[0];
     if (key === "wait_for" || key === "expect") {
-      if (key === "wait_for" && !isPlainObject(rawStep.wait_for)) {
-        throw new Error("run_steps 的 wait_for 必须是对象");
-      }
-      checkForbiddenDeep(rawStep[key]);
-      for (const targetKey of RUN_STEPS_OUTER_TARGET_KEYS) {
-        if (rawStep[targetKey] !== undefined) {
-          throw new Error(`run_steps 的 ${key} 步骤不支持外层目标字段 ${targetKey}`);
+      if (key === "wait_for") {
+        if (!isPlainObject(rawStep.wait_for)) {
+          throw new Error("run_steps 的 wait_for 必须是对象");
+        }
+      } else {
+        const validExpect =
+          isPlainObject(rawStep.expect) ||
+          (Array.isArray(rawStep.expect) && rawStep.expect.length > 0 && rawStep.expect.every((item) => isPlainObject(item)));
+        if (!validExpect) {
+          throw new Error("run_steps 的 expect 必须是对象或非空对象数组");
         }
       }
-      return { normalized: { [key]: rawStep[key] } };
+      checkForbiddenDeep(rawStep[key]);
+      for (const outerKey of Object.keys(rawStep)) {
+        if (rawStep[outerKey] === undefined) continue;
+        if (outerKey !== key && !RUN_STEPS_CHECK_OUTER_TARGET_KEY_SET.has(outerKey)) {
+          throw new Error(`run_steps 的 ${key} 步骤不支持外层字段 ${outerKey}`);
+        }
+      }
+      const { targetObj, targetKind, pid: explicitPid, windowId: explicitWindowId } = extractWindowTargetIds(rawStep);
+      if (targetObj) checkForbiddenDeep(targetObj);
+      if (targetObj && targetKind !== "window") {
+        throw new Error("请选定一个窗口，不能使用全局桌面检查");
+      }
+      if (explicitPid !== undefined) this.assertNotSelfProcess(explicitPid);
+
+      let checkTokenTarget: { pid: number; windowId: number; windowKey: string } | undefined;
+      if (rawStep.element_token !== undefined && rawStep.element_token !== null) {
+        if (
+          key === "wait_for" &&
+          isPlainObject(rawStep.wait_for) &&
+          rawStep.wait_for.element_token !== undefined &&
+          rawStep.wait_for.element_token !== null &&
+          !valuesEqual(rawStep.element_token, rawStep.wait_for.element_token)
+        ) {
+          throw new Error("run_steps 步骤参数冲突：外层 element_token 与 wait_for.element_token 不一致");
+        }
+        checkTokenTarget = this.resolveTargetFromToken(rawStep.element_token);
+        if (!checkTokenTarget) {
+          throw new Error("element_token 对应的快照未知或已过期，请重新观察该窗口后获取新的 element_token");
+        }
+        if (explicitPid !== undefined && explicitPid !== checkTokenTarget.pid) {
+          throw new Error("目标冲突：element_token 与 pid 不一致");
+        }
+        if (explicitWindowId !== undefined && explicitWindowId !== checkTokenTarget.windowId) {
+          throw new Error("目标冲突：element_token 与 window_id 不一致");
+        }
+        this.assertNotSelfProcess(checkTokenTarget.pid);
+      }
+
+      const predicates = key === "wait_for"
+        ? [rawStep.wait_for as Record<string, unknown>]
+        : Array.isArray(rawStep.expect)
+          ? (rawStep.expect as Array<Record<string, unknown>>)
+          : [rawStep.expect as Record<string, unknown>];
+      const resolvedCheckPid = explicitPid ?? checkTokenTarget?.pid;
+      const resolvedCheckWid = explicitWindowId ?? checkTokenTarget?.windowId;
+      for (const pred of predicates) {
+        if (pred.element_token === undefined || pred.element_token === null) continue;
+        const predTarget = this.resolveTargetFromToken(pred.element_token);
+        if (predTarget) {
+          if (resolvedCheckPid !== undefined && predTarget.pid !== resolvedCheckPid) {
+            throw new Error("目标冲突：检查条件中的 element_token 与外层 pid 不一致");
+          }
+          if (resolvedCheckWid !== undefined && predTarget.windowId !== resolvedCheckWid) {
+            throw new Error("目标冲突：检查条件中的 element_token 与外层 window_id 不一致");
+          }
+        }
+      }
+
+      const normalized: Record<string, unknown> = { [key]: rawStep[key] };
+      for (const targetKey of RUN_STEPS_CHECK_OUTER_TARGET_KEYS) {
+        if (rawStep[targetKey] !== undefined) normalized[targetKey] = rawStep[targetKey];
+      }
+      return { normalized, checkTokenTarget };
     }
 
     const nested = rawStep[key];
     if (!isPlainObject(nested)) {
       throw new Error(`run_steps 步骤 ${key} 参数必须是对象`);
+    }
+    for (const outerKey of Object.keys(rawStep)) {
+      if (rawStep[outerKey] === undefined) continue;
+      if (outerKey !== key && !RUN_STEPS_OUTER_TARGET_KEY_SET.has(outerKey)) {
+        throw new Error(`run_steps 步骤不支持外层动作参数 ${outerKey}，请将其放入 ${key}`);
+      }
     }
     checkForbiddenKeys(nested);
     const stepArgs: Record<string, unknown> = { ...nested };
@@ -754,13 +983,14 @@ export class ComputerExecutor {
 
     const targets: ResolvedTarget[] = [];
     const stepTargets: Array<ResolvedTarget | undefined> = [];
+    const checkStepTokenTargets: Array<{ pid: number; windowId: number; windowKey: string } | undefined> = [];
     const normalizedSteps: Array<Record<string, unknown>> = [];
     const stepWindowKeys = new Set<string>();
 
     for (const rawStep of steps) {
       if (!isPlainObject(rawStep)) throw new Error("run_steps 中的每个步骤必须是对象");
       checkForbiddenKeys(rawStep);
-      const { toolName, stepArgs, normalized } = this.normalizeRunStep(rawStep);
+      const { toolName, stepArgs, checkTokenTarget, normalized } = this.normalizeRunStep(rawStep);
       if (toolName && stepArgs) {
         const target = this.resolveTarget(toolName, stepArgs, batchFallback);
         this.assertWritePreconditions(toolName, target, stepArgs.delivery_mode ?? batchDelivery);
@@ -771,19 +1001,58 @@ export class ComputerExecutor {
         }
         targets.push(target);
         stepTargets.push(target);
+        checkStepTokenTargets.push(undefined);
         if (target.kind === "window" && target.windowKey) stepWindowKeys.add(target.windowKey);
       } else {
         stepTargets.push(undefined);
+        checkStepTokenTargets.push(checkTokenTarget);
       }
       normalizedSteps.push(normalized);
     }
 
     let hasObserve = false;
+    let observeAllowsSingleWindowFallback = false;
+    let observeResolvedKey: string | undefined;
     if (parameters.observe !== undefined && parameters.observe !== null) {
       if (!isPlainObject(parameters.observe)) throw new Error("run_steps 的 observe 必须是对象");
       checkForbiddenKeys(parameters.observe);
-      extractWindowTargetIds(parameters.observe);
+      const obsTop = extractWindowTargetIds(parameters.observe);
+      if (obsTop.targetObj) checkForbiddenDeep(obsTop.targetObj);
       hasObserve = true;
+
+      const observeHasTarget =
+        obsTop.targetObj !== undefined ||
+        obsTop.pid !== undefined ||
+        obsTop.windowId !== undefined ||
+        parameters.observe.scope !== undefined ||
+        parameters.observe.element_token !== undefined;
+      if (!observeHasTarget) {
+        observeAllowsSingleWindowFallback = true;
+      } else {
+        const scopeOk = parameters.observe.scope === undefined || parameters.observe.scope === "window";
+        const kindOk = obsTop.targetObj === undefined || obsTop.targetKind === "window";
+        if (scopeOk && kindOk) {
+          let obsPid = obsTop.pid;
+          let obsWid = obsTop.windowId;
+          let tokenOk = true;
+          if (parameters.observe.element_token !== undefined && parameters.observe.element_token !== null) {
+            const fromToken = this.resolveTargetFromToken(parameters.observe.element_token);
+            if (
+              !fromToken ||
+              (obsPid !== undefined && obsPid !== fromToken.pid) ||
+              (obsWid !== undefined && obsWid !== fromToken.windowId)
+            ) {
+              tokenOk = false;
+            } else {
+              obsPid = obsPid ?? fromToken.pid;
+              obsWid = obsWid ?? fromToken.windowId;
+            }
+          }
+          if (tokenOk && obsPid !== undefined && obsWid !== undefined) {
+            observeResolvedKey = `${obsPid}:${obsWid}`;
+          }
+        }
+      }
     }
 
     // Batch primary window rule shared with Swift: explicit top-level pid/window_id wins,
@@ -800,11 +1069,14 @@ export class ComputerExecutor {
     return {
       targets,
       stepTargets,
+      checkStepTokenTargets,
       normalizedSteps,
       batchWindow,
       primaryWindow,
       allowedObservedWindowKeys,
       hasObserve,
+      observeAllowsSingleWindowFallback,
+      observeResolvedKey,
       allowForegroundFallback,
     };
   }
@@ -876,17 +1148,40 @@ export class ComputerExecutor {
       };
     }
 
+    const native = this.isNativeProvider();
     let bounded: Record<string, unknown> = parameters;
     if (operation === "get_window_state") {
       bounded = clampWindowObserveArgs(parameters);
+      if (native && resolvedTarget?.kind === "window" && resolvedTarget.pid !== undefined && resolvedTarget.windowId !== undefined) {
+        bounded = { ...bounded, pid: resolvedTarget.pid, window_id: resolvedTarget.windowId };
+      }
     } else if (operation === "get_desktop_state") {
       const rawDim = parameters.max_image_dimension;
       const maxDim = rawDim === undefined || Number(rawDim) <= 0 ? 1280 : Math.min(Number(rawDim), 1920);
       bounded = { ...parameters, max_image_dimension: maxDim };
     } else if (operation === "run_steps" && runStepsInfo) {
+      const dispatchSteps = native
+        ? runStepsInfo.normalizedSteps.map((step, index) => {
+            const target = runStepsInfo.stepTargets[index];
+            if (typeof step.tool === "string" && isPlainObject(step.args)) {
+              let nextArgs: Record<string, unknown> = { ...step.args };
+              if (target?.kind === "window" && target.pid !== undefined && target.windowId !== undefined) {
+                nextArgs.pid = target.pid;
+                nextArgs.window_id = target.windowId;
+              }
+              nextArgs = this.attachDefaultScreenshotId(step.tool, nextArgs, target);
+              return { tool: step.tool, args: nextArgs };
+            }
+            const checkTokenTarget = runStepsInfo.checkStepTokenTargets[index];
+            if (checkTokenTarget) {
+              return { ...step, pid: checkTokenTarget.pid, window_id: checkTokenTarget.windowId };
+            }
+            return step;
+          })
+        : runStepsInfo.normalizedSteps;
       bounded = {
         ...parameters,
-        steps: runStepsInfo.normalizedSteps,
+        steps: dispatchSteps,
         ...(runStepsInfo.batchWindow && parameters.pid === undefined ? { pid: runStepsInfo.batchWindow.pid } : {}),
         ...(runStepsInfo.batchWindow && parameters.window_id === undefined ? { window_id: runStepsInfo.batchWindow.windowId } : {}),
         ...(parameters.foreground_fallback === true && !runStepsInfo.allowForegroundFallback
@@ -899,7 +1194,7 @@ export class ComputerExecutor {
     } else {
       let next: Record<string, unknown> = parameters;
       if (
-        (operation === "set_window_frame" || operation === "bring_to_front") &&
+        (native || operation === "set_window_frame" || operation === "bring_to_front") &&
         resolvedTarget?.kind === "window" &&
         resolvedTarget.pid !== undefined &&
         resolvedTarget.windowId !== undefined &&
@@ -907,6 +1202,7 @@ export class ComputerExecutor {
       ) {
         next = { ...next, pid: resolvedTarget.pid, window_id: resolvedTarget.windowId };
       }
+      next = this.attachDefaultScreenshotId(operation, next, resolvedTarget);
       if (parameters.foreground_fallback === true) {
         const singleFallbackAllowed =
           resolvedTarget?.kind === "window" &&
@@ -980,16 +1276,36 @@ export class ComputerExecutor {
       this.rememberListedWindowsMeta(structured.windows);
     } else if (operation === "get_window_state" && resolvedTarget?.windowKey) {
       if (!result.isError) {
-        this.observed.set(resolvedTarget.windowKey, Date.now());
-        const snapshotId = extractSnapshotId(structured);
-        if (snapshotId && resolvedTarget.pid && resolvedTarget.windowId) {
-          this.rememberSnapshot(snapshotId, resolvedTarget.pid, resolvedTarget.windowId);
+        if (hasObservationContent(result, structured)) {
+          this.observed.set(resolvedTarget.windowKey, Date.now());
+          const snapshotId = extractSnapshotId(structured);
+          if (snapshotId && resolvedTarget.pid && resolvedTarget.windowId) {
+            this.rememberSnapshot(snapshotId, resolvedTarget.pid, resolvedTarget.windowId);
+          }
+          const screenshotId = extractScreenshotId(structured);
+          if (screenshotId) {
+            this.rememberScreenshot(this.windowScreenshots, resolvedTarget.windowKey, screenshotId);
+          }
+        } else {
+          this.observed.delete(resolvedTarget.windowKey);
         }
         if (resolvedTarget.pid && resolvedTarget.windowId) {
           this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
         }
       } else {
         this.observed.delete(resolvedTarget.windowKey);
+        this.windowScreenshots.delete(resolvedTarget.windowKey);
+        this.zoomScreenshots.delete(resolvedTarget.windowKey);
+      }
+    } else if (operation === "zoom" && resolvedTarget?.windowKey) {
+      if (!result.isError) {
+        const screenshotId = extractScreenshotId(structured);
+        if (screenshotId) {
+          this.rememberScreenshot(this.zoomScreenshots, resolvedTarget.windowKey, screenshotId);
+        }
+        if (resolvedTarget.pid && resolvedTarget.windowId) {
+          this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
+        }
       }
     } else if (operation === "get_desktop_state") {
       this.desktopObservedAt = result.isError ? 0 : Date.now();
@@ -997,18 +1313,34 @@ export class ComputerExecutor {
     } else if (operation === "run_steps" && runStepsInfo) {
       this.consumeTargets(runStepsInfo.targets);
       // NexComputer reports the window it actually observed. cua-driver does not, so only an unambiguous
-      // single-window batch with an observation may refresh there.
+      // single-window batch with a matching, non-empty observation may refresh there.
       let observedWindow: Record<string, unknown> | undefined;
-      if (!result.isError && runStepsInfo.hasObserve && isPlainObject(structured) && structured.observation_error === undefined) {
+      if (
+        !result.isError &&
+        runStepsInfo.hasObserve &&
+        isPlainObject(structured) &&
+        structured.observation_error === undefined &&
+        hasObservationContent(result, structured)
+      ) {
         if (isPlainObject(structured.observed)) {
           observedWindow = structured.observed;
-        } else if (
-          this.activeProvider === "cua" &&
-          isPlainObject(structured.observation) &&
-          runStepsInfo.allowedObservedWindowKeys.size === 1 &&
-          runStepsInfo.primaryWindow?.kind === "window"
-        ) {
-          observedWindow = { pid: runStepsInfo.primaryWindow.pid, window_id: runStepsInfo.primaryWindow.windowId };
+        } else {
+          const primary = runStepsInfo.primaryWindow;
+          const observeTargetMatchesPrimary =
+            runStepsInfo.observeAllowsSingleWindowFallback ||
+            (runStepsInfo.observeResolvedKey !== undefined && runStepsInfo.observeResolvedKey === primary?.windowKey);
+          if (
+            this.activeProvider === "cua" &&
+            isPlainObject(structured.observation) &&
+            runStepsInfo.allowedObservedWindowKeys.size === 1 &&
+            primary?.kind === "window" &&
+            primary.pid !== undefined &&
+            primary.windowId !== undefined &&
+            observeTargetMatchesPrimary &&
+            observationMatchesWindow(structured.observation, primary.pid, primary.windowId)
+          ) {
+            observedWindow = { pid: primary.pid, window_id: primary.windowId };
+          }
         }
       }
       if (isPlainObject(structured) && observedWindow) {
@@ -1026,6 +1358,8 @@ export class ComputerExecutor {
           const snapshotId = extractSnapshotId(structured);
           if (snapshotId) this.rememberSnapshot(snapshotId, obsPid, obsWindowId);
           const obs = isPlainObject(structured.observation) ? structured.observation : structured;
+          const screenshotId = extractScreenshotId(obs);
+          if (screenshotId) this.rememberScreenshot(this.windowScreenshots, obsKey, screenshotId);
           this.rememberWindowMeta(obsPid, obsWindowId, extractWindowMeta(obs));
         }
       }
@@ -1035,21 +1369,12 @@ export class ComputerExecutor {
       }
       if (runStepsInfo.primaryWindow?.windowKey) touchedWindowKeys.add(runStepsInfo.primaryWindow.windowKey);
       for (const key of touchedWindowKeys) this.foregroundAllowed.delete(key);
-      if (hasBackgroundUnavailable(result)) {
-        const failedAt =
-          isPlainObject(structured) &&
-          typeof structured.failed_at === "number" &&
-          Number.isSafeInteger(structured.failed_at)
-            ? structured.failed_at
-            : undefined;
-        const failedTarget = failedAt !== undefined ? runStepsInfo.stepTargets[failedAt] : undefined;
-        const fgKey = failedTarget?.kind === "window" ? failedTarget.windowKey : runStepsInfo.primaryWindow?.windowKey;
-        if (fgKey) this.foregroundAllowed.add(fgKey);
-      }
+      const fgKey = resolveRunStepsBackgroundUnavailableWindowKey(result, structured, runStepsInfo);
+      if (fgKey) this.foregroundAllowed.add(fgKey);
     } else if (isWrite && (DUAL_SCOPE_WRITES.has(operation) || WINDOW_ONLY_OPERATIONS.has(operation)) && resolvedTarget) {
       this.consumeTargets([resolvedTarget]);
       if (resolvedTarget.windowKey) {
-        if (hasBackgroundUnavailable(result)) this.foregroundAllowed.add(resolvedTarget.windowKey);
+        if (hasBackgroundUnavailable(result, structured)) this.foregroundAllowed.add(resolvedTarget.windowKey);
         else this.foregroundAllowed.delete(resolvedTarget.windowKey);
       }
     } else if (!result.isError && resolvedTarget?.pid && resolvedTarget.windowId) {
@@ -1068,21 +1393,28 @@ export class ComputerExecutor {
     return payload;
   }
 
-  async close() {
+  /** Synchronously marks closed and aborts any pending driver connection so shutdown never falls back to cua. */
+  beginClose() {
     this.closed = true;
     const pending = this.pendingDriver;
     this.pendingDriver = undefined;
+    if (pending) {
+      this.closingDrivers.add(pending);
+      pending.beginShutdown();
+    }
+  }
+
+  async close() {
+    this.beginClose();
     const active = this.activeDriver;
     this.activeDriver = undefined;
     const loading = this.loading;
     this.loading = undefined;
-    if (pending) {
-      await pending.shutdown().catch(() => {});
-    }
     const loaded = loading ? await loading.catch(() => undefined) : undefined;
-    const toClose = new Set<Driver>();
-    if (active && active !== pending) toClose.add(active);
-    if (loaded && loaded !== pending) toClose.add(loaded);
+    const toClose = new Set<Driver>(this.closingDrivers);
+    this.closingDrivers.clear();
+    if (active) toClose.add(active);
+    if (loaded) toClose.add(loaded);
     for (const driver of toClose) {
       await driver.shutdown().catch(() => {});
       driver.uniffiDestroy?.();

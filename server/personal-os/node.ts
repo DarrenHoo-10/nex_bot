@@ -1069,6 +1069,7 @@ export class DeviceNode {
     this.stopTelemetry();
     this.stopPreview();
     this.stopping = true; clearTimeout(this.timer); this.socket?.terminate();
+    this.computer.beginClose();
     this.activeCall?.controller.abort();
     for (const child of this.commands) stopOwnedCommand(child);
     const bridge = this.bridge; this.bridge = undefined;

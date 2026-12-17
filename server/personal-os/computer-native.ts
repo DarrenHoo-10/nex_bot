@@ -10,24 +10,40 @@ export type NexComputerTarget =
   | { provider: "nex-computer:standalone"; socketPath: string; appPath?: string };
 
 export interface NexComputerDriverOptions {
-  /** Grace period after closing embedded stdin before sending SIGTERM (default 2500ms, > Swift's 2s grace). */
+  /** Grace period after closing embedded stdin before sending SIGTERM for handshaked children (default 2500ms, > Swift's 2s grace). */
   embeddedGraceMs?: number;
   /** Grace period after SIGTERM before sending SIGKILL (default 500ms). */
   embeddedKillGraceMs?: number;
-  /** Faster grace period used by shutdown() before SIGTERM (default 250ms). */
+  /** Faster grace period used by shutdown() before SIGTERM for unhandshaked children (default 250ms). */
   shutdownGraceMs?: number;
   /** Timeout for a single frame/capture request (default 5000ms). */
   frameCaptureTimeoutMs?: number;
 }
 
-const EMBEDDED_DISCONNECT_GRACE_MS = 2_500;
+// Swift's stdio/socket server gives cancelled in-flight tasks up to 2.0s to release held input and restore focus:
+// - apps/mac-computer/Sources/NexComputerCore/Server/SocketServer.swift (SocketServer.defaultShutdownTimeoutSeconds = 2.0)
+// - apps/mac-computer/Sources/nex-computer/main.swift (StdioServer.shutdown(timeout: 2.0))
+// Foreground focus restoration polling alone can take ~800ms (Input/InputTarget.swift).
+const SWIFT_CANCEL_CLEANUP_MS = 2_000;
+const EMBEDDED_CLEANUP_MARGIN_MS = 500;
+const EMBEDDED_DISCONNECT_GRACE_MS = SWIFT_CANCEL_CLEANUP_MS + EMBEDDED_CLEANUP_MARGIN_MS;
 const EMBEDDED_KILL_GRACE_MS = 500;
 const EMBEDDED_SHUTDOWN_GRACE_MS = 250;
+const SHUTDOWN_WAIT_CAP_MARGIN_MS = 500;
 const FRAME_CAPTURE_TIMEOUT_MS = 5_000;
 
 type Pending = { resolve: (result: unknown) => void; reject: (error: Error) => void };
-type Channel = { input: Writable; output: Readable; close: (fast?: boolean) => void };
-type ClosingChild = { accelerate: () => void; exited: Promise<void> };
+type Channel = {
+  input: Writable;
+  output: Readable;
+  close: (fast?: boolean) => void;
+  markHandshaked?: () => void;
+};
+type ClosingChild = {
+  isHandshaked: () => boolean;
+  accelerate: () => void;
+  exited: Promise<void>;
+};
 
 async function dial(socketPath: string, signal: AbortSignal): Promise<Socket> {
   signal.throwIfAborted();
@@ -155,9 +171,11 @@ export class NexComputerDriver implements Driver {
 
   private createEmbeddedChannel(child: ChildProcessByStdio<Writable, Readable, null>): Channel {
     let finished = child.exitCode !== null || child.signalCode !== null;
+    let handshaked = false;
     let termTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let closing = false;
+    let accelerated = false;
     let termSent = false;
     let resolveExited!: () => void;
     const exited = new Promise<void>((resolve) => { resolveExited = resolve; });
@@ -220,8 +238,15 @@ export class NexComputerDriver implements Driver {
       }
       child.unref();
       this.closingChildren.add(handle);
-      if (fast) {
-        armEscalation(this.shutdownGraceMs);
+      // Only accelerate children that never completed handshake (no active input/focus to restore);
+      // handshaked children keep embeddedGraceMs (> Swift's 2s cleanup) before SIGTERM/SIGKILL.
+      const useFast = fast && !handshaked;
+      if (useFast) {
+        if (!accelerated) {
+          accelerated = true;
+          closing = true;
+          armEscalation(this.shutdownGraceMs);
+        }
       } else if (!closing) {
         closing = true;
         armEscalation(this.embeddedGraceMs);
@@ -229,6 +254,7 @@ export class NexComputerDriver implements Driver {
     };
 
     handle = {
+      isHandshaked: () => handshaked,
       accelerate: () => close(true),
       exited,
     };
@@ -240,7 +266,12 @@ export class NexComputerDriver implements Driver {
       child.once("error", markFinished);
     }
 
-    return { input: child.stdin, output: child.stdout, close };
+    return {
+      input: child.stdin,
+      output: child.stdout,
+      close,
+      markHandshaked: () => { handshaked = true; },
+    };
   }
 
   async connect(): Promise<void> {
@@ -254,20 +285,26 @@ export class NexComputerDriver implements Driver {
   private async open() {
     const signal = AbortSignal.any([this.stopped.signal, AbortSignal.timeout(8_000)]);
     try {
+      let openedChannel: Channel;
       if (this.target.provider === "nex-computer:embedded") {
         const child = spawn(this.target.binary, ["stdio"], { stdio: ["pipe", "pipe", "ignore"] });
-        const disconnect = this.attach(this.createEmbeddedChannel(child));
+        openedChannel = this.createEmbeddedChannel(child);
+        const disconnect = this.attach(openedChannel);
         child.once("error", disconnect);
         child.once("exit", disconnect);
       } else {
         const socket = await standalone(this.target.socketPath, this.target.appPath, signal);
-        this.attach({ input: socket, output: socket, close: () => socket.destroy() });
+        openedChannel = { input: socket, output: socket, close: () => socket.destroy() };
+        this.attach(openedChannel);
       }
       await this.request("ping", {}, signal);
+      if (!this.stopped.signal.aborted && this.channel === openedChannel) {
+        openedChannel.markHandshaked?.();
+      }
     } catch {
       // Never include paths, stderr or peer-provided messages in fallback logs.
       const error = new Error(signal.aborted ? "NexComputer connection timed out or stopped" : "NexComputer connection failed");
-      this.disconnect(error, this.stopped.signal.aborted);
+      this.disconnect(error, true);
       throw error;
     }
   }
@@ -399,23 +436,37 @@ export class NexComputerDriver implements Driver {
     return JSON.stringify(await this.request("tools/list", {}, AbortSignal.timeout(30_000)));
   }
 
-  async shutdown() {
+  /** Synchronously aborts any pending startup/requests and starts closing the active channel. */
+  beginShutdown() {
     this.stopped.abort();
     this.disconnect(new Error("NexComputer is closed"), true);
+  }
+
+  async shutdown() {
+    this.beginShutdown();
     await this.opening?.catch(() => {});
     const pending = Array.from(this.closingChildren);
     for (const child of pending) child.accelerate();
     if (pending.length > 0) {
-      const waitCap = this.shutdownGraceMs + this.embeddedKillGraceMs + 500;
+      const hasHandshaked = pending.some((child) => child.isHandshaked());
+      const termGrace = hasHandshaked
+        ? Math.max(this.embeddedGraceMs, this.shutdownGraceMs)
+        : this.shutdownGraceMs;
+      const waitCap = termGrace + this.embeddedKillGraceMs + SHUTDOWN_WAIT_CAP_MARGIN_MS;
       let capTimer: NodeJS.Timeout | undefined;
-      await Promise.race([
-        Promise.allSettled(pending.map((child) => child.exited)),
-        new Promise<void>((resolve) => {
-          capTimer = setTimeout(resolve, waitCap);
-          capTimer.unref();
-        }),
-      ]);
-      clearTimeout(capTimer);
+      try {
+        await Promise.race([
+          Promise.allSettled(pending.map((child) => child.exited)),
+          new Promise<void>((resolve) => {
+            // Keep the Node event loop ref'd during explicit shutdown so stuck embedded children
+            // are still terminated even when the host has no other active handles; cleared as soon
+            // as all children exit or waitCap elapses.
+            capTimer = setTimeout(resolve, waitCap);
+          }),
+        ]);
+      } finally {
+        clearTimeout(capTimer);
+      }
     }
   }
 }

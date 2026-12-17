@@ -924,7 +924,29 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
 
       const latestDeviceId = this.latestComputerDeviceId(viewer.taskId);
       let deviceChanged = false;
-      if (latestDeviceId && latestDeviceId !== viewer.deviceId) {
+      if (!latestDeviceId) {
+        if (viewer.deviceId) {
+          const previousDeviceId = viewer.deviceId;
+          viewer.deviceId = undefined;
+          viewer.status = "waiting";
+          viewer.lastApp = undefined;
+          viewer.lastTitle = undefined;
+          viewer.lastPauseReason = undefined;
+          viewer.lastSentStreamId = undefined;
+          viewer.lastSentSeq = undefined;
+          if (!this.hasOpenViewer(viewer.taskId, previousDeviceId)) {
+            this.streamsByDevice.get(previousDeviceId)?.taskStates.delete(viewer.taskId);
+          }
+          this.syncDeviceStream(previousDeviceId);
+          this.sendJson(viewer, {
+            type: "state",
+            taskId: viewer.taskId,
+            status: "waiting",
+          });
+        }
+        continue;
+      }
+      if (latestDeviceId !== viewer.deviceId) {
         const previousDeviceId = viewer.deviceId;
         viewer.deviceId = latestDeviceId;
         viewer.lastSentStreamId = undefined;

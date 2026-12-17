@@ -1,11 +1,15 @@
-import { fork, type SpawnOptions } from "node:child_process";
+import { fork, spawn, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
 import { NexComputerDriver } from "./computer-native.ts";
 import { ComputerExecutor, nativeSdkLibraryName } from "./computer.ts";
+import { DeviceNode } from "./node.ts";
+import { hash, now } from "./store.ts";
 
 // Keep the real pipes and Unix sockets. Only LaunchServices is simulated on Linux.
 const launch = vi.hoisted(() => vi.fn());
@@ -388,29 +392,271 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await expect(d2.callTool("bad", "{}", { signal: AbortSignal.timeout(2_000) })).rejects.toThrow(/disconnected/);
     await waitDead(pid2);
 
-    // 3. shutdown() accelerates termination well before embeddedGraceMs.
+    // 3. shutdown() accelerates unhandshaked startup-hung child well before embeddedGraceMs.
     const f3 = fixture();
     const pidFile3 = path.join(f3.root, "stuck3.pid");
     f3.embedded(`#!/usr/bin/env node
 const fs = require("node:fs");
-const readline = require("node:readline");
 fs.writeFileSync(${JSON.stringify(pidFile3)}, String(process.pid));
+process.on("SIGTERM", () => {});
+process.stdin.resume();
+setInterval(() => {}, 60000);`);
+    const d3 = new NexComputerDriver(
+      { provider: "nex-computer:embedded", binary: f3.binary },
+      { embeddedGraceMs: 5_000, embeddedKillGraceMs: 60, shutdownGraceMs: 40 },
+    );
+    const connecting3 = d3.connect();
+    const rejected3 = expect(connecting3).rejects.toThrow();
+    let pid3 = 0;
+    const deadline3 = Date.now() + 3_000;
+    while (Date.now() < deadline3) {
+      try {
+        pid3 = Number(readFileSync(pidFile3, "utf8").trim());
+        if (pid3 > 0) break;
+      } catch { /* not written yet */ }
+      await wait(15);
+    }
+    expect(pid3).toBeGreaterThan(0);
+    const start3 = Date.now();
+    await d3.shutdown();
+    await rejected3;
+    expect(Date.now() - start3).toBeLessThan(1_500);
+    expect(isAlive(pid3)).toBe(false);
+  });
+
+  it("gives handshaked embedded children Swift's 2s+ cleanup grace before SIGKILL on shutdown", async () => {
+    // 1. Default options: handshaked child finishing cleanup on stdin EOF at 900ms (past old 750ms kill) exits cleanly.
+    const f1 = fixture();
+    const pidFile1 = path.join(f1.root, "clean.pid");
+    const doneFile1 = path.join(f1.root, "clean.done");
+    f1.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(${JSON.stringify(pidFile1)}, String(process.pid));
+process.on("SIGTERM", () => {});
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "ping") process.stdout.write(JSON.stringify({ id, result: { mode: "stdio" } }) + "\\n");
+  else if (method === "tools/call") process.stdout.write(JSON.stringify({ id, result: { text: "ok", structured: null, images: [], isError: false, errorCode: null, completion: 1 } }) + "\\n");
+});
+rl.on("close", () => {
+  setTimeout(() => {
+    fs.writeFileSync(${JSON.stringify(doneFile1)}, "CLEAN_EXIT");
+    process.exit(0);
+  }, 900);
+});`);
+    const d1 = new NexComputerDriver({ provider: "nex-computer:embedded", binary: f1.binary });
+    cleanup.push(() => d1.shutdown());
+    await d1.connect();
+    await d1.callTool("click", "{}", { signal: AbortSignal.timeout(5_000) });
+    const pid1 = Number(readFileSync(pidFile1, "utf8").trim());
+    const start1 = Date.now();
+    await d1.shutdown();
+    const elapsed1 = Date.now() - start1;
+    expect(readFileSync(doneFile1, "utf8")).toBe("CLEAN_EXIT");
+    expect(elapsed1).toBeGreaterThanOrEqual(800);
+    expect(elapsed1).toBeLessThan(2_300);
+    expect(isAlive(pid1)).toBe(false);
+
+    // 2. Handshaked child ignoring both EOF and SIGTERM waits embeddedGraceMs (not shutdownGraceMs) before SIGKILL.
+    const f2 = fixture();
+    const pidFile2 = path.join(f2.root, "wedged.pid");
+    f2.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(${JSON.stringify(pidFile2)}, String(process.pid));
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 60000);
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "ping") process.stdout.write(JSON.stringify({ id, result: { mode: "stdio" } }) + "\\n");
+  else if (method === "tools/call") process.stdout.write(JSON.stringify({ id, result: { text: "ok", structured: null, images: [], isError: false, errorCode: null, completion: 1 } }) + "\\n");
+});`);
+    const d2 = new NexComputerDriver(
+      { provider: "nex-computer:embedded", binary: f2.binary },
+      { embeddedGraceMs: 320, embeddedKillGraceMs: 80, shutdownGraceMs: 30 },
+    );
+    await d2.connect();
+    await d2.callTool("click", "{}", { signal: AbortSignal.timeout(5_000) });
+    const pid2 = Number(readFileSync(pidFile2, "utf8").trim());
+    const start2 = Date.now();
+    await d2.shutdown();
+    const elapsed2 = Date.now() - start2;
+    expect(elapsed2).toBeGreaterThanOrEqual(320);
+    expect(isAlive(pid2)).toBe(false);
+  });
+
+  it("keeps the Node event loop alive during explicit shutdown() until stuck embedded children exit, then clears capTimer", async () => {
+    const driverModuleUrl = pathToFileURL(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "computer-native.ts"),
+    ).href;
+
+    // 1. Standalone host with NO other ref'd handles must not exit before killing a SIGTERM-ignoring embedded child.
+    const f1 = fixture();
+    const childPidFile1 = path.join(f1.root, "orphan1.pid");
+    const hostDoneFile1 = path.join(f1.root, "host1.done");
+    f1.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(${JSON.stringify(childPidFile1)}, String(process.pid));
 process.on("SIGTERM", () => {});
 setInterval(() => {}, 60000);
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method } = JSON.parse(line);
   if (method === "ping") process.stdout.write(JSON.stringify({ id, result: { mode: "stdio" } }) + "\\n");
 });`);
-    const d3 = new NexComputerDriver(
-      { provider: "nex-computer:embedded", binary: f3.binary },
-      { embeddedGraceMs: 5_000, embeddedKillGraceMs: 60, shutdownGraceMs: 40 },
+    const hostScript1 = path.join(f1.root, "host1.mjs");
+    writeFileSync(
+      hostScript1,
+      `import { writeFileSync } from "node:fs";
+import { NexComputerDriver } from ${JSON.stringify(driverModuleUrl)};
+const driver = new NexComputerDriver(
+  { provider: "nex-computer:embedded", binary: ${JSON.stringify(f1.binary)} },
+  { embeddedGraceMs: 120, embeddedKillGraceMs: 120, shutdownGraceMs: 40 },
+);
+await driver.connect();
+await driver.shutdown();
+writeFileSync(${JSON.stringify(hostDoneFile1)}, "DONE");
+`,
     );
-    await d3.connect();
-    const pid3 = Number(readFileSync(pidFile3, "utf8").trim());
-    const start = Date.now();
-    await d3.shutdown();
-    expect(Date.now() - start).toBeLessThan(1_500);
-    expect(isAlive(pid3)).toBe(false);
+    const host1 = spawn(process.execPath, [hostScript1], { stdio: ["ignore", "pipe", "pipe"] });
+    const [code1] = await once(host1, "exit", { signal: AbortSignal.timeout(5_000) });
+    expect(code1).toBe(0);
+    expect(readFileSync(hostDoneFile1, "utf8")).toBe("DONE");
+    const orphanPid1 = Number(readFileSync(childPidFile1, "utf8").trim());
+    expect(orphanPid1).toBeGreaterThan(0);
+    expect(isAlive(orphanPid1)).toBe(false);
+
+    // 2. When the child exits on SIGTERM, capTimer is cleared immediately so the host exits without waiting for waitCap.
+    const f2 = fixture();
+    const childPidFile2 = path.join(f2.root, "orphan2.pid");
+    const hostDoneFile2 = path.join(f2.root, "host2.done");
+    f2.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(${JSON.stringify(childPidFile2)}, String(process.pid));
+process.on("SIGTERM", () => process.exit(0));
+setInterval(() => {}, 60000);
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "ping") process.stdout.write(JSON.stringify({ id, result: { mode: "stdio" } }) + "\\n");
+});`);
+    const hostScript2 = path.join(f2.root, "host2.mjs");
+    writeFileSync(
+      hostScript2,
+      `import { writeFileSync } from "node:fs";
+import { NexComputerDriver } from ${JSON.stringify(driverModuleUrl)};
+const driver = new NexComputerDriver(
+  { provider: "nex-computer:embedded", binary: ${JSON.stringify(f2.binary)} },
+  { embeddedGraceMs: 100, embeddedKillGraceMs: 4_000, shutdownGraceMs: 40 },
+);
+await driver.connect();
+await driver.shutdown();
+writeFileSync(${JSON.stringify(hostDoneFile2)}, "DONE");
+`,
+    );
+    const start2 = Date.now();
+    const host2 = spawn(process.execPath, [hostScript2], { stdio: ["ignore", "pipe", "pipe"] });
+    const [code2] = await once(host2, "exit", { signal: AbortSignal.timeout(5_000) });
+    const elapsed2 = Date.now() - start2;
+    expect(code2).toBe(0);
+    expect(readFileSync(hostDoneFile2, "utf8")).toBe("DONE");
+    expect(elapsed2).toBeLessThan(2_000);
+    expect(isAlive(Number(readFileSync(childPidFile2, "utf8").trim()))).toBe(false);
+  });
+
+  it("aborts in-flight native connect during DeviceNode.close() before waiting on operations, without falling back to cua", async () => {
+    const f = fixture();
+    f.cua();
+    const startedFile = path.join(f.root, "node-hung.started");
+    f.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(startedFile)}, String(process.pid));
+process.stdin.resume();
+setInterval(() => {}, 60000);`);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const nodeDir = path.join(f.root, "node-store");
+    mkdirSync(nodeDir, { recursive: true });
+    const node = new DeviceNode(
+      {
+        dir: nodeDir,
+        get: () => undefined,
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        encrypt: (v: string) => v,
+        decrypt: (v: string) => v,
+      },
+      () => {},
+      false,
+    );
+    (node as unknown as { computer: ComputerExecutor }).computer = f.executor;
+    const ws = {
+      readyState: WebSocket.OPEN as number,
+      sent: [] as string[],
+      send(data: string) { this.sent.push(data); },
+      close() { this.readyState = WebSocket.CLOSED; },
+      terminate() { this.readyState = WebSocket.CLOSED; },
+    };
+    node.socket = ws as unknown as WebSocket;
+    node.binding = { coreId: "core-1", deviceId: "dev-1", ownerId: "owner-1" };
+    node.config = {
+      origin: "http://127.0.0.1:4321",
+      token: "dev-token",
+      root: nodeDir,
+      exec: true,
+      computer: true,
+      policyVersion: 1,
+    };
+    const bindingId = "core-1:dev-1";
+    node.journal
+      .prepare("INSERT INTO node_bindings VALUES(?,?,?,?,?,NULL,'active',?)")
+      .run(bindingId, "core-1", "dev-1", "owner-1", node.config.origin, now());
+    node.journal
+      .prepare("INSERT INTO local_grants VALUES(?,'shared',?,?,?,'active',?)")
+      .run(bindingId, 1, JSON.stringify({ info: true, read: true, exec: true, computer: true }), nodeDir, now());
+
+    const envelope = JSON.stringify({
+      callId: "call-hung-native",
+      targetId: "dev-1",
+      capability: "device.computer",
+      arguments: { operation: "list_windows", parameters: {} },
+    });
+    const ts = now();
+    // Mirror real DeviceNode.connect() tracking: ws message registers the promise in node.operations.
+    const op = node.message(ws as unknown as WebSocket, {
+      type: "call",
+      callId: "call-hung-native",
+      canonicalEnvelope: envelope,
+      argumentHash: hash(envelope),
+      localPolicyVersion: 1,
+      leaseSeq: 1,
+      leaseMs: 10_000,
+      leaseExpiresAt: ts + 10_000,
+      deadlineAt: ts + 30_000,
+    });
+    node.operations.add(op);
+    void op.finally(() => node.operations.delete(op));
+
+    const deadline = Date.now() + 3_000;
+    let pid = 0;
+    while (Date.now() < deadline) {
+      try {
+        pid = Number(readFileSync(startedFile, "utf8").trim());
+        if (pid > 0) break;
+      } catch { /* not written yet */ }
+      await wait(15);
+    }
+    expect(pid).toBeGreaterThan(0);
+
+    const closeStart = Date.now();
+    await node.close();
+    const closeElapsed = Date.now() - closeStart;
+    expect(closeElapsed).toBeLessThan(3_000);
+    expect(warn).not.toHaveBeenCalled();
+    expect(f.executor.provider).not.toBe("cua");
+    expect(node.operations.size).toBe(0);
+    await waitDead(pid);
   });
 
   it("aborts in-flight driver connect on ComputerExecutor.close() without waiting 8s or falling back to cua", async () => {
@@ -526,7 +772,7 @@ describe("computer provider discovery", () => {
       tools: [{ name: "list_windows", description: "windows", inputSchema: { type: "object" } }],
     });
     const target = { pid: 100111, window_id: 42 };
-    await f.executor.execute("get_window_state", target, 1000);
+    await f.executor.execute("get_window_state", { ...target, structured: { snapshot_id: "s00000001" } }, 1000);
     expect(await f.executor.execute("click", { ...target, completion: 2 }, 1000)).toMatchObject({ unknown: true });
     await expect(f.executor.execute("click", target, 1000)).rejects.toThrow("重新观察");
     expect(f.calls().filter((entry) => entry.name === "click")).toHaveLength(1);
