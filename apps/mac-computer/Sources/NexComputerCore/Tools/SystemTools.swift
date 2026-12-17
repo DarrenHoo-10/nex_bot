@@ -32,6 +32,7 @@ public enum SystemTools {
             "accessibility": .bool(status.accessibility),
             "screen_recording": .bool(status.screenRecording),
             "screen_recording_capturable": .bool(status.screenRecordingCapturable),
+            "emergency_stop_available": .bool(status.emergencyStopAvailable),
             "bundle_id": .from(Bundle.main.bundleIdentifier),
             "pid": .int(Int(ProcessInfo.processInfo.processIdentifier)),
             "executable": .string(Bundle.main.executablePath ?? CommandLine.arguments[0]),

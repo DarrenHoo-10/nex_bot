@@ -19,6 +19,7 @@ public enum ActTools {
     private static let point = [
         "x": Schema.number("Horizontal screenshot pixel."), "y": Schema.number("Vertical screenshot pixel."),
         "from_zoom": zoom,
+        "screenshot_id": Schema.string("The screenshot_id of the image these pixels come from; defaults to the latest one."),
     ]
     private static let pointer = point.merging(modifierFields) { _, new in new }
 
