@@ -278,33 +278,66 @@ public enum CliSessions {
         return a.key < b.key
     }
 
-    /// Places newly seen sessions in front of previously saved ones (newest created first) while keeping saved order.
-    public static func rememberSessions(_ sessions: [CliSession], saved: [String], max: Int = 2000) -> [String] {
-        let savedSet = Set(saved)
-        let fresh = sessions.filter { !savedSet.contains($0.key) }.sorted(by: createdDescending).map(\.key)
-        guard !fresh.isEmpty else { return saved }
-        return Array((fresh + saved).prefix(max))
+    /// Effective sort score (higher = earlier): user-defined `sortOrder` first, else `createdAt`, else `lastActivityAt`.
+    public static func sortScore(_ s: CliSession) -> Double {
+        s.sortOrder ?? Double(s.createdAt ?? s.lastActivityAt)
     }
 
-    /// Orders sessions by a saved key list; unseen sessions appear first (newest created first).
-    public static func orderSessions(_ sessions: [CliSession], saved: [String]) -> [CliSession] {
-        guard !saved.isEmpty else { return sessions.sorted(by: createdDescending) }
-        var rank: [String: Int] = [:]
-        for (i, key) in saved.enumerated() where rank[key] == nil { rank[key] = i }
-        return sessions.sorted { a, b in
-            let ra = rank[a.key], rb = rank[b.key]
-            switch (ra, rb) {
-            case let (l?, r?): return l < r
-            case (nil, _?): return true
-            case (_?, nil): return false
-            case (nil, nil): return createdDescending(a, b)
-            }
+    /// Orders sessions by user-defined `sortOrder` descending when present, falling back to `createdAt` descending, `lastActivityAt` descending, and `key` ascending.
+    public static func orderSessions(_ sessions: [CliSession]) -> [CliSession] {
+        sessions.sorted { a, b in
+            let sa = sortScore(a), sb = sortScore(b)
+            if sa != sb { return sa > sb }
+            return createdDescending(a, b)
         }
     }
 
-    /// Moves `moving` before or after `target` in an ordered list of session keys.
-    public static func moveSession(_ order: [String], moving: String, target: String, after: Bool) -> [String] {
-        moveProject(order, moving: moving, target: target, after: after)
+    /// Computes the minimal `sortOrder` updates to place `movingKey` before or after `targetKey` among `siblings`.
+    public static func computeSessionSortUpdates(
+        siblings: [CliSession],
+        movingKey: CliSessionKey,
+        targetKey: CliSessionKey,
+        after: Bool
+    ) -> [CliSessionSortUpdate] {
+        guard movingKey != targetKey else { return [] }
+        var ordered = orderSessions(siblings)
+        guard let from = ordered.firstIndex(where: { $0.key == movingKey }) else { return [] }
+        let moving = ordered.remove(at: from)
+        guard let targetIdx = ordered.firstIndex(where: { $0.key == targetKey }) else { return [] }
+        let insertAt = targetIdx + (after ? 1 : 0)
+        guard insertAt != from else { return [] }
+        ordered.insert(moving, at: insertAt)
+
+        let above = insertAt > 0 ? sortScore(ordered[insertAt - 1]) : nil
+        let below = insertAt + 1 < ordered.count ? sortScore(ordered[insertAt + 1]) : nil
+
+        if above == nil, let below {
+            return [CliSessionSortUpdate(key: movingKey, sortOrder: below + 1)]
+        }
+        if below == nil, let above {
+            return [CliSessionSortUpdate(key: movingKey, sortOrder: above - 1)]
+        }
+        if let above, let below {
+            let mid = (above + below) / 2
+            if mid < above && mid > below {
+                return [CliSessionSortUpdate(key: movingKey, sortOrder: mid)]
+            }
+            var start = insertAt - 1
+            let end = insertAt + 1
+            let anchor = sortScore(ordered[end])
+            while start > 0 && sortScore(ordered[start - 1]) <= anchor + Double(end - start + 1) {
+                start -= 1
+            }
+            var updates: [CliSessionSortUpdate] = []
+            for i in start..<(end) {
+                let nextScore = anchor + Double(end - i)
+                if ordered[i].sortOrder != nextScore {
+                    updates.append(CliSessionSortUpdate(key: ordered[i].key, sortOrder: nextScore))
+                }
+            }
+            return updates
+        }
+        return []
     }
 
     /// Running or waiting sessions on every computer, newest first: what the list pins above the projects.

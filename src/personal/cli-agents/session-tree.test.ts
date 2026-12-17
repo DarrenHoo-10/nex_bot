@@ -10,7 +10,8 @@ import { groupSessions } from "./session-model";
 import { SessionList, type WorkbenchActions, type WorkbenchMeta } from "./SessionList";
 
 const searchSessions = vi.hoisted(() => vi.fn(async (_query: string, _signal?: AbortSignal): Promise<{ key: CliSessionKey; snippet: string }[]> => []));
-vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), searchSessions }));
+const reorderSessions = vi.hoisted(() => vi.fn(async (_orders: readonly { key: CliSessionKey; sortOrder: number | null }[]) => ({ ok: true, count: _orders.length })));
+vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), searchSessions, reorderSessions }));
 
 const DAY = 86_400_000;
 const now = Date.now();
@@ -397,22 +398,20 @@ describe("session order", () => {
     expect(titles(project("alpha"))).toEqual(["最新创建", "晚创建", "早创建"]);
   });
 
-  it("reorders sibling sessions by dragging and persists the order without moving projects", async () => {
+  it("reorders sibling sessions by dragging and persists sortOrder to Core without moving projects", async () => {
+    reorderSessions.mockClear();
+    const topCreated = recent(10);
     await mount([
       session({ nativeId: "a", title: "甲", cwd, createdAt: recent(30), lastActivityAt: recent(30) }),
       session({ nativeId: "b", title: "乙", cwd, createdAt: recent(20), lastActivityAt: recent(20) }),
-      session({ nativeId: "c", title: "丙", cwd, createdAt: recent(10), lastActivityAt: recent(10) }),
+      session({ nativeId: "c", title: "丙", cwd, createdAt: topCreated, lastActivityAt: topCreated }),
     ]);
     expect(titles(project("alpha"))).toEqual(["丙", "乙", "甲"]);
     await fireDrag(rowOf("甲"), "dragstart");
     await fireDrag(nodeOf("丙"), "dragover", -100);
     await fireDrag(nodeOf("丙"), "drop", -100);
     expect(titles(project("alpha"))).toEqual(["甲", "丙", "乙"]);
-    expect(JSON.parse(localStorage.getItem("nexagent.sessionOrder")!)[device().id]).toEqual([
-      `${device().id}:claude:a`,
-      `${device().id}:claude:c`,
-      `${device().id}:claude:b`,
-    ]);
+    expect(reorderSessions).toHaveBeenCalledWith([{ key: `${device().id}:claude:a`, sortOrder: topCreated + 1 }]);
   });
 });
 

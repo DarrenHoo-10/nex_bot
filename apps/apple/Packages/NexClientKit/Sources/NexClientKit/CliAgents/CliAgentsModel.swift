@@ -1624,6 +1624,30 @@ public final class CliAgentsModel {
     }
 
     /// Hides or shows multiple sessions together in one optimistic update and one batch Core request.
+    public func reorderSessions(_ orders: [CliSessionSortUpdate]) async throws {
+        guard !orders.isEmpty else { return }
+        let wanted = Dictionary(orders.map { ($0.key, $0.sortOrder) }, uniquingKeysWith: { _, latest in latest })
+        var before: [CliSessionKey: Double?] = [:]
+        var updated = sessions
+        for index in updated.indices where wanted.keys.contains(updated[index].key) {
+            let key = updated[index].key
+            before[key] = updated[index].sortOrder
+            updated[index].sortOrder = wanted[key] ?? nil
+        }
+        guard !before.isEmpty else { return }
+        sessions = updated
+        do {
+            try await clientProvider().cliReorderSessions(orders)
+        } catch {
+            var reverted = sessions
+            for index in reverted.indices where before.keys.contains(reverted[index].key) {
+                reverted[index].sortOrder = before[reverted[index].key] ?? nil
+            }
+            sessions = reverted
+            throw error
+        }
+    }
+
     public func setHidden(_ keys: [CliSessionKey], _ hidden: Bool) async throws {
         var seen: Set<CliSessionKey> = []
         let unique = keys.filter { seen.insert($0).inserted }
