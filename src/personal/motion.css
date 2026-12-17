@@ -291,10 +291,12 @@
 .rk-workspace .na-engine[data-tone="running"]::before { inset: -4px; }
 @keyframes tone-comet { to { --comet: 360deg; } }
 
-/* ---------- Switching Bot / Agent: the list fades, the content slides in from its side ---------- */
-.nex-app-shell[data-mode-enter] .contact-groups { animation: tone-fade 220ms var(--ease-out) both; }
-.nex-app-shell[data-mode-enter="right"] .app > main { animation: tone-enter-right 320ms var(--ease-spring) both; }
-.nex-app-shell[data-mode-enter="left"] .app > main { animation: tone-enter-left 320ms var(--ease-spring) both; }
+/* ---------- Switching Bot / Agent: desktop only; mobile bottom tabs switch immediately without shifting ---------- */
+@media (min-width: 721px) {
+  .nex-app-shell[data-mode-enter] .contact-groups { animation: tone-fade 220ms var(--ease-out) both; }
+  .nex-app-shell[data-mode-enter="right"] .app > main { animation: tone-enter-right 320ms var(--ease-spring) both; }
+  .nex-app-shell[data-mode-enter="left"] .app > main { animation: tone-enter-left 320ms var(--ease-spring) both; }
+}
 @keyframes tone-enter-right { from { opacity: 0; translate: 10px 0; } }
 @keyframes tone-enter-left { from { opacity: 0; translate: -10px 0; } }
 

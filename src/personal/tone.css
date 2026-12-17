@@ -268,7 +268,7 @@
 .nex-app-shell,
 .nex-app-shell[data-dark="0"],
 .nex-app-shell[data-mode="agent"][data-dark="0"] {
-  --rail-bg: #f7f7f5;
+  --rail-bg: #f5f2eb;
   --rail-border: transparent;
   --rail-fg: #1a1a17;
   --rail-muted: #6b6a63;
@@ -290,6 +290,17 @@
 }
 .workspace-tab-label { font-size: 12px; }
 .workspace-tab.is-active .workspace-tab-label { font-weight: 600; }
+.workspace-tabs-bottom,
+.na-stage .workspace-tabs-bottom {
+  background: var(--sidebar, var(--background));
+  border-top-color: var(--border);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.workspace-tabs-bottom .workspace-tab-badge,
+.workspace-tabs-bottom .workspace-tab-avatar i {
+  border-color: var(--sidebar, var(--background));
+}
 .workspace-tabs-bottom .workspace-tab.is-active,
 [data-dark="1"] .workspace-tabs-bottom .workspace-tab.is-active,
 .na-stage .workspace-tabs-bottom .workspace-tab.is-active {
@@ -298,8 +309,16 @@
   box-shadow: var(--shadow-raised);
 }
 
-/* ---------- Main area: white sheet beside the sand sidebar ---------- */
+/* ---------- Main area: white sheet beside the sand sidebar; Me stays on canvas ---------- */
 .rk-workspace > main { background: var(--card); }
+.rk-workspace[data-page="me"] > main { background: var(--background); }
+@media (max-width: 720px) {
+  .na-stage .cli-app[data-mobile="list"] .cli-main,
+  .na-stage .cli-app .cli-side.glass {
+    background: var(--na-nav);
+    box-shadow: none;
+  }
+}
 .rk-workspace .inspector.glass {
   background: var(--card);
   box-shadow: none;

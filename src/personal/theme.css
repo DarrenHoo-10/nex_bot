@@ -74,7 +74,7 @@
 /* ---------- 1. Tone tokens: warm sand canvas, ink actions, NexBot blue as the 1% accent (Light & Dark) ---------- */
 @layer components {
   :root,
-  :is(.workspace-stage, .rk-workspace)[data-dark="0"] {
+  :is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="0"] {
     color-scheme: light;
 
     /* Accent: NexBot blue, reserved for the logo, selection, links, focus and attention */
@@ -87,39 +87,39 @@
     --identity-accent: var(--brand);
     --accent-blue: var(--brand);
 
-    /* Flat warm-sand stage: the atmosphere layers resolve to the canvas */
-    --stage: #eeeeea;
-    --atmosphere-base: #f7f7f5;
-    --atmosphere-blue: #f7f7f5;
-    --atmosphere-blush: #f7f7f5;
-    --atmosphere-light: #f7f7f5;
+    /* Flat warm-paper stage: the atmosphere layers resolve to the canvas */
+    --stage: #ebe7dd;
+    --atmosphere-base: #f5f2eb;
+    --atmosphere-blue: #f5f2eb;
+    --atmosphere-blush: #f5f2eb;
+    --atmosphere-light: #f5f2eb;
     --swirl: transparent;
 
-    --background: #f7f7f5;
+    --background: #f5f2eb;
     --card: #ffffff;
     --card-foreground: #1a1a17;
     --popover: rgba(255, 255, 255, 0.94);
     --popover-foreground: #1a1a17;
-    --sidebar: #f7f7f5;
+    --sidebar: #f5f2eb;
     --sidebar-foreground: #1a1a17;
     --sidebar-border: rgba(26, 26, 23, 0.07);
     --sidebar-accent: rgba(26, 26, 23, 0.06);
     --sidebar-accent-foreground: #1a1a17;
-    --drawer-surface: #f7f7f5;
+    --drawer-surface: #f5f2eb;
 
     /* Glass is for floating overlays only; panels that used it become opaque */
-    --glass: #f7f7f5;
+    --glass: #f5f2eb;
     --glass-strong: #ffffff;
     --glass-edge: rgba(26, 26, 23, 0.08);
     --surface-highlight: #ffffff;
 
     /* Ink & Controls */
     --foreground: #1a1a17;
-    --secondary: #f2f2ef;
+    --secondary: #ece8de;
     --secondary-foreground: #383733;
-    --muted: #f2f2ef;
+    --muted: #ece8de;
     --muted-foreground: #6b6a63;
-    --accent: #ecebe6;
+    --accent: #e6e1d5;
     --accent-foreground: #1a1a17;
     --primary: #1a1a17;
     --primary-foreground: #fdfdfc;
@@ -149,8 +149,8 @@
     --me-a: #1a1a17;
     --me-b: #1a1a17;
     --chat-user: #1a1a17;
-    --chat-user-foreground: #f7f7f5;
-    --chat-assistant: #f2f2ef;
+    --chat-user-foreground: #f5f2eb;
+    --chat-assistant: #ece8de;
 
     /* Elevation: hairline ring plus layered soft shadow, tinted with ink */
     --ring-hair: 0 0 0 0.5px rgba(26, 26, 23, 0.16);
@@ -178,7 +178,7 @@
   }
 
   :root[data-dark="1"],
-  :is(.workspace-stage, .rk-workspace)[data-dark="1"] {
+  :is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="1"] {
     color-scheme: dark;
 
     --brand: #5586ff;
@@ -2662,17 +2662,17 @@
     --na-danger: #ce2d32;
     --na-soft: rgba(53, 105, 232, 0.10);
     --na-ink: #1a1a17;
-    --na-nav: #f7f7f5;
+    --na-nav: #f5f2eb;
     --na-canvas: #ffffff;
     --na-paper: #ffffff;
     --na-muted: #6b6a63;
     --na-line: rgba(26, 26, 23, 0.08);
     --na-line-strong: rgba(26, 26, 23, 0.14);
-    --na-inset: #f2f2ef;
-    --na-selected: #ecebe6;
+    --na-inset: #ece8de;
+    --na-selected: #e6e1d5;
     --na-hover: rgba(26, 26, 23, 0.045);
-    --na-control: #ecebe6;
-    --na-user-bubble: #f2f2ef;
+    --na-control: #e6e1d5;
+    --na-user-bubble: #ece8de;
     --na-user-bubble-ink: #1a1a17;
     --na-user-bubble-border: transparent;
     --na-send-bg: #1a1a17;
@@ -2822,7 +2822,7 @@
       box-shadow: none;
     }
     .na-stage .cli-app[data-mobile="list"] .cli-main > header.na-workspace-status {
-      background: var(--na-paper);
+      background: var(--na-nav);
     }
     .na-stage .cli-app[data-page="settings"] .cli-main > header {
       height: 56px;
