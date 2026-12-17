@@ -39,6 +39,7 @@ function serve(input, output) {
     ] } });
     if (method === "cancel") return send({ result: { cancelled: !!held } });
     if (method === "frame/capture") {
+      if (params.window_id === 999) { held = () => send({ result: { hash: "late", unchanged: false, width: 1, height: 1, frame: { x: 0, y: 0, width: 1, height: 1 }, captured_at: 1, jpeg: "YQ==" } }); return; }
       if (params.window_id === 404) return send({ error: { code: "window_not_found", message: "window gone" } });
       if (params.window_id === 403) return send({ error: { code: "permission_denied", message: "no screen recording" } });
       const hash = "hash-" + params.pid + "-" + params.window_id;
@@ -281,6 +282,171 @@ describe.skipIf(process.platform === "win32").each(["stdio", "socket"] as const)
     await driver.shutdown();
     await rejected;
     await expect(call("after_shutdown")).rejects.toThrow(/closed/);
+  });
+
+  it("sends Wire cancel when frame/capture is aborted or times out", async () => {
+    const f = fixture();
+    if (mode === "stdio") f.embedded();
+    else await once(f.serve(), "message", { signal: AbortSignal.timeout(5_000) });
+    const driver = new NexComputerDriver(
+      mode === "stdio"
+        ? { provider: "nex-computer:embedded", binary: f.binary }
+        : { provider: "nex-computer:standalone", socketPath: f.socketPath },
+      { frameCaptureTimeoutMs: 80 },
+    );
+    cleanup.push(() => driver.shutdown());
+
+    // 1. Explicit AbortSignal cancel on frame/capture sends Wire cancel.
+    const controller = new AbortController();
+    const abortedCapture = driver.captureFrame({ pid: 812, windowId: 999, signal: controller.signal });
+    await driver.callTool("barrier", "{}", { signal: AbortSignal.timeout(5_000) });
+    controller.abort("preview-stopped");
+    await expect(abortedCapture).rejects.toThrow(/aborted/);
+    await driver.callTool("barrier", "{}", { signal: AbortSignal.timeout(5_000) });
+
+    // 2. Internal timeout on frame/capture also sends Wire cancel.
+    await expect(driver.captureFrame({ pid: 812, windowId: 999 })).rejects.toThrow(/aborted/);
+    await driver.callTool("barrier", "{}", { signal: AbortSignal.timeout(5_000) });
+
+    const logged = f.calls();
+    const frameIds = logged.filter((entry) => entry.method === "frame/capture").map((entry) => entry.id);
+    const cancelTargets = logged.filter((entry) => entry.method === "cancel").map((entry) => entry.params?.id);
+    expect(frameIds).toHaveLength(2);
+    expect(cancelTargets).toEqual(frameIds);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("embedded child cleanup and close race", () => {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  function isAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async function waitDead(pid: number, timeoutMs = 3_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isAlive(pid)) return;
+      await wait(15);
+    }
+    throw new Error(`Process ${pid} did not exit within ${timeoutMs}ms`);
+  }
+
+  it("terminates a stuck embedded child on disconnect (SIGTERM then SIGKILL fallback) and faster on shutdown", async () => {
+    // 1. Stuck child ignores stdin EOF -> killed with SIGTERM after embeddedGraceMs on disconnect.
+    const f1 = fixture();
+    const pidFile1 = path.join(f1.root, "stuck1.pid");
+    const sigFile1 = path.join(f1.root, "stuck1.sig");
+    f1.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(${JSON.stringify(pidFile1)}, String(process.pid));
+process.on("SIGTERM", () => { fs.writeFileSync(${JSON.stringify(sigFile1)}, "SIGTERM"); process.exit(0); });
+setInterval(() => {}, 60000);
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "ping") process.stdout.write(JSON.stringify({ id, result: { mode: "stdio" } }) + "\\n");
+  else process.stdout.write("not-valid-json\\n");
+});`);
+    const d1 = new NexComputerDriver(
+      { provider: "nex-computer:embedded", binary: f1.binary },
+      { embeddedGraceMs: 120, embeddedKillGraceMs: 120, shutdownGraceMs: 40 },
+    );
+    cleanup.push(() => d1.shutdown());
+    await d1.connect();
+    const pid1 = Number(readFileSync(pidFile1, "utf8").trim());
+    expect(isAlive(pid1)).toBe(true);
+    // Trigger protocol error -> disconnect() closes stdin, destroys stdout, arms grace timer -> SIGTERM.
+    await expect(d1.callTool("bad", "{}", { signal: AbortSignal.timeout(2_000) })).rejects.toThrow(/disconnected/);
+    await waitDead(pid1);
+    expect(readFileSync(sigFile1, "utf8")).toBe("SIGTERM");
+
+    // 2. Stuck child ignoring BOTH stdin EOF and SIGTERM is forcefully killed by SIGKILL.
+    const f2 = fixture();
+    const pidFile2 = path.join(f2.root, "stuck2.pid");
+    f2.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(${JSON.stringify(pidFile2)}, String(process.pid));
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 60000);
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "ping") process.stdout.write(JSON.stringify({ id, result: { mode: "stdio" } }) + "\\n");
+  else process.stdout.write("not-valid-json\\n");
+});`);
+    const d2 = new NexComputerDriver(
+      { provider: "nex-computer:embedded", binary: f2.binary },
+      { embeddedGraceMs: 80, embeddedKillGraceMs: 80, shutdownGraceMs: 40 },
+    );
+    cleanup.push(() => d2.shutdown());
+    await d2.connect();
+    const pid2 = Number(readFileSync(pidFile2, "utf8").trim());
+    await expect(d2.callTool("bad", "{}", { signal: AbortSignal.timeout(2_000) })).rejects.toThrow(/disconnected/);
+    await waitDead(pid2);
+
+    // 3. shutdown() accelerates termination well before embeddedGraceMs.
+    const f3 = fixture();
+    const pidFile3 = path.join(f3.root, "stuck3.pid");
+    f3.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(${JSON.stringify(pidFile3)}, String(process.pid));
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 60000);
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "ping") process.stdout.write(JSON.stringify({ id, result: { mode: "stdio" } }) + "\\n");
+});`);
+    const d3 = new NexComputerDriver(
+      { provider: "nex-computer:embedded", binary: f3.binary },
+      { embeddedGraceMs: 5_000, embeddedKillGraceMs: 60, shutdownGraceMs: 40 },
+    );
+    await d3.connect();
+    const pid3 = Number(readFileSync(pidFile3, "utf8").trim());
+    const start = Date.now();
+    await d3.shutdown();
+    expect(Date.now() - start).toBeLessThan(1_500);
+    expect(isAlive(pid3)).toBe(false);
+  });
+
+  it("aborts in-flight driver connect on ComputerExecutor.close() without waiting 8s or falling back to cua", async () => {
+    const f = fixture();
+    f.cua();
+    const startedFile = path.join(f.root, "hung.started");
+    // Hang forever without answering ping.
+    f.embedded(`#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(startedFile)}, String(process.pid));
+process.stdin.resume();
+setInterval(() => {}, 60000);`);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const loading = f.executor.load();
+    // Wait until the embedded child has spawned and entered the ping wait.
+    const deadline = Date.now() + 3_000;
+    let pid = 0;
+    while (Date.now() < deadline) {
+      try {
+        pid = Number(readFileSync(startedFile, "utf8").trim());
+        if (pid > 0) break;
+      } catch { /* not written yet */ }
+      await wait(15);
+    }
+    expect(pid).toBeGreaterThan(0);
+
+    const closeStart = Date.now();
+    await f.executor.close();
+    const closeElapsed = Date.now() - closeStart;
+    await expect(loading).rejects.toThrow();
+    expect(closeElapsed).toBeLessThan(3_000);
+    expect(warn).not.toHaveBeenCalled();
+    expect(f.executor.provider).not.toBe("cua");
+    await waitDead(pid);
+    await expect(f.executor.load()).rejects.toThrow(/已关闭/);
   });
 });
 

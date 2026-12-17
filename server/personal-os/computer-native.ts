@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
 import { createConnection, type Socket } from "node:net";
 import type { Readable, Writable } from "node:stream";
@@ -9,8 +9,25 @@ export type NexComputerTarget =
   | { provider: "nex-computer:embedded"; binary: string }
   | { provider: "nex-computer:standalone"; socketPath: string; appPath?: string };
 
+export interface NexComputerDriverOptions {
+  /** Grace period after closing embedded stdin before sending SIGTERM (default 2500ms, > Swift's 2s grace). */
+  embeddedGraceMs?: number;
+  /** Grace period after SIGTERM before sending SIGKILL (default 500ms). */
+  embeddedKillGraceMs?: number;
+  /** Faster grace period used by shutdown() before SIGTERM (default 250ms). */
+  shutdownGraceMs?: number;
+  /** Timeout for a single frame/capture request (default 5000ms). */
+  frameCaptureTimeoutMs?: number;
+}
+
+const EMBEDDED_DISCONNECT_GRACE_MS = 2_500;
+const EMBEDDED_KILL_GRACE_MS = 500;
+const EMBEDDED_SHUTDOWN_GRACE_MS = 250;
+const FRAME_CAPTURE_TIMEOUT_MS = 5_000;
+
 type Pending = { resolve: (result: unknown) => void; reject: (error: Error) => void };
-type Channel = { input: Writable; output: Readable; close: () => void };
+type Channel = { input: Writable; output: Readable; close: (fast?: boolean) => void };
+type ClosingChild = { accelerate: () => void; exited: Promise<void> };
 
 async function dial(socketPath: string, signal: AbortSignal): Promise<Socket> {
   signal.throwIfAborted();
@@ -117,14 +134,113 @@ export class NexComputerDriver implements Driver {
   readonly supportsPreview = true;
   private readonly stopped = new AbortController();
   private readonly pending = new Map<number, Pending>();
+  private readonly closingChildren = new Set<ClosingChild>();
   private nextId = 0;
   private channel?: Channel;
   private opening?: Promise<void>;
 
   private readonly target: NexComputerTarget;
+  private readonly embeddedGraceMs: number;
+  private readonly embeddedKillGraceMs: number;
+  private readonly shutdownGraceMs: number;
+  private readonly frameCaptureTimeoutMs: number;
 
-  constructor(target: NexComputerTarget) {
+  constructor(target: NexComputerTarget, options: NexComputerDriverOptions = {}) {
     this.target = target;
+    this.embeddedGraceMs = Math.max(0, options.embeddedGraceMs ?? EMBEDDED_DISCONNECT_GRACE_MS);
+    this.embeddedKillGraceMs = Math.max(0, options.embeddedKillGraceMs ?? EMBEDDED_KILL_GRACE_MS);
+    this.shutdownGraceMs = Math.max(0, options.shutdownGraceMs ?? EMBEDDED_SHUTDOWN_GRACE_MS);
+    this.frameCaptureTimeoutMs = Math.max(1, options.frameCaptureTimeoutMs ?? FRAME_CAPTURE_TIMEOUT_MS);
+  }
+
+  private createEmbeddedChannel(child: ChildProcessByStdio<Writable, Readable, null>): Channel {
+    let finished = child.exitCode !== null || child.signalCode !== null;
+    let termTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    let closing = false;
+    let termSent = false;
+    let resolveExited!: () => void;
+    const exited = new Promise<void>((resolve) => { resolveExited = resolve; });
+
+    const clearTimers = () => {
+      clearTimeout(termTimer);
+      termTimer = undefined;
+      clearTimeout(killTimer);
+      killTimer = undefined;
+    };
+
+    const sendSignal = (sig: NodeJS.Signals) => {
+      if (finished || child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore ESRCH / already-exited child.
+      }
+    };
+
+    const armEscalation = (delayMs: number) => {
+      if (finished || child.exitCode !== null || child.signalCode !== null || termSent) return;
+      clearTimeout(termTimer);
+      const fireTerm = () => {
+        termTimer = undefined;
+        if (finished || child.exitCode !== null || child.signalCode !== null) return;
+        termSent = true;
+        sendSignal("SIGTERM");
+        clearTimeout(killTimer);
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          sendSignal("SIGKILL");
+        }, this.embeddedKillGraceMs);
+        killTimer.unref();
+      };
+      if (delayMs <= 0) {
+        fireTerm();
+      } else {
+        termTimer = setTimeout(fireTerm, delayMs);
+        termTimer.unref();
+      }
+    };
+
+    let handle!: ClosingChild;
+
+    const markFinished = () => {
+      if (finished) return;
+      finished = true;
+      clearTimers();
+      this.closingChildren.delete(handle);
+      resolveExited();
+    };
+
+    const close = (fast = false) => {
+      try { child.stdin.end(); } catch { /* ignore */ }
+      try { child.stdout.destroy(); } catch { /* ignore */ }
+      if (finished || child.exitCode !== null || child.signalCode !== null) {
+        markFinished();
+        return;
+      }
+      child.unref();
+      this.closingChildren.add(handle);
+      if (fast) {
+        armEscalation(this.shutdownGraceMs);
+      } else if (!closing) {
+        closing = true;
+        armEscalation(this.embeddedGraceMs);
+      }
+    };
+
+    handle = {
+      accelerate: () => close(true),
+      exited,
+    };
+
+    if (finished) {
+      resolveExited();
+    } else {
+      child.once("exit", markFinished);
+      child.once("error", markFinished);
+    }
+
+    return { input: child.stdin, output: child.stdout, close };
   }
 
   async connect(): Promise<void> {
@@ -140,7 +256,7 @@ export class NexComputerDriver implements Driver {
     try {
       if (this.target.provider === "nex-computer:embedded") {
         const child = spawn(this.target.binary, ["stdio"], { stdio: ["pipe", "pipe", "ignore"] });
-        const disconnect = this.attach({ input: child.stdin, output: child.stdout, close: () => child.stdin.end() });
+        const disconnect = this.attach(this.createEmbeddedChannel(child));
         child.once("error", disconnect);
         child.once("exit", disconnect);
       } else {
@@ -151,7 +267,7 @@ export class NexComputerDriver implements Driver {
     } catch {
       // Never include paths, stderr or peer-provided messages in fallback logs.
       const error = new Error(signal.aborted ? "NexComputer connection timed out or stopped" : "NexComputer connection failed");
-      this.disconnect(error);
+      this.disconnect(error, this.stopped.signal.aborted);
       throw error;
     }
   }
@@ -193,12 +309,12 @@ export class NexComputerDriver implements Driver {
     return disconnect;
   }
 
-  private disconnect(error: Error) {
+  private disconnect(error: Error, fast = false) {
     const channel = this.channel;
     this.channel = undefined;
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
-    channel?.close();
+    channel?.close(fast);
   }
 
   private sendCancel(targetId: number, channel: Channel) {
@@ -225,7 +341,7 @@ export class NexComputerDriver implements Driver {
         abort = () => {
           if (id !== undefined) {
             this.pending.delete(id);
-            if (method === "tools/call" && sentChannel) {
+            if ((method === "tools/call" || method === "frame/capture") && sentChannel) {
               this.sendCancel(id, sentChannel);
             }
           }
@@ -273,7 +389,8 @@ export class NexComputerDriver implements Driver {
     if (params.quality !== undefined) wireParams.quality = params.quality;
     if (params.previousHash) wireParams.previous_hash = params.previousHash;
     // Always bounded: a stuck capture must not stall the preview loop, even when the caller can also cancel it.
-    const signal = params.signal ? AbortSignal.any([params.signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000);
+    const timeoutSignal = AbortSignal.timeout(this.frameCaptureTimeoutMs);
+    const signal = params.signal ? AbortSignal.any([params.signal, timeoutSignal]) : timeoutSignal;
     const result = await this.request("frame/capture", wireParams, signal);
     return frameResult(result);
   }
@@ -284,7 +401,21 @@ export class NexComputerDriver implements Driver {
 
   async shutdown() {
     this.stopped.abort();
-    this.disconnect(new Error("NexComputer is closed"));
+    this.disconnect(new Error("NexComputer is closed"), true);
     await this.opening?.catch(() => {});
+    const pending = Array.from(this.closingChildren);
+    for (const child of pending) child.accelerate();
+    if (pending.length > 0) {
+      const waitCap = this.shutdownGraceMs + this.embeddedKillGraceMs + 500;
+      let capTimer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.allSettled(pending.map((child) => child.exited)),
+        new Promise<void>((resolve) => {
+          capTimer = setTimeout(resolve, waitCap);
+          capTimer.unref();
+        }),
+      ]);
+      clearTimeout(capTimer);
+    }
   }
 }

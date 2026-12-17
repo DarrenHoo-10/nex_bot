@@ -592,4 +592,65 @@ describe("DeviceNode computer preview streaming", () => {
     expect(cua.frames()).toHaveLength(0);
     expect(cua.paused()).toHaveLength(0);
   });
+
+  it("resends hello immediately when supportsPreview changes after computer execution (e.g. fallback to cua)", async () => {
+    const f = createNodeFixture({ computerEnabled: true, computerAvailable: true, supportsPreview: true });
+    let previewCap = true;
+    f.node.computer.supportsPreview = () => previewCap;
+    const origLoad = f.node.computer.load.bind(f.node.computer);
+    f.node.computer.load = async () => {
+      // Simulate first loadDriver() failing NexComputer and falling back to cua.
+      previewCap = false;
+      return origLoad();
+    };
+
+    f.node.sendHello();
+    const hellosBefore = f.ws.sent.filter((m) => m.type === "hello");
+    expect(hellosBefore).toHaveLength(1);
+    expect(hellosBefore[0]).toMatchObject({ computer: true, computerPreview: true });
+
+    await f.runComputerCall("call-fallback", "get_window_state", { pid: 812, window_id: 100 });
+    const hellosAfter = f.ws.sent.filter((m) => m.type === "hello");
+    expect(hellosAfter).toHaveLength(2);
+    expect(hellosAfter[1]).toMatchObject({ computer: true, computerPreview: false });
+
+    // Subsequent calls with unchanged capability do not spam hello.
+    await f.runComputerCall("call-second", "get_window_state", { pid: 812, window_id: 100 });
+    expect(f.ws.sent.filter((m) => m.type === "hello")).toHaveLength(2);
+  });
+
+  it("deduplicates pause events by (reason, callId) so a new task/callId re-emits the same pause reason", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const f = createNodeFixture();
+
+    await f.runComputerCall("call-task-1", "get_window_state", { pid: 812, window_id: 100 });
+    f.setCaptureHandler(() => {
+      throw Object.assign(new Error("locked"), { code: "screen_locked" });
+    });
+
+    await f.sendPreview("stream-dedup", true);
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(f.paused()).toEqual([
+      { type: "computer.preview.paused", streamId: "stream-dedup", callId: "call-task-1", reason: "screen_locked" },
+    ]);
+
+    // Task 2 updates previewTarget with a new callId while the screen is still locked.
+    await f.runComputerCall("call-task-2", "get_window_state", { pid: 812, window_id: 100 });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(f.paused()).toEqual([
+      { type: "computer.preview.paused", streamId: "stream-dedup", callId: "call-task-1", reason: "screen_locked" },
+      { type: "computer.preview.paused", streamId: "stream-dedup", callId: "call-task-2", reason: "screen_locked" },
+    ]);
+
+    // Same applies to consecutive desktop_scope calls with different callIds.
+    await f.runComputerCall("call-desk-1", "get_desktop_state", {});
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    await f.runComputerCall("call-desk-2", "get_desktop_state", {});
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(f.paused().slice(2)).toEqual([
+      { type: "computer.preview.paused", streamId: "stream-dedup", callId: "call-desk-1", reason: "desktop_scope" },
+      { type: "computer.preview.paused", streamId: "stream-dedup", callId: "call-desk-2", reason: "desktop_scope" },
+    ]);
+  });
 });

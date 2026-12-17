@@ -151,6 +151,8 @@ function insertToolCall(
     targetId: opts.deviceId,
     arguments: opts.args,
   });
+  const status = opts.status ?? "executing";
+  const resultJson = status === "succeeded" || status === "failed" ? JSON.stringify({ ok: status === "succeeded" }) : null;
   app.store.insert("tool_calls", {
     id: callId,
     task_id: ctx.taskId,
@@ -168,8 +170,10 @@ function insertToolCall(
     arguments_json: canonical(opts.args),
     canonical_envelope: envelope,
     argument_hash: hash(envelope),
-    status: opts.status ?? "executing",
+    status,
     authorization_snapshot_json: JSON.stringify({ policyVersion: 1, localPolicyVersion: 1 }),
+    result_json: resultJson,
+    result_hash: resultJson ? hash(resultJson) : null,
     created_at: opts.createdAt ?? now(),
   });
   return app.store.get("SELECT * FROM tool_calls WHERE id=?", callId)!;
@@ -444,5 +448,39 @@ describe("devices.ts computer preview & cancel race", () => {
     });
     expect((await readTask())?.computer_device_id).toBe(devB.id);
     expect((await readTask())?.computer_device_name).toBe("MacB");
+
+    // Rejected calls are ignored by both computer_device_id and computer_device_name
+    insertToolCall(app, ctx, {
+      deviceId: devA.id,
+      args: { action: "device.computer", deviceId: devA.id, operation: "click", parameters: { x: 3, y: 4 } },
+      status: "rejected",
+      createdAt: 4000,
+    });
+    expect((await readTask())?.computer_device_id).toBe(devB.id);
+    expect((await readTask())?.computer_device_name).toBe("MacB");
+
+    // Non-existent target_id in latest non-rejected call yields null name rather than mixing an older device name
+    insertToolCall(app, ctx, {
+      deviceId: "bogus-device-id",
+      args: { action: "device.computer", deviceId: "bogus-device-id", operation: "click", parameters: { x: 5, y: 6 } },
+      status: "failed",
+      createdAt: 5000,
+    });
+    expect((await readTask())?.computer_device_id).toBe("bogus-device-id");
+    expect((await readTask())?.computer_device_name).toBeNull();
+
+    // Task whose only device.computer call was rejected exposes null for both fields
+    const ctxRejected = seedRunningTask(app, "拒绝测试助手");
+    insertToolCall(app, ctxRejected, {
+      deviceId: devA.id,
+      args: { action: "device.computer", deviceId: devA.id, operation: "click", parameters: { x: 1, y: 1 } },
+      status: "rejected",
+      createdAt: 6000,
+    });
+    const rejectedTask = ((await api("state")).data as { tasks: Array<Record<string, unknown>> }).tasks.find(
+      (t) => t.id === ctxRejected.taskId,
+    );
+    expect(rejectedTask?.computer_device_id).toBeNull();
+    expect(rejectedTask?.computer_device_name).toBeNull();
   });
 });

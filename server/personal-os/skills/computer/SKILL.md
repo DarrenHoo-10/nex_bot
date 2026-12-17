@@ -16,7 +16,7 @@ description: 在获准的设备上观察、操控并验证桌面应用界面（m
 1. **定位或启动应用**：先用 `list_apps` / `list_windows` 找到真实 `pid` 与 `window_id`；应用未启动时用 `launch_app`（支持 `name`、`bundle_id`、`aumid`、`path`、`urls` 等），冷启动后重试 `list_windows` 等待窗口就绪。窗口最小化时用 `bring_to_front` 恢复。
 2. **精准窄观测**：调用 `get_window_state({ pid, window_id, query })`，用 `query` 过滤目标控件（大幅缩减无障碍树体积）并用 `max_elements` / `max_depth` 控制范围。返回中每行 `[N]` 对应 `element_token = "<snapshot_id>:N"`（例如 `"s0000002a:11"`）。绝不凭空编造 `pid`、`window_id`、索引或坐标。
 3. **优先元素与批处理**：
-   - 优先使用 `element_token` 执行 `click`、`double_click`、`right_click`、`type_text`、`set_value`、`press_key`、`hotkey`、`scroll`、`drag`、`invoke_menu`；仅在无障碍树缺失时用同一次截图的像素坐标 `x, y`（局部看不清时用 `zoom` 放大）。
+   - 优先使用 `element_token` 执行 `click`、`double_click`、`right_click`、`type_text`、`set_value`、`press_key`、`hotkey`、`scroll`、`drag`、`invoke_menu`；仅在无障碍树缺失时用同一次截图的像素坐标 `x, y`（局部看不清时用 `zoom` 放大）；用截图坐标点击时带上该截图的 `screenshot_id`。
    - **连续已知步骤合并为一次 `run_steps`**：例如填表后点击提交，使用 `run_steps({ pid, window_id, steps: [...], observe: {} })`，遇错即停并在同一次调用里返回最新状态变化，避免每步往返。
 4. **增量复读与节点验证**：
    - 复读同一窗口时传 `since: "latest"` 只看增量差异；纯查看画面可传 `include_accessibility_tree: false`。

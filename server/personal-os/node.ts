@@ -368,7 +368,7 @@ interface PreviewStream {
   previousHash?: string;
   lastTargetKey?: string;
   lastFrameSentAt?: number;
-  lastPausedReason?: ComputerPreviewPauseReason;
+  lastPausedKey?: string;
   inFlight: boolean;
   captureAbort?: AbortController;
   nextTimer?: NodeJS.Timeout;
@@ -414,6 +414,7 @@ export class DeviceNode {
   readonly collector = new CollectorSidecarManager({ onChange: () => { this.syncCollectorIdentity(); this.changed(); } });
   private collectorBootstrappedFor?: string;
   private lastReportedCollectorIdentity = "";
+  private lastReportedComputerPreview?: boolean | null;
   private telemetryInitTimer?: NodeJS.Timeout;
   private telemetryTimer?: NodeJS.Timeout;
   private telemetryInFlight = false;
@@ -457,7 +458,8 @@ export class DeviceNode {
   }
   private sendPreviewPaused(stream: PreviewStream, reason: ComputerPreviewPauseReason, callId?: string) {
     stream.previousHash = undefined;
-    if (stream.lastPausedReason === reason) return;
+    const pauseKey = `${reason}\0${callId ?? ""}`;
+    if (stream.lastPausedKey === pauseKey) return;
     if (!this.isPreviewActive(stream)) return;
     if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return;
     const msg: ComputerPreviewPausedMessage = {
@@ -468,7 +470,7 @@ export class DeviceNode {
     };
     try {
       stream.ws.send(JSON.stringify(msg));
-      stream.lastPausedReason = reason;
+      stream.lastPausedKey = pauseKey;
     } catch { /* ignore send errors on closing socket */ }
   }
   private async pollPreviewOnce(stream: PreviewStream) {
@@ -477,12 +479,19 @@ export class DeviceNode {
 
     const target = this.computer.previewTarget;
     if (!target) {
-      stream.lastTargetKey = undefined;
+      if (stream.lastTargetKey !== undefined) {
+        stream.lastTargetKey = undefined;
+        stream.lastPausedKey = undefined;
+      }
       this.sendPreviewPaused(stream, "no_window");
       return;
     }
     if ("desktop" in target) {
-      stream.lastTargetKey = `desktop:${target.callId}`;
+      const desktopKey = `desktop:${target.callId}`;
+      if (stream.lastTargetKey !== desktopKey) {
+        stream.lastTargetKey = desktopKey;
+        stream.lastPausedKey = undefined;
+      }
       this.sendPreviewPaused(stream, "desktop_scope", target.callId || undefined);
       return;
     }
@@ -491,19 +500,23 @@ export class DeviceNode {
     if (stream.lastTargetKey !== targetKey) {
       stream.lastTargetKey = targetKey;
       stream.previousHash = undefined;
+      stream.lastPausedKey = undefined;
     }
 
     const captureAbort = new AbortController();
     stream.captureAbort = captureAbort;
+    const beforeSupportsPreview = this.computer.supportsPreview();
     let frame;
     try {
       frame = await this.computer.capturePreviewFrame(stream.previousHash, captureAbort.signal);
     } catch (error) {
+      this.syncComputerPreviewCapability(beforeSupportsPreview);
       if (!this.isPreviewActive(stream)) return;
       this.sendPreviewPaused(stream, mapPreviewErrorReason(error), target.callId || undefined);
       return;
     } finally {
       if (stream.captureAbort === captureAbort) stream.captureAbort = undefined;
+      this.syncComputerPreviewCapability(beforeSupportsPreview);
     }
 
     if (!this.isPreviewActive(stream)) return;
@@ -515,7 +528,7 @@ export class DeviceNode {
       if (typeof frame.jpeg !== "string" || frame.jpeg.length === 0) return;
       if (Buffer.byteLength(frame.jpeg, "base64") > PREVIEW_MAX_JPEG_BYTES) return;
     } else if (stream.lastFrameSentAt !== undefined && ts - stream.lastFrameSentAt < PREVIEW_TICK_MS) {
-      stream.lastPausedReason = undefined;
+      stream.lastPausedKey = undefined;
       return;
     }
 
@@ -548,7 +561,7 @@ export class DeviceNode {
       stream.seq = msg.seq;
       stream.previousHash = frame.hash;
       stream.lastFrameSentAt = ts;
-      stream.lastPausedReason = undefined;
+      stream.lastPausedKey = undefined;
     } catch { /* ignore send errors on closing socket */ }
   }
   private kickPreview(stream: PreviewStream) {
@@ -638,17 +651,30 @@ export class DeviceNode {
     const ident = this.identity();
     this.lastReportedCollectorIdentity = `${ident.tokendanceInstallationId ?? ""}|${ident.collectorOwner}`;
     const computer = this.config.computer === true && this.computer.available();
+    const computerPreview = computer ? this.computer.supportsPreview() : undefined;
+    this.lastReportedComputerPreview = computerPreview ?? null;
     ws.send(JSON.stringify({
       type: "hello",
       policyVersion: this.config.policyVersion,
       read: true,
       exec: this.config.exec,
       computer,
-      ...(computer ? { computerPreview: this.computer.supportsPreview() } : {}),
+      ...(computerPreview !== undefined ? { computerPreview } : {}),
       identity: ident,
       platform: ident.platform,
       ...(cli ? { cliAgents: cli.capability() } : {}),
     }));
+  }
+  private syncComputerPreviewCapability(previousSupportsPreview?: boolean) {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.binding || this.stopping || !this.config) return;
+    const computer = this.config.computer === true && this.computer.available();
+    const currentSupports = this.computer.supportsPreview();
+    const currentReported: boolean | null = computer ? currentSupports : null;
+    const changedSinceHello = this.lastReportedComputerPreview !== undefined && currentReported !== this.lastReportedComputerPreview;
+    const changedSinceCall = previousSupportsPreview !== undefined && currentSupports !== previousSupportsPreview;
+    if (!changedSinceHello && !changedSinceCall) return;
+    if (!currentSupports) this.stopPreview();
+    this.sendHello(this.socket);
   }
   private syncCollectorIdentity() {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.binding || this.stopping) return;
@@ -734,7 +760,7 @@ export class DeviceNode {
     const endpoint = new URL(this.config.origin); endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:"; endpoint.pathname = "/dcp/v1/connect";
     // Core may send one Agent attachment (base64 of CLI_ATTACH_MAX_BYTES) in a single message
     const ws = new WebSocket(endpoint, { headers: { Authorization: `Bearer ${this.config.token}` }, maxPayload: CLI_LINK_FRAME_MAX, handshakeTimeout: 10_000 });
-    this.socket = ws; this.collectorBootstrappedFor = undefined; this.lastReportedCollectorIdentity = ""; this.status = "连接中"; this.syncBridge(); this.changed();
+    this.socket = ws; this.collectorBootstrappedFor = undefined; this.lastReportedCollectorIdentity = ""; this.lastReportedComputerPreview = undefined; this.status = "连接中"; this.syncBridge(); this.changed();
     const hello = () => { this.sendHello(ws); };
     ws.on("open", () => { if (this.socket !== ws || this.stopping) return; const cli = this.bridge; if (cli) void cli.prepare().then(hello, hello); else hello(); });
     ws.on("message", (raw, isBinary) => {
@@ -895,8 +921,13 @@ export class DeviceNode {
             params.value = secretMaterial.text;
           }
         }
-        result = await this.computer.execute(op, params, Math.min(110_000, execEnd - now()), controller.signal, callId);
-        failed = (result as { isError?: boolean }).isError === true;
+        const beforeSupportsPreview = this.computer.supportsPreview();
+        try {
+          result = await this.computer.execute(op, params, Math.min(110_000, execEnd - now()), controller.signal, callId);
+          failed = (result as { isError?: boolean }).isError === true;
+        } finally {
+          this.syncComputerPreviewCapability(beforeSupportsPreview);
+        }
       } else if (capability === "device.exec") {
         result = await this.command(text(args.command, 16_000), root, Math.min(110_000, execEnd - now()), controller.signal, secretMaterial?.env, maskEntries);
         streamMasked = result && typeof result === "object" && typeof (result as { masked?: unknown }).masked === "number" ? (result as { masked: number }).masked : 0;

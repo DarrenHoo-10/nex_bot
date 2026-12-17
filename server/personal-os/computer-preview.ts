@@ -43,21 +43,29 @@ interface Viewer {
   lastApp?: string;
   lastTitle?: string;
   lastPauseReason?: ComputerPreviewPauseReason;
+  lastSentStreamId?: string;
+  lastSentSeq?: number;
   lastSeen: number;
 }
 
+interface CachedFrame {
+  seq: number;
+  encoded: Uint8Array;
+  app?: string;
+  title?: string;
+  callId: string;
+}
+
+interface TaskDeviceState {
+  pausedReason?: ComputerPreviewPauseReason;
+  lastFrame?: CachedFrame;
+}
+
 interface ActiveStream {
-  key: string;
-  taskId: string;
   deviceId: string;
   streamId: string;
   keepaliveTimer: NodeJS.Timeout;
-  pausedReason?: ComputerPreviewPauseReason;
-  lastFrame?: { encoded: Uint8Array; app?: string; title?: string; callId: string };
-}
-
-function streamKey(taskId: string, deviceId: string): string {
-  return `${taskId}\0${deviceId}`;
+  taskStates: Map<string, TaskDeviceState>;
 }
 
 function endReasonForTask(status: string): ViewerEndReason | null {
@@ -107,7 +115,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
   droppedBackpressureFrames = 0;
 
   private readonly viewers = new Set<Viewer>();
-  private readonly streamsByKey = new Map<string, ActiveStream>();
+  private readonly streamsByDevice = new Map<string, ActiveStream>();
   private readonly streamsById = new Map<string, ActiveStream>();
   private readonly callTaskCache = new Map<string, string>();
   private readonly keepaliveMs: number;
@@ -144,7 +152,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
 
   /** Number of active device preview streams, for tests and diagnostics. */
   get activeStreams(): number {
-    return this.streamsByKey.size;
+    return this.streamsByDevice.size;
   }
 
   readonly handleUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -229,32 +237,35 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
       return;
     }
 
-    const existing = this.streamsByKey.get(streamKey(taskId, deviceId));
-    if (existing?.lastFrame && isEligibleTaskStatus(String(task.status), task.ended_at)) {
+    const existingStream = this.streamsByDevice.get(deviceId);
+    const cached = existingStream?.taskStates.get(taskId);
+    if (existingStream && cached?.lastFrame && isEligibleTaskStatus(String(task.status), task.ended_at)) {
       viewer.status = "live";
-      viewer.lastApp = existing.lastFrame.app;
-      viewer.lastTitle = existing.lastFrame.title;
+      viewer.lastApp = cached.lastFrame.app;
+      viewer.lastTitle = cached.lastFrame.title;
       this.sendJson(viewer, {
         type: "state",
         taskId,
         status: "live",
         deviceId,
         ...(deviceName ? { deviceName } : {}),
-        ...(existing.lastFrame.app !== undefined ? { app: existing.lastFrame.app } : {}),
-        ...(existing.lastFrame.title !== undefined ? { title: existing.lastFrame.title } : {}),
+        ...(cached.lastFrame.app !== undefined ? { app: cached.lastFrame.app } : {}),
+        ...(cached.lastFrame.title !== undefined ? { title: cached.lastFrame.title } : {}),
       });
       this.replaySteps(viewer);
       if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= PREVIEW_MAX_BUFFERED_BYTES) {
-        ws.send(existing.lastFrame.encoded, { binary: true });
+        ws.send(cached.lastFrame.encoded, { binary: true });
+        viewer.lastSentStreamId = existingStream.streamId;
+        viewer.lastSentSeq = cached.lastFrame.seq;
       }
-    } else if (existing?.pausedReason && isEligibleTaskStatus(String(task.status), task.ended_at)) {
+    } else if (cached?.pausedReason && isEligibleTaskStatus(String(task.status), task.ended_at)) {
       viewer.status = "paused";
-      viewer.lastPauseReason = existing.pausedReason;
+      viewer.lastPauseReason = cached.pausedReason;
       this.sendJson(viewer, {
         type: "state",
         taskId,
         status: "paused",
-        reason: existing.pausedReason,
+        reason: cached.pausedReason,
         deviceId,
         ...(deviceName ? { deviceName } : {}),
       });
@@ -271,12 +282,17 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
       this.replaySteps(viewer);
     }
 
-    this.syncStream(taskId, deviceId);
+    this.syncDeviceStream(deviceId);
   }
 
   private detach(viewer: Viewer) {
     if (!this.viewers.delete(viewer)) return;
-    if (viewer.deviceId) this.syncStream(viewer.taskId, viewer.deviceId);
+    if (viewer.deviceId) {
+      if (!this.hasOpenViewer(viewer.taskId, viewer.deviceId)) {
+        this.streamsByDevice.get(viewer.deviceId)?.taskStates.delete(viewer.taskId);
+      }
+      this.syncDeviceStream(viewer.deviceId);
+    }
   }
 
   private onViewerMessage(viewer: Viewer, raw: RawData, isBinary: boolean) {
@@ -366,7 +382,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
 
   private latestComputerDeviceId(taskId: string): string | undefined {
     const row = this.store.get(
-      "SELECT target_id FROM tool_calls WHERE task_id=? AND workspace_id=? AND owner_user_id=? AND tool_name='device.computer' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      "SELECT target_id FROM tool_calls WHERE task_id=? AND workspace_id=? AND owner_user_id=? AND tool_name='device.computer' AND status!='rejected' ORDER BY created_at DESC, rowid DESC LIMIT 1",
       taskId,
       this.store.workspace,
       this.store.owner,
@@ -427,49 +443,72 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     return matched;
   }
 
-  private syncStream(taskId: string, deviceId: string) {
-    const key = streamKey(taskId, deviceId);
-    const existing = this.streamsByKey.get(key);
-    const hasViewer = this.hasOpenViewer(taskId, deviceId);
-    const task = hasViewer ? this.loadTask(taskId) : undefined;
-    const eligible = !this.closed &&
-      hasViewer &&
-      !!task &&
-      isEligibleTaskStatus(String(task.status), task.ended_at) &&
-      this.gateway.supportsComputerPreview(deviceId);
+  private getOrCreateTaskState(stream: ActiveStream, taskId: string): TaskDeviceState {
+    let state = stream.taskStates.get(taskId);
+    if (!state) {
+      state = {};
+      stream.taskStates.set(taskId, state);
+    }
+    return state;
+  }
 
-    if (!eligible) {
+  private eligibleTaskIdsForDevice(deviceId: string): Set<string> {
+    const candidates = new Set<string>();
+    for (const viewer of this.viewers) {
+      if (viewer.deviceId === deviceId && viewer.ws.readyState === WebSocket.OPEN) {
+        candidates.add(viewer.taskId);
+      }
+    }
+    const eligible = new Set<string>();
+    for (const taskId of candidates) {
+      const task = this.loadTask(taskId);
+      if (task && isEligibleTaskStatus(String(task.status), task.ended_at)) {
+        eligible.add(taskId);
+      }
+    }
+    return eligible;
+  }
+
+  private syncDeviceStream(deviceId: string) {
+    const existing = this.streamsByDevice.get(deviceId);
+    const canStream = !this.closed && this.gateway.supportsComputerPreview(deviceId);
+    const eligibleTasks = canStream ? this.eligibleTaskIdsForDevice(deviceId) : new Set<string>();
+
+    if (eligibleTasks.size === 0) {
       if (existing) this.stopStream(existing, true);
       return;
     }
-    if (existing) return;
+    if (existing) {
+      for (const taskId of Array.from(existing.taskStates.keys())) {
+        if (!eligibleTasks.has(taskId)) existing.taskStates.delete(taskId);
+      }
+      return;
+    }
 
     const streamId = randomUUID();
     if (!this.gateway.sendComputerPreview(deviceId, streamId, true)) return;
     const stream: ActiveStream = {
-      key,
-      taskId,
       deviceId,
       streamId,
-      keepaliveTimer: setInterval(() => this.keepaliveStream(key, streamId), this.keepaliveMs),
+      keepaliveTimer: setInterval(() => this.keepaliveStream(deviceId, streamId), this.keepaliveMs),
+      taskStates: new Map(),
     };
     stream.keepaliveTimer.unref();
-    this.streamsByKey.set(key, stream);
+    this.streamsByDevice.set(deviceId, stream);
     this.streamsById.set(streamId, stream);
   }
 
-  private keepaliveStream(key: string, streamId: string) {
-    const stream = this.streamsByKey.get(key);
+  private keepaliveStream(deviceId: string, streamId: string) {
+    const stream = this.streamsByDevice.get(deviceId);
     if (!stream || stream.streamId !== streamId) return;
-    const task = this.loadTask(stream.taskId);
-    const eligible = !this.closed &&
-      this.hasOpenViewer(stream.taskId, stream.deviceId) &&
-      !!task &&
-      isEligibleTaskStatus(String(task.status), task.ended_at) &&
-      this.gateway.supportsComputerPreview(stream.deviceId);
-    if (!eligible) {
+    const canStream = !this.closed && this.gateway.supportsComputerPreview(deviceId);
+    const eligibleTasks = canStream ? this.eligibleTaskIdsForDevice(deviceId) : new Set<string>();
+    if (eligibleTasks.size === 0) {
       this.stopStream(stream, true);
       return;
+    }
+    for (const taskId of Array.from(stream.taskStates.keys())) {
+      if (!eligibleTasks.has(taskId)) stream.taskStates.delete(taskId);
     }
     if (!this.gateway.sendComputerPreview(stream.deviceId, stream.streamId, true)) {
       this.stopStream(stream, false);
@@ -477,18 +516,24 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
   }
 
   private stopStream(stream: ActiveStream, notifyDevice: boolean) {
-    if (this.streamsByKey.get(stream.key) !== stream) return;
+    if (this.streamsByDevice.get(stream.deviceId) !== stream) return;
     clearInterval(stream.keepaliveTimer);
-    stream.lastFrame = undefined;
-    this.streamsByKey.delete(stream.key);
+    stream.taskStates.clear();
+    this.streamsByDevice.delete(stream.deviceId);
     this.streamsById.delete(stream.streamId);
     if (notifyDevice) this.gateway.sendComputerPreview(stream.deviceId, stream.streamId, false);
   }
 
-  private stopStreamsForTask(taskId: string, notifyDevice: boolean) {
-    for (const stream of Array.from(this.streamsByKey.values())) {
-      if (stream.taskId === taskId) this.stopStream(stream, notifyDevice);
+  private finishTaskStreams(taskId: string, reason: ViewerEndReason) {
+    const affectedDevices = new Set<string>();
+    for (const stream of this.streamsByDevice.values()) {
+      if (stream.taskStates.delete(taskId)) affectedDevices.add(stream.deviceId);
     }
+    for (const viewer of this.viewers) {
+      if (viewer.taskId === taskId && viewer.deviceId) affectedDevices.add(viewer.deviceId);
+    }
+    this.endTaskViewers(taskId, reason);
+    for (const deviceId of affectedDevices) this.syncDeviceStream(deviceId);
   }
 
   deviceOnline(deviceId: string, supported: boolean) {
@@ -496,9 +541,8 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     const viewers = Array.from(this.viewers).filter((viewer) => viewer.deviceId === deviceId);
     const deviceName = this.deviceName(deviceId);
     if (!supported) {
-      for (const stream of Array.from(this.streamsByKey.values())) {
-        if (stream.deviceId === deviceId) this.stopStream(stream, true);
-      }
+      const existing = this.streamsByDevice.get(deviceId);
+      if (existing) this.stopStream(existing, true);
       for (const viewer of viewers) {
         if (!this.viewers.has(viewer) || viewer.ws.readyState !== WebSocket.OPEN) continue;
         if (viewer.status !== "unsupported") {
@@ -506,6 +550,8 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
           viewer.lastApp = undefined;
           viewer.lastTitle = undefined;
           viewer.lastPauseReason = undefined;
+          viewer.lastSentStreamId = undefined;
+          viewer.lastSentSeq = undefined;
           this.sendJson(viewer, {
             type: "state",
             taskId: viewer.taskId,
@@ -521,6 +567,8 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
       if (!this.viewers.has(viewer) || viewer.ws.readyState !== WebSocket.OPEN) continue;
       if (viewer.status === "unsupported") {
         viewer.status = "waiting";
+        viewer.lastSentStreamId = undefined;
+        viewer.lastSentSeq = undefined;
         this.sendJson(viewer, {
           type: "state",
           taskId: viewer.taskId,
@@ -529,14 +577,13 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
           ...(deviceName ? { deviceName } : {}),
         });
       }
-      this.syncStream(viewer.taskId, deviceId);
     }
+    this.syncDeviceStream(deviceId);
   }
 
   deviceOffline(deviceId: string) {
-    for (const stream of Array.from(this.streamsByKey.values())) {
-      if (stream.deviceId === deviceId) this.stopStream(stream, false);
-    }
+    const existing = this.streamsByDevice.get(deviceId);
+    if (existing) this.stopStream(existing, false);
     for (const viewer of Array.from(this.viewers)) {
       if (viewer.deviceId === deviceId) this.endViewer(viewer, "device_offline");
     }
@@ -547,27 +594,32 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     const stream = this.streamsById.get(frame.streamId);
     if (!stream || stream.deviceId !== deviceId) return;
 
-    const task = this.loadTask(stream.taskId);
+    const taskId = this.taskIdForCall(frame.callId);
+    if (!taskId) return;
+
+    const task = this.loadTask(taskId);
     if (!task || !isEligibleTaskStatus(String(task.status), task.ended_at)) {
+      stream.taskStates.delete(taskId);
       const reason = task ? endReasonForTask(String(task.status)) : "not_found";
-      this.stopStream(stream, true);
-      if (reason) this.endTaskViewers(stream.taskId, reason);
+      if (reason) this.endTaskViewers(taskId, reason);
+      this.syncDeviceStream(deviceId);
       return;
     }
-    if (this.taskIdForCall(frame.callId) !== stream.taskId) return;
 
-    const viewers = this.openViewersFor(stream.taskId, deviceId);
+    const viewers = this.openViewersFor(taskId, deviceId);
     if (viewers.length === 0) {
-      this.stopStream(stream, true);
+      stream.taskStates.delete(taskId);
+      this.syncDeviceStream(deviceId);
       return;
     }
 
+    const taskState = this.getOrCreateTaskState(stream, taskId);
     const deviceName = this.deviceName(deviceId);
     const app = frame.window.app;
     const title = frame.window.title;
 
     if (jpegBytes) {
-      stream.pausedReason = undefined;
+      taskState.pausedReason = undefined;
       const encoded = encodeViewerFrame({
         seq: frame.seq,
         width: frame.width,
@@ -575,7 +627,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         capturedAt: frame.capturedAt,
         jpeg: jpegBytes,
       });
-      stream.lastFrame = { encoded, app, title, callId: frame.callId };
+      taskState.lastFrame = { seq: frame.seq, encoded, app, title, callId: frame.callId };
       for (const viewer of viewers) {
         if (viewer.ws.readyState !== WebSocket.OPEN) continue;
         if (viewer.ws.bufferedAmount > PREVIEW_MAX_BUFFERED_BYTES) {
@@ -589,7 +641,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
           viewer.lastPauseReason = undefined;
           this.sendJson(viewer, {
             type: "state",
-            taskId: stream.taskId,
+            taskId,
             status: "live",
             deviceId,
             ...(deviceName ? { deviceName } : {}),
@@ -599,15 +651,50 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         }
         if (viewer.ws.readyState === WebSocket.OPEN) {
           viewer.ws.send(encoded, { binary: true });
+          viewer.lastSentStreamId = stream.streamId;
+          viewer.lastSentSeq = frame.seq;
         }
       }
       return;
     }
 
+    const cached = taskState.lastFrame;
     for (const viewer of viewers) {
       if (viewer.ws.readyState !== WebSocket.OPEN) continue;
       if (viewer.ws.bufferedAmount > PREVIEW_MAX_BUFFERED_BYTES) {
         this.droppedBackpressureFrames++;
+        continue;
+      }
+      if (
+        cached &&
+        cached.callId === frame.callId &&
+        (viewer.lastSentStreamId !== stream.streamId || viewer.lastSentSeq !== cached.seq)
+      ) {
+        const catchupApp = app !== undefined ? app : cached.app;
+        const catchupTitle = title !== undefined ? title : cached.title;
+        if (viewer.status !== "live" || viewer.lastApp !== catchupApp || viewer.lastTitle !== catchupTitle) {
+          viewer.status = "live";
+          viewer.lastApp = catchupApp;
+          viewer.lastTitle = catchupTitle;
+          viewer.lastPauseReason = undefined;
+          this.sendJson(viewer, {
+            type: "state",
+            taskId,
+            status: "live",
+            deviceId,
+            ...(deviceName ? { deviceName } : {}),
+            ...(catchupApp !== undefined ? { app: catchupApp } : {}),
+            ...(catchupTitle !== undefined ? { title: catchupTitle } : {}),
+          });
+        }
+        if (viewer.ws.readyState === WebSocket.OPEN) {
+          viewer.ws.send(cached.encoded, { binary: true });
+          viewer.lastSentStreamId = stream.streamId;
+          viewer.lastSentSeq = cached.seq;
+        }
+        if (viewer.ws.readyState === WebSocket.OPEN && viewer.ws.bufferedAmount <= PREVIEW_MAX_BUFFERED_BYTES) {
+          this.sendJson(viewer, { type: "tick", capturedAt: frame.capturedAt });
+        }
         continue;
       }
       if (viewer.status === "live" && (viewer.lastApp !== app || viewer.lastTitle !== title)) {
@@ -615,7 +702,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         viewer.lastTitle = title;
         this.sendJson(viewer, {
           type: "state",
-          taskId: stream.taskId,
+          taskId,
           status: "live",
           deviceId,
           ...(deviceName ? { deviceName } : {}),
@@ -632,39 +719,75 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     const stream = this.streamsById.get(paused.streamId);
     if (!stream || stream.deviceId !== deviceId) return;
 
-    const task = this.loadTask(stream.taskId);
-    if (!task || !isEligibleTaskStatus(String(task.status), task.ended_at)) {
-      const reason = task ? endReasonForTask(String(task.status)) : "not_found";
-      this.stopStream(stream, true);
-      if (reason) this.endTaskViewers(stream.taskId, reason);
-      return;
-    }
-    if (paused.callId !== undefined && this.taskIdForCall(paused.callId) !== stream.taskId) return;
-
-    const viewers = this.openViewersFor(stream.taskId, deviceId);
-    if (viewers.length === 0) {
-      this.stopStream(stream, true);
-      return;
-    }
-
-    stream.pausedReason = paused.reason;
-    stream.lastFrame = undefined;
     const deviceName = this.deviceName(deviceId);
-    for (const viewer of viewers) {
-      if (viewer.ws.readyState !== WebSocket.OPEN) continue;
-      if (viewer.status === "paused" && viewer.lastPauseReason === paused.reason) continue;
-      viewer.status = "paused";
-      viewer.lastPauseReason = paused.reason;
-      viewer.lastApp = undefined;
-      viewer.lastTitle = undefined;
-      this.sendJson(viewer, {
-        type: "state",
-        taskId: stream.taskId,
-        status: "paused",
-        reason: paused.reason,
-        deviceId,
-        ...(deviceName ? { deviceName } : {}),
-      });
+    if (paused.callId !== undefined) {
+      const taskId = this.taskIdForCall(paused.callId);
+      if (!taskId) return;
+      const task = this.loadTask(taskId);
+      if (!task || !isEligibleTaskStatus(String(task.status), task.ended_at)) {
+        stream.taskStates.delete(taskId);
+        const reason = task ? endReasonForTask(String(task.status)) : "not_found";
+        if (reason) this.endTaskViewers(taskId, reason);
+        this.syncDeviceStream(deviceId);
+        return;
+      }
+      const viewers = this.openViewersFor(taskId, deviceId);
+      if (viewers.length === 0) {
+        stream.taskStates.delete(taskId);
+        this.syncDeviceStream(deviceId);
+        return;
+      }
+      const taskState = this.getOrCreateTaskState(stream, taskId);
+      taskState.pausedReason = paused.reason;
+      taskState.lastFrame = undefined;
+      for (const viewer of viewers) {
+        if (viewer.ws.readyState !== WebSocket.OPEN) continue;
+        if (viewer.status === "paused" && viewer.lastPauseReason === paused.reason) continue;
+        viewer.status = "paused";
+        viewer.lastPauseReason = paused.reason;
+        viewer.lastApp = undefined;
+        viewer.lastTitle = undefined;
+        viewer.lastSentStreamId = undefined;
+        viewer.lastSentSeq = undefined;
+        this.sendJson(viewer, {
+          type: "state",
+          taskId,
+          status: "paused",
+          reason: paused.reason,
+          deviceId,
+          ...(deviceName ? { deviceName } : {}),
+        });
+      }
+      return;
+    }
+
+    const eligibleTasks = this.eligibleTaskIdsForDevice(deviceId);
+    if (eligibleTasks.size === 0) {
+      this.syncDeviceStream(deviceId);
+      return;
+    }
+    for (const taskId of eligibleTasks) {
+      const waitingViewers = this.openViewersFor(taskId, deviceId).filter((viewer) => viewer.status === "waiting");
+      if (waitingViewers.length === 0) continue;
+      const taskState = this.getOrCreateTaskState(stream, taskId);
+      if (!taskState.lastFrame) taskState.pausedReason = paused.reason;
+      for (const viewer of waitingViewers) {
+        if (viewer.ws.readyState !== WebSocket.OPEN) continue;
+        viewer.status = "paused";
+        viewer.lastPauseReason = paused.reason;
+        viewer.lastApp = undefined;
+        viewer.lastTitle = undefined;
+        viewer.lastSentStreamId = undefined;
+        viewer.lastSentSeq = undefined;
+        this.sendJson(viewer, {
+          type: "state",
+          taskId,
+          status: "paused",
+          reason: paused.reason,
+          deviceId,
+          ...(deviceName ? { deviceName } : {}),
+        });
+      }
     }
   }
 
@@ -676,12 +799,15 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     if (matching.length === 0) return;
 
     const deviceName = this.deviceName(step.deviceId);
+    const previousDevices = new Set<string>();
     for (const viewer of matching) {
       if (!this.viewers.has(viewer) || viewer.ws.readyState !== WebSocket.OPEN) continue;
       if (viewer.deviceId !== step.deviceId) {
         const previousDeviceId = viewer.deviceId;
         viewer.deviceId = step.deviceId;
-        if (previousDeviceId) this.syncStream(viewer.taskId, previousDeviceId);
+        viewer.lastSentStreamId = undefined;
+        viewer.lastSentSeq = undefined;
+        if (previousDeviceId) previousDevices.add(previousDeviceId);
         if (!this.gateway.isOnline(step.deviceId)) {
           this.endViewer(viewer, "device_offline");
           continue;
@@ -721,19 +847,23 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         ...(step.pointer ? { pointer: step.pointer } : {}),
       });
     }
-    this.syncStream(step.taskId, step.deviceId);
+    for (const previousDeviceId of previousDevices) {
+      if (!this.hasOpenViewer(step.taskId, previousDeviceId)) {
+        this.streamsByDevice.get(previousDeviceId)?.taskStates.delete(step.taskId);
+      }
+      this.syncDeviceStream(previousDeviceId);
+    }
+    this.syncDeviceStream(step.deviceId);
   }
 
   onTaskCancelled(taskId: string) {
-    this.stopStreamsForTask(taskId, true);
-    this.endTaskViewers(taskId, "cancelled");
+    this.finishTaskStreams(taskId, "cancelled");
   }
 
   onTaskSettled(taskId: string) {
     const task = this.loadTask(taskId);
     const reason = task ? (endReasonForTask(String(task.status)) ?? "finished") : "finished";
-    this.stopStreamsForTask(taskId, true);
-    this.endTaskViewers(taskId, reason);
+    this.finishTaskStreams(taskId, reason);
   }
 
   closeSession(sessionId: string, temporary = false) {
@@ -756,7 +886,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
 
   private triggerRecheck() {
     if (this.closed || this.rechecking) return;
-    if (this.viewers.size === 0 && this.streamsByKey.size === 0) return;
+    if (this.viewers.size === 0 && this.streamsByDevice.size === 0) return;
     this.rechecking = true;
     void this.recheck().finally(() => { this.rechecking = false; });
   }
@@ -797,8 +927,15 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
       if (latestDeviceId && latestDeviceId !== viewer.deviceId) {
         const previousDeviceId = viewer.deviceId;
         viewer.deviceId = latestDeviceId;
+        viewer.lastSentStreamId = undefined;
+        viewer.lastSentSeq = undefined;
         deviceChanged = true;
-        if (previousDeviceId) this.syncStream(viewer.taskId, previousDeviceId);
+        if (previousDeviceId) {
+          if (!this.hasOpenViewer(viewer.taskId, previousDeviceId)) {
+            this.streamsByDevice.get(previousDeviceId)?.taskStates.delete(viewer.taskId);
+          }
+          this.syncDeviceStream(previousDeviceId);
+        }
       }
 
       if (!viewer.deviceId) continue;
@@ -813,6 +950,8 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
           viewer.lastApp = undefined;
           viewer.lastTitle = undefined;
           viewer.lastPauseReason = undefined;
+          viewer.lastSentStreamId = undefined;
+          viewer.lastSentSeq = undefined;
           this.sendJson(viewer, {
             type: "state",
             taskId: viewer.taskId,
@@ -821,13 +960,15 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
             ...(deviceName ? { deviceName } : {}),
           });
         }
-        this.syncStream(viewer.taskId, viewer.deviceId);
+        this.syncDeviceStream(viewer.deviceId);
       } else {
         if (viewer.status === "unsupported" || deviceChanged) {
           viewer.status = "waiting";
           viewer.lastApp = undefined;
           viewer.lastTitle = undefined;
           viewer.lastPauseReason = undefined;
+          viewer.lastSentStreamId = undefined;
+          viewer.lastSentSeq = undefined;
           this.sendJson(viewer, {
             type: "state",
             taskId: viewer.taskId,
@@ -836,12 +977,12 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
             ...(deviceName ? { deviceName } : {}),
           });
         }
-        this.syncStream(viewer.taskId, viewer.deviceId);
+        this.syncDeviceStream(viewer.deviceId);
       }
     }
 
-    for (const stream of Array.from(this.streamsByKey.values())) {
-      this.syncStream(stream.taskId, stream.deviceId);
+    for (const deviceId of Array.from(this.streamsByDevice.keys())) {
+      this.syncDeviceStream(deviceId);
     }
   }
 
@@ -849,7 +990,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     this.closed = true;
     clearInterval(this.recheckTimer);
     clearInterval(this.pingTimer);
-    for (const stream of Array.from(this.streamsByKey.values())) this.stopStream(stream, true);
+    for (const stream of Array.from(this.streamsByDevice.values())) this.stopStream(stream, true);
     for (const viewer of Array.from(this.viewers)) {
       viewer.ws.terminate();
       this.viewers.delete(viewer);

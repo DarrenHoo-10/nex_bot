@@ -855,4 +855,195 @@ describe("computer preview viewer stream", () => {
     expect(viewer.msgs.at(-1)).toMatchObject({ type: "state", taskId: ctx.taskId, status: "ended", reason: "session_lost" });
     await until(() => dev.previewControls().some((c) => c.active === false && c.streamId === ctrl.streamId), "stop on recheck");
   });
+
+  it("shares one per-device stream across two watched tasks on the same device and keeps streaming until all viewers leave", async () => {
+    const f = await createFixture({ keepaliveMs: 60, recheckMs: 50 });
+    const dev = await connectDevice(f.origin, f.api, { name: "SharedMac", computer: true, computerPreview: true });
+    const taskA = seedTask(f.app, { status: "awaiting_approval", botName: "助手A" });
+    const taskB = seedTask(f.app, { status: "running", botName: "助手B" });
+    const callA = addComputerCall(f.app, taskA, { deviceId: dev.id });
+    const callB = addComputerCall(f.app, taskB, { deviceId: dev.id });
+
+    const vA = await connectViewer(f.origin, { taskId: taskA.taskId, bearer: OWNER });
+    const start = await until(() => dev.previewControls().find((c) => c.active === true), "single stream start");
+    const streamId = start.streamId;
+    await until(() => vA.msgs.some((m) => m.type === "state" && m.status === "waiting"), "vA waiting");
+
+    // Second viewer opens task B on the SAME device: reuses the single device streamId.
+    const vB = await connectViewer(f.origin, { taskId: taskB.taskId, bearer: OWNER });
+    await until(() => vB.msgs.some((m) => m.type === "state" && m.status === "waiting"), "vB waiting");
+    await until(() => dev.previewControls().filter((c) => c.active === true).length >= 2, "keepalive renewal");
+    const allStreamIds = new Set(dev.previewControls().map((c) => c.streamId));
+    expect(Array.from(allStreamIds)).toEqual([streamId]);
+    expect(f.app.computerPreview.activeStreams).toBe(1);
+    expect(dev.previewControls().some((c) => c.active === false)).toBe(false);
+
+    // Frame belonging to task B routes only to vB, never to vA.
+    const frameB = Buffer.from([0xff, 0xd8, 0x22, 0x33, 0xff, 0xd9]);
+    dev.send({
+      type: "computer.frame",
+      streamId,
+      seq: 1,
+      callId: callB.callId,
+      capturedAt: 1700000010000,
+      window: { pid: 10, windowId: 20, app: "Terminal", title: "TaskB" },
+      width: 800,
+      height: 600,
+      jpeg: frameB.toString("base64"),
+    });
+    await until(() => vB.bins.length === 1, "vB got frame");
+    await wait(40);
+    expect(vA.bins).toHaveLength(0);
+    expect(vA.msgs.some((m) => m.type === "state" && m.status === "live")).toBe(false);
+
+    // Late joiner for task B immediately gets task B's cached frame; late joiner for task A stays waiting.
+    const vB2 = await connectViewer(f.origin, { taskId: taskB.taskId, bearer: OWNER });
+    await until(() => vB2.bins.length === 1, "vB2 cached frame");
+    expect(decodeViewerFrame(vB2.bins[0])?.seq).toBe(1);
+    vB2.close();
+    await vB2.closed;
+
+    // Unscoped paused (no callId) notifies still-waiting task A without disturbing live task B.
+    dev.send({ type: "computer.preview.paused", streamId, reason: "no_window" });
+    await until(() => vA.msgs.some((m) => m.type === "state" && m.status === "paused" && m.reason === "no_window"), "vA paused");
+    await wait(30);
+    expect(vB.msgs.some((m) => m.type === "state" && m.status === "paused")).toBe(false);
+
+    // Scoped paused for task A does not disturb task B either.
+    dev.send({ type: "computer.preview.paused", streamId, callId: callA.callId, reason: "window_hidden" });
+    await until(() => vA.msgs.some((m) => m.type === "state" && m.status === "paused" && m.reason === "window_hidden"), "vA window_hidden");
+    expect(vB.msgs.some((m) => m.type === "state" && m.status === "paused")).toBe(false);
+
+    // Closing task A viewer (and cancelling task A) must NOT stop the shared device stream while task B is watched.
+    vA.close();
+    await vA.closed;
+    f.app.computerPreview.onTaskCancelled(taskA.taskId);
+    await wait(80);
+    expect(dev.previewControls().some((c) => c.active === false)).toBe(false);
+    expect(f.app.computerPreview.activeStreams).toBe(1);
+
+    // Task B keeps receiving frames on the same streamId uninterrupted.
+    const frameB2 = Buffer.from([0xff, 0xd8, 0x44, 0x55, 0xff, 0xd9]);
+    dev.send({
+      type: "computer.frame",
+      streamId,
+      seq: 2,
+      callId: callB.callId,
+      capturedAt: 1700000020000,
+      window: { pid: 10, windowId: 20, app: "Terminal", title: "TaskB-2" },
+      width: 800,
+      height: 600,
+      jpeg: frameB2.toString("base64"),
+    });
+    await until(() => vB.bins.length === 2, "vB keeps receiving frames after task A closed");
+    expect(decodeViewerFrame(vB.bins[1])?.seq).toBe(2);
+
+    // Closing the final viewer on the device sends active:false once for the shared streamId.
+    vB.close();
+    await vB.closed;
+    await until(() => dev.previewControls().some((c) => c.active === false && c.streamId === streamId), "final active:false");
+    expect(f.app.computerPreview.activeStreams).toBe(0);
+  });
+
+  it("catches up a backpressured viewer with the cached lastFrame once a subsequent tick arrives", async () => {
+    const f = await createFixture();
+    const dev = await connectDevice(f.origin, f.api, { name: "CatchupMac", computer: true, computerPreview: true });
+    const ctx = seedTask(f.app);
+    const call = addComputerCall(f.app, ctx, { deviceId: dev.id });
+
+    const vFast = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    const vSlow = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    const start = await until(() => dev.previewControls().find((c) => c.active === true), "stream start");
+    const streamId = start.streamId;
+    await until(() => vFast.msgs.some((m) => m.type === "state") && vSlow.msgs.some((m) => m.type === "state"), "viewers ready");
+
+    // Put both viewers into paused state first so recovery-after-backpressure is also verified.
+    dev.send({ type: "computer.preview.paused", streamId, callId: call.callId, reason: "screen_locked" });
+    await until(
+      () =>
+        vFast.msgs.some((m) => m.type === "state" && m.status === "paused") &&
+        vSlow.msgs.some((m) => m.type === "state" && m.status === "paused"),
+      "both paused",
+    );
+
+    const serverSockets = Array.from(f.app.computerPreview.wss.clients);
+    expect(serverSockets).toHaveLength(2);
+    const slowServerWs = serverSockets[1];
+    let fakeBuffered = PREVIEW_MAX_BUFFERED_BYTES + 1;
+    Object.defineProperty(slowServerWs, "bufferedAmount", {
+      configurable: true,
+      get: () => fakeBuffered,
+    });
+
+    // Screen unlocks and emits seq 12; vFast gets it, vSlow drops it due to backpressure.
+    const jpeg12 = Buffer.from([0xff, 0xd8, 0x12, 0x34, 0xff, 0xd9]);
+    dev.send({
+      type: "computer.frame",
+      streamId,
+      seq: 12,
+      callId: call.callId,
+      capturedAt: 1700000012000,
+      window: { pid: 55, windowId: 66, app: "Safari", title: "Unlocked" },
+      width: 960,
+      height: 600,
+      jpeg: jpeg12.toString("base64"),
+    });
+    await until(() => vFast.bins.length === 1, "vFast got seq 12");
+    await wait(30);
+    expect(vSlow.bins).toHaveLength(0);
+    expect(vSlow.msgs.some((m) => m.type === "state" && m.status === "live")).toBe(false);
+
+    // Picture becomes idle; backpressure clears on vSlow; device sends an unchanged tick for the same callId.
+    fakeBuffered = 0;
+    dev.send({
+      type: "computer.frame",
+      streamId,
+      seq: 13,
+      callId: call.callId,
+      capturedAt: 1700000014000,
+      window: { pid: 55, windowId: 66, app: "Safari", title: "Unlocked" },
+      width: 960,
+      height: 600,
+    });
+    await until(() => vSlow.bins.length === 1, "vSlow caught up with seq 12 on tick");
+    expect(decodeViewerFrame(vSlow.bins[0])?.seq).toBe(12);
+    expect(Buffer.from(decodeViewerFrame(vSlow.bins[0])!.jpeg).equals(jpeg12)).toBe(true);
+    expect(vSlow.msgs.some((m) => m.type === "state" && m.status === "live" && m.title === "Unlocked")).toBe(true);
+    await until(() => vSlow.msgs.some((m) => m.type === "tick" && m.capturedAt === 1700000014000), "vSlow tick");
+    await until(() => vFast.msgs.some((m) => m.type === "tick" && m.capturedAt === 1700000014000), "vFast tick");
+    // vFast already received seq 12 and must not receive a duplicate binary frame.
+    expect(vFast.bins).toHaveLength(1);
+
+    // Another tick does not re-send seq 12 to vSlow either.
+    dev.send({
+      type: "computer.frame",
+      streamId,
+      seq: 14,
+      callId: call.callId,
+      capturedAt: 1700000016000,
+      window: { pid: 55, windowId: 66, app: "Safari", title: "Unlocked" },
+      width: 960,
+      height: 600,
+    });
+    await until(() => vSlow.msgs.some((m) => m.type === "tick" && m.capturedAt === 1700000016000), "vSlow second tick");
+    expect(vSlow.bins).toHaveLength(1);
+
+    vFast.close();
+    vSlow.close();
+  });
+
+  it("ignores rejected device.computer calls when resolving latestComputerDeviceId", async () => {
+    const f = await createFixture();
+    const pairOffline = (await f.api("devices", { name: "RejectedMac", platform: "macos" })).data as { deviceId: string };
+    const ctx = seedTask(f.app);
+    addComputerCall(f.app, ctx, { deviceId: pairOffline.deviceId, status: "rejected" });
+
+    // Rejected call must not bind viewer to RejectedMac (would end with device_offline otherwise).
+    const viewer = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => viewer.msgs.some((m) => m.type === "state" && m.status === "waiting"), "viewer stays waiting");
+    expect(viewer.msgs[0]).toEqual({ type: "state", taskId: ctx.taskId, status: "waiting" });
+    expect(viewer.ws.readyState).toBe(WebSocket.OPEN);
+    viewer.close();
+    await viewer.closed;
+  });
 });

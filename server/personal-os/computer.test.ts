@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import { Check } from "typebox/value";
 import { PREVIEW_JPEG_QUALITY, PREVIEW_MAX_DIMENSION } from "../../shared/computer-preview.ts";
 import { ComputerExecutor, computerOperations, computerReads, nativeSdkLibraryName, type CapturedFrame, type FrameCaptureParams } from "./computer.ts";
+import { computerUseParameters } from "./pi-extensions/computer-use.ts";
 
 function fixture() {
   const executor = new ComputerExecutor(), calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   let interrupt = false, unknown = false, failObservation = false, bgUnavailable = false;
+  let runStepsStructuredOverride: ((args: Record<string, unknown>, snapshotId: string) => Record<string, unknown> | undefined) | undefined;
   let nextSnapshot = 1;
   executor.load = async () => ({
     async callTool(name: string, argsJson: string) {
@@ -15,14 +18,27 @@ function fixture() {
         return { text: "background_unavailable", images: [], rawJson: '{"error":"background_unavailable"}', isError: true, errorCode: "background_unavailable" };
       }
       const snapshotId = `s${String(nextSnapshot++).padStart(8, "0")}`;
-      const structured =
-        name === "list_windows" || name === "launch_app"
-          ? { windows: [{ pid: 100111, window_id: 42 }] }
-          : name === "get_window_state"
-            ? { snapshot_id: snapshotId }
-            : name === "run_steps" && args.observe
-              ? { observation: { snapshot_id: snapshotId } }
-              : undefined;
+      let structured: Record<string, unknown> | undefined;
+      if (name === "list_windows" || name === "launch_app") {
+        structured = { windows: [{ pid: 100111, window_id: 42 }, { pid: 100222, window_id: 84 }] };
+      } else if (name === "get_window_state") {
+        structured = { snapshot_id: snapshotId, screenshot_id: `shot-${snapshotId}` };
+      } else if (name === "zoom") {
+        structured = { screenshot_id: `zoom-${snapshotId}` };
+      } else if (name === "run_steps") {
+        if (runStepsStructuredOverride) {
+          structured = runStepsStructuredOverride(args, snapshotId);
+        } else if (args.observe) {
+          const steps = Array.isArray(args.steps) ? (args.steps as Array<{ args?: Record<string, unknown> }>) : [];
+          const lastStepArgs = [...steps].reverse().find((step) => step.args?.pid && step.args?.window_id)?.args;
+          const obsPid = (args.pid ?? lastStepArgs?.pid) as number | undefined;
+          const obsWid = (args.window_id ?? lastStepArgs?.window_id) as number | undefined;
+          structured = {
+            observation: { snapshot_id: snapshotId },
+            ...(obsPid && obsWid ? { observed: { pid: obsPid, window_id: obsWid } } : {}),
+          };
+        }
+      }
       return {
         text: "synthetic",
         images: [],
@@ -54,6 +70,9 @@ function fixture() {
     unknown() { unknown = true; },
     failObservation() { failObservation = true; },
     setBgUnavailable(v: boolean) { bgUnavailable = v; },
+    setRunStepsStructured(fn?: (args: Record<string, unknown>, snapshotId: string) => Record<string, unknown> | undefined) {
+      runStepsStructuredOverride = fn;
+    },
   };
 }
 
@@ -200,6 +219,270 @@ describe("computer use boundary", () => {
     expect(await f.executor.execute("type_text", target, 1000)).toMatchObject({ unknown: true });
     await expect(f.executor.execute("type_text", target, 1000)).rejects.toThrow("重新观察");
     expect(f.callNames()).toEqual(["get_window_state", "type_text"]);
+  });
+
+  it("normalizes run_steps into {tool, args}, merges outer target fields, and rejects conflicting targets", async () => {
+    const f = fixture();
+    const winA = { pid: 100111, window_id: 42 };
+    const winB = { pid: 100222, window_id: 84 };
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("get_window_state", winB, 1000);
+
+    // Conflicting top-level target vs pid/window_id is rejected across actions including set_window_frame.
+    await expect(
+      f.executor.execute("click", { target: { kind: "window", ...winA }, pid: winB.pid, window_id: winB.window_id, x: 1, y: 2 }, 1000),
+    ).rejects.toThrow("冲突");
+    await expect(
+      f.executor.execute("set_window_frame", { target: { kind: "window", ...winA }, pid: winA.pid, window_id: winB.window_id, x: 0, y: 0, width: 400, height: 300 }, 1000),
+    ).rejects.toThrow("冲突");
+
+    // Conflicting outer field vs args field in run_steps is rejected before calling driver.
+    await expect(
+      f.executor.execute("run_steps", {
+        steps: [
+          { tool: "click", pid: winA.pid, window_id: winA.window_id, args: { pid: winA.pid, window_id: winB.window_id, x: 5, y: 5 } },
+        ],
+      }, 1000),
+    ).rejects.toThrow("冲突");
+    await expect(
+      f.executor.execute("run_steps", {
+        pid: winA.pid,
+        window_id: winA.window_id,
+        steps: [
+          { tool: "click", delivery_mode: "background", args: { delivery_mode: "foreground", x: 5, y: 5 } },
+        ],
+      }, 1000),
+    ).rejects.toThrow("冲突");
+
+    // Valid run_steps with outer target fields and shorthand step form are normalized to {tool, args} on dispatch.
+    await f.executor.execute("run_steps", {
+      pid: winB.pid,
+      window_id: winB.window_id,
+      steps: [
+        { tool: "click", pid: winA.pid, window_id: winA.window_id, delivery_mode: "background", args: { x: 10, y: 20 } },
+        { type_text: { text: "ok" }, target: { kind: "window", ...winB } },
+      ],
+    }, 1000);
+
+    const dispatched = f.calls.at(-1)!;
+    expect(dispatched.name).toBe("run_steps");
+    expect(dispatched.args.steps).toEqual([
+      { tool: "click", args: { x: 10, y: 20, pid: winA.pid, window_id: winA.window_id, delivery_mode: "background" } },
+      { tool: "type_text", args: { text: "ok", target: { kind: "window", pid: winB.pid, window_id: winB.window_id } } },
+    ]);
+
+    // set_window_frame with target object populates matching top-level pid/window_id.
+    await f.executor.execute("list_windows", {}, 1000);
+    await f.executor.execute("set_window_frame", {
+      target: { kind: "window", ...winA },
+      x: 10,
+      y: 20,
+      width: 600,
+      height: 400,
+    }, 1000);
+    expect(f.calls.at(-1)).toMatchObject({
+      name: "set_window_frame",
+      args: { pid: winA.pid, window_id: winA.window_id, x: 10, y: 20, width: 600, height: 400 },
+    });
+  });
+
+  it("gates foreground_fallback to false unless every window target is foregroundAllowed (single action and run_steps)", async () => {
+    const f = fixture();
+    const winA = { pid: 100111, window_id: 42 };
+    const winB = { pid: 100222, window_id: 84 };
+
+    // Single action: without prior background_unavailable, foreground_fallback is rewritten to false.
+    await f.executor.execute("get_window_state", winA, 1000);
+    f.setBgUnavailable(true);
+    await f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"], foreground_fallback: true }, 1000);
+    expect(f.calls.at(-1)?.args.foreground_fallback).toBe(false);
+
+    // Now winA IS foregroundAllowed; after re-observing, single action keeps foreground_fallback: true.
+    f.setBgUnavailable(false);
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"], foreground_fallback: true }, 1000);
+    expect(f.calls.at(-1)?.args.foreground_fallback).toBe(true);
+
+    // Batch run_steps: winA allowed, winB NOT allowed -> rewritten to false.
+    await f.executor.execute("get_window_state", winA, 1000);
+    f.setBgUnavailable(true);
+    await f.executor.execute("click", { ...winA, x: 1, y: 1 }, 1000); // grants foregroundAllowed on winA
+    f.setBgUnavailable(false);
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("get_window_state", winB, 1000);
+    await f.executor.execute("run_steps", {
+      foreground_fallback: true,
+      steps: [
+        { tool: "click", args: { ...winA, x: 5, y: 5 } },
+        { tool: "click", args: { ...winB, x: 6, y: 6 } },
+      ],
+    }, 1000);
+    expect(f.calls.at(-1)?.args.foreground_fallback).toBe(false);
+
+    // Grant foregroundAllowed on BOTH winA and winB -> batch keeps foreground_fallback: true.
+    f.setBgUnavailable(true);
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("click", { ...winA, x: 1, y: 1 }, 1000);
+    await f.executor.execute("get_window_state", winB, 1000);
+    await f.executor.execute("click", { ...winB, x: 1, y: 1 }, 1000);
+    f.setBgUnavailable(false);
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("get_window_state", winB, 1000);
+    await f.executor.execute("run_steps", {
+      foreground_fallback: true,
+      steps: [
+        { tool: "click", args: { ...winA, x: 5, y: 5 } },
+        { tool: "click", args: { ...winB, x: 6, y: 6 } },
+      ],
+    }, 1000);
+    expect(f.calls.at(-1)?.args.foreground_fallback).toBe(true);
+  });
+
+  it("passes screenshot_id through single actions, run_steps, and computer_use schema", async () => {
+    const f = fixture();
+    const winA = { pid: 100111, window_id: 42 };
+    const obs = await f.executor.execute("get_window_state", winA, 1000) as { structured?: { screenshot_id?: string } };
+    expect(obs.structured?.screenshot_id).toMatch(/^shot-s/);
+
+    const zoomed = await f.executor.execute("zoom", { ...winA, x: 0, y: 0, width: 100, height: 100 }, 1000) as {
+      structured?: { screenshot_id?: string };
+    };
+    expect(zoomed.structured?.screenshot_id).toMatch(/^zoom-s/);
+
+    // Single pixel click forwards screenshot_id unchanged.
+    await f.executor.execute("click", { ...winA, x: 40, y: 50, screenshot_id: obs.structured?.screenshot_id }, 1000);
+    expect(f.calls.at(-1)?.args.screenshot_id).toBe(obs.structured?.screenshot_id);
+
+    // run_steps forwards screenshot_id inside step args (and merges outer screenshot_id into args).
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("run_steps", {
+      ...winA,
+      steps: [
+        { tool: "click", args: { x: 10, y: 20, screenshot_id: "shot-inside" } },
+        { tool: "click", screenshot_id: "shot-outer", args: { x: 30, y: 40 } },
+      ],
+    }, 1000);
+    expect(f.calls.at(-1)?.args.steps).toEqual([
+      { tool: "click", args: { x: 10, y: 20, screenshot_id: "shot-inside" } },
+      { tool: "click", args: { x: 30, y: 40, screenshot_id: "shot-outer" } },
+    ]);
+
+    // computer_use Pi schema accepts screenshot_id and documents it.
+    expect(
+      Check(computerUseParameters, {
+        deviceId: "dev-1",
+        operation: "click",
+        parameters: { pid: 100111, window_id: 42, x: 10, y: 20, screenshot_id: "shot-1" },
+      }),
+    ).toBe(true);
+    expect((computerUseParameters.properties.parameters as { description?: string }).description).toContain("screenshot_id");
+  });
+
+  it("refreshes run_steps observation only from structured.observed within validated batch targets and follows unified primary window rules", async () => {
+    const f = fixture();
+    const winA = { pid: 100111, window_id: 42 };
+    const winB = { pid: 100222, window_id: 84 };
+    const winStranger = { pid: 100333, window_id: 99 };
+
+    // 1. When Swift returns observation_error (no observed), do NOT refresh observation.
+    await f.executor.execute("get_window_state", winA, 1000);
+    f.setRunStepsStructured((_args, snap) => ({
+      observation: { snapshot_id: snap },
+      observation_error: "window_not_visible",
+    }));
+    await f.executor.execute("run_steps", {
+      ...winA,
+      steps: [{ tool: "click", args: { x: 1, y: 2 } }],
+      observe: {},
+    }, 1000);
+    await expect(f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"] }, 1000)).rejects.toThrow("重新观察");
+
+    // 2. When Swift omits observed (legacy shape with only observation), do NOT refresh via guessed primaryWindow.
+    await f.executor.execute("get_window_state", winA, 1000);
+    f.setRunStepsStructured((_args, snap) => ({
+      observation: { snapshot_id: snap },
+    }));
+    await f.executor.execute("run_steps", {
+      ...winA,
+      steps: [{ tool: "click", args: { x: 1, y: 2 } }],
+      observe: {},
+    }, 1000);
+    await expect(f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"] }, 1000)).rejects.toThrow("重新观察");
+
+    // 3. When Swift returns observed for an unvalidated third-party window, do NOT refresh it or register its snapshot.
+    await f.executor.execute("get_window_state", winA, 1000);
+    f.setRunStepsStructured(() => ({
+      observation: { snapshot_id: "sdeadbeef" },
+      observed: { pid: winStranger.pid, window_id: winStranger.window_id },
+    }));
+    await f.executor.execute("run_steps", {
+      ...winA,
+      steps: [{ tool: "click", args: { x: 1, y: 2 } }],
+      observe: {},
+    }, 1000);
+    await expect(f.executor.execute("click", { ...winStranger, x: 1, y: 2 }, 1000)).rejects.toThrow("重新观察");
+    await expect(f.executor.execute("click", { element_token: "sdeadbeef:1" }, 1000)).rejects.toThrow("pid");
+
+    // 4. Multi-window batch without top-level pid/window_id: primaryWindow is last write step (winB),
+    //    but if observed reports winA, only winA is refreshed and snapshot is bound to winA (not winB).
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("get_window_state", winB, 1000);
+    f.setRunStepsStructured(() => ({
+      observation: { snapshot_id: "s0000cafe" },
+      observed: { pid: winA.pid, window_id: winA.window_id },
+    }));
+    await f.executor.execute("run_steps", {
+      steps: [
+        { tool: "click", args: { ...winA, x: 1, y: 1 } },
+        { tool: "click", args: { ...winB, x: 2, y: 2 } },
+      ],
+      observe: {},
+    }, 1000, undefined, "call-multi-no-top");
+    expect(f.executor.previewTarget).toMatchObject({ callId: "call-multi-no-top", pid: winB.pid, windowId: winB.window_id });
+    await expect(f.executor.execute("click", { ...winB, x: 3, y: 3 }, 1000)).rejects.toThrow("重新观察");
+    // Token from s0000cafe resolves to winA (which WAS refreshed).
+    await f.executor.execute("click", { element_token: "s0000cafe:1" }, 1000);
+    expect(f.executor.previewTarget).toMatchObject({ pid: winA.pid, windowId: winA.window_id });
+
+    // 5. Batch WITH top-level pid/window_id (winA) while a step targets winB: primaryWindow is top-level winA.
+    await f.executor.execute("get_window_state", winB, 1000);
+    f.setRunStepsStructured(() => ({
+      observation: { snapshot_id: "s0000babe" },
+      observed: { pid: winA.pid, window_id: winA.window_id },
+    }));
+    await f.executor.execute("run_steps", {
+      ...winA,
+      steps: [{ tool: "click", args: { ...winB, x: 2, y: 2 } }],
+      observe: {},
+    }, 1000, undefined, "call-top-wins");
+    expect(f.executor.previewTarget).toMatchObject({ callId: "call-top-wins", pid: winA.pid, windowId: winA.window_id });
+    // winA (the top-level batch window) is allowed to be refreshed by observed.
+    await f.executor.execute("click", { element_token: "s0000babe:2" }, 1000);
+    expect(f.executor.previewTarget).toMatchObject({ pid: winA.pid, windowId: winA.window_id });
+  });
+
+  it("lets cua (no observed field) refresh only an unambiguous single-window run_steps observation", async () => {
+    const f = fixture();
+    const winA = { pid: 100111, window_id: 42 };
+    const winB = { pid: 100222, window_id: 84 };
+    (f.executor as unknown as { activeProvider: string }).activeProvider = "cua";
+    f.setRunStepsStructured((_args, snap) => ({ observation: { snapshot_id: snap } }));
+
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("run_steps", { ...winA, steps: [{ tool: "click", args: { x: 1, y: 2 } }], observe: {} }, 1000);
+    await f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"] }, 1000);
+
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("get_window_state", winB, 1000);
+    await f.executor.execute("run_steps", {
+      steps: [
+        { tool: "click", args: { ...winA, x: 1, y: 1 } },
+        { tool: "click", args: { ...winB, x: 2, y: 2 } },
+      ],
+      observe: {},
+    }, 1000);
+    await expect(f.executor.execute("click", { ...winA, x: 3, y: 3 }, 1000)).rejects.toThrow("重新观察");
+    await expect(f.executor.execute("click", { ...winB, x: 3, y: 3 }, 1000)).rejects.toThrow("重新观察");
   });
 });
 
