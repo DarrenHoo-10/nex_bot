@@ -229,6 +229,7 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
   it("opens trust questions, answers permissions on the worker key and retries failed workers without a session", async () => {
     const run = sampleRun();
     run.workers[2]!.status = "waiting";
+    run.workers[2]!.stats = { elapsedMs: 720_000, tokens: 38_000, changes: { files: 5, added: 120, removed: 30 } };
     run.workers[2]!.pendingRequest = { id: "p1", kind: "permission", tool: "Bash", summary: "读取项目文件" };
     run.workers[3]!.status = "waiting";
     run.workers[3]!.pendingRequest = { id: "q1", kind: "question", tool: "TerminalPrompt", summary: "Trust?", trust: true };
@@ -248,6 +249,8 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     await act(async () => button(3, "去处理")!.click());
     expect(onOpenSession).toHaveBeenCalledWith(REV_KEY);
     expect(rows[2]?.textContent).toContain("读取项目文件");
+    expect(rows[2]?.textContent).toContain("用时 12 分 · 38K token · 5 文件 +120/-30");
+    expect(rows[3]?.textContent).not.toContain("用时");
     await act(async () => button(2, "允许")!.click());
     expect(onAnswer).toHaveBeenCalledWith(OK_KEY, "p1", "allow");
     await act(async () => button(2, "拒绝")!.click());

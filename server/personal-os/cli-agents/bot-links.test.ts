@@ -12,7 +12,7 @@ import { ClientIdentity } from "../clients.ts";
 import { CoreStore, hash } from "../store.ts";
 import { directory } from "../policy.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
-import type { CliAgentsCapability, CliItem } from "../../../shared/cli-agents.ts";
+import type { CliAgentsCapability, CliGitInfo, CliItem } from "../../../shared/cli-agents.ts";
 import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR } from "./bot-links.ts";
 import { CliAgentHub, CliOpError } from "./hub.ts";
 import { cliToolExecutor } from "./tools.ts";
@@ -46,6 +46,7 @@ interface Device {
   replies: Record<string, string>;
   /** Full item list override, by ref, returned by a read op when set. */
   readItems: Record<string, CliItem[]>;
+  git?: CliGitInfo;
   send(message: unknown): void;
   /** Drops the device's link to Core. */
   close(): void;
@@ -99,7 +100,8 @@ async function fixture() {
         ? { items: customItems ?? (reply ? [{ kind: "assistant", id: "a" + (++itemNo), ts: Date.now(), text: reply }] : []), more: false }
         : message.op === "start" ? { ref: "claude:fresh-" + (++started), terminal: "term-1" }
           : message.op === "send" ? { turn: 1, started: true }
-            : message.op === "interrupt" ? { outcome: "ok" } : {};
+            : message.op === "git" ? device.git ?? { source: "none" }
+              : message.op === "interrupt" ? { outcome: "ok" } : {};
       device.send({ type: "cli.reply", opId: message.opId, ok: true, result });
     });
     const failed = new Promise<never>((_, reject) => ws.on("error", reject));
@@ -202,6 +204,10 @@ describe("paths, arguments and the wake-up text", () => {
     expect(bare).toContain("完成标准：\n未填写");
     expect(bare).toContain("（没有文字回复）");
     expect(bare).not.toContain("<session-reply>");
+    expect(bare).not.toContain("Core 记录");
+    const framed = dispatchWakeText({ result_text: "长".repeat(DISPATCH_RESULT_MAX) }, "本轮用时 12 秒");
+    expect(framed).toContain("Core 记录：本轮用时 12 秒\n完成标准");
+    expect(framed).toContain(`<session-reply>\n${"长".repeat(DISPATCH_RESULT_MAX)}\n</session-reply>`);
     expect(dispatchWakeText({ title: "t", session_key: "k", done_when_json: "[]", result_reason: "interrupted", result_text: "", rework_count: 2 })).toContain("（被中断）");
   });
 });
@@ -367,10 +373,16 @@ describe("dispatches", () => {
     f.fake.scripts.push({ kind: "openai-text", text: "慢慢回答", waitFor: gate });
     const { taskId: busy } = f.app.agents.send(a, "顺便问个问题", "dispatch-busy");
     await until(() => f.fake.requests.length > requests, "busy request");
-    d1.replies["claude:s1"] = "已修复空行问题，单测全部通过";
-    d1.turn("s1", 1);
+    const end = Date.now();
+    d1.readItems["claude:s1"] = [
+      { kind: "user", id: "u1", ts: end - 12_000, text: "修复解析器的空行问题" },
+      { kind: "assistant", id: "a1", ts: end, text: "已修复空行问题，单测全部通过" },
+    ];
+    d1.git = { source: "worktree", files: ["private-name.ts"], added: 9, removed: 4, branch: "fix/parser" };
+    d1.turn("s1", 1, "end", end);
     await until(() => f.dispatch(dispatchId)?.status === "reviewing", "reviewing");
     expect(f.dispatch(dispatchId)).toMatchObject({ result_turn: 1, result_reason: "end", result_text: "已修复空行问题，单测全部通过", delivered_at: null });
+    d1.git = { source: "none" };
     f.links.drain();
     await wait(200);
     expect(wakes()).toHaveLength(0);
@@ -390,6 +402,8 @@ describe("dispatches", () => {
     expect(f.app.store.all("SELECT id FROM conversation_inputs WHERE client_message_id LIKE 'cli-dispatch:%'")).toHaveLength(1);
     const woken = f.fake.requests.find((request) => request.body.includes("Agent 会话「修解析器」这一轮已结束（完成）。"));
     expect(woken?.body).toContain("已修复空行问题，单测全部通过");
+    expect(woken?.body).toContain("Core 记录：本轮用时 12 秒 · 会话工作目录改动 1 个文件 +9/-4（分支 fix/parser）");
+    expect(woken?.body).not.toContain("private-name.ts");
     expect(woken?.body).toContain("- 单测通过");
     expect(woken?.body).toContain("还可返工 2 次");
     // the same turn end again (a resync) opens nothing

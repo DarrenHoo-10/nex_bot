@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { CLI_FEATURES, parseServerMessage, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
-import { buildTeamReportBrief, isPureNexCommand, summarizeFindingCounts } from "../../../shared/cli-team.ts";
+import { buildTeamReportBrief, formatWorkerStats, isPureNexCommand, parseTeamWorker, summarizeFindingCounts } from "../../../shared/cli-team.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
@@ -301,6 +301,16 @@ async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win
   await openWs();
   return device;
 }
+
+describe("worker statistics", () => {
+  it("omits unknown or invalid fields, keeping explicit zeroes", () => {
+    const worker = { id: "w", runId: "r", name: "codex-1", engine: "codex", context: { used: 99 } };
+    expect(parseTeamWorker(worker)?.stats).toBeUndefined();
+    expect(parseTeamWorker({ ...worker, stats: { elapsedMs: -1, tokens: 1.5, changes: { files: 2 } } })?.stats).toBeUndefined();
+    const stats = parseTeamWorker({ ...worker, stats: { elapsedMs: 12_000, tokens: NaN, changes: { files: 0, added: 0, removed: 0 } } })?.stats;
+    expect(formatWorkerStats(stats)).toBe("用时 12 秒 · 0 文件 +0/-0");
+  });
+});
 
 describe("pure nex command validator & worktree trust fixes", () => {
   it("allows only standalone pure nex commands and rejects all shell chaining/metacharacters", () => {
@@ -1362,6 +1372,40 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       () => dev.msgs.filter((m) => m.type === "cli.team.config").at(-1)?.config?.activeLeadRefs?.length === 0,
       "activeLeadRefs cleared after nex done",
     );
+  });
+
+  it("uses the worker worktree and session total, freezing elapsed time at the report", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const start = await dev.teamCall(leadRef, "start", { agent: "codex", title: "实现", body: "实现功能", in: "worktree" });
+    const { runId } = start.data;
+    const ref = dev.started[0]!.ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(entry => entry.ref === ref), "task delivered");
+    const worker = () => f.app.cliTeams.runView(runId)!.workers[0]!;
+    expect(worker().stats?.tokens).toBeUndefined();
+    const original = dev.onOp;
+    const refs: string[] = [];
+    dev.onOp = message => {
+      if (message.op !== "git") return original(message);
+      refs.push(message.args.ref);
+      return { ok: true, result: { source: "worktree", files: ["a", "b"], added: 120, removed: 30 } };
+    };
+    const ts = Date.now();
+    f.app.store.run("UPDATE cli_team_dispatches SET created_at=? WHERE worker_id=?", ts - 720_000, worker().id);
+    dev.sessions([{
+      engine: "codex", nativeId: ref.split(":")[1], configDir: "C:/cfg", cwd: dev.started[0]!.cwd,
+      title: "实现", state: "running", liveIn: "nexbot", sendVia: "terminal", terminal: "hc://w-1",
+      context: { used: 500, window: 10_000, totalTokens: 38_000 }, lastActivityAt: ts,
+    }]);
+    await until(() => worker().stats?.changes, "live worktree changes");
+    expect(worker().stats?.elapsedMs).toBeGreaterThanOrEqual(720_000);
+    expect((await dev.teamCall(ref, "report", { outcome: "succeeded", body: "完成" })).ok).toBe(true);
+    const status = await dev.teamCall(leadRef, "status");
+    const row = f.app.store.get("SELECT created_at,settled_at FROM cli_team_dispatches WHERE worker_id=?", worker().id)!;
+    expect(status.data.run.workers[0].stats).toEqual({
+      elapsedMs: Number(row.settled_at) - Number(row.created_at), tokens: 38_000, changes: { files: 2, added: 120, removed: 30 },
+    });
+    expect(status.text).toContain("用时 12 分 · 38K token · 2 文件 +120/-30");
+    expect(refs).toEqual([ref, ref]);
   });
 
   it.each([0, 1])("holds delivery during directory trust and resumes without spending retries (%i prior failures)", async (priorFailures) => {

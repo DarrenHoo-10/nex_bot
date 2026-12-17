@@ -2,6 +2,7 @@
 // Pure TypeScript with no Node or DOM APIs so Core, device executor, and Web UI share
 // the same types, strict wire parsers, and pure-`nex` command validator.
 import type { CliContextUsage, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
+import { formatCompactTokens } from "./token-count.ts";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
@@ -53,6 +54,25 @@ export interface CliTeamRetryOptions {
   effort?: string;
 }
 
+export interface CliTeamWorkerStats {
+  elapsedMs?: number;
+  tokens?: number;
+  changes?: { files: number; added: number; removed: number };
+}
+
+export function formatWorkerStats(stats?: CliTeamWorkerStats): string {
+  if (!stats) return "";
+  const { elapsedMs, tokens, changes } = stats;
+  const parts: string[] = [];
+  if (elapsedMs !== undefined) {
+    const minutes = Math.floor(elapsedMs / 60_000);
+    parts.push(minutes ? `用时 ${minutes} 分` : `用时 ${Math.floor(elapsedMs / 1000)} 秒`);
+  }
+  if (tokens !== undefined) parts.push(`${formatCompactTokens(tokens)} token`);
+  if (changes) parts.push(`${changes.files} 文件 +${changes.added}/-${changes.removed}`);
+  return parts.join(" · ");
+}
+
 export interface CliTeamWorkerView {
   id: string;
   runId: string;
@@ -74,6 +94,7 @@ export interface CliTeamWorkerView {
   findingsCount?: number;
   unreadCount?: number;
   context?: CliContextUsage;
+  stats?: CliTeamWorkerStats;
   createdAt: number;
   updatedAt: number;
 }
@@ -966,6 +987,20 @@ function parseContext(value: unknown): CliContextUsage | undefined {
   return { used: row.used, ...(window ? { window } : {}) };
 }
 
+function parseWorkerStats(value: unknown): CliTeamWorkerStats | undefined {
+  const row = asRecord(value);
+  if (!row) return undefined;
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const stats: CliTeamWorkerStats = {};
+  if (count(row.elapsedMs)) stats.elapsedMs = row.elapsedMs;
+  if (count(row.tokens)) stats.tokens = row.tokens;
+  const changes = asRecord(row.changes);
+  if (changes && count(changes.files) && count(changes.added) && count(changes.removed)) {
+    stats.changes = { files: changes.files, added: changes.added, removed: changes.removed };
+  }
+  return Object.keys(stats).length ? stats : undefined;
+}
+
 function parsePendingRequest(value: unknown): CliTeamPendingRequest | undefined {
   const row = asRecord(value);
   if (!row || typeof row.id !== "string" || !row.id || row.id.length > 128 ||
@@ -992,6 +1027,7 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     ? row.permissions as CliPermissionMode
     : "full";
   const context = parseContext(row.context);
+  const stats = parseWorkerStats(row.stats);
   const pendingRequest = parsePendingRequest(row.pendingRequest);
   return {
     id: row.id.slice(0, 128),
@@ -1011,6 +1047,7 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     ...(typeof row.findingsCount === "number" && Number.isFinite(row.findingsCount) && row.findingsCount >= 0 ? { findingsCount: Math.round(row.findingsCount) } : {}),
     ...(typeof row.unreadCount === "number" && Number.isFinite(row.unreadCount) && row.unreadCount >= 0 ? { unreadCount: Math.round(row.unreadCount) } : {}),
     ...(context ? { context } : {}),
+    ...(stats ? { stats } : {}),
     createdAt: typeof row.createdAt === "number" && Number.isFinite(row.createdAt) ? row.createdAt : 0,
     updatedAt: typeof row.updatedAt === "number" && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
   };

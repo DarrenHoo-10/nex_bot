@@ -585,6 +585,32 @@ public struct CliTeamPendingRequest: Sendable, Hashable, Identifiable, Decodable
     public let trust: Bool?
 }
 
+public struct CliTeamWorkerStats: Sendable, Hashable, Decodable {
+    public struct Changes: Sendable, Hashable, Decodable {
+        public let files: Int
+        public let added: Int
+        public let removed: Int
+    }
+
+    public let elapsedMs: Int?
+    public let tokens: Int?
+    public let changes: Changes?
+
+    public var summary: String {
+        var parts: [String] = []
+        if let elapsedMs, elapsedMs >= 0 {
+            parts.append(elapsedMs >= 60_000 ? "用时 \(elapsedMs / 60_000) 分" : "用时 \(elapsedMs / 1000) 秒")
+        }
+        if let tokens, tokens >= 0 {
+            parts.append("\(CliContext.tokens(tokens)) token")
+        }
+        if let changes, changes.files >= 0, changes.added >= 0, changes.removed >= 0 {
+            parts.append("\(changes.files) 文件 +\(changes.added)/-\(changes.removed)")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var id: String
     public var runId: String
@@ -604,6 +630,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var findingsCount: Int?
     public var unreadCount: Int?
     public var context: CliContextUsage?
+    public var stats: CliTeamWorkerStats?
     public var createdAt: Int
     public var updatedAt: Int
     public var isVisible: Bool { status.isVisible && !unused }
@@ -611,16 +638,18 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public init(id: String, runId: String, name: String, engine: CliEngine, sessionKey: CliSessionKey? = nil, cwd: String = "",
                 role: String? = nil, title: String = "", permissions: CliPermissionMode = .full, model: String? = nil,
                 status: CliTeamWorkerStatus = .stopped, unused: Bool = false, summary: String? = nil, findingsCount: Int? = nil, unreadCount: Int? = nil,
-                context: CliContextUsage? = nil, createdAt: Int = 0, updatedAt: Int = 0, pendingRequest: CliTeamPendingRequest? = nil) {
+                context: CliContextUsage? = nil, createdAt: Int = 0, updatedAt: Int = 0, pendingRequest: CliTeamPendingRequest? = nil,
+                stats: CliTeamWorkerStats? = nil) {
         self.id = id; self.runId = runId; self.name = name; self.engine = engine; self.sessionKey = sessionKey; self.cwd = cwd
         self.role = role; self.title = title.isEmpty ? name : title; self.permissions = permissions; self.model = model
         self.status = status; self.unused = unused; self.summary = summary; self.findingsCount = findingsCount; self.unreadCount = unreadCount
         self.context = context; self.createdAt = createdAt; self.updatedAt = updatedAt
         self.pendingRequest = pendingRequest
+        self.stats = stats
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, pendingRequest, unused, summary, findingsCount, unreadCount, context, createdAt, updatedAt
+        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, pendingRequest, unused, summary, findingsCount, unreadCount, context, stats, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -647,6 +676,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
         if let n = try? c.decodeIfPresent(Int.self, forKey: .findingsCount), n >= 0 { findingsCount = n } else { findingsCount = nil }
         if let n = try? c.decodeIfPresent(Int.self, forKey: .unreadCount), n >= 0 { unreadCount = n } else { unreadCount = nil }
         context = try? c.decodeIfPresent(CliContextUsage.self, forKey: .context)
+        stats = try? c.decodeIfPresent(CliTeamWorkerStats.self, forKey: .stats)
         createdAt = (try? c.decodeIfPresent(Int.self, forKey: .createdAt)) ?? 0
         updatedAt = (try? c.decodeIfPresent(Int.self, forKey: .updatedAt)) ?? 0
     }
