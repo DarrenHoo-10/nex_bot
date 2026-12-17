@@ -928,4 +928,52 @@ describe("DeviceNode computer preview streaming", () => {
     expect(winCaptures).toBe(3);
     expect(f.frames().at(-1)).toMatchObject({ callId: "w3", generation: 3 });
   });
+
+  it("does not invalidate a newly confirmed target B when repeated release calls keep reporting prior target A invalidated", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const f = createNodeFixture();
+    (f.node.computer as unknown as { platform: NodeJS.Platform }).platform = "win32";
+    let helperInvalidated = false;
+    let releaseCalls = 0;
+    let winCaptures = 0;
+    f.node.computer.releasePreviewSession = async () => {
+      releaseCalls += 1;
+      return { released: true, invalidated: helperInvalidated };
+    };
+    f.node.computer.capturePreviewFrame = async () => {
+      helperInvalidated = false;
+      winCaptures += 1;
+      return {
+        hash: `h-${winCaptures}`,
+        unchanged: false,
+        width: 640,
+        height: 480,
+        frame: { x: 0, y: 0, width: 640, height: 480 },
+        capturedAt: now(),
+        mimeType: "image/jpeg",
+        jpeg: "b2s=",
+      };
+    };
+
+    await f.runComputerCall("call-A", "get_window_state", { pid: 812, window_id: 100 });
+    await f.sendPreview("s-a", true, { version: 1, allowedCallIds: ["call-A", "call-B"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(winCaptures).toBe(1);
+
+    // Target A closes on stop; helper keeps reporting invalidated:true on repeated release until the next capture.
+    helperInvalidated = true;
+    await f.sendPreview("s-a", false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(releaseCalls).toBe(1);
+
+    // Confirm target B while stopped, then start a new stream (which triggers stopPreview() -> another release).
+    await f.runComputerCall("call-B", "get_window_state", { pid: 812, window_id: 200 });
+    await f.sendPreview("s-b", true, { version: 1, allowedCallIds: ["call-A", "call-B"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(releaseCalls).toBe(2);
+    expect(winCaptures).toBe(2);
+    expect(f.frames().at(-1)).toMatchObject({ callId: "call-B", generation: 2 });
+    expect(f.paused().some((p) => p.reason === "window_gone" && p.callId === "call-B")).toBe(false);
+  });
 });

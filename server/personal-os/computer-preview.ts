@@ -1062,14 +1062,13 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
         if (matchesCached && taskState) {
           taskState.lastFrame = undefined;
         }
-        if (hasNewerCached) return;
         const viewerMatchesRevocation = (viewer: Viewer): boolean => {
           if (paused.generation !== undefined && viewer.lastSentGeneration !== undefined) {
             return viewer.lastSentCallId === paused.callId || paused.generation >= viewer.lastSentGeneration;
           }
           return matchesCached || viewer.lastSentCallId === paused.callId;
         };
-        if (!inAllowed) {
+        if (!inAllowed || hasNewerCached) {
           for (const viewer of this.openViewersFor(taskId, deviceId)) {
             if (viewer.ws.readyState !== WebSocket.OPEN || viewer.status !== "live") continue;
             if (!viewerMatchesRevocation(viewer)) continue;

@@ -469,15 +469,12 @@ export class DeviceNode {
   }
   private markPreviewHelperStateLost() {
     if (!this.computer.usesWindowsPreviewHelper) return;
-    const currentTargetGen = this.computer.previewTarget ? this.computer.previewGeneration : 0;
-    const highest = Math.max(this.lastDispatchedPreviewGeneration, currentTargetGen);
-    if (highest > 0) this.invalidatePreviewGeneration(highest);
+    if (this.lastDispatchedPreviewGeneration > 0) {
+      this.invalidatePreviewGeneration(this.lastDispatchedPreviewGeneration);
+    }
   }
   private releasePreviewSession() {
-    const trackedGen = Math.max(
-      this.lastDispatchedPreviewGeneration,
-      this.computer.previewTarget ? this.computer.previewGeneration : 0,
-    );
+    const trackedGen = this.lastDispatchedPreviewGeneration;
     const prev = this.previewReleaseInFlight;
     const run = (async () => {
       if (prev) await prev.catch(() => {});

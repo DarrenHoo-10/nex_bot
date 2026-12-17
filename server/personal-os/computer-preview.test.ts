@@ -1504,6 +1504,75 @@ describe("computer preview viewer stream", () => {
     await Promise.all([vCheckC.closed, v1.closed]);
   });
 
+  it("moves only a backpressured slow viewer stuck on A to waiting on delayed no_window(A) while keeping fast viewer and shared cache on C", async () => {
+    const f = await createFixture({ keepaliveMs: 5_000, recheckMs: 5_000, deviceResyncMinIntervalMs: 30 });
+    const dev = await connectDevice(f.origin, f.api, { name: "WinSlowFast", platform: "windows", computer: true, computerPreview: true });
+    const ctx = seedTask(f.app, { status: "running" });
+    const callA = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "succeeded", createdAt: 1000 });
+    const callC = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "succeeded", createdAt: 2000 });
+
+    const vFast = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => vFast.msgs.length >= 1, "vFast attached");
+    const vSlow = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => vSlow.msgs.length >= 1, "vSlow attached");
+    const start = await until(() => dev.previewControls().find((c) => c.active === true), "stream start");
+
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 1,
+      callId: callA.callId,
+      generation: 1,
+      capturedAt: 100,
+      window: { pid: 1, windowId: 2, app: "Notepad", title: "A" },
+      width: 320,
+      height: 240,
+      jpeg: makeJpeg(320, 240, 1).toString("base64"),
+    });
+    await until(() => vFast.bins.length === 1 && vSlow.bins.length === 1, "both viewers received frame A");
+
+    const serverSockets = Array.from(f.app.computerPreview.wss.clients);
+    expect(serverSockets).toHaveLength(2);
+    const slowServerWs = serverSockets[1];
+    let fakeBuffered = PREVIEW_MAX_BUFFERED_BYTES + 1;
+    Object.defineProperty(slowServerWs, "bufferedAmount", {
+      configurable: true,
+      get: () => fakeBuffered,
+    });
+
+    dev.send({
+      type: "computer.frame",
+      streamId: start.streamId,
+      seq: 2,
+      callId: callC.callId,
+      generation: 3,
+      capturedAt: 200,
+      window: { pid: 1, windowId: 3, app: "Notepad", title: "C" },
+      width: 320,
+      height: 240,
+      jpeg: makeJpeg(320, 240, 2).toString("base64"),
+    });
+    await until(() => vFast.bins.length === 2, "vFast received frame C");
+    expect(vSlow.bins).toHaveLength(1);
+
+    const fastCursor = vFast.msgs.length;
+    const slowCursor = vSlow.msgs.length;
+    dev.send({ type: "computer.preview.paused", streamId: start.streamId, callId: callA.callId, generation: 2, reason: "no_window" });
+    await until(() => vSlow.msgs.slice(slowCursor).some((m) => m.type === "state" && m.status === "waiting"), "vSlow moved to waiting on delayed no_window(A)");
+    await wait(30);
+    expect(vFast.msgs.slice(fastCursor).some((m) => m.type === "state" && (m.status === "paused" || m.status === "waiting"))).toBe(false);
+
+    const vLate = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    await until(() => vLate.bins.length === 1, "shared cache still replays frame C");
+    expect(vLate.msgs.some((m) => m.type === "state" && m.status === "live" && m.title === "C")).toBe(true);
+
+    fakeBuffered = 0;
+    vLate.close();
+    vFast.close();
+    vSlow.close();
+    await Promise.all([vLate.closed, vFast.closed, vSlow.closed]);
+  });
+
   it("destroys pending upgrade sockets when hub.close() runs during async authorize", async () => {
     const f = await createFixture();
     let releaseAuth!: () => void;
