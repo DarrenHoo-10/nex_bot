@@ -11,8 +11,7 @@ public enum MessageGrouping {
               let before = previous.createdAt, let at = message.createdAt else { return false }
         let gap = at.timeIntervalSince(before)
         guard gap >= 0, gap <= window else { return false }
-        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
-        return calendar.isDate(before, inSameDayAs: at)
+        return GregorianCalendarCache.shared.calendar(for: timeZone).isDate(before, inSameDayAs: at)
     }
 
     /// True when the next message does not continue this one's group.
@@ -63,8 +62,7 @@ public enum ToolActivity {
 extension TimeFormat {
     /// "09:05": the clock time of a journal row.
     public static func formatClock(_ date: Date, timeZone: TimeZone = .current) -> String {
-        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
-        let c = calendar.dateComponents([.hour, .minute], from: date)
+        let c = GregorianCalendarCache.shared.calendar(for: timeZone).dateComponents([.hour, .minute], from: date)
         return String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
     }
 }

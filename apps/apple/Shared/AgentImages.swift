@@ -47,25 +47,25 @@ struct AgentComposerAdd: View {
     }
 
     var body: some View {
+        // Same four entries as Web: 添加附件 · 技能 · 目标模式 · 权限模式.
         Menu {
             #if os(iOS)
+            // iOS needs separate photo and file pickers; Safari offers the same choices for Web's one button.
             Menu {
                 Button("照片图库", systemImage: "photo.on.rectangle") { pickingPhotos = true }
                 Button("浏览文件", systemImage: "folder") { importerPresented = true }
+                Button("粘贴图片", systemImage: "clipboard", action: paste)
             } label: {
                 Label("添加附件", systemImage: "paperclip")
             }
             #else
             Button("添加附件", systemImage: "paperclip") { importerPresented = true }
-            #endif
             Button("粘贴图片", systemImage: "clipboard", action: paste)
+            #endif
             if let openSkills { Button("技能", systemImage: "book", action: openSkills) }
             if let onToggleGoal {
-                Button {
-                    onToggleGoal()
-                } label: {
-                    if goalActive { Label("关闭目标模式", systemImage: "checkmark.circle.fill") }
-                    else { Label("目标模式", systemImage: "target") }
+                Toggle(isOn: Binding(get: { goalActive }, set: { _ in onToggleGoal() })) {
+                    Label("目标模式", systemImage: "target")
                 }
             }
             if let openModels { Button("模型", systemImage: "cpu", action: openModels) }
@@ -555,6 +555,8 @@ struct AgentImageMessage: View {
 
     /// The inline editor reuses the displayed media paths, never expiring delivery tickets.
     static func contents(of text: String) -> (caption: String, images: [(name: String, path: String)]) {
+        // Rows ask on every render while scrolling; both patterns need an image path, most messages have none.
+        guard text.contains("/api/cli-agents/images/") else { return (text.trimmingCharacters(in: .whitespacesAndNewlines), []) }
         let withoutMarkdown = text.replacing(Self.pattern, with: "")
         let matches = text.matches(of: Self.pattern).map {
             (name: String($0.output.1), path: String($0.output.2), start: $0.range.lowerBound)

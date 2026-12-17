@@ -178,8 +178,7 @@ struct AgentSessionPeekView: View {
                 let isPaused = activeRun.status == .paused
                 let highlight = counts.waiting > 0 || isPaused
                 HStack(spacing: 6) {
-                    Image(systemName: "network")
-                        .font(.system(size: 11.5, weight: .medium))
+                    LucideIcon(glyph: .network, size: 12.5)
                         .foregroundStyle(highlight ? Theme.approval : Theme.nexAgentAccent)
                     Text("\(counts.working) 个工作中 · \(counts.waiting) 个等待")
                         .font(Theme.font(12, weight: .medium))
