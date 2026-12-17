@@ -421,7 +421,11 @@ public final class CliAgentsModel {
             let status = await stream.currentStatus()
             guard authorized, self.stream === stream else { return }
             if case .closed = status { await stream.reconnectNow(force: true) }
-            else { await stream.reconnectNow(force: force) }
+            else {
+                await stream.reconnectNow(force: force)
+                // an "open" socket may have died while the app was away: make sure before the user waits on it
+                if !force { await stream.checkAlive() }
+            }
         }
     }
 
@@ -640,6 +644,8 @@ public final class CliAgentsModel {
                 transcripts[key] = preview
             }
             await openingStream.subscribeSession(key, known: scope == nil ? nil : cached?.marks ?? [])
+            // the session's own updates come over this socket: do not wait out a silently dead one
+            await openingStream.checkAlive()
             guard openGeneration[key] == generation, authorized else { return }
             if !connected { Task { await loadRequests(key, generation: generation) } }
             // A warm transcript is readable, but not proof that this subscription received its first page.

@@ -35,6 +35,11 @@ enum AgentDrafts {
     }
 }
 
+/// The conversation column (transcript above the composer): the composer measures the room above it here.
+private enum AgentConversationSpace {
+    static let name = "agentConversation"
+}
+
 private enum AgentSidePaneMode: Hashable {
     case terminal
     case inspector
@@ -823,6 +828,7 @@ struct AgentSessionDetail: View {
             #endif
         }
         .background(Theme.nexAgentCanvas)
+        .coordinateSpace(.named(AgentConversationSpace.name))
 
         if let activeModalCard, !modalMinimized {
             #if os(iOS)
@@ -4962,6 +4968,13 @@ private struct AgentComposer: View {
     @State private var effort: String?
     @State private var chosenModel = ""
     @State private var showingSkills = false
+    #if os(iOS)
+    /// The context window card, drawn above the box like Web's (Android, Windows) instead of an arrowed popover.
+    @State private var contextOpen = false
+    @State private var contextAccountID: String?
+    /// How far the box's top is below the conversation's top: the card's room.
+    @State private var roomAbove: CGFloat = 0
+    #endif
     /// The picked skill as a removable chip (`/name`, Codex `$name`), sent ahead of the message as on Web.
     @State private var skill = ""
     @State private var skillQuery = ""
@@ -5289,6 +5302,10 @@ private struct AgentComposer: View {
                     .zIndex(1)
                 }
                 composerCard(running: canStop, stopped: session.state == .stopped)
+                    #if os(iOS)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(AgentConversationSpace.name)).minY } action: { roomAbove = $0 }
+                    .overlay(alignment: .topTrailing) { contextCard }
+                    #endif
                     .zIndex(2)
             }
             let issue = sending || model.hasCompact(session.key) ? error : (compactIssue ?? error)
@@ -5327,6 +5344,9 @@ private struct AgentComposer: View {
         .onChange(of: session.key) { _, nextKey in
             showingSkills = false
             skill = ""
+            #if os(iOS)
+            contextOpen = false
+            #endif
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
             permission = AgentDrafts.permissions[nextKey]
             pendingSendRetry = nil
@@ -5413,7 +5433,50 @@ private struct AgentComposer: View {
         }
     }
 
+    private var contextPanel: Binding<Bool>? {
+        #if os(iOS)
+        return $contextOpen
+        #else
+        return nil
+        #endif
+    }
+
     #if os(iOS)
+    /// Web's context card (Android, Windows): no arrow, right edge on the box's right edge, just above the box, as wide
+    /// as 448pt. Too tall for the room above the box (keyboard up), it scrolls. A touch anywhere above closes it, like a
+    /// click outside does on Web.
+    @ViewBuilder private var contextCard: some View {
+        if contextOpen {
+            let room = max(200, roomAbove - 10)
+            ZStack(alignment: .bottomTrailing) {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in contextOpen = false })
+                    .accessibilityHidden(true)
+                AgentTelemetryPopover(
+                    usage: session.context,
+                    modelName: chosenModel.isEmpty ? session.model : chosenModel,
+                    telemetry: telemetry,
+                    selectedAccountID: $contextAccountID,
+                    refreshQuotas: refreshQuotas,
+                    contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
+                    onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
+                    compactDisabled: compactDisabled,
+                    onClose: { contextOpen = false }
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
+                .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+                .padding(.bottom, 8)
+                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .bottomTrailing)))
+            }
+            .frame(height: room, alignment: .bottomTrailing)
+            .frame(maxWidth: .infinity, alignment: .bottomTrailing)
+            // the whole layer sits on top of the box: its bottom edge on the box's top edge
+            .alignmentGuide(.top) { $0[.bottom] }
+        }
+    }
+
     /// Anchored to the model chip like Web's menu: a popover on iPad, a sheet on iPhone.
     private var modelOptions: some View {
         AgentComposerModelOptions(
@@ -5620,6 +5683,10 @@ private struct AgentComposer: View {
                         .textFieldStyle(.plain)
                         .font(Theme.font(14))
                         .focused($composerFocused)
+                        #if os(iOS)
+                        // typing closes the context card, as a click outside does on Web
+                        .onChange(of: composerFocused) { _, focused in if focused { contextOpen = false } }
+                        #endif
                         .frame(minHeight: 34, alignment: .topLeading)
                         .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
                         .onSubmit { if canSend { Task { await send() } } }
@@ -5679,7 +5746,8 @@ private struct AgentComposer: View {
                             refreshQuotas: refreshQuotas,
                             contextTitle: supportsCompact && session.engine == .claude ? "压缩窗口" : "上下文窗口",
                             onCompact: supportsCompact ? { Task { await requestCompact() } } : nil,
-                            compactDisabled: compactDisabled
+                            compactDisabled: compactDisabled,
+                            panel: contextPanel
                         )
                         .id(session.key)
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || compactInstructions != nil,
@@ -5917,7 +5985,7 @@ private struct AgentComposer: View {
                     if showingModels { retryModelsIfNeeded() }
                 } label: { modelChipLabel(interactive: true) }
                     .buttonStyle(.plain)
-                    .popover(isPresented: $showingModels, arrowEdge: .top) {
+                    .popover(isPresented: $showingModels, arrowEdge: .bottom) {
                         AgentMacModelPopover(
                             catalog: catalog,
                             selection: $chosenModel,
@@ -6117,6 +6185,9 @@ private struct AgentComposer: View {
 
     private func send() async {
         guard canSend else { return }
+        #if os(iOS)
+        contextOpen = false
+        #endif
         onWillSend?()
         if let instructions = compactInstructions {
             await requestCompact(instructions: instructions)
@@ -6334,7 +6405,7 @@ struct AgentContextRing: View {
         .buttonStyle(.plain)
         .help(CliContext.summary(usage))
         .accessibilityLabel(CliContext.summary(usage))
-        .popover(isPresented: $open, arrowEdge: .top) {
+        .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("上下文").font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
