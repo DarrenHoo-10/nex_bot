@@ -920,6 +920,37 @@ export class DeviceGateway {
       }
     }
   }
+  /** A computer that lost its installation id pairs again as a new device and leaves its old,
+   * now unreachable record behind. Once `deviceId` has sent a full session list, an offline
+   * record with the same name and platform that holds any of the same native sessions (UUIDs
+   * generated on that machine) is the same computer: move its worktree names over and revoke it. */
+  retireSupersededBy(deviceId: string): string[] {
+    const self = this.store.get(
+      "SELECT name,platform FROM devices WHERE id=? AND status='bound' AND platform IN ('windows','macos','linux')",
+      deviceId,
+    );
+    if (!self) return [];
+    const stale = this.store.all(
+      `SELECT d.id FROM devices d
+       WHERE d.workspace_id=? AND d.owner_user_id=? AND d.id!=? AND d.status!='revoked' AND d.platform=? AND d.name=?
+         AND EXISTS (SELECT 1 FROM cli_agent_sessions old JOIN cli_agent_sessions mine
+           ON mine.device_id=? AND mine.engine=old.engine AND mine.native_id=old.native_id
+           WHERE old.device_id=d.id)`,
+      this.store.workspace, this.store.owner, deviceId, self.platform, self.name, deviceId,
+    ).map((row) => String(row.id)).filter((id) => id !== this.hostDeviceId && !this.sockets.has(id));
+    for (const staleId of stale) {
+      this.store.transaction(() => {
+        this.store.run(
+          `UPDATE cli_worktree_aliases SET device_id=? WHERE device_id=?
+             AND NOT EXISTS (SELECT 1 FROM cli_worktree_aliases mine WHERE mine.device_id=? AND mine.path_key=cli_worktree_aliases.path_key)`,
+          deviceId, staleId, deviceId,
+        );
+        this.store.audit("device.supersede", "device", staleId, { by: deviceId });
+      });
+      this.revoke(staleId);
+    }
+    return stale;
+  }
   revoke(deviceId: string) {
     if (deviceId === this.hostDeviceId) throw new Error("主设备无需撤销配对；可在 Agent 工具权限中限制能力");
     this.store.transaction(() => {
