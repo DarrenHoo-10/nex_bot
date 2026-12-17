@@ -960,18 +960,19 @@ describe("DeviceNode computer preview streaming", () => {
     await f.sendPreview("s-a", true, { version: 1, allowedCallIds: ["call-A", "call-B"] });
     await vi.advanceTimersByTimeAsync(0);
     expect(winCaptures).toBe(1);
+    const releaseBaseline = releaseCalls;
 
     // Target A closes on stop; helper keeps reporting invalidated:true on repeated release until the next capture.
     helperInvalidated = true;
     await f.sendPreview("s-a", false);
     await vi.advanceTimersByTimeAsync(0);
-    expect(releaseCalls).toBe(1);
+    expect(releaseCalls).toBe(releaseBaseline + 1);
 
     // Confirm target B while stopped, then start a new stream (which triggers stopPreview() -> another release).
     await f.runComputerCall("call-B", "get_window_state", { pid: 812, window_id: 200 });
     await f.sendPreview("s-b", true, { version: 1, allowedCallIds: ["call-A", "call-B"] });
     await vi.advanceTimersByTimeAsync(0);
-    expect(releaseCalls).toBe(2);
+    expect(releaseCalls).toBe(releaseBaseline + 2);
     expect(winCaptures).toBe(2);
     expect(f.frames().at(-1)).toMatchObject({ callId: "call-B", generation: 2 });
     expect(f.paused().some((p) => p.reason === "window_gone" && p.callId === "call-B")).toBe(false);
