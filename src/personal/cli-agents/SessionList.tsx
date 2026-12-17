@@ -9,6 +9,7 @@ import { isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type 
 import { reorderSessions, searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
+import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 import { useReview } from "./WorkbenchReview";
 import type { BackStep } from "../android-back";
 import type { AttentionSnapshot } from "./attention";
@@ -26,6 +27,8 @@ export interface WorkbenchMeta {
   /** logical id and version, for the Core mutation routes */
   id?: string;
   version?: number;
+  activeAccountId?: string;
+  hasPendingHandoff?: boolean;
 }
 
 /** What the list runs when no review fixture serves it: the real Core contracts. */
@@ -408,6 +411,14 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             {/* the dot on the CLI's mark is the state: green breathing while it runs, amber while it waits for you */}
             <span className={"na-engine "+s.engine} data-tone={tone} title={AGENT_LABEL[s.engine]+(status?" · "+status:"")}><HarnessMark agentId={s.engine} size="sm"/></span>
             <span className="cli-row-title">{label(s)}</span>
+            {(() => {
+              const devAccounts = groups.find((g) => g.device.id === s.deviceId)?.device.accounts;
+              const list = engineAccounts(devAccounts, s.engine);
+              if (list.length <= 1) return null;
+              const meta = workbench?.get(s.key);
+              const acc = resolveAccount(list, s.engine, meta?.activeAccountId ?? s.accountId);
+              return acc && !acc.isDefault ? <span className="na-worker-role na-row-account" title={acc.name}>{acc.name}</span> : null;
+            })()}
             {binding?.worker.role && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
             {status&&tone!=="waiting"&&!(binding&&(tone==="reported"||tone==="failed"))?<span className="na-sr cli-chip" data-tone={tone}>{status}</span>:null}
             {context?<small className="na-row-context">{context}</small>:null}

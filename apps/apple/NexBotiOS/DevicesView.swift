@@ -7,6 +7,7 @@ struct DevicesView: View {
     let workspace: WorkspaceStore
     @State private var reconciling: UnknownCall?
     @State private var deleteTarget: ManagedDevice?
+    @State private var accountsTarget: ManagedDevice?
     @State private var displayedDevices: [ManagedDevice] = []
     @State private var pendingDeleteID: String?
     @State private var reconcileError: String?
@@ -37,7 +38,8 @@ struct DevicesView: View {
                     localDeviceID: nil,
                     hostDeviceID: workspace.state?.hostDeviceID,
                     pendingDeleteID: pendingDeleteID,
-                    onDelete: { deleteTarget = $0 }
+                    onDelete: { deleteTarget = $0 },
+                    onManageAccounts: { accountsTarget = $0 }
                 )
             }
 
@@ -48,6 +50,16 @@ struct DevicesView: View {
             ForEach(node?.unknownCalls ?? [], id: \.callID) { call in unknownCall(call) }
         }
         .onChange(of: workspace.managedDevices, initial: true) { syncDevices() }
+        .sheet(item: $accountsTarget) { target in
+            if let did = target.deviceId {
+                CliAccountManagerSheet(
+                    client: workspace.client,
+                    deviceId: did,
+                    deviceName: target.name,
+                    isCurrentDevice: target.isCurrent
+                )
+            }
+        }
         .task { await poll() }
         .iosToneConfirmSheet(
             item: $deleteTarget,

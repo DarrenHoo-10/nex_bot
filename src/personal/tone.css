@@ -268,7 +268,7 @@
 .nex-app-shell,
 .nex-app-shell[data-dark="0"],
 .nex-app-shell[data-mode="agent"][data-dark="0"] {
-  --rail-bg: #f7f7f5;
+  --rail-bg: #f5f2eb;
   --rail-border: transparent;
   --rail-fg: #1a1a17;
   --rail-muted: #6b6a63;
@@ -290,6 +290,17 @@
 }
 .workspace-tab-label { font-size: 12px; }
 .workspace-tab.is-active .workspace-tab-label { font-weight: 600; }
+.workspace-tabs-bottom,
+.na-stage .workspace-tabs-bottom {
+  background: var(--sidebar, var(--background));
+  border-top-color: var(--border);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.workspace-tabs-bottom .workspace-tab-badge,
+.workspace-tabs-bottom .workspace-tab-avatar i {
+  border-color: var(--sidebar, var(--background));
+}
 .workspace-tabs-bottom .workspace-tab.is-active,
 [data-dark="1"] .workspace-tabs-bottom .workspace-tab.is-active,
 .na-stage .workspace-tabs-bottom .workspace-tab.is-active {
@@ -298,8 +309,16 @@
   box-shadow: var(--shadow-raised);
 }
 
-/* ---------- Main area: white sheet beside the sand sidebar ---------- */
+/* ---------- Main area: white sheet beside the sand sidebar; Me stays on canvas ---------- */
 .rk-workspace > main { background: var(--card); }
+.rk-workspace[data-page="me"] > main { background: var(--background); }
+@media (max-width: 720px) {
+  .na-stage .cli-app[data-mobile="list"] .cli-main,
+  .na-stage .cli-app .cli-side.glass {
+    background: var(--na-nav);
+    box-shadow: none;
+  }
+}
 .rk-workspace .inspector.glass {
   background: var(--card);
   box-shadow: none;
@@ -338,6 +357,306 @@
   background: var(--card);
   border-color: transparent;
   box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.rk-workspace .preferences-panel-account {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.rk-workspace .preferences-panel-account .preferences-panel-heading {
+  margin-bottom: 0;
+}
+.rk-workspace .preferences-panel-account .preferences-section {
+  padding: 0;
+  border-bottom: 0;
+}
+.rk-workspace .preferences-panel-account .preferences-account {
+  margin: 0;
+  padding: 16px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.rk-workspace .preferences-account .ds-account-row {
+  flex-wrap: nowrap;
+  gap: 12px;
+}
+.rk-workspace .preferences-account .ds-account-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 16px;
+  font-weight: 650;
+}
+.rk-workspace .preferences-account .ds-account-actions {
+  flex: none;
+}
+.rk-workspace .preferences-account .ds-account-actions button {
+  min-height: 32px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--secondary);
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.rk-workspace .preferences-account .ds-account-actions button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 12%, transparent);
+  color: var(--destructive);
+}
+.rk-workspace .preferences-account .preferences-facts {
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--border);
+  font-size: 13px;
+}
+.rk-workspace .preferences-account .preferences-facts > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+}
+.rk-workspace .preferences-panel-account .preferences-section-heading {
+  margin: 0 4px 8px;
+}
+.rk-workspace .preferences-panel-account .preferences-section-heading h3 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  letter-spacing: 0.01em;
+}
+.rk-workspace .preferences-panel-account .preferences-status {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.rk-workspace .preferences-page .todo-preference {
+  padding: 4px 16px;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+}
+.rk-workspace .preferences-page .todo-preference label {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--foreground);
+  cursor: pointer;
+}
+.rk-workspace .preferences-page .todo-preference input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 42px;
+  height: 24px;
+  flex: 0 0 42px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--switch-track);
+  cursor: pointer;
+  transition: background-color 180ms var(--ease-out);
+}
+.rk-workspace .preferences-page .todo-preference input::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform 220ms var(--ease-tactile);
+}
+.rk-workspace .preferences-page .todo-preference input:checked {
+  background: var(--primary);
+}
+.rk-workspace .preferences-page .todo-preference input:checked::after {
+  background: var(--primary-foreground);
+  transform: translateX(18px);
+}
+.rk-workspace .preferences-page .todo-preference input:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.rk-workspace .preferences-page .todo-preference [role="alert"] {
+  display: block;
+  padding: 0 0 10px;
+  font-size: 12px;
+  color: var(--destructive);
+}
+.rk-workspace .preferences-page .ds-session-list {
+  border: 0;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+  overflow: hidden;
+}
+.rk-workspace .preferences-page .ds-session-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 0;
+}
+.rk-workspace .preferences-page .ds-session-item + .ds-session-item::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 62px;
+  right: 14px;
+  height: 0.5px;
+  background: var(--border);
+}
+.rk-workspace .preferences-page .ds-session-item:hover {
+  background: var(--wash);
+}
+.rk-workspace .preferences-page .ds-session-item > svg {
+  box-sizing: content-box;
+  width: 18px;
+  height: 18px;
+  padding: 9px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  flex: none;
+}
+.rk-workspace .preferences-page .ds-session-item.is-current > svg {
+  color: var(--foreground);
+}
+.rk-workspace .preferences-page .ds-session-meta {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.rk-workspace .preferences-page .ds-session-meta strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.3;
+  color: var(--foreground);
+}
+.rk-workspace .preferences-page .ds-session-meta strong > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rk-workspace .preferences-page .ds-session-meta small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rk-workspace .preferences-page .ds-current-pill {
+  flex: none;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+  box-shadow: none;
+}
+.rk-workspace .preferences-page .ds-session-item button {
+  flex: none;
+  margin-left: 0;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 0.5px solid color-mix(in srgb, var(--destructive) 28%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--destructive) 10%, transparent);
+  color: var(--destructive);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.rk-workspace .preferences-page .ds-session-item button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 18%, transparent);
+  border-color: color-mix(in srgb, var(--destructive) 40%, transparent);
+  color: var(--destructive);
+}
+.rk-workspace .preferences-panel-account .account-delete-button {
+  min-height: 40px;
+  padding: 0 16px;
+  border: 0.5px solid color-mix(in srgb, var(--destructive) 28%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--destructive) 8%, transparent);
+  color: var(--destructive);
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.rk-workspace .secrets-toolbar .preferences-status {
+  padding: 0 2px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+.rk-workspace .modal.secret-reveal-modal {
+  width: min(460px, 100%);
+  max-height: min(82dvh, 640px);
+  overflow-y: auto;
+  padding: 18px 20px max(18px, env(safe-area-inset-bottom));
+}
+@media (max-width: 720px) {
+  .rk-workspace[data-page="settings"] > main,
+  .na-stage .cli-app[data-page="settings"] .cli-main {
+    background: var(--background);
+  }
+  .rk-workspace[data-page="settings"] > main > header,
+  .na-stage .cli-app[data-page="settings"] .cli-main > header {
+    background: var(--background);
+    border-bottom: 0.5px solid var(--border);
+  }
+  .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="detail"] {
+    padding: 16px 16px calc(40px + env(safe-area-inset-bottom, 0px));
+  }
+  .rk-workspace[data-page="settings"] .preferences-page[data-mobile-view="detail"] .preferences-account {
+    margin-top: 0;
+  }
+  .rk-workspace .preferences-panel-account .account-delete-button {
+    width: 100%;
+    min-height: 44px;
+    border: 0;
+    border-radius: 16px;
+    background: var(--card);
+    box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rk-workspace .preferences-page .todo-preference input,
+  .rk-workspace .preferences-page .todo-preference input::after {
+    transition: none;
+  }
 }
 .rk-workspace .account-avatar {
   background: var(--primary);

@@ -109,6 +109,10 @@ public struct SyncIdentity: Codable, Sendable, Equatable {
     public func sameGeneration(as other: SyncIdentity) -> Bool {
         privacyEpoch == other.privacyEpoch && coreId == other.coreId && bootId == other.bootId
     }
+    /// True when cached records on disk belong to the same workspace and privacy epoch (survives Core restarts).
+    public func sameDurableStore(as other: SyncIdentity) -> Bool {
+        privacyEpoch == other.privacyEpoch && coreId == other.coreId
+    }
 }
 
 /// SSE `change` event data.

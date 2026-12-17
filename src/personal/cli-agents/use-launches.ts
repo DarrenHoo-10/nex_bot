@@ -15,6 +15,7 @@ export { isLaunchKey };
 export interface LaunchRequest {
   deviceId: string;
   engine: CliEngine;
+  accountId?: string;
   cwd: string;
   /** Main checkout for grouping the pending row, not the directory to launch in. */
   repoRoot?: string;
@@ -79,6 +80,7 @@ export function launchRow(launch: Launch): CliSessionView {
     title: title || "新会话",
     ...(launch.branch || launch.switchBranch ? { gitBranch: launch.branch || launch.switchBranch } : {}),
     ...(launch.permissions ? { permissions: launch.permissions } : {}),
+    ...(launch.accountId ? { accountId: launch.accountId } : {}),
     state: launch.phase === "failed" ? "stopped" : "running",
     createdAt: launch.createdAt,
     lastActivityAt: launch.createdAt,
@@ -140,6 +142,7 @@ export function useLaunches(sessions: readonly CliSessionView[], onSettled?: () 
           ...(launch.choice.model ? { model: launch.choice.model } : {}),
           ...(launch.choice.effort ? { effort: launch.choice.effort } : {}),
           ...(launch.permissions ? { permissions: launch.permissions } : {}),
+          ...(launch.accountId ? { accountId: launch.accountId } : {}),
         };
         if (review && launch.branch) {
           target = await review.run("worktree-start", review.initial, { deviceId: launch.deviceId, engine: launch.engine, cwd: launch.cwd, branch: launch.branch, requestId: attempt.requestId });

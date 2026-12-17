@@ -83,6 +83,14 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
       items.push({ ...item, turnId });
       continue;
     }
+    // Thinking with words streams with the replies while the turn runs: some harnesses store their progress notes
+    // as thinking, and the person saw nothing for minutes. A finished turn keeps it in the process log only.
+    if (item.kind === "thinking" && active && !explicit && !interrupted && !failed && item.text.trim()) {
+      items.push({ kind: "assistant", id: item.id, ts: item.ts, ...(item.seq !== undefined ? { seq: item.seq } : {}), turnId, text: item.text });
+      details.push(item);
+      revision.update(detailSignature(item));
+      continue;
+    }
     if (item.kind === "assistant") {
       if (item.replyPhase === "artifact" || item.replyPhase === "final") {
         progress = undefined;

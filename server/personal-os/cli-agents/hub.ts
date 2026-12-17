@@ -35,12 +35,20 @@ import {
   normalizeCliTaskItem,
   parseCliKey,
   parseCliOpArgs,
+  parseCliAccountWeeklyWindow,
   CLI_BASIC_PERMISSION_MODES,
   CLI_PERMISSION_MODES,
   parseCliOpResult,
   parseCoreCliMessage,
   parseDeviceCliMessage,
   type CliAgentsCapability,
+  type CliAccountEngine,
+  type CliAccountUpsertInput,
+  type CliAccountView,
+  type CliAccountWeeklyWindow,
+  type CliAuthFlowView,
+  type CliAuthStartInput,
+  type CliAuthSubmitInput,
   type CliDeviceView,
   type CliEngine,
   type CliErrorCode,
@@ -63,6 +71,7 @@ import {
   type CliQueueView,
   type CliSendVia,
   type CliSessionKey,
+  type CliForkPoint,
   type CliSessionRef,
   type CliSessionTelemetry,
   type CliWorkbenchSessionView,
@@ -208,7 +217,7 @@ const SECRET_HELD_MAX = 32;
 const MAX_REQUEST_MS = 2 * 3_600_000;
 const SESSION_COLUMNS = [
   "device_id", "engine", "native_id", "config_dir", "cwd", "title", "git_branch", "state", "waiting_for",
-  "live_in", "terminal", "model", "cli_version", "last_activity_at",
+  "live_in", "terminal", "model", "cli_version", "last_activity_at", "account_id",
 ] as const;
 
 const asKey = (value: string) => value as CliSessionKey;
@@ -261,6 +270,10 @@ type KbCallMessage = Extract<DeviceCliMessage, { type: "cli.kb.call" }>;
 export interface WorkbenchSink {
   queueForSessionKey(key: string): CliQueueView | null;
   list?(): CliWorkbenchSessionView[];
+  foldedSessionKeys?(): Set<string>;
+  hasOlderSegments?(key: string): boolean;
+  initialNextBefore?(key: string, page: { items: readonly CliItem[]; more?: boolean; view?: "conversation" | "detail" }): string | undefined;
+  decorateInitialPage?(key: string, page: { items: CliItem[]; more?: boolean; view?: "conversation" | "detail" }): { items: CliItem[]; more: boolean; nextBefore?: string } | null;
 }
 
 function isConversationBody(items: readonly CliItem[]): boolean {
@@ -365,6 +378,10 @@ export class CliAgentHub {
   private readonly queueListeners = new Set<(message: ServerMessage) => void>();
   private readonly workbenchListeners = new Set<(message: ServerMessage) => void>();
   private readonly teamListeners = new Set<(message: ServerMessage) => void>();
+  private readonly accountListeners = new Set<(message: ServerMessage) => void>();
+  private readonly authListeners = new Set<(message: ServerMessage) => void>();
+  private readonly activeAuthFlows = new Map<string, CliAuthFlowView>();
+  private readonly heldStarts = new Map<string, { deviceId: string; engine: CliEngine; cwd: string; existingKeys: Set<string>; buffered: Map<string, CliSessionView> }>();
   private readonly opSettledListeners = new Set<(event: CliOpSettledEvent) => void>();
   private readonly itemEpochs = new Map<string, number>();
   private readonly lastTurns = new Map<string, CliTurnEvent>();
@@ -533,6 +550,7 @@ export class CliAgentHub {
       this.removeEntry(entry);
       entry.sink.closed(entry.browserSid, "device_offline");
     }
+    this.failDeviceAuthFlows(deviceId, "电脑已离线");
     if (wasOnline) {
       this.emitDeviceDelta(deviceId);
       this.refreshSummary();
@@ -558,6 +576,7 @@ export class CliAgentHub {
     this.store.transaction(() => {
       this.store.run("DELETE FROM cli_agent_sessions WHERE device_id=?", deviceId);
       this.store.run("DELETE FROM cli_agent_ops WHERE device_id=?", deviceId);
+      this.store.run("DELETE FROM cli_agent_accounts WHERE device_id=?", deviceId);
       this.store.run("DELETE FROM cli_agent_requests WHERE substr(session_key,1,?)=?", deviceId.length + 1, deviceId + ":");
     });
     if (removes.length) this.emitList({ upserts: [], removes, devices: this.listDevices() });
@@ -639,6 +658,12 @@ export class CliAgentHub {
         break;
       case "cli.kb.call":
         this.onKbCallMessage(deviceId, message);
+        break;
+      case "cli.accounts":
+        this.onAccountsMessage(deviceId, message.accounts);
+        break;
+      case "cli.auth":
+        this.onAuthMessage(deviceId, message.flow);
         break;
     }
   }
@@ -1165,7 +1190,11 @@ export class CliAgentHub {
       this.tailRefreshAt.delete(key);
       this.resolveRequests(key, "gone");
     }
-    const views = upserts.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
+    const folded = this.foldedKeys();
+    const views = upserts
+      .filter((key) => !folded.has(key))
+      .map((key) => this.viewOf(key))
+      .filter((view): view is CliSessionView => view !== null);
     if (views.length || removes.length) this.emitList({ upserts: views, removes });
     for (const update of telemetryUpdates) {
       this.notify(update.key, { type: "telemetry", key: update.key, ...(update.telemetry ? { telemetry: update.telemetry } : {}) });
@@ -1197,6 +1226,7 @@ export class CliAgentHub {
       model: wire.model ?? null,
       cli_version: wire.cliVersion ?? null,
       last_activity_at: wire.lastActivityAt,
+      account_id: wire.accountId ?? null,
     };
   }
 
@@ -1702,6 +1732,16 @@ export class CliAgentHub {
     return () => { this.teamListeners.delete(listener); };
   }
 
+  onAccounts(listener: (message: ServerMessage) => void): () => void {
+    this.accountListeners.add(listener);
+    return () => { this.accountListeners.delete(listener); };
+  }
+
+  onAuth(listener: (message: ServerMessage) => void): () => void {
+    this.authListeners.add(listener);
+    return () => { this.authListeners.delete(listener); };
+  }
+
   onRequests(listener: (message: ServerMessage) => void): () => void {
     this.requestListeners.add(listener);
     return () => { this.requestListeners.delete(listener); };
@@ -1834,7 +1874,7 @@ export class CliAgentHub {
         }
       } else {
         const code = message.error?.code ?? "unknown";
-        const uncertain = code === "unknown" && (pending.op === "send" || pending.op === "steer" || pending.op === "compact");
+        const uncertain = code === "unknown" && (pending.op === "start" || pending.op === "send" || pending.op === "steer" || pending.op === "compact");
         this.markOp(pending.opId, uncertain ? "unknown" : "failed", code);
         pending.reject(new CliOpError(code, message.error?.message));
       }
@@ -1864,7 +1904,7 @@ export class CliAgentHub {
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: true, ...(parsed ? { result: parsed } : {}), sessionKey });
     } else {
       const code = message.error?.code ?? "unknown";
-      if (code === "unknown" && (op === "send" || op === "steer" || op === "compact")) return;
+      if (code === "unknown" && (op === "start" || op === "send" || op === "steer" || op === "compact")) return;
       this.markOp(message.opId, "failed", code);
       this.emitOpSettled({ opId: message.opId, deviceId, op, ok: false, errorCode: code });
     }
@@ -2050,13 +2090,24 @@ export class CliAgentHub {
         ? { ref: (parsed as CliOpArgs["send"]).ref, length: (parsed as CliOpArgs["send"]).text.length }
         : op === "answer"
           ? { id: (parsed as CliOpArgs["answer"]).id, decision: (parsed as CliOpArgs["answer"]).decision, ...((parsed as CliOpArgs["answer"]).always ? { always: true } : {}) }
-          : parsed;
+          : op === "auth_submit"
+            ? { flowId: (parsed as CliOpArgs["auth_submit"]).flowId, redacted: true }
+            : op === "start" && (parsed as CliOpArgs["start"]).handoffContext !== undefined
+              ? { ...(parsed as CliOpArgs["start"]), handoffContext: `<${(parsed as CliOpArgs["start"]).handoffContext!.length} chars>` }
+              : parsed;
       this.store.insert("cli_agent_ops", {
         id: opId, device_id: deviceId, session_key: sessionKey, op, args_json: JSON.stringify(recorded),
         status: "sent", error_code: null, created_by: actor, created_at: now(), finished_at: null,
       });
     }
-    try { onOpId?.(opId); } catch { /* caller persistence hook must not break op */ }
+    if (onOpId) {
+      try {
+        onOpId(opId);
+      } catch (err) {
+        if (mutating) this.markOp(opId, "failed", "conflict");
+        return { opId: "", promise: Promise.reject(err instanceof CliOpError ? err : new CliOpError("conflict", "无法登记操作标识")) };
+      }
+    }
     const opPermissions = op === "start" || op === "continue" ? this.permissionFromArgs(parsed) : undefined;
     const promise = new Promise<CliOpResult[K]>((resolve, reject) => {
       const pending: Pending = {
@@ -2089,20 +2140,23 @@ export class CliAgentHub {
 
   /** `forkFrom` starts the session from that session's context. An executor that does not list the
    * engine in `forkEngines` would ignore the field and open a blank session, so it is refused here. */
-  async start(actor: string, deviceId: string, engine: CliEngine, cwd: string, forkFrom?: CliSessionRef, launch: CliLaunchOptions = {}, createDir = false, branch?: string, team?: CliTeamStartMeta, onOpId?: (opId: string) => void, branchDirty?: "discard" | "keep", branchCreate = false): Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }> {
+  async start(actor: string, deviceId: string, engine: CliEngine, cwd: string, forkFrom?: CliSessionRef, launch: CliLaunchOptions = {}, createDir = false, branch?: string, team?: CliTeamStartMeta, onOpId?: (opId: string) => void, branchDirty?: "discard" | "keep", branchCreate = false, accountId?: string, handoffContext?: string, forkAt?: CliForkPoint): Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }> {
     if (forkFrom) {
       const caps = this.caps.get(deviceId);
       if (caps && !caps.forkEngines?.includes(engine)) throw new CliOpError("invalid", FORK_UNSUPPORTED);
     }
+    // an older executor would ignore the reply and branch the whole session
+    if (forkAt) this.requireFeature(deviceId, "forkAt");
     if (createDir) this.requireFeature(deviceId, "dirs");
     if (branch) this.requireFeature(deviceId, "gitBranch");
     if (team) this.requireFeature(deviceId, "team");
+    if (accountId !== undefined || handoffContext !== undefined) this.requireFeature(deviceId, "accounts");
     const inherited = forkFrom ? this.sessionPermissions.get(cliKey(deviceId, forkFrom)) : undefined;
     const effectiveLaunch: CliLaunchOptions = launch.permissions === undefined && inherited !== undefined
       ? { ...launch, permissions: inherited }
       : launch;
     const options = this.launchOptions(deviceId, effectiveLaunch);
-    const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...options }, onOpId).promise;
+    const result = await this.beginOp(actor, deviceId, null, "start", { engine, cwd, ...(forkFrom ? { forkFrom } : {}), ...(forkFrom && forkAt ? { forkAt } : {}), ...(createDir ? { createDir: true } : {}), ...(branch ? { branch } : {}), ...(branch && branchDirty ? { branchDirty } : {}), ...(branch && branchCreate ? { branchCreate: true } : {}), ...(team ? { team } : {}), ...(accountId ? { accountId } : {}), ...(handoffContext ? { handoffContext } : {}), ...options }, onOpId).promise;
     const startedKey = cliKey(deviceId, result.ref);
     if (!forkFrom && !team) this.freshAutoContextKeys.add(startedKey);
     return { key: startedKey, terminal: result.terminal, ...(result.cwd ? { cwd: result.cwd } : {}) };
@@ -2111,12 +2165,13 @@ export class CliAgentHub {
   /** Starts a session inside a fresh worktree of the repository at `cwd`; Core
    * and the device both dedup by requestId, so a retry after a slow checkout or
    * lost HTTP response returns the same session instead of launching a second one. */
-  async startWorktree(actor: string, deviceId: string, engine: CliEngine, cwd: string, branch: string, requestId: string, launch: CliLaunchOptions = {}, baseBranch?: string, team?: CliTeamStartMeta, onOpId?: (opId: string) => void): Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }> {
+  async startWorktree(actor: string, deviceId: string, engine: CliEngine, cwd: string, branch: string, requestId: string, launch: CliLaunchOptions = {}, baseBranch?: string, team?: CliTeamStartMeta, onOpId?: (opId: string) => void, accountId?: string): Promise<{ key: CliSessionKey; terminal?: string; cwd?: string }> {
     if (baseBranch) this.requireFeature(deviceId, "gitBranch");
     if (team) this.requireFeature(deviceId, "team");
+    if (accountId !== undefined) this.requireFeature(deviceId, "accounts");
     const options = this.launchOptions(deviceId, launch);
     const dedupKey = `${deviceId}\0${requestId}`;
-    const fingerprint = JSON.stringify({ engine, cwd, branch, ...(baseBranch ? { baseBranch } : {}), ...(team ? { team } : {}), options });
+    const fingerprint = JSON.stringify({ engine, cwd, branch, ...(baseBranch ? { baseBranch } : {}), ...(team ? { team } : {}), ...(accountId ? { accountId } : {}), options });
     const ts = now();
     for (const [key, entry] of this.startRequests) {
       if (!entry.promise && entry.expiresAt <= ts) this.startRequests.delete(key);
@@ -2131,6 +2186,7 @@ export class CliAgentHub {
       engine, cwd,
       worktree: { branch, requestId, ...(baseBranch ? { baseBranch } : {}) },
       ...(team ? { team } : {}),
+      ...(accountId ? { accountId } : {}),
       ...options,
     }, onOpId).promise
       .then((result) => {
@@ -2151,6 +2207,13 @@ export class CliAgentHub {
    * one would drop them from the args and start with its defaults unasked. The
    * permission mode only goes to one that lists `permissions` (and, beyond "full" and "ask", `permissionModes`);
    * an older one keeps the CLI's own settings, so the choice is dropped rather than refused. */
+  supportsPermission(deviceId: string, mode: CliPermissionMode): boolean {
+    const caps = this.caps.get(deviceId);
+    if (!caps) return true;
+    const basic = CLI_BASIC_PERMISSION_MODES.includes(mode);
+    return hasCliFeature(caps, "permissions") && (basic || hasCliFeature(caps, "permissionModes"));
+  }
+
   private launchOptions(deviceId: string, launch: CliLaunchOptions): CliLaunchOptions {
     const caps = this.caps.get(deviceId);
     const options: CliLaunchOptions = {
@@ -2159,8 +2222,14 @@ export class CliAgentHub {
     };
     if (Object.keys(options).length && caps && !hasCliFeature(caps, "launchOptions")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
     const basic = launch.permissions !== undefined && CLI_BASIC_PERMISSION_MODES.includes(launch.permissions);
-    if (launch.permissions !== undefined && (!caps || (hasCliFeature(caps, "permissions") && (basic || hasCliFeature(caps, "permissionModes"))))) {
-      options.permissions = launch.permissions;
+    if (launch.permissions !== undefined) {
+      if (!caps || (hasCliFeature(caps, "permissions") && (basic || hasCliFeature(caps, "permissionModes")))) {
+        options.permissions = launch.permissions;
+      } else if (hasCliFeature(caps, "accounts")) {
+        // An accounts-capable device that lacks the requested permission capability must refuse
+        // instead of silently dropping a tightened mode (e.g. `ask`/`readonly`) back to default `full`.
+        throw new CliOpError("invalid", "目标设备不支持所选权限模式");
+      }
     }
     return options;
   }
@@ -2249,6 +2318,11 @@ export class CliAgentHub {
     if (!this.caps.has(parsed.deviceId)) throw new CliOpError("device_offline");
     this.requireFeature(parsed.deviceId, "sessionManage");
     await this.op(actor, parsed.deviceId, key, "delete", { ref: parsed.ref });
+    this.purgeSessionCache(key);
+  }
+
+  /** Idempotently removes a native session row and its runtime caches from Core. */
+  purgeSessionCache(key: string): void {
     const existed = !!this.sessionRow(key);
     this.store.run("DELETE FROM cli_agent_sessions WHERE key=?", key);
     this.writerUnknown.delete(key);
@@ -2274,10 +2348,74 @@ export class CliAgentHub {
   }
 
   /** The model picker rows of one CLI on a computer; an executor without `models` is refused (the page keeps its own list). */
-  async models(actor: string, deviceId: string, engine: CliEngine): Promise<CliModelCatalog> {
+  async models(actor: string, deviceId: string, engine: CliEngine, accountId?: string): Promise<CliModelCatalog> {
     const caps = this.caps.get(deviceId);
     if (caps && !hasCliFeature(caps, "models")) throw new CliOpError("invalid", CLI_OUTDATED_TEXT);
-    return this.op(actor, deviceId, null, "models", { engine });
+    const passAccount = accountId && (!caps || hasCliFeature(caps, "accounts")) ? { accountId } : {};
+    return this.op(actor, deviceId, null, "models", { engine, ...passAccount });
+  }
+
+  /** Cached CLI accounts known for one device (updated on connect and mutation). */
+  accounts(deviceId: string): CliAccountView[] {
+    return this.loadAccounts(deviceId);
+  }
+
+  isDeviceOnline(deviceId: string): boolean {
+    return this.caps.has(deviceId);
+  }
+
+  async upsertAccount(actor: string, deviceId: string, input: CliAccountUpsertInput): Promise<CliOpResult["account_upsert"]> {
+    this.requireFeature(deviceId, "accounts");
+    return this.op(actor, deviceId, null, "account_upsert", input);
+  }
+
+  async removeAccount(actor: string, deviceId: string, accountId: string): Promise<CliOpResult["account_remove"]> {
+    this.requireFeature(deviceId, "accounts");
+    return this.op(actor, deviceId, null, "account_remove", { id: accountId });
+  }
+
+  async setDefaultAccount(actor: string, deviceId: string, accountId: string): Promise<CliOpResult["account_set_default"]> {
+    this.requireFeature(deviceId, "accounts");
+    return this.op(actor, deviceId, null, "account_set_default", { id: accountId });
+  }
+
+  async probeAccounts(actor: string, deviceId: string, accountId?: string, includeQuota?: boolean): Promise<CliOpResult["account_probe"]> {
+    this.requireFeature(deviceId, "accounts");
+    const result = await this.op(actor, deviceId, null, "account_probe", {
+      ...(accountId ? { id: accountId } : {}),
+      ...(includeQuota !== undefined ? { includeQuota } : {}),
+    });
+    this.onAccountsMessage(deviceId, result.accounts);
+    return result;
+  }
+
+  async authStart(actor: string, deviceId: string, input: CliAuthStartInput): Promise<CliOpResult["auth_start"]> {
+    this.requireFeature(deviceId, "accounts");
+    const result = await this.op(actor, deviceId, null, "auth_start", input);
+    this.onAuthMessage(deviceId, result.flow);
+    return result;
+  }
+
+  async authSubmit(actor: string, deviceId: string, input: CliAuthSubmitInput): Promise<CliOpResult["auth_submit"]> {
+    this.requireFeature(deviceId, "accounts");
+    const result = await this.op(actor, deviceId, null, "auth_submit", input);
+    this.onAuthMessage(deviceId, result.flow);
+    return result;
+  }
+
+  getAuthFlow(deviceId: string, flowId: string): CliAuthFlowView | null {
+    return this.activeAuthFlows.get(`${deviceId}\0${flowId}`) ?? null;
+  }
+
+  async authCancel(actor: string, deviceId: string, flowId: string): Promise<CliOpResult["auth_cancel"]> {
+    this.requireFeature(deviceId, "accounts");
+    return this.op(actor, deviceId, null, "auth_cancel", { flowId });
+  }
+
+  async stopSession(actor: string, key: string, force = false): Promise<CliOpResult["stop_session"]> {
+    const parsed = this.requireKey(key);
+    this.requireFeature(parsed.deviceId, "accounts");
+    return this.op(actor, parsed.deviceId, key, "stop_session", { ref: parsed.ref, ...(force ? { force: true } : {}) });
   }
 
   /** Puts a file on the session's computer for the CLI to read; the answer is its absolute path there. */
@@ -2316,12 +2454,13 @@ export class CliAgentHub {
     }
   }
 
-  async continueSession(actor: string, key: string, launch: CliLaunchOptions = {}): Promise<{ key: CliSessionKey; terminal?: string }> {
+  async continueSession(actor: string, key: string, launch: CliLaunchOptions = {}, accountId?: string): Promise<{ key: CliSessionKey; terminal?: string }> {
     const parsed = this.requireKey(key);
+    if (accountId !== undefined) this.requireFeature(parsed.deviceId, "accounts");
     const remembered = launch.permissions ?? this.sessionPermissions.get(key);
     const effectiveLaunch: CliLaunchOptions = remembered !== undefined ? { ...launch, permissions: remembered } : launch;
     const options = this.launchOptions(parsed.deviceId, effectiveLaunch);
-    const result = await this.op(actor, parsed.deviceId, key, "continue", { ref: parsed.ref, ...options });
+    const result = await this.op(actor, parsed.deviceId, key, "continue", { ref: parsed.ref, ...(accountId ? { accountId } : {}), ...options });
     return { key: cliKey(parsed.deviceId, result.ref), terminal: result.terminal };
   }
 
@@ -2550,6 +2689,7 @@ export class CliAgentHub {
     if (row.terminal !== null) view.terminal = String(row.terminal);
     if (row.model !== null) view.model = String(row.model);
     if (row.cli_version !== null) view.cliVersion = String(row.cli_version);
+    if (row.account_id !== null && row.account_id !== undefined) view.accountId = String(row.account_id);
     const via = this.sendVia.get(key);
     if (via) view.sendVia = via;
     const place = this.placement.get(key);
@@ -2615,13 +2755,175 @@ export class CliAgentHub {
       .filter((row) => ids.has(String(row.id)))
       .map((row) => {
         const id = String(row.id), live = this.caps.get(id);
-        return { id, name: String(row.name), online: !!live, cliAgents: live ?? this.lastCaps.get(id) ?? null };
+        const supportsAccounts = live ? hasCliFeature(live, "accounts") : false;
+        const accounts = supportsAccounts ? this.loadAccounts(id) : [];
+        return { id, name: String(row.name), online: !!live, cliAgents: live ?? this.lastCaps.get(id) ?? null, ...(accounts.length ? { accounts } : {}) };
       });
   }
 
+  private loadAccounts(deviceId: string): CliAccountView[] {
+    const rows = this.store.all(
+      "SELECT * FROM cli_agent_accounts WHERE device_id=? ORDER BY engine, is_default DESC, built_in DESC, lower(name)",
+      deviceId,
+    );
+    return rows.map((row) => {
+      let weekly: CliAccountWeeklyWindow[] | undefined;
+      if (typeof row.quota_json === "string" && row.quota_json) {
+        try {
+          const parsed = JSON.parse(row.quota_json);
+          if (Array.isArray(parsed)) {
+            const valid = parsed.map(parseCliAccountWeeklyWindow).filter((w): w is CliAccountWeeklyWindow => w !== null);
+            if (valid.length) weekly = valid;
+          }
+        } catch { /* ignore malformed cached quota */ }
+      }
+      return {
+        id: String(row.account_id),
+        deviceId,
+        engine: row.engine as CliAccountEngine,
+        name: String(row.name),
+        builtIn: row.built_in === 1,
+        isDefault: row.is_default === 1,
+        sharedHome: row.shared_home === 1,
+        continuationKey: String(row.continuation_key),
+        dirLabel: String(row.dir_label ?? ""),
+        status: row.status as CliAccountView["status"],
+        ...(row.status_detail !== null && row.status_detail !== undefined ? { statusDetail: String(row.status_detail) } : {}),
+        ...(weekly ? { weekly } : {}),
+      };
+    });
+  }
+
+  private onAccountsMessage(deviceId: string, accounts: readonly CliAccountView[]) {
+    const ts = now();
+    const stamped = accounts.map((acc) => ({ ...acc, deviceId }));
+    this.store.transaction(() => {
+      this.store.run("DELETE FROM cli_agent_accounts WHERE device_id=?", deviceId);
+      for (const acc of stamped) {
+        this.store.insert("cli_agent_accounts", {
+          device_id: deviceId,
+          account_id: acc.id,
+          engine: acc.engine,
+          name: acc.name,
+          built_in: acc.builtIn ? 1 : 0,
+          is_default: acc.isDefault ? 1 : 0,
+          shared_home: acc.sharedHome ? 1 : 0,
+          continuation_key: acc.continuationKey,
+          dir_label: acc.dirLabel ?? "",
+          status: acc.status,
+          status_detail: acc.statusDetail ?? null,
+          quota_json: acc.weekly?.length ? JSON.stringify(acc.weekly) : null,
+          updated_at: ts,
+        });
+      }
+    });
+    const message: ServerMessage = { type: "cli.accounts", deviceId, accounts: stamped };
+    for (const listener of [...this.accountListeners]) {
+      try { listener(message); } catch { /* ignore a broken listener */ }
+    }
+    this.emitList({ upserts: [], removes: [], devices: this.listDevices() });
+  }
+
+  private onAuthMessage(deviceId: string, rawFlow: CliAuthFlowView) {
+    const flow: CliAuthFlowView = { ...rawFlow, deviceId };
+    const mapKey = `${deviceId}\0${flow.flowId}`;
+    const existing = this.activeAuthFlows.get(mapKey);
+    if (existing) {
+      if (flow.updatedAt < existing.updatedAt) return;
+      const existingTerminal = existing.phase === "succeeded" || existing.phase === "failed" || existing.phase === "cancelled";
+      const nextTerminal = flow.phase === "succeeded" || flow.phase === "failed" || flow.phase === "cancelled";
+      if (existingTerminal && !nextTerminal && flow.accountId === existing.accountId && flow.updatedAt === existing.updatedAt) return;
+      if (existingTerminal && !nextTerminal && flow.phase !== "starting") return;
+    }
+    this.activeAuthFlows.set(mapKey, flow);
+    if (flow.phase === "succeeded" || flow.phase === "failed" || flow.phase === "cancelled") {
+      // Keep terminal flow briefly so polling clients can observe it, then prune.
+      const timer = setTimeout(() => {
+        if (this.activeAuthFlows.get(mapKey) === flow) this.activeAuthFlows.delete(mapKey);
+      }, 60_000);
+      timer.unref?.();
+    }
+    const message: ServerMessage = { type: "cli.auth", flow };
+    for (const listener of [...this.authListeners]) {
+      try { listener(message); } catch { /* ignore a broken listener */ }
+    }
+  }
+
+  private failDeviceAuthFlows(deviceId: string, error: string) {
+    const prefix = `${deviceId}\0`;
+    const ts = now();
+    for (const [key, flow] of [...this.activeAuthFlows.entries()]) {
+      if (!key.startsWith(prefix)) continue;
+      if (flow.phase === "succeeded" || flow.phase === "failed" || flow.phase === "cancelled") continue;
+      this.onAuthMessage(deviceId, { ...flow, phase: "failed", error, errorCode: "failed", updatedAt: ts });
+    }
+  }
+
+  private foldedKeys(): Set<string> {
+    return this.workbench?.foldedSessionKeys?.() ?? new Set<string>();
+  }
+
+  holdHandoffStart(deviceId: string, engine: CliEngine, cwd: string): { release: (committedKey?: string) => void } {
+    const token = id();
+    const existingKeys = new Set(
+      this.store.all("SELECT key FROM cli_agent_sessions WHERE device_id=? AND engine=?", deviceId, engine).map((r) => String(r.key)),
+    );
+    this.heldStarts.set(token, { deviceId, engine, cwd, existingKeys, buffered: new Map() });
+    return {
+      release: (committedKey?: string) => {
+        const entry = this.heldStarts.get(token);
+        if (!entry) return;
+        this.heldStarts.delete(token);
+        if (committedKey) {
+          entry.buffered.delete(committedKey);
+          for (const other of this.heldStarts.values()) {
+            other.buffered.delete(committedKey);
+            other.existingKeys.add(committedKey);
+          }
+        }
+        const remaining = [...entry.buffered.values()];
+        if (remaining.length) this.emitList({ upserts: remaining, removes: [] });
+      },
+    };
+  }
+
+  emitSessionDelta(upsertKeys: readonly string[], removeKeys: readonly string[]) {
+    for (const key of upsertKeys) {
+      for (const h of this.heldStarts.values()) {
+        h.buffered.delete(key);
+        h.existingKeys.add(key);
+      }
+    }
+    const upserts = upsertKeys.map((key) => this.viewOf(key)).filter((view): view is CliSessionView => view !== null);
+    const removes = removeKeys.map(asKey);
+    // Bypass unrelated concurrent holds so a committed handoff replacement is never swallowed.
+    if (upserts.length || removes.length) this.emitList({ upserts, removes }, true);
+    this.refreshSummary();
+  }
+
   list(): { devices: CliDeviceView[]; sessions: CliSessionView[] } {
-    const rows = this.store.all("SELECT * FROM cli_agent_sessions ORDER BY last_activity_at DESC,key LIMIT ?", CLI_LIMITS.listSessions);
-    return { devices: this.listDevices(rows), sessions: rows.map((row) => this.view(row)) };
+    const rows = this.store.all(
+      `SELECT * FROM cli_agent_sessions
+       WHERE key NOT IN (
+         SELECT s.session_key FROM cli_agent_workbench_segments s
+         JOIN cli_agent_workbench w ON w.id = s.workbench_id
+         WHERE w.deleted_at IS NULL AND w.session_key IS NOT NULL AND s.session_key != w.session_key
+       )
+       AND key NOT IN (
+         SELECT session_key FROM cli_agent_abandoned_starts WHERE session_key IS NOT NULL
+       )
+       ORDER BY last_activity_at DESC,key LIMIT ?`,
+      CLI_LIMITS.listSessions,
+    );
+    const allDeviceRows = this.store.all("SELECT DISTINCT device_id FROM cli_agent_sessions");
+    const heldBuffered = new Set<string>();
+    for (const h of this.heldStarts.values()) {
+      for (const k of h.buffered.keys()) heldBuffered.add(k);
+    }
+    return {
+      devices: this.listDevices(allDeviceRows),
+      sessions: rows.filter((row) => !heldBuffered.has(String(row.key))).map((row) => this.view(row)),
+    };
   }
 
   /** Visible, non-archived sessions without the extra device metadata query. */
@@ -2704,9 +3006,11 @@ export class CliAgentHub {
     let waiting = 0, running = 0;
     // A session with a visible pending permission, question, or secret card is waiting for the user whatever state the file says.
     const asked = new Set(this.requests().map((card) => String(card.key)));
+    const folded = this.foldedKeys();
     for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0")) {
-      if (!this.caps.has(String(row.device_id)) || this.archivedKeys.has(String(row.key))) continue;
-      if (row.state === "waiting" || asked.has(String(row.key))) waiting++;
+      const k = String(row.key);
+      if (!this.caps.has(String(row.device_id)) || this.archivedKeys.has(k) || folded.has(k)) continue;
+      if (row.state === "waiting" || asked.has(k)) waiting++;
       else if (row.state === "running") running++;
     }
     return { waiting, running };
@@ -2720,11 +3024,13 @@ export class CliAgentHub {
     }
     const asked = new Set(this.store.all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'").map((row) => String(row.session_key)));
     for (const card of this.secretRequestsProvider?.() ?? []) asked.add(card.key);
+    const folded = this.foldedKeys();
     for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0")) {
+      const k = String(row.key);
       const deviceId = String(row.device_id);
       const bucket = out.get(deviceId);
-      if (!bucket || this.archivedKeys.has(String(row.key))) continue;
-      if (row.state === "running" || row.state === "waiting" || asked.has(String(row.key))) {
+      if (!bucket || this.archivedKeys.has(k) || folded.has(k)) continue;
+      if (row.state === "running" || row.state === "waiting" || asked.has(k)) {
         bucket.activeSessions++;
       }
     }
@@ -2759,15 +3065,42 @@ export class CliAgentHub {
       this.emitList({upserts:[], removes:[], summarySettingsChanged:true});
   }
 
-  private emitList(delta: ListDelta) {
+  private emitList(delta: ListDelta, bypassHold = false) {
+    let upserts = delta.upserts;
+    if (upserts.length) {
+      const folded = this.foldedKeys();
+      if (folded.size || (!bypassHold && this.heldStarts.size)) {
+        const next: CliSessionView[] = [];
+        for (const item of upserts) {
+          if (folded.has(item.key)) continue;
+          let held = false;
+          if (!bypassHold) {
+            for (const h of this.heldStarts.values()) {
+              if (h.deviceId === item.deviceId && h.engine === item.engine && !h.existingKeys.has(item.key)) {
+                h.buffered.set(item.key, item);
+                held = true;
+                break;
+              }
+            }
+          }
+          if (!held) next.push(item);
+        }
+        upserts = next;
+      }
+    }
+    if (!upserts.length && !delta.removes.length && !delta.devices && !delta.summarySettingsChanged) return;
+    const filtered: ListDelta = { ...delta, upserts };
     for (const listener of [...this.listListeners]) {
-      try { listener(delta); } catch { /* ignore a broken listener */ }
+      try { listener(filtered); } catch { /* ignore a broken listener */ }
     }
   }
 
   /** A device went online or offline: its sessions flip `online` and its row in the device list changes. */
   private emitDeviceDelta(deviceId: string) {
-    const upserts = this.store.all("SELECT * FROM cli_agent_sessions WHERE device_id=?", deviceId).map((row) => this.view(row));
+    const folded = this.foldedKeys();
+    const upserts = this.store.all("SELECT * FROM cli_agent_sessions WHERE device_id=?", deviceId)
+      .filter((row) => !folded.has(String(row.key)))
+      .map((row) => this.view(row));
     this.emitList({ upserts, removes: [], devices: this.listDevices() });
   }
 

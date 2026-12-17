@@ -1,0 +1,558 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Check, Copy, ExternalLink, KeyRound, LoaderCircle, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import {
+  CLI_ACCOUNT_ENGINES,
+  type CliAccountEngine,
+  type CliAccountView,
+  type CliAuthFlowView,
+  type CliAuthMethod,
+} from "../../../shared/cli-agents";
+import {
+  authCancel,
+  authStart,
+  authSubmit,
+  cliErrorText,
+  fetchAccounts,
+  probeAccounts,
+  removeAccount,
+  setDefaultAccount,
+  upsertAccount,
+} from "./api";
+import { CliStream } from "./stream";
+import { AGENT_LABEL } from "./session-model";
+import { HarnessMark } from "./tokendance/HarnessMark";
+import { AccountWeeklyQuota, accountStatusMeta } from "./AccountWeeklyQuota";
+import "./cli-accounts.css";
+
+export interface AccountManagerDialogProps {
+  deviceId: string;
+  deviceName: string;
+  isCurrentDevice?: boolean;
+  initialAccounts?: readonly CliAccountView[];
+  /** Optional shared stream from CliAgentsWorkspace; when omitted, an ephemeral stream is used while open. */
+  stream?: CliStream;
+  /** Jump directly into the login screen for this account. */
+  initialAuthAccountId?: string;
+  onAccountsChange?(accounts: CliAccountView[]): void;
+  onClose(): void;
+}
+
+type View =
+  | { kind: "list" }
+  | { kind: "form"; engine: CliAccountEngine; editing?: CliAccountView }
+  | { kind: "auth"; account: CliAccountView }
+  | { kind: "confirmRemove"; account: CliAccountView };
+
+export function AccountManagerDialog({
+  deviceId,
+  deviceName,
+  isCurrentDevice = false,
+  initialAccounts,
+  stream,
+  initialAuthAccountId,
+  onAccountsChange,
+  onClose,
+}: AccountManagerDialogProps) {
+  const [accounts, setAccounts] = useState<CliAccountView[]>(() => [...(initialAccounts ?? [])]);
+  const [view, setView] = useState<View>(() => {
+    if (initialAuthAccountId && initialAccounts) {
+      const found = initialAccounts.find((a) => a.id === initialAuthAccountId);
+      if (found) return { kind: "auth", account: found };
+    }
+    return { kind: "list" };
+  });
+  const [probing, setProbing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [flow, setFlow] = useState<CliAuthFlowView | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  // Form state
+  const [name, setName] = useState("");
+  const [sharedHome, setSharedHome] = useState(true);
+  const [configDir, setConfigDir] = useState("");
+  const [mainDir, setMainDir] = useState("");
+
+  // Auth input state
+  const [codexMethod, setCodexMethod] = useState<CliAuthMethod>("device");
+  const [claudeType, setClaudeType] = useState<"sub" | "console">("sub");
+  const [authInput, setAuthInput] = useState("");
+
+  const expectedFlowRef = useRef<{ deviceId: string; accountId: string; flowId: string } | null>(null);
+  const onAccountsChangeRef = useRef(onAccountsChange);
+  onAccountsChangeRef.current = onAccountsChange;
+
+  const updateAccounts = useCallback((next: CliAccountView[]) => {
+    setAccounts(next);
+    onAccountsChangeRef.current?.(next);
+  }, []);
+
+  const refresh = useCallback(async (probe: boolean) => {
+    setProbing(true);
+    setError("");
+    try {
+      const next = probe ? await probeAccounts(deviceId, undefined, true) : await fetchAccounts(deviceId);
+      updateAccounts(next);
+    } catch (err) {
+      setError(cliErrorText(err, "读取账号失败"));
+    } finally {
+      setProbing(false);
+    }
+  }, [deviceId, updateAccounts]);
+
+  useEffect(() => {
+    void refresh(true);
+  }, [refresh]);
+
+  useEffect(() => {
+    const owned = !stream;
+    const s = stream ?? new CliStream();
+    const off = s.on((event) => {
+      if (event.type !== "message") return;
+      const msg = event.message;
+      if (msg.type === "cli.accounts" && msg.deviceId === deviceId) {
+        updateAccounts(msg.accounts);
+      } else if (msg.type === "cli.auth") {
+        const expected = expectedFlowRef.current;
+        // Strictly ignore cli.auth events unless deviceId, accountId, AND flowId all match our initiated flow.
+        if (!expected || msg.flow.deviceId !== expected.deviceId || msg.flow.accountId !== expected.accountId || msg.flow.flowId !== expected.flowId) {
+          return;
+        }
+        setFlow((curr) => (curr && curr.flowId === msg.flow.flowId && curr.updatedAt > msg.flow.updatedAt ? curr : msg.flow));
+        if (msg.flow.phase === "succeeded") {
+          expectedFlowRef.current = null;
+          void refresh(false);
+        } else if (msg.flow.phase === "failed" || msg.flow.phase === "cancelled") {
+          expectedFlowRef.current = null;
+        }
+      }
+    });
+    const release = owned ? s.subscribeList() : undefined;
+    if (owned) s.start();
+    return () => {
+      off();
+      release?.();
+      if (owned) s.stop();
+    };
+  }, [stream, deviceId, updateAccounts, refresh]);
+
+  const cancelActiveFlow = useCallback(async () => {
+    const expected = expectedFlowRef.current;
+    if (!expected) return;
+    expectedFlowRef.current = null;
+    await authCancel(expected.deviceId, expected.flowId).catch(() => undefined);
+  }, []);
+
+  const handleClose = useCallback(() => {
+    void cancelActiveFlow();
+    onClose();
+  }, [cancelActiveFlow, onClose]);
+
+  const openForm = (engine: CliAccountEngine, editing?: CliAccountView) => {
+    setError("");
+    setName(editing?.name ?? "");
+    setSharedHome(editing ? editing.sharedHome : engine === "codex");
+    setConfigDir("");
+    setMainDir("");
+    setView({ kind: "form", engine, editing });
+  };
+
+  const openAuth = (account: CliAccountView) => {
+    setError("");
+    setFlow(null);
+    setAuthInput("");
+    setCopied(false);
+    setCodexMethod("device");
+    setClaudeType("sub");
+    setView({ kind: "auth", account });
+  };
+
+  const submitForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (view.kind !== "form" || busy) return;
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError("请输入账号名称");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const saved = await upsertAccount(deviceId, {
+        ...(view.editing ? { id: view.editing.id } : {}),
+        engine: view.engine,
+        name: trimmed,
+        ...(view.engine === "codex" ? { sharedHome } : {}),
+        ...(configDir.trim() ? { configDir: configDir.trim() } : {}),
+        ...(view.engine === "codex" && mainDir.trim() ? { mainDir: mainDir.trim() } : {}),
+      });
+      await refresh(false);
+      if (!view.editing && saved.status !== "ok") {
+        openAuth(saved);
+      } else {
+        setView({ kind: "list" });
+      }
+    } catch (err) {
+      setError(cliErrorText(err, "保存账号失败"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSetDefault = async (account: CliAccountView) => {
+    setBusy(true);
+    setError("");
+    try {
+      await setDefaultAccount(deviceId, account.id);
+      await refresh(false);
+    } catch (err) {
+      setError(cliErrorText(err, "设置默认失败"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async (account: CliAccountView) => {
+    setBusy(true);
+    setError("");
+    try {
+      await removeAccount(deviceId, account.id);
+      await refresh(false);
+      setView({ kind: "list" });
+    } catch (err) {
+      setError(cliErrorText(err, "移除账号失败"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startAuth = async (account: CliAccountView, method: CliAuthMethod, cType?: "sub" | "console") => {
+    setBusy(true);
+    setError("");
+    setAuthInput("");
+    setCopied(false);
+    try {
+      await cancelActiveFlow();
+      const flowId = crypto.randomUUID();
+      expectedFlowRef.current = { deviceId, accountId: account.id, flowId };
+      const started = await authStart(deviceId, {
+        flowId,
+        accountId: account.id,
+        method,
+        ...(account.engine === "claude" && cType ? { claudeType: cType } : {}),
+      });
+      if (expectedFlowRef.current?.flowId !== flowId) return;
+      setFlow((curr) => (curr && curr.flowId === started.flowId && curr.updatedAt > started.updatedAt ? curr : started));
+      if (["succeeded", "failed", "cancelled"].includes(started.phase)) {
+        expectedFlowRef.current = null;
+      }
+    } catch (err) {
+      expectedFlowRef.current = null;
+      setError(cliErrorText(err, "启动登录失败"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitAuthValue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const expected = expectedFlowRef.current;
+    if (!flow || !expected || flow.flowId !== expected.flowId || busy || !authInput.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await authSubmit(deviceId, { flowId: flow.flowId, value: authInput.trim() });
+      if (expectedFlowRef.current?.flowId === updated.flowId) {
+        setFlow((curr) => (curr && curr.flowId === updated.flowId && curr.updatedAt > updated.updatedAt ? curr : updated));
+        if (updated.phase === "succeeded") {
+          expectedFlowRef.current = null;
+          void refresh(false);
+        } else if (updated.phase === "failed" || updated.phase === "cancelled") {
+          expectedFlowRef.current = null;
+        }
+      }
+      setAuthInput("");
+    } catch (err) {
+      setError(cliErrorText(err, "提交失败"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch { /* ignore */ }
+  };
+
+  const grouped = useMemo(() => {
+    return CLI_ACCOUNT_ENGINES.map((engine) => ({
+      engine,
+      label: AGENT_LABEL[engine],
+      items: accounts.filter((a) => a.engine === engine),
+    }));
+  }, [accounts]);
+
+  const title = view.kind === "list"
+    ? `${deviceName} · 账号`
+    : view.kind === "form"
+      ? (view.editing ? `编辑 ${view.editing.name}` : `添加 ${AGENT_LABEL[view.engine]} 账号`)
+      : view.kind === "auth"
+        ? `登录 ${view.account.name}`
+        : `移除 ${view.account.name}`;
+
+  return (
+    <div
+      className="na-acc-backdrop"
+      onClick={(e) => { if (e.target === e.currentTarget && !busy) handleClose(); }}
+      onKeyDown={(e) => { if (e.key === "Escape" && !busy) { e.stopPropagation(); handleClose(); } }}
+    >
+      <div className="na-acc-dialog" role="dialog" aria-modal="true" aria-label={title}>
+        <header className="na-acc-head">
+          <div className="na-acc-head-title">
+            {view.kind !== "list" && (
+              <button
+                type="button"
+                className="na-acc-btn is-icon"
+                aria-label="返回"
+                onClick={() => { void cancelActiveFlow(); setFlow(null); setError(""); setView({ kind: "list" }); }}
+              >
+                <ArrowLeft size={16} />
+              </button>
+            )}
+            <h2>{title}</h2>
+          </div>
+          <div className="na-acc-head-actions">
+            {view.kind === "list" && (
+              <button type="button" className="na-acc-btn is-icon" aria-label="刷新" disabled={probing} onClick={() => void refresh(true)}>
+                <RefreshCw size={15} className={probing ? "na-busy-icon" : undefined} />
+              </button>
+            )}
+            <button type="button" className="na-acc-btn is-icon" aria-label="关闭" onClick={handleClose}>
+              <X size={16} />
+            </button>
+          </div>
+        </header>
+
+        <div className="na-acc-body">
+          {error && <div className="na-acc-error" role="alert">{error}</div>}
+
+          {view.kind === "list" && grouped.map(({ engine, label, items }) => (
+            <section key={engine} className="na-acc-group">
+              <div className="na-acc-group-head">
+                <span className="na-acc-group-title">
+                  <HarnessMark agentId={engine} size="sm" />
+                  {label}
+                </span>
+                <button type="button" className="na-acc-btn" onClick={() => openForm(engine)}>
+                  <Plus size={13} />添加
+                </button>
+              </div>
+              {items.length === 0 ? (
+                <div className="na-acc-card-sub">{probing ? "检测中…" : "暂无账号"}</div>
+              ) : items.map((acc) => {
+                const st = accountStatusMeta(acc.status);
+                return (
+                  <div key={acc.id} className="na-acc-card">
+                    <div className="na-acc-card-main">
+                      <div className="na-acc-row-head">
+                        <span className="na-acc-row-name">{acc.name}</span>
+                        {acc.isDefault && <span className="na-acc-tag">默认</span>}
+                        {engine === "codex" && acc.sharedHome && !acc.builtIn && <span className="na-acc-tag">共享会话</span>}
+                        {st && <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span>}
+                      </div>
+                      {(acc.dirLabel || acc.statusDetail) && (
+                        <div className="na-acc-card-sub" title={acc.statusDetail || acc.dirLabel}>
+                          {acc.statusDetail || acc.dirLabel}
+                        </div>
+                      )}
+                      <AccountWeeklyQuota weekly={acc.weekly} />
+                    </div>
+                    <div className="na-acc-card-actions">
+                      {!acc.isDefault && (
+                        <button type="button" className="na-acc-btn" disabled={busy} onClick={() => void handleSetDefault(acc)}>
+                          设为默认
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`na-acc-btn${acc.status !== "ok" ? " is-primary" : ""}`}
+                        disabled={busy}
+                        onClick={() => openAuth(acc)}
+                        title={acc.status === "ok" ? "重新登录" : "登录"}
+                      >
+                        <KeyRound size={13} />
+                        {acc.status === "ok" ? "重登" : "登录"}
+                      </button>
+                      <button type="button" className="na-acc-btn is-icon" aria-label="编辑" disabled={busy} onClick={() => openForm(engine, acc)}>
+                        <Pencil size={13} />
+                      </button>
+                      {!acc.builtIn && (
+                        <button type="button" className="na-acc-btn is-icon is-danger" aria-label="移除" disabled={busy} onClick={() => { setError(""); setView({ kind: "confirmRemove", account: acc }); }}>
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </section>
+          ))}
+
+          {view.kind === "form" && (
+            <form className="na-acc-form" onSubmit={(e) => void submitForm(e)}>
+              <label className="na-acc-field">
+                <span>名称</span>
+                <input autoFocus maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="如：工作、个人" />
+              </label>
+              {view.engine === "codex" && !view.editing?.builtIn && (
+                <label className="na-acc-toggle">
+                  <span>共享会话历史</span>
+                  <input type="checkbox" checked={sharedHome} onChange={(e) => setSharedHome(e.target.checked)} />
+                </label>
+              )}
+              {!view.editing?.builtIn && (
+                <details className="na-acc-advanced">
+                  <summary>高级选项</summary>
+                  <div className="na-acc-advanced-body">
+                    <label className="na-acc-field">
+                      <span>{view.engine === "codex" ? (sharedHome ? "凭证目录" : "CODEX_HOME") : "配置目录"}</span>
+                      <input value={configDir} onChange={(e) => setConfigDir(e.target.value)} placeholder="留空自动管理，或填已有目录复用登录" />
+                    </label>
+                    {view.engine === "codex" && sharedHome && (
+                      <label className="na-acc-field">
+                        <span>主目录</span>
+                        <input value={mainDir} onChange={(e) => setMainDir(e.target.value)} placeholder="默认 ~/.codex" />
+                      </label>
+                    )}
+                  </div>
+                </details>
+              )}
+              <div className="na-acc-foot">
+                <button type="button" className="na-acc-btn" disabled={busy} onClick={() => setView({ kind: "list" })}>取消</button>
+                <button type="submit" className="na-acc-btn is-primary" disabled={busy}>{busy ? "保存中…" : "保存"}</button>
+              </div>
+            </form>
+          )}
+
+          {view.kind === "auth" && (
+            <div className="na-acc-form">
+              {view.account.engine === "codex" && (
+                <div className="na-acc-auth-tabs">
+                  <button type="button" className={`na-acc-btn${codexMethod === "device" ? " is-primary" : ""}`} disabled={busy} onClick={() => { void cancelActiveFlow(); setCodexMethod("device"); setFlow(null); }}>设备码</button>
+                  <button type="button" className={`na-acc-btn${codexMethod === "apikey" ? " is-primary" : ""}`} disabled={busy} onClick={() => { void cancelActiveFlow(); setCodexMethod("apikey"); setFlow(null); }}>API Key</button>
+                  {isCurrentDevice && (
+                    <button type="button" className={`na-acc-btn${codexMethod === "browser" ? " is-primary" : ""}`} disabled={busy} onClick={() => { void cancelActiveFlow(); setCodexMethod("browser"); setFlow(null); }}>本机浏览器</button>
+                  )}
+                </div>
+              )}
+
+              {view.account.engine === "claude" && (
+                <div className="na-acc-auth-tabs">
+                  <button type="button" className={`na-acc-btn${claudeType === "sub" ? " is-primary" : ""}`} disabled={busy} onClick={() => { void cancelActiveFlow(); setClaudeType("sub"); setFlow(null); }}>Claude 订阅</button>
+                  <button type="button" className={`na-acc-btn${claudeType === "console" ? " is-primary" : ""}`} disabled={busy} onClick={() => { void cancelActiveFlow(); setClaudeType("console"); setFlow(null); }}>Anthropic Console</button>
+                </div>
+              )}
+
+              {!flow && (
+                <div className="na-acc-foot">
+                  <button
+                    type="button"
+                    className="na-acc-btn is-primary"
+                    disabled={busy}
+                    onClick={() => void startAuth(
+                      view.account,
+                      view.account.engine === "codex" ? codexMethod : "oauth",
+                      view.account.engine === "claude" ? claudeType : undefined,
+                    )}
+                  >
+                    {busy ? <LoaderCircle size={14} className="na-busy-icon" /> : null}
+                    {view.account.engine === "agy" ? "使用 Google 登录" : "开始登录"}
+                  </button>
+                </div>
+              )}
+
+              {flow && flow.phase === "starting" && (
+                <div className="na-acc-card-sub"><LoaderCircle size={14} className="na-busy-icon" /> 正在连接电脑…</div>
+              )}
+
+              {flow?.url && (
+                <a className="na-acc-btn is-primary" href={flow.url} target="_blank" rel="noopener noreferrer">
+                  <ExternalLink size={14} />打开登录页面
+                </a>
+              )}
+
+              {flow?.userCode && (
+                <div className="na-acc-auth-code">
+                  <span>{flow.userCode}</span>
+                  <button type="button" className="na-acc-btn" onClick={() => void copyCode(flow.userCode!)}>
+                    {copied ? <Check size={14} /> : <Copy size={14} />}
+                    {copied ? "已复制" : "复制"}
+                  </button>
+                </div>
+              )}
+
+              {flow && flow.phase === "code_input" && (
+                <form className="na-acc-form" onSubmit={(e) => void submitAuthValue(e)}>
+                  <label className="na-acc-field">
+                    <span>{flow.method === "apikey" ? "API Key" : view.account.engine === "agy" ? "授权码或回调链接" : "授权码"}</span>
+                    <input
+                      autoFocus
+                      type={flow.method === "apikey" ? "password" : "text"}
+                      value={authInput}
+                      onChange={(e) => setAuthInput(e.target.value)}
+                      placeholder={flow.method === "apikey" ? "sk-..." : "粘贴到此处"}
+                    />
+                  </label>
+                  <div className="na-acc-foot">
+                    <button type="submit" className="na-acc-btn is-primary" disabled={busy || !authInput.trim()}>
+                      {busy ? "验证中…" : "提交"}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {flow && flow.phase === "submitting" && (
+                <div className="na-acc-card-sub"><LoaderCircle size={14} className="na-busy-icon" /> 正在完成授权…</div>
+              )}
+
+              {flow && (flow.phase === "device_code" || flow.phase === "browser") && (
+                <div className="na-acc-card-sub">等待浏览器确认…</div>
+              )}
+
+              {flow && flow.phase === "succeeded" && (
+                <div className="na-acc-foot">
+                  <span className="na-acc-tag">登录成功</span>
+                  <button type="button" className="na-acc-btn is-primary" onClick={() => { setFlow(null); setView({ kind: "list" }); }}>完成</button>
+                </div>
+              )}
+
+              {flow && (flow.phase === "failed" || flow.phase === "cancelled") && (
+                <div className="na-acc-form">
+                  {flow.error && <div className="na-acc-error">{flow.error}</div>}
+                  <div className="na-acc-foot">
+                    <button type="button" className="na-acc-btn" onClick={() => setFlow(null)}>重试</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {view.kind === "confirmRemove" && (
+            <div className="na-acc-form">
+              <div className="na-acc-card-sub">仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。</div>
+              <div className="na-acc-foot">
+                <button type="button" className="na-acc-btn" disabled={busy} onClick={() => setView({ kind: "list" })}>取消</button>
+                <button type="button" className="na-acc-btn is-danger" disabled={busy} onClick={() => void handleRemove(view.account)}>
+                  {busy ? "移除中…" : "确认移除"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

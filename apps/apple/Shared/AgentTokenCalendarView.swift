@@ -148,7 +148,7 @@ struct AgentTokenCalendarView: View {
         case 2: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xC7DDFE)), text: Color(hex: 0x19419E), border: Color(hex: 0x2563EB).opacity(0.14))
         case 3: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x8CB7FD)), text: Color(hex: 0x0F2D75), border: Color(hex: 0x2563EB).opacity(0.18))
         case 4...: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0x3569E8)), text: .white, border: Color(hex: 0x1D4ED8).opacity(0.25))
-        default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xF2F2EF)), text: Theme.nexAgentMuted, border: Color(hex: 0x1A1A17).opacity(0.04))
+        default: HeatmapTone(fill: AnyShapeStyle(Color(hex: 0xECE8DE)), text: Theme.nexAgentMuted, border: Color(hex: 0x1A1A17).opacity(0.04))
         }
     }
 

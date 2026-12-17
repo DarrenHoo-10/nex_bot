@@ -170,7 +170,7 @@ interface HeadInfo {
   model?: string;
 }
 
-async function parseHead(file: string, size: number): Promise<HeadInfo> {
+async function parseHead(file: string, size: number, onError?: (error: unknown) => void): Promise<HeadInfo> {
   let handle;
   try {
     handle = await open(file, "r");
@@ -196,7 +196,8 @@ async function parseHead(file: string, size: number): Promise<HeadInfo> {
       }
     }
     return info;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") onError?.(error);
     return { size, meta: null };
   } finally {
     await handle?.close().catch(() => {});
@@ -317,6 +318,7 @@ export interface CodexScannerOptions {
   /** tests: decides whether a rollout path from the App database exists */
   appDbFileExists?: (file: string) => boolean;
   updateNames?: (home: string, names: ReadonlyMap<string, string>) => Promise<void>;
+  onError?: (error: unknown) => void;
 }
 
 interface RolloutFile {
@@ -347,6 +349,7 @@ export class CodexScanner {
       historyDays: options.historyDays,
       maxSessions: options.maxSessions,
       ...(options.appDbFileExists ? { fileExists: options.appDbFileExists } : {}),
+      ...(options.onError ? { onError: options.onError } : {}),
     });
   }
 
@@ -474,8 +477,12 @@ export class CodexScanner {
     const cached = this.heads.get(f.file);
     // the first line never changes; a missing title or meta is looked at again when the file grew
     if (cached && (cached.firstUser || cached.size === f.size)) return cached;
-    const info = await parseHead(f.file, f.size);
-    this.heads.set(f.file, info);
+    let failed = false;
+    const info = await parseHead(f.file, f.size, (error) => {
+      failed = true;
+      this.options.onError?.(error);
+    });
+    if (!failed) this.heads.set(f.file, info);
     return info;
   }
 
@@ -496,10 +503,13 @@ export class CodexScanner {
     const cutoff = days === undefined ? Number.NEGATIVE_INFINITY : now - days * DAY_MS;
     // directory names are local dates; one day of slack covers time zones
     const dirCutoff = days === undefined ? Number.NEGATIVE_INFINITY : cutoff - 2 * DAY_MS;
+    const reportErr = (error: unknown) => {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") this.options.onError?.(error);
+    };
     const dirs: string[] = [];
-    for (const year of await numericDirs(root, 4)) {
-      for (const month of await numericDirs(path.join(root, year), 2)) {
-        for (const day of await numericDirs(path.join(root, year, month), 2)) {
+    for (const year of await numericDirs(root, 4, reportErr)) {
+      for (const month of await numericDirs(path.join(root, year), 2, reportErr)) {
+        for (const day of await numericDirs(path.join(root, year, month), 2, reportErr)) {
           const date = Date.UTC(Number(year), Number(month) - 1, Number(day));
           if (date >= dirCutoff) dirs.push(path.join(root, year, month, day));
         }
@@ -510,7 +520,8 @@ export class CodexScanner {
       let names: string[];
       try {
         names = await readdir(dir);
-      } catch {
+      } catch (error) {
+        reportErr(error);
         continue;
       }
       for (const name of names) {
@@ -519,8 +530,8 @@ export class CodexScanner {
         try {
           const info = await stat(file);
           if (info.isFile() && info.mtimeMs >= cutoff) out.push({ file, size: info.size, mtimeMs: info.mtimeMs, archived: false });
-        } catch {
-          // removed while scanning
+        } catch (error) {
+          reportErr(error);
         }
       }
     }
@@ -532,12 +543,12 @@ export class CodexScanner {
         try {
           const info = await stat(file);
           if (info.isFile()) out.push({ file, size: info.size, mtimeMs: info.mtimeMs, archived: true });
-        } catch {
-          // removed while scanning
+        } catch (error) {
+          reportErr(error);
         }
       }
-    } catch {
-      // no archived_sessions directory yet
+    } catch (error) {
+      reportErr(error);
     }
     return out;
   }
@@ -586,14 +597,15 @@ export class CodexScanner {
   }
 }
 
-async function numericDirs(dir: string, digits: number): Promise<string[]> {
+async function numericDirs(dir: string, digits: number, onError?: (error: unknown) => void): Promise<string[]> {
   try {
     const entries = await readdir(dir, { withFileTypes: true });
     return entries
       .filter((e) => e.isDirectory() && new RegExp(`^\\d{${digits}}$`).test(e.name))
       .map((e) => e.name)
       .sort();
-  } catch {
+  } catch (error) {
+    onError?.(error);
     return [];
   }
 }

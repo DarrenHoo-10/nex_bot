@@ -161,7 +161,7 @@ export interface HarnessDriver {
   /** Interrupt a session running outside nex_bot's managed terminals. */
   interruptOutside?(args: CliOpArgs["interrupt"], row: CliSessionWire): Promise<{ outcome: string } | null>;
   /** Custom model catalog provider (falls back to `cliModels(id, ...)`). */
-  models?(): Promise<CliModelCatalog>;
+  models?(accountId?: string): Promise<CliModelCatalog>;
   /** Skill catalog provider (returns null when unsupported). */
   skills?(session: CliSessionWire | undefined, cwd: string): Promise<SkillCatalog | null>;
   /** Extra environment variables merged when spawning this harness in a terminal. */

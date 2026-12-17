@@ -1,13 +1,48 @@
-import { CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, PAGE_SIZE, parseCliItems, type CliItem, type CliSessionKey, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
-import { localCacheScope, queueLocalCache, readLocalCache, removeLocalCache } from "../local-content-cache";
+import { CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, PAGE_SIZE, normalizeCliTaskItem, parseCliDeviceView, parseCliItems, parseCliSessionView, type CliDeviceView, type CliItem, type CliSessionKey, type CliSessionView, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
+import { localCacheScope, queueLocalCache, readLocalCache, removeLocalCache, removeLocalCachePrefix, setProtectedSessions } from "../local-content-cache";
 import { parseConversationItems } from "./api";
 import type { CliStream } from "./stream";
 import { sameCliItem, type TranscriptSyncState } from "./transcript";
 
+export const HOT_SESSION_LIMIT = 20;
+const DIRECTORY_CACHE_KEY = "cli-dir";
+const PREFETCH_TIMEOUT_MS = 4000;
+
 type Settings = { translationEnabled?: boolean | null; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
-export type StoredTail = Settings & { items: CliItem[]; marks: string[]; epoch?: number; view?: "conversation" };
+export type StoredTail = Settings & { items: CliItem[]; marks: string[]; epoch?: number; view?: "conversation"; syncedActivityAt?: number };
+export type StoredDirectory = { devices: CliDeviceView[]; sessions: CliSessionView[]; savedAt: number };
+export type StoredOlderPage = { items: CliItem[]; more: boolean; epoch?: number; view?: "conversation"; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; nextBefore?: string };
 export type ReadingPosition = { id: string; offset: number };
 type MemoryPage = TranscriptSyncState & Settings & { marks: string[]; refreshedAt: number; position?: ReadingPosition };
+
+const knownActivity = new Map<CliSessionKey, number>();
+
+export function recordSessionActivity(sessions: readonly { key: CliSessionKey; lastActivityAt: number }[]) {
+  for (const session of sessions) knownActivity.set(session.key, session.lastActivityAt);
+}
+
+export function selectHotSessions<T extends { key: CliSessionKey; lastActivityAt: number; archived?: boolean; hidden?: boolean }>(
+  sessions: readonly T[],
+  limit = HOT_SESSION_LIMIT,
+): T[] {
+  return sessions
+    .filter(session => !session.archived && !session.hidden)
+    .sort((a, b) => (b.lastActivityAt - a.lastActivityAt) || a.key.localeCompare(b.key))
+    .slice(0, limit);
+}
+
+export function updateProtectedSessions(
+  scope: string | undefined,
+  sessions: readonly { key: CliSessionKey; lastActivityAt: number; archived?: boolean; hidden?: boolean }[],
+) {
+  if (!scope || scope !== localCacheScope()) return;
+  const hot = selectHotSessions(sessions);
+  setProtectedSessions(scope, hot.map(session => session.key));
+}
+
+function olderPagePrefix(key: CliSessionKey): string {
+  return `cli-older:${encodeURIComponent(key)}:`;
+}
 
 // The stream is owned by one login + Core/boot/privacy generation, never by a global session ID.
 const recent = new WeakMap<CliStream, Map<CliSessionKey, MemoryPage>>();
@@ -35,9 +70,12 @@ export function cachedTranscript(stream: CliStream, key: CliSessionKey) {
 
 export function forgetTranscript(stream: CliStream, key: CliSessionKey) {
   recent.get(stream)?.delete(key);
+  knownActivity.delete(key);
   const cache = details.get(stream);
   cache?.forEach((page, id) => { if (page.key === key) cache.delete(id); });
-  removeLocalCache(localCacheScope(), `cli-tail:${key}`);
+  const scope = localCacheScope();
+  removeLocalCache(scope, `cli-tail:${key}`);
+  removeLocalCachePrefix(scope, olderPagePrefix(key));
 }
 
 export function dropMissingTranscripts(stream: CliStream, sessions: readonly { key: CliSessionKey }[]) {
@@ -100,8 +138,142 @@ export function rememberTranscript(stream: CliStream, key: CliSessionKey, page: 
   if (cache.size > 8) cache.delete(cache.keys().next().value!);
 }
 
-export function persistTranscript(scope: string | undefined, key: CliSessionKey, page: TranscriptSyncState & Settings, known?: StoredTail) {
+export async function readDirectory(scope: string): Promise<StoredDirectory | undefined> {
+  const raw = await readLocalCache<{ devices?: unknown[]; sessions?: unknown[]; savedAt?: unknown }>(scope, DIRECTORY_CACHE_KEY, true);
+  if (!raw || !Array.isArray(raw.devices) || !Array.isArray(raw.sessions) || localCacheScope() !== scope) return;
+  const devices = raw.devices.map(parseCliDeviceView).filter((row): row is CliDeviceView => row !== null);
+  const sessions = raw.sessions.map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
+  if (!devices.length && !sessions.length) return;
+  return { devices, sessions, savedAt: typeof raw.savedAt === "number" ? raw.savedAt : 0 };
+}
+
+export function persistDirectory(scope: string | undefined, devices: readonly CliDeviceView[], sessions: readonly CliSessionView[]) {
+  if (!scope || scope !== localCacheScope()) return;
+  queueLocalCache(scope, DIRECTORY_CACHE_KEY, { devices: [...devices], sessions: [...sessions], savedAt: Date.now() });
+}
+
+function isPersistableItem(item: CliItem): boolean {
+  return item.kind !== "tool" && item.kind !== "thinking" && !(item.kind === "assistant" && item.replyPhase === "commentary");
+}
+
+export async function readOlderPage(scope: string, key: CliSessionKey, before: string): Promise<StoredOlderPage | undefined> {
+  const raw = await readLocalCache<StoredOlderPage>(scope, olderPagePrefix(key) + before, true);
+  if (!raw || typeof raw.more !== "boolean" || localCacheScope() !== scope) return;
+  const items = raw.view === "conversation" ? parseConversationItems(raw.items) : parseCliItems(raw.items);
+  if (!items || items.some(item => !isPersistableItem(item))) return;
+  return {
+    items,
+    more: raw.more,
+    ...(raw.epoch !== undefined ? { epoch: raw.epoch } : {}),
+    ...(raw.view ? { view: raw.view } : {}),
+    ...(raw.translationVerdicts ? { translationVerdicts: raw.translationVerdicts } : {}),
+    ...(typeof raw.nextBefore === "string" && raw.nextBefore ? { nextBefore: raw.nextBefore } : {}),
+  };
+}
+
+export function persistOlderPage(scope: string | undefined, key: CliSessionKey, before: string, page: StoredOlderPage) {
+  if (!scope || scope !== localCacheScope() || !before) return;
+  const items = page.items.filter(isPersistableItem);
+  if (!items.length) return;
+  queueLocalCache(scope, olderPagePrefix(key) + before, {
+    items,
+    more: page.more,
+    ...(page.nextBefore ? { nextBefore: page.nextBefore } : {}),
+    ...(page.epoch !== undefined ? { epoch: page.epoch } : {}),
+    ...(page.view ? { view: page.view } : {}),
+    ...(page.translationVerdicts ? { translationVerdicts: page.translationVerdicts } : {}),
+  });
+}
+
+export function persistTranscript(
+  scope: string | undefined,
+  key: CliSessionKey,
+  page: TranscriptSyncState & Settings,
+  known?: StoredTail,
+  syncedActivityAt?: number,
+) {
   if (!scope || scope !== localCacheScope()) return;
   const tail = tailPage(page, PAGE_SIZE, true);
-  queueLocalCache(scope, `cli-tail:${key}`, { ...tail, marks: marksFor(tail.items, known) });
+  const activity = syncedActivityAt ?? knownActivity.get(key) ?? known?.syncedActivityAt;
+  queueLocalCache(scope, `cli-tail:${key}`, {
+    ...tail,
+    marks: marksFor(tail.items, known),
+    ...(activity !== undefined ? { syncedActivityAt: activity } : {}),
+  });
+}
+
+/** Prefetches one hot session's latest page via the existing `known` hash protocol when stale or absent. */
+export async function prefetchHotSession(
+  stream: CliStream,
+  scope: string,
+  session: { key: CliSessionKey; lastActivityAt: number },
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted || !stream.isOpen || localCacheScope() !== scope) return false;
+  const cached = await readTail(scope, session.key);
+  if (signal.aborted || !stream.isOpen || localCacheScope() !== scope) return false;
+  if (cached && cached.items.length > 0 && (cached.syncedActivityAt ?? 0) >= session.lastActivityAt) return true;
+  return await new Promise<boolean>((resolve) => {
+    let settled = false;
+    let release: (() => void) | undefined;
+    let batch: { items: CliItem[]; more?: boolean; epoch?: number; view?: "conversation" } | undefined;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      off();
+      release?.();
+      resolve(ok);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(false), PREFETCH_TIMEOUT_MS);
+    const off = stream.on((event) => {
+      if (event.type === "status" && event.status !== "open") { finish(false); return; }
+      if (event.type !== "message") return;
+      const message = event.message;
+      if (message.type !== "items" || message.key !== session.key) return;
+      if (message.snapshot) {
+        const byMark = new Map(cached?.marks.map((mark, index) => [mark, cached.items[index]]));
+        const changed = new Map(message.items.map(item => [item.id, item]));
+        const rebuilt = message.snapshot.map(mark => {
+          const entry = changed.get(mark.slice(65)) ?? byMark.get(mark);
+          return entry ? normalizeCliTaskItem(entry) : undefined;
+        });
+        if (!rebuilt.every((item): item is CliItem => item !== undefined)) { finish(false); return; }
+        const verified: StoredTail = {
+          marks: message.snapshot,
+          items: rebuilt,
+          view: message.view,
+          ...(message.epoch !== undefined ? { epoch: message.epoch } : {}),
+          translationEnabled: cached?.translationEnabled,
+        };
+        persistTranscript(scope, session.key, {
+          items: rebuilt,
+          more: message.more === true,
+          epoch: message.epoch ?? cached?.epoch ?? 0,
+          view: message.view,
+          translationEnabled: cached?.translationEnabled,
+        }, verified, session.lastActivityAt);
+        finish(true);
+        return;
+      }
+      if (message.reset) batch = { items: [], more: message.more, epoch: message.epoch, view: message.view };
+      if (!batch) return;
+      batch.items.push(...message.items);
+      if (message.continues) return;
+      const normalized = batch.items.map(normalizeCliTaskItem);
+      persistTranscript(scope, session.key, {
+        items: normalized,
+        more: batch.more === true,
+        epoch: batch.epoch ?? cached?.epoch ?? 0,
+        view: batch.view,
+        translationEnabled: cached?.translationEnabled,
+      }, cached, session.lastActivityAt);
+      finish(true);
+    });
+    signal.addEventListener("abort", onAbort, { once: true });
+    release = stream.subscribeSession(session.key, cached?.marks.filter(Boolean) ?? []);
+    if (settled) release();
+  });
 }
