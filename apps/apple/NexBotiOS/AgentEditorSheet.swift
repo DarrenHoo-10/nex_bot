@@ -55,6 +55,7 @@ struct AgentEditorSheet: View {
             }
         }
         .presentationDetents([.large])
+        .presentationCornerRadius(IOSToneRadius.xl)
         .interactiveDismissDisabled(pending)
     }
 

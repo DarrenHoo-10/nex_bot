@@ -22,7 +22,8 @@ struct DevicesView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Group {
+            VStack(alignment: .leading, spacing: 14) {
             if loaded && !listFailed && !devices.isEmpty {
                 DeviceSummaryBar(
                     onlineCount: onlineCount,
@@ -48,21 +49,23 @@ struct DevicesView: View {
         }
         .onChange(of: workspace.managedDevices, initial: true) { syncDevices() }
         .task { await poll() }
-        .confirmationDialog(
-            deleteTarget.map { DevicePresentation.deletePrompt(for: $0).title } ?? "删除设备？",
-            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
-            titleVisibility: .visible,
-            presenting: deleteTarget
-        ) { target in
-            Button("确认删除", role: .destructive) { Task { await performDelete(target) } }
-            Button("取消", role: .cancel) {}
-        } message: { target in
-            Text(DevicePresentation.deletePrompt(for: target).detail)
+        .iosToneConfirmSheet(
+            item: $deleteTarget,
+            title: { DevicePresentation.deletePrompt(for: $0).title },
+            message: { DevicePresentation.deletePrompt(for: $0).detail },
+            confirmTitle: { _ in "确认删除" },
+            destructive: true,
+            onConfirm: { target in Task { await performDelete(target) } }
+        )
         }
-        .confirmationDialog("确认该调用已停止？", isPresented: Binding(get: { reconciling != nil }, set: { if !$0 { reconciling = nil } }), titleVisibility: .visible, presenting: reconciling) { call in
-            Button("已核实停止", role: .destructive) { Task { await reconcile(call) } }
-            Button("取消", role: .cancel) {}
-        } message: { _ in Text("请先检查设备实际执行结果。确认后不会重试原操作。") }
+        .iosToneConfirmSheet(
+            item: $reconciling,
+            title: { _ in "确认该调用已停止？" },
+            message: { _ in "请先检查设备实际执行结果。确认后不会重试原操作。" },
+            confirmTitle: { _ in "已核实停止" },
+            destructive: true,
+            onConfirm: { call in Task { await reconcile(call) } }
+        )
         .onDebugUI { cmd, _ in
             if cmd == "d-reconcile" { reconciling = node?.unknownCalls.first }
         }
@@ -73,12 +76,12 @@ struct DevicesView: View {
             Text("需要核对设备执行结果").font(.subheadline.weight(.semibold))
             Text(call.argumentsText).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             if let reconcileError { InlineBanner(text: reconcileError) }
             Button("已核实停止") { reconciling = call }.buttonStyle(PillButtonStyle())
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
     // MARK: Actions

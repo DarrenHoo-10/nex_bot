@@ -102,7 +102,7 @@ private struct SearchField: View {
             }
         }
         .padding(.horizontal, 12).frame(height: 42)
-        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .iosToneInset(radius: IOSToneRadius.md)
     }
 }
 
@@ -167,7 +167,7 @@ struct ModelPickerSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .task { if models == nil { reload(force: false) } }
         .onDebugUI { cmd, arg in
             switch cmd {
@@ -192,7 +192,7 @@ struct ModelPickerSheet: View {
             .background(checked ? Theme.brandSoft : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.row)
         .accessibilityLabel(label).accessibilityAddTraits(checked ? .isSelected : [])
     }
 
@@ -243,15 +243,16 @@ struct ModelPickerField: View {
                     Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(Theme.muted)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 11).frame(maxWidth: .infinity)
-                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .iosToneInset(radius: IOSToneRadius.md)
                 .opacity(disabled ? 0.5 : 1).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).disabled(disabled)
+            .iosTonePress(.row).disabled(disabled)
             .accessibilityLabel(label).accessibilityValue(displayValue)
         }
         .sheet(isPresented: $isOpen) {
             ModelPickerSheet(title: label, value: value, emptyLabel: emptyLabel, models: models, source: source, allowCustom: allowCustom, names: names, onSelect: onChange)
                 .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+                .presentationCornerRadius(IOSToneRadius.xl)
         }
     }
 }
@@ -272,7 +273,7 @@ struct ModelMultiList: View {
         VStack(spacing: 8) {
             SearchField(text: $query)
             HStack {
-                Text("\(rows.count) 个模型 · 已选 \(selected.count)").font(.caption).foregroundStyle(Theme.muted)
+                Text("\(rows.count) 个模型 · 已选 \(selected.count)").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
                 Spacer()
             }
             ScrollView {
@@ -289,7 +290,7 @@ struct ModelMultiList: View {
                             }
                             .padding(.horizontal, 10).frame(minHeight: 44).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .iosTonePress(.row)
                         .accessibilityLabel(title).accessibilityAddTraits(checked ? .isSelected : [])
                     }
                     if rows.isEmpty { Text("没有匹配的模型").font(.footnote).foregroundStyle(Theme.muted).padding(.vertical, 20) }

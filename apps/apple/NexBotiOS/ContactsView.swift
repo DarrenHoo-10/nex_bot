@@ -8,6 +8,7 @@ struct ContactsView: View {
     @Bindable var nav: Navigation
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var showCreate = false
     @State private var createHub: CreateHubLaunch?
@@ -36,12 +37,13 @@ struct ContactsView: View {
                             onCollapse: { nav.sideRailOpen = false },
                             onSelect: { nav.selectTab($0) }
                         )
+                        .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
                     }
                     Group {
                         if isSplit {
                             NavigationSplitView {
                                 sidebarColumn
-                                    .background { WorkspaceSurface(kind: .stage) }
+                                    .background(Theme.canvas.ignoresSafeArea())
                                     .toolbar(.hidden, for: .navigationBar)
                                     .safeAreaInset(edge: .top, spacing: 0) {
                                         if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
@@ -57,7 +59,7 @@ struct ContactsView: View {
                         } else {
                             NavigationStack(path: $nav.path) {
                                 sidebarColumn
-                                    .background { WorkspaceSurface(kind: nav.rootTab == .agent ? .nexAgent : .stage) }
+                                    .background((nav.rootTab == .agent ? Theme.nexAgentCanvas : Theme.canvas).ignoresSafeArea())
                                     .toolbar(.hidden, for: .navigationBar)
                                     .navigationDestination(for: Navigation.Route.self) { route in
                                         nav.destination(for: route, model: model, workspace: workspace, agents: agents)
@@ -80,11 +82,11 @@ struct ContactsView: View {
                         )
                     }
                 }
-                .animation(.easeOut(duration: 0.24), value: nav.sideRailOpen)
+                .animation(IOSToneMotion.animation(IOSToneMotion.overlay, reduceMotion: reduceMotion), value: nav.sideRailOpen)
             } else {
                 NavigationStack(path: $nav.path) {
                     sidebarColumn
-                        .background { WorkspaceSurface(kind: nav.rootTab == .agent ? .nexAgent : .stage) }
+                        .background((nav.rootTab == .agent ? Theme.nexAgentCanvas : Theme.canvas).ignoresSafeArea())
                         .toolbar(.hidden, for: .navigationBar)
                         .navigationDestination(for: Navigation.Route.self) { route in
                             nav.destination(for: route, model: model, workspace: workspace, agents: agents)
@@ -178,7 +180,7 @@ struct ContactsView: View {
                         .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
                         .contentShape(Rectangle())
                     }
-                    Divider().padding(.horizontal, 12)
+                    Divider().overlay(Theme.hairline).padding(.horizontal, 12)
                     Button { nav.push(.library) } label: {
                         Label("知识库", systemImage: "books.vertical")
                             .padding(.horizontal, 12)
@@ -186,8 +188,8 @@ struct ContactsView: View {
                             .contentShape(Rectangle())
                     }
                 }
-                .buttonStyle(.plain).font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
-                .glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
+                .iosTonePress(.row).font(Theme.font(15, weight: .medium)).foregroundStyle(Theme.foreground)
+                .cardStyle(radius: IOSToneRadius.lg)
                 .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
                 .disabled(workspace.state == nil)
                 content
@@ -233,7 +235,7 @@ struct ContactsView: View {
                 HStack {
                     Text("对话").font(.footnote).foregroundStyle(Theme.muted)
                     Spacer()
-                    Text("\(workspace.bots.count)").font(.footnote).foregroundStyle(Theme.muted)
+                    Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
                 }
                 .frame(minHeight: WorkspaceDirectory.labelHeight)
                 if workspace.pendingApprovalCount > 0 { approvalBanner.padding(.bottom, 8) }
@@ -274,7 +276,7 @@ struct ContactsView: View {
             } label: {
                 ContactRow(bot: bot, workspace: workspace)
             }
-            .buttonStyle(.plain)
+            .iosTonePress(.row)
             .overlay(alignment: .topTrailing) {
                 if bot.row.int("memory_epoch") != nil { AssistantActionsMenu(workspace: workspace, bot: bot).padding(.trailing, 6) }
             }
@@ -301,7 +303,7 @@ struct ContactsView: View {
         VStack(spacing: 14) {
             Spacer()
             BrandMark(size: 56)
-            Text("创建你的主 Bot").font(.title3.weight(.bold))
+            Text("创建你的主 Bot").font(.title3.weight(.semibold))
             Button("创建主 Bot") { createHub = .mainBot }
                 .buttonStyle(PillButtonStyle(primary: true)).padding(.top, 6)
             Spacer()
@@ -317,7 +319,7 @@ struct ContactsView: View {
             HStack(spacing: 8) {
                 BrandMark(size: 28, agent: isAgent)
                 Text(isAgent ? "NexAgent" : "NexBot")
-                    .font(.system(size: 17, weight: .bold))
+                    .font(Theme.font(17, weight: .semibold))
                     .foregroundStyle(isAgent ? Theme.nexAgentInk : Theme.foreground)
                     .lineLimit(1)
             }
@@ -325,10 +327,13 @@ struct ContactsView: View {
             Spacer(minLength: 4)
             if !isAgent {
                 Button { createHub = .menu } label: {
+                    let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
                     Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
-                        .frame(width: 36, height: 36).glass(Circle(), strong: true, lift: .card)
+                        .frame(width: 34, height: 34)
+                        .iosToneRaised(shape)
+                        .contentShape(shape)
                 }
-                .buttonStyle(.plain)
+                .iosTonePress(.icon)
                 .accessibilityLabel("新建")
             }
         }
@@ -356,22 +361,24 @@ struct ContactsView: View {
         }
         .font(.subheadline)
         .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.actionHeight)
-        .background(Theme.wash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .iosToneInset(radius: IOSToneRadius.md)
     }
 
     private var approvalBanner: some View {
-        Button { nav.push(.approvals) } label: {
+        let shape = RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous)
+        return Button { nav.push(.approvals) } label: {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.shield").foregroundStyle(Theme.approval)
-                Text("\(workspace.pendingApprovalCount) 项待你批准").font(.subheadline.weight(.semibold))
+                Text("\(workspace.pendingApprovalCount) 项待你批准").font(.subheadline.weight(.semibold).monospacedDigit())
                 Spacer()
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
-            .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.approval.opacity(0.5)))
+            .background(Theme.approvalSoft, in: shape)
+            .overlay(shape.strokeBorder(Theme.approval.opacity(0.45), lineWidth: 0.5))
+            .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.row)
     }
 }
 
@@ -409,22 +416,21 @@ struct ContactRow: View {
                     Text(preview).font(.footnote).foregroundStyle(phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
                     Spacer(minLength: 4)
                     if let date = bot.lastMessageAt {
-                        Text(TimeFormat.formatShortTime(date)).font(.caption2).foregroundStyle(Theme.muted).fixedSize()
+                        Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
                     }
                     if bot.unreadCount > 0 {
                         Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
-                            .font(.caption2.weight(.bold)).foregroundStyle(Theme.primaryForeground)
+                            .font(.caption2.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.onInk)
                             .frame(minWidth: 18, minHeight: 18).padding(.horizontal, 2)
-                            .background(Theme.primary, in: Capsule())
+                            .background(Theme.brand, in: Capsule())
                             .accessibilityLabel("\(bot.unreadCount) 条未读")
                     }
                 }
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(Theme.glassStrong, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.glassEdge))
-        .contentShape(Rectangle())
+        .cardStyle(radius: IOSToneRadius.lg)
+        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
     /// Task phrase, else the last message, else the instructions, else 开始一段对话.

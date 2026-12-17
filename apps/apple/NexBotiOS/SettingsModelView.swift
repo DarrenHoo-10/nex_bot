@@ -107,26 +107,26 @@ struct SettingsModelView: View {
         } else {
             VStack(spacing: 0) {
                 ForEach(Array(connections.enumerated()), id: \.element.id) { index, connection in
-                    if index > 0 { Divider() }
+                    if index > 0 { Divider().overlay(Theme.hairline) }
                     Button { selected = connection.id } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "shippingbox").foregroundStyle(Theme.muted)
                             Text(connection.name).foregroundStyle(Theme.foreground).lineLimit(1)
-                            if connection.isDefault { StatusChip(text: "默认", tone: .good) }
+                            if connection.isDefault { StatusChip(text: "默认", tone: .neutral) }
                             Spacer()
                             Circle().fill(connection.usable ? Theme.success : Theme.offline.opacity(0.5)).frame(width: 8, height: 8)
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
                         }
                         .padding(.horizontal, 14).frame(minHeight: 50).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).accessibilityLabel(connection.name)
+                    .iosTonePress(.row).accessibilityLabel(connection.name)
                 }
-                if !connections.isEmpty { Divider() }
+                if !connections.isEmpty { Divider().overlay(Theme.hairline) }
                 Button { selected = "new" } label: {
                     Label("添加供应商", systemImage: "plus").font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14).frame(minHeight: 50).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).foregroundStyle(Theme.brand)
+                .iosTonePress(.row).foregroundStyle(Theme.brandInk)
             }
             .cardStyle()
         }
@@ -158,6 +158,7 @@ private struct ProviderFormIOS: View {
     @State private var editing: Bool
     @State private var notes: [ProviderCredentialField: ProviderFieldNoteIOS] = [:]
     @State private var programmatic: [ProviderCredentialField: String] = [:]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focusedField: ProviderCredentialField?
 
     init(workspace: WorkspaceStore, connection: ModelConnection?, onDone: @escaping (String) -> Void) {
@@ -286,9 +287,14 @@ private struct ProviderFormIOS: View {
                 }
             }
         }
-        .confirmationDialog("删除供应商「\(connection?.name ?? "")」？", isPresented: $confirmRemove, titleVisibility: .visible) {
-            Button("删除", role: .destructive) { if let connection { run { try await workspace.removeConnection(connection) } } }
-        } message: { Text("它的 API Key 会被清除，正在用它的助手会改用默认供应商。") }
+        .iosToneConfirmSheet(
+            isPresented: $confirmRemove,
+            title: "删除供应商「\(connection?.name ?? "")」？",
+            message: "它的 API Key 会被清除，正在用它的助手会改用默认供应商。",
+            confirmTitle: "删除",
+            destructive: true,
+            onConfirm: { if let connection { run { try await workspace.removeConnection(connection) } } }
+        )
     }
 
     private func connectionSummary(_ connection: ModelConnection) -> some View {
@@ -299,7 +305,7 @@ private struct ProviderFormIOS: View {
                 if saved { savedIndicator }
                 if folded {
                     Button("修改") {
-                        withAnimation(.easeOut(duration: 0.2)) {
+                        withAnimation(IOSToneMotion.animation(reduceMotion: reduceMotion)) {
                             editing = true
                             saved = false
                         }
@@ -338,10 +344,13 @@ private struct ProviderFormIOS: View {
     }
 
     private var savedIndicator: some View {
-        Label("已保存", systemImage: "checkmark")
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(Theme.success)
-            .fixedSize()
+        HStack(spacing: 6) {
+            IOSToneDoneCheckmark(size: 16)
+            Text("已保存")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Theme.done)
+        }
+        .fixedSize()
     }
 
     private func credentialField<Content: View>(
@@ -356,8 +365,8 @@ private struct ProviderFormIOS: View {
             Text(title).font(.footnote.weight(.semibold))
             content()
                 .padding(.horizontal, 12).padding(.vertical, 11)
-                .background(Theme.secondary, in: shape)
-                .overlay(shape.strokeBorder(isError ? Theme.danger.opacity(0.75) : .clear, lineWidth: 1.2))
+                .background(Theme.inset, in: shape)
+                .overlay(shape.strokeBorder(isError ? Theme.danger.opacity(0.75) : Theme.hairline, lineWidth: isError ? 1 : 0.5))
             if let note {
                 Text(note.text)
                     .font(.caption)
@@ -468,7 +477,7 @@ private struct ProviderFormIOS: View {
         showKey = false
         notes = [:]
         error = nil
-        withAnimation(.easeOut(duration: 0.2)) {
+        withAnimation(IOSToneMotion.animation(reduceMotion: reduceMotion)) {
             editing = false
         }
     }
@@ -522,7 +531,7 @@ private struct ProviderFormIOS: View {
                 showKey = false
                 notes = [:]
                 saved = true
-                withAnimation(.easeOut(duration: 0.2)) {
+                withAnimation(IOSToneMotion.animation(reduceMotion: reduceMotion)) {
                     editing = false
                 }
                 if connection == nil { onDone(id) }
@@ -585,7 +594,7 @@ private struct ProviderModelsIOS: View {
             }
             HStack(spacing: 8) {
                 TextField("手动添加模型 ID", text: $custom).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done).onSubmit(addCustom)
-                    .padding(.horizontal, 12).padding(.vertical, 9).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.horizontal, 12).padding(.vertical, 9).iosToneInset(radius: IOSToneRadius.md)
                 Button("添加", action: addCustom).buttonStyle(PillButtonStyle()).disabled(custom.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             if !error.isEmpty { InlineBanner(text: error) }
@@ -593,10 +602,10 @@ private struct ProviderModelsIOS: View {
             if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(Theme.muted) }
             if all.count > 12 || !query.isEmpty {
                 TextField("搜索模型", text: $query).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .padding(.horizontal, 12).padding(.vertical, 9).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.horizontal, 12).padding(.vertical, 9).iosToneInset(radius: IOSToneRadius.md)
             }
             HStack {
-                Text("\(all.count) 个模型 · 已启用 \(enabled.count)\(autosave?.busy == true ? " · 保存中…" : "")").font(.caption).foregroundStyle(Theme.muted)
+                Text("\(all.count) 个模型 · 已启用 \(enabled.count)\(autosave?.busy == true ? " · 保存中…" : "")").font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
                 Spacer()
                 Button("全选") { bulk(true) }.font(.caption).disabled(rows.isEmpty || rows.allSatisfy(enabled.contains))
                 Button("全不选") { bulk(false) }.font(.caption).disabled(!rows.contains(where: enabled.contains))
@@ -617,7 +626,9 @@ private struct ProviderModelsIOS: View {
         .onChange(of: stored) { autosave?.sync(stored) }
         .task { if !loaded { loaded = true; await load() } }
         .sheet(item: Binding(get: { editing.map(EditingModel.init) }, set: { editing = $0?.id })) { item in
-            ModelOptionsSheetIOS(workspace: workspace, connection: connection, model: item.id).presentationDetents([.medium, .large])
+            ModelOptionsSheetIOS(workspace: workspace, connection: connection, model: item.id)
+                .presentationDetents([.medium, .large])
+                .presentationCornerRadius(IOSToneRadius.xl)
         }
     }
 

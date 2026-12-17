@@ -5,7 +5,7 @@ struct ChatView: View {
     let workspace: WorkspaceStore
     let botID: String
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(Navigation.self) private var nav
     @State private var errorText: String?
@@ -25,7 +25,23 @@ struct ChatView: View {
     @State private var messageSelection: Set<String>?
     @State private var actionMessageID: String?
     @State private var imagePreview: ImagePreview?
+    @State private var dismissedPromptIDs: Set<String> = []
+    @State private var sheetError: String?
     private let bottomID = "bottom"
+
+    private enum PendingPrompt: Identifiable, Equatable {
+        case plan(String)
+        case approval(String)
+
+        var id: String {
+            switch self {
+            case .plan(let id): "plan:\(id)"
+            case .approval(let id): "approval:\(id)"
+            }
+        }
+    }
+
+    private var isPhone: Bool { sizeClass != .regular }
 
     /// The search hit being viewed; the window around it replaces the latest messages.
     private var focusedID: String? { conversation.focusedMessageID }
@@ -50,6 +66,25 @@ struct ChatView: View {
     private var livePlansKey: String {
         livePlans.map { "\($0.id):\($0.status.rawValue):\($0.doneCount):\($0.currentStepNumber)" }.joined(separator: ",")
     }
+    private var pendingPrompts: [PendingPrompt] {
+        livePlans.filter { $0.status == .waiting }.map { .plan($0.id) } + approvals.map { .approval($0.id) }
+    }
+    private var pendingPromptIDs: [String] { pendingPrompts.map(\.id) }
+    private var activeSheetPrompt: PendingPrompt? {
+        guard isPhone, openTopicID == nil, messageSelection == nil,
+              !showMemory, jobSheet == nil, imagePreview == nil, !switchingAssistant else { return nil }
+        return pendingPrompts.first { !dismissedPromptIDs.contains($0.id) }
+    }
+    private var activeSheetPromptBinding: Binding<PendingPrompt?> {
+        Binding(
+            get: { activeSheetPrompt },
+            set: { next in
+                if next == nil, activeSheetPrompt != nil {
+                    dismissedPromptIDs.formUnion(pendingPromptIDs)
+                }
+            }
+        )
+    }
     private var tasks: [AgentTask] {
         let excluded = conversation.topicActiveTaskIDs
         return (workspace.state?.unfinishedTasks(botID: botID) ?? []).filter { !excluded.contains($0.id) }
@@ -69,7 +104,12 @@ struct ChatView: View {
         chatShell(conv)
             .errorAlert($errorText)
             .sheet(isPresented: $showMemory) { MemoryEditorSheet(workspace: workspace, botID: botID) }
-            .sheet(item: $jobSheet) { JobDetailView(workspace: workspace, jobID: $0.id) }
+            .sheet(item: $jobSheet) {
+                JobDetailView(workspace: workspace, jobID: $0.id)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(IOSToneRadius.xl)
+            }
             .fullScreenCover(item: $imagePreview) { preview in NativeImageViewer(preview: preview) }
             .onAppear {
                 workspace.select(botID)
@@ -124,17 +164,73 @@ struct ChatView: View {
                     .chatFileLinks { nav.push(.file(bot: botID, target: $0)) }
             }
         }
-        .background { WorkspaceSurface(kind: .stage) }
+        .background(Theme.canvas.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
+        .sheet(item: activeSheetPromptBinding) { prompt in
+            pendingPromptSheet(prompt)
+        }
+        .onChange(of: pendingPromptIDs) { _, ids in
+            dismissedPromptIDs.formIntersection(ids)
+        }
+        .onChange(of: activeSheetPrompt) { _, _ in
+            sheetError = nil
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)
-                RoundGlassButton(symbol: "sidebar.right", label: "助手详情", badgeDot: hasOpenJobs, size: 32) { nav.openAgentDetail(botID) }
+                Button { nav.openAgentDetail(botID) } label: {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(Theme.foreground)
+                        .frame(width: 34, height: 34)
+                        .overlay(alignment: .topTrailing) {
+                            if hasOpenJobs {
+                                Circle()
+                                    .fill(Theme.brand)
+                                    .frame(width: 7, height: 7)
+                                    .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
+                                    .offset(x: -4, y: 5)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                }
+                .iosTonePress(.icon)
+                .accessibilityLabel("助手详情")
             }
             ToolbarItem(placement: .principal) { titleView }
+        }
+    }
+
+    @ViewBuilder
+    private func pendingPromptSheet(_ prompt: PendingPrompt) -> some View {
+        switch prompt {
+        case .plan(let id):
+            if let plan = livePlans.first(where: { $0.id == id && $0.status == .waiting }) {
+                IOSTonePromptSheet(title: "计划审批", subtitle: bot?.name) {
+                    NexBotPlanCard(
+                        plan: plan,
+                        onDecide: { allow in
+                            guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
+                            try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
+                        },
+                        onStop: {
+                            try await workspace.cancelTask(plan.taskID)
+                        }
+                    )
+                }
+            }
+        case .approval(let id):
+            if let approval = approvals.first(where: { $0.id == id }) {
+                let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
+                IOSTonePromptSheet(title: "待你批准", subtitle: bot?.name, errorText: sheetError) {
+                    ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle, embeddedInSheet: true) { allow, remember in
+                        await decide(approval, allow: allow, remember: remember, inSheet: true)
+                    }
+                }
+            }
         }
     }
 
@@ -147,13 +243,18 @@ struct ChatView: View {
     }
 
     private func bottomInsetBar(_ conv: ConversationStore) -> some View {
-        VStack(spacing: 6) {
-            if !approvals.isEmpty || !delegatedPeers.isEmpty {
+        let collapsedPrompt = isPhone && activeSheetPrompt == nil ? pendingPrompts.first : nil
+        return VStack(spacing: 6) {
+            if collapsedPrompt != nil || (!isPhone && !approvals.isEmpty) || !delegatedPeers.isEmpty {
                 VStack(spacing: 8) {
-                    ForEach(approvals) { approval in
-                        let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
-                        ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle) { allow, remember in
-                            await decide(approval, allow: allow, remember: remember)
+                    if let collapsedPrompt {
+                        collapsedPromptBar(collapsedPrompt, total: pendingPrompts.count)
+                    } else if !isPhone {
+                        ForEach(approvals) { approval in
+                            let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
+                            ApprovalCard(approval: approval, botName: bot?.name ?? "", jobTitle: jobTitle) { allow, remember in
+                                await decide(approval, allow: allow, remember: remember, inSheet: false)
+                            }
                         }
                     }
                     ForEach(delegatedPeers, id: \.self) { peerID in delegatedLine(peerID) }
@@ -166,9 +267,58 @@ struct ChatView: View {
                 ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent", quote: $quote, menu: $composerMenu)
             }
         }
-        .onChange(of: botID) { messageSelection = nil; actionMessageID = nil }
+        .onChange(of: botID) { messageSelection = nil; actionMessageID = nil; dismissedPromptIDs = []; sheetError = nil }
         .onChange(of: openTopicID) { messageSelection = nil; actionMessageID = nil }
         .onChange(of: messageSelection != nil) { actionMessageID = nil }
+    }
+
+    private func collapsedPromptBar(_ prompt: PendingPrompt, total: Int) -> some View {
+        let icon: String
+        let label: String
+        switch prompt {
+        case .plan(let id):
+            icon = "checklist"
+            label = livePlans.first(where: { $0.id == id })?.title ?? "计划等你批准"
+        case .approval(let id):
+            icon = "checkmark.shield"
+            let item = approvals.first(where: { $0.id == id })
+            label = item?.rememberLabel ?? item?.title ?? "待你批准"
+        }
+        return Button {
+            sheetError = nil
+            dismissedPromptIDs.removeAll()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Theme.brand)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(label)
+                        .font(Theme.font(13.5, weight: .semibold))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    if total > 1 {
+                        Text("共 \(total) 项等你处理")
+                            .font(Theme.font(12).monospacedDigit())
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+                Spacer(minLength: 8)
+                Text("去处理")
+                    .font(Theme.font(13, weight: .semibold))
+                    .foregroundStyle(Theme.onInk)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .iosToneFloatingSurface(radius: IOSToneRadius.lg)
+            .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
+        }
+        .iosTonePress(.row)
+        .accessibilityLabel("\(label)，去处理")
     }
 
     private func transcriptReader(_ conv: ConversationStore) -> some View {
@@ -217,18 +367,26 @@ struct ChatView: View {
                     StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
                 }
                 ForEach(livePlans) { plan in
-                    NexBotPlanCard(
-                        plan: plan,
-                        onDecide: { allow in
-                            guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
-                            try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
-                        },
-                        onStop: {
-                            try await workspace.cancelTask(plan.taskID)
-                        },
-                        onError: { errorText = $0 }
-                    )
-                    .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+                    if isPhone && plan.status == .waiting {
+                        IOSWaitingPlanSummary(plan: plan) {
+                            sheetError = nil
+                            dismissedPromptIDs.remove(PendingPrompt.plan(plan.id).id)
+                        }
+                        .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+                    } else {
+                        NexBotPlanCard(
+                            plan: plan,
+                            onDecide: { allow in
+                                guard let approvalID = plan.approvalID, let hash = plan.argumentHash else { return }
+                                try await workspace.decideApproval(id: approvalID, hash: hash, allow: allow)
+                            },
+                            onStop: {
+                                try await workspace.cancelTask(plan.taskID)
+                            },
+                            onError: { errorText = $0 }
+                        )
+                        .padding(.leading, 34).padding(.trailing, 28).padding(.top, 14)
+                    }
                 }
                 if processing {
                     ThinkingIndicator(name: bot?.name ?? "Agent", phrase: tasks.first?.phrase ?? "正在发送…", workspace: workspace, bot: bot).padding(.top, 14)
@@ -428,7 +586,7 @@ struct ChatView: View {
                            onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) })
                     .overlay {
                         if message.id == focusedID {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
+                            RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous).strokeBorder(Theme.brand, lineWidth: 2)
                                 .padding(-6).allowsHitTesting(false)
                         }
                     }
@@ -462,14 +620,16 @@ struct ChatView: View {
                     Text("回复后台任务：\(title)").font(.caption).foregroundStyle(Theme.muted)
                 }
                 ChatMarkdown(source: optimistic.text, hug: true)
-                    .environment(\.chatInk, .white).environment(\.chatOnAccent, true)
+                    .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
+                    .foregroundStyle(Theme.onUserBubble)
                     .padding(.horizontal, 16).padding(.vertical, 9)
-                    .background(userBubbleGradient(dark: scheme == .dark), in: Bubble.user)
-                    .opacity(0.8)
+                    .background(Theme.userBubble, in: IOSToneBubble.user)
+                    .opacity(0.75)
                 Text(optimistic.accepted ? "已发送，等待同步…" : "发送中…").font(.caption2).foregroundStyle(Theme.muted).padding(.horizontal, 4)
             }
             .padding(.leading, 56).padding(.top, 14)
             .frame(maxWidth: .infinity, alignment: .trailing)
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
         }
     }
 
@@ -483,19 +643,18 @@ struct ChatView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.down").font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(showBadge ? Theme.primaryForeground : Theme.brand)
+                        .foregroundStyle(showBadge ? Theme.onInk : Theme.foreground)
                     Text(focusedID != nil ? "返回最新消息" : (showBadge ? "\(unseenCount) 条新消息" : "回到底部"))
-                        .font(.system(size: 12.5, weight: showBadge ? .semibold : .medium))
-                        .foregroundStyle(showBadge ? Theme.primaryForeground : Theme.foreground)
+                        .font(Theme.font(12.5, weight: showBadge ? .semibold : .medium).monospacedDigit())
+                        .foregroundStyle(showBadge ? Theme.onInk : Theme.foreground)
                 }
                 .padding(.horizontal, 12).frame(height: 34)
-                .background { if showBadge { Capsule().fill(Theme.primary) } }
-                .modifier(OptionalGlassCapsule(enabled: !showBadge))
+                .modifier(OptionalFloatingCapsule(floating: !showBadge))
             }
-            .buttonStyle(.plain)
+            .iosTonePress(.button)
             .accessibilityLabel(focusedID != nil ? "返回最新消息" : (showBadge ? "\(unseenCount) 条新消息" : "回到底部"))
             .padding(.trailing, 14).padding(.bottom, 10)
-            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94)))
         }
     }
 
@@ -533,18 +692,20 @@ struct ChatView: View {
 
     // MARK: Header
 
-    /// The compact title capsule opens the assistant switcher.
+    /// The compact flat title opens the assistant switcher.
     private var titleView: some View {
         Button { switchingAssistant.toggle() } label: {
-            HStack(spacing: 7) {
-                if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), size: 28) }
+            HStack(spacing: 6) {
+                if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), size: 24) }
                 nameText
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Theme.muted)
             }
-            .padding(.leading, 5).padding(.trailing, 10).padding(.vertical, 4)
-            .glass(Capsule(), lift: .card)
-            .contentShape(Capsule())
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.button)
         .accessibilityLabel("\(bot?.name ?? "Agent")，切换助手")
         .popover(isPresented: $switchingAssistant, arrowEdge: .top) {
             AssistantSwitcher(workspace: workspace, selectedID: botID) { id in
@@ -555,7 +716,12 @@ struct ChatView: View {
         }
     }
 
-    private var nameText: some View { Text(bot?.name ?? "会话").font(.system(size: 13.5, weight: .semibold)).lineLimit(1) }
+    private var nameText: some View {
+        Text(bot?.name ?? "会话")
+            .font(Theme.font(14, weight: .semibold))
+            .foregroundStyle(Theme.foreground)
+            .lineLimit(1)
+    }
 
     // MARK: Banners
 
@@ -581,9 +747,9 @@ struct ChatView: View {
         Button { memoryNotice = nil } label: {
             Label(title, systemImage: "sparkles").font(.footnote.weight(.medium)).lineLimit(1)
                 .padding(.horizontal, 12).padding(.vertical, 6)
-                .glass(Capsule(), strong: true, lift: .card)
+                .iosToneFloatingSurface(Capsule())
         }
-        .buttonStyle(.plain).foregroundStyle(Theme.identityAccent)
+        .iosTonePress(.button).foregroundStyle(Theme.brandInk)
         .accessibilityHint("点按关闭")
         .frame(maxWidth: .infinity).padding(.vertical, 6)
     }
@@ -595,7 +761,7 @@ struct ChatView: View {
             if let bot { workspace.avatar(of: bot, size: 88, animated: true) }
             Text("长期陪伴，随时开始").font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
                 .padding(.horizontal, 10).padding(.vertical, 3).background(Theme.secondary, in: Capsule())
-            Text(bot?.name ?? "").font(.title3.weight(.bold))
+            Text(bot?.name ?? "").font(.title3.weight(.semibold))
             Text(bot?.instructions.nonEmpty ?? "我是你的专属智能同伴。你可以直接向我提问、安排定时任务，或输入 @ 让我与团队其他成员协作。")
                 .font(.subheadline).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
             Text("直接发消息，让我帮你安排任务。").font(.footnote).foregroundStyle(Theme.muted)
@@ -620,7 +786,7 @@ struct ChatView: View {
             Spacer()
             Button("前往处理") { nav.openChat(peerID) }.buttonStyle(PillButtonStyle())
         }
-        .padding(12).frame(maxWidth: .infinity, alignment: .leading).cardStyle(radius: 12, stroke: Theme.approval.opacity(0.5))
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading).cardStyle(radius: IOSToneRadius.lg, stroke: Theme.approval.opacity(0.45))
     }
 
     /// The peer an agent-to-agent child task replies to (the delegation's sender), if the task is one.
@@ -634,7 +800,11 @@ struct ChatView: View {
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
         atBottom = true
         unseenCount = 0
-        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(bottomID, anchor: .bottom) }
+        if reduceMotion {
+            proxy.scrollTo(bottomID, anchor: .bottom)
+        } else {
+            withAnimation(IOSToneMotion.standard) { proxy.scrollTo(bottomID, anchor: .bottom) }
+        }
     }
 
     private func loadOlder(_ conv: ConversationStore, _ proxy: ScrollViewProxy) async {
@@ -643,8 +813,14 @@ struct ChatView: View {
         if let anchor { proxy.scrollTo(anchor, anchor: .top) }
     }
 
-    private func decide(_ approval: Approval, allow: Bool, remember: Bool = false) async {
-        do { try await workspace.decide(approval, allow: allow, remember: remember) } catch { errorText = message(of: error) }
+    private func decide(_ approval: Approval, allow: Bool, remember: Bool = false, inSheet: Bool) async {
+        do {
+            try await workspace.decide(approval, allow: allow, remember: remember)
+            if inSheet { sheetError = nil }
+        } catch {
+            let text = message(of: error)
+            if inSheet { sheetError = text } else { errorText = text }
+        }
     }
 
     private func openFile(_ path: String) {
@@ -663,28 +839,69 @@ struct ChatView: View {
     }
 }
 
+private struct IOSWaitingPlanSummary: View {
+    let plan: NexBotPlan
+    let open: @MainActor () -> Void
+
+    var body: some View {
+        Button { open() } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "checklist")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Theme.brand)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(plan.title)
+                        .font(Theme.font(14.5, weight: .semibold))
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text("\(plan.steps.count) 步 · 点按查看并批准")
+                        .font(Theme.font(12.5).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 8)
+                Text("等你批准")
+                    .font(Theme.font(12, weight: .medium))
+                    .foregroundStyle(Theme.brandInk)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .cardStyle(radius: IOSToneRadius.lg)
+            .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
+        }
+        .iosTonePress(.row)
+        .accessibilityLabel("\(plan.title)，等你批准，点按查看")
+    }
+}
+
 private struct UnreadDivider: View {
     var body: some View {
         HStack(spacing: 10) {
-            Rectangle().fill(Theme.brand.opacity(0.24)).frame(height: 1)
+            Rectangle().fill(Theme.hairline).frame(height: 0.5)
             Text("以下为未读消息")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Theme.brand)
-                .padding(.horizontal, 10).padding(.vertical, 3)
-                .background(Theme.brandSoft, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.brand.opacity(0.22), lineWidth: 1))
-            Rectangle().fill(Theme.brand.opacity(0.24)).frame(height: 1)
+                .font(Theme.font(12, weight: .medium))
+                .foregroundStyle(Theme.muted)
+            Rectangle().fill(Theme.hairline).frame(height: 0.5)
         }
         .padding(.top, 16).padding(.bottom, 4)
         .accessibilityLabel("以下为未读消息")
     }
 }
 
-private struct OptionalGlassCapsule: ViewModifier {
-    let enabled: Bool
+private struct OptionalFloatingCapsule: ViewModifier {
+    let floating: Bool
     @ViewBuilder func body(content: Content) -> some View {
-        if enabled { content.glass(Capsule(), strong: true, lift: .card) }
-        else { content.shadow(color: Theme.brand.opacity(0.28), radius: 8, y: 4) }
+        if floating {
+            content.iosToneFloatingSurface(Capsule())
+        } else {
+            content
+                .background(Theme.brand, in: Capsule())
+                .shadow(color: Theme.shadowInk.opacity(0.16), radius: 10, y: 4)
+        }
     }
 }
 

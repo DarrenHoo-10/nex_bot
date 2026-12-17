@@ -6,7 +6,7 @@ import NexMarkdown
 struct DateDivider: View {
     let date: Date
     var body: some View {
-        Text(TimeFormat.dayLabel(date)).font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(Theme.muted)
+        Text(TimeFormat.dayLabel(date)).font(Theme.font(12, weight: .medium).monospacedDigit()).foregroundStyle(Theme.muted)
             .frame(maxWidth: .infinity).padding(.top, 18).padding(.bottom, 4)
     }
 }
@@ -14,7 +14,7 @@ struct DateDivider: View {
 /// Full GFM Markdown for iOS chat bubbles, sharing `ChatMarkdownBlocks` with macOS.
 struct ChatMarkdown: View {
     let source: String
-    var fontSize: CGFloat = 16
+    var fontSize: CGFloat = 15
     var pending = false
     /// Shrink to the content width (bubbles) instead of filling the column.
     var hug = false
@@ -71,7 +71,6 @@ struct MessageRow: View {
     var onOpenPeer: (String) -> Void = { _ in }
     var onOpenJob: (String) -> Void = { _ in }
     var onReplyJob: (Job) -> Void = { _ in }
-    @Environment(\.colorScheme) private var scheme
     @State private var folded = true
     @State private var copied = false
 
@@ -85,7 +84,6 @@ struct MessageRow: View {
         default: botName
         }
     }
-    private var accentHex: UInt32 { bot.map { workspace.appearance(of: $0).accentHex } ?? Theme.defaultAccent }
     /// The Markdown text without the trailing attachment link lines, and those links.
     private var parsed: (links: [AttachmentLink], body: String) { AttachmentLink.parse(message.content) }
     private var quotable: Bool { ["user", "assistant", "peer"].contains(message.role) && message.secretCard == nil && !parsed.body.isEmpty }
@@ -169,9 +167,10 @@ struct MessageRow: View {
                     Task { try? await Task.sleep(for: .seconds(1.8)); copied = false }
                 } label: {
                     Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .foregroundStyle(copied ? Theme.done : Theme.muted)
                 }
             }
-            .font(.caption).foregroundStyle(Theme.muted).buttonStyle(.plain).labelStyle(.titleAndIcon)
+            .font(.caption).foregroundStyle(Theme.muted).iosTonePress(.button).labelStyle(.titleAndIcon)
             .frame(minHeight: 32)
         }
     }
@@ -191,10 +190,10 @@ struct MessageRow: View {
             }
             if !split.body.isEmpty {
                 ChatMarkdown(source: split.body, hug: true)
-                    .environment(\.chatInk, .white).environment(\.chatOnAccent, true)
+                    .environment(\.chatInk, Theme.onUserBubble).environment(\.chatOnAccent, true)
+                    .foregroundStyle(Theme.onUserBubble)
                     .padding(.horizontal, 16).padding(.vertical, 9)
-                    .background(userBubbleGradient(accentHex: accentHex, dark: scheme == .dark), in: Bubble.user)
-                    .shadow(color: Color(hex: accentHex).opacity(0.26), radius: 9, y: 6)
+                    .background(Theme.userBubble, in: IOSToneBubble.user)
                     .chatActionTrigger(message.id, active: $actionMessageID)
             }
             if !files.isEmpty {
@@ -266,29 +265,35 @@ struct MessageRow: View {
 
     @ViewBuilder private func reply(_ content: String) -> some View {
         let tail = groupEnd && message.role == "assistant"
+        let shape = IOSToneBubble.assistant(tail: tail)
         if message.kind == "error" {
             Text(content).foregroundStyle(Theme.danger).textSelection(.enabled)
-                .padding(.horizontal, 16).padding(.vertical, 10).cardSurface(Bubble.assistant(tail: tail))
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(Theme.assistantBubble, in: shape)
         } else if replied {
             VStack(alignment: .leading, spacing: 6) {
                 Text(botName).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)
                 FoldedReply(label: "已回复给\(peerName)", folded: $folded) { ChatMarkdown(source: content) }
                     .padding(.horizontal, 14).padding(.vertical, 10)
-                    .cardSurface(Bubble.assistant(tail: tail))
+                    .background(Theme.assistantBubble, in: shape)
             }
         } else if message.role == "assistant", ReplyLayout.of(content).document {
             DocumentCard(outline: ReplyLayout.outline(content), tail: tail) { ChatMarkdown(source: content) }
         } else {
             ChatMarkdown(source: content, hug: true)
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .cardSurface(Bubble.assistant(tail: tail))
-                .overlay { if message.role == "peer" { Bubble.assistant(tail: false).strokeBorder(Theme.border) } }
+                .background(Theme.assistantBubble, in: shape)
+                .overlay {
+                    if message.role == "peer" {
+                        IOSToneBubble.assistant(tail: false).strokeBorder(Theme.hairline, lineWidth: 0.5)
+                    }
+                }
         }
     }
 
     @ViewBuilder private var time: some View {
         if let date = message.createdAt {
-            Text(TimeFormat.formatShortTime(date)).font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.muted)
+            Text(TimeFormat.formatShortTime(date)).font(Theme.font(12).monospacedDigit()).foregroundStyle(Theme.muted)
                 .accessibilityLabel(TimeFormat.formatTime(date))
         }
     }
@@ -321,7 +326,7 @@ struct MessageRow: View {
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(Theme.wash, in: Capsule())
         }
-        .buttonStyle(.plain)
+        .iosTonePress(.button)
         .accessibilityLabel("打开\(peerName)的对话")
     }
 }
@@ -331,18 +336,25 @@ struct FoldedReply<Content: View>: View {
     let label: String
     @Binding var folded: Bool
     @ViewBuilder var content: () -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button { withAnimation(.easeOut(duration: 0.15)) { folded.toggle() } } label: {
+            Button {
+                withAnimation(IOSToneMotion.animation(.easeOut(duration: 0.15), reduceMotion: reduceMotion)) {
+                    folded.toggle()
+                }
+            } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(folded ? 0 : 90))
+                    Image(systemName: reduceMotion ? (folded ? "chevron.right" : "chevron.down") : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(reduceMotion ? .zero : .degrees(folded ? 0 : 90))
                     Text(label)
-                    Text(folded ? "展开" : "收起").foregroundStyle(Theme.brand)
+                    Text(folded ? "展开" : "收起").foregroundStyle(Theme.brandInk)
                 }
                 .font(.caption).foregroundStyle(Theme.muted)
             }
-            .buttonStyle(.plain)
-            if !folded { content() }
+            .iosTonePress(.button)
+            if !folded { content().transition(.opacity) }
         }
     }
 }
@@ -366,10 +378,12 @@ struct StreamingRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 if let replyingTo {
                     FoldedReply(label: "正在回复给\(replyingTo)", folded: $folded) { ChatMarkdown(source: text, pending: true) }
-                        .padding(.horizontal, 14).padding(.vertical, 10).cardSurface(Bubble.assistant(tail: true))
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Theme.assistantBubble, in: IOSToneBubble.assistant(tail: true))
                 } else {
                     ChatMarkdown(source: text, pending: true, hug: true)
-                        .padding(.horizontal, 16).padding(.vertical, 10).cardSurface(Bubble.assistant(tail: true))
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Theme.assistantBubble, in: IOSToneBubble.assistant(tail: true))
                 }
                 if showStatus {
                     HStack(spacing: 6) {
@@ -399,41 +413,55 @@ struct ThinkingIndicator: View {
 struct ToolStepsRow: View {
     let steps: [ToolStep]
     var onOpen: (ToolStep) -> Void = { _ in }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
+            Button {
+                withAnimation(IOSToneMotion.animation(.easeOut(duration: 0.15), reduceMotion: reduceMotion)) {
+                    expanded.toggle()
+                }
+            } label: {
                 ToolCapsuleLabel(summary: ToolActivity.summary(steps), expanded: expanded)
             }
-            .buttonStyle(.plain)
+            .iosTonePress(.button)
             .accessibilityAddTraits(.isButton)
             if expanded {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(steps) { step in
                         Button { onOpen(step) } label: {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Circle().fill(color(step)).frame(width: 6, height: 6)
+                            HStack(alignment: .center, spacing: 6) {
+                                if isCompleted(step) {
+                                    IOSToneDoneCheckmark(size: 16)
+                                } else {
+                                    Circle().fill(color(step)).frame(width: 6, height: 6)
+                                }
                                 Text(step.label)
                                 if !step.summary.isEmpty {
                                     Text(step.summary).font(.system(.caption2, design: .monospaced)).lineLimit(2)
-                                        .padding(.horizontal, 4).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 4))
+                                        .padding(.horizontal, 4).background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.sm, style: .continuous))
                                 }
                                 Text(ToolLabels.statusText(step.status)).foregroundStyle(color(step))
                             }
                             .padding(.vertical, 4).contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .iosTonePress(.row)
                         .accessibilityHint("在助手详情中查看")
                     }
                 }
                 .font(.caption).foregroundStyle(Theme.foreground)
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .cardSurface(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .cardStyle(radius: IOSToneRadius.lg)
+                .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func isCompleted(_ step: ToolStep) -> Bool {
+        !["failed", "rejected", "running", "pending", "queued", "cancelled"].contains(step.status)
     }
 
     private func color(_ step: ToolStep) -> Color {
@@ -441,7 +469,7 @@ struct ToolStepsRow: View {
         case "failed", "rejected": Theme.danger
         case "running", "pending", "queued": Theme.approval
         case "cancelled": Theme.muted
-        default: Theme.success
+        default: Theme.done
         }
     }
 }

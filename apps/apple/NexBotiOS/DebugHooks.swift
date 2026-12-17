@@ -52,7 +52,7 @@ import NexClientKit
                 case "settingscat": if let c = ["account": SettingsCategory.account, "model": .model, "memory": .memory, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg] { nav.openSettings(c) }
                 case "back": nav.showMenu = false; if !nav.path.isEmpty { nav.path.removeLast() }
                 case "menu": nav.selectTab(.me)
-                case "dark", "light", "system": UserDefaults.standard.set(parts[0], forKey: AppearanceMode.key)
+                case "dark", "light", "system": UserDefaults.standard.set(parts[0], forKey: AppAppearance.storageKey)
                 case "send": if let id = nav.currentBotID { await workspace.conversation(for: id).send(text: arg) }
                 case "attach":
                     if let id = nav.currentBotID, let data = try? Data(contentsOf: URL(fileURLWithPath: arg)) {

@@ -22,7 +22,8 @@ struct FeishuDetailView: View {
     private var showAdd: Bool { apps.isEmpty || adding || job?.isRunning == true || job?.stage == "error" }
 
     var body: some View {
-        ScrollView {
+        Group {
+            ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let errorText { InlineBanner(text: errorText) }
                 if showAdd { setup }
@@ -41,11 +42,11 @@ struct FeishuDetailView: View {
             .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 32)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .navigationTitle("飞书")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(Theme.background, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
         .toolbar {
             if !apps.isEmpty && !showAdd {
                 ToolbarItem(placement: .topBarTrailing) { Button("添加飞书应用", systemImage: "plus") { adding = true; errorText = nil } }
@@ -55,9 +56,14 @@ struct FeishuDetailView: View {
         .sheet(isPresented: $manual) {
             FeishuManualSheet(workspace: workspace, botID: botID) { manual = false }
         }
-        .confirmationDialog("移除「\(confirmingRemove?.displayName ?? "")」？", isPresented: Binding(get: { confirmingRemove != nil }, set: { if !$0 { confirmingRemove = nil } }), titleVisibility: .visible) {
-            Button("确认移除", role: .destructive) { if let app = confirmingRemove { run { try await workspace.removeFeishu(appID: app.id) } } }
         }
+        .iosToneConfirmSheet(
+            item: $confirmingRemove,
+            title: { "移除「\($0.displayName)」？" },
+            confirmTitle: { _ in "确认移除" },
+            destructive: true,
+            onConfirm: { app in run { try await workspace.removeFeishu(appID: app.id) } }
+        )
         .task(id: feishu?.needsPolling == true) { await poll() }
         .onChange(of: apps.count) { old, new in if new > old { adding = false; selectedBotID = "" } }
     }
@@ -77,7 +83,7 @@ struct FeishuDetailView: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .iosTonePress(.row)
                 Menu {
                     if app.status == "error" { Button("重新连接") { run { try await workspace.setFeishuEnabled(appID: app.id, true) } } }
                     if !app.ownerBound { Button("绑定主人") { run { bindCodes[app.id] = try await workspace.startFeishuBind(appID: app.id) } } }
@@ -208,11 +214,11 @@ struct FeishuAppScreen: View {
                 Text("应用已移除").font(.footnote).foregroundStyle(Theme.muted).padding(.top, 40).frame(maxWidth: .infinity)
             }
         }
-        .background(Theme.background)
+        .background(Theme.canvas)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
-        .toolbarBackground(Theme.background, for: .navigationBar)
+        .toolbarBackground(Theme.canvas, for: .navigationBar)
     }
 
     private func run(_ work: @escaping () async throws -> Void) {
@@ -292,13 +298,13 @@ private struct FeishuManualSheet: View {
                             .font(.footnote)
                             .foregroundStyle(Theme.muted)
                         }
-                        .buttonStyle(.plain)
+                        .iosTonePress(.button)
                         Spacer()
                     }
                 }
                 .padding(16)
             }
-            .background(Theme.background)
+            .background(Theme.canvas)
             .navigationTitle("使用已有应用")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarRole(.editor)
@@ -309,6 +315,7 @@ private struct FeishuManualSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationCornerRadius(IOSToneRadius.xl)
         .onChange(of: appID) { oldValue, newValue in
             if consumeProgrammatic(.appId, value: newValue) { return }
             handleChange(field: .appId, old: oldValue, new: newValue)
@@ -352,8 +359,8 @@ private struct FeishuManualSheet: View {
             .focused($focusedField, equals: field)
             .disabled(busy)
             .padding(.horizontal, 12).padding(.vertical, 11)
-            .background(Theme.secondary, in: shape)
-            .overlay(shape.strokeBorder(isError ? Theme.danger.opacity(0.75) : .clear, lineWidth: 1.2))
+            .background(Theme.inset, in: shape)
+            .overlay(shape.strokeBorder(isError ? Theme.danger.opacity(0.75) : Theme.hairline, lineWidth: isError ? 1 : 0.5))
             if let note {
                 Text(note.text)
                     .font(.caption)
@@ -446,11 +453,11 @@ struct FeishuQRView: View {
             if let image = Self.qrImage(text) {
                 Image(uiImage: image).interpolation(.none).resizable().frame(width: size, height: size)
                     .padding(10)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.border))
+                    .background(.white, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
             } else {
                 Text("二维码生成失败").font(.footnote).foregroundStyle(Theme.muted)
-                    .frame(width: size, height: size).background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(width: size, height: size).background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
             }
         }
     }

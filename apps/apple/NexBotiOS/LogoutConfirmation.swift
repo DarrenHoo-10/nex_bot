@@ -12,11 +12,11 @@ struct LogoutConfirmationSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Image(systemName: "rectangle.portrait.and.arrow.right")
-                .font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.brand)
+                .font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.foreground)
                 .frame(width: 44, height: 44)
-                .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
                 .accessibilityHidden(true)
-            Text("退出当前账号？").font(.title3.weight(.bold)).padding(.top, 6)
+            Text("退出当前账号？").font(.title3.weight(.semibold)).padding(.top, 6)
             Text("退出后需要重新登录。你的聊天和助手会保留。").font(.subheadline).foregroundStyle(Theme.muted)
             if let errorText {
                 Text(errorText).font(.footnote).foregroundStyle(Theme.danger).accessibilityAddTraits(.isStaticText)
@@ -26,9 +26,8 @@ struct LogoutConfirmationSheet: View {
                 Spacer()
                 Button("取消") { isPresented = false }
                     .buttonStyle(PillButtonStyle()).disabled(pending)
-                    .keyboardShortcut(.cancelAction)
                 Button { confirm() } label: { Text(pending ? "正在退出…" : "退出登录") }
-                    .buttonStyle(PillButtonStyle(primary: true, brand: true)).disabled(pending)
+                    .buttonStyle(PillButtonStyle(primary: true)).disabled(pending)
             }
         }
         .padding(.horizontal, 22).padding(.top, 26).padding(.bottom, 12)
@@ -36,8 +35,9 @@ struct LogoutConfirmationSheet: View {
         .background(Theme.card)
         .foregroundStyle(Theme.foreground)
         .presentationDetents([.height(250)])
+        .presentationDragIndicator(.visible)
         .presentationBackground(Theme.card)
-        .presentationCornerRadius(24)
+        .presentationCornerRadius(IOSToneRadius.xl)
         .interactiveDismissDisabled(pending)
         .onDebugUI { cmd, _ in if cmd == "logoutfail" { errorText = "退出未完成，请重试" } }
     }

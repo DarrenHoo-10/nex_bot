@@ -28,7 +28,7 @@ struct LoginView: View {
 
     var body: some View {
         ZStack {
-            WorkspaceSurface(kind: .login)
+            Theme.canvas.ignoresSafeArea()
             if model.phase == .resuming { resuming } else { form }
         }
         .foregroundStyle(Theme.foreground)
@@ -79,7 +79,7 @@ struct LoginView: View {
             VStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 16) {
                     BrandMark(size: 56)
-                    Text("登录 NexBot").font(.title2.weight(.bold)).padding(.top, 4)
+                    Text("登录 NexBot").font(.title2.weight(.semibold)).padding(.top, 4)
                     if let choice = model.accountChoice {
                         AccountChoiceView(model: model, choice: choice)
                             .onAppear { password = ""; code = ""; focus = nil }
@@ -88,9 +88,7 @@ struct LoginView: View {
                     }
                 }
                 .padding(24)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Theme.borderStrong))
-                .shadow(color: Theme.shadowInk.opacity(0.08), radius: 22, y: 8)
+                .cardStyle(radius: IOSToneRadius.xl)
                 .frame(maxWidth: 420)
 
                 Button {
@@ -225,23 +223,22 @@ struct LoginView: View {
     private func loginButton(disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(model.isLoggingIn ? "正在登录…" : "登录").font(.body.weight(.semibold))
-                .foregroundStyle(.white).frame(maxWidth: .infinity).frame(height: 46)
-                .background(Theme.brand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(color: disabled ? .clear : Theme.brand.opacity(0.24), radius: 10, y: 4)
+                .foregroundStyle(Theme.onInk).frame(maxWidth: .infinity).frame(height: 46)
+                .background(Theme.ink, in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous))
         }
-        .plainActionFeedback()
-        .disabled(disabled).opacity(disabled ? 0.5 : 1)
+        .iosTonePress(.button)
+        .disabled(disabled).opacity(disabled ? 0.45 : 1)
     }
 
     private func field<Content: View>(_ label: String, active: Bool, @ViewBuilder content: () -> Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
             Text(label).font(.footnote.weight(.semibold))
             content()
                 .padding(.horizontal, 12).frame(height: 44)
-                .background(Theme.card, in: shape)
-                .overlay(shape.stroke(active ? Theme.brand : Theme.borderStrong, lineWidth: active ? 1.2 : 1))
-                .overlay(shape.stroke(active ? Theme.brandSoft : .clear, lineWidth: 3))
+                .background(active ? Theme.card : Theme.inset, in: shape)
+                .overlay(shape.strokeBorder(active ? Theme.brand : Theme.hairline, lineWidth: active ? 1.2 : 0.5))
+                .overlay(shape.stroke(active ? Theme.brandSoft : Color.clear, lineWidth: 3))
         }
     }
 }
