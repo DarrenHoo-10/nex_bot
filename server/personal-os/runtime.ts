@@ -10,7 +10,7 @@ import { MemoryModule } from "./memory.ts";
 import { ProjectionStore } from "./projection.ts";
 import type { ModelPermit, RuntimeInput, WorkerConfig, WorkerEvent } from "./contracts.ts";
 import { actions as policyActions, directory, evaluateTool, isSkillMutation, jobActions } from "./policy.ts";
-import { checkPlanUpdate } from "./task-plans.ts";
+import { checkPlanUpdate, planCoverage } from "./task-plans.ts";
 import { ASK_SHOWN } from "./task-asks.ts";
 import { webFetch } from "./web-fetch.ts";
 import { rememberApproval } from "./approval-rules.ts";
@@ -1434,17 +1434,19 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const { policy, local: localGrant, approvalRequired, secretOriginMismatch, secretMismatchScenes } = evaluateTool(this.store, String(task.bot_id), args);
     if (old) return old;
     // Where no one can approve a plan, it is not offered for approval; execute() explains why.
-    const plan = action === "plan.propose", ask = approvalRequired && !(plan && !this.planAllowed?.(worker.taskId));
+    // An approved plan that is still running covers the deletions it would otherwise ask about.
+    const plan = action === "plan.propose", coveredByPlan = planCoverage(this.store, String(task.id), action, { approvalRequired, secretOriginMismatch });
+    const ask = approvalRequired && !coveredByPlan && !(plan && !this.planAllowed?.(worker.taskId));
     const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory" && action !== "device.linux_command") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
     const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" || action.startsWith("plan.") || action.startsWith("ask.") ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : action === "skill.create" ? callId : action.startsWith("skill.") && action !== "skill.list" ? text(args.skillId, 80) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "device.linux_command", "skill.list"].includes(action) ? action : text(args.botId, 100);
     const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: action, targetId, arguments: args });
     this.store.transaction(() => {
-      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(plan ? { rememberDisabled: true } : {}), ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length, workspaceMemories: forget.workspaceMemories?.length ?? 0, kbBooks: forget.kbBooks?.length ?? 0 } } : {}) }), created_at: now() });
+      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(plan ? { rememberDisabled: true } : {}), ...(coveredByPlan ? { coveredByPlan } : {}), ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length, workspaceMemories: forget.workspaceMemories?.length ?? 0, kbBooks: forget.kbBooks?.length ?? 0 } } : {}) }), created_at: now() });
       if (ask) {
         this.store.insert("approvals", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: hash(envelope), bot_policy_version: policy.version, status: "pending", created_at: now(), expires_at: now() + 24 * 60 * 60_000 });
         this.store.run("UPDATE tasks SET status='awaiting_approval',version=version+1 WHERE id=?", task.id);
-      }
+      } else if (coveredByPlan) this.store.audit("approval.plan_covered", "tool_call", callId, { plan: coveredByPlan, action });
     });
     this.changed(); return this.store.get("SELECT * FROM tool_calls WHERE id=?", callId)!;
   }
@@ -1669,10 +1671,13 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
       if (String(call.tool_name).startsWith("ask.") && !this.planAllowed?.(String(call.task_id))) {
         throw new Error("这里显示不了卡片；请直接在回复里列出选项，或说明需要连接什么。");
       }
-      const { policy, local, approvalRequired } = evaluateTool(this.store, String(call.bot_id), args);
+      const { policy, local, approvalRequired, secretOriginMismatch } = evaluateTool(this.store, String(call.bot_id), args);
       const snapshot = JSON.parse(String(call.authorization_snapshot_json));
       if (policy.version !== snapshot.policyVersion || (local && local.policy_version !== snapshot.localPolicyVersion)) throw new Error("工具或设备权限已变化，请重新发起操作");
-      if (approvalRequired && !this.store.get("SELECT id FROM approvals WHERE tool_call_id=? AND status='approved' AND argument_hash=? AND bot_policy_version=?", call.id, call.argument_hash, policy.version)) throw new Error("危险操作尚未获批准");
+      // Covered only while the same approved plan is still running.
+      const covered = typeof snapshot.coveredByPlan === "string"
+        && planCoverage(this.store, String(call.task_id), String(call.tool_name), { approvalRequired, secretOriginMismatch }) === snapshot.coveredByPlan;
+      if (approvalRequired && !covered && !this.store.get("SELECT id FROM approvals WHERE tool_call_id=? AND status='approved' AND argument_hash=? AND bot_policy_version=?", call.id, call.argument_hash, policy.version)) throw new Error("危险操作尚未获批准");
     } catch (error) { this.resolveCall(call, { error: error instanceof Error ? error.message : "授权失效" }, true, worker); return; }
     const argumentError = missingToolArguments(String(call.tool_name), args);
     if (argumentError) { this.resolveCall(call, argumentError, true, worker); return; }
