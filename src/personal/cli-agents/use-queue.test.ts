@@ -137,6 +137,55 @@ describe("a queued message in the docked tray", () => {
     expect(props.onEdit).not.toHaveBeenCalled();
   });
 
+  it("does not flash the stale warning while its own save updates the entry version", async () => {
+    let finishSave!: () => void;
+    const props = {
+      ...actions(),
+      onEdit: vi.fn(() => new Promise<void>((resolve) => { finishSave = resolve; })),
+    };
+    await showQueued(props);
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
+    await changeQueueDraft("保存中的修改");
+    await clickAction("保存修改");
+    await showQueued({ ...props, entry: entry({ text: "保存中的修改", version: 4 }) });
+    expect(container.querySelector("[role=status]")).toBeNull();
+    expect(buttons("撤销排队")).toHaveLength(1);
+    await act(async () => { finishSave(); });
+    expect(queueBox()).toBeNull();
+    expect(document.activeElement).not.toBe(buttons("更多操作")[0]);
+  });
+
+  it("restores focus to the more button only when cancelling with Escape", async () => {
+    const props = actions();
+    await showQueued(props);
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
+    await clickAction("取消修改");
+    expect(document.activeElement).not.toBe(buttons("更多操作")[0]);
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
+    await act(async () => {
+      queueBox().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(queueBox()).toBeNull();
+    expect(document.activeElement).toBe(buttons("更多操作")[0]);
+  });
+
+  it("separates markdown image references while editing and preserves them on save", async () => {
+    const props = actions();
+    const imageRef = "![image.png](/api/cli-agents/images/11111111-1111-4111-8111-111111111111)";
+    await showQueued({ ...props, entry: entry({ text: `原说明\n\n${imageRef}` }) });
+    await clickAction("更多操作");
+    await clickAction("编辑消息");
+    expect(queueBox().value).toBe("原说明");
+    expect(container.textContent).toContain("image.png");
+    expect(queueBox().value).not.toContain("/api/cli-agents/images/");
+    await changeQueueDraft("新说明");
+    await clickAction("保存修改");
+    expect(props.onEdit).toHaveBeenCalledWith("e1", 3, `新说明\n\n${imageRef}`);
+  });
+
   it("hides internal /model and /effort setup commands from visible queued bubbles", () => {
     expect(isVisibleQueueEntry(entry({ text: "/effort xhigh" }))).toBe(false);
     expect(isVisibleQueueEntry(entry({ text: "/model sonnet" }))).toBe(false);

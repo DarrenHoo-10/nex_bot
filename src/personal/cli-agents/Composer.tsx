@@ -181,6 +181,8 @@ export interface ComposerProps {
   /** Only an existing session with native compaction support supplies this action. */
   onCompact?(instructions?: string): Promise<boolean>;
   compactOutstanding?: boolean;
+  /** True while a prior send is awaiting reply, tail turn is projected running, or the outbox already holds entries. */
+  queueBusy?: boolean;
   /** fork an externally opened session into a managed terminal, optionally delivering the current draft */
   onTakeover?(prepare: (nextKey: CliSessionKey) => Promise<string | null>): Promise<void>;
   onUploadPreview?(preview: AttachmentPreview | null): void;
@@ -201,7 +203,7 @@ export interface ComposerProps {
   onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -449,7 +451,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments || compactCommand);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
-  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding);
+  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding || Boolean(queueBusy));
   const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
   const takeover = async () => {
     if (!onTakeover || submitting.current || busy || sending || takingOver || draft?.busy) return;
@@ -549,7 +551,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     submitting.current = true;
     if (floating) floatPending.add(key);
     setSending(true);
-    if (uploads) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
+    if (uploads && !queuesWhileBusy) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
     let result:unknown;
     try {
       // Images use Core storage even when the executor cannot upload device files.

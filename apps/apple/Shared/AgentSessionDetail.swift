@@ -4935,7 +4935,7 @@ private struct AgentComposer: View {
                         onSteer: { steerQueuedFromTray($0) },
                         onSaveEdit: {
                             guard let original = editingQueue else { return }
-                            let value = editedQueueText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let value = AgentQueuedMessage.composeEdit(draft: editedQueueText, original: original.text)
                             guard !value.isEmpty else { return }
                             guard CliCompact.instructions(in: value, engine: session.engine) == nil else {
                                 queueError = "请在输入框单独发送压缩命令"
@@ -5747,7 +5747,7 @@ private struct AgentComposer: View {
         let canDispatchQueued = showsQueue
         let compactPending = model.hasCompact(session.key)
         let queued = canDispatchQueued && !wasStopped
-            && (compactPending || session.state == .running || session.state == .waiting)
+            && (compactPending || session.state == .running || session.state == .waiting || !trayMessages.isEmpty || pending.contains(where: { !$0.queueSubmission && !$0.waitCancelled }))
             && ((session.liveIn == .nexbot && session.terminal != nil) || (session.engine == .claude && session.sendVia == "inbox") || session.managedProtocol)
 
         let preview = ([CliLaunches.messagePreview(submittedBody, images: submittedImages)]

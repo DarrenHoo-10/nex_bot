@@ -1,8 +1,9 @@
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ComponentProps } from "react";
-import { Check, CornerDownRight, MessageCirclePlus, MoreHorizontal, Pencil, Trash2, X, type LucideIcon } from "lucide-react";
+import { Check, CornerDownRight, Film, MessageCirclePlus, MoreHorizontal, Paperclip, Pencil, Trash2, X, type LucideIcon } from "lucide-react";
 import { parseSentAnnotations, unwrapPastedContent } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
+import { extractRestoredAttachments, type RestoredAttachment } from "./composer-additions";
 import { UserMessageContent } from "./UserMessageContent";
 import { CliApiError, cliErrorText, type CliQueueEntry } from "./api";
 import "./QueuedMessage.css";
@@ -146,6 +147,21 @@ export function QueueTray({
   );
 }
 
+interface QueueDraft {
+  text: string;
+  raw: string;
+  initialText: string;
+  attachments: RestoredAttachment[];
+  version: number;
+  status: CliQueueEntry["status"];
+}
+
+function composeDraftText(draft: QueueDraft): string {
+  if (draft.attachments.length === 0) return draft.text.trim();
+  if (draft.text === draft.initialText) return draft.raw.trim();
+  return [draft.text.trim(), ...draft.attachments.map((item) => item.reference)].filter(Boolean).join("\n\n");
+}
+
 function QueueTrayRow({
   entry,
   engine,
@@ -155,7 +171,7 @@ function QueueTrayRow({
   onWithdraw,
   onOpenInSide,
 }: Omit<QueuedMessageProps, "onEditingChange">) {
-  const [draft, setDraft] = useState<{ text: string; version: number; status: CliQueueEntry["status"] } | null>(null);
+  const [draft, setDraft] = useState<QueueDraft | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [conflictVersion, setConflictVersion] = useState<number | null>(null);
@@ -182,7 +198,7 @@ function QueueTrayRow({
   }, [editing]);
 
   const mutable = entry.version > 0 && conflictVersion !== entry.version && (entry.status === "pending" || entry.status === "failed");
-  const stale = draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
+  const stale = !busy && draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
   const statusLabel = statusLabels[entry.status];
   const statusDetail = engine !== "codex" ? undefined
     : entry.status === "uncertain" ? "Codex 投递待确认，请勿重复发送"
@@ -199,7 +215,7 @@ function QueueTrayRow({
       const rect = btn.getBoundingClientRect();
       const menuHeight = menuRef.current?.offsetHeight || 136;
       const spaceBelow = window.innerHeight - rect.bottom - 12;
-      const openUp = spaceBelow < menuHeight && rect.top > menuHeight + 12;
+      const openUp = rect.top > menuHeight + 12 || spaceBelow < menuHeight;
       setMenuStyle({
         position: "fixed",
         right: Math.max(8, window.innerWidth - rect.right),
@@ -237,8 +253,8 @@ function QueueTrayRow({
     if (!showMenu && menuOpen) setMenuOpen(false);
   }, [showMenu, menuOpen]);
 
-  function closeEditor() {
-    restoreFocus.current = !!rowRef.current?.contains(document.activeElement);
+  function closeEditor(returnFocus = false) {
+    restoreFocus.current = returnFocus && !!rowRef.current?.contains(document.activeElement);
     setError("");
     setDraft(null);
   }
@@ -261,6 +277,7 @@ function QueueTrayRow({
   if (!editing && entry.status === "withdrawn") return null;
 
   const preview = queuePreviewText(entry.text);
+  const draftText = draft ? composeDraftText(draft) : "";
   const showStatusBadge = entry.status !== "pending" && !terminal;
   const warning = entry.status === "uncertain" || entry.status === "failed";
 
@@ -273,18 +290,16 @@ function QueueTrayRow({
           aria-busy={busy}
           onSubmit={(event) => {
             event.preventDefault();
-            const text = draft.text.trim();
-            if (onEdit && text) void run(() => onEdit(entry.id, draft.version, text));
+            if (onEdit && draftText) void run(() => onEdit(entry.id, draft.version, draftText));
           }}
           onKeyDown={(event) => {
             if (event.key === "Escape" && !event.nativeEvent.isComposing) {
               event.stopPropagation();
               event.preventDefault();
-              if (!busy) closeEditor();
+              if (!busy) closeEditor(true);
             } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
-              const text = draft.text.trim();
-              if (onEdit && text) void run(() => onEdit(entry.id, draft.version, text));
+              if (onEdit && draftText) void run(() => onEdit(entry.id, draft.version, draftText));
             }
           }}
         >
@@ -299,6 +314,22 @@ function QueueTrayRow({
               onChange={(event) => setDraft({ ...draft, text: event.target.value })}
             />
           </div>
+          {draft.attachments.length > 0 ? (
+            <div className="na-queue-attachments" aria-label="已附带文件">
+              {draft.attachments.map((item) => (
+                <span key={item.id} className="na-queue-attachment">
+                  {item.kind === "image" && item.previewUrl ? (
+                    <img src={item.previewUrl} alt="" />
+                  ) : item.kind === "video" ? (
+                    <Film size={12} strokeWidth={1.8} aria-hidden="true" />
+                  ) : (
+                    <Paperclip size={12} strokeWidth={1.8} aria-hidden="true" />
+                  )}
+                  <span>{item.name}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
           {stale ? (
             <div className="na-queue-note" role="status">
               {terminal || !["pending", "failed"].includes(entry.status) ? statusLabel : "消息已更新"}，草稿仍可复制
@@ -309,9 +340,9 @@ function QueueTrayRow({
               <Action className="na-queue-withdraw" icon={Trash2} label="撤销排队" disabled={busy}
                 onClick={() => void run(() => onWithdraw(entry.id, draft.version))} />
             ) : null}
-            <Action icon={X} label={stale ? "关闭" : "取消修改"} disabled={busy} onClick={closeEditor} />
+            <Action icon={X} label={stale ? "关闭" : "取消修改"} disabled={busy} onClick={() => closeEditor()} />
             <Action icon={Check} className="na-queue-save" type="submit" label="保存修改"
-              disabled={busy || !!stale || !onEdit || !draft.text.trim()} />
+              disabled={busy || !!stale || !onEdit || !draftText} />
           </div>
         </form>
       ) : (
@@ -386,7 +417,16 @@ function QueueTrayRow({
               onClick={() => {
                 setMenuOpen(false);
                 setError("");
-                setDraft({ text: entry.text, version: entry.version, status: entry.status });
+                const extracted = extractRestoredAttachments(entry.text);
+                const text = extracted.attachments.length > 0 ? extracted.body : entry.text;
+                setDraft({
+                  text,
+                  raw: entry.text,
+                  initialText: text,
+                  attachments: extracted.attachments,
+                  version: entry.version,
+                  status: entry.status,
+                });
               }}
             >
               <Pencil size={14.5} strokeWidth={1.8} aria-hidden="true" />

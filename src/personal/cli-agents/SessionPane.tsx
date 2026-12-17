@@ -449,18 +449,21 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     const localId = uploadId.current;
     const echoId = localId ?? crypto.randomUUID();
     if (localId) showUploadPreview(null);
-    else setScrollPinNonce(n => n + 1);
-    if (delivery === "queue") {
-      // The stream and HTTP receipt may arrive in either order.
+    const canQueue = !review && composerMode(shown).kind === "send" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox"));
+    const hasPendingQueue = Boolean(effectiveQueue?.entries.some(isVisibleQueueEntry) || (effectiveQueue?.paused && !compactPaused && compactEntry));
+    const shouldQueue = delivery === "queue" || (!delivery && canQueue && Boolean(shown.state === "running" || shown.state === "waiting" || projectedRunning || awaitingActive || compactOutstanding || hasPendingQueue));
+    if (shouldQueue) {
+      // The stream and HTTP receipt may arrive in either order; place directly in the tray without flashing in the transcript.
       const tempId = echoId;
       const previousIds = new Set(queue?.entries.map(entry => entry.id));
       setOptimisticQueue(list => [...list, { tempId, text, createdAt: Date.now(), previousIds }]);
-      try { return await deliver(text, known, delivery, echoId, tempId); }
+      try { return await deliver(text, known, "queue", echoId, tempId); }
       catch (cause) {
         setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== tempId));
         throw cause;
       }
     }
+    if (!localId) setScrollPinNonce(n => n + 1);
     noteTurnSend();
     // the message and the dots show before any request leaves
     setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
@@ -515,8 +518,14 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         if (optimisticQueueId) {
           if (messageId) setOptimisticQueue((list) => list.map((entry) => entry.tempId === optimisticQueueId ? { ...entry, messageId } : entry));
           else setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
-        } else if (messageId) {
-          setEchoes((list) => list.map((entry) => entry.id === echoId ? { ...entry, queueId: messageId } : entry));
+        } else {
+          dropPending(echoId);
+          if (messageId) {
+            const previousIds = new Set(queue?.entries.map(entry => entry.id));
+            setOptimisticQueue((list) => list.some((entry) => entry.tempId === echoId || entry.messageId === messageId)
+              ? list
+              : [...list, { tempId: echoId, messageId, text, createdAt: Date.now(), previousIds }]);
+          }
         }
         void refreshQueue();
         if (!optimisticQueueId) setAwaiting(current => current?.known === known ? null : current);
@@ -790,6 +799,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           draftStream={reportDraft ? stream : undefined}
           onCompact={canCompact ? instructions => changeCompact("request", instructions) : undefined}
           compactOutstanding={compactOutstanding}
+          queueBusy={Boolean(projectedRunning || awaitingActive || trayEntries.length > 0 || (effectiveQueue?.paused && !compactPaused && compactEntry))}
           features={features} launch={launch} onLaunch={chooseLaunch}
           permissions={permissionModes.length ? { modes: permissionModes, value: effectivePermission, pending: permission?.pending ? (takesNow ? "发送下一条消息时生效" : "会话下次启动时生效") : undefined, onChange: choosePermission } : undefined}
           onSend={send} onFloatSent={onFloatSent} onUploadPreview={showUploadPreview}
