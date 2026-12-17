@@ -14,6 +14,9 @@ struct TodosView: View {
     let workspace: WorkspaceStore
     @Binding var selected: String?
     let openAgent: (String) -> Void
+    #if os(macOS)
+    @Environment(\.macRailExpand) private var macRailExpand
+    #endif
     private var items: [TodoItem] { workspace.todoItems ?? [] }
     @State private var period = "day"
     @State private var unscheduledExpanded = true
@@ -345,6 +348,7 @@ struct TodosView: View {
             #if os(macOS)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
+                    if let macRailExpand { MacRailExpandButton(action: macRailExpand) }
                     headerTitleBadge
                     Rectangle()
                         .fill(Theme.borderStrong)
@@ -357,6 +361,7 @@ struct TodosView: View {
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
+                        if let macRailExpand { MacRailExpandButton(action: macRailExpand) }
                         headerTitleBadge
                         Spacer(minLength: 8)
                         periodPicker

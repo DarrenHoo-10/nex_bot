@@ -15,8 +15,10 @@ interface Props {
   onAction:(id:string,action:"delete"|"reset_memory")=>void;
   state: State; selectedId: string; page: string; search: string; pinned: string[];
   bottomBar?: ReactNode; userName: string; connected: boolean; open: boolean; collapsed: boolean;
-  /** Desktop main navigation: Bot | Agent at the top (upright and marks-only when collapsed) and the account row at the bottom. */
+  /** Desktop main navigation: Bot | Agent at the top and the account row at the bottom. */
   modeSwitch?(compact: boolean): ReactNode; accountBar?: ReactNode;
+  /** Dot indicator on the collapsed expand button when hidden items need attention. */
+  railBadge?: boolean; railBadgeTone?: "bot" | "agent";
   onSearch(value: string): void; onSelect(id: string): void; onPage(page: string): void;
   onSearchResult(match: ConversationMatch): void;
   groupId?: string; onGroup?(id: string, seq?: number): void; onCreateMenu?(): void;
@@ -46,10 +48,10 @@ export function ContactSidebar(props: Props) {
   const groups = [{ title: "置顶", items: contacts.filter((bot) => pinned.includes(str(bot.id))) }, { title: "我的 Agent", items: contacts.filter((bot) => !pinned.includes(str(bot.id))) }];
   return <>
     {props.open && <button className="sidebar-scrim" aria-label="关闭联系人列表" onClick={props.onClose}/>}
-    <aside ref={aside} className={`contact-sidebar glass ${props.open ? "is-open" : ""}`} data-collapsed={collapsed || undefined} aria-label="联系人与导航">
+    <aside ref={aside} className={`contact-sidebar glass ${props.open ? "is-open" : ""}`} data-collapsed={collapsed || undefined} aria-label="联系人与导航" aria-hidden={collapsed || undefined} inert={collapsed}>
       <span ref={lens} className="hover-lens" aria-hidden="true"/>
       {props.modeSwitch ? <div className="workspace-brand side-switch">
-        {props.modeSwitch(collapsed)}
+        {props.modeSwitch(false)}
         <button type="button" className="icon-button rail-toggle" aria-label={collapsed ? "展开左栏" : "收起左栏"} title={collapsed ? "展开左栏" : "收起左栏"} aria-expanded={!collapsed} onClick={props.onToggle}>{collapsed ? <PanelLeftOpen size={17}/> : <PanelLeftClose size={17}/>}</button>
       </div> : <div className="workspace-brand">{collapsed ? null : <>{agentMode ? <div className="workspace-brand-title"><BrandMark size={26} agent/><strong>NexAgent</strong></div> : desktop ? <div className="workspace-brand-title"><BrandMark size={26}/><strong>NexBot</strong></div> : <a className="workspace-home-link" href="#home" aria-label="NexBot 首页" title="返回首页"><BrandMark size={26}/><strong>NexBot</strong></a>}<button className="icon-button sidebar-dismiss" aria-label="收起联系人列表" onClick={props.onClose}><PanelLeftClose size={17}/></button>{/* NexAgent's list has its own 新建会话 button */}{agentMode && props.agent?.list ? null : <button className="icon-button" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={19}/></button>}</>}<button type="button" className="icon-button rail-toggle" aria-label={collapsed ? "展开左栏" : "收起左栏"} title={collapsed ? "展开左栏" : "收起左栏"} aria-expanded={!collapsed} onClick={props.onToggle}>{collapsed ? <PanelLeftOpen size={17}/> : <PanelLeftClose size={17}/>}</button></div>}
       {agentMode ? <>
@@ -92,5 +94,19 @@ export function ContactSidebar(props: Props) {
       {props.accountBar}
       {props.bottomBar}
     </aside>
+    {collapsed ? (
+      <button
+        type="button"
+        className="icon-button rail-toggle rail-expand"
+        aria-label="展开左栏"
+        title="展开左栏 (Ctrl+B)"
+        aria-expanded={false}
+        data-badge-tone={props.railBadge ? (props.railBadgeTone ?? "bot") : undefined}
+        onClick={props.onToggle}
+      >
+        <PanelLeftOpen size={17}/>
+        {props.railBadge ? <i className="rail-expand-dot" aria-hidden="true"/> : null}
+      </button>
+    ) : null}
   </>;
 }

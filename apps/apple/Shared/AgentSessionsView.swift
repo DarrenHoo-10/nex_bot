@@ -44,6 +44,7 @@ struct AgentSessionsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var errorText = ""
     #if os(macOS)
+    @Environment(\.macRailExpand) private var macRailExpand
     @Binding var timelineOpen: Bool
     @Binding var boardOpen: Bool
     @Binding var composing: AgentNewTarget?
@@ -177,6 +178,12 @@ struct AgentSessionsView: View {
                         .disabled(model.devices.isEmpty)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .topLeading) {
+                        if let macRailExpand {
+                            MacRailExpandButton(action: macRailExpand)
+                                .padding(.leading, 18).padding(.top, 12)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
