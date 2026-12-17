@@ -949,6 +949,14 @@ CREATE TABLE personal_connector_deliveries (
       this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
     if (!this.get("SELECT version FROM schema_migrations WHERE version=100")) this.transaction(() => {
+      // Real session creation time (reported by device; NULL falls back to first_seen_at) and
+      // optional user-defined sort score (higher = earlier; NULL falls back to created_at).
+      const schema = `ALTER TABLE cli_agent_sessions ADD COLUMN created_at INTEGER;
+        ALTER TABLE cli_agent_sessions ADD COLUMN sort_order REAL;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 100, checksum: hash(schema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=101")) this.transaction(() => {
       const schema = `CREATE TABLE apns_devices (
         token_hash TEXT PRIMARY KEY, token_ciphertext TEXT NOT NULL,
         workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL,
@@ -962,7 +970,7 @@ CREATE TABLE personal_connector_deliveries (
       CREATE TRIGGER apns_revoke AFTER UPDATE OF revoked_at ON user_sessions WHEN NEW.revoked_at IS NOT NULL
         BEGIN DELETE FROM apns_devices WHERE session_id=NEW.id; END;`;
       this.db.exec(schema);
-      this.insert("schema_migrations", { version: 100, checksum: hash(schema), applied_at: now() });
+      this.insert("schema_migrations", { version: 101, checksum: hash(schema), applied_at: now() });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

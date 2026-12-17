@@ -121,39 +121,60 @@ public struct AttachmentLink: Sendable, Hashable, Identifiable {
     private static let embedded = try! NSRegularExpression(pattern: #"!\[([^\[\]]*)\]\(/api/attachments/([A-Za-z0-9_-]+)\)"#)
     private static let downloadLine = try! NSRegularExpression(pattern: #"(?m)^\[(?:下载图片|下载视频|下载|下载原图|保存图片|保存视频)\]\(/api/attachments/([A-Za-z0-9_-]+)\)\s*$"#)
 
+    private static let tripleNewline = try! NSRegularExpression(pattern: #"\n{3,}"#)
+    private static let mdFence = try! NSRegularExpression(pattern: #"(?m)^[ \t]{0,3}(?:`{3,}|~{3,})[^\n]*$"#)
+    private static let mdRule = try! NSRegularExpression(pattern: #"(?m)^[ \t]{0,3}(?:[-*_][ \t]*){3,}$"#)
+    private static let mdHeading = try! NSRegularExpression(pattern: #"(?m)^[ \t]{0,3}#{1,6}[ \t]+"#)
+    private static let mdQuote = try! NSRegularExpression(pattern: #"(?m)^[ \t]{0,3}>+[ \t]?"#)
+    private static let mdList = try! NSRegularExpression(pattern: #"(?m)^[ \t]{0,3}(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?"#)
+    private static let mdImage = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\([^)]*\)"#)
+    private static let mdLink = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]*\)"#)
+    private static let mdCode = try! NSRegularExpression(pattern: #"`+([^`\n]+)`+"#)
+    private static let mdEmphasis = try! NSRegularExpression(pattern: #"(\*\*|__|~~)(\S(?:.*?\S)?)\1"#)
+    private static let mdWhitespace = try! NSRegularExpression(pattern: #"\s+"#)
+
+    private static func replace(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+    }
+
     /// Removes inline pictures and their generated 下载图片 links from a message body.
     /// The pictures are rendered as thumbnails by the native clients instead.
     public static func stripped(_ content: String) -> String {
-        let range = NSRange(content.startIndex..., in: content)
-        let withoutImages = embedded.stringByReplacingMatches(in: content, range: range, withTemplate: "")
-        var withoutDownloads = withoutImages
-        if withoutImages != content {
-            // A standalone [下载] can be the only link to a document. Hide only redundant media links.
-            let media = Set(embeddedImages(content).map(\.id))
-            let matches = downloadLine.matches(in: withoutImages, range: NSRange(withoutImages.startIndex..., in: withoutImages))
-            for match in matches.reversed() {
-                if let id = Range(match.range(at: 1), in: withoutImages), media.contains(String(withoutImages[id])),
-                   let line = Range(match.range, in: withoutDownloads) { withoutDownloads.removeSubrange(line) }
+        var withoutDownloads = content
+        if content.contains("](/api/attachments/") {
+            let range = NSRange(content.startIndex..., in: content)
+            let withoutImages = embedded.stringByReplacingMatches(in: content, range: range, withTemplate: "")
+            withoutDownloads = withoutImages
+            if withoutImages != content {
+                // A standalone [下载] can be the only link to a document. Hide only redundant media links.
+                let media = Set(embeddedImages(content).map(\.id))
+                let matches = downloadLine.matches(in: withoutImages, range: NSRange(withoutImages.startIndex..., in: withoutImages))
+                for match in matches.reversed() {
+                    if let id = Range(match.range(at: 1), in: withoutImages), media.contains(String(withoutImages[id])),
+                       let line = Range(match.range, in: withoutDownloads) { withoutDownloads.removeSubrange(line) }
+                }
             }
         }
-        return withoutDownloads.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if withoutDownloads.contains("\n\n\n") {
+            withoutDownloads = replace(tripleNewline, in: withoutDownloads, with: "\n\n")
+        }
+        return withoutDownloads.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Strips Markdown syntax so contact-list previews read as clean plain text.
     private static func stripMarkdown(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: #"(?m)^[ \t]{0,3}(?:`{3,}|~{3,})[^\n]*$"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^[ \t]{0,3}(?:[-*_][ \t]*){3,}$"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^[ \t]{0,3}#{1,6}[ \t]+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^[ \t]{0,3}>+[ \t]?"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^[ \t]{0,3}(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"!\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"`+([^`\n]+)`+"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"(\*\*|__|~~)(\S(?:.*?\S)?)\1"#, with: "$2", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        var out = text
+        if out.contains("`") || out.contains("~") { out = replace(mdFence, in: out, with: " ") }
+        if out.contains("-") || out.contains("*") || out.contains("_") { out = replace(mdRule, in: out, with: " ") }
+        if out.contains("#") { out = replace(mdHeading, in: out, with: "") }
+        if out.contains(">") { out = replace(mdQuote, in: out, with: "") }
+        out = replace(mdList, in: out, with: "")
+        if out.contains("![") { out = replace(mdImage, in: out, with: "$1") }
+        if out.contains("](") { out = replace(mdLink, in: out, with: "$1") }
+        if out.contains("`") { out = replace(mdCode, in: out, with: "$1") }
+        if out.contains("**") || out.contains("__") || out.contains("~~") { out = replace(mdEmphasis, in: out, with: "$2") }
+        return replace(mdWhitespace, in: out, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// One-line contact-list preview. Pictures show 图片; a file-only message
@@ -179,8 +200,9 @@ public struct AttachmentLink: Sendable, Hashable, Identifiable {
             guard let link = parseLine(line) else { break }
             found.append(link); lines.removeLast()
         }
+        if found.isEmpty { return ([], content) }
         let body = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (found.reversed(), found.isEmpty ? content : body)
+        return (found.reversed(), body)
     }
 
     public static func inlineID(from destination: String) -> String? {

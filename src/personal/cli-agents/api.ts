@@ -22,6 +22,7 @@ import {
   parseCliNamedWorktrees,
   parseCliNoteContext,
   type CliNoteContext,
+  type CliSessionSortUpdate,
   parseCliRequestView,
   parseCliSessionView,
   type CliDelivery,
@@ -520,6 +521,8 @@ export const steerQueued = (entryId: string, expectedVersion: number, options: P
   call<{ entry: { status: string } }>(options.questionId || options.interruptWaiting ? "/steer-waiting" : "/queue/steer", { entryId, expectedVersion, ...options });
 export const interruptSession = (key: CliSessionKey) => call<{ outcome: string }>("/interrupt", { key });
 export const hideSession = (key: CliSessionKey, hidden: boolean) => call<{ ok: boolean }>("/hide", { key, hidden });
+export const reorderSessions = (orders: readonly CliSessionSortUpdate[]) =>
+  call<{ ok: boolean; count: number }>("/sessions/reorder", { orders });
 export const hideSessions = async (keys: readonly CliSessionKey[], hidden: boolean): Promise<{ ok: boolean; count: number }> => {
   const unique = [...new Set(keys)];
   if (!unique.length) return { ok: true, count: 0 };

@@ -231,6 +231,8 @@ export interface ClaudeHistoryEntry {
   agentName?: string;
   /** first user text, whitespace collapsed, at most 60 characters */
   firstUser?: string;
+  /** epoch ms of the first record that has a timestamp */
+  firstTimestamp?: number;
   /** epoch ms of the last record that has a timestamp */
   lastTimestamp?: number;
   /** epoch ms the transcript file was created (mtime where the file system has no birth time) */
@@ -481,6 +483,10 @@ export async function parseTranscriptEdges(
         if (typeof parent === "string" && parent !== sessionId && isCliNativeId(parent)) entry.forkedFrom = parent;
       }
       if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
+      if (entry.firstTimestamp === undefined && typeof rec.timestamp === "string") {
+        const ts = Date.parse(rec.timestamp);
+        if (Number.isFinite(ts) && ts > 0) entry.firstTimestamp = ts;
+      }
       if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
       if (!entry.entrypoint && text(rec.entrypoint)) entry.entrypoint = text(rec.entrypoint);
       if (!entry.version && text(rec.version)) entry.version = text(rec.version);
@@ -512,6 +518,10 @@ export async function parseTranscriptEdges(
         if (Number.isFinite(ts)) lastTs = ts;
       }
       if (!entry.cwd && text(rec.cwd)) entry.cwd = text(rec.cwd);
+      if (entry.firstTimestamp === undefined && typeof rec.timestamp === "string") {
+        const ts = Date.parse(rec.timestamp);
+        if (Number.isFinite(ts) && ts > 0) entry.firstTimestamp = ts;
+      }
       if (!entry.gitBranch && text(rec.gitBranch)) entry.gitBranch = text(rec.gitBranch);
     }
     // Large trailing attachment/system records can push the latest assistant record past EDGE_BYTES.
@@ -687,6 +697,8 @@ function row(
     transcript: entry?.transcript ?? "",
   };
   if (archived) result.archived = true;
+  const created = entry?.firstTimestamp ?? entry?.bornMs;
+  if (created !== undefined && created > 0) result.createdAt = Math.round(created);
   if (entry?.gitBranch) result.gitBranch = clipUnits(entry.gitBranch, CLI_LIMITS.gitBranch);
   if (live?.waitingFor) result.waitingFor = live.waitingFor;
   if (live?.liveIn) result.liveIn = live.liveIn;

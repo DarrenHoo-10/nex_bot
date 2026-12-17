@@ -44,23 +44,45 @@ extension EnvironmentValues {
     }
 }
 
+/// Where a session lays out its right-hand panel (macOS, iPad): files open there, beside the chat, as on Web.
+struct AgentFilePresenter {
+    let open: @MainActor (AgentFileTarget) -> Void
+}
+
+private struct AgentFilePresenterKey: EnvironmentKey {
+    static var defaultValue: AgentFilePresenter? { nil }
+}
+
+extension EnvironmentValues {
+    var agentFilePresenter: AgentFilePresenter? {
+        get { self[AgentFilePresenterKey.self] }
+        set { self[AgentFilePresenterKey.self] = newValue }
+    }
+}
+
 /// Files named inside the content open in the viewer of session `key`: reply links and code spans
 /// through `openURL`, tool rows through `agentOpenFile`. Other links keep the system action.
+/// With a side panel around (`agentFilePresenter`) the file opens there; otherwise in a sheet (iPhone).
 struct AgentFileLinks: ViewModifier {
     let model: CliAgentsModel
     let key: CliSessionKey
     @State private var target: AgentFileTarget?
+    @Environment(\.agentFilePresenter) private var presenter
 
     func body(content: Content) -> some View {
         let sessionKey = key
         let sessionItems = model.transcript(sessionKey).items
+        let presenter = presenter
+        let show: @MainActor (AgentFileTarget) -> Void = { next in
+            if let presenter { presenter.open(next) } else { target = next }
+        }
         content
             .environment(\.chatLocalFileLinks, true)
-            .environment(\.agentOpenFile, AgentOpenFileAction(model: model, key: sessionKey) { ref in target = AgentFileTarget(key: sessionKey, ref: ref) })
+            .environment(\.agentOpenFile, AgentOpenFileAction(model: model, key: sessionKey) { ref in show(AgentFileTarget(key: sessionKey, ref: ref)) })
             .environment(\.openURL, OpenURLAction { url in
                 guard let ref = ChatLinks.fileRef(from: url) else { return Markdown.isOpenable(url) ? .systemAction : .discarded }
                 let resolved = CliFileRefs.resolvingBareName(ref, in: sessionItems)
-                target = AgentFileTarget(key: sessionKey, ref: resolved)
+                show(AgentFileTarget(key: sessionKey, ref: resolved))
                 return .handled
             })
             .sheet(item: $target) { target in
@@ -221,6 +243,8 @@ private struct AgentPageCard: View {
 struct AgentFileViewer: View {
     let model: CliAgentsModel
     let target: AgentFileTarget
+    /// Set when the viewer sits in a side panel; `dismiss` there would pop the whole session page.
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var ref: CliFileRef
     /// files opened from links inside a Markdown file, for the back button
@@ -239,9 +263,10 @@ struct AgentFileViewer: View {
 
     private enum Mode: Hashable { case preview, source }
 
-    init(model: CliAgentsModel, target: AgentFileTarget) {
+    init(model: CliAgentsModel, target: AgentFileTarget, onClose: (() -> Void)? = nil) {
         self.model = model
         self.target = target
+        self.onClose = onClose
         _ref = State(initialValue: target.ref)
     }
 
@@ -353,7 +378,7 @@ struct AgentFileViewer: View {
             .fixedSize()
             #endif
             .accessibilityLabel("更多")
-            iconButton("xmark", label: "关闭") { dismiss() }
+            iconButton("xmark", label: "关闭") { if let onClose { onClose() } else { dismiss() } }
                 .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
