@@ -106,7 +106,7 @@ else if (process.argv[2] === "serve") {
 
 const cleanup: Array<() => void | Promise<void>> = [];
 beforeEach(() => {
-  for (const key of ["NEXBOT_COMPUTER_PROVIDER", "NEX_COMPUTER_APP", "NEX_TEST_NO_PREVIEW", "OPENMAUSBOT_CUA_SDK_LIBRARY",
+  for (const key of ["NEXBOT_COMPUTER_PROVIDER", "NEXBOT_ALLOW_STANDALONE_COMPUTER", "NEX_COMPUTER_APP", "NEX_TEST_NO_PREVIEW", "OPENMAUSBOT_CUA_SDK_LIBRARY",
     "CUA_DRIVER_RS_TELEMETRY_ENABLED", "CUA_DRIVER_EMBEDDED", "CUA_DRIVER_HOST_BUNDLE_ID"]) {
     vi.stubEnv(key, undefined);
   }
@@ -297,11 +297,15 @@ describe.skipIf(process.platform === "win32").each(["stdio", "socket"] as const)
     await expect(driver.captureFrame({ pid: 812, windowId: 10 })).rejects.toMatchObject({ code: "unsupported" });
 
     vi.stubEnv("NEX_TEST_NO_PREVIEW", undefined);
+    // Start a fresh fixture so the socket daemon forks with NEX_TEST_NO_PREVIEW unset (not reusing phase 1's daemon).
+    const f2 = fixture();
+    if (mode === "stdio") f2.embedded();
+    else await once(f2.serve(), "message", { signal: AbortSignal.timeout(5_000) });
     const changes: boolean[] = [];
     const driver2 = new NexComputerDriver(
       mode === "stdio"
-        ? { provider: "nex-computer:embedded", binary: f.binary }
-        : { provider: "nex-computer:standalone", socketPath: f.socketPath },
+        ? { provider: "nex-computer:embedded", binary: f2.binary }
+        : { provider: "nex-computer:standalone", socketPath: f2.socketPath },
       { onCapabilityChange: (supported) => { changes.push(supported); } },
     );
     cleanup.push(() => driver2.shutdown());
@@ -772,13 +776,21 @@ describe("computer provider discovery", () => {
     expect(executor.available()).toBe(false);
     expect(executor.supportsPreview()).toBe(false);
     vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", undefined);
+    // Standalone daemon is opt-in only (pure Node cannot check LOCAL_PEERPID); stays on cua without opt-in.
     writeFileSync(socketPath, "");
+    expect(executor.provider).toBe("cua");
+    expect(executor.hasPreviewCandidate()).toBe(false);
+    expect(executor.supportsPreview()).toBe(false);
+    vi.stubEnv("NEXBOT_ALLOW_STANDALONE_COMPUTER", "1");
     expect(executor.provider).toBe("nex-computer:standalone");
-    expect(executor.supportsPreview()).toBe(true);
+    expect(executor.hasPreviewCandidate()).toBe(true);
+    expect(executor.supportsPreview()).toBe(false); // unconfirmed until ping succeeds
     embedded();
     expect(executor.available()).toBe(true);
     expect(executor.provider).toBe("nex-computer:embedded");
-    expect(executor.supportsPreview()).toBe(true);
+    expect(executor.hasPreviewCandidate()).toBe(true);
+    expect(executor.supportsPreview()).toBe(false); // unconfirmed until ping succeeds
+    vi.stubEnv("NEXBOT_ALLOW_STANDALONE_COMPUTER", undefined);
     vi.stubEnv("NEXBOT_COMPUTER_PROVIDER", "cua");
     expect(executor.provider).toBe("cua");
     expect(executor.supportsPreview()).toBe(false);
@@ -801,7 +813,10 @@ describe("computer provider discovery", () => {
   it.skipIf(process.platform === "win32")("launches the first installed app via LaunchServices only when needed", async () => {
     const f = fixture();
     mkdirSync(path.join(f.applications, "NexComputer.app"), { recursive: true });
+    expect(f.executor.provider).toBe("none"); // requires explicit opt-in
+    vi.stubEnv("NEXBOT_ALLOW_STANDALONE_COMPUTER", "1");
     expect(f.executor.provider).toBe("nex-computer:standalone");
+    vi.stubEnv("NEXBOT_ALLOW_STANDALONE_COMPUTER", undefined);
     const userApp = path.join(f.root, "Applications/NexComputer.app");
     mkdirSync(userApp, { recursive: true });
     const custom = path.join(f.root, "Custom App.app");
@@ -823,6 +838,7 @@ describe("computer provider discovery", () => {
     f.embedded();
     f.cua();
     const tools = await f.executor.execute("tools", {}, 1000);
+    expect(f.executor.supportsPreview()).toBe(true); // confirmed after ping
     expect(tools).toMatchObject({
       provider: "nex-computer:embedded",
       tools: [{ name: "list_windows", description: "windows", inputSchema: { type: "object" } }],

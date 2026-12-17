@@ -81,13 +81,6 @@ const RUN_STEPS_CHECK_OUTER_TARGET_KEYS = [
   "element_token",
 ] as const;
 const RUN_STEPS_CHECK_OUTER_TARGET_KEY_SET = new Set<string>(RUN_STEPS_CHECK_OUTER_TARGET_KEYS);
-const XY_PIXEL_TOOLS = new Set([
-  "click",
-  "double_click",
-  "right_click",
-  "move_cursor",
-  "scroll",
-]);
 const OBSERVATION_TTL_MS = 120_000;
 const MAX_TRACKED_SNAPSHOTS = 64;
 const MAX_TRACKED_WINDOW_META = 256;
@@ -194,6 +187,8 @@ export interface ComputerOptions {
   createWindowsPreview?: (binary: string, options: WindowsComputerPreviewOptions) => WindowsComputerPreviewDriver;
   /** Optional explicit Windows preview helper path override (defaults to `../computer-native/nex-computer-preview.exe`). */
   windowsPreviewBinary?: string;
+  /** Optional expected 64-hex SHA-256 of the Windows preview helper (overrides bundled digest/manifest). */
+  windowsPreviewExpectedSha256?: string;
 }
 
 interface ResolvedTarget {
@@ -425,27 +420,97 @@ const TARGET_REVOKING_ERROR_CODES = new Set([
   "self_target",
   "window_not_found",
   "window_id_not_found",
+  "window_gone",
   "window_owner_pid_mismatch",
   "pid_not_running",
   "permission_denied",
   "user_aborted",
 ]);
 
-function usesPixelCoordinates(tool: string, args: Record<string, unknown>): boolean {
-  if (tool === "drag") {
-    return args.from_x !== undefined || args.from_y !== undefined || args.to_x !== undefined || args.to_y !== undefined;
+const CUA_WAIT_FOR_KEYS = new Set(["role", "name", "text", "gone", "timeout_ms", "pid", "window_id", "target"]);
+const CUA_EXPECT_KEYS = new Set(["role", "name", "text", "gone", "value", "value_contains", "enabled", "selected", "timeout_ms", "pid", "window_id", "target"]);
+const CUA_CHECK_CONDITION_KEYS = new Set(["role", "name", "text", "gone", "value", "value_contains", "enabled", "selected"]);
+const CUA_MAX_EXPECT_CHECKS = 4;
+
+function extractWindowFrameSize(structured: unknown): { width: number; height: number } | undefined {
+  if (!isPlainObject(structured)) return undefined;
+  const candidates = [structured.frame, structured.bounds, structured.window_frame];
+  for (const cand of candidates) {
+    if (!isPlainObject(cand)) continue;
+    const width = cand.width;
+    const height = cand.height;
+    if (typeof width === "number" && Number.isFinite(width) && width > 0 && typeof height === "number" && Number.isFinite(height) && height > 0) {
+      return { width, height };
+    }
   }
-  if (XY_PIXEL_TOOLS.has(tool)) {
-    if (tool !== "scroll" && args.element_token !== undefined && args.element_token !== null) return false;
-    return args.x !== undefined || args.y !== undefined;
+  if (isPlainObject(structured.observation)) {
+    const nested = extractWindowFrameSize(structured.observation);
+    if (nested) return nested;
+    if (isPlainObject(structured.observation.state)) {
+      return extractWindowFrameSize(structured.observation.state);
+    }
   }
-  if (tool === "zoom") {
-    return (
-      args.x1 !== undefined || args.y1 !== undefined || args.x2 !== undefined || args.y2 !== undefined ||
-      args.x !== undefined || args.y !== undefined || args.width !== undefined || args.height !== undefined
-    );
+  return undefined;
+}
+
+function encodeCuaCheckStep(
+  step: Record<string, unknown>,
+  fallbackTarget: { pid: number; windowId: number },
+): Record<string, unknown> {
+  const key = "wait_for" in step ? "wait_for" : "expect" in step ? "expect" : undefined;
+  if (!key) throw new Error("run_steps 检查步骤格式无效");
+  if (step.element_token !== undefined && step.element_token !== null) {
+    throw new Error(`CUA run_steps 的 ${key} 不支持 element_token，请改用 role/name/text 条件`);
   }
-  return false;
+  const rawBody = step[key];
+  const isArray = key === "expect" && Array.isArray(rawBody);
+  const rawPreds = isArray ? (rawBody as unknown[]) : [rawBody];
+  if (key === "expect" && rawPreds.length > CUA_MAX_EXPECT_CHECKS) {
+    throw new Error(`CUA run_steps 的 expect 最多支持 ${CUA_MAX_EXPECT_CHECKS} 个检查条件`);
+  }
+  const allowedKeys = key === "wait_for" ? CUA_WAIT_FOR_KEYS : CUA_EXPECT_KEYS;
+  const boundPreds = rawPreds.map((rawPred) => {
+    if (!isPlainObject(rawPred)) throw new Error(`run_steps 的 ${key} 条件必须是对象`);
+    if (rawPred.app !== undefined || rawPred.window !== undefined || rawPred.scope !== undefined) {
+      throw new Error(`CUA run_steps 的 ${key} 条件不支持 app/window/scope，请使用 pid 和 window_id`);
+    }
+    let hasCondition = false;
+    for (const field of Object.keys(rawPred)) {
+      if (rawPred[field] === undefined) continue;
+      if (!allowedKeys.has(field)) {
+        throw new Error(`CUA run_steps 的 ${key} 条件不支持字段 ${field}`);
+      }
+      if (CUA_CHECK_CONDITION_KEYS.has(field)) hasCondition = true;
+    }
+    if (!hasCondition) {
+      throw new Error(`CUA run_steps 的 ${key} 条件至少需要指定一个断言字段`);
+    }
+    const predIds = extractWindowTargetIds(rawPred);
+    if (predIds.targetObj && predIds.targetKind !== "window") {
+      throw new Error(`CUA run_steps 的 ${key} 条件仅支持窗口目标`);
+    }
+    if ((predIds.pid !== undefined) !== (predIds.windowId !== undefined)) {
+      throw new Error(`CUA run_steps 的 ${key} 条件目标不完整，须同时提供 pid 和 window_id`);
+    }
+    const pid = predIds.pid ?? fallbackTarget.pid;
+    const windowId = predIds.windowId ?? fallbackTarget.windowId;
+    if (predIds.pid !== undefined && predIds.pid !== fallbackTarget.pid) {
+      throw new Error("目标冲突：检查条件中的 pid 与步骤目标不一致");
+    }
+    if (predIds.windowId !== undefined && predIds.windowId !== fallbackTarget.windowId) {
+      throw new Error("目标冲突：检查条件中的 window_id 与步骤目标不一致");
+    }
+    const next: Record<string, unknown> = {};
+    for (const [field, value] of Object.entries(rawPred)) {
+      if (field === "target" || value === undefined) continue;
+      next[field] = value;
+    }
+    next.pid = pid;
+    next.window_id = windowId;
+    return next;
+  });
+  // CUA 0.68.0 parse_step treats outer pid/window_id/target as a tool name; emit ONLY `{ wait_for }` / `{ expect }`.
+  return { [key]: isArray ? boundPreds : boundPreds[0] };
 }
 
 function extractScreenshotId(structured: unknown): string | undefined {
@@ -509,6 +574,7 @@ export class ComputerExecutor {
   private readonly listedWindows = new Map<string, number>();
   private readonly snapshots = new Map<string, { pid: number; windowId: number; windowKey: string }>();
   private readonly windowMeta = new Map<string, { app?: string; title?: string }>();
+  private readonly windowFrameSizes = new Map<string, { width: number; height: number }>();
   private readonly windowScreenshots = new Map<string, string>();
   private readonly zoomScreenshots = new Map<string, string>();
   private readonly foregroundAllowed = new Set<string>();
@@ -521,7 +587,11 @@ export class ComputerExecutor {
   /** Fired when `supportsPreview()` changes (e.g. Windows probe or macOS `ping`/downgrade). */
   onCapabilityChange?: () => void;
   /** Fired whenever `previewTarget` switches or is cleared. */
-  onPreviewTargetChange?: (target: PreviewTarget | undefined, generation: number) => void;
+  onPreviewTargetChange?: (
+    target: PreviewTarget | undefined,
+    generation: number,
+    previous?: PreviewTarget,
+  ) => void;
 
   readonly resources: string;
   private readonly platform: NodeJS.Platform;
@@ -548,14 +618,21 @@ export class ComputerExecutor {
     if (this.platform === "darwin" && forced !== "cua") {
       const binary = path.resolve(this.resources, "..", "computer-native", "nex-computer");
       if (existsSync(binary)) return { provider: "nex-computer:embedded", binary };
-      const home = this.options.home ?? os.homedir();
-      const socketPath = path.join(home, "Library/Caches/nex-computer/nex-computer.sock");
-      const appPath = [
-        process.env.NEX_COMPUTER_APP,
-        path.join(home, "Applications/NexComputer.app"),
-        path.join(this.options.applications ?? "/Applications", "NexComputer.app"),
-      ].find((app) => app && existsSync(app));
-      if (appPath || existsSync(socketPath)) return { provider: "nex-computer:standalone", socketPath, appPath };
+      // Standalone daemon auto-selection is disabled by default because pure Node.js cannot verify
+      // LOCAL_PEERPID on Unix domain sockets; require explicit opt-in via NEX_COMPUTER_APP or
+      // NEXBOT_ALLOW_STANDALONE_COMPUTER=1.
+      const explicitApp = process.env.NEX_COMPUTER_APP?.trim() || undefined;
+      const allowStandalone = Boolean(explicitApp) || process.env.NEXBOT_ALLOW_STANDALONE_COMPUTER === "1";
+      if (allowStandalone) {
+        const home = this.options.home ?? os.homedir();
+        const socketPath = path.join(home, "Library/Caches/nex-computer/nex-computer.sock");
+        const appPath = [
+          explicitApp,
+          path.join(home, "Applications/NexComputer.app"),
+          path.join(this.options.applications ?? "/Applications", "NexComputer.app"),
+        ].find((app) => app && existsSync(app));
+        if (appPath || existsSync(socketPath)) return { provider: "nex-computer:standalone", socketPath, appPath };
+      }
       if (forced === "native") return { provider: "none" };
     }
     const lib = this.cuaLibrary();
@@ -575,22 +652,39 @@ export class ComputerExecutor {
       ?? path.resolve(this.resources, "..", "computer-native", "nex-computer-preview.exe");
   }
 
+  /**
+   * True when a preview-capable binary/driver is present on disk (before `ping` capability confirmation).
+   * Use `supportsPreview()` to check whether the active driver has actually confirmed `frame/capture`.
+   */
+  hasPreviewCandidate(): boolean {
+    if (this.closed || !this.available()) return false;
+    if (this.platform === "win32") return existsSync(this.windowsPreviewBinaryPath());
+    const provider = this.provider;
+    return provider === "nex-computer:embedded" || provider === "nex-computer:standalone";
+  }
+
+  /** True only after `ping` has confirmed `frame/capture` on the active driver / Windows WGC helper. */
   supportsPreview(): boolean {
     if (this.closed) return false;
     if (this.platform === "win32") {
       return this.available() && this.windowsPreview?.supportsPreview === true;
     }
-    if (this.activeDriver) {
-      return this.activeDriver.supportsPreview ?? typeof this.activeDriver.captureFrame === "function";
-    }
-    const provider = this.provider;
-    return provider === "nex-computer:embedded" || provider === "nex-computer:standalone";
+    return this.activeDriver?.supportsPreview === true;
   }
 
   async probePreview(): Promise<boolean> {
-    if (this.closed) return false;
-    if (this.platform !== "win32") return this.supportsPreview();
-    if (!this.available()) return false;
+    if (this.closed || !this.available()) return false;
+    if (this.platform !== "win32") {
+      if (this.activeDriver) return this.supportsPreview();
+      const target = this.select();
+      if (
+        target.provider === "nex-computer:embedded" ||
+        (target.provider === "nex-computer:standalone" && existsSync(target.socketPath))
+      ) {
+        await this.load().catch(() => undefined);
+      }
+      return this.supportsPreview();
+    }
     if (this.windowsPreviewProbing) return this.windowsPreviewProbing;
     const binary = this.windowsPreviewBinaryPath();
     if (!existsSync(binary)) return false;
@@ -598,6 +692,9 @@ export class ComputerExecutor {
       const factory = this.options.createWindowsPreview
         ?? ((bin: string, opts: WindowsComputerPreviewOptions) => new WindowsComputerPreviewDriver({ binary: bin }, opts));
       this.windowsPreview = factory(binary, {
+        ...(this.options.windowsPreviewExpectedSha256 !== undefined
+          ? { expectedSha256: this.options.windowsPreviewExpectedSha256 }
+          : {}),
         onCapabilityChange: () => this.onCapabilityChange?.(),
       });
     }
@@ -606,6 +703,11 @@ export class ComputerExecutor {
       this.windowsPreviewProbing = undefined;
     });
     return this.windowsPreviewProbing;
+  }
+
+  /** Releases any held WGC capture session in the Windows preview helper (no-op on other platforms). */
+  async releasePreviewSession(): Promise<void> {
+    await this.windowsPreview?.release();
   }
 
   get previewTarget(): PreviewTarget | undefined {
@@ -617,10 +719,11 @@ export class ComputerExecutor {
   }
 
   clearPreviewTarget() {
-    if (!this.currentPreviewTarget) return;
+    const prev = this.currentPreviewTarget;
+    if (!prev) return;
     this.currentPreviewTarget = undefined;
     this.currentPreviewGeneration += 1;
-    this.onPreviewTargetChange?.(undefined, this.currentPreviewGeneration);
+    this.onPreviewTargetChange?.(undefined, this.currentPreviewGeneration, prev);
   }
 
   private revokePreviewTargetFor(targets: readonly ResolvedTarget[], callId: string) {
@@ -725,6 +828,7 @@ export class ComputerExecutor {
       }
       this.activeProvider = target.provider;
       this.activeDriver = driver;
+      if (driver.supportsPreview) this.onCapabilityChange?.();
       return driver;
     } catch (error) {
       if (this.pendingDriver === driver) this.pendingDriver = undefined;
@@ -788,21 +892,37 @@ export class ComputerExecutor {
     }
   }
 
+  private updateWindowFrameSizeAndClearOnResize(windowKey: string, structured: unknown): boolean {
+    const nextSize = extractWindowFrameSize(structured);
+    if (!nextSize) return false;
+    const prev = this.windowFrameSizes.get(windowKey);
+    this.windowFrameSizes.delete(windowKey);
+    this.windowFrameSizes.set(windowKey, nextSize);
+    if (this.windowFrameSizes.size > MAX_TRACKED_WINDOW_META) {
+      const oldest = this.windowFrameSizes.keys().next().value;
+      if (oldest) this.windowFrameSizes.delete(oldest);
+    }
+    if (prev && (Math.abs(prev.width - nextSize.width) > 2 || Math.abs(prev.height - nextSize.height) > 2)) {
+      this.windowScreenshots.delete(windowKey);
+      this.zoomScreenshots.delete(windowKey);
+      return true;
+    }
+    return false;
+  }
+
+  private clearWindowScreenshots(windowKey: string, includeZoom = true) {
+    this.windowScreenshots.delete(windowKey);
+    if (includeZoom) this.zoomScreenshots.delete(windowKey);
+  }
+
   private attachDefaultScreenshotId(
-    tool: string,
+    _tool: string,
     args: Record<string, unknown>,
-    target: ResolvedTarget | undefined,
+    _target: ResolvedTarget | undefined,
   ): Record<string, unknown> {
-    if (!this.isNativeProvider()) return args;
-    if (!target || target.kind !== "window" || !target.windowKey) return args;
-    if (args.screenshot_id !== undefined) return args;
-    if (!usesPixelCoordinates(tool, args)) return args;
-    const useZoom = tool !== "zoom" && args.from_zoom === true;
-    const remembered = useZoom
-      ? this.zoomScreenshots.get(target.windowKey)
-      : this.windowScreenshots.get(target.windowKey);
-    if (!remembered) return args;
-    return { ...args, screenshot_id: remembered };
+    // Let native NexComputer's SnapshotStore resolve its bounded, TTL-checked, failure/resize-invalidated
+    // default geometry when callers omit screenshot_id, instead of re-injecting a cached TS ID.
+    return args;
   }
 
   private rememberWindowMeta(pid: number, windowId: number, meta: { app?: string; title?: string }) {
@@ -871,7 +991,7 @@ export class ComputerExecutor {
     };
     if (changed) {
       this.currentPreviewGeneration += 1;
-      this.onPreviewTargetChange?.(this.currentPreviewTarget, this.currentPreviewGeneration);
+      this.onPreviewTargetChange?.(this.currentPreviewTarget, this.currentPreviewGeneration, prev);
     }
   }
 
@@ -881,7 +1001,7 @@ export class ComputerExecutor {
     this.currentPreviewTarget = { callId, desktop: true };
     if (changed) {
       this.currentPreviewGeneration += 1;
-      this.onPreviewTargetChange?.(this.currentPreviewTarget, this.currentPreviewGeneration);
+      this.onPreviewTargetChange?.(this.currentPreviewTarget, this.currentPreviewGeneration, prev);
     }
   }
 
@@ -1110,6 +1230,25 @@ export class ComputerExecutor {
       let resolvedCheckPid = explicitPid ?? checkTokenTarget?.pid;
       let resolvedCheckWid = explicitWindowId ?? checkTokenTarget?.windowId;
       for (const pred of predicates) {
+        const predIds = extractWindowTargetIds(pred);
+        if (predIds.targetObj) checkForbiddenDeep(predIds.targetObj);
+        if (predIds.targetObj && predIds.targetKind !== "window") {
+          throw new Error("请选定一个窗口，不能使用全局桌面检查");
+        }
+        if ((predIds.pid !== undefined) !== (predIds.windowId !== undefined)) {
+          throw new Error("run_steps 的检查条件目标不完整，须同时提供 pid 和 window_id");
+        }
+        if (predIds.pid !== undefined && predIds.windowId !== undefined) {
+          this.assertNotSelfProcess(predIds.pid);
+          if (resolvedCheckPid !== undefined && predIds.pid !== resolvedCheckPid) {
+            throw new Error("目标冲突：检查条件中的 pid 与步骤目标不一致");
+          }
+          if (resolvedCheckWid !== undefined && predIds.windowId !== resolvedCheckWid) {
+            throw new Error("目标冲突：检查条件中的 window_id 与步骤目标不一致");
+          }
+          resolvedCheckPid = predIds.pid;
+          resolvedCheckWid = predIds.windowId;
+        }
         if (pred.element_token === undefined || pred.element_token === null) continue;
         const predTarget = this.resolveTargetFromToken(pred.element_token);
         if (predTarget) {
@@ -1446,6 +1585,9 @@ export class ComputerExecutor {
         }
         const checkTarget = runStepsInfo.checkStepTargets[index];
         if (checkTarget) {
+          if (this.activeProvider === "cua") {
+            return encodeCuaCheckStep(step, checkTarget);
+          }
           return { ...step, pid: checkTarget.pid, window_id: checkTarget.windowId };
         }
         return step;
@@ -1521,6 +1663,7 @@ export class ComputerExecutor {
     }
 
     const structured = result.structuredJson ? JSON.parse(result.structuredJson) : undefined;
+    let normalizedRunStepsObs: NormalizedRunStepsObservation | undefined;
 
     if (operation === "list_windows") {
       this.listedWindows.clear();
@@ -1541,6 +1684,7 @@ export class ComputerExecutor {
       this.rememberListedWindowsMeta(structured.windows);
     } else if (operation === "get_window_state" && resolvedTarget?.windowKey) {
       if (!result.isError) {
+        this.updateWindowFrameSizeAndClearOnResize(resolvedTarget.windowKey, structured);
         if (hasObservationContent(result, structured)) {
           this.observed.set(resolvedTarget.windowKey, Date.now());
           const snapshotId = extractSnapshotId(structured);
@@ -1550,44 +1694,56 @@ export class ComputerExecutor {
           const screenshotId = extractScreenshotId(structured);
           if (screenshotId) {
             this.rememberScreenshot(this.windowScreenshots, resolvedTarget.windowKey, screenshotId);
+          } else {
+            // Degraded / tree-only observation without a new screenshot: clear stale cached TS screenshot IDs.
+            this.clearWindowScreenshots(resolvedTarget.windowKey, true);
           }
         } else {
           this.observed.delete(resolvedTarget.windowKey);
+          this.clearWindowScreenshots(resolvedTarget.windowKey, true);
         }
         if (resolvedTarget.pid && resolvedTarget.windowId) {
           this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
         }
       } else {
         this.observed.delete(resolvedTarget.windowKey);
-        this.windowScreenshots.delete(resolvedTarget.windowKey);
-        this.zoomScreenshots.delete(resolvedTarget.windowKey);
+        this.clearWindowScreenshots(resolvedTarget.windowKey, true);
       }
     } else if (operation === "zoom" && resolvedTarget?.windowKey) {
       if (!result.isError) {
         const screenshotId = extractScreenshotId(structured);
         if (screenshotId) {
           this.rememberScreenshot(this.zoomScreenshots, resolvedTarget.windowKey, screenshotId);
+        } else {
+          this.zoomScreenshots.delete(resolvedTarget.windowKey);
         }
         if (resolvedTarget.pid && resolvedTarget.windowId) {
           this.rememberWindowMeta(resolvedTarget.pid, resolvedTarget.windowId, extractWindowMeta(structured));
         }
+      } else {
+        this.zoomScreenshots.delete(resolvedTarget.windowKey);
       }
     } else if (operation === "get_desktop_state") {
       this.desktopObservedAt = result.isError ? 0 : Date.now();
       if (!result.isError) this.rememberListedWindowsMeta(structured?.windows);
     } else if (operation === "run_steps" && runStepsInfo) {
       this.consumeTargets(runStepsInfo.targets);
-      const normalizedObs = normalizeRunStepsObservation(this.activeProvider, result, structured, runStepsInfo);
-      if (normalizedObs && ![process.pid, process.ppid].includes(normalizedObs.pid)) {
-        const obsKey = `${normalizedObs.pid}:${normalizedObs.windowId}`;
+      normalizedRunStepsObs = normalizeRunStepsObservation(this.activeProvider, result, structured, runStepsInfo);
+      if (normalizedRunStepsObs && ![process.pid, process.ppid].includes(normalizedRunStepsObs.pid)) {
+        const obsKey = `${normalizedRunStepsObs.pid}:${normalizedRunStepsObs.windowId}`;
+        this.updateWindowFrameSizeAndClearOnResize(obsKey, structured);
         this.observed.set(obsKey, Date.now());
-        if (normalizedObs.snapshotId) {
-          this.rememberSnapshot(normalizedObs.snapshotId, normalizedObs.pid, normalizedObs.windowId);
+        if (normalizedRunStepsObs.snapshotId) {
+          this.rememberSnapshot(normalizedRunStepsObs.snapshotId, normalizedRunStepsObs.pid, normalizedRunStepsObs.windowId);
         }
-        if (normalizedObs.screenshotId && this.isNativeProvider()) {
-          this.rememberScreenshot(this.windowScreenshots, obsKey, normalizedObs.screenshotId);
+        if (normalizedRunStepsObs.screenshotId && this.isNativeProvider()) {
+          this.rememberScreenshot(this.windowScreenshots, obsKey, normalizedRunStepsObs.screenshotId);
+        } else {
+          this.clearWindowScreenshots(obsKey, true);
         }
-        this.rememberWindowMeta(normalizedObs.pid, normalizedObs.windowId, normalizedObs.meta);
+        this.rememberWindowMeta(normalizedRunStepsObs.pid, normalizedRunStepsObs.windowId, normalizedRunStepsObs.meta);
+      } else if (runStepsInfo.hasObserve && runStepsInfo.observeTarget) {
+        this.clearWindowScreenshots(runStepsInfo.observeTarget.windowKey, true);
       }
       const touchedWindowKeys = new Set<string>();
       for (const target of runStepsInfo.targets) {
@@ -1622,11 +1778,34 @@ export class ComputerExecutor {
     } else if (operation === "get_desktop_state") {
       this.setPreviewDesktop(previewCallId);
     } else if (operation === "run_steps" && runStepsInfo) {
-      const lastTarget = runStepsInfo.targets.at(-1);
-      if (lastTarget?.kind === "desktop") {
-        this.setPreviewDesktop(previewCallId);
-      } else if (runStepsInfo.primaryWindow?.pid && runStepsInfo.primaryWindow.windowId) {
-        this.setPreviewWindow(previewCallId, runStepsInfo.primaryWindow.pid, runStepsInfo.primaryWindow.windowId, parameters);
+      // Never promote batch default `pid`/`window_id` to preview without an actual verified observation
+      // or a confirmed action targeting that window. If trailing `observe` failed or only checks ran, revoke.
+      if (runStepsInfo.hasObserve) {
+        if (normalizedRunStepsObs && ![process.pid, process.ppid].includes(normalizedRunStepsObs.pid)) {
+          const matchesBatch =
+            runStepsInfo.batchWindow?.pid === normalizedRunStepsObs.pid &&
+            runStepsInfo.batchWindow?.windowId === normalizedRunStepsObs.windowId;
+          this.setPreviewWindow(
+            previewCallId,
+            normalizedRunStepsObs.pid,
+            normalizedRunStepsObs.windowId,
+            matchesBatch ? parameters : undefined,
+          );
+        } else {
+          this.clearPreviewTarget();
+        }
+      } else {
+        const lastTarget = runStepsInfo.targets.at(-1);
+        if (lastTarget?.kind === "desktop") {
+          this.setPreviewDesktop(previewCallId);
+        } else if (lastTarget?.kind === "window" && lastTarget.pid && lastTarget.windowId) {
+          const matchesBatch =
+            runStepsInfo.batchWindow?.pid === lastTarget.pid &&
+            runStepsInfo.batchWindow?.windowId === lastTarget.windowId;
+          this.setPreviewWindow(previewCallId, lastTarget.pid, lastTarget.windowId, matchesBatch ? parameters : undefined);
+        } else {
+          this.clearPreviewTarget();
+        }
       }
     } else if (resolvedTarget) {
       if (resolvedTarget.kind === "desktop") {

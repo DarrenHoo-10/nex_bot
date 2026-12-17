@@ -132,7 +132,15 @@ function isAllowedBundleId(bundleId: string): boolean {
   return bundleId === "cn.nexorai.nexbot.computer" || bundleId.startsWith("cn.nexorai.nexbot.");
 }
 
-async function verifyStandalonePeerIdentity(pingResult: unknown, appPath: string | undefined): Promise<void> {
+/**
+ * Sanity-checks self-reported `ping` metadata for standalone daemon connections.
+ *
+ * Trust boundary: pure Node.js cannot query `LOCAL_PEERPID` / `SO_PEERCRED` on Unix domain sockets,
+ * so this is NOT kernel-level peer authentication. Isolation relies on `verifySocketPath`
+ * (non-symlink, same UID, `0700` directory, `0600` socket) and explicit standalone opt-in in
+ * `ComputerExecutor.select()` (`NEX_COMPUTER_APP` or `NEXBOT_ALLOW_STANDALONE_COMPUTER=1`).
+ */
+async function checkStandalonePingMetadata(pingResult: unknown, appPath: string | undefined): Promise<void> {
   if (!pingResult || typeof pingResult !== "object" || Array.isArray(pingResult)) {
     throw new SocketSecurityError("Invalid ping response");
   }
@@ -202,8 +210,8 @@ export function validateFrameCaptureParams(params: FrameCaptureParams): Record<s
     wireParams.previous_hash = params.previousHash;
   }
   if (params.generation !== undefined) {
-    if (!Number.isSafeInteger(params.generation) || params.generation < 0) {
-      throw Object.assign(new Error("captureFrame generation must be a non-negative integer"), {
+    if (!Number.isSafeInteger(params.generation) || params.generation < 1) {
+      throw Object.assign(new Error("captureFrame generation must be a positive integer"), {
         code: "invalid_arguments",
       });
     }
@@ -497,7 +505,7 @@ export class NexComputerDriver implements Driver {
       }
       const pingResult = await this.request("ping", {}, signal);
       if (this.target.provider === "nex-computer:standalone") {
-        await verifyStandalonePeerIdentity(pingResult, this.target.appPath);
+        await checkStandalonePingMetadata(pingResult, this.target.appPath);
       }
       if (!this.stopped.signal.aborted && this.channel === openedChannel) {
         openedChannel.markHandshaked?.();
@@ -551,6 +559,7 @@ export class NexComputerDriver implements Driver {
   private disconnect(error: Error, fast = false) {
     const channel = this.channel;
     this.channel = undefined;
+    this.setPreviewSupported(false);
     for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
     channel?.close(fast);

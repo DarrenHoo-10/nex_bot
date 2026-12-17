@@ -49,15 +49,45 @@ function locateVsVars64() {
   }
 }
 
-function hasClOnPath() {
-  const probe = spawnSync("where.exe", ["cl.exe"], { stdio: "ignore", windowsHide: true });
-  return probe.status === 0;
+function resolveExecutable(name, env) {
+  const probe = spawnSync("where.exe", [name], { encoding: "utf8", env, windowsHide: true });
+  if (probe.status !== 0) return undefined;
+  const first = probe.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
+  return first && existsSync(first) ? first : undefined;
 }
 
-function quoteCmdArg(value) {
-  const str = String(value);
-  if (str.includes('"')) throw new Error(`Unsupported quote character in build path: ${str}`);
-  return `"${str}"`;
+/**
+ * Runs `vcvars64.bat` inside `cmd.exe` with `windowsVerbatimArguments: true` so libuv does not
+ * double-escape quotes, then returns the captured environment dictionary for direct `cl.exe` invocation.
+ */
+function loadVsVarsEnv(vcvarsPath) {
+  if (/["\r\n]/.test(vcvarsPath)) {
+    throw new Error(`Unsupported character in vcvars64.bat path: ${vcvarsPath}`);
+  }
+  const comSpec = process.env.ComSpec || "cmd.exe";
+  const marker = "__NEXBOT_VCVARS_ENV_START__";
+  const command = `"call "${vcvarsPath}" >nul && echo ${marker} && set"`;
+  const result = spawnSync(comSpec, ["/d", "/s", "/c", command], {
+    encoding: "utf8",
+    windowsHide: true,
+    windowsVerbatimArguments: true,
+  });
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || "").trim();
+    throw new Error(`Failed to initialize MSVC x64 environment from ${vcvarsPath}: ${detail || `exit ${result.status}`}`);
+  }
+  const lines = result.stdout.split(/\r?\n/);
+  const startIdx = lines.findIndex((line) => line.trim() === marker);
+  if (startIdx < 0) {
+    throw new Error(`Failed to capture MSVC environment marker from ${vcvarsPath}`);
+  }
+  const env = {};
+  for (const line of lines.slice(startIdx + 1)) {
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue; // Skip blank lines and cmd.exe pseudo-vars like `=C:=...`.
+    env[line.slice(0, eq)] = line.slice(eq + 1);
+  }
+  return env;
 }
 
 export function sha256File(filePath) {
@@ -91,6 +121,23 @@ export function buildWindowsComputerPreview({
   rmSync(sha256Path, { force: true });
   rmSync(objPath, { force: true });
 
+  let buildEnv = process.env;
+  let clExe = resolveExecutable("cl.exe", buildEnv);
+  if (!clExe) {
+    const vcvars = locateVsVars64();
+    if (!vcvars) {
+      throw new Error(
+        "MSVC x64 compiler (cl.exe) not found. Install Visual Studio Build Tools with C++ x64 workload and Windows 10/11 SDK, or run from an x64 Native Tools prompt.",
+      );
+    }
+    buildEnv = loadVsVarsEnv(vcvars);
+    clExe = resolveExecutable("cl.exe", buildEnv);
+    if (!clExe) {
+      throw new Error(`cl.exe was not found on PATH after running ${vcvars}`);
+    }
+  }
+
+  // Pass raw unquoted arguments directly to cl.exe; libuv quotes spaces per argv entry safely without cmd.exe.
   const clArgs = [
     "/nologo",
     "/std:c++20",
@@ -102,38 +149,32 @@ export function buildWindowsComputerPreview({
     "/DNDEBUG",
     "/utf-8",
     "/MD",
-    `/Fo:${quoteCmdArg(objPath)}`,
-    `/Fe:${quoteCmdArg(binaryPath)}`,
-    quoteCmdArg(sourceFile),
+    `/Fo:${objPath}`,
+    `/Fe:${binaryPath}`,
+    sourceFile,
     "/link",
     "/SUBSYSTEM:CONSOLE",
     "/MACHINE:X64",
     "/OPT:REF",
     "/OPT:ICF",
     "/MANIFEST:EMBED",
-    `/MANIFESTINPUT:${quoteCmdArg(manifestFile)}`,
+    `/MANIFESTINPUT:${manifestFile}`,
     ...LINK_LIBS,
   ];
 
-  const vcvars = hasClOnPath() ? undefined : locateVsVars64();
-  if (!vcvars && !hasClOnPath()) {
-    throw new Error(
-      "MSVC x64 compiler (cl.exe) not found. Install Visual Studio Build Tools with C++ x64 workload and Windows 10/11 SDK, or run from an x64 Native Tools prompt.",
-    );
-  }
-
-  const command = vcvars
-    ? `call ${quoteCmdArg(vcvars)} >nul && cl.exe ${clArgs.join(" ")}`
-    : `cl.exe ${clArgs.join(" ")}`;
-
-  const result = spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command], {
+  const result = spawnSync(clExe, clArgs, {
     cwd: srcDir,
+    env: buildEnv,
     stdio: "inherit",
     windowsHide: true,
   });
   rmSync(objPath, { force: true });
   rmSync(pdbPath, { force: true });
 
+  if (result.error) {
+    rmSync(binaryPath, { force: true });
+    throw result.error;
+  }
   if (result.status !== 0 || !existsSync(binaryPath)) {
     rmSync(binaryPath, { force: true });
     throw new Error(`Failed to build nex-computer-preview.exe (exit ${result.status ?? "unknown"})`);

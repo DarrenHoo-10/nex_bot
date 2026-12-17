@@ -203,6 +203,7 @@ describe("DeviceNode computer preview streaming", () => {
       type: "hello",
       computer: true,
       computerPreview: true,
+      computerPreviewVersion: 1,
     });
 
     const cua = createNodeFixture({ computerEnabled: true, computerAvailable: true, supportsPreview: false });
@@ -752,5 +753,36 @@ describe("DeviceNode computer preview streaming", () => {
     await f.sendPreview("stream-auth", true, { version: 7, allowedCallIds: ["call-B"], resync: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(f.paused().filter((p) => p.reason === "screen_locked")).toHaveLength(2);
+
+    // Same-version control with a modified allowedCallIds set MUST be ignored (no widening).
+    await f.sendPreview("stream-auth", true, { version: 7, allowedCallIds: ["call-A", "call-B", "call-C"] });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
+
+    // Stopping or revoking the active target invokes releasePreviewSession, even when idle.
+    let releases = 0;
+    f.node.computer.releasePreviewSession = async () => { releases += 1; };
+    await f.sendPreview("stream-auth", true, { version: 8, allowedCallIds: [] });
+    expect(releases).toBeGreaterThanOrEqual(1);
+    const beforeStop = releases;
+    await f.sendPreview("stream-auth", true, { version: 9, allowedCallIds: ["call-B"] });
+    // Malformed active control (invalid version 0) stops and releases instead of keeping stale auth.
+    await f.node.message(f.ws as unknown as WebSocket, { type: "computer.preview", streamId: "stream-auth", active: true, version: 0, allowedCallIds: ["call-B"] });
+    expect(releases).toBeGreaterThan(beforeStop);
+  });
+
+  it("does not busy-loop at 0ms under backpressure while resyncPending is true", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const f = createNodeFixture();
+    await f.runComputerCall("call-bp", "get_window_state", { pid: 812, window_id: 100 });
+    f.ws.bufferedAmount = PREVIEW_MAX_BUFFERED_BYTES + 1;
+    await f.sendPreview("stream-resync-bp", true, { version: 1, allowedCallIds: ["call-bp"], resync: true });
+    // Advancing past several intervals should not hang or trigger captures while backpressured.
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 3);
+    expect(f.captureCalls).toHaveLength(0);
+    f.ws.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
+    expect(f.captureCalls).toHaveLength(1);
+    expect(f.frames()).toHaveLength(1);
   });
 });

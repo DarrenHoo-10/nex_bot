@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -18,14 +19,15 @@ afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
-function createFakeHelperFixture(opts: { supported?: boolean; hangWindowId?: number } = {}) {
-  const root = mkdtempSync(path.join(os.tmpdir(), "nex-win-preview-"));
+function createFakeHelperFixture(opts: { supported?: boolean; hangWindowId?: number; hangRelease?: boolean; ignoreCancel?: boolean } = {}) {
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "nex-win-preview-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const script = path.join(root, "fake-helper.cjs");
   const binary = path.join(root, "nex-computer-preview.exe");
   const logFile = path.join(root, "helper.jsonl");
   const envFile = path.join(root, "helper.env.json");
   writeFileSync(binary, "stub");
+  const sha256 = createHash("sha256").update(readFileSync(binary)).digest("hex");
   writeFileSync(script, `
 const fs = require("node:fs");
 const readline = require("node:readline");
@@ -33,6 +35,9 @@ fs.writeFileSync(${JSON.stringify(envFile)}, JSON.stringify(process.env));
 const JPEG = ${JSON.stringify(JPEG_320_240)};
 const SUPPORTED = ${JSON.stringify(opts.supported ?? true)};
 const HANG_WID = ${JSON.stringify(opts.hangWindowId ?? -1)};
+const HANG_RELEASE = ${JSON.stringify(opts.hangRelease ?? false)};
+const IGNORE_CANCEL = ${JSON.stringify(opts.ignoreCancel ?? false)};
+let activeId = null;
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
@@ -45,16 +50,30 @@ rl.on("line", (line) => {
       pid: process.pid,
       platform: "windows",
       backend: "wgc",
-      capabilities: SUPPORTED ? ["frame/capture", "cancel", "shutdown"] : ["cancel", "shutdown"],
+      capabilities: SUPPORTED ? ["frame/capture", "release", "cancel", "shutdown"] : ["release", "cancel", "shutdown"],
     } });
   }
-  if (method === "cancel") return send({ result: { cancelled: true } });
+  if (method === "release") {
+    if (HANG_RELEASE) return;
+    activeId = null;
+    return send({ result: { released: true } });
+  }
+  if (method === "cancel") {
+    const cancelled = activeId === params.id;
+    send({ result: { cancelled } });
+    if (cancelled && !IGNORE_CANCEL) {
+      const cid = activeId;
+      activeId = null;
+      process.stdout.write(JSON.stringify({ id: cid, error: { code: "user_aborted", message: "cancelled" } }) + "\\n");
+    }
+    return;
+  }
   if (method === "shutdown") {
     send({ result: { ok: true } });
     process.exit(0);
   }
   if (method === "frame/capture") {
-    if (params.window_id === HANG_WID) return; // stay silent to trigger timeout + cancel + recycle
+    if (params.window_id === HANG_WID) { activeId = id; return; }
     if (params.window_id === 404) return send({ error: { code: "window_not_found", message: "gone" } });
     if (params.window_id === 423) return send({ error: { code: "screen_locked", message: "locked" } });
     const h = "win-" + params.pid + "-" + params.window_id;
@@ -83,6 +102,7 @@ rl.on("line", (line) => {
   return {
     root,
     binary,
+    sha256,
     spawnImpl: spawnImpl as NonNullable<NonNullable<ConstructorParameters<typeof WindowsComputerPreviewDriver>[1]>["spawnImpl"]>,
     spawnCount: () => spawnCount,
     lastSpawnHide: () => lastSpawnHide,
@@ -103,7 +123,7 @@ describe("WindowsComputerPreviewDriver and ComputerExecutor integration", () => 
     const changes: boolean[] = [];
     const driver = new WindowsComputerPreviewDriver(
       { binary: f.binary },
-      { spawnImpl: f.spawnImpl, onCapabilityChange: (s) => { changes.push(s); } },
+      { expectedSha256: f.sha256, spawnImpl: f.spawnImpl, onCapabilityChange: (s) => { changes.push(s); }, reprobeBaseDelayMs: 0 },
     );
     cleanups.push(() => driver.shutdown());
 
@@ -127,31 +147,99 @@ describe("WindowsComputerPreviewDriver and ComputerExecutor integration", () => 
 
     const frameLog = f.readLog().find((e) => e.method === "frame/capture");
     expect(frameLog?.params).toEqual({ pid: 100, window_id: 200, max_dimension: 960, quality: 0.55, generation: 3 });
+
+    // Explicit release drops WGC session even when idle and keeps helper alive.
+    await driver.release();
+    expect(f.readLog().some((e) => e.method === "release")).toBe(true);
+    expect(driver.supportsPreview).toBe(true);
+  });
+
+  it("refuses to launch helper when SHA-256 digest is missing or mismatched, and accepts preview-helper-manifest.json", async () => {
+    const f = createFakeHelperFixture();
+    const manifestPath = path.join(f.root, "preview-helper-manifest.json");
+    const missing = new WindowsComputerPreviewDriver({ binary: f.binary }, { manifestPath, spawnImpl: f.spawnImpl, reprobeBaseDelayMs: 0 });
+    cleanups.push(() => missing.shutdown());
+    expect(await missing.probe()).toBe(false);
+    expect(f.spawnCount()).toBe(0);
+
+    const wrong = new WindowsComputerPreviewDriver(
+      { binary: f.binary },
+      { expectedSha256: "0".repeat(64), spawnImpl: f.spawnImpl, reprobeBaseDelayMs: 0 },
+    );
+    cleanups.push(() => wrong.shutdown());
+    expect(await wrong.probe()).toBe(false);
+    expect(f.spawnCount()).toBe(0);
+
+    writeFileSync(manifestPath, JSON.stringify({ file: "computer-native/nex-computer-preview.exe", sha256: f.sha256 }));
+    const fromManifest = new WindowsComputerPreviewDriver({ binary: f.binary }, { manifestPath, spawnImpl: f.spawnImpl, reprobeBaseDelayMs: 0 });
+    cleanups.push(() => fromManifest.shutdown());
+    expect(await fromManifest.probe()).toBe(true);
+    expect(f.spawnCount()).toBe(1);
   });
 
   it("reports supportsPreview=false when helper lacks frame/capture capability", async () => {
     const f = createFakeHelperFixture({ supported: false });
-    const driver = new WindowsComputerPreviewDriver({ binary: f.binary }, { spawnImpl: f.spawnImpl });
+    const driver = new WindowsComputerPreviewDriver(
+      { binary: f.binary },
+      { expectedSha256: f.sha256, spawnImpl: f.spawnImpl, reprobeBaseDelayMs: 0 },
+    );
     cleanups.push(() => driver.shutdown());
     expect(await driver.probe()).toBe(false);
     expect(driver.supportsPreview).toBe(false);
   });
 
-  it("cancels and recycles a hung helper on capture timeout without losing future captures", async () => {
+  it("cancels and recycles a hung helper on capture timeout, flips supportsPreview=false, and supports reprobe", async () => {
     const f = createFakeHelperFixture({ hangWindowId: 999 });
+    const changes: boolean[] = [];
     const driver = new WindowsComputerPreviewDriver(
       { binary: f.binary },
-      { spawnImpl: f.spawnImpl, frameCaptureTimeoutMs: 60, shutdownGraceMs: 50 },
+      {
+        expectedSha256: f.sha256,
+        spawnImpl: f.spawnImpl,
+        frameCaptureTimeoutMs: 60,
+        shutdownGraceMs: 50,
+        reprobeBaseDelayMs: 0,
+        onCapabilityChange: (s) => { changes.push(s); },
+      },
     );
     cleanups.push(() => driver.shutdown());
     expect(await driver.probe()).toBe(true);
     expect(f.spawnCount()).toBe(1);
 
     await expect(driver.captureFrame({ pid: 100, windowId: 999 })).rejects.toMatchObject({ code: "timeout" });
-    // Next capture respawns a fresh helper cleanly.
+    expect(driver.supportsPreview).toBe(false);
+    expect(changes).toEqual([true, false]);
+    // Reprobe/next capture respawns a fresh helper cleanly.
     const ok = await driver.captureFrame({ pid: 100, windowId: 200 });
     expect(ok.unchanged).toBe(false);
     expect(f.spawnCount()).toBe(2);
+    expect(driver.supportsPreview).toBe(true);
+  });
+
+  it("terminates helper if release times out or cancel hangs past watchdog", async () => {
+    const fRel = createFakeHelperFixture({ hangRelease: true });
+    const dRel = new WindowsComputerPreviewDriver(
+      { binary: fRel.binary },
+      { expectedSha256: fRel.sha256, spawnImpl: fRel.spawnImpl, releaseTimeoutMs: 40, shutdownGraceMs: 20, reprobeBaseDelayMs: 0 },
+    );
+    cleanups.push(() => dRel.shutdown());
+    expect(await dRel.probe()).toBe(true);
+    await dRel.release();
+    expect(dRel.supportsPreview).toBe(false);
+
+    const fCan = createFakeHelperFixture({ hangWindowId: 999, ignoreCancel: true });
+    const dCan = new WindowsComputerPreviewDriver(
+      { binary: fCan.binary },
+      { expectedSha256: fCan.sha256, spawnImpl: fCan.spawnImpl, cancelWatchdogMs: 50, frameCaptureTimeoutMs: 5_000, shutdownGraceMs: 20, reprobeBaseDelayMs: 0 },
+    );
+    cleanups.push(() => dCan.shutdown());
+    expect(await dCan.probe()).toBe(true);
+    const ac = new AbortController();
+    const p = dCan.captureFrame({ pid: 100, windowId: 999, signal: ac.signal });
+    setTimeout(() => ac.abort(), 15);
+    await expect(p).rejects.toMatchObject({ code: "user_aborted" });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(dCan.supportsPreview).toBe(false);
   });
 
   it("combines CUA control with separate Windows preview helper on win32 without loading CUA for preview", async () => {
@@ -167,7 +255,8 @@ describe("WindowsComputerPreviewDriver and ComputerExecutor integration", () => 
       platform: "win32",
       executorRoot: f.root,
       windowsPreviewBinary: f.binary,
-      createWindowsPreview: (bin, opts) => new WindowsComputerPreviewDriver({ binary: bin }, { ...opts, spawnImpl: f.spawnImpl }),
+      windowsPreviewExpectedSha256: f.sha256,
+      createWindowsPreview: (bin, opts) => new WindowsComputerPreviewDriver({ binary: bin }, { ...opts, spawnImpl: f.spawnImpl, reprobeBaseDelayMs: 0 }),
     });
     executor.onCapabilityChange = () => { capChanges++; };
     cleanups.push(() => executor.close());

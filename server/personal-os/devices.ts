@@ -13,6 +13,7 @@ import { Vault } from "./vault.ts";
 import { isDeviceRead } from "./computer.ts";
 import { retentionKey } from "./call-retention.ts";
 import {
+  COMPUTER_PREVIEW_PROTOCOL_VERSION,
   PREVIEW_MAX_JPEG_BYTES,
   PREVIEW_MAX_SEQ,
   isValidPreviewDimensions,
@@ -637,7 +638,13 @@ export class DeviceGateway {
           if (unresolved.length) ws.send(JSON.stringify({ type: "reconcile", calls: unresolved }));
           if (cliAgents) this.cliCaps.set(deviceId, cliAgents); else this.cliCaps.delete(deviceId);
           this.cli?.deviceOnline(deviceId, cliAgents);
-          const computerPreview = !phone && scope.computer && event.computerPreview === true;
+          // Require explicit computerPreviewVersion === COMPUTER_PREVIEW_PROTOCOL_VERSION so legacy
+          // nodes that only report a boolean (and ignore versioned allowedCallIds) stay disabled.
+          const computerPreview =
+            !phone &&
+            scope.computer &&
+            event.computerPreview === true &&
+            event.computerPreviewVersion === COMPUTER_PREVIEW_PROTOCOL_VERSION;
           if (computerPreview) this.computerPreviewCaps.add(deviceId); else this.computerPreviewCaps.delete(deviceId);
           this.computerPreview?.deviceOnline(deviceId, computerPreview);
           this.changed();

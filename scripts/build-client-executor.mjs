@@ -15,7 +15,43 @@ import { buildWindowsComputerPreview, sha256File } from "./build-windows-compute
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const output = path.join(root, "dist-personal/client-executor");
 mkdirSync(path.join(output, "client-node"), { recursive: true });
-await build({ entryPoints: [path.join(root, "server/personal-os/client-node.ts")], outfile: path.join(output, "client-node/client-node.js"), bundle: true, platform: "node", target: "node22", format: "esm", legalComments: "linked", external: ["pdfjs-dist/legacy/build/pdf.mjs"], banner: { js: "import { createRequire as nexRequire } from 'node:module'; const require = nexRequire(import.meta.url);" } });
+// Stage Windows WGC preview helper BEFORE bundling client-node.js so the exact SHA-256 is embedded
+// into the bundle and recorded in preview-helper-manifest.json. If release code-signing modifies
+// nex-computer-preview.exe bytes afterwards, update dist-native/computer-preview/win32-x64/nex-computer-preview.sha256
+// and re-run this script with --reuse-preview-helper so both digests stay in sync.
+let winPreviewSha256 = "";
+const previewManifestPath = path.join(output, "preview-helper-manifest.json");
+rmSync(previewManifestPath, { force: true });
+if (process.platform === "win32") {
+  const computerNativeDir = path.join(output, "computer-native");
+  rmSync(computerNativeDir, { recursive: true, force: true });
+  if (process.env.NEXBOT_SKIP_WIN_PREVIEW_HELPER !== "1") {
+    const previewStageDir = path.join(root, "dist-native/computer-preview/win32-x64");
+    const prebuiltBinary = path.join(previewStageDir, "nex-computer-preview.exe");
+    const prebuiltSha = path.join(previewStageDir, "nex-computer-preview.sha256");
+    let staged;
+    if (process.argv.includes("--reuse-preview-helper") && existsSync(prebuiltBinary) && existsSync(prebuiltSha)) {
+      const expected = readFileSync(prebuiltSha, "utf8").trim().split(/\s+/)[0]?.toLowerCase();
+      const actual = sha256File(prebuiltBinary).toLowerCase();
+      if (!expected || !/^[0-9a-f]{64}$/.test(expected) || expected !== actual) {
+        throw new Error(`Staged nex-computer-preview.exe SHA-256 mismatch at ${prebuiltBinary}`);
+      }
+      staged = { binaryPath: prebuiltBinary, sha256: actual, sha256Path: prebuiltSha };
+    } else {
+      staged = buildWindowsComputerPreview({ root, outDir: previewStageDir });
+    }
+    const stagedBinary = path.join(computerNativeDir, "nex-computer-preview.exe");
+    mkdirSync(computerNativeDir, { recursive: true });
+    copyFileSync(staged.binaryPath, stagedBinary);
+    copyFileSync(staged.sha256Path, path.join(computerNativeDir, "nex-computer-preview.sha256"));
+    winPreviewSha256 = sha256File(stagedBinary).toLowerCase();
+    if (winPreviewSha256 !== staged.sha256.toLowerCase()) {
+      throw new Error(`Copied nex-computer-preview.exe SHA-256 mismatch at ${stagedBinary}`);
+    }
+    writeFileSync(previewManifestPath, JSON.stringify({ file: "computer-native/nex-computer-preview.exe", sha256: winPreviewSha256 }, null, 2) + "\n", "utf8");
+  }
+}
+await build({ entryPoints: [path.join(root, "server/personal-os/client-node.ts")], outfile: path.join(output, "client-node/client-node.js"), bundle: true, platform: "node", target: "node22", format: "esm", legalComments: "linked", external: ["pdfjs-dist/legacy/build/pdf.mjs"], define: { __NEXBOT_WIN_PREVIEW_SHA256__: JSON.stringify(winPreviewSha256) }, banner: { js: "import { createRequire as nexRequire } from 'node:module'; const require = nexRequire(import.meta.url);" } });
 copyFileSync(path.join(root, "server/personal-os/node-schema.sql"), path.join(output, "client-node/node-schema.sql"));
 writeFileSync(path.join(output, "package.json"), JSON.stringify({ type: "module", private: true }));
 // nex_bot's Claude Code plugin (hooks for approval cards and turn ends). The executor finds it at
@@ -32,28 +68,6 @@ if (process.platform === "win32") {
   const herdrCore = path.join(root, "dist-native/herdr-core/win32-x64");
   if (!existsSync(path.join(herdrCore, "herdr-core.exe"))) throw new Error(`herdr-core is not staged at ${herdrCore}`);
   cpSync(herdrCore, path.join(output, "herdr-core"), { recursive: true });
-  // Windows WGC live computer preview helper (x64). Always wipe stale files before staging.
-  const computerNativeDir = path.join(output, "computer-native");
-  rmSync(computerNativeDir, { recursive: true, force: true });
-  if (process.env.NEXBOT_SKIP_WIN_PREVIEW_HELPER !== "1") {
-    const previewStageDir = path.join(root, "dist-native/computer-preview/win32-x64");
-    const prebuiltBinary = path.join(previewStageDir, "nex-computer-preview.exe");
-    const prebuiltSha = path.join(previewStageDir, "nex-computer-preview.sha256");
-    let staged;
-    if (process.argv.includes("--reuse-preview-helper") && existsSync(prebuiltBinary) && existsSync(prebuiltSha)) {
-      const expected = readFileSync(prebuiltSha, "utf8").trim().split(/\s+/)[0]?.toLowerCase();
-      const actual = sha256File(prebuiltBinary).toLowerCase();
-      if (!expected || expected !== actual) {
-        throw new Error(`Staged nex-computer-preview.exe SHA-256 mismatch at ${prebuiltBinary}`);
-      }
-      staged = { binaryPath: prebuiltBinary, sha256: actual, sha256Path: prebuiltSha };
-    } else {
-      staged = buildWindowsComputerPreview({ root, outDir: previewStageDir });
-    }
-    mkdirSync(computerNativeDir, { recursive: true });
-    copyFileSync(staged.binaryPath, path.join(computerNativeDir, "nex-computer-preview.exe"));
-    copyFileSync(staged.sha256Path, path.join(computerNativeDir, "nex-computer-preview.sha256"));
-  }
   // Bundled TokenDance headless collector sidecar (Windows desktop only; yields cleanly if standalone TokenDance runs).
   const tdCollector = await prepareTokenDanceCollector({ root, platform: "win32", arch: "x64" });
   const collectorDir = path.join(output, "tokendance-collector");

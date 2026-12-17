@@ -5,6 +5,7 @@ import path from "node:path";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  COMPUTER_PREVIEW_PROTOCOL_VERSION,
   PREVIEW_MAX_FRAME_EDGE,
   PREVIEW_MAX_JPEG_BYTES,
   PREVIEW_MAX_SEQ,
@@ -73,7 +74,13 @@ interface FakeDevice {
 async function connectDevice(
   origin: string,
   api: (route: string, data?: unknown) => Promise<{ data: Record<string, unknown> }>,
-  opts: { name: string; platform?: "macos" | "windows" | "linux"; computer?: boolean; computerPreview?: boolean },
+  opts: {
+    name: string;
+    platform?: "macos" | "windows" | "linux";
+    computer?: boolean;
+    computerPreview?: boolean;
+    computerPreviewVersion?: number | null;
+  },
 ): Promise<FakeDevice> {
   const platform = opts.platform ?? "macos";
   const pair = (await api("devices", { name: opts.name, platform })).data as { deviceId: string; token: string };
@@ -94,6 +101,11 @@ async function connectDevice(
       exec: true,
       computer: opts.computer ?? true,
       ...(opts.computerPreview !== undefined ? { computerPreview: opts.computerPreview } : {}),
+      ...(opts.computerPreview === true && opts.computerPreviewVersion !== null
+        ? { computerPreviewVersion: opts.computerPreviewVersion ?? COMPUTER_PREVIEW_PROTOCOL_VERSION }
+        : typeof opts.computerPreviewVersion === "number"
+          ? { computerPreviewVersion: opts.computerPreviewVersion }
+          : {}),
       platform,
       identity: {
         hostname: opts.name,
@@ -323,11 +335,21 @@ describe("devices.ts computer preview & cancel race", () => {
     });
   });
 
-  it("requires scope.computer in hello to enable computerPreview", async () => {
+  it("requires scope.computer and matching computerPreviewVersion in hello to enable computerPreview", async () => {
     const { app, api } = await createApp();
     const dev = await connectDevice(app.origin, api, { name: "NoComputerMac", computer: false, computerPreview: true });
     expect(app.gateway.supportsComputerPreview(dev.id)).toBe(false);
     expect(app.gateway.sendComputerPreview(dev.id, "s-no-comp", true)).toBe(false);
+
+    // Legacy node reporting only boolean computerPreview without computerPreviewVersion is downgraded.
+    const legacy = await connectDevice(app.origin, api, {
+      name: "LegacyMac",
+      computer: true,
+      computerPreview: true,
+      computerPreviewVersion: null,
+    });
+    expect(app.gateway.supportsComputerPreview(legacy.id)).toBe(false);
+    expect(app.gateway.sendComputerPreview(legacy.id, "s-legacy", true)).toBe(false);
   });
 
   it("emits step hooks for running, done, failed, unknown, and cancel", async () => {

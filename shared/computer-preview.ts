@@ -37,6 +37,8 @@ export const PREVIEW_MAX_FRAME_PIXELS = 4_194_304;
 export const PREVIEW_MAX_SEQ = 0xffff_ffff;
 /** Maximum number of allowed call IDs carried in a single `computer.preview` control message. */
 export const PREVIEW_MAX_ALLOWED_CALL_IDS = 256;
+/** Preview control protocol version negotiated in device `hello` (`computerPreviewVersion`). */
+export const COMPUTER_PREVIEW_PROTOCOL_VERSION = 1;
 /** The device skips a capture while its DCP socket has more than this buffered. Core does the same per viewer. */
 export const PREVIEW_MAX_BUFFERED_BYTES = 512 * 1024;
 /** Core re-checks every open viewer (session, task, device) this often. */
@@ -60,8 +62,8 @@ export function normalizeComputerDevicePlatform(value: unknown): ComputerDeviceP
   return undefined;
 }
 
-/** Device `hello` gains `computerPreview: true` when its driver supports `frame/capture` (NexComputer or Windows WGC helper). */
-export type ComputerPreviewHello = { computerPreview?: boolean };
+/** Device `hello` gains `computerPreview: true` and `computerPreviewVersion: 1` when its driver supports `frame/capture`. */
+export type ComputerPreviewHello = { computerPreview?: boolean; computerPreviewVersion?: number };
 
 /** Core → device. `active: false` (or no keepalive for PREVIEW_IDLE_STOP_MS) stops the stream. */
 export type ComputerPreviewControl = {

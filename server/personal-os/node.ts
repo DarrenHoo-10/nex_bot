@@ -7,7 +7,7 @@ import { isIP } from "node:net";
 import { WebSocket } from "ws";
 import { hash, now, text, type CoreStore } from "./store.ts";
 import os from "node:os";
-import { ComputerExecutor, isDeviceRead } from "./computer.ts";
+import { ComputerExecutor, isDeviceRead, type PreviewTarget } from "./computer.ts";
 import { nodeRetentionSchema, pruneNodeCalls, retentionKey } from "./call-retention.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
 import { CollectorSidecarManager } from "./cli-agents-node/collector-sidecar.ts";
@@ -15,6 +15,7 @@ import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
 import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
 import {
+  COMPUTER_PREVIEW_PROTOCOL_VERSION,
   PREVIEW_FRAME_INTERVAL_MS,
   PREVIEW_IDLE_STOP_MS,
   PREVIEW_MAX_ALLOWED_CALL_IDS,
@@ -375,6 +376,7 @@ interface PreviewStream {
   lastTargetKey?: string;
   lastTargetGeneration?: number;
   lastFrameSentAt?: number;
+  lastPollStartedAt?: number;
   lastPausedKey?: string;
   inFlight: boolean;
   inFlightCallId?: string;
@@ -389,6 +391,7 @@ function mapPreviewErrorReason(error: unknown): ComputerPreviewPauseReason {
   switch (code) {
     case "window_not_found":
     case "window_id_not_found":
+    case "window_gone":
     case "window_owner_pid_mismatch":
     case "pid_not_running":
       return "window_gone";
@@ -453,11 +456,20 @@ export class DeviceNode {
     stream.lastPausedKey = undefined;
     stream.lastFrameSentAt = undefined;
   }
-  private onComputerPreviewTargetChanged() {
+  private onComputerPreviewTargetChanged(previous?: PreviewTarget) {
+    const next = this.computer.previewTarget;
+    if (!next || "desktop" in next) {
+      // Drop any held WGC window capture session immediately when target is revoked or switches to desktop.
+      void this.computer.releasePreviewSession();
+    }
     const stream = this.preview;
     if (!stream) return;
     this.clearPreviewDedup(stream);
     stream.captureAbort?.abort();
+    if (!next && previous?.callId && this.isPreviewActive(stream)) {
+      // Notify Core with the revoked callId so that task's cached frame is immediately scrubbed.
+      this.sendPreviewPaused(stream, "no_window", previous.callId);
+    }
     if (!stream.inFlight && this.isPreviewActive(stream)) {
       clearTimeout(stream.nextTimer);
       stream.nextTimer = undefined;
@@ -466,7 +478,10 @@ export class DeviceNode {
   }
   private stopPreview() {
     const stream = this.preview;
-    if (!stream) return;
+    if (!stream) {
+      void this.computer.releasePreviewSession();
+      return;
+    }
     this.preview = undefined;
     this.clearPreviewDedup(stream);
     clearTimeout(stream.nextTimer);
@@ -475,6 +490,8 @@ export class DeviceNode {
     stream.idleTimer = undefined;
     stream.captureAbort?.abort();
     stream.captureAbort = undefined;
+    // Explicitly release idle WGC session/frame pool/staging texture instead of only aborting in-flight calls.
+    void this.computer.releasePreviewSession();
   }
   private isPreviewActive(stream: PreviewStream): boolean {
     return this.preview === stream
@@ -495,18 +512,23 @@ export class DeviceNode {
   private scheduleNextPreview(stream: PreviewStream, immediate = false) {
     if (!this.isPreviewActive(stream)) return;
     clearTimeout(stream.nextTimer);
+    const minDelay = immediate && stream.lastPollStartedAt !== undefined
+      ? Math.max(0, PREVIEW_FRAME_INTERVAL_MS - (now() - stream.lastPollStartedAt))
+      : 0;
+    const delay = immediate ? minDelay : PREVIEW_FRAME_INTERVAL_MS;
     stream.nextTimer = setTimeout(() => {
       stream.nextTimer = undefined;
       this.kickPreview(stream);
-    }, immediate ? 0 : PREVIEW_FRAME_INTERVAL_MS);
+    }, delay);
     stream.nextTimer.unref?.();
   }
-  private sendPreviewPaused(stream: PreviewStream, reason: ComputerPreviewPauseReason, callId?: string) {
+  /** Returns `false` when sending was skipped due to socket backpressure. */
+  private sendPreviewPaused(stream: PreviewStream, reason: ComputerPreviewPauseReason, callId?: string): boolean {
     stream.previousHash = undefined;
     const pauseKey = `${reason}\0${callId ?? ""}`;
-    if (stream.lastPausedKey === pauseKey) return;
-    if (!this.isPreviewActive(stream)) return;
-    if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return;
+    if (stream.lastPausedKey === pauseKey) return true;
+    if (!this.isPreviewActive(stream)) return true;
+    if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return false;
     const msg: ComputerPreviewPausedMessage = {
       type: "computer.preview.paused",
       streamId: stream.streamId,
@@ -517,26 +539,34 @@ export class DeviceNode {
       stream.ws.send(JSON.stringify(msg));
       stream.lastPausedKey = pauseKey;
     } catch { /* ignore send errors on closing socket */ }
+    return true;
   }
-  private async pollPreviewOnce(stream: PreviewStream) {
-    if (!this.isPreviewActive(stream)) return;
-    if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return;
+  /** Returns `true` when socket backpressure skipped sending, so callers back off instead of looping at 0ms. */
+  private async pollPreviewOnce(stream: PreviewStream): Promise<boolean> {
+    if (!this.isPreviewActive(stream)) return false;
+    if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return true;
+    stream.lastPollStartedAt = now();
 
     const target = this.computer.previewTarget;
     const generation = this.computer.previewGeneration;
     if (!target) {
-      if (stream.lastTargetKey !== undefined || stream.resyncPending) {
+      if (stream.resyncPending) {
         this.clearPreviewDedup(stream);
+      } else if (stream.lastTargetKey !== undefined) {
+        const preservedRevocation = stream.lastPausedKey?.startsWith("no_window\0") ? stream.lastPausedKey : undefined;
+        this.clearPreviewDedup(stream);
+        stream.lastPausedKey = preservedRevocation;
       }
       stream.resyncPending = false;
-      this.sendPreviewPaused(stream, "no_window");
-      return;
+      if (stream.lastPausedKey?.startsWith("no_window\0")) return false;
+      return !this.sendPreviewPaused(stream, "no_window");
     }
     if (!target.callId || !stream.allowedCallIds.has(target.callId)) {
       // Never capture or upload frames for an unwatched or finished task's window.
       this.clearPreviewDedup(stream);
       stream.resyncPending = false;
-      return;
+      void this.computer.releasePreviewSession();
+      return false;
     }
     if ("desktop" in target) {
       const desktopKey = `desktop:${generation}:${target.callId}`;
@@ -548,8 +578,8 @@ export class DeviceNode {
         stream.lastFrameSentAt = undefined;
       }
       stream.resyncPending = false;
-      this.sendPreviewPaused(stream, "desktop_scope", target.callId);
-      return;
+      void this.computer.releasePreviewSession();
+      return !this.sendPreviewPaused(stream, "desktop_scope", target.callId);
     }
 
     const targetKey = `${generation}:${target.callId}:${target.pid}:${target.windowId}`;
@@ -584,13 +614,12 @@ export class DeviceNode {
         !stream.allowedCallIds.has(target.callId) ||
         this.computer.previewGeneration !== generation
       ) {
-        return;
+        return false;
       }
       const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-      if (code === "target_changed") return;
+      if (code === "target_changed") return false;
       stream.resyncPending = false;
-      this.sendPreviewPaused(stream, mapPreviewErrorReason(error), target.callId);
-      return;
+      return !this.sendPreviewPaused(stream, mapPreviewErrorReason(error), target.callId);
     } finally {
       if (stream.captureAbort === captureAbort) {
         stream.captureAbort = undefined;
@@ -601,8 +630,8 @@ export class DeviceNode {
       this.syncComputerPreviewCapability(beforeSupportsPreview);
     }
 
-    if (captureAbort.signal.aborted || !this.isPreviewActive(stream)) return;
-    if (!stream.allowedCallIds.has(target.callId)) return;
+    if (captureAbort.signal.aborted || !this.isPreviewActive(stream)) return false;
+    if (!stream.allowedCallIds.has(target.callId)) return false;
     const latest = this.computer.previewTarget;
     if (
       this.computer.previewGeneration !== generation ||
@@ -612,23 +641,23 @@ export class DeviceNode {
       latest.pid !== target.pid ||
       latest.windowId !== target.windowId
     ) {
-      return;
+      return false;
     }
-    if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return;
+    if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return true;
 
     const ts = now();
     const hasImage = !frame.unchanged;
     if (hasImage) {
-      if (typeof frame.jpeg !== "string" || frame.jpeg.length === 0) return;
-      if (Buffer.byteLength(frame.jpeg, "base64") > PREVIEW_MAX_JPEG_BYTES) return;
+      if (typeof frame.jpeg !== "string" || frame.jpeg.length === 0) return false;
+      if (Buffer.byteLength(frame.jpeg, "base64") > PREVIEW_MAX_JPEG_BYTES) return false;
     } else {
       if (prevHash === undefined || (stream.resyncPending && stream.controlVersion !== startControlVersion)) {
         // Resync requested a full frame; discard stale unchanged tick so next cycle captures cleanly.
-        return;
+        return false;
       }
       if (stream.lastFrameSentAt !== undefined && ts - stream.lastFrameSentAt < PREVIEW_TICK_MS) {
         stream.lastPausedKey = undefined;
-        return;
+        return false;
       }
     }
 
@@ -663,19 +692,21 @@ export class DeviceNode {
         stream.resyncPending = false;
       }
     } catch { /* ignore send errors on closing socket */ }
+    return false;
   }
   private kickPreview(stream: PreviewStream) {
     if (!this.isPreviewActive(stream) || stream.inFlight) return;
     stream.inFlight = true;
     const prev = this.previewInFlight;
     const run = (async () => {
+      let backpressured = false;
       try {
         if (prev) await prev.catch(() => {});
         if (!this.isPreviewActive(stream)) return;
-        await this.pollPreviewOnce(stream);
+        backpressured = await this.pollPreviewOnce(stream);
       } finally {
         stream.inFlight = false;
-        this.scheduleNextPreview(stream, stream.resyncPending);
+        this.scheduleNextPreview(stream, stream.resyncPending && !backpressured);
       }
     })();
     const tracked = run.finally(() => {
@@ -697,28 +728,38 @@ export class DeviceNode {
       this.stopPreview();
       return;
     }
-    let version: number | undefined;
-    if (event.version !== undefined) {
-      if (typeof event.version !== "number" || !Number.isSafeInteger(event.version) || event.version < 1) return;
-      version = event.version;
+    // Fail-closed: require a positive safe integer `version` and a valid `allowedCallIds` array on every
+    // active control message. Invalid/malformed updates immediately stop and release instead of keeping stale auth.
+    if (typeof event.version !== "number" || !Number.isSafeInteger(event.version) || event.version < 1) {
+      this.stopPreview();
+      return;
+    }
+    const version = event.version;
+    if (!Array.isArray(event.allowedCallIds) || event.allowedCallIds.length > PREVIEW_MAX_ALLOWED_CALL_IDS) {
+      this.stopPreview();
+      return;
     }
     const nextAllowed = new Set<string>();
-    if (event.allowedCallIds !== undefined) {
-      if (!Array.isArray(event.allowedCallIds) || event.allowedCallIds.length > PREVIEW_MAX_ALLOWED_CALL_IDS) return;
-      for (const item of event.allowedCallIds) {
-        if (typeof item !== "string" || item.length === 0 || item.length > 128) return;
-        nextAllowed.add(item);
+    for (const item of event.allowedCallIds) {
+      if (typeof item !== "string" || item.length === 0 || item.length > 128) {
+        this.stopPreview();
+        return;
       }
+      nextAllowed.add(item);
     }
     const resync = event.resync === true;
     const bindingId = `${this.binding.coreId}:${this.binding.deviceId}`;
 
     if (this.preview && this.preview.streamId === streamId && this.preview.ws === ws && this.preview.bindingId === bindingId) {
-      if (version !== undefined && version < this.preview.controlVersion) return;
-      this.resetPreviewIdleTimer(this.preview);
-      if (version !== undefined && version > this.preview.controlVersion) {
-        this.preview.controlVersion = version;
+      if (version < this.preview.controlVersion) return;
+      if (version === this.preview.controlVersion) {
+        // Same-version messages are accepted strictly as identical keepalive renewals.
+        if (!sameStringSet(this.preview.allowedCallIds, nextAllowed)) return;
+        this.resetPreviewIdleTimer(this.preview);
+        return;
       }
+      this.resetPreviewIdleTimer(this.preview);
+      this.preview.controlVersion = version;
       const allowedChanged = !sameStringSet(this.preview.allowedCallIds, nextAllowed);
       this.preview.allowedCallIds = nextAllowed;
       if (resync) {
@@ -729,14 +770,15 @@ export class DeviceNode {
         }
       }
       if (allowedChanged) {
+        const currentTarget = this.computer.previewTarget;
+        const currentAllowed = Boolean(currentTarget?.callId && nextAllowed.has(currentTarget.callId));
         if (this.preview.inFlight && this.preview.inFlightCallId && !nextAllowed.has(this.preview.inFlightCallId)) {
           this.clearPreviewDedup(this.preview);
           this.preview.captureAbort?.abort();
-        } else {
-          const currentTarget = this.computer.previewTarget;
-          if (!currentTarget || !currentTarget.callId || !nextAllowed.has(currentTarget.callId)) {
-            this.clearPreviewDedup(this.preview);
-          }
+          void this.computer.releasePreviewSession();
+        } else if (nextAllowed.size === 0 || !currentAllowed) {
+          this.clearPreviewDedup(this.preview);
+          void this.computer.releasePreviewSession();
         }
       }
       if (!this.preview.inFlight && (resync || allowedChanged)) {
@@ -751,7 +793,7 @@ export class DeviceNode {
       streamId,
       ws,
       bindingId,
-      controlVersion: version ?? 0,
+      controlVersion: version,
       allowedCallIds: nextAllowed,
       resyncPending: resync,
       seq: 0,
@@ -808,7 +850,12 @@ export class DeviceNode {
       read: true,
       exec: this.config.exec,
       computer,
-      ...(computerPreview !== undefined ? { computerPreview } : {}),
+      ...(computerPreview !== undefined
+        ? {
+            computerPreview,
+            ...(computerPreview ? { computerPreviewVersion: COMPUTER_PREVIEW_PROTOCOL_VERSION } : {}),
+          }
+        : {}),
       identity: ident,
       platform: ident.platform,
       ...(cli ? { cliAgents: cli.capability() } : {}),
@@ -861,7 +908,7 @@ export class DeviceNode {
   }
   constructor(readonly store: Pick<CoreStore, "dir" | "get" | "run" | "encrypt" | "decrypt">, readonly changed: () => void, enabled = true, readonly agent: AgentModeOptions | null = null) {
     this.computer.onCapabilityChange = () => this.syncComputerPreviewCapability();
-    this.computer.onPreviewTargetChange = () => this.onComputerPreviewTargetChanged();
+    this.computer.onPreviewTargetChange = (_target, _generation, previous) => this.onComputerPreviewTargetChanged(previous);
     const dir = path.join(store.dir, "node"); mkdirSync(dir, { recursive: true });
     this.journal = new DatabaseSync(path.join(dir, "node.db"));
     if (!this.journal.prepare("SELECT name FROM sqlite_master WHERE name='node_bindings'").get()) this.journal.exec(readFileSync(new URL("./node-schema.sql", import.meta.url), "utf8"));

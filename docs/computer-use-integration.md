@@ -11,14 +11,23 @@ operation reports the active `provider`.
    `client-executor/computer-native/nex-computer stdio` inside NexBot.app's
    process tree. Accessibility and Screen Recording permissions belong to
    NexBot.app. Closing stdin ends the helper.
-2. **Standalone** (`nex-computer:standalone`). Without the bundled binary,
-   the executor connects to `~/Library/Caches/nex-computer/nex-computer.sock`
-   if the socket or app is present. If the socket is unreachable, it looks
-   for the app at `NEX_COMPUTER_APP`, `~/Applications/NexComputer.app` and
-   `/Applications/NexComputer.app`, in order. It launches the first match
-   through LaunchServices (`/usr/bin/open -n -g -a <App> --args serve`) and
-   waits up to eight seconds. Grant the standalone NexComputer.app its own
-   Accessibility and Screen Recording permissions.
+2. **Standalone** (`nex-computer:standalone`, opt-in). Without the bundled binary,
+   automatic selection stays embedded-only and does **not** connect to a standalone
+   daemon unless `NEX_COMPUTER_APP` is set or `NEXBOT_ALLOW_STANDALONE_COMPUTER=1`
+   is configured. When opted in, the executor connects to
+   `~/Library/Caches/nex-computer/nex-computer.sock` if the socket or app is present
+   (verifying non-symlink paths, owner UID, `0700` directory mode, and `0600` socket
+   mode before dialing). If the socket is unreachable, it looks for the app at
+   `NEX_COMPUTER_APP`, `~/Applications/NexComputer.app` and
+   `/Applications/NexComputer.app`, in order. It launches the first match through
+   LaunchServices (`/usr/bin/open -n -g -a <App> --args serve`) and waits up to
+   eight seconds. Grant the standalone NexComputer.app its own Accessibility and
+   Screen Recording permissions.
+   - **Trust boundary**: Pure Node.js cannot query `LOCAL_PEERPID` / `SO_PEERCRED`
+     from the Unix domain socket. The `ping` metadata check (`mode`, `pid`,
+     `bundle_id`) only sanity-checks self-reported values and is **not**
+     kernel-level peer authentication; isolation relies on the private `0700`/`0600`
+     same-UID socket permissions and explicit opt-in.
 3. **Fallback** (`cua`). In automatic mode, macOS uses the bundled
    `computer-runtime` if NexComputer is absent or its initial connection
    fails. If neither driver is installed, control is unavailable (`none`).

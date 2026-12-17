@@ -30,12 +30,15 @@ export interface ComputerPreviewOptions extends OwnerSocketAccess {
   pingMs?: number;
   pongTimeoutMs?: number;
   reauthMs?: number;
+  /** Minimum interval between device-wide `resync: true` requests on the same active stream (default 1000ms). */
+  deviceResyncMinIntervalMs?: number;
 }
 
 const MAX_SOCKETS_PER_SESSION = 4;
 const MAX_VIEWER_PAYLOAD_BYTES = 4096;
 const MAX_CALL_IDS_PER_TASK = 32;
 const VIEWER_RESYNC_MIN_INTERVAL_MS = 1_500;
+const DEVICE_RESYNC_MIN_INTERVAL_MS = 1_000;
 
 interface Viewer {
   ws: WebSocket;
@@ -71,7 +74,12 @@ interface ActiveStream {
   deviceId: string;
   streamId: string;
   version: number;
+  allowedCallIds: Set<string>;
   allowedCallIdsKey: string;
+  lastResyncSentAt: number;
+  resyncPending: boolean;
+  pendingResyncTimer?: NodeJS.Timeout;
+  devicePrivacyPauseReason?: "screen_locked" | "permission";
   keepaliveTimer: NodeJS.Timeout;
   taskStates: Map<string, TaskDeviceState>;
 }
@@ -133,6 +141,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
   private readonly recheckMs: number;
   private readonly pongTimeoutMs: number;
   private readonly reauthMs: number;
+  private readonly deviceResyncMinIntervalMs: number;
   private readonly recheckTimer: NodeJS.Timeout;
   private readonly pingTimer: NodeJS.Timeout;
   private lastReauth = Date.now();
@@ -149,6 +158,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     const pingMs = options.pingMs ?? WS_PING_MS;
     this.pongTimeoutMs = options.pongTimeoutMs ?? WS_PONG_TIMEOUT_MS;
     this.reauthMs = options.reauthMs ?? this.recheckMs;
+    this.deviceResyncMinIntervalMs = Math.max(0, options.deviceResyncMinIntervalMs ?? DEVICE_RESYNC_MIN_INTERVAL_MS);
 
     this.recheckTimer = setInterval(() => this.triggerRecheck(), this.recheckMs);
     this.recheckTimer.unref();
@@ -274,8 +284,21 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
 
     const existingStream = this.streamsByDevice.get(deviceId);
     const cached = existingStream?.taskStates.get(taskId);
+    const devicePrivacyPause = existingStream?.devicePrivacyPauseReason;
     let needsResync = false;
-    if (existingStream && cached?.lastFrame && isEligibleTaskStatus(String(task.status), task.ended_at)) {
+    if (devicePrivacyPause && isEligibleTaskStatus(String(task.status), task.ended_at)) {
+      viewer.status = "paused";
+      viewer.lastPauseReason = devicePrivacyPause;
+      needsResync = true;
+      this.sendJson(viewer, {
+        type: "state",
+        taskId,
+        status: "paused",
+        reason: devicePrivacyPause,
+        ...deviceFields,
+      });
+      this.replaySteps(viewer);
+    } else if (existingStream && cached?.lastFrame && isEligibleTaskStatus(String(task.status), task.ended_at)) {
       viewer.status = "live";
       viewer.lastApp = cached.lastFrame.app;
       viewer.lastTitle = cached.lastFrame.title;
@@ -588,6 +611,19 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     return eligible;
   }
 
+  private scheduleDeviceResync(stream: ActiveStream) {
+    if (stream.pendingResyncTimer || this.closed) return;
+    const elapsed = Date.now() - stream.lastResyncSentAt;
+    const delay = Math.max(1, this.deviceResyncMinIntervalMs - elapsed);
+    stream.pendingResyncTimer = setTimeout(() => {
+      stream.pendingResyncTimer = undefined;
+      if (this.closed || this.streamsByDevice.get(stream.deviceId) !== stream) return;
+      if (!stream.resyncPending) return;
+      this.syncDeviceStream(stream.deviceId, true);
+    }, delay);
+    stream.pendingResyncTimer.unref?.();
+  }
+
   private syncDeviceStream(deviceId: string, forceResync = false) {
     const existing = this.streamsByDevice.get(deviceId);
     const canStream = !this.closed && this.gateway.supportsComputerPreview(deviceId);
@@ -599,21 +635,38 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     }
     const allowedCallIds = this.deliveredCallIdsForTasks(deviceId, eligibleTasks);
     const allowedKey = allowedCallIds.join("\0");
+    const ts = Date.now();
 
     if (existing) {
       for (const taskId of Array.from(existing.taskStates.keys())) {
         if (!eligibleTasks.has(taskId)) existing.taskStates.delete(taskId);
       }
-      if (allowedKey !== existing.allowedCallIdsKey || forceResync) {
+      const allowedChanged = allowedKey !== existing.allowedCallIdsKey;
+      const wantResync = forceResync || existing.resyncPending;
+      const canResyncNow = wantResync && (this.deviceResyncMinIntervalMs === 0 || ts - existing.lastResyncSentAt >= this.deviceResyncMinIntervalMs);
+      if (allowedChanged || canResyncNow) {
         existing.version += 1;
+        existing.allowedCallIds = new Set(allowedCallIds);
         existing.allowedCallIdsKey = allowedKey;
+        if (canResyncNow) {
+          clearTimeout(existing.pendingResyncTimer);
+          existing.pendingResyncTimer = undefined;
+          existing.resyncPending = false;
+          existing.lastResyncSentAt = ts;
+        } else if (wantResync) {
+          existing.resyncPending = true;
+          this.scheduleDeviceResync(existing);
+        }
         if (!this.gateway.sendComputerPreview(deviceId, existing.streamId, true, {
           version: existing.version,
           allowedCallIds,
-          ...(forceResync ? { resync: true } : {}),
+          ...(canResyncNow ? { resync: true } : {}),
         })) {
           this.stopStream(existing, false);
         }
+      } else if (wantResync) {
+        existing.resyncPending = true;
+        this.scheduleDeviceResync(existing);
       }
       return;
     }
@@ -625,7 +678,10 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
       deviceId,
       streamId,
       version,
+      allowedCallIds: new Set(allowedCallIds),
       allowedCallIdsKey: allowedKey,
+      lastResyncSentAt: ts,
+      resyncPending: false,
       keepaliveTimer: setInterval(() => this.keepaliveStream(deviceId, streamId), this.keepaliveMs),
       taskStates: new Map(),
     };
@@ -648,13 +704,24 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     }
     const allowedCallIds = this.deliveredCallIdsForTasks(deviceId, eligibleTasks);
     const allowedKey = allowedCallIds.join("\0");
-    if (allowedKey !== stream.allowedCallIdsKey) {
+    const ts = Date.now();
+    const allowedChanged = allowedKey !== stream.allowedCallIdsKey;
+    const flushResync = stream.resyncPending && (this.deviceResyncMinIntervalMs === 0 || ts - stream.lastResyncSentAt >= this.deviceResyncMinIntervalMs);
+    if (allowedChanged || flushResync) {
       stream.version += 1;
+      stream.allowedCallIds = new Set(allowedCallIds);
       stream.allowedCallIdsKey = allowedKey;
+      if (flushResync) {
+        clearTimeout(stream.pendingResyncTimer);
+        stream.pendingResyncTimer = undefined;
+        stream.resyncPending = false;
+        stream.lastResyncSentAt = ts;
+      }
     }
     if (!this.gateway.sendComputerPreview(stream.deviceId, stream.streamId, true, {
       version: stream.version,
       allowedCallIds,
+      ...(flushResync ? { resync: true } : {}),
     })) {
       this.stopStream(stream, false);
     }
@@ -663,6 +730,10 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
   private stopStream(stream: ActiveStream, notifyDevice: boolean) {
     if (this.streamsByDevice.get(stream.deviceId) !== stream) return;
     clearInterval(stream.keepaliveTimer);
+    clearTimeout(stream.pendingResyncTimer);
+    stream.pendingResyncTimer = undefined;
+    stream.resyncPending = false;
+    stream.devicePrivacyPauseReason = undefined;
     stream.taskStates.clear();
     this.streamsByDevice.delete(stream.deviceId);
     this.streamsById.delete(stream.streamId);
@@ -739,6 +810,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     const stream = this.streamsById.get(frame.streamId);
     if (!stream || stream.deviceId !== deviceId) return;
     if (!this.gateway.supportsComputerPreview(deviceId)) return;
+    if (!stream.allowedCallIds.has(frame.callId)) return;
 
     const verified = this.verifyDeliveredCall(frame.callId, deviceId);
     if (!verified) return;
@@ -782,6 +854,7 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
       } catch {
         return;
       }
+      stream.devicePrivacyPauseReason = undefined;
       taskState.pausedReason = undefined;
       taskState.lastFrame = { seq: frame.seq, encoded, app, title, callId: frame.callId };
       for (const viewer of viewers) {
@@ -867,6 +940,46 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     }
   }
 
+  private applyDeviceWidePrivacyPause(
+    stream: ActiveStream,
+    deviceId: string,
+    reason: "screen_locked" | "permission",
+    deviceFields: { deviceId: string; deviceName?: string; devicePlatform?: ComputerDevicePlatform },
+  ) {
+    // Device-wide lock or screen-recording permission loss scrubs cached frames for ALL tasks on this
+    // stream and transitions every open viewer so a late joiner never replays another task's old frame.
+    stream.devicePrivacyPauseReason = reason;
+    const eligibleTasks = this.eligibleTaskIdsForDevice(deviceId);
+    for (const taskId of Array.from(stream.taskStates.keys())) {
+      if (!eligibleTasks.has(taskId)) stream.taskStates.delete(taskId);
+    }
+    for (const taskId of eligibleTasks) {
+      const taskState = this.getOrCreateTaskState(stream, taskId);
+      taskState.pausedReason = reason;
+      taskState.lastFrame = undefined;
+      for (const viewer of this.openViewersFor(taskId, deviceId)) {
+        if (viewer.ws.readyState !== WebSocket.OPEN) continue;
+        if (viewer.status === "paused" && viewer.lastPauseReason === reason) continue;
+        viewer.status = "paused";
+        viewer.lastPauseReason = reason;
+        viewer.lastApp = undefined;
+        viewer.lastTitle = undefined;
+        viewer.lastSentStreamId = undefined;
+        viewer.lastSentSeq = undefined;
+        this.sendJson(viewer, {
+          type: "state",
+          taskId,
+          status: "paused",
+          reason,
+          ...deviceFields,
+        });
+      }
+    }
+    if (eligibleTasks.size === 0) {
+      this.syncDeviceStream(deviceId);
+    }
+  }
+
   onPaused(deviceId: string, paused: ComputerPreviewPausedMessage) {
     if (this.closed) return;
     const stream = this.streamsById.get(paused.streamId);
@@ -874,20 +987,40 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
     if (!this.gateway.supportsComputerPreview(deviceId)) return;
 
     const deviceFields = this.deviceMetaFields(deviceId);
+    const isDevicePrivacyPause = paused.reason === "screen_locked" || paused.reason === "permission";
     if (paused.callId !== undefined) {
+      const inAllowed = stream.allowedCallIds.has(paused.callId);
+      if (!inAllowed && paused.reason !== "no_window") return;
       const verified = this.verifyDeliveredCall(paused.callId, deviceId);
       if (!verified) return;
       const { taskId, status, endedAt } = verified;
+      if (!inAllowed) {
+        // Explicit target-revocation pause (`no_window`) for a call already removed from allowedCallIds:
+        // scrub any cached frame referencing that exact callId without injecting new stream state.
+        const taskState = stream.taskStates.get(taskId);
+        if (taskState?.lastFrame?.callId === paused.callId) {
+          taskState.lastFrame = undefined;
+        }
+        return;
+      }
       if (!isEligibleTaskStatus(status, endedAt)) {
         stream.taskStates.delete(taskId);
         const reason = endReasonForTask(status);
         if (reason) this.endTaskViewers(taskId, reason);
-        this.syncDeviceStream(deviceId);
+        if (isDevicePrivacyPause) {
+          this.applyDeviceWidePrivacyPause(stream, deviceId, paused.reason as "screen_locked" | "permission", deviceFields);
+        } else {
+          this.syncDeviceStream(deviceId);
+        }
         return;
       }
       if (this.latestComputerDeviceId(taskId) !== deviceId) {
         stream.taskStates.delete(taskId);
         this.syncDeviceStream(deviceId);
+        return;
+      }
+      if (isDevicePrivacyPause) {
+        this.applyDeviceWidePrivacyPause(stream, deviceId, paused.reason as "screen_locked" | "permission", deviceFields);
         return;
       }
       const viewers = this.openViewersFor(taskId, deviceId);
@@ -916,6 +1049,11 @@ export class ComputerPreviewHub implements ComputerPreviewSink {
           ...deviceFields,
         });
       }
+      return;
+    }
+
+    if (isDevicePrivacyPause) {
+      this.applyDeviceWidePrivacyPause(stream, deviceId, paused.reason as "screen_locked" | "permission", deviceFields);
       return;
     }
 

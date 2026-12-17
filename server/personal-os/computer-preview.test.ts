@@ -6,6 +6,7 @@ import path from "node:path";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  COMPUTER_PREVIEW_PROTOCOL_VERSION,
   COMPUTER_STREAM_PATH,
   PREVIEW_MAX_BUFFERED_BYTES,
   PREVIEW_STEP_HISTORY,
@@ -95,7 +96,14 @@ interface FakeDevice {
 async function connectDevice(
   origin: string,
   api: (route: string, data?: unknown, token?: string) => Promise<{ data: Record<string, unknown> }>,
-  opts: { name: string; platform?: "macos" | "windows" | "linux"; token?: string; computer?: boolean; computerPreview?: boolean },
+  opts: {
+    name: string;
+    platform?: "macos" | "windows" | "linux";
+    token?: string;
+    computer?: boolean;
+    computerPreview?: boolean;
+    computerPreviewVersion?: number | null;
+  },
 ): Promise<FakeDevice> {
   const platform = opts.platform ?? "macos";
   const pair = (await api("devices", { name: opts.name, platform }, opts.token)).data as { deviceId: string; token: string };
@@ -116,6 +124,9 @@ async function connectDevice(
       exec: true,
       computer: opts.computer ?? true,
       ...(opts.computerPreview !== undefined ? { computerPreview: opts.computerPreview } : {}),
+      ...(opts.computerPreview === true && opts.computerPreviewVersion !== null
+        ? { computerPreviewVersion: opts.computerPreviewVersion ?? COMPUTER_PREVIEW_PROTOCOL_VERSION }
+        : {}),
       platform,
       identity: {
         hostname: opts.name,
@@ -1240,7 +1251,7 @@ describe("computer preview viewer stream", () => {
   });
 
   it("enforces call provenance, ignores late onStep from old devices, requests resync on late join, and closes 1013 without ended", async () => {
-    const f = await createFixture({ keepaliveMs: 500, recheckMs: 500 });
+    const f = await createFixture({ keepaliveMs: 500, recheckMs: 500, deviceResyncMinIntervalMs: 30 });
     const devA = await connectDevice(f.origin, f.api, { name: "MacA", computer: true, computerPreview: true });
     const devB = await connectDevice(f.origin, f.api, { name: "WinB", platform: "windows", computer: true, computerPreview: true });
     const ctx = seedTask(f.app, { status: "running" });
@@ -1263,10 +1274,14 @@ describe("computer preview viewer stream", () => {
     expect(v.bins).toHaveLength(0);
 
     // Late onStep from old devA updates history without switching viewer away from devB or attaching pointer.
+    const lateStepCursor = v.msgs.length;
     f.app.computerPreview.onStep({ taskId: ctx.taskId, deviceId: devA.id, callId: callA.callId, args: { operation: "click" }, status: "done", at: 1050, pointer: { x: 0.5, y: 0.5 } });
-    const lateStep = await until(() => v.msgs.find((m) => m.type === "step" && m.callId === callA.callId), "late step delivered");
+    const lateStep = await until(
+      () => v.msgs.slice(lateStepCursor).find((m) => m.type === "step" && m.callId === callA.callId),
+      "late step delivered",
+    );
     expect(lateStep.type === "step" ? lateStep.pointer : "bad").toBeUndefined();
-    expect(v.msgs.some((m) => m.type === "state" && m.deviceId === devA.id)).toBe(false);
+    expect(v.msgs.slice(lateStepCursor).some((m) => m.type === "state" && m.deviceId === devA.id)).toBe(false);
 
     // Close v while v2 keeps watching; reopen v -> Hub sends resync:true with bumped version on same streamId.
     const ctrlCountBeforeReopen = devB.previewControls().length;
@@ -1286,10 +1301,34 @@ describe("computer preview viewer stream", () => {
     expect(resyncCtrl.streamId).toBe(startB.streamId);
     expect((resyncCtrl.version ?? 0) > (startB.version ?? 0)).toBe(true);
 
-    // Viewer-initiated decode-failure resync triggers resync:true to device.
+    // Multiple viewer-initiated resync requests within deviceResyncMinIntervalMs coalesce into a single resync:true.
     const beforeClientResync = devB.previewControls().length;
     vReopen.send({ type: "resync" });
+    v2.send({ type: "resync" });
     await until(() => devB.previewControls().slice(beforeClientResync).some((c) => c.active === true && c.resync === true), "client resync forwarded");
+    expect(devB.previewControls().slice(beforeClientResync).filter((c) => c.active === true && c.resync === true)).toHaveLength(1);
+
+    // Frames for a delivered callId that is NOT in the stream's active allowedCallIds (e.g. removed after truncation) are dropped.
+    const activeStream = (f.app.computerPreview as unknown as { streamsById: Map<string, { allowedCallIds: Set<string> }> }).streamsById.get(startB.streamId)!;
+    const savedAllowed = new Set(activeStream.allowedCallIds);
+    activeStream.allowedCallIds.delete(callB.callId);
+    const binsBefore = vReopen.bins.length;
+    devB.send({ type: "computer.frame", streamId: startB.streamId, seq: 99, callId: callB.callId, capturedAt: 199, window: { pid: 1, windowId: 2 }, width: 320, height: 240, jpeg: makeJpeg(320, 240, 99).toString("base64") });
+    await wait(30);
+    expect(vReopen.bins).toHaveLength(binsBefore);
+    activeStream.allowedCallIds = savedAllowed;
+
+    // Device-wide screen_locked with callB scrubs task 2's cached frame and pauses both tasks' viewers.
+    const jpeg2 = makeJpeg(320, 240, 77);
+    devB.send({ type: "computer.frame", streamId: startB.streamId, seq: 3, callId: call2B.callId, capturedAt: 102, window: { pid: 1, windowId: 2 }, width: 320, height: 240, jpeg: jpeg2.toString("base64") });
+    await until(() => v2.bins.length === 1, "v2 cached frame received");
+    devB.send({ type: "computer.preview.paused", streamId: startB.streamId, callId: callB.callId, reason: "screen_locked" });
+    await until(() => v2.msgs.some((m) => m.type === "state" && m.status === "paused" && m.reason === "screen_locked"), "v2 paused on sibling screen_locked");
+    const v2Late = await connectViewer(f.origin, { taskId: ctx2.taskId, bearer: OWNER });
+    await until(() => v2Late.msgs.some((m) => m.type === "state" && m.status === "paused" && m.reason === "screen_locked"), "v2Late paused instead of stale frame");
+    expect(v2Late.bins).toHaveLength(0);
+    v2Late.close();
+    await v2Late.closed;
 
     // Temporary closeSession sends close code 1013 WITHOUT a terminal ended/session_lost message.
     f.app.computerPreview.closeSession(client.sessionId, true);
