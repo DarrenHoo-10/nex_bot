@@ -23,18 +23,14 @@ final class Navigation {
     /// Optional `document:<id>` / `memory:<id>` opened from a reply's reference card.
     var libraryItemID: String?
     var path: [Route] = []
-    /// Top-level three-tab root navigation (`Bot` / `Agent` / `我的`), aligned with Web/Android and Mac.
+    /// Top-level root navigation: iPhone / compact width uses 3 bottom tabs (`Bot` / `Agent` / `我的`),
+    /// iPad regular width uses the sidebar-top `Bot | Agent` switch and bottom account row (matching Web/Mac).
     var rootTab: RootTab = .bot
-    /// Whether the iPad regular-width left 3-tab rail is expanded (persisted under `nexbot.navRail`).
-    static let navRailKey = "nexbot.navRail"
-    var sideRailOpen = UserDefaults.standard.string(forKey: Navigation.navRailKey) != "0" {
-        didSet { UserDefaults.standard.set(sideRailOpen ? "1" : "0", forKey: Navigation.navRailKey) }
-    }
     var agentMode: Bool {
         get { rootTab == .agent }
         set { rootTab = newValue ? .agent : .bot }
     }
-    /// Whether iPad split-view is active (contacts in sidebar, active chat at detail root).
+    /// Whether iPad split-view is active (sidebar with `Bot | Agent` switch, active view at detail root).
     var isSplit = false
     /// Callback wired by ConnectedView to switch the split-view detail root cleanly.
     var onSelectSplitBot: ((String) -> Void)?
