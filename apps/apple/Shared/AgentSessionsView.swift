@@ -697,6 +697,63 @@ struct AgentSessionList: View {
         return (out, visible.count, olderCount)
     }
 
+    /// Directory title, companions, sorting, projects, notifications and search. Kept out of `body`, which is
+    /// otherwise too large for the type checker.
+    @ViewBuilder
+    private func directoryHeader(single: Bool, deviceID: String?) -> some View {
+        HStack(spacing: 4) {
+            Text(archivedMode ? "已归档" : byTime ? "按时间" : "会话目录")
+                .font(Theme.font(11.5, weight: .semibold))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .foregroundStyle(Theme.nexAgentMuted)
+            Spacer(minLength: 0)
+            Menu {
+                Button {
+                    companionsEnabled.toggle()
+                } label: {
+                    if companionsEnabled {
+                        Label("Claude 玩宠", systemImage: "checkmark")
+                    } else {
+                        Text("Claude 玩宠")
+                    }
+                }
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 13))
+                    .foregroundStyle(companionsEnabled ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            #endif
+            .help("Claude 玩宠")
+            .accessibilityLabel("Claude 玩宠")
+            toolbarIcon("clock", label: byTime ? "恢复项目目录" : "按时间排序", active: byTime) {
+                byTime.toggle()
+            }
+            if single, !archivedMode, let deviceId = deviceID {
+                toolbarIcon("line.3.horizontal", label: "管理项目", active: false) {
+                    managingDevice = deviceId
+                }
+            }
+            toolbarIcon(model.notificationsOn ? "bell.fill" : "bell.slash", label: model.notificationsOn ? "关闭通知" : "开启通知", active: model.notificationsOn) {
+                Task {
+                    if model.notificationsOn { model.setNotifications(false) }
+                    else { model.setNotifications(await AgentNotifier.requestAuthorization()) }
+                }
+            }
+            toolbarIcon("magnifyingglass", label: "搜索会话", active: searchOpen) {
+                if searchOpen { searchOpen = false; filter = "" }
+                else { searchOpen = true; searchFocused = true }
+            }
+        }
+        .padding(.leading, WorkspaceDirectory.labelInset)
+        .frame(minHeight: WorkspaceDirectory.labelHeight)
+    }
+
     var body: some View {
         let groups = model.allGroups
         let pending = model.pendingCounts
@@ -881,57 +938,7 @@ struct AgentSessionList: View {
                 }
 
                 // Directory title, appearance, sorting, projects, notifications and search.
-                HStack(spacing: 4) {
-                    Text(archivedMode ? "已归档" : byTime ? "按时间" : "会话目录")
-                        .font(Theme.font(11.5, weight: .semibold))
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                        .foregroundStyle(Theme.nexAgentMuted)
-                    Spacer(minLength: 0)
-                    Menu {
-                        Button {
-                            companionsEnabled.toggle()
-                        } label: {
-                            if companionsEnabled {
-                                Label("Claude 玩宠", systemImage: "checkmark")
-                            } else {
-                                Text("Claude 玩宠")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 13))
-                            .foregroundStyle(companionsEnabled ? Theme.nexAgentInk : Theme.nexAgentMuted)
-                            .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
-                    }
-                    #if os(macOS)
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    #endif
-                    .help("Claude 玩宠")
-                    .accessibilityLabel("Claude 玩宠")
-                    toolbarIcon("clock", label: byTime ? "恢复项目目录" : "按时间排序", active: byTime) {
-                        byTime.toggle()
-                    }
-                    if single, !archivedMode, let deviceId = groups.first?.device.id {
-                        toolbarIcon("line.3.horizontal", label: "管理项目", active: false) {
-                            managingDevice = deviceId
-                        }
-                    }
-                    toolbarIcon(model.notificationsOn ? "bell.fill" : "bell.slash", label: model.notificationsOn ? "关闭通知" : "开启通知", active: model.notificationsOn) {
-                        Task {
-                            if model.notificationsOn { model.setNotifications(false) }
-                            else { model.setNotifications(await AgentNotifier.requestAuthorization()) }
-                        }
-                    }
-                    toolbarIcon("magnifyingglass", label: "搜索会话", active: searchOpen) {
-                        if searchOpen { searchOpen = false; filter = "" }
-                        else { searchOpen = true; searchFocused = true }
-                    }
-                }
-                .padding(.leading, WorkspaceDirectory.labelInset)
-                .frame(minHeight: WorkspaceDirectory.labelHeight)
+                directoryHeader(single: single, deviceID: groups.first?.device.id)
 
                 if searchOpen {
                     HStack(spacing: 6) {
