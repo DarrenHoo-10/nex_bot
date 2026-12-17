@@ -234,6 +234,7 @@ final class LineWriter: @unchecked Sendable {
     private var closed = false
     private var pendingAsyncWrites = 0
     private var pendingControlWrites = 0
+    private var pendingEffectiveCancelWrites = 0
 
     init(fd: Int32) {
         self.fd = fd
@@ -317,6 +318,22 @@ final class LineWriter: @unchecked Sendable {
         stateLock.unlock()
     }
 
+    private func reserveEffectiveCancelWriteSlot(maxPending: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if closed || pendingEffectiveCancelWrites >= maxPending {
+            return false
+        }
+        pendingEffectiveCancelWrites += 1
+        return true
+    }
+
+    private func releaseEffectiveCancelWriteSlot() {
+        stateLock.lock()
+        pendingEffectiveCancelWrites -= 1
+        stateLock.unlock()
+    }
+
     /// Enqueues a write onto the dedicated serial queue with bounded queue depth so Swift tasks never block on I/O.
     func writeAsync(_ line: String, maxPending: Int = 64) async -> Bool {
         guard reserveWriteSlot(maxPending: maxPending) else {
@@ -362,6 +379,25 @@ final class LineWriter: @unchecked Sendable {
         writeQueue.async { [self] in
             let ok = self.write(line)
             self.releaseControlWriteSlot()
+            onComplete?(ok)
+        }
+        return true
+    }
+
+    /// Enqueues an effective `cancel` acknowledgement with capacity bounded independently from ineffective
+    /// cancel traffic so saturated invalid-cancel slots cannot reject or disconnect emergency stops.
+    func tryEnqueueEffectiveCancelWrite(
+        _ line: String,
+        maxPending: Int = 64,
+        onComplete: (@Sendable (Bool) -> Void)? = nil
+    ) -> Bool {
+        guard reserveEffectiveCancelWriteSlot(maxPending: maxPending) else {
+            return false
+        }
+
+        writeQueue.async { [self] in
+            let ok = self.write(line)
+            self.releaseEffectiveCancelWriteSlot()
             onComplete?(ok)
         }
         return true

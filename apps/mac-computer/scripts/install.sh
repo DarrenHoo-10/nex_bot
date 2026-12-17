@@ -8,12 +8,127 @@ TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nex-computer-install.XXXXXX")
 STAGE_DIR=""
 INSTALL_APP=""
 BACKUP_APP=""
-cleanup() {
-  if [ -n "$BACKUP_APP" ] && [ -e "$BACKUP_APP" ] && [ -n "$INSTALL_APP" ] && [ ! -e "$INSTALL_APP" ] && [ ! -L "$INSTALL_APP" ]; then
-    mv "$BACKUP_APP" "$INSTALL_APP" 2>/dev/null || true
+TMP_LINK=""
+HAS_BACKUP=0
+APP_INSTALLED_NEW=0
+KEEP_STAGE_DIR=0
+INSTALL_COMPLETE=0
+
+rollback_app() {
+  local had_backup="$HAS_BACKUP"
+  local installed_new="$APP_INSTALLED_NEW"
+  local failed_new=""
+  if [ -n "$STAGE_DIR" ]; then
+    failed_new="$STAGE_DIR/NexComputer.app.failed"
   fi
-  [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
-  [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR"
+
+  if [ "$installed_new" -eq 1 ]; then
+    if [ -e "$INSTALL_APP" ] || [ -L "$INSTALL_APP" ]; then
+      if [ -n "$failed_new" ] && [ -d "$STAGE_DIR" ]; then
+        if ! mv "$INSTALL_APP" "$failed_new" 2>/dev/null; then
+          if [ "$had_backup" -eq 1 ]; then
+            KEEP_STAGE_DIR=1
+            echo "错误：回滚失败，无法移走新安装的 ${INSTALL_APP}；旧版本备份已保留在：${BACKUP_APP}" >&2
+          else
+            echo "错误：回滚失败，无法清理新安装的 ${INSTALL_APP}。" >&2
+          fi
+          return 1
+        fi
+      else
+        if ! rm -rf "$INSTALL_APP" 2>/dev/null; then
+          if [ "$had_backup" -eq 1 ]; then
+            KEEP_STAGE_DIR=1
+            echo "错误：回滚失败，无法清理新安装的 ${INSTALL_APP}；旧版本备份已保留在：${BACKUP_APP}" >&2
+          else
+            echo "错误：回滚失败，无法清理新安装的 ${INSTALL_APP}。" >&2
+          fi
+          return 1
+        fi
+      fi
+    fi
+    APP_INSTALLED_NEW=0
+  fi
+
+  if [ "$had_backup" -eq 1 ]; then
+    if [ ! -e "$BACKUP_APP" ] && [ ! -L "$BACKUP_APP" ]; then
+      KEEP_STAGE_DIR=1
+      echo "错误：回滚失败，未找到旧版本备份：${BACKUP_APP}" >&2
+      return 1
+    fi
+    if [ -e "$INSTALL_APP" ] || [ -L "$INSTALL_APP" ]; then
+      KEEP_STAGE_DIR=1
+      echo "错误：回滚失败，目标路径 ${INSTALL_APP} 已被占用；旧版本备份已保留在：${BACKUP_APP}" >&2
+      return 1
+    fi
+    if ! mv "$BACKUP_APP" "$INSTALL_APP" 2>/dev/null; then
+      KEEP_STAGE_DIR=1
+      echo "错误：回滚失败，无法恢复旧版本到 ${INSTALL_APP}；旧版本备份已保留在：${BACKUP_APP}" >&2
+      return 1
+    fi
+    HAS_BACKUP=0
+  fi
+
+  return 0
+}
+
+install_cli_link() {
+  local bin_dir="$1"
+  local cli_link="$2"
+  local cli_target="$3"
+
+  if ! mkdir -p "$bin_dir"; then
+    echo "错误：无法创建 CLI 目录 ${bin_dir}。" >&2
+    return 1
+  fi
+
+  # 真实目录不可被软链替换，中止并保留原内容。
+  if [ -d "$cli_link" ] && [ ! -L "$cli_link" ]; then
+    echo "错误：CLI 入口路径 ${cli_link} 是一个目录，已保留原内容并中止安装。请手动移走或删除该目录后重试。" >&2
+    return 1
+  fi
+
+  TMP_LINK="$bin_dir/.nex-computer.link.$$"
+  if ! ln -sfn "$cli_target" "$TMP_LINK"; then
+    echo "错误：无法创建临时 CLI 软链 ${TMP_LINK}。" >&2
+    TMP_LINK=""
+    return 1
+  fi
+
+  # macOS 的 mv -h 在目标是指向目录的软链时直接替换软链本身，不会钻入目标目录。
+  if ! mv -h -f "$TMP_LINK" "$cli_link"; then
+    echo "错误：替换 CLI 入口 ${cli_link} 失败。" >&2
+    rm -f "$TMP_LINK" 2>/dev/null || true
+    TMP_LINK=""
+    return 1
+  fi
+  TMP_LINK=""
+
+  local actual_target
+  actual_target=$(readlink "$cli_link" 2>/dev/null || true)
+  if [ ! -L "$cli_link" ] || [ "$actual_target" != "$cli_target" ] || [ ! -f "$cli_link" ] || [ ! -x "$cli_link" ]; then
+    echo "错误：CLI 入口校验失败，${cli_link} 不是指向预期可执行文件 ${cli_target} 的有效软链。" >&2
+    return 1
+  fi
+  return 0
+}
+
+cleanup() {
+  if [ "$INSTALL_COMPLETE" -eq 0 ] && [ "$KEEP_STAGE_DIR" -eq 0 ]; then
+    if [ "$HAS_BACKUP" -eq 1 ] || [ "$APP_INSTALLED_NEW" -eq 1 ]; then
+      rollback_app || true
+    fi
+  fi
+  if [ -n "$TMP_LINK" ] && { [ -e "$TMP_LINK" ] || [ -L "$TMP_LINK" ]; }; then
+    rm -f "$TMP_LINK" 2>/dev/null || true
+  fi
+  if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR" 2>/dev/null || true
+  fi
+  if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+    if [ "$KEEP_STAGE_DIR" -eq 0 ] && { [ -z "$BACKUP_APP" ] || { [ ! -e "$BACKUP_APP" ] && [ ! -L "$BACKUP_APP" ]; }; }; then
+      rm -rf "$STAGE_DIR" 2>/dev/null || true
+    fi
+  fi
 }
 trap cleanup EXIT
 
@@ -151,25 +266,54 @@ BACKUP_APP="$STAGE_DIR/NexComputer.app.prev"
 ditto "$TMP_DIR/NexComputer.app" "$STAGED_APP"
 
 if [ -e "$INSTALL_APP" ] || [ -L "$INSTALL_APP" ]; then
-  mv "$INSTALL_APP" "$BACKUP_APP"
-  if ! mv "$STAGED_APP" "$INSTALL_APP"; then
-    mv "$BACKUP_APP" "$INSTALL_APP" 2>/dev/null || true
-    echo "错误：替换 $INSTALL_APP 失败，已回滚保留原有安装。" >&2
+  if ! mv "$INSTALL_APP" "$BACKUP_APP"; then
+    echo "错误：备份原有安装 ${INSTALL_APP} 失败，已保留原有安装。" >&2
     exit 1
   fi
+  HAS_BACKUP=1
+  if [ -e "$INSTALL_APP" ] || [ -L "$INSTALL_APP" ]; then
+    echo "错误：目标路径 ${INSTALL_APP} 在备份后仍被占用，中止替换。" >&2
+    if rollback_app; then
+      echo "已回滚保留原有安装。" >&2
+    fi
+    exit 1
+  fi
+  if ! mv -h "$STAGED_APP" "$INSTALL_APP"; then
+    echo "错误：替换 ${INSTALL_APP} 失败。" >&2
+    if rollback_app; then
+      echo "已回滚保留原有安装。" >&2
+    fi
+    exit 1
+  fi
+  APP_INSTALLED_NEW=1
 else
-  mv "$STAGED_APP" "$INSTALL_APP"
+  if ! mv -h "$STAGED_APP" "$INSTALL_APP"; then
+    echo "错误：安装 ${INSTALL_APP} 失败。" >&2
+    exit 1
+  fi
+  APP_INSTALLED_NEW=1
 fi
 
+BIN_DIR="$HOME/.local/bin"
+CLI_LINK="$BIN_DIR/nex-computer"
+if ! install_cli_link "$BIN_DIR" "$CLI_LINK" "$INSTALL_APP/Contents/MacOS/nex-computer"; then
+  had_backup_before_rollback="$HAS_BACKUP"
+  if rollback_app; then
+    if [ "$had_backup_before_rollback" -eq 1 ]; then
+      echo "错误：CLI 入口安装失败，已回滚恢复原有应用安装。" >&2
+    else
+      echo "错误：CLI 入口安装失败，已清理新安装的应用。" >&2
+    fi
+  fi
+  exit 1
+fi
+
+# 应用与 CLI 入口均安装并校验成功后，才删除旧版本备份与暂存目录。
+INSTALL_COMPLETE=1
+HAS_BACKUP=0
 BACKUP_APP=""
 rm -rf "$STAGE_DIR"
 STAGE_DIR=""
-
-BIN_DIR="$HOME/.local/bin"
-mkdir -p "$BIN_DIR"
-TMP_LINK="$BIN_DIR/.nex-computer.link.$$"
-ln -sfn "$INSTALL_APP/Contents/MacOS/nex-computer" "$TMP_LINK"
-mv -f "$TMP_LINK" "$BIN_DIR/nex-computer"
 
 echo ""
 echo "安装完成："

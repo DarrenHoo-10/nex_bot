@@ -1047,4 +1047,453 @@ final class ServerReviewFixesTests: XCTestCase {
         XCTAssertEqual(threeClosed.wait(timeout: .now() + 2.0), .success)
         XCTAssertEqual(peerClosedCount.value, 3, "client must close backend socket immediately on oversized response")
     }
+
+    // MARK: R2 #1 Effective cancel bypasses saturated invalid-cancel cap under stalled writes
+
+    func testEffectiveCancelSucceedsWhenWriteQueueStalledAndCancelSlotsFullByInvalidCancels() throws {
+        var inPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&inPipe), 0)
+        XCTAssertEqual(pipe(&outPipe), 0)
+        defer {
+            close(inPipe[0]); close(inPipe[1])
+            close(outPipe[0]); close(outPipe[1])
+        }
+
+        let targetStarted = DispatchSemaphore(value: 0)
+        let targetCancelled = DispatchSemaphore(value: 0)
+        let session = try XCTUnwrap(ConnectionSession(
+            inFD: inPipe[0],
+            outFD: outPipe[1],
+            ownsSocketFD: false,
+            maxLineBytes: SocketServer.defaultMaxLineBytes,
+            maxInFlight: 2,
+            maxInFlightCancels: 2,
+            disconnectGraceSeconds: 1.0,
+            parsedHandler: { _, _, id in
+                targetStarted.signal()
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    targetCancelled.signal()
+                    return Wire.errorLine(id: id, code: "user_aborted", message: "request cancelled")
+                }
+                return Wire.resultLine(id: id, ["ok": .bool(true)])
+            },
+            onClosed: { _ in }
+        ))
+        session.start()
+        defer {
+            session.requestShutdown()
+            session.waitForShutdown(until: Date().addingTimeInterval(2.0))
+        }
+
+        // Start running target request (id 1) before filling the output pipe.
+        XCTAssertTrue(LineWriter(fd: inPipe[1]).write(#"{"id":1,"method":"tools/call","params":{"name":"run_steps"}}"#))
+        XCTAssertEqual(targetStarted.wait(timeout: .now() + 2.0), .success)
+
+        // Fill outPipe kernel buffer so LineWriter blocks on the first queued response.
+        let origFlags = fcntl(outPipe[1], F_GETFL, 0)
+        XCTAssertGreaterThanOrEqual(origFlags, 0)
+        XCTAssertEqual(fcntl(outPipe[1], F_SETFL, origFlags | O_NONBLOCK), 0)
+        let filler = [UInt8](repeating: 0x20, count: 4096)
+        var filledBytes = 0
+        while true {
+            let wn = Darwin.write(outPipe[1], filler, filler.count)
+            if wn > 0 { filledBytes += wn } else { break }
+        }
+        XCTAssertGreaterThan(filledBytes, 0)
+        XCTAssertEqual(fcntl(outPipe[1], F_SETFL, origFlags & ~O_NONBLOCK), 0)
+
+        // Saturate the dedicated cancel cap (2) with ineffective cancels (target 999 does not exist),
+        // plus one extra ineffective cancel that hits too_many_requests.
+        let invalidBatch =
+            #"{"id":10,"method":"cancel","params":{"id":999}}"# + "\n" +
+            #"{"id":11,"method":"cancel","params":{"id":999}}"# + "\n" +
+            #"{"id":12,"method":"cancel","params":{"id":999}}"# + "\n"
+        XCTAssertTrue(invalidBatch.withCString { ptr in
+            Darwin.write(inPipe[1], ptr, strlen(ptr)) == strlen(ptr)
+        })
+        Thread.sleep(forTimeInterval: 0.1)
+
+        // Now send an effective cancel for running request 1 while write queue is still blocked
+        // and invalid cancel slots are full. Followed by a duplicate cancel for 1 (now ineffective).
+        let effectiveAndRepeat =
+            #"{"id":13,"method":"cancel","params":{"id":1}}"# + "\n" +
+            #"{"id":14,"method":"cancel","params":{"id":1}}"# + "\n"
+        XCTAssertTrue(effectiveAndRepeat.withCString { ptr in
+            Darwin.write(inPipe[1], ptr, strlen(ptr)) == strlen(ptr)
+        })
+
+        // Target task MUST be cancelled immediately even before outPipe is drained!
+        XCTAssertEqual(
+            targetCancelled.wait(timeout: .now() + 2.0),
+            .success,
+            "effective cancel must cancel running task immediately even when write queue is blocked and cancel slots are full"
+        )
+
+        // Drain the filler bytes and verify every response.
+        var drained = 0
+        var scratch = [UInt8](repeating: 0, count: 4096)
+        while drained < filledBytes {
+            let want = min(scratch.count, filledBytes - drained)
+            let rn = read(outPipe[0], &scratch, want)
+            XCTAssertGreaterThan(rn, 0)
+            drained += rn
+        }
+
+        let responses = try readJSONLines(from: outPipe[0], count: 6, timeoutSeconds: 3.0)
+        XCTAssertEqual(responses.count, 6)
+        let byId = Dictionary(responses.map { ($0["id"]?.intValue ?? -1, $0) }, uniquingKeysWith: { a, _ in a })
+        XCTAssertEqual(byId[10]?["result"]?["cancelled"], .bool(false))
+        XCTAssertEqual(byId[11]?["result"]?["cancelled"], .bool(false))
+        XCTAssertEqual(byId[12]?["error"]?["code"]?.stringValue, "too_many_requests")
+        XCTAssertEqual(byId[13]?["result"]?["cancelled"], .bool(true))
+        XCTAssertEqual(byId[14]?["error"]?["code"]?.stringValue, "too_many_requests")
+        XCTAssertEqual(byId[1]?["error"]?["code"]?.stringValue, "user_aborted")
+    }
+
+    // MARK: R2 #6 Shared in-flight request ID uniqueness across normal and control requests
+
+    func testCancelWithDuplicateNormalRequestIdRejectedWithoutCancellingTarget() throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("dup-cancel-id.sock").path
+
+        let entered = DispatchSemaphore(value: 0)
+        let cancelled8 = BoxedFlag()
+        let srv = SocketServer(
+            path: sockPath,
+            defaultDirectory: dir.appendingPathComponent("def").path,
+            parsedRequestHandler: { _, _, reqId in
+                entered.signal()
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    if reqId.intValue == 8 { cancelled8.value = true }
+                    return Wire.errorLine(id: reqId, code: "user_aborted", message: "request cancelled")
+                }
+                return Wire.resultLine(id: reqId, ["ok": .bool(true)])
+            }
+        )
+        try srv.start()
+        defer { srv.shutdown(timeout: 1.0) }
+
+        let fd = try XCTUnwrap(SocketClient.connect(path: sockPath))
+        defer { close(fd) }
+        let writer = LineWriter(fd: fd)
+
+        // Two normal in-flight requests with ids 7 and 8.
+        XCTAssertTrue(writer.write(#"{"id":7,"method":"tools/call","params":{"name":"click"}}"#))
+        XCTAssertTrue(writer.write(#"{"id":8,"method":"tools/call","params":{"name":"click"}}"#))
+        XCTAssertEqual(entered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(entered.wait(timeout: .now() + 2.0), .success)
+
+        // Cancel reusing in-flight normal request id 7 targeting 8 MUST fail with duplicate_request_id
+        // and MUST NOT cancel request 8.
+        XCTAssertTrue(writer.write(#"{"id":7,"method":"cancel","params":{"id":8}}"#))
+        let dupResp = try readJSONLines(from: fd, count: 1, timeoutSeconds: 2.0)
+        XCTAssertEqual(dupResp.count, 1)
+        XCTAssertEqual(dupResp[0]["id"]?.intValue, 7)
+        XCTAssertEqual(dupResp[0]["error"]?["code"]?.stringValue, "duplicate_request_id")
+        Thread.sleep(forTimeInterval: 0.08)
+        XCTAssertFalse(cancelled8.value, "duplicate-id cancel must not cancel target request 8")
+
+        // A valid cancel with a fresh id (as TS NexComputerDriver.sendCancel uses) cancels 8 normally.
+        XCTAssertTrue(writer.write(#"{"id":9,"method":"cancel","params":{"id":8}}"#))
+        let resps8 = try readJSONLines(from: fd, count: 2, timeoutSeconds: 2.0)
+        XCTAssertEqual(resps8.count, 2)
+        let byId8 = Dictionary(resps8.map { ($0["id"]?.intValue ?? -1, $0) }, uniquingKeysWith: { a, _ in a })
+        XCTAssertEqual(byId8[9]?["result"]?["cancelled"], .bool(true))
+        XCTAssertEqual(byId8[8]?["error"]?["code"]?.stringValue, "user_aborted")
+        XCTAssertTrue(cancelled8.value)
+
+        // Original request 7 must still be alive and cancellable with another fresh id.
+        XCTAssertTrue(writer.write(#"{"id":10,"method":"cancel","params":{"id":7}}"#))
+        let resps7 = try readJSONLines(from: fd, count: 2, timeoutSeconds: 2.0)
+        XCTAssertEqual(resps7.count, 2)
+        let byId7 = Dictionary(resps7.map { ($0["id"]?.intValue ?? -1, $0) }, uniquingKeysWith: { a, _ in a })
+        XCTAssertEqual(byId7[10]?["result"]?["cancelled"], .bool(true))
+        XCTAssertEqual(byId7[7]?["error"]?["code"]?.stringValue, "user_aborted")
+    }
+
+    func testNormalAndControlRequestsRejectDuplicateInFlightControlIdAndReleaseAfterWrite() throws {
+        var inPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&inPipe), 0)
+        XCTAssertEqual(pipe(&outPipe), 0)
+        defer {
+            close(inPipe[0]); close(inPipe[1])
+            close(outPipe[0]); close(outPipe[1])
+        }
+
+        let runningStarted = DispatchSemaphore(value: 0)
+        let runningCancelled = BoxedFlag()
+        let pingExecuted = BoxedCounter()
+        let session = try XCTUnwrap(ConnectionSession(
+            inFD: inPipe[0],
+            outFD: outPipe[1],
+            ownsSocketFD: false,
+            maxLineBytes: SocketServer.defaultMaxLineBytes,
+            maxInFlight: 4,
+            maxInFlightCancels: 4,
+            disconnectGraceSeconds: 1.0,
+            parsedHandler: { _, parsed, id in
+                if parsed?["method"]?.stringValue == "ping" {
+                    pingExecuted.increment()
+                    return Wire.resultLine(id: id, ["pong": .bool(true)])
+                }
+                runningStarted.signal()
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    runningCancelled.value = true
+                    return Wire.errorLine(id: id, code: "user_aborted", message: "request cancelled")
+                }
+                return Wire.resultLine(id: id, ["ok": .bool(true)])
+            },
+            onClosed: { _ in }
+        ))
+        session.start()
+        defer {
+            session.requestShutdown()
+            session.waitForShutdown(until: Date().addingTimeInterval(2.0))
+        }
+
+        // Start running request 1.
+        XCTAssertTrue(LineWriter(fd: inPipe[1]).write(#"{"id":1,"method":"tools/call","params":{"name":"click"}}"#))
+        XCTAssertEqual(runningStarted.wait(timeout: .now() + 2.0), .success)
+
+        // Fill outPipe so control response id 50 stays in-flight waiting on write.
+        let origFlags = fcntl(outPipe[1], F_GETFL, 0)
+        XCTAssertGreaterThanOrEqual(origFlags, 0)
+        XCTAssertEqual(fcntl(outPipe[1], F_SETFL, origFlags | O_NONBLOCK), 0)
+        let filler = [UInt8](repeating: 0x20, count: 4096)
+        var filledBytes = 0
+        while true {
+            let wn = Darwin.write(outPipe[1], filler, filler.count)
+            if wn > 0 { filledBytes += wn } else { break }
+        }
+        XCTAssertGreaterThan(filledBytes, 0)
+        XCTAssertEqual(fcntl(outPipe[1], F_SETFL, origFlags & ~O_NONBLOCK), 0)
+
+        // While control request 50's response is queued in the stalled writer:
+        // 1) Normal request with id 50 must get duplicate_request_id without running handler.
+        // 2) Another cancel with id 50 targeting request 1 must get duplicate_request_id without cancelling 1.
+        let batch =
+            #"{"id":50,"method":"cancel","params":{"id":999}}"# + "\n" +
+            #"{"id":50,"method":"ping"}"# + "\n" +
+            #"{"id":50,"method":"cancel","params":{"id":1}}"# + "\n"
+        XCTAssertTrue(batch.withCString { ptr in
+            Darwin.write(inPipe[1], ptr, strlen(ptr)) == strlen(ptr)
+        })
+        Thread.sleep(forTimeInterval: 0.1)
+        XCTAssertFalse(runningCancelled.value, "duplicate-id control request must not cancel request 1")
+        XCTAssertEqual(pingExecuted.value, 0, "duplicate-id normal request must not run handler")
+
+        // Drain filler bytes and read all 3 queued responses for id 50.
+        var drained = 0
+        var scratch = [UInt8](repeating: 0, count: 4096)
+        while drained < filledBytes {
+            let want = min(scratch.count, filledBytes - drained)
+            let rn = read(outPipe[0], &scratch, want)
+            XCTAssertGreaterThan(rn, 0)
+            drained += rn
+        }
+
+        let resps = try readJSONLines(from: outPipe[0], count: 3, timeoutSeconds: 3.0)
+        XCTAssertEqual(resps.count, 3)
+        XCTAssertEqual(resps.filter { $0["id"]?.intValue == 50 }.count, 3)
+        XCTAssertEqual(resps.filter { $0["result"]?["cancelled"] == .bool(false) }.count, 1)
+        XCTAssertEqual(resps.filter { $0["error"]?["code"]?.stringValue == "duplicate_request_id" }.count, 2)
+        XCTAssertFalse(runningCancelled.value)
+        XCTAssertEqual(pingExecuted.value, 0)
+
+        // Once control response 50 finished writing, id 50 MUST be released and reusable.
+        // Give the writeQueue completion callback a brief moment to run releaseCancelSlot.
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertTrue(LineWriter(fd: inPipe[1]).write(#"{"id":50,"method":"ping"}"#))
+        let reuseResp = try readJSONLines(from: outPipe[0], count: 1, timeoutSeconds: 2.0)
+        XCTAssertEqual(reuseResp.count, 1)
+        XCTAssertEqual(reuseResp[0]["id"]?.intValue, 50)
+        XCTAssertEqual(reuseResp[0]["result"]?["pong"], .bool(true))
+        XCTAssertEqual(pingExecuted.value, 1)
+
+        // Confirm request 1 is still cancellable afterwards.
+        XCTAssertTrue(LineWriter(fd: inPipe[1]).write(#"{"id":51,"method":"cancel","params":{"id":1}}"#))
+        let finalResps = try readJSONLines(from: outPipe[0], count: 2, timeoutSeconds: 2.0)
+        XCTAssertEqual(finalResps.count, 2)
+        let byId = Dictionary(finalResps.map { ($0["id"]?.intValue ?? -1, $0) }, uniquingKeysWith: { a, _ in a })
+        XCTAssertEqual(byId[51]?["result"]?["cancelled"], .bool(true))
+        XCTAssertEqual(byId[1]?["error"]?["code"]?.stringValue, "user_aborted")
+    }
+
+    // MARK: R2 #10 Strict shared response validation (CLI sync + MCP async)
+
+    func testSocketClientAndMCPRejectMalformedBackendResponsesWithProtocolError() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let validToolJSON = ToolResult.ok("done").toJSON().serialized()
+        let cases: [(label: String, rawLine: String)] = [
+            ("missing_result_and_error", #"{"id":1}"#),
+            ("id_mismatch", #"{"id":2,"result":\#(validToolJSON)}"#),
+            ("both_result_and_error", #"{"id":1,"result":\#(validToolJSON),"error":{"code":"x","message":"y"}}"#),
+            ("null_result", #"{"id":1,"result":null}"#),
+            ("incomplete_tool_result", #"{"id":1,"result":{}}"#),
+        ]
+
+        for (idx, testCase) in cases.enumerated() {
+            let sockPath = dir.appendingPathComponent("m\(idx).sock").path
+            let listenFD = socket(AF_UNIX, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(listenFD, 0, testCase.label)
+            defer { close(listenFD) }
+            var addr = try SocketClient.address(sockPath)
+            XCTAssertEqual(withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }, 0, testCase.label)
+            XCTAssertEqual(listen(listenFD, 8), 0, testCase.label)
+
+            let stopAccept = BoxedFlag()
+            defer { stopAccept.value = true }
+            let payloadLine = testCase.rawLine
+            DispatchQueue.global(qos: .userInitiated).async {
+                while !stopAccept.value {
+                    let cfd = accept(listenFD, nil, nil)
+                    guard cfd >= 0 else { break }
+                    var on: Int32 = 1
+                    setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer { close(cfd) }
+                        var reqBuf = [UInt8](repeating: 0, count: 4096)
+                        let n = read(cfd, &reqBuf, reqBuf.count)
+                        guard n > 0 else { return }
+                        _ = LineWriter(fd: cfd).write(payloadLine)
+                    }
+                }
+            }
+
+            // 0. Non-tools/call (`ping`) must reject envelope violations too (except incomplete_tool_result where `{}` is valid for ping).
+            if testCase.label != "incomplete_tool_result" {
+                XCTAssertThrowsError(
+                    try SocketClient.request(path: sockPath, method: "ping", timeout: 2.0),
+                    testCase.label
+                ) { error in
+                    XCTAssertEqual((error as? ToolError)?.code, "protocol_error", testCase.label)
+                }
+                do {
+                    _ = try await SocketClient.requestAsync(path: sockPath, method: "ping", timeout: 2.0)
+                    XCTFail("expected protocol_error for ping \(testCase.label)")
+                } catch let error as ToolError {
+                    XCTAssertEqual(error.code, "protocol_error", testCase.label)
+                }
+            }
+
+            // 1. CLI sync SocketClient.request (write tool -> protocol_error, completion 2)
+            XCTAssertThrowsError(
+                try SocketClient.request(
+                    path: sockPath,
+                    method: "tools/call",
+                    params: ["name": "click", "arguments": [:]],
+                    timeout: 2.0
+                ),
+                testCase.label
+            ) { error in
+                let toolErr = error as? ToolError
+                XCTAssertEqual(toolErr?.code, "protocol_error", testCase.label)
+                XCTAssertEqual(toolErr?.completion, 2, testCase.label)
+            }
+
+            // 2. CLI sync SocketClient.request (read tool -> protocol_error, completion 1)
+            XCTAssertThrowsError(
+                try SocketClient.request(
+                    path: sockPath,
+                    method: "tools/call",
+                    params: ["name": "get_screen_size", "arguments": [:]],
+                    timeout: 2.0
+                ),
+                testCase.label
+            ) { error in
+                let toolErr = error as? ToolError
+                XCTAssertEqual(toolErr?.code, "protocol_error", testCase.label)
+                XCTAssertEqual(toolErr?.completion, 1, testCase.label)
+            }
+
+            // 3. Async SocketClient.requestAsync (write tool -> protocol_error, completion 2)
+            do {
+                _ = try await SocketClient.requestAsync(
+                    path: sockPath,
+                    method: "tools/call",
+                    params: ["name": "click", "arguments": [:]],
+                    timeout: 2.0
+                )
+                XCTFail("expected protocol_error for \(testCase.label)")
+            } catch let error as ToolError {
+                XCTAssertEqual(error.code, "protocol_error", testCase.label)
+                XCTAssertEqual(error.completion, 2, testCase.label)
+            }
+
+            // 4. Full MCPHandler + SocketMCPBackend path (write tool -> completion 2; read tool -> completion 1)
+            let mcpBackend = SocketMCPBackend(socketPath: sockPath, explicitSocket: true, noLaunch: true)
+            let mcpHandler = MCPHandler(backend: mcpBackend)
+
+            let writeRaw = await mcpHandler.handle(
+                line: #"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"click","arguments":{}}}"#
+            )
+            let writeResp = try JSONValue.parse(try XCTUnwrap(writeRaw))
+            XCTAssertEqual(writeResp["result"]?["isError"]?.boolValue, true, testCase.label)
+            XCTAssertEqual(writeResp["result"]?["structuredContent"]?["error_code"]?.stringValue, "protocol_error", testCase.label)
+            XCTAssertEqual(writeResp["result"]?["structuredContent"]?["completion"]?.intValue, 2, testCase.label)
+
+            let readRaw = await mcpHandler.handle(
+                line: #"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"get_screen_size","arguments":{}}}"#
+            )
+            let readResp = try JSONValue.parse(try XCTUnwrap(readRaw))
+            XCTAssertEqual(readResp["result"]?["isError"]?.boolValue, true, testCase.label)
+            XCTAssertEqual(readResp["result"]?["structuredContent"]?["error_code"]?.stringValue, "protocol_error", testCase.label)
+            XCTAssertEqual(readResp["result"]?["structuredContent"]?["completion"]?.intValue, 1, testCase.label)
+        }
+    }
+
+    // MARK: R2 #15 Overlong socket path fails without leaking listening fd
+
+    private func countOpenSocketFDs() -> Int {
+        var count = 0
+        var st = stat()
+        for fd: Int32 in 0 ..< 4096 {
+            if fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    func testSocketServerOverlongPathFailsWithoutLeakingSocketFDs() throws {
+        let dir = try makeShortTempDir(mode: 0o700)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sunPathCapacity = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+        let padCount = max(1, sunPathCapacity - dir.path.utf8.count + 24)
+        let longPath = dir.appendingPathComponent(String(repeating: "a", count: padCount) + ".sock").path
+        XCTAssertGreaterThanOrEqual(longPath.utf8.count, sunPathCapacity)
+
+        let socketFDsBefore = countOpenSocketFDs()
+        for _ in 0 ..< 32 {
+            let srv = SocketServer(path: longPath, defaultDirectory: dir.appendingPathComponent("def").path)
+            XCTAssertThrowsError(try srv.start()) { error in
+                let toolErr = error as? ToolError
+                XCTAssertEqual(toolErr?.code, "socket_failed")
+                XCTAssertTrue(toolErr?.message.contains("too long") == true)
+            }
+        }
+        let socketFDsAfter = countOpenSocketFDs()
+
+        XCTAssertEqual(socketFDsAfter, socketFDsBefore, "overlong socket path startup failures must not leak socket fds")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: SocketServer.startLockPath(forSocketPath: longPath)),
+            "overlong socket path must fail before creating startup lock file"
+        )
+    }
 }

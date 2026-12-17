@@ -272,6 +272,7 @@ public final class SocketServer: @unchecked Sendable {
         lock.unlock()
 
         try Self.prepareDirectory(forSocketPath: path, defaultDirectory: defaultDirectory)
+        var addr = try SocketClient.address(path)
 
         // Hold an exclusive flock across probe -> stale unlink -> bind -> chmod -> listen so concurrent
         // daemon launches never unlink another instance's freshly bound socket.
@@ -314,13 +315,17 @@ public final class SocketServer: @unchecked Sendable {
         guard fd >= 0 else {
             throw ToolError("socket_failed", "socket(): \(String(cString: strerror(errno)))")
         }
+        var listenFDOwned = false
+        defer {
+            if !listenFDOwned {
+                close(fd)
+            }
+        }
         guard Self.setNonBlocking(fd) else {
             let err = errno
-            close(fd)
             throw ToolError("socket_failed", "fcntl(O_NONBLOCK): \(String(cString: strerror(err)))")
         }
 
-        var addr = try SocketClient.address(path)
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -328,13 +333,11 @@ public final class SocketServer: @unchecked Sendable {
         }
         guard bound == 0 else {
             let err = errno
-            close(fd)
             throw ToolError("socket_failed", "bind(\(path)): \(String(cString: strerror(err)))")
         }
 
         guard chmod(path, 0o600) == 0 else {
             let err = errno
-            close(fd)
             Self.unlinkIfOwnedSocket(path: path)
             throw ToolError("socket_failed", "chmod(\(path), 0600): \(String(cString: strerror(err)))")
         }
@@ -345,7 +348,6 @@ public final class SocketServer: @unchecked Sendable {
               boundStat.st_uid == getuid(),
               (boundStat.st_mode & 0o777) == 0o600
         else {
-            close(fd)
             Self.unlinkIfOwnedSocket(path: path)
             throw ToolError("socket_failed", "failed to verify socket identity/permissions at \(path)")
         }
@@ -353,14 +355,12 @@ public final class SocketServer: @unchecked Sendable {
 
         guard listen(fd, Int32(max(maxConnections, 16))) == 0 else {
             let err = errno
-            close(fd)
             Self.unlinkIfMatches(path: path, expected: identity)
             throw ToolError("socket_failed", "listen(): \(String(cString: strerror(err)))")
         }
 
         guard let wakePipe = Self.makeWakePipe() else {
             let err = errno
-            close(fd)
             Self.unlinkIfMatches(path: path, expected: identity)
             throw ToolError("socket_failed", "pipe(): \(String(cString: strerror(err)))")
         }
@@ -374,6 +374,7 @@ public final class SocketServer: @unchecked Sendable {
         lock.unlock()
 
         acceptLoopGroup.enter()
+        listenFDOwned = true
         let t = Thread { [weak self] in
             self?.acceptLoop(listenFD: fd, wakeReadFD: wakePipe.readFD)
         }
@@ -713,6 +714,8 @@ final class ConnectionSession: @unchecked Sendable {
     private var entries: [UUID: RequestEntry] = [:]
     /// In-flight request ids (serialized JSON id) to their task entry until response write finishes.
     private var requestTasks: [String: UUID] = [:]
+    /// In-flight control request ids (serialized JSON id) tracked until their response write finishes.
+    private var inFlightControlRequestIds: Set<String> = []
     private let tasksGroup = DispatchGroup()
     private let loopGroup = DispatchGroup()
 
@@ -927,75 +930,144 @@ final class ConnectionSession: @unchecked Sendable {
         return true
     }
 
-    private func releaseCancelSlot() {
+    private enum CancelDecision {
+        case duplicateId(response: String)
+        case effective(response: String, taskToCancel: Task<Void, Never>?, idKey: String?)
+        case ineffective(response: String, idKey: String?)
+        case rateLimited(response: String, idKey: String?)
+    }
+
+    private func isRequestIdInFlightLocked(_ key: String) -> Bool {
+        requestTasks[key] != nil || inFlightControlRequestIds.contains(key)
+    }
+
+    private func releaseControlRequestId(_ idKey: String?) {
+        guard let idKey else { return }
         lock.lock()
-        if inFlightCancels > 0 { inFlightCancels -= 1 }
+        inFlightControlRequestIds.remove(idKey)
         lock.unlock()
     }
 
-    /// Evaluates `cancel` under `lock` against the request lifecycle phase (`queued` / `running` / `completed`).
-    /// Must be called while holding `lock`.
-    private func cancelRequestLocked(id: JSONValue, target: JSONValue?) -> (response: String, taskToCancel: Task<Void, Never>?) {
-        guard let target, target != .null else {
-            return (Wire.errorLine(id: id, code: "invalid_request", message: "cancel needs params.id"), nil)
+    private func releaseCancelSlot(idKey: String?) {
+        lock.lock()
+        if inFlightCancels > 0 { inFlightCancels -= 1 }
+        if let idKey {
+            inFlightControlRequestIds.remove(idKey)
         }
-        let targetKey = target.serialized()
-        guard let taskId = requestTasks[targetKey], var entry = entries[taskId] else {
-            return (Wire.resultLine(id: id, ["cancelled": .bool(false)]), nil)
-        }
-        switch entry.phase {
-        case .completed:
-            return (Wire.resultLine(id: id, ["cancelled": .bool(false)]), nil)
-        case .queued:
-            if entry.cancelledByRequest {
-                return (Wire.resultLine(id: id, ["cancelled": .bool(false)]), nil)
-            }
-            entry.cancelledByRequest = true
-            entry.phase = .completed
-            entries[taskId] = entry
-            return (Wire.resultLine(id: id, ["cancelled": .bool(true)]), entry.task)
-        case .running:
-            if entry.cancelledByRequest {
-                return (Wire.resultLine(id: id, ["cancelled": .bool(false)]), nil)
-            }
-            entry.cancelledByRequest = true
-            entries[taskId] = entry
-            return (Wire.resultLine(id: id, ["cancelled": .bool(true)]), entry.task)
-        }
+        lock.unlock()
     }
 
-    private func handleCancelLine(id: JSONValue, target: JSONValue?) -> Bool {
-        let controlQueueLimit = max(maxInFlightCancels * 2, 16)
-        lock.lock()
-        if stopping {
-            lock.unlock()
-            return false
+    /// Evaluates `cancel` under `lock`:
+    /// 1. Rejects duplicate in-flight control/normal request ids without cancelling any target.
+    /// 2. Immediately cancels an existing queued/running target that has not yet been cancelled,
+    ///    regardless of `inFlightCancels` saturation (bounded by `maxInFlight`).
+    /// 3. Applies `maxInFlightCancels` rate limiting only to ineffective cancels.
+    private func evaluateCancelLocked(id: JSONValue, target: JSONValue?) -> CancelDecision {
+        let idKey: String? = (id == .null) ? nil : id.serialized()
+        if let idKey, isRequestIdInFlightLocked(idKey) {
+            let dupResp = Wire.errorLine(
+                id: id,
+                code: "duplicate_request_id",
+                message: "duplicate in-flight request id: \(idKey)"
+            )
+            return .duplicateId(response: dupResp)
         }
+
+        if let target, target != .null {
+            let targetKey = target.serialized()
+            if let taskId = requestTasks[targetKey], var entry = entries[taskId] {
+                switch entry.phase {
+                case .queued where !entry.cancelledByRequest:
+                    entry.cancelledByRequest = true
+                    entry.phase = .completed
+                    entries[taskId] = entry
+                    if let idKey { inFlightControlRequestIds.insert(idKey) }
+                    return .effective(
+                        response: Wire.resultLine(id: id, ["cancelled": .bool(true)]),
+                        taskToCancel: entry.task,
+                        idKey: idKey
+                    )
+                case .running where !entry.cancelledByRequest:
+                    entry.cancelledByRequest = true
+                    entries[taskId] = entry
+                    if let idKey { inFlightControlRequestIds.insert(idKey) }
+                    return .effective(
+                        response: Wire.resultLine(id: id, ["cancelled": .bool(true)]),
+                        taskToCancel: entry.task,
+                        idKey: idKey
+                    )
+                case .queued, .running, .completed:
+                    break
+                }
+            }
+        }
+
         if inFlightCancels >= maxInFlightCancels {
-            lock.unlock()
+            if let idKey { inFlightControlRequestIds.insert(idKey) }
             let errResp = Wire.errorLine(
                 id: id,
                 code: "too_many_requests",
                 message: "too many in-flight cancel requests on this connection (limit \(maxInFlightCancels))"
             )
-            return writer.tryEnqueueControlWrite(errResp, maxPending: controlQueueLimit) { [weak self] ok in
-                if !ok { self?.abortFromWriteFailure() }
-            }
+            return .rateLimited(response: errResp, idKey: idKey)
         }
+
         inFlightCancels += 1
-        let (response, taskToCancel) = cancelRequestLocked(id: id, target: target)
+        if let idKey { inFlightControlRequestIds.insert(idKey) }
+        let response: String
+        if target == nil || target == .null {
+            response = Wire.errorLine(id: id, code: "invalid_request", message: "cancel needs params.id")
+        } else {
+            response = Wire.resultLine(id: id, ["cancelled": .bool(false)])
+        }
+        return .ineffective(response: response, idKey: idKey)
+    }
+
+    private func handleCancelLine(id: JSONValue, target: JSONValue?) -> Bool {
+        let controlQueueLimit = max(maxInFlightCancels * 2, 16)
+        let effectiveQueueLimit = max(maxInFlight * 2, 16)
+        lock.lock()
+        if stopping {
+            lock.unlock()
+            return false
+        }
+        let decision = evaluateCancelLocked(id: id, target: target)
         lock.unlock()
 
-        taskToCancel?.cancel()
-
-        let queued = writer.tryEnqueueControlWrite(response, maxPending: controlQueueLimit) { [weak self] ok in
-            self?.releaseCancelSlot()
-            if !ok { self?.abortFromWriteFailure() }
+        switch decision {
+        case .duplicateId(let response):
+            return writer.tryEnqueueControlWrite(response, maxPending: controlQueueLimit) { [weak self] ok in
+                if !ok { self?.abortFromWriteFailure() }
+            }
+        case .effective(let response, let taskToCancel, let idKey):
+            taskToCancel?.cancel()
+            let queued = writer.tryEnqueueEffectiveCancelWrite(response, maxPending: effectiveQueueLimit) { [weak self] ok in
+                self?.releaseControlRequestId(idKey)
+                if !ok { self?.abortFromWriteFailure() }
+            }
+            if !queued {
+                releaseControlRequestId(idKey)
+            }
+            return queued
+        case .ineffective(let response, let idKey):
+            let queued = writer.tryEnqueueControlWrite(response, maxPending: controlQueueLimit) { [weak self] ok in
+                self?.releaseCancelSlot(idKey: idKey)
+                if !ok { self?.abortFromWriteFailure() }
+            }
+            if !queued {
+                releaseCancelSlot(idKey: idKey)
+            }
+            return queued
+        case .rateLimited(let response, let idKey):
+            let queued = writer.tryEnqueueControlWrite(response, maxPending: controlQueueLimit) { [weak self] ok in
+                self?.releaseControlRequestId(idKey)
+                if !ok { self?.abortFromWriteFailure() }
+            }
+            if !queued {
+                releaseControlRequestId(idKey)
+            }
+            return queued
         }
-        if !queued {
-            releaseCancelSlot()
-        }
-        return queued
     }
 
     private func runRequestTask(
@@ -1053,6 +1125,18 @@ final class ConnectionSession: @unchecked Sendable {
             lock.unlock()
             return false
         }
+        let idKey: String? = (requestId == .null) ? nil : requestId.serialized()
+        if let idKey, isRequestIdInFlightLocked(idKey) {
+            lock.unlock()
+            let dupResp = Wire.errorLine(
+                id: requestId,
+                code: "duplicate_request_id",
+                message: "duplicate in-flight request id: \(idKey)"
+            )
+            return writer.tryEnqueueWrite(dupResp, maxPending: max(maxInFlight * 2, 16)) { [weak self] in
+                self?.abortFromWriteFailure()
+            }
+        }
         if entries.count >= maxInFlight {
             lock.unlock()
             let errResp = Wire.errorLine(
@@ -1061,19 +1145,6 @@ final class ConnectionSession: @unchecked Sendable {
                 message: "too many in-flight requests on this connection (limit \(maxInFlight))"
             )
             return writer.tryEnqueueWrite(errResp, maxPending: max(maxInFlight * 2, 16)) { [weak self] in
-                self?.abortFromWriteFailure()
-            }
-        }
-
-        let idKey: String? = (requestId == .null) ? nil : requestId.serialized()
-        if let idKey, requestTasks[idKey] != nil {
-            lock.unlock()
-            let dupResp = Wire.errorLine(
-                id: requestId,
-                code: "duplicate_request_id",
-                message: "duplicate in-flight request id: \(idKey)"
-            )
-            return writer.tryEnqueueWrite(dupResp, maxPending: max(maxInFlight * 2, 16)) { [weak self] in
                 self?.abortFromWriteFailure()
             }
         }
@@ -1450,6 +1521,82 @@ public enum SocketClient {
         probeSocket(path: path) == .alive
     }
 
+    /// Validates the `result` object returned for a `tools/call` Wire request.
+    static func validateToolCallResult(_ result: JSONValue, completionOnError: Int = 1) throws {
+        guard let obj = result.objectValue else {
+            throw ToolError("protocol_error", "tools/call result must be a JSON object", completion: completionOnError)
+        }
+        guard obj["text"]?.stringValue != nil else {
+            throw ToolError("protocol_error", "tools/call result missing string field 'text'", completion: completionOnError)
+        }
+        guard obj["isError"]?.boolValue != nil else {
+            throw ToolError("protocol_error", "tools/call result missing boolean field 'isError'", completion: completionOnError)
+        }
+        guard let completion = obj["completion"]?.intValue, completion == 1 || completion == 2 else {
+            throw ToolError("protocol_error", "tools/call result missing valid 'completion'", completion: completionOnError)
+        }
+        guard let images = obj["images"]?.arrayValue,
+              images.allSatisfy({ $0["mimeType"]?.stringValue != nil && $0["dataBase64"]?.stringValue != nil })
+        else {
+            throw ToolError("protocol_error", "tools/call result has invalid 'images'", completion: completionOnError)
+        }
+        if let errorCode = obj["errorCode"], !errorCode.isNull, errorCode.stringValue == nil {
+            throw ToolError("protocol_error", "tools/call result has invalid 'errorCode'", completion: completionOnError)
+        }
+    }
+
+    private static func protocolErrorCompletion(method: String, params: JSONValue?) -> Int {
+        guard method == "tools/call" else { return 1 }
+        let name = params?["name"]?.stringValue
+        let unknown = name.map { ToolRegistry.spec($0)?.isWrite ?? true } ?? true
+        return unknown ? 2 : 1
+    }
+
+    /// Shared response validator for both synchronous CLI (`request`) and async MCP (`requestAsync`) paths.
+    /// Enforces matching `id` and that exactly one of `result` or `error` is present.
+    static func validateResponseLine(
+        _ line: String,
+        expectedId: JSONValue = .int(1),
+        method: String,
+        params: JSONValue? = nil
+    ) throws -> JSONValue {
+        let protocolCompletion = protocolErrorCompletion(method: method, params: params)
+        let response: JSONValue
+        do {
+            response = try JSONValue.parse(line)
+        } catch {
+            throw ToolError("protocol_error", "daemon returned invalid JSON response", completion: protocolCompletion)
+        }
+        guard let obj = response.objectValue else {
+            throw ToolError("protocol_error", "daemon response must be a JSON object", completion: protocolCompletion)
+        }
+        guard let responseId = obj["id"], responseId == expectedId else {
+            throw ToolError("protocol_error", "daemon response id mismatch", completion: protocolCompletion)
+        }
+        let resultVal = obj["result"]
+        let errorVal = obj["error"]
+        guard (resultVal != nil) != (errorVal != nil) else {
+            throw ToolError("protocol_error", "daemon response must contain exactly one of result or error", completion: protocolCompletion)
+        }
+        if let err = errorVal {
+            guard let errObj = err.objectValue else {
+                throw ToolError("protocol_error", "daemon response error must be an object", completion: protocolCompletion)
+            }
+            throw ToolError(
+                errObj["code"]?.stringValue ?? "error",
+                errObj["message"]?.stringValue ?? "request failed"
+            )
+        }
+        let result = resultVal!
+        if result.isNull {
+            throw ToolError("protocol_error", "daemon response result must not be null", completion: protocolCompletion)
+        }
+        if method == "tools/call" {
+            try validateToolCallResult(result, completionOnError: protocolCompletion)
+        }
+        return result
+    }
+
     /// Sends one request and waits for its response line with a bounded line size limit.
     public static func request(
         path: String,
@@ -1480,19 +1627,14 @@ public enum SocketClient {
             do {
                 parsed = try lines.appendChecked(Data(buf[0 ..< n]), maxLineBytes: maxResponseLineBytes)
             } catch LineBufferError.lineTooLong(let limit) {
-                throw ToolError("protocol_error", "daemon response line exceeded limit (\(limit) bytes)")
+                throw ToolError(
+                    "protocol_error",
+                    "daemon response line exceeded limit (\(limit) bytes)",
+                    completion: protocolErrorCompletion(method: method, params: params)
+                )
             }
             if let line = parsed.first {
-                let response: JSONValue
-                do {
-                    response = try JSONValue.parse(line)
-                } catch {
-                    throw ToolError("protocol_error", "daemon returned invalid JSON response")
-                }
-                if let err = response["error"] {
-                    throw ToolError(err["code"]?.stringValue ?? "error", err["message"]?.stringValue ?? "request failed")
-                }
-                return response["result"] ?? .null
+                return try validateResponseLine(line, expectedId: .int(1), method: method, params: params)
             }
         }
     }
@@ -1641,7 +1783,11 @@ public enum SocketClient {
             do {
                 parsed = try lines.appendChecked(Data(buf[0 ..< n]), maxLineBytes: maxResponseLineBytes)
             } catch LineBufferError.lineTooLong(let limit) {
-                throw ToolError("protocol_error", "daemon response line exceeded limit (\(limit) bytes)")
+                throw ToolError(
+                    "protocol_error",
+                    "daemon response line exceeded limit (\(limit) bytes)",
+                    completion: protocolErrorCompletion(method: method, params: params)
+                )
             }
 
             for line in parsed {
@@ -1649,17 +1795,7 @@ public enum SocketClient {
                     // Cancel ack or cancelled response received; daemon has processed our Wire cancel.
                     throw ToolError("user_aborted", "request cancelled")
                 }
-                let response: JSONValue
-                do {
-                    response = try JSONValue.parse(line)
-                } catch {
-                    throw ToolError("protocol_error", "daemon returned invalid JSON response")
-                }
-                guard response["id"]?.intValue == 1 else { continue }
-                if let err = response["error"] {
-                    throw ToolError(err["code"]?.stringValue ?? "error", err["message"]?.stringValue ?? "request failed")
-                }
-                return response["result"] ?? .null
+                return try validateResponseLine(line, expectedId: .int(1), method: method, params: params)
             }
         }
     }

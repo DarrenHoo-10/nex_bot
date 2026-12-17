@@ -182,6 +182,8 @@ public struct MCPHandler: Sendable {
             }
             do {
                 let wireResult = try await backend.callToolAsync(name: name, arguments: arguments)
+                let unknown = ToolRegistry.spec(name)?.isWrite ?? true
+                try SocketClient.validateToolCallResult(wireResult, completionOnError: unknown ? 2 : 1)
                 return resultResponse(id: id, result: Self.mapToolResult(wireResult))
             } catch {
                 // The request may already have reached the daemon: for write tools the outcome is unknown.
