@@ -57,7 +57,7 @@ export function isScreenImage(value: unknown): value is { mimeType: string; data
   const { mimeType, data } = value as { mimeType?: unknown; data?: unknown };
   return typeof mimeType === "string" && mimeType.startsWith("image/") && typeof data === "string" && data.length > 0 && data.length <= 2_800_000;
 }
-function summarizeComputerCall(args: Record<string, unknown>): string {
+export function summarizeComputerCall(args: Record<string, unknown>): string {
   const op = String(args.operation || "");
   const label = computerOpLabels[op] ?? op;
   const p = (args.parameters && typeof args.parameters === "object" && !Array.isArray(args.parameters) ? args.parameters : {}) as Record<string, unknown>;

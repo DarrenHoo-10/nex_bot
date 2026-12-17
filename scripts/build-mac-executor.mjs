@@ -2,8 +2,8 @@
 //   node                    official Node binary (SHA256 verified), nothing else from the distribution
 //   executor-host.mjs       apps/apple/Executor host (stdin/stdout protocol)
 //   nex-client-device.mjs   copy of electron/nex-client-device.mjs (the shared lifecycle, not forked)
-//   client-executor/        output of scripts/build-client-executor.mjs, plus herdr-core/ (this CPU's pinned
-//                           build) and cli-agents-plugin/ (the Claude Code hook plugin) for Agent mode
+//   client-executor/        output of scripts/build-client-executor.mjs (includes the cua fallback), plus
+//                           computer-native/ (NexComputer), herdr-core/ and cli-agents-plugin/ for Agent mode
 // Xcode's "Bundle device executor" phase copies and signs it. Usage: node scripts/build-mac-executor.mjs [--reuse-executor]
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -22,6 +22,17 @@ const reuse = process.argv.includes("--reuse-executor");
 if (process.platform !== "darwin") { console.error("The macOS executor can only be staged on macOS."); process.exit(2); }
 const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : undefined;
 if (!arch) { console.error("Unsupported CPU: " + process.arch); process.exit(2); }
+
+if (spawnSync("swift", ["--version"], { stdio: "ignore" }).status !== 0) {
+  throw new Error("Building NexComputer requires Swift. Install Xcode or the Command Line Tools and check xcode-select.");
+}
+const swiftArgs = ["build", "-c", "release", "--package-path", "apps/mac-computer", "--arch", arch === "x64" ? "x86_64" : arch];
+const swift = spawnSync("swift", [...swiftArgs, "--product", "nex-computer"], { cwd: root, stdio: "inherit" });
+if (swift.status !== 0) throw new Error("Failed to build the NexComputer release executable");
+const binPath = spawnSync("swift", [...swiftArgs, "--show-bin-path"], { cwd: root, encoding: "utf8" });
+if (binPath.status !== 0 || !binPath.stdout.trim()) throw new Error("Swift did not report the NexComputer release directory");
+const nexComputer = path.join(binPath.stdout.trim(), "nex-computer");
+if (!existsSync(nexComputer)) throw new Error(`NexComputer executable is missing at ${nexComputer}`);
 
 const version = process.version; // pin the Node that builds the bundle (client-node uses node:sqlite)
 const executorOut = path.join(root, "dist-personal/client-executor");
@@ -63,6 +74,10 @@ copyFileSync(path.join(cached, "node"), path.join(next, "node")); chmodSync(path
 copyFileSync(path.join(apple, "Executor/executor-host.mjs"), path.join(next, "executor-host.mjs"));
 copyFileSync(path.join(root, "electron/nex-client-device.mjs"), path.join(next, "nex-client-device.mjs"));
 cpSync(executorOut, path.join(next, "client-executor"), { recursive: true });
+const nativeDir = path.join(next, "client-executor/computer-native");
+mkdirSync(nativeDir, { recursive: true });
+copyFileSync(nexComputer, path.join(nativeDir, "nex-computer"));
+chmodSync(path.join(nativeDir, "nex-computer"), 0o755);
 // Agent mode: the hook plugin is found at client-executor/cli-agents-plugin and herdr-core at
 // client-executor/herdr-core, the same places the Windows client uses (locateHookPlugin, locateHerdrCore).
 // Only this build's CPU is staged; its pinned digests are verified. NEX_HERDR_CORE_ARCHIVE_DIR is an offline cache.

@@ -12,6 +12,126 @@ import { maskDeep, parseExactSecretTemplate, parseSecretRef, secretRefsIn, type 
 import { Vault } from "./vault.ts";
 import { isDeviceRead } from "./computer.ts";
 import { retentionKey } from "./call-retention.ts";
+import {
+  COMPUTER_PREVIEW_PROTOCOL_VERSION,
+  PREVIEW_MAX_JPEG_BYTES,
+  PREVIEW_MAX_SEQ,
+  isValidPreviewDimensions,
+  parseComputerPointer,
+  parseJpegDimensions,
+  type ComputerFrameMessage,
+  type ComputerPointer,
+  type ComputerPreviewControl,
+  type ComputerPreviewPausedMessage,
+  type ComputerPreviewPauseReason,
+} from "../../shared/computer-preview.ts";
+
+export interface ComputerStepEvent {
+  taskId: string;
+  deviceId: string;
+  callId: string;
+  args: Record<string, unknown>;
+  status: "running" | "done" | "failed" | "unknown";
+  at: number;
+  /** Where a finished pointer action landed in the window (NexComputer only). */
+  pointer?: ComputerPointer;
+}
+
+export interface ComputerPreviewSink {
+  deviceOnline(deviceId: string, supported: boolean): void;
+  deviceOffline(deviceId: string): void;
+  onFrame(deviceId: string, frame: ComputerFrameMessage, jpegBytes?: Uint8Array): void;
+  onPaused(deviceId: string, paused: ComputerPreviewPausedMessage): void;
+  onStep(step: ComputerStepEvent): void;
+}
+
+const PREVIEW_PAUSE_REASONS = new Set<ComputerPreviewPauseReason>([
+  "no_window",
+  "desktop_scope",
+  "window_gone",
+  "window_hidden",
+  "screen_locked",
+  "permission",
+  "capture_failed",
+]);
+const PREVIEW_MAX_JPEG_BASE64_LEN = Math.ceil(PREVIEW_MAX_JPEG_BYTES / 3) * 4;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function parseArgsObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "string" || !raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseComputerFrame(event: Record<string, unknown>): { frame: ComputerFrameMessage; jpegBytes?: Uint8Array } | null {
+  if (typeof event.streamId !== "string" || event.streamId.length === 0 || event.streamId.length > 128) return null;
+  if (typeof event.seq !== "number" || !Number.isSafeInteger(event.seq) || event.seq < 0 || event.seq > PREVIEW_MAX_SEQ) return null;
+  if (typeof event.callId !== "string" || event.callId.length === 0 || event.callId.length > 128) return null;
+  if (event.generation !== undefined && (typeof event.generation !== "number" || !Number.isSafeInteger(event.generation) || event.generation < 1)) return null;
+  if (typeof event.capturedAt !== "number" || !Number.isFinite(event.capturedAt) || event.capturedAt < 0) return null;
+  if (!isValidPreviewDimensions(event.width, event.height)) return null;
+  const rawWin = event.window;
+  if (!rawWin || typeof rawWin !== "object" || Array.isArray(rawWin)) return null;
+  const win = rawWin as Record<string, unknown>;
+  if (typeof win.pid !== "number" || !Number.isSafeInteger(win.pid) || win.pid <= 0) return null;
+  if (typeof win.windowId !== "number" || !Number.isSafeInteger(win.windowId) || win.windowId <= 0) return null;
+  if (win.app !== undefined && typeof win.app !== "string") return null;
+  if (win.title !== undefined && typeof win.title !== "string") return null;
+
+  let jpegBytes: Uint8Array | undefined;
+  let jpeg: string | undefined;
+  if (event.jpeg !== undefined) {
+    if (typeof event.jpeg !== "string" || event.jpeg.length === 0 || event.jpeg.length > PREVIEW_MAX_JPEG_BASE64_LEN) return null;
+    if (event.jpeg.length % 4 === 1 || (event.jpeg.includes("=") && event.jpeg.length % 4 !== 0)) return null;
+    if (!BASE64_PATTERN.test(event.jpeg)) return null;
+    const decoded = Buffer.from(event.jpeg, "base64");
+    if (decoded.byteLength === 0 || decoded.byteLength > PREVIEW_MAX_JPEG_BYTES) return null;
+    const bytes = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    const dims = parseJpegDimensions(bytes);
+    if (!dims || dims.width !== event.width || dims.height !== (event.height as number)) return null;
+    jpegBytes = bytes;
+    jpeg = event.jpeg;
+  }
+
+  return {
+    frame: {
+      type: "computer.frame",
+      streamId: event.streamId,
+      seq: event.seq,
+      callId: event.callId,
+      ...(typeof event.generation === "number" ? { generation: event.generation } : {}),
+      capturedAt: event.capturedAt,
+      window: {
+        pid: win.pid,
+        windowId: win.windowId,
+        ...(typeof win.app === "string" ? { app: win.app.slice(0, 200) } : {}),
+        ...(typeof win.title === "string" ? { title: win.title.slice(0, 500) } : {}),
+      },
+      width: event.width,
+      height: event.height as number,
+      ...(jpeg !== undefined ? { jpeg } : {}),
+    },
+    ...(jpegBytes ? { jpegBytes } : {}),
+  };
+}
+
+function parseComputerPaused(event: Record<string, unknown>): ComputerPreviewPausedMessage | null {
+  if (typeof event.streamId !== "string" || event.streamId.length === 0 || event.streamId.length > 128) return null;
+  if (event.callId !== undefined && (typeof event.callId !== "string" || event.callId.length === 0 || event.callId.length > 128)) return null;
+  if (event.generation !== undefined && (typeof event.generation !== "number" || !Number.isSafeInteger(event.generation) || event.generation < 1)) return null;
+  if (typeof event.reason !== "string" || !PREVIEW_PAUSE_REASONS.has(event.reason as ComputerPreviewPauseReason)) return null;
+  return {
+    type: "computer.preview.paused",
+    streamId: event.streamId,
+    ...(typeof event.callId === "string" ? { callId: event.callId } : {}),
+    ...(typeof event.generation === "number" ? { generation: event.generation } : {}),
+    reason: event.reason as ComputerPreviewPauseReason,
+  };
+}
 
 /** How long a device has to take a delivered call. Sent as a duration (`leaseMs`) so the device never has to compare its clock with Core's. */
 export const DEVICE_LEASE_MS = 30_000;
@@ -45,7 +165,7 @@ export function normalizeMachineId(value: unknown): string | undefined {
 
 export class DeviceGateway {
   readonly sockets = new Map<string, WebSocket>();
-  readonly pending = new Map<string, { resolve: (result: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout; deviceId: string }>();
+  readonly pending = new Map<string, { resolve: (result: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout; deviceId: string; taskId?: string; toolName?: string; args?: Record<string, unknown> }>();
   readonly wss = new WebSocketServer({ noServer: true, maxPayload: 36 * 1024 * 1024 });
   hostDeviceId?: string;
   leases?: DeviceLeases;
@@ -53,6 +173,10 @@ export class DeviceGateway {
   phoneAllowed?: (taskId: string) => boolean;
   /** Agent mode: gets the `cli.*` traffic of devices that declared `cliAgents` in their hello. */
   cli?: CliAgentHub;
+  /** Live computer preview hub: receives frames, pause notices, step transitions and link state. */
+  computerPreview?: ComputerPreviewSink;
+  /** Dropped `computer.frame` / `computer.preview.paused` messages (undeclared device or invalid payload). */
+  droppedPreviewMessages = 0;
   /** Personal secret vault for transient secretMaterial delivery and double-masking. */
   vault?: Vault;
   /** Identifies whether a task originated from an external channel (e.g. Feishu) for vault audit channel tagging. */
@@ -61,6 +185,8 @@ export class DeviceGateway {
   private readonly callMasks = new Map<string, { entries: MaskEntry[]; expiresAt: number }>();
   /** devices whose current connection declared a valid `cliAgents` capability */
   private readonly cliCaps = new Map<string, CliAgentsCapability>();
+  /** Devices whose current live connection declared `computerPreview: true` in its `hello`. */
+  private readonly computerPreviewCaps = new Set<string>();
   /** Supported capabilities declared by the CURRENT live WebSocket connection's `hello` handshake. */
   private readonly connectionSupported = new Map<WebSocket, ReadonlySet<string>>();
   /** In-memory host load metrics reported periodically by connected dev machines. */
@@ -374,11 +500,16 @@ export class DeviceGateway {
         this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
         this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
         pending.reject(new Error("设备连接中断，正在等待重新连接后核对执行结果"));
+        if (pending.toolName === "device.computer" && pending.taskId) {
+          this.computerPreview?.onStep({ taskId: pending.taskId, deviceId, callId, args: pending.args ?? {}, status: "unknown", at: now() });
+        }
       }
     }
     // The old connection's close handler skips cleanup once it is replaced, so connection-bound state is reset here.
     this.cliCaps.delete(deviceId);
+    this.computerPreviewCaps.delete(deviceId);
     this.cli?.deviceOffline(deviceId);
+    this.computerPreview?.deviceOffline(deviceId);
     this.sockets.set(deviceId, ws);
     this.alive.add(ws);
     ws.on("pong", () => this.alive.add(ws));
@@ -405,6 +536,32 @@ export class DeviceGateway {
         if (event.type === "telemetry") {
           const parsed = parseDeviceTelemetry(event.metrics, now());
           if (parsed) this.recordTelemetry(deviceId, parsed);
+          return;
+        }
+        if (event.type === "computer.frame") {
+          if (!this.computerPreviewCaps.has(deviceId)) {
+            this.droppedPreviewMessages++;
+            return;
+          }
+          const parsed = parseComputerFrame(event);
+          if (!parsed) {
+            this.droppedPreviewMessages++;
+            return;
+          }
+          this.computerPreview?.onFrame(deviceId, parsed.frame, parsed.jpegBytes);
+          return;
+        }
+        if (event.type === "computer.preview.paused") {
+          if (!this.computerPreviewCaps.has(deviceId)) {
+            this.droppedPreviewMessages++;
+            return;
+          }
+          const parsed = parseComputerPaused(event);
+          if (!parsed) {
+            this.droppedPreviewMessages++;
+            return;
+          }
+          this.computerPreview?.onPaused(deviceId, parsed);
           return;
         }
         if (event.type === "revoke") {
@@ -485,10 +642,19 @@ export class DeviceGateway {
           if (unresolved.length) ws.send(JSON.stringify({ type: "reconcile", calls: unresolved }));
           if (cliAgents) this.cliCaps.set(deviceId, cliAgents); else this.cliCaps.delete(deviceId);
           this.cli?.deviceOnline(deviceId, cliAgents);
+          // Require explicit computerPreviewVersion === COMPUTER_PREVIEW_PROTOCOL_VERSION so legacy
+          // nodes that only report a boolean (and ignore versioned allowedCallIds) stay disabled.
+          const computerPreview =
+            !phone &&
+            scope.computer &&
+            event.computerPreview === true &&
+            event.computerPreviewVersion === COMPUTER_PREVIEW_PROTOCOL_VERSION;
+          if (computerPreview) this.computerPreviewCaps.add(deviceId); else this.computerPreviewCaps.delete(deviceId);
+          this.computerPreview?.deviceOnline(deviceId, computerPreview);
           this.changed();
         }
         if (event.type === "result") {
-          const callId = text(event.callId, 100), call = this.store.get("SELECT d.*,t.argument_hash,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE d.id=? AND d.device_id=?", callId, deviceId);
+          const callId = text(event.callId, 100), call = this.store.get("SELECT d.*,t.task_id,t.tool_name,t.argument_hash,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE d.id=? AND d.device_id=?", callId, deviceId);
           const wireJson = JSON.stringify(event.result), wireResultHash = hash(wireJson);
           if (event.resultHash !== wireResultHash) throw new Error("Result digest mismatch");
           if (!call) {
@@ -549,6 +715,19 @@ export class DeviceGateway {
           const pending = this.pending.get(callId);
           if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.resolve(storedResult); }
           // A lease kept for a stopped round's in-flight call can go now that the device has reported.
+          if (call.tool_name === "device.computer") {
+            const failedResult = event.failed === true || (!!storedResult && typeof storedResult === "object" && ((storedResult as { isError?: unknown }).isError === true || Boolean((storedResult as { error?: unknown }).error)));
+            const pointer = failedResult ? undefined : parseComputerPointer((storedResult as { structured?: { pointer?: unknown } } | null)?.structured?.pointer);
+            this.computerPreview?.onStep({
+              taskId: String(call.task_id),
+              deviceId,
+              callId,
+              args: parseArgsObject(call.arguments_json),
+              status: failedResult ? "failed" : "done",
+              at: now(),
+              ...(pointer ? { pointer } : {}),
+            });
+          }
           this.onCallSettled?.(callId);
           this.changed();
         }
@@ -557,9 +736,20 @@ export class DeviceGateway {
           this.callMasks.delete(callId);
           const outstanding = this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND device_id=? AND received_at IS NULL", callId, deviceId);
           if (!outstanding.changes) return;
+          const toolCall = this.store.get("SELECT task_id,tool_name,arguments_json FROM tool_calls WHERE id=? AND target_id=?", callId, deviceId);
           this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND target_id=? AND result_json IS NULL", callId, deviceId);
           const pending = this.pending.get(callId);
           if (pending) { clearTimeout(pending.timer); this.pending.delete(callId); pending.reject(new Error("设备运行中断，执行结果未知；请在设备上核实")); }
+          if (toolCall?.tool_name === "device.computer") {
+            this.computerPreview?.onStep({
+              taskId: String(toolCall.task_id),
+              deviceId,
+              callId,
+              args: parseArgsObject(toolCall.arguments_json),
+              status: "unknown",
+              at: now(),
+            });
+          }
           this.changed();
         }
       } catch { ws.close(1008, "Invalid DCP message"); }
@@ -570,13 +760,18 @@ export class DeviceGateway {
       if (this.sockets.get(deviceId) === ws) {
         this.sockets.delete(deviceId);
         this.cliCaps.delete(deviceId);
+        this.computerPreviewCaps.delete(deviceId);
         this.cli?.deviceOffline(deviceId);
         for (const [callId, pending] of this.pending) if (pending.deviceId === deviceId) {
           clearTimeout(pending.timer); this.pending.delete(callId); this.callMasks.delete(callId);
           this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
           this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", callId);
           pending.reject(new Error("设备连接中断，正在等待重新连接后核对执行结果"));
+          if (pending.toolName === "device.computer" && pending.taskId) {
+            this.computerPreview?.onStep({ taskId: pending.taskId, deviceId, callId, args: pending.args ?? {}, status: "unknown", at: now() });
+          }
         }
+        this.computerPreview?.deviceOffline(deviceId);
       }
       this.changed();
     });
@@ -588,7 +783,12 @@ export class DeviceGateway {
     const resources = leaseResources(String(call.tool_name), args);
     if (resources.length && this.leases) {
       const lease = this.leases.acquire(String(call.task_id), deviceId, resources);
-      if (!lease.ok) return Promise.resolve({ error: `${resourceNames[lease.resource] ?? lease.resource}正被「${lease.holder.label}」使用${lease.reason}`, waitingFor: waitingKey(deviceId, lease.resource) });
+      if (!lease.ok) {
+        if (call.tool_name === "device.computer") {
+          this.computerPreview?.onStep({ taskId: String(call.task_id), deviceId, callId: String(call.id), args, status: "failed", at: now() });
+        }
+        return Promise.resolve({ error: `${resourceNames[lease.resource] ?? lease.resource}正被「${lease.holder.label}」使用${lease.reason}`, waitingFor: waitingKey(deviceId, lease.resource) });
+      }
     }
     const previous = this.queues.get(deviceId) ?? Promise.resolve();
     const run = previous.catch(() => {}).then(() => this.executeNow(call, args));
@@ -608,7 +808,12 @@ export class DeviceGateway {
       if (call.tool_name === "device.phone" && !this.phoneAllowed?.(String(call.task_id))) throw new Error("仅允许从本人登录的 NexBot 私聊操作手机");
       if (!this.store.get("SELECT 1 FROM tool_calls t JOIN tasks k ON k.id=t.task_id WHERE t.id=? AND t.status='executing' AND k.ended_at IS NULL AND k.status='running'", call.id)) throw new Error("手机任务已停止");
     }
-    if (call.tool_name === "device.computer" && !scope.computer) throw new Error("设备未启用屏幕控制");
+    if (call.tool_name === "device.computer") {
+      if (!scope.computer) throw new Error("设备未启用屏幕控制");
+      if (!this.store.get("SELECT 1 FROM tool_calls t JOIN tasks k ON k.id=t.task_id WHERE t.id=? AND t.status='executing' AND k.ended_at IS NULL AND k.status='running'", call.id)) {
+        throw new Error("电脑任务已停止");
+      }
+    }
     const old = this.store.get("SELECT * FROM device_call_receipts WHERE id=?", call.id);
     if (old?.result_json) return JSON.parse(String(old.result_json));
     if (old?.status === "unknown") { this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=?", call.id); throw new Error("设备执行结果未知，禁止重放"); }
@@ -682,21 +887,37 @@ export class DeviceGateway {
         this.callMasks.delete(String(call.id));
         this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
         this.store.run("UPDATE tool_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
+        if (call.tool_name === "device.computer") {
+          this.computerPreview?.onStep({ taskId: String(call.task_id), deviceId, callId: String(call.id), args, status: "unknown", at: now() });
+        }
         reject(new Error("设备未返回确认，结果未知；不会自动再次执行"));
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "reconcile", calls: [{ id: call.id, argument_hash: call.argument_hash, ...(scope.phone ? { operation: call.tool_name === "device.info" ? "info" : args.operation } : {}) }] }));
       }, DEVICE_DEADLINE_MS + 5_000);
-      this.pending.set(String(call.id), { resolve, reject, timer, deviceId });
+      this.pending.set(String(call.id), { resolve, reject, timer, deviceId, taskId: String(call.task_id), toolName: String(call.tool_name), args });
       ws.send(JSON.stringify({ type: "call", callId: call.id, canonicalEnvelope: call.canonical_envelope, argumentHash: call.argument_hash, localPolicyVersion: local.policy_version, leaseSeq: 1, leaseMs: DEVICE_LEASE_MS, leaseExpiresAt: leaseExpires, deadlineAt: deadline, args, ...(secretMaterial ? { secretMaterial } : {}) }));
+      if (call.tool_name === "device.computer") {
+        this.computerPreview?.onStep({ taskId: String(call.task_id), deviceId, callId: String(call.id), args, status: "running", at: issued });
+      }
     });
   }
   cancelTask(taskId: string) {
-    for (const call of this.store.all("SELECT d.id,d.device_id,t.argument_hash FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE t.task_id=? AND d.result_json IS NULL AND d.status IN ('delivered','running','unknown')", taskId)) {
+    for (const call of this.store.all("SELECT d.id,d.device_id,t.argument_hash,t.tool_name,t.arguments_json FROM device_calls d JOIN tool_calls t ON t.id=d.id WHERE t.task_id=? AND d.result_json IS NULL AND d.status IN ('delivered','running','unknown')", taskId)) {
       this.store.run("UPDATE device_calls SET status='unknown' WHERE id=? AND result_json IS NULL", call.id);
       const ws = this.sockets.get(String(call.device_id));
       if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cancel", callId: call.id, argumentHash: call.argument_hash }));
       const pending = this.pending.get(String(call.id));
       this.callMasks.delete(String(call.id));
       if (pending) { clearTimeout(pending.timer); this.pending.delete(String(call.id)); pending.reject(new Error("用户停止了设备执行，等待设备确认结果")); }
+      if (call.tool_name === "device.computer") {
+        this.computerPreview?.onStep({
+          taskId,
+          deviceId: String(call.device_id),
+          callId: String(call.id),
+          args: parseArgsObject(call.arguments_json),
+          status: "unknown",
+          at: now(),
+        });
+      }
     }
   }
   revoke(deviceId: string) {
@@ -707,12 +928,40 @@ export class DeviceGateway {
       this.store.run("UPDATE device_grants SET status='revoked' WHERE device_id=?", deviceId);
       this.store.run("UPDATE device_local_grants SET status='revoked' WHERE device_id=?", deviceId);
     });
+    this.computerPreviewCaps.delete(deviceId);
     this.sockets.get(deviceId)?.close();
     this.telemetry.delete(deviceId);
     this.cpuHistories.delete(deviceId);
     this.cli?.deviceRevoked(deviceId);
     this.onDeviceRevoked?.(deviceId);
+    this.computerPreview?.deviceOffline(deviceId);
     this.changed();
+  }
+  isOnline(deviceId: string): boolean {
+    return this.sockets.get(deviceId)?.readyState === WebSocket.OPEN;
+  }
+  supportsComputerPreview(deviceId: string): boolean {
+    return this.isOnline(deviceId) && this.computerPreviewCaps.has(deviceId);
+  }
+  sendComputerPreview(
+    deviceId: string,
+    streamId: string,
+    active: boolean,
+    options?: { version?: number; allowedCallIds?: string[]; resync?: boolean },
+  ): boolean {
+    const ws = this.sockets.get(deviceId);
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (active && !this.computerPreviewCaps.has(deviceId)) return false;
+    const control: ComputerPreviewControl = {
+      type: "computer.preview",
+      streamId,
+      active,
+      ...(options?.version !== undefined ? { version: options.version } : {}),
+      ...(options?.allowedCallIds !== undefined ? { allowedCallIds: options.allowedCallIds } : {}),
+      ...(options?.resync ? { resync: true } : {}),
+    };
+    ws.send(JSON.stringify(control));
+    return true;
   }
   /** Sends one Agent mode message to a device. Throws an error with `code = "device_offline"` when there is no open link or the device never declared `cliAgents`. */
   sendCli(deviceId: string, message: CoreCliMessage) {
@@ -728,5 +977,5 @@ export class DeviceGateway {
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.cliCaps.has(deviceId)) throw Object.assign(new Error("设备离线"), { code: "device_offline" });
     return ws;
   }
-  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
+  close() { clearInterval(this.heartbeatTimer); this.connectionSupported.clear(); this.computerPreviewCaps.clear(); this.callMasks.clear(); for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error("Core shutting down")); } this.pending.clear(); for (const ws of this.sockets.values()) ws.terminate(); this.wss.close(); }
 }

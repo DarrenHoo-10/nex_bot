@@ -25,6 +25,10 @@ struct ChatView: View {
     @State private var messageSelection: Set<String>?
     @State private var actionMessageID: String?
     @State private var imagePreview: ImagePreview?
+    @State private var computerPreviewTarget: ComputerPreviewSessionTarget?
+    #if DEBUG
+    @State private var debugComputerPill = false
+    #endif
     @State private var dismissedPromptIDs: Set<String> = []
     @State private var sheetError: String?
     private let bottomID = "bottom"
@@ -72,7 +76,8 @@ struct ChatView: View {
     private var pendingPromptIDs: [String] { pendingPrompts.map(\.id) }
     private var activeSheetPrompt: PendingPrompt? {
         guard isPhone, openTopicID == nil, messageSelection == nil,
-              !showMemory, jobSheet == nil, imagePreview == nil, !switchingAssistant else { return nil }
+              !showMemory, jobSheet == nil, imagePreview == nil,
+              computerPreviewTarget == nil, !switchingAssistant else { return nil }
         return pendingPrompts.first { !dismissedPromptIDs.contains($0.id) }
     }
     private var activeSheetPromptBinding: Binding<PendingPrompt?> {
@@ -97,6 +102,45 @@ struct ChatView: View {
     private var firstPeer: Bot? { workspace.bots.first { $0.id != botID } }
     private var memorySignature: [String: String] {
         Dictionary(uniqueKeysWithValues: (workspace.state?.memories(botID: botID) ?? []).map { ($0.id, "\($0.version):\($0.updatedAt?.timeIntervalSince1970 ?? 0)") })
+    }
+
+    private struct ComputerBannerInfo: Equatable {
+        let taskID: String
+        let deviceID: String?
+        let deviceName: String
+        let devicePlatform: String?
+        let subtitle: String
+        let isDemo: Bool
+    }
+
+    private var activeComputerBanner: ComputerBannerInfo? {
+        if let task = workspace.state?.activeComputerTask(botID: botID),
+           let deviceID = task.computerDeviceId {
+            let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
+            let devicePlatform = task.computerDevicePlatform ?? workspace.state?.devicePlatform(for: deviceID)
+            let phrase = task.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ComputerBannerInfo(
+                taskID: task.id,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                devicePlatform: devicePlatform,
+                subtitle: phrase.isEmpty ? "点按查看实时画面" : phrase,
+                isDemo: false
+            )
+        }
+        #if DEBUG
+        if debugComputerPill {
+            return ComputerBannerInfo(
+                taskID: "debug-computer-pill",
+                deviceID: "debug-mac-mini",
+                deviceName: "Fan 的 Mac mini",
+                devicePlatform: "macos",
+                subtitle: "正在操作电脑界面",
+                isDemo: true
+            )
+        }
+        #endif
+        return nil
     }
 
     var body: some View {
@@ -141,6 +185,30 @@ struct ChatView: View {
                 case "filechip": openFile(arg)
                 case "toolstep": if let step = conv.messages.reversed().compactMap({ $0.toolSteps.last }).first { Task { await openStep(step) } }
                 case "chatmemory": showMemory = true
+                case "computer-pill":
+                    #if DEBUG
+                    let flag = arg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    withAnimation(.easeOut(duration: 0.2)) { debugComputerPill = (flag != "off") }
+                    #endif
+                case "computer-demo":
+                    #if DEBUG
+                    let mode = arg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if mode == "close" {
+                        computerPreviewTarget = nil
+                    } else {
+                        computerPreviewTarget = .demo(ComputerPreviewDemoPreset.fromCommandArgument(mode))
+                    }
+                    #endif
+                case "computer-open":
+                    // Same as tapping 「查看」 on the live entry bar (fixture runs cannot tap the simulator).
+                    if let banner = activeComputerBanner, !banner.isDemo {
+                        computerPreviewTarget = .live(
+                            taskID: banner.taskID,
+                            deviceID: banner.deviceID,
+                            deviceName: banner.deviceName,
+                            devicePlatform: banner.devicePlatform
+                        )
+                    }
                 default: break
                 }
             }
@@ -245,8 +313,23 @@ struct ChatView: View {
     private func bottomInsetBar(_ conv: ConversationStore) -> some View {
         let collapsedPrompt = isPhone && activeSheetPrompt == nil ? pendingPrompts.first : nil
         return VStack(spacing: 6) {
-            if collapsedPrompt != nil || (!isPhone && !approvals.isEmpty) || !delegatedPeers.isEmpty {
+            if activeComputerBanner != nil || collapsedPrompt != nil || (!isPhone && !approvals.isEmpty) || !delegatedPeers.isEmpty {
                 VStack(spacing: 8) {
+                    if let banner = activeComputerBanner {
+                        ComputerPreviewEntryBar(deviceName: banner.deviceName, subtitle: banner.subtitle) {
+                            if banner.isDemo {
+                                computerPreviewTarget = .demo(.live)
+                            } else {
+                                computerPreviewTarget = .live(
+                                    taskID: banner.taskID,
+                                    deviceID: banner.deviceID,
+                                    deviceName: banner.deviceName,
+                                    devicePlatform: banner.devicePlatform
+                                )
+                            }
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                     if let collapsedPrompt {
                         collapsedPromptBar(collapsedPrompt, total: pendingPrompts.count)
                     } else if !isPhone {
@@ -260,6 +343,7 @@ struct ChatView: View {
                     ForEach(delegatedPeers, id: \.self) { peerID in delegatedLine(peerID) }
                 }
                 .padding(.horizontal, 12).padding(.top, 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if messageSelection != nil {
                 ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
@@ -267,7 +351,30 @@ struct ChatView: View {
                 ComposerView(workspace: workspace, botID: botID, conversation: conv, botName: bot?.name ?? "Agent", quote: $quote, menu: $composerMenu)
             }
         }
-        .onChange(of: botID) { messageSelection = nil; actionMessageID = nil; dismissedPromptIDs = []; sheetError = nil }
+        .animation(.easeOut(duration: 0.2), value: activeComputerBanner?.taskID)
+        .fullScreenCover(item: $computerPreviewTarget) { target in
+            Group {
+                switch target.mode {
+                case .live(let taskID, let deviceID, let deviceName, let devicePlatform):
+                    ComputerPreviewViewer(
+                        workspace: workspace,
+                        taskID: taskID,
+                        deviceID: deviceID,
+                        deviceName: deviceName,
+                        devicePlatform: devicePlatform,
+                        onDismiss: { computerPreviewTarget = nil }
+                    )
+                case .demo(let preset):
+                    ComputerPreviewViewer(
+                        demo: preset,
+                        onDismiss: { computerPreviewTarget = nil }
+                    )
+                }
+            }
+            .id(target.id)
+        }
+        .onChange(of: botID) { messageSelection = nil; actionMessageID = nil; dismissedPromptIDs = []; sheetError = nil; computerPreviewTarget = nil }
+        .onChange(of: workspace.state == nil) { _, isNil in if isNil { computerPreviewTarget = nil } }
         .onChange(of: openTopicID) { messageSelection = nil; actionMessageID = nil }
         .onChange(of: messageSelection != nil) { actionMessageID = nil }
     }
@@ -321,6 +428,9 @@ struct ChatView: View {
         .accessibilityLabel("\(label)，去处理")
     }
 
+    /// Approvals and the live computer entry both change the bottom bar's height; one key keeps the modifier chain short enough to type-check.
+    private var bottomBarKey: String { "\(approvals.count)|\(activeComputerBanner?.taskID ?? "")" }
+
     private func transcriptReader(_ conv: ConversationStore) -> some View {
         ScrollViewReader { proxy in
             transcriptScroll(conv, proxy: proxy)
@@ -336,7 +446,7 @@ struct ChatView: View {
                 }
                 .onChange(of: conv.optimisticMessages.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: conv.streaming) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
-                .onChange(of: approvals.count) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
+                .onChange(of: bottomBarKey) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: livePlansKey) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: processing) { if focusedID == nil && atBottom { proxy.scrollTo(bottomID, anchor: .bottom) } }
                 .onChange(of: conv.sendRevision) {

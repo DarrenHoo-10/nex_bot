@@ -37,6 +37,7 @@
 - [删除助手后重连被锁 · 0.9.75 四端与生产 Core 发布记录（2026-12-01）](deleted-assistant-reconnect-0975-release-20261201.md)
 - [Codex 中断后续发与运行中引导 · 0.9.74 四端与生产 Core 发布记录（2026-12-01）](codex-delivery-0974-release-20261201.md)
 
+- [手机与网页实时查看 bot 操作 Mac：开发隔离验证记录（2026-12-16～17）](computer-preview-ios-dev-20261216.md)
 - [NexBot 密钥功能（M0–M8）：开发隔离验证记录（2026-11-30）](nexbot-secrets-dev-20261130.md)
 
 - [NexAgent 项目管理/飞书回复/额度优先权/翻译打标与编辑重发 · 0.9.72 四端与生产 Core 发布记录（2026-11-30）](nexagent-0972-release-20261130.md)

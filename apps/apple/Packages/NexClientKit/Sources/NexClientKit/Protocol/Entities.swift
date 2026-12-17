@@ -253,6 +253,7 @@ public struct Device: RowBacked {
     public init(row: Row) { self.row = row; online = false }
     public init(row: Row, online: Bool) { self.row = row; self.online = online }
     public var name: String { row.string("name") ?? "" }
+    public var platform: String? { row.string("platform") }
     /// `bound` or `revoked`.
     public var status: String { row.string("status") ?? "bound" }
     public var isBound: Bool { status != "revoked" }
