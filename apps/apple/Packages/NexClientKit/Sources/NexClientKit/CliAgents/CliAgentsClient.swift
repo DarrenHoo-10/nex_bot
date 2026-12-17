@@ -514,6 +514,11 @@ extension CoreClient {
 
     public func cliHide(key: CliSessionKey, hidden: Bool) async throws { try await post(Self.cliBase + "/hide", body: CliHideBody(key: key, hidden: hidden)) }
 
+    public func cliReorderSessions(_ orders: [CliSessionSortUpdate]) async throws {
+        struct Req: Encodable { let orders: [CliSessionSortUpdate] }
+        try await post(Self.cliBase + "/sessions/reorder", body: Req(orders: orders))
+    }
+
     public func cliHide(keys: [CliSessionKey], hidden: Bool) async throws {
         var seen: Set<CliSessionKey> = []
         let unique = keys.filter { seen.insert($0).inserted }

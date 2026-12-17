@@ -1154,6 +1154,30 @@ public final class CliAgentsModel {
         try await clientProvider().cliAttachFile(key: key, name: name, data: data)
     }
 
+    /// The launch echo: the message preview plus one line per attached file, like the session composer's.
+    static func launchPreview(_ request: CliLaunchRequest, text: String) -> String {
+        ([CliLaunches.messagePreview(text, images: request.images)] + request.files.map { "附件：" + $0.name })
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// Same as the session composer: files go to the computer through `/attach`, or inline as small text files where it is missing.
+    private func launchFileRefs(_ key: CliSessionKey, deviceId: String, files: [CliLaunchFile]) async throws -> [String] {
+        guard !files.isEmpty else { return [] }
+        let supportsAttach = device(deviceId)?.cliAgents?.features.contains("attach") == true
+        var refs: [String] = []
+        for file in files {
+            if supportsAttach {
+                let path = try await attachTerminalFile(key, name: file.name, data: file.data)
+                refs.append("附件：\(file.name)\n\(path)")
+            } else if let text = CliLaunches.inlineText(file.data) {
+                refs.append("文件：\(file.name)\n\(text)")
+            } else {
+                throw CoreError(kind: .http, message: "目前只能附加小型文本文件")
+            }
+        }
+        return refs
+    }
+
     public func applyTranslationEnabled(_ enabled: Bool, version: Int? = nil) {
         guard authorized else { return }
         if let version {
@@ -1229,7 +1253,7 @@ public final class CliAgentsModel {
     public func launch(_ request: CliLaunchRequest) -> CliSessionKey {
         let entry = CliLaunches.make(request, now: Self.currentMs())
         launches.insert(entry, at: 0)
-        let preview = CliLaunches.messagePreview(request.message, images: request.images)
+        let preview = Self.launchPreview(request, text: request.message)
         let localImages = request.images.filter { !$0.isVideo }
         if !preview.isEmpty || !localImages.isEmpty { echoes[entry.key] = CliLaunchEcho(text: preview, localImages: localImages) }
         select(entry.key)
@@ -1297,9 +1321,9 @@ public final class CliAgentsModel {
             let trimmedMessage = request.message.trimmingCharacters(in: .whitespacesAndNewlines)
             let preserveLaunchWhitespace = request.message.contains("\n")
             let text = trimmedMessage.isEmpty ? "" : (preserveLaunchWhitespace ? request.message : trimmedMessage)
-            if let target, !trimmedMessage.isEmpty || !request.images.isEmpty {
+            if let target, !trimmedMessage.isEmpty || !request.images.isEmpty || !request.files.isEmpty {
                 updateLaunch(id) { $0.phase = .sending }
-                echoes[target] = CliLaunchEcho(text: CliLaunches.messagePreview(text, images: request.images),
+                echoes[target] = CliLaunchEcho(text: Self.launchPreview(request, text: text),
                                                localImages: request.images.filter { !$0.isVideo })
                 var outgoing = entry.preparedMessage
                 var tries = 0
@@ -1307,7 +1331,13 @@ public final class CliAgentsModel {
                 while true {
                     do {
                         if outgoing == nil {
-                            outgoing = try await imageMessage(target, text: text, images: request.images, preserveWhitespace: preserveLaunchWhitespace)
+                            let withImages = try await imageMessage(target, text: text, images: request.images, preserveWhitespace: preserveLaunchWhitespace)
+                            let fileRefs = try await launchFileRefs(target, deviceId: request.deviceId, files: request.files)
+                            let prepared = ([withImages] + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
+                            guard prepared.utf8.count <= CoreClient.cliMaxSendBytes else {
+                                throw CoreError(kind: .http, message: "消息和附件内容超过可发送长度", status: 400, code: "too_large")
+                            }
+                            outgoing = prepared
                             updateLaunch(id) { $0.preparedMessage = outgoing }
                         }
                         try Task.checkCancellation()
@@ -1597,6 +1627,30 @@ public final class CliAgentsModel {
     }
 
     /// Hides or shows multiple sessions together in one optimistic update and one batch Core request.
+    public func reorderSessions(_ orders: [CliSessionSortUpdate]) async throws {
+        guard !orders.isEmpty else { return }
+        let wanted = Dictionary(orders.map { ($0.key, $0.sortOrder) }, uniquingKeysWith: { _, latest in latest })
+        var before: [CliSessionKey: Double?] = [:]
+        var updated = sessions
+        for index in updated.indices where wanted.keys.contains(updated[index].key) {
+            let key = updated[index].key
+            before[key] = updated[index].sortOrder
+            updated[index].sortOrder = wanted[key] ?? nil
+        }
+        guard !before.isEmpty else { return }
+        sessions = updated
+        do {
+            try await clientProvider().cliReorderSessions(orders)
+        } catch {
+            var reverted = sessions
+            for index in reverted.indices where before.keys.contains(reverted[index].key) {
+                reverted[index].sortOrder = before[reverted[index].key] ?? nil
+            }
+            sessions = reverted
+            throw error
+        }
+    }
+
     public func setHidden(_ keys: [CliSessionKey], _ hidden: Bool) async throws {
         var seen: Set<CliSessionKey> = []
         let unique = keys.filter { seen.insert($0).inserted }

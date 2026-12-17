@@ -113,18 +113,22 @@ struct CardSurface<S: InsettableShape>: ViewModifier {
         let dark = scheme == .dark
         content
             .background {
-                if dark {
-                    shape.fill(fill.shadow(.inner(color: Color.white.opacity(0.05), radius: 0, y: 1)))
-                } else {
-                    shape.fill(fill)
+                // The shadow belongs to the opaque card shape. Shadowing the whole content rendered every text run
+                // offscreen on each frame, which made long chats stutter while scrolling.
+                Group {
+                    if dark {
+                        shape.fill(fill.shadow(.inner(color: Color.white.opacity(0.05), radius: 0, y: 1)))
+                    } else {
+                        shape.fill(fill)
+                    }
                 }
+                .shadow(color: Theme.shadowInk.opacity(dark ? 0.42 : 0.08), radius: 14, y: 6)
+                .shadow(color: Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
             }
             .overlay {
                 shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
-            .shadow(color: Theme.shadowInk.opacity(dark ? 0.42 : 0.08), radius: 14, y: 6)
-            .shadow(color: Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
     }
 }
 

@@ -500,6 +500,7 @@ function toWire(row: Row): CliSessionWire {
     cwd: row.cwd,
     title: row.title,
     state: row.state,
+    ...(row.createdAt !== undefined && row.createdAt > 0 ? { createdAt: Math.round(row.createdAt) } : {}),
     lastActivityAt: row.lastActivityAt,
   };
   if (row.gitBranch !== undefined) wire.gitBranch = row.gitBranch;

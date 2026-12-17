@@ -15,23 +15,37 @@ struct AgentTimelineTurn: Identifiable, Equatable, Sendable {
 
 /// Extracts clean user-only message anchors (skipping interrupts and internal team cards).
 enum AgentTimelineBuilder {
-    private static let imageMarkdown = #"!\[[^\]]*\]\([^)]*\)"#
-    private static let linkMarkdown = #"\[([^\]]+)\]\([^)]*\)"#
-    private static let standaloneImage = #"(?m)^[ \t]*(?:https?://[^/\s()]+)?/api/cli-agents/images/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\?ticket=[^\s)]+)?[ \t]*$"#
-    private static let pastedWrapper = #"(?s)<pasted_content\b[^>]*>(.*?)</pasted_content>"#
+    private static let imageMarkdownRegex = try! NSRegularExpression(pattern: #"!\[[^\]]*\]\([^)]*\)"#)
+    private static let linkMarkdownRegex = try! NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]*\)"#)
+    private static let standaloneImageRegex = try! NSRegularExpression(pattern: #"(?m)^[ \t]*(?:https?://[^/\s()]+)?/api/cli-agents/images/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\?ticket=[^\s)]+)?[ \t]*$"#)
+    private static let pastedWrapperRegex = try! NSRegularExpression(pattern: #"(?s)<pasted_content\b[^>]*>(.*?)</pasted_content>"#)
+    private static let codeFenceRegex = try! NSRegularExpression(pattern: #"```[\w-]*\n?"#)
+    private static let inlineCodeRegex = try! NSRegularExpression(pattern: #"`([^`]+)`"#)
+    private static let headingRegex = try! NSRegularExpression(pattern: #"(?m)^\s{0,3}#{1,6}\s+"#)
+    private static let quoteRegex = try! NSRegularExpression(pattern: #"(?m)^\s*>\s?"#)
+    private static let listRegex = try! NSRegularExpression(pattern: #"(?m)^\s*[-*+]\s+"#)
+    private static let boldStarRegex = try! NSRegularExpression(pattern: #"\*\*([^*]+)\*\*"#)
+    private static let boldUnderRegex = try! NSRegularExpression(pattern: #"__([^_]+)__"#)
+    private static let italicStarRegex = try! NSRegularExpression(pattern: #"\*([^*\n]+)\*"#)
+    private static let whitespaceRegex = try! NSRegularExpression(pattern: #"\s+"#)
+
+    private static func replace(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+    }
 
     static func turns(from blocks: [CliBlock]) -> [AgentTimelineTurn] {
         var result: [AgentTimelineTurn] = []
         for block in blocks {
             guard case .user(let item) = block else { continue }
             if isInterrupt(item.text) || CliTeamCard.parse(item.text) != nil { continue }
+            let hasImageAPI = item.text.contains("/api/cli-agents/images/")
+            let hasImageBang = item.text.contains("![")
             let hadImages = !item.images.isEmpty
-                || item.text.contains("/api/cli-agents/images/")
-                || item.text.range(of: Self.imageMarkdown, options: .regularExpression) != nil
-            let unwrapped = item.text.replacingOccurrences(of: Self.pastedWrapper, with: "$1", options: .regularExpression)
-            let withoutImages = unwrapped
-                .replacingOccurrences(of: Self.imageMarkdown, with: "", options: .regularExpression)
-                .replacingOccurrences(of: Self.standaloneImage, with: "", options: .regularExpression)
+                || hasImageAPI
+                || (hasImageBang && imageMarkdownRegex.firstMatch(in: item.text, range: NSRange(item.text.startIndex..., in: item.text)) != nil)
+            let unwrapped = item.text.contains("<pasted_content") ? replace(pastedWrapperRegex, in: item.text, with: "$1") : item.text
+            var withoutImages = hasImageBang ? replace(imageMarkdownRegex, in: unwrapped, with: "") : unwrapped
+            if hasImageAPI { withoutImages = replace(standaloneImageRegex, in: withoutImages, with: "") }
             let summarized = CliTranscript.summarizeUserMessage(withoutImages)
             let question = cleanPreview(summarized, maxChars: 140)
             let label = question.isEmpty ? (hadImages ? "图片消息" : "消息") : question
@@ -46,24 +60,31 @@ enum AgentTimelineBuilder {
     }
 
     private static func isInterrupt(_ raw: String) -> Bool {
+        guard raw.contains("Request interrupted by user") else { return false }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed == "[Request interrupted by user]" || trimmed == "[Request interrupted by user for tool use]"
     }
 
     static func cleanPreview(_ raw: String, maxChars: Int) -> String {
+        guard !raw.isEmpty else { return "" }
         var text = raw
-            .replacingOccurrences(of: Self.imageMarkdown, with: "[图片]", options: .regularExpression)
-            .replacingOccurrences(of: Self.linkMarkdown, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"```[\w-]*\n?"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^\s{0,3}#{1,6}\s+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^\s*>\s?"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^\s*[-*+]\s+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"__([^_]+)__"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"\*([^*\n]+)\*"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.contains("![") { text = replace(imageMarkdownRegex, in: text, with: "[图片]") }
+        if text.contains("](") { text = replace(linkMarkdownRegex, in: text, with: "$1") }
+        if text.contains("`") {
+            text = replace(codeFenceRegex, in: text, with: " ")
+            text = replace(inlineCodeRegex, in: text, with: "$1")
+        }
+        if text.contains("#") { text = replace(headingRegex, in: text, with: "") }
+        if text.contains(">") { text = replace(quoteRegex, in: text, with: "") }
+        if text.contains("-") || text.contains("*") || text.contains("+") {
+            text = replace(listRegex, in: text, with: "")
+        }
+        if text.contains("*") {
+            text = replace(boldStarRegex, in: text, with: "$1")
+            text = replace(italicStarRegex, in: text, with: "$1")
+        }
+        if text.contains("__") { text = replace(boldUnderRegex, in: text, with: "$1") }
+        text = replace(whitespaceRegex, in: text, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         if text.count > maxChars {
             text = String(text.prefix(maxChars - 1)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
         }
@@ -71,12 +92,18 @@ enum AgentTimelineBuilder {
     }
 }
 
+/// The turn at the top of the transcript. Only the timeline reads it, so scrolling past a turn redraws the rail,
+/// not every message row of the transcript.
+@Observable final class AgentActiveTurn {
+    var id: String?
+}
+
 /// Minimalist right-edge dot timeline for both macOS (hover + click) and iOS (touch-scrub + tap).
 /// Displays only user messages.
 struct AgentMessageTimeline: View {
     let sessionKey: CliSessionKey
     let turns: [AgentTimelineTurn]
-    let activeTurnID: String?
+    let activeTurn: AgentActiveTurn
     let onJump: (String) -> Void
 
     @State private var previewID: String?
@@ -96,7 +123,7 @@ struct AgentMessageTimeline: View {
     #endif
 
     private var effectiveActiveID: String? {
-        activeTurnID ?? turns.last?.id
+        activeTurn.id ?? turns.last?.id
     }
 
     private var previewTurn: AgentTimelineTurn? {

@@ -297,6 +297,7 @@ export class AgyRuntime {
         title: row?.title || session.title || path.basename(session.cwd),
         state: waiting ? "waiting" : session.active ? "running" : "idle",
         sendVia: "acp", liveIn: "background", transcript: row?.transcript ?? "",
+        ...(row?.createdAt ? { createdAt: row.createdAt } : {}),
         lastActivityAt: Math.max(session.at, row?.lastActivityAt ?? 0),
         ...(session.model ? { model: session.model } : {}),
       });

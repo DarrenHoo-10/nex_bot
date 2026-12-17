@@ -55,7 +55,12 @@ struct IOSToneCardSurface<S: InsettableShape>: ViewModifier {
     func body(content: Content) -> some View {
         let dark = colorScheme == .dark
         content
-            .background(shape.fill(fill))
+            // shadow the card shape, not every text run inside it (offscreen passes made scrolling stutter)
+            .background(
+                shape.fill(fill)
+                    .shadow(color: dark ? Color.black.opacity(0.45) : Theme.shadowInk.opacity(0.05), radius: dark ? 2 : 1.5, y: 1)
+                    .shadow(color: dark ? Color.black.opacity(0.55) : Theme.shadowInk.opacity(0.10), radius: dark ? 16 : 14, y: dark ? 10 : 8)
+            )
             .overlay {
                 if dark {
                     shape
@@ -75,8 +80,6 @@ struct IOSToneCardSurface<S: InsettableShape>: ViewModifier {
                     .strokeBorder(stroke, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
-            .shadow(color: dark ? Color.black.opacity(0.45) : Theme.shadowInk.opacity(0.05), radius: dark ? 2 : 1.5, y: 1)
-            .shadow(color: dark ? Color.black.opacity(0.55) : Theme.shadowInk.opacity(0.10), radius: dark ? 16 : 14, y: dark ? 10 : 8)
     }
 }
 
@@ -205,7 +208,8 @@ struct IOSToneComposerSurface: ViewModifier {
             }
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: IOSToneRadius.xl)
             .shadow(color: dark ? Color.black.opacity(0.36) : Theme.shadowInk.opacity(0.04), radius: 2, y: 1)
-            .shadow(color: dark ? Color.black.opacity(0.50) : Theme.shadowInk.opacity(0.10), radius: 14, y: 8)
+            // docked, not floating: a short shadow like Web's composer
+            .shadow(color: dark ? Color.black.opacity(0.40) : Theme.shadowInk.opacity(0.06), radius: 8, y: 3)
     }
 }
 

@@ -948,6 +948,14 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliAttentionSchema);
       this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=100")) this.transaction(() => {
+      // Real session creation time (reported by device; NULL falls back to first_seen_at) and
+      // optional user-defined sort score (higher = earlier; NULL falls back to created_at).
+      const schema = `ALTER TABLE cli_agent_sessions ADD COLUMN created_at INTEGER;
+        ALTER TABLE cli_agent_sessions ADD COLUMN sort_order REAL;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 100, checksum: hash(schema), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }

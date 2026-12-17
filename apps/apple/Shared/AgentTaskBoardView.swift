@@ -414,8 +414,7 @@ struct AgentTaskBoardView: View {
                         teamStatusPill(run.status.label, tone: runStatusTone(run.status))
                     }
                     HStack(spacing: 4) {
-                        Image(systemName: "network")
-                            .font(.system(size: 10.5))
+                        LucideIcon(glyph: .network, size: 11)
                         Text(leadName)
                             .lineLimit(1)
                         if let held = run.heldCount, held > 0 {
