@@ -1,6 +1,6 @@
 import Foundation
 
-public struct ChatSkill: Decodable, Sendable, Identifiable, Hashable {
+public struct ChatSkill: Codable, Sendable, Identifiable, Hashable {
     public let name: String
     public let description: String
     public private(set) var isCommand = false
