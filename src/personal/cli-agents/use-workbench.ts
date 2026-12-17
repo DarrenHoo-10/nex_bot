@@ -3,7 +3,8 @@ import type { CliDeviceView, CliSessionKey, CliSessionView } from "../../../shar
 import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, parseWorkbenchRows, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
-import { dropMissingTranscripts, forgetTranscript } from "./transcript-cache";
+import { localCacheScope } from "../local-content-cache";
+import { dropMissingTranscripts, forgetTranscript, persistDirectory, readDirectory, recordSessionActivity, updateProtectedSessions } from "./transcript-cache";
 import { useCliRequests } from "./use-requests";
 import { mergeRun, useCliTeams } from "./use-teams";
 import type { AttentionSnapshot } from "./attention";
@@ -18,6 +19,7 @@ export function useWorkbench(stream: CliStream, active: boolean) {
   const [tree, setTree] = useState<CliWorkbenchSession[]>([]);
   const [runs, updateRuns] = useState<CliTeamRunView[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [serverLoaded, setServerLoaded] = useState(false);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
   const changing = useRef(new Set<CliSessionKey>());
@@ -35,10 +37,32 @@ export function useWorkbench(stream: CliStream, active: boolean) {
   }, []);
   const teams = useCliTeams(runs, setRuns);
 
+  // Hydrate directory preview from durable cache before the first server snapshot arrives.
+  useEffect(() => {
+    const scope = localCacheScope();
+    if (!scope || versions.current.list > 0) return;
+    let cancelled = false;
+    void readDirectory(scope).then((cached) => {
+      if (cancelled || !cached || versions.current.list > 0) return;
+      recordSessionActivity(cached.sessions);
+      updateProtectedSessions(scope, cached.sessions);
+      setDevices(cached.devices);
+      setSessions(cached.sessions);
+    });
+    return () => { cancelled = true; };
+  }, [stream]);
+
   // A deletion during a disconnect arrives as an omission in the next snapshot, not a delta.
   useEffect(() => {
-    if (loaded && !error) dropMissingTranscripts(stream, sessions);
-  }, [loaded, error, stream, sessions]);
+    recordSessionActivity(sessions);
+    const scope = localCacheScope();
+    updateProtectedSessions(scope, sessions);
+    if (!serverLoaded) return;
+    if (!error) dropMissingTranscripts(stream, sessions);
+    if (!scope) return;
+    const timer = setTimeout(() => persistDirectory(scope, devices, sessions), 500);
+    return () => clearTimeout(timer);
+  }, [serverLoaded, error, stream, devices, sessions]);
 
   const reload = useCallback(async () => {
     currentRead.current?.abort();
@@ -51,12 +75,14 @@ export function useWorkbench(stream: CliStream, active: boolean) {
       if (controller.signal.aborted) return;
       const now = versions.current;
       if (before.list === now.list) {
+        versions.current.list++;
         setDevices(snapshot.devices);
         setSessions(snapshot.sessions);
       }
       if (before.requests === now.requests) mergeRequests(snapshot.requests ?? []);
       if (before.tree === now.tree) setTree(snapshot.workbench ?? []);
       setLoaded(true);
+      setServerLoaded(true);
       if (before.teams === now.teams) {
         // A missing field, unlike an empty array, identifies an older Core.
         const teams = snapshot.teams ?? await fetchTeams(undefined, controller.signal).catch(() => null);
@@ -132,6 +158,7 @@ export function useWorkbench(stream: CliStream, active: boolean) {
         setDevices(message.devices);
         setSessions(message.sessions);
         setLoaded(true);
+        setServerLoaded(true);
         setError("");
       } else if (message.type === "list.delta") {
         revision.list++;
@@ -195,6 +222,6 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     };
   }, [active, stream, reload]);
 
-  return { devices, sessions, setSessions, attention, tree, teams, requests, loaded, error, setError, status, reload,
+  return { devices, sessions, setSessions, attention, tree, teams, requests, loaded, serverLoaded, error, setError, status, reload,
     pendingRemoval, removeFromDirectory, actionError, setActionError };
 }

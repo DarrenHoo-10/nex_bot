@@ -39,8 +39,9 @@ public final class WorkspaceStore {
     public private(set) var state: WorkspaceState?
     public private(set) var sync: SyncIdentity?
     var cacheSessionID: String?
-    @ObservationIgnored var diskCacheScope: String?
-    public var contentCacheScope: String? { state == nil ? nil : diskCacheScope }
+    var diskCacheScope: String?
+    public var contentCacheScope: String? { diskCacheScope }
+    private static let savedScopePrefix = "nexbot.lastCacheScope.v1:"
     public private(set) var connection: ConnectionStatus = .connecting
     /// Human-readable status such as "正在重新同步…"; nil when healthy.
     public private(set) var notice: String?
@@ -419,10 +420,21 @@ public final class WorkspaceStore {
 
     // MARK: Lifecycle
 
+    /// Re-opens the last confirmed durable scope for this login before the first Core sync returns.
+    func restoreDiskCacheScope() {
+        guard diskCacheScope == nil, let sessionID = cacheSessionID, !sessionID.isEmpty,
+              let saved = UserDefaults.standard.string(forKey: Self.savedScopePrefix + sessionID),
+              saved.utf8.count == 64,
+              saved.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
+        diskCacheScope = saved
+        Task { await LocalContentCache.shared.authorize(saved, cleanup: false) }
+    }
+
     /// Opens the event stream and the fallback timer. A warm start waits for the stream's sync revision.
     public func start() {
         guard !ended, !started else { return }
         started = true
+        restoreDiskCacheScope()
         if state == nil { connection = .connecting }
         openStream()
         midnightTask = Task { [weak self] in
@@ -633,8 +645,10 @@ public final class WorkspaceStore {
 
     func handleChange(_ change: ChangeEvent) {
         scopeTodoDrafts(to: change.sync)
-        if (change.reset && change.sync.revision == nil)
-            || sync.map({ !$0.sameGeneration(as: change.sync) || $0.cursor > change.sync.cursor }) == true { clearContent() }
+        let durableChanged = (change.reset && change.sync.revision == nil)
+            || sync.map({ !$0.sameDurableStore(as: change.sync) || $0.cursor > change.sync.cursor }) == true
+        let generationChanged = sync.map({ !$0.sameGeneration(as: change.sync) }) == true
+        if durableChanged || generationChanged { clearContent(invalidateDisk: durableChanged) }
         let liveBot = chatVisible && activeTopic == nil ? selectedBotID : nil
         let liveReply = liveBot.map { state?.unfinishedTask(botID: $0) != nil || conversations[$0]?.streaming.isEmpty == false } ?? false
         if change.sync.revision == nil || sync != change.sync || (needsLiveCatchUp && liveReply) {
@@ -648,9 +662,14 @@ public final class WorkspaceStore {
     /// Drops every cached message, streaming text and snapshot; in-flight responses become stale.
     func clearContent(invalidateDisk: Bool = true, preserveAcceptedOptimistic: Bool = false) {
         serial += 1
-        if invalidateDisk, let scope = diskCacheScope {
-            diskCacheScope = nil
-            Task { await LocalContentCache.shared.clear(scope) }
+        if invalidateDisk {
+            if let sessionID = cacheSessionID, !sessionID.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.savedScopePrefix + sessionID)
+            }
+            if let scope = diskCacheScope {
+                diskCacheScope = nil
+                Task { await LocalContentCache.shared.clear(scope) }
+            }
         }
         state = nil; sync = nil; sessions = []; managedDevices = []
         cliTranslationState = nil
@@ -713,8 +732,9 @@ public final class WorkspaceStore {
         let showingChat = chatVisible && activeTopic == nil && nextBot?.startsNewTopic != true
         let conv = showingChat ? current.map(conversation(for:)) : nil
         let target = conv?.focusedMessageID
-        if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty, !next.sync.bootId.isEmpty {
-            let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.bootId):\(next.sync.privacyEpoch)")
+        if let sessionID = cacheSessionID, !sessionID.isEmpty, !next.sync.coreId.isEmpty {
+            let scope = LocalContentCache.digest("\(sessionID):\(next.sync.coreId):\(next.sync.privacyEpoch)")
+            UserDefaults.standard.set(scope, forKey: Self.savedScopePrefix + sessionID)
             if diskCacheScope != scope {
                 await LocalContentCache.shared.authorize(scope)
                 guard request == serial else { return }
@@ -744,7 +764,7 @@ public final class WorkspaceStore {
             let memoryHit = target == nil && conv.loadedSync?.sameGeneration(as: next.sync) == true
             let cached = !memoryHit && target == nil ? await cachedHistory(for: current) : nil
             guard request == serial, selectedBotID == current else { return }
-            let cacheHit = cached?.sync.sameGeneration(as: next.sync) == true && (cached?.sync.cursor ?? 0) <= next.sync.cursor
+            let cacheHit = cached?.sync.sameDurableStore(as: next.sync) == true && (cached?.sync.cursor ?? 0) <= next.sync.cursor
             let same = memoryHit || cacheHit
             var history = memoryHit ? conv.messages : cacheHit ? cached?.messages ?? [] : []
             let known = memoryHit ? conv.loadedSync : cacheHit ? cached?.sync : nil

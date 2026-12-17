@@ -137,7 +137,7 @@ struct ContactsView: View {
 
     private var wideSidebar: some View {
         let isAgent = nav.rootTab == .agent
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 RootSidebarModeSwitch(
@@ -314,7 +314,7 @@ struct ContactsView: View {
     }
 
     @ViewBuilder private var splitAgentDetail: some View {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         Group {
             if let target = agentComposing {
                 AgentNewSessionPage(model: agents, client: workspace.client, target: target) { key in

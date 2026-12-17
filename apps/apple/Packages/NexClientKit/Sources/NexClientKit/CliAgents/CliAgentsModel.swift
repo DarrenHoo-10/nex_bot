@@ -145,22 +145,45 @@ public final class CliAgentsModel {
     @ObservationIgnored private var previousStates: [CliSessionKey: CliSessionState]?
     @ObservationIgnored private var previousRequestIds: Set<String>?
     @ObservationIgnored private var subscribed: [CliSessionKey: Int] = [:]
+    private static let hotSessionLimit = 20
+    private static let directoryCacheKey = "cli-dir"
+
+    private nonisolated static func isPersistable(_ item: CliItem) -> Bool {
+        item.kind != .tool && item.kind != .thinking && !(item.kind == .assistant && item.replyPhase == "commentary")
+    }
+
     private struct StoredTail: Codable, Sendable {
         var marks: [String]
         var items: [CliItem]
         var epoch: Int?
         var translationEnabled: Bool?
         var view: String?
+        var syncedActivityAt: Int?
+        var olderCursors: [String]?
 
         var persistable: StoredTail {
-            if view == "conversation", !items.contains(where: { $0.kind == .tool || $0.kind == .thinking || $0.replyPhase == "commentary" }) { return self }
+            if view == "conversation", items.allSatisfy(CliAgentsModel.isPersistable) { return self }
             // A legacy Core sent its entire process log. Keep only conversation records on disk,
             // and keep a known hash only alongside the exact original record it described.
             let visible = Set(CliTranscript.conversation(items, active: false).flatMap(\.items).map(\.id))
             let saved = items.indices.filter { items[$0].kind == .turn || visible.contains(items[$0].id) }
             return StoredTail(marks: marks.count == items.count ? saved.map { marks[$0] } : [],
-                              items: saved.map { items[$0] }, epoch: epoch, translationEnabled: translationEnabled, view: view)
+                              items: saved.map { items[$0] }, epoch: epoch, translationEnabled: translationEnabled,
+                              view: view, syncedActivityAt: syncedActivityAt, olderCursors: olderCursors)
         }
+    }
+
+    private struct StoredDirectory: Codable, Sendable {
+        var devices: [CliDevice]
+        var sessions: [CliSession]
+        var savedAt: Int
+    }
+
+    private struct StoredOlderPage: Codable, Sendable {
+        var items: [CliItem]
+        var more: Bool
+        var epoch: Int?
+        var view: String?
     }
     @ObservationIgnored private var cachedTails: [CliSessionKey: StoredTail] = [:]
     private var visibleDetails: [CliSessionKey: ExecutionDetail] = [:]
@@ -179,6 +202,16 @@ public final class CliAgentsModel {
     @ObservationIgnored private let cacheScope: @MainActor () -> String?
     @ObservationIgnored private var authorizedScope: String?
     @ObservationIgnored private var awaitingCacheAuthorization = false
+    @ObservationIgnored private var hasServerList = false
+    @ObservationIgnored private var directorySaveTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchedActivity: [String: Int] = [:]
+    @ObservationIgnored private var prefetchKey: CliSessionKey?
+    @ObservationIgnored private var prefetchPrior: StoredTail?
+    @ObservationIgnored private var prefetchResult: Bool?
+    @ObservationIgnored private var prefetchContinuation: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var olderPageCursors: [CliSessionKey: Set<String>] = [:]
     @ObservationIgnored private var terminal: CliTerminalController?
     @ObservationIgnored private let streamFactory: (@MainActor (CliAgentsModel) -> CliAgentStream)?
     @ObservationIgnored private var launchTasks: [String: Task<Void, Never>] = [:]
@@ -196,6 +229,9 @@ public final class CliAgentsModel {
         awaitingCacheAuthorization = cacheScope != nil && scope == nil
         selectedKey = defaults.string(forKey: Self.selectedKeyDefault)
         notificationsOn = defaults.string(forKey: Self.notifyDefault) == "1"
+        if let scope {
+            Task { [weak self] in await self?.restoreCachedDirectory(scope: scope) }
+        }
     }
 
     public var currentClient: CoreClient { clientProvider() }
@@ -325,6 +361,9 @@ public final class CliAgentsModel {
         }
         started = true
         guard authorized else { return }
+        if let scope = authorizedScope, !hasServerList, sessions.isEmpty {
+            Task { [weak self] in await self?.restoreCachedDirectory(scope: scope) }
+        }
         let stream = streamFactory?(self) ?? CliAgentStream(requestProvider: { [weak self] in await self?.streamRequest() })
         self.stream = stream
         attention = nil
@@ -362,6 +401,8 @@ public final class CliAgentsModel {
     private func disconnect() {
         started = false
         idleTask?.cancel(); idleTask = nil
+        directorySaveTask?.cancel(); directorySaveTask = nil
+        cancelPrefetch()
         eventTask?.cancel(); eventTask = nil
         expiryTask?.cancel(); expiryTask = nil
         snapshotRequest += 1
@@ -394,6 +435,9 @@ public final class CliAgentsModel {
         disconnect()
         closedTranscripts.removeAll()
         transcripts.removeAll()
+        olderPageCursors.removeAll()
+        prefetchedActivity.removeAll()
+        hasServerList = false
         translationVersion = 0
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); telemetries.removeAll()
@@ -459,6 +503,7 @@ public final class CliAgentsModel {
             if sessions != snapshot.sessions { sessions = snapshot.sessions }
             requests.mergePending(snapshot.requests)
             loaded = true; loadError = nil
+            directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
             scheduleExpiry()
@@ -615,6 +660,9 @@ public final class CliAgentsModel {
         clearWorkspace()
         awaitingCacheAuthorization = waitForScope
         authorizedScope = waitForScope ? nil : cacheScope()
+        if let scope = authorizedScope {
+            Task { [weak self] in await self?.restoreCachedDirectory(scope: scope) }
+        }
         if resume { start() }
     }
 
@@ -627,6 +675,7 @@ public final class CliAgentsModel {
 
     private func beginSubscription(_ key: CliSessionKey) {
         guard let openingStream = stream, authorized else { return }
+        if prefetchKey == key { cancelPrefetch() }
         let scope = authorizedScope, generation = UUID()
         openGeneration[key] = generation
         pendingSnapshots.insert(key)
@@ -636,6 +685,9 @@ public final class CliAgentsModel {
             } else { nil as StoredTail? }
             guard openGeneration[key] == generation, authorized, stream === openingStream else { return }
             cachedTails[key] = cached
+            if let cursors = cached?.olderCursors, !cursors.isEmpty {
+                olderPageCursors[key, default: []].formUnion(cursors)
+            }
             if let cached, !cached.items.isEmpty, transcripts[key] == nil {
                 var preview = Transcript()
                 preview.items = cached.items
@@ -643,7 +695,8 @@ public final class CliAgentsModel {
                 preview.translationEnabled = cached.translationEnabled ?? false
                 transcripts[key] = preview
             }
-            await openingStream.subscribeSession(key, known: scope == nil ? nil : cached?.marks ?? [])
+            let knownMarks = scope == nil ? nil : (cached?.marks.filter { !$0.isEmpty } ?? [])
+            await openingStream.subscribeSession(key, known: knownMarks)
             // the session's own updates come over this socket: do not wait out a silently dead one
             await openingStream.checkAlive()
             guard openGeneration[key] == generation, authorized else { return }
@@ -661,6 +714,7 @@ public final class CliAgentsModel {
         readingFirstPage.remove(key)
         closedTranscripts[key] = nil
         cachedTails[key] = nil
+        olderPageCursors[key] = nil
         transcripts[key] = nil
         fragments[key] = nil
         queues[key] = nil
@@ -668,7 +722,7 @@ public final class CliAgentsModel {
         telemetries[key] = nil
         clearDetails(key)
         if let scope = authorizedScope {
-            Task { await contentCache.remove(scope: scope, key: "cli-tail:" + key) }
+            Task { await contentCache.removeAgentSession(scope: scope, sessionKey: key) }
         }
     }
 
@@ -694,10 +748,18 @@ public final class CliAgentsModel {
                     cached.more = true
                 }
                 if authorized, let scope = authorizedScope {
-                    // Keep the last live deltas, but never attach server marks to unverified item versions.
+                    // Keep the last live deltas while preserving server marks for unchanged items.
                     let hasCurrentTail = prior.map { $0.view == cached.view && $0.epoch == cached.epoch && !$0.items.isEmpty && cached.items.suffix($0.items.count).elementsEqual($0.items) } ?? false
                     if !hasCurrentTail {
-                        let tail = StoredTail(marks: [], items: cached.items, epoch: cached.epoch, translationEnabled: cached.translationEnabled, view: cached.view)
+                        let tail = StoredTail(
+                            marks: Self.preservedMarks(for: cached.items, prior: prior),
+                            items: cached.items,
+                            epoch: cached.epoch,
+                            translationEnabled: cached.translationEnabled,
+                            view: cached.view,
+                            syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
+                            olderCursors: storedOlderCursors(for: key)
+                        )
                         Task {
                             guard authorized, scope == authorizedScope, closedTranscripts[key] != nil else { return }
                             await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
@@ -797,7 +859,23 @@ public final class CliAgentsModel {
             }
         }
         do {
-            let page = try await clientProvider().cliItems(key: key, before: before)
+            let scope = authorizedScope
+            let cacheKey = Self.olderPageKey(for: key, before: before)
+            let cachedPage = if let scope {
+                await contentCache.load(StoredOlderPage.self, scope: scope, key: cacheKey)
+            } else { nil as StoredOlderPage? }
+            guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
+            let cachedValid: Bool
+            if let cachedPage {
+                let sameCachedEpoch = t.view == nil ? (cachedPage.epoch == nil || t.epoch == 0 || cachedPage.epoch == t.epoch) : cachedPage.epoch == t.epoch
+                cachedValid = cachedPage.view == t.view && sameCachedEpoch
+            } else { cachedValid = false }
+            let page: CliItemsPage
+            if cachedValid, let cachedPage {
+                page = CliItemsPage(items: cachedPage.items, more: cachedPage.more, epoch: cachedPage.epoch, view: cachedPage.view)
+            } else {
+                page = try await clientProvider().cliItems(key: key, before: before)
+            }
             guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
             var next = transcript(key)
             guard next.epoch == t.epoch, next.view == t.view, next.oldestCursor == before else { return }
@@ -805,6 +883,14 @@ public final class CliAgentsModel {
             guard page.view == next.view, sameEpoch else {
                 transcripts[key]?.olderError = "会话记录已变化，请重试"
                 return
+            }
+            if !cachedValid, let scope {
+                let persistableItems = page.items.filter(Self.isPersistable)
+                if !persistableItems.isEmpty {
+                    let stored = StoredOlderPage(items: persistableItems, more: page.more, epoch: page.epoch, view: page.view)
+                    olderPageCursors[key, default: []].insert(before)
+                    Task { await contentCache.enqueue(stored, scope: scope, key: cacheKey) }
+                }
             }
             let shown = Set(next.items.compactMap(\.turnId))
             let older = next.view == nil ? page.items : page.items.filter { item in
@@ -843,10 +929,20 @@ public final class CliAgentsModel {
             } else { closeDetails(detail.target) }
         }
         // Known snapshots are saved with their server hashes below. HTTP and ordinary resets
-        // can only be previews; never pair their versions with another snapshot's marks.
+        // can only preserve server marks for items whose contents match the prior verified copy.
         if savePage, next.view == "conversation", let scope = authorizedScope, let generation = openGeneration[key] {
-            let tail = StoredTail(marks: [], items: CliTranscript.cachedSuffix(next.items), epoch: next.epoch,
-                                  translationEnabled: next.translationEnabled, view: next.view)
+            let suffix = CliTranscript.cachedSuffix(next.items)
+            let prior = cachedTails[key]
+            let tail = StoredTail(
+                marks: Self.preservedMarks(for: suffix, prior: prior),
+                items: suffix,
+                epoch: next.epoch,
+                translationEnabled: next.translationEnabled,
+                view: next.view,
+                syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
+                olderCursors: storedOlderCursors(for: key)
+            )
+            cachedTails[key] = tail
             Task {
                 guard authorized, openGeneration[key] == generation, transcript(key).epoch == next.epoch else { return }
                 await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
@@ -1832,6 +1928,7 @@ public final class CliAgentsModel {
             if status != .open {
                 attention = nil
                 clearBoard()
+                cancelPrefetch()
             }
             link = status
             if status == .open {
@@ -1847,6 +1944,7 @@ public final class CliAgentsModel {
                     startBoardSync()
                 }
                 opened = true
+                if hasServerList { scheduleHotPrefetch() }
             } else if case .closed(let code) = status, code == CliAgentStream.unauthorizedCode {
                 onUnauthorized?()
             }
@@ -1898,6 +1996,7 @@ public final class CliAgentsModel {
             // the requests of every session that has some follow this list
             requests.dropOpen()
             loaded = true; loadError = nil
+            directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
         case .listDelta(let upserts, let removes, let newDevices, let settingsChanged):
@@ -1919,11 +2018,32 @@ public final class CliAgentsModel {
             }
             if sessions != next { sessions = next }
             if let newDevices, devices != newDevices { devices = newDevices }
+            directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
         case .cachedItems(let key, let items, let more, let snapshot, let epoch, let view):
             fragments[key] = nil
-            guard authorized, let scope = authorizedScope, let generation = openGeneration[key], view == nil || view == "conversation" else { return }
+            guard authorized, let scope = authorizedScope, view == nil || view == "conversation" else { return }
+            if openGeneration[key] == nil, prefetchKey == key {
+                let prior = prefetchPrior.flatMap { $0.view == view ? $0 : nil }
+                let cached = Dictionary(zip(prior?.marks ?? [], prior?.items ?? []), uniquingKeysWith: { _, last in last })
+                let changed = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+                let combined = snapshot.compactMap { changed[String($0.dropFirst(65))] ?? cached[$0] }
+                guard combined.count == snapshot.count else { resolvePrefetch(false); return }
+                let tail = StoredTail(
+                    marks: snapshot,
+                    items: combined,
+                    epoch: epoch,
+                    translationEnabled: prior?.translationEnabled,
+                    view: view,
+                    syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
+                    olderCursors: prior?.olderCursors
+                )
+                Task { await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key) }
+                resolvePrefetch(true)
+                return
+            }
+            guard let generation = openGeneration[key] else { return }
             var t = transcript(key)
             if let epoch, epoch < t.epoch { return }
             let prior = cachedTails[key].flatMap { $0.view == view ? $0 : nil }
@@ -1935,7 +2055,15 @@ public final class CliAgentsModel {
             t.reset(items: combined, more: more, epoch: epoch, view: view)
             t.translationEnabled = prior?.translationEnabled ?? t.translationEnabled
             publishTranscript(t, key: key)
-            let tail = StoredTail(marks: snapshot, items: combined, epoch: epoch, translationEnabled: t.translationEnabled, view: view)
+            let tail = StoredTail(
+                marks: snapshot,
+                items: combined,
+                epoch: epoch,
+                translationEnabled: t.translationEnabled,
+                view: view,
+                syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
+                olderCursors: storedOlderCursors(for: key) ?? prior?.olderCursors
+            )
             cachedTails[key] = tail
             Task {
                 guard authorized, openGeneration[key] == generation else { return }
@@ -1946,12 +2074,37 @@ public final class CliAgentsModel {
                 if openGeneration[key] == generation { await refreshTranslationEnabled(key) }
             }
         case .itemFragment(let key, let items, let reset, let more, let epoch, let removeIds, let view):
-            guard authorized, openGeneration[key] != nil else { return }
+            guard authorized, openGeneration[key] != nil || prefetchKey == key else { return }
             if reset || fragments[key] == nil { fragments[key] = ([], reset, more, epoch, [], view) }
             fragments[key]?.items.append(contentsOf: items)
             fragments[key]?.removeIds?.append(contentsOf: removeIds ?? [])
         case .items(let key, let tail, let startsPage, let tailMore, let tailEpoch, let tailRemoveIds, let tailView):
-            guard authorized, let generation = openGeneration[key] else { return }
+            guard authorized else { return }
+            if openGeneration[key] == nil, prefetchKey == key {
+                if startsPage { fragments[key] = nil }
+                let batch = fragments.removeValue(forKey: key)
+                let reset = startsPage || batch?.reset == true
+                guard reset, let scope = authorizedScope else { return }
+                let items = (batch?.items ?? []) + tail
+                let epoch = batch?.epoch ?? tailEpoch
+                let view = batch?.view ?? tailView
+                guard view == nil || view == "conversation" else { resolvePrefetch(false); return }
+                let suffix = CliTranscript.cachedSuffix(items)
+                let prior = prefetchPrior
+                let stored = StoredTail(
+                    marks: Self.preservedMarks(for: suffix, prior: prior),
+                    items: suffix,
+                    epoch: epoch,
+                    translationEnabled: prior?.translationEnabled,
+                    view: view,
+                    syncedActivityAt: sessionActivity(for: key) ?? prior?.syncedActivityAt,
+                    olderCursors: prior?.olderCursors
+                )
+                Task { await contentCache.enqueue(stored.persistable, scope: scope, key: "cli-tail:" + key) }
+                resolvePrefetch(true)
+                return
+            }
+            guard let generation = openGeneration[key] else { return }
             if startsPage { fragments[key] = nil }
             let batch = fragments.removeValue(forKey: key)
             let reset = startsPage || batch?.reset == true
@@ -2000,6 +2153,179 @@ public final class CliAgentsModel {
         case .summary, .pong, .termOpened, .termSize, .termClosed, .error:
             break
         }
+    }
+
+    // MARK: Bounded durable persistence
+
+    private static func preservedMarks(for items: [CliItem], prior: StoredTail?) -> [String] {
+        guard let prior, prior.marks.count == prior.items.count, !prior.marks.isEmpty else { return [] }
+        var indexById: [String: Int] = [:]
+        indexById.reserveCapacity(prior.items.count)
+        for (index, item) in prior.items.enumerated() { indexById[item.id] = index }
+        let mapped = items.map { item -> String in
+            guard let index = indexById[item.id], prior.items[index] == item else { return "" }
+            return prior.marks[index]
+        }
+        return mapped.contains(where: { !$0.isEmpty }) ? mapped : []
+    }
+
+    private static func olderPageKey(for key: CliSessionKey, before: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let encoded = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? LocalContentCache.digest(key)
+        return "cli-older:\(encoded):\(before)"
+    }
+
+    private func sessionActivity(for key: CliSessionKey) -> Int? {
+        sessions.first(where: { $0.key == key })?.lastActivityAt
+    }
+
+    private func storedOlderCursors(for key: CliSessionKey) -> [String]? {
+        guard let cursors = olderPageCursors[key], !cursors.isEmpty else { return nil }
+        return Array(cursors)
+    }
+
+    private func hotSessions() -> [CliSession] {
+        let eligible = sessions.filter { !$0.archived && !$0.hidden }
+        let sorted = eligible.sorted { lhs, rhs in
+            if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt > rhs.lastActivityAt }
+            return lhs.key < rhs.key
+        }
+        return Array(sorted.prefix(Self.hotSessionLimit))
+    }
+
+    private func restoreCachedDirectory(scope: String) async {
+        guard let cached = await contentCache.load(StoredDirectory.self, scope: scope, key: Self.directoryCacheKey) else { return }
+        guard authorized, authorizedScope == scope, !hasServerList, generation == 0, sessions.isEmpty else { return }
+        guard !cached.devices.isEmpty || !cached.sessions.isEmpty else { return }
+        devices = cached.devices
+        sessions = cached.sessions
+        directoryDidUpdate(fromServer: false)
+    }
+
+    private func directoryDidUpdate(fromServer: Bool) {
+        if let scope = authorizedScope {
+            let protected = hotSessions().map(\.key)
+            Task { await contentCache.setProtectedSessions(scope: scope, keys: protected) }
+            if fromServer {
+                hasServerList = true
+                let snapshotDevices = devices
+                let snapshotSessions = sessions
+                directorySaveTask?.cancel()
+                directorySaveTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard !Task.isCancelled, let self, self.authorized, self.authorizedScope == scope else { return }
+                    let record = StoredDirectory(devices: snapshotDevices, sessions: snapshotSessions, savedAt: Self.currentMs())
+                    await self.contentCache.enqueue(record, scope: scope, key: Self.directoryCacheKey)
+                }
+                scheduleHotPrefetch()
+            }
+        }
+    }
+
+    private func scheduleHotPrefetch() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        guard authorized, let scope = authorizedScope, hasServerList, started, connected else { return }
+        let candidates = hotSessions().filter { session in
+            session.key != selectedKey
+                && subscribed[session.key] == nil
+                && !CliLaunches.isLaunchKey(session.key)
+                && prefetchedActivity["\(scope)\0\(session.key)"] != session.lastActivityAt
+        }
+        guard !candidates.isEmpty else { return }
+        prefetchTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let self else { return }
+            await self.runHotPrefetch(scope: scope, candidates: candidates)
+        }
+    }
+
+    private func runHotPrefetch(scope: String, candidates: [CliSession]) async {
+        for session in candidates {
+            guard !Task.isCancelled, authorized, authorizedScope == scope, started, connected, let activeStream = stream else { return }
+            if session.key == selectedKey || subscribed[session.key] != nil { continue }
+            let stampKey = "\(scope)\0\(session.key)"
+            if prefetchedActivity[stampKey] == session.lastActivityAt { continue }
+            let cached = await contentCache.load(StoredTail.self, scope: scope, key: "cli-tail:" + session.key)
+            guard !Task.isCancelled, authorized, authorizedScope == scope, connected, stream === activeStream else { return }
+            if let cached, !cached.items.isEmpty, (cached.syncedActivityAt ?? 0) >= session.lastActivityAt {
+                prefetchedActivity[stampKey] = session.lastActivityAt
+                continue
+            }
+            prefetchedActivity[stampKey] = session.lastActivityAt
+            _ = await awaitPrefetch(key: session.key, cached: cached, stream: activeStream)
+            guard !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+        }
+    }
+
+    private func awaitPrefetch(key: CliSessionKey, cached: StoredTail?, stream: CliAgentStream) async -> Bool {
+        guard prefetchKey == nil else { return false }
+        prefetchKey = key
+        prefetchPrior = cached
+        prefetchResult = nil
+        let known = cached?.marks.filter { !$0.isEmpty } ?? []
+        await stream.subscribeSession(key, known: known)
+        var outcome = false
+        if !Task.isCancelled, prefetchKey == key {
+            if let immediate = prefetchResult {
+                outcome = immediate
+            } else {
+                outcome = await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        if let immediate = prefetchResult {
+                            continuation.resume(returning: immediate)
+                            return
+                        }
+                        prefetchContinuation = continuation
+                        prefetchTimeoutTask?.cancel()
+                        prefetchTimeoutTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .seconds(4))
+                            guard let self, self.prefetchKey == key else { return }
+                            self.resolvePrefetch(false)
+                        }
+                    }
+                } onCancel: {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.prefetchKey == key else { return }
+                        self.resolvePrefetch(false)
+                    }
+                }
+            }
+        }
+        if prefetchKey == key { clearPrefetchState() }
+        await stream.unsubscribeSession(key)
+        return outcome
+    }
+
+    private func resolvePrefetch(_ ok: Bool) {
+        prefetchTimeoutTask?.cancel()
+        prefetchTimeoutTask = nil
+        prefetchResult = ok
+        if let continuation = prefetchContinuation {
+            prefetchContinuation = nil
+            continuation.resume(returning: ok)
+        }
+    }
+
+    private func clearPrefetchState() {
+        prefetchTimeoutTask?.cancel()
+        prefetchTimeoutTask = nil
+        if let activeKey = prefetchKey { fragments[activeKey] = nil }
+        prefetchKey = nil
+        prefetchPrior = nil
+        prefetchResult = nil
+        if let continuation = prefetchContinuation {
+            prefetchContinuation = nil
+            continuation.resume(returning: false)
+        }
+    }
+
+    private func cancelPrefetch() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        clearPrefetchState()
     }
 
     private static func boardDispatchSignature(of snapshot: CliAttentionSnapshot?) -> String {

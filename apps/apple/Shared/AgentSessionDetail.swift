@@ -2417,7 +2417,7 @@ private struct AgentTranscript: View {
                 proxy: proxy
             )
         }
-        .defaultScrollAnchor(.bottom)
+        .modifier(InitialBottomScrollModifier())
         .onTapGesture { selectedMessageID = nil }
         .onKeyPress(.escape) {
             guard selectedMessageID != nil else { return .ignored }
@@ -3705,7 +3705,7 @@ struct AgentExecutionDetails: View {
                         })
                     }
                     .coordinateSpace(name: "execution-log")
-                    .defaultScrollAnchor(.bottom)
+                    .modifier(InitialBottomScrollModifier())
                     #if os(iOS)
                     .scrollDismissesKeyboard(.interactively)
                     #endif
@@ -5322,12 +5322,12 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 4)
             }
         }
-        #if os(macOS)
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
+        #if os(macOS)
         .padding(.horizontal, 18).padding(.top, showCompanions ? 18 : 4).padding(.bottom, 14)
         #else
-        .padding(.horizontal, 12).padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
+        .padding(.horizontal, 16).padding(.top, showCompanions ? 16 : 4).padding(.bottom, 10)
         #endif
         .onAppear {
             AgentDrafts.adopt(from: model.launchedFrom[session.key], to: session.key)
@@ -5961,7 +5961,7 @@ private struct AgentComposer: View {
         if modelChipBlocked {
             #if os(iOS)
             Button {
-                showingModels = true
+                showingModels.toggle()
             } label: { modelChipLabel(interactive: false) }
                 .buttonStyle(.plain)
                 .accessibilityLabel("模型设置").accessibilityValue(modelChipBlockedNote)
@@ -5973,8 +5973,8 @@ private struct AgentComposer: View {
         } else if canSetOnResume || canSetOnSend {
             #if os(iOS)
             Button {
-                showingModels = true
-                retryModelsIfNeeded()
+                showingModels.toggle()
+                if showingModels { retryModelsIfNeeded() }
             } label: { modelChipLabel(interactive: true) }
                 .buttonStyle(.plain)
                 .accessibilityLabel("模型设置").accessibilityValue(modelTitle)
@@ -6037,8 +6037,9 @@ private struct AgentComposer: View {
         }
         #if os(iOS)
         .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 130, alignment: .leading)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 8)
         .frame(height: 34)
+        .background(showingModels ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         #else
         .padding(.horizontal, 8).frame(height: 32)
         #endif
@@ -6435,5 +6436,16 @@ struct AgentContextRing: View {
         guard let usage else { return "暂无记录" }
         guard let window = usage.window else { return "已用 \(CliContext.tokens(usage.used)) tokens" }
         return "已用 \(CliContext.tokens(usage.used)) / \(CliContext.tokens(window)) tokens"
+    }
+}
+
+/// Starts long transcripts scrolled to the bottom on iOS 18+/macOS 15+ without pushing short conversations to the bottom edge.
+private struct InitialBottomScrollModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content.defaultScrollAnchor(.bottom, for: .initialOffset)
+        } else {
+            content
+        }
     }
 }

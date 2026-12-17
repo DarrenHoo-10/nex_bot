@@ -36,14 +36,14 @@ struct LossyList<Element: Decodable & Sendable>: Decodable, Sendable {
 }
 
 /// How full a session's context is: the tokens its last request carried, and the window when known.
-public struct CliContextUsage: Sendable, Hashable, Decodable {
+public struct CliContextUsage: Sendable, Hashable, Codable {
     public var used: Int
     public var window: Int?
     public init(used: Int, window: Int? = nil) { self.used = used; self.window = window }
 }
 
 /// Real-time streaming decode TPS / TTFT telemetry captured by the device's stream observer.
-public struct CliSessionTelemetry: Sendable, Hashable, Decodable {
+public struct CliSessionTelemetry: Sendable, Hashable, Codable {
     public var liveTps: Double?
     public var medianTps: Double?
     public var meanTps: Double?
@@ -71,7 +71,7 @@ public struct CliSessionTelemetry: Sendable, Hashable, Decodable {
     }
 }
 
-public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
+public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var key: CliSessionKey
     public var deviceId: String
     public var hidden: Bool
@@ -176,7 +176,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     }
 }
 
-public struct CliTerminalCapability: Sendable, Hashable, Decodable {
+public struct CliTerminalCapability: Sendable, Hashable, Codable {
     public var name: String
     public var version: String
     public var ready: Bool
@@ -186,7 +186,7 @@ public struct CliTerminalCapability: Sendable, Hashable, Decodable {
     }
 }
 
-public struct CliCapability: Sendable, Hashable, Decodable {
+public struct CliCapability: Sendable, Hashable, Codable {
     public var engines: [CliEngine]
     public var terminal: CliTerminalCapability
     public var agyNeedsUpdate: Bool
@@ -214,7 +214,7 @@ public struct CliSearchHit: Sendable, Hashable, Decodable {
     public init(key: CliSessionKey, snippet: String) { self.key = key; self.snippet = snippet }
 }
 
-public struct CliDevice: Sendable, Hashable, Identifiable, Decodable {
+public struct CliDevice: Sendable, Hashable, Identifiable, Codable {
     public var id: String
     public var name: String
     public var online: Bool

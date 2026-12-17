@@ -20,7 +20,9 @@ import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launche
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
 import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
+import { localCacheScope } from "../local-content-cache";
 import { useWorkbench } from "./use-workbench";
+import { prefetchHotSession, selectHotSessions } from "./transcript-cache";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
 import { TimelinePane } from "./timeline/TimelinePane";
@@ -158,7 +160,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
+  const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
     pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
   const attention = review ? undefined : snapshot;
   const [dispatchCancel, setDispatchCancel] = useState<{ key: CliSessionKey; title: string } | null>(null);
@@ -237,6 +239,38 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     if (!canViewTimeline && selection === "timeline") setSelectedKey(null);
   }, [canViewTimeline, selection]);
   const selectedKey = selection === "timeline" || selection === "tasks" || (selection && pendingRemoval.has(selection)) ? null : selection;
+  const prefetchedHot = useRef(new Map<string, number>());
+  useEffect(() => {
+    const scope = localCacheScope();
+    if (!active || review || !serverLoaded || status !== "open" || !scope) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    const candidates = selectHotSessions(sessions).filter(session =>
+      session.key !== selectedKey && !isLaunchKey(session.key) && prefetchedHot.current.get(`${scope}\0${session.key}`) !== session.lastActivityAt);
+    if (!candidates.length) return;
+    const controller = new AbortController();
+    const wait = (ms: number) => new Promise<void>((resolve) => {
+      const id = setTimeout(() => { controller.signal.removeEventListener("abort", cancel); resolve(); }, ms);
+      const cancel = () => { clearTimeout(id); resolve(); };
+      controller.signal.addEventListener("abort", cancel, { once: true });
+    });
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (const session of candidates) {
+          if (controller.signal.aborted || !stream.isOpen || localCacheScope() !== scope) return;
+          if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+          prefetchedHot.current.set(`${scope}\0${session.key}`, session.lastActivityAt);
+          await prefetchHotSession(stream, scope, session, controller.signal);
+          if (controller.signal.aborted) return;
+          await wait(400);
+        }
+      })();
+    }, 3000);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [active, review, serverLoaded, status, sessions, selectedKey, stream]);
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
   const launcher = useLaunches(
@@ -607,7 +641,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
         <main className="cli-main">
           {showingSettings ? settingsView : <>
           {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
-            <div className="na-directory-brand"><BrandMark agent size={23}/><strong>NexAgent</strong></div>
+            <div className="na-directory-brand"><BrandMark agent size={26}/><strong>NexAgent</strong></div>
           </header>}
           <CliFileOpenContext.Provider value={openFile}>
           <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>
