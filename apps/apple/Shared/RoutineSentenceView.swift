@@ -21,9 +21,9 @@ struct RoutineSentenceView: View {
         RoutineSentence.parse(text, now: anchorNow)
     }
 
-    private static let inkPrimary = Theme.dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
-    private static let onInkPrimary = Theme.dynamic(light: 0xFDFDFC, dark: 0x111110)
-    private static let doneColor = Theme.dynamic(light: 0x1A1A17, dark: 0x3DD68C)
+    private static let inkPrimary = Theme.ink
+    private static let onInkPrimary = Theme.onInk
+    private static let doneColor = Theme.done
 
     var body: some View {
         Group {
@@ -33,10 +33,10 @@ struct RoutineSentenceView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Self.doneColor)
                     Text("已建立")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(Theme.font(13.5, weight: .medium))
                         .foregroundStyle(Theme.foreground)
                     Text("\(savedLabel) · \(savedAction)")
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -69,7 +69,7 @@ struct RoutineSentenceView: View {
             VStack(alignment: .leading, spacing: 6) {
                 TextField("每天 9:00 整理昨天的待办", text: $text)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 14))
+                    .font(Theme.font(14))
                     .foregroundStyle(Theme.foreground)
                     .focused($fieldFocused)
                     .disabled(pending)
@@ -94,7 +94,7 @@ struct RoutineSentenceView: View {
 
                 if let span = current.span, let highlighted = highlightedSentence(text, span: span) {
                     Text(highlighted)
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .lineLimit(2)
                         .padding(.horizontal, 2)
                         .accessibilityHidden(true)
@@ -108,7 +108,7 @@ struct RoutineSentenceView: View {
                             Image(systemName: "alarm")
                                 .font(.system(size: 11, weight: .medium))
                             Text(schedule.label)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(Theme.font(12, weight: .medium))
                                 .monospacedDigit()
                         }
                         .foregroundStyle(Self.onInkPrimary)
@@ -118,7 +118,7 @@ struct RoutineSentenceView: View {
                     }
                     if let kind = current.taskKind {
                         Text(RoutineSentence.taskKindLabel(kind))
-                            .font(.system(size: 12, weight: .medium))
+                            .font(Theme.font(12, weight: .medium))
                             .foregroundStyle(Theme.foreground)
                             .padding(.horizontal, 8)
                             .frame(height: 24)
@@ -126,7 +126,7 @@ struct RoutineSentenceView: View {
                     }
                     if current.schedule != nil, !current.action.isEmpty {
                         Text(current.action)
-                            .font(.system(size: 12.5))
+                            .font(Theme.font(12.5))
                             .foregroundStyle(Theme.muted)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -136,14 +136,14 @@ struct RoutineSentenceView: View {
 
             HStack(alignment: .center, spacing: 10) {
                 Text(note)
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(!errorText.isEmpty ? Theme.danger : Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button(action: save) {
                     Text(pending ? "建立中…" : "建立")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(Theme.font(13, weight: .semibold))
                         .foregroundStyle(Self.onInkPrimary)
                         .padding(.horizontal, 14)
                         .frame(height: 32)

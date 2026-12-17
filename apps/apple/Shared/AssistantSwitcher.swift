@@ -99,7 +99,7 @@ struct AssistantSwitcher: View {
         Button { choose(assistant.id) } label: {
             HStack(spacing: 8) {
                 AgentAvatar(appearance: .of(assistant, in: assistants), size: 30).accessibilityHidden(true)
-                Text(assistant.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                Text(assistant.name).font(Theme.font(14, weight: .semibold)).lineLimit(1)
             }
             .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -5,7 +5,7 @@ import NexClientKit
 struct MainBotBadge: View {
     var body: some View {
         Text("主")
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(Theme.font(10.5, weight: .semibold))
             .foregroundStyle(Theme.brandInk)
             .padding(.horizontal, 6)
             .frame(minHeight: 17)
@@ -196,7 +196,7 @@ struct BotWorkLinksSection: View {
             Group {
                 if devices.isEmpty {
                     Text("没有设备")
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 10)
@@ -224,7 +224,7 @@ struct BotWorkLinksSection: View {
             HStack(spacing: 6) {
                 TextField("项目目录的绝对路径", text: $draftCwd)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
@@ -268,7 +268,7 @@ struct BotWorkLinksSection: View {
             // Optional name
             TextField("名称（选填）", text: $draftLabel)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(Theme.font(12.5))
                 .disabled(busy)
                 .onChange(of: draftLabel) { _, value in
                     if value.count > 80 { draftLabel = String(value.prefix(80)) }
@@ -291,7 +291,7 @@ struct BotWorkLinksSection: View {
                     draftError = nil
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
+                .font(Theme.font(12, weight: .medium))
                 .foregroundStyle(Theme.foreground)
                 .padding(.horizontal, 12)
                 .frame(height: 30)
@@ -304,7 +304,7 @@ struct BotWorkLinksSection: View {
                     HStack(spacing: 5) {
                         if busy { ProgressView().controlSize(.small).scaleEffect(0.75) }
                         Text("添加")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(Theme.font(12, weight: .semibold))
                     }
                     .foregroundStyle(Theme.primaryForeground)
                     .padding(.horizontal, 14)
@@ -355,7 +355,7 @@ struct BotWorkLinksSection: View {
                             Image(systemName: pickingCandidate ? "chevron.up" : "plus")
                                 .font(.system(size: 11, weight: .semibold))
                             Text("关联")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(Theme.font(12, weight: .medium))
                         }
                         .foregroundStyle(pickingCandidate ? Theme.brandInk : Theme.foreground)
                         .padding(.horizontal, 12)
@@ -392,7 +392,7 @@ struct BotWorkLinksSection: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text(badge.label)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(Theme.font(11, weight: .medium))
                     .foregroundStyle(badgeForeground(badge.tone))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)
@@ -528,13 +528,13 @@ struct BotWorkLinksSection: View {
     ) -> some View {
         HStack {
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(Theme.font(12, weight: .semibold))
                 .foregroundStyle(Theme.muted)
             Spacer()
             if let trailingTitle, let action {
                 Button(action: action) {
                     Text(trailingTitle)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(Theme.font(12, weight: .medium))
                         .foregroundStyle(active ? Theme.brandInk : Theme.muted)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)

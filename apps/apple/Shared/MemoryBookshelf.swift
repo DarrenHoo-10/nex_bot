@@ -158,7 +158,7 @@ struct MemoryBookshelf: View {
                     HStack(spacing: 8) {
                         Image(systemName: "chevron.left").font(.caption)
                         BrandMark(size: 29)
-                        Text("NexBot").font(.system(size: 19, weight: .bold))
+                        Text("NexBot").font(Theme.font(19, weight: .semibold))
                     }
                 }
                 .accessibilityLabel("返回 NexBot")
@@ -215,7 +215,7 @@ struct MemoryBookshelf: View {
                             if name == "NexAgent" { Image(systemName: "terminal") }
                             else { Text(verbatim: String(name.prefix(1))) }
                         }
-                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.brandInk)
+                        .font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.brandInk)
                         .frame(width: 26, height: 26).background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 8))
                     } else { Image(systemName: value.icon).frame(width: 26) }
                     Text(verbatim: value.title).lineLimit(1)
@@ -225,7 +225,7 @@ struct MemoryBookshelf: View {
                             .font(.subheadline).monospacedDigit().foregroundStyle(Theme.muted)
                     }
                 }
-                .font(.system(size: 15, weight: active ? .semibold : .regular))
+                .font(Theme.font(15, weight: active ? .semibold : .regular))
                 .foregroundStyle(active ? Theme.brandInk : Theme.foreground)
                 .padding(.horizontal, 11).frame(minHeight: 44)
                 .background(active ? Theme.card : Color.clear, in: RoundedRectangle(cornerRadius: 11))
@@ -309,7 +309,7 @@ struct MemoryBookshelf: View {
                     navigationMenu
                 }
                 Text(verbatim: section == .books ? "知识库" : section.title)
-                    .font(.system(size: compact ? 20 : 26, weight: .bold)).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
+                    .font(Theme.font(compact ? 20 : 26, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
                 if section == .books, !browsing {
                     Text("\(books.count) 本书 · \(chapters.count) 章").font(.subheadline)
                         .foregroundStyle(Theme.muted).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)

@@ -132,16 +132,16 @@ struct CodeBlockView: View {
         let label = CodeSyntax.languageLabel(language)
         let digits = max(2, String(allLines.count).count)
         let gutterWidth = CGFloat(digits) * (codeSize * 0.65) + 16
-        let cardFill = onAccent ? Color.white.opacity(0.14) : Theme.card
-        let cardBorder = onAccent ? Color.white.opacity(0.22) : Theme.border
-        let headerInk = onAccent ? Color.white.opacity(0.82) : Theme.foreground.opacity(0.6)
-        let gutterInk = onAccent ? Color.white.opacity(0.45) : CodeBlockColors.gutter
+        let cardFill = onAccent ? Theme.onUserBubble.opacity(0.12) : Theme.card
+        let cardBorder = onAccent ? Theme.onUserBubble.opacity(0.20) : Theme.border
+        let headerInk = onAccent ? Theme.onUserBubble.opacity(0.80) : Theme.foreground.opacity(0.6)
+        let gutterInk = onAccent ? Theme.onUserBubble.opacity(0.48) : CodeBlockColors.gutter
         let lineHeight = codeSize * 1.65
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text(label)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Theme.font(12, weight: .medium))
                     .foregroundStyle(headerInk)
                     .lineLimit(1)
                 Spacer(minLength: 8)
@@ -257,7 +257,7 @@ struct CodeBlockView: View {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .font(.system(size: 11, weight: copied ? .bold : .regular))
                 Text(copied ? "已复制" : "复制")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Theme.font(12, weight: .medium))
             }
             .foregroundStyle(copied ? CodeBlockColors.add : ink)
             .padding(.horizontal, 7)
@@ -399,7 +399,7 @@ struct DiffBlockView: View {
                     .fill(Theme.border)
                     .frame(height: 1)
                 Text(note)
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.foreground.opacity(0.5))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
@@ -506,7 +506,7 @@ struct DiffBlockView: View {
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 10))
                 Text("\(count) 行未改动")
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .monospacedDigit()
                 Spacer(minLength: 0)
             }

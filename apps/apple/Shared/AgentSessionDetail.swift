@@ -238,7 +238,6 @@ struct AgentSessionDetail: View {
     /// The session continues under another key (or user navigates to a lead/worker session).
     let onKeyChange: (CliSessionKey) -> Void
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var forking = false
     @State private var statsOverview: CliStatsOverviewResponse?
     @State private var statsQuotas: CliStatsQuotasResponse?
@@ -347,7 +346,6 @@ struct AgentSessionDetail: View {
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         let attentionView = CliLaunches.isLaunchKey(key) ? nil : model.attention?.byKey[key]
         let canMarkSeen = detailVisible && model.selectedKey == key && scenePhase == .active && isWindowKey && !CliLaunches.isLaunchKey(key)
         let seenTrigger = SeenTrigger(key: key, phase: attentionView?.phase, since: attentionView?.since, active: canMarkSeen)
@@ -1128,7 +1126,7 @@ struct AgentSessionDetail: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 11))
-                Text(title).font(.system(size: 12, weight: active ? .semibold : .regular))
+                Text(title).font(Theme.font(12, weight: active ? .semibold : .regular))
             }
             .padding(.horizontal, 8).padding(.vertical, 5)
             .foregroundStyle(active ? Theme.nexAgentAccent : Theme.nexAgentMuted)
@@ -1157,14 +1155,14 @@ struct AgentSessionDetail: View {
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text(model.displayTitle(for: session))
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(Theme.font(15, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
                     .help(metaText)
                 AgentEngineIcon(engine: session.engine, tone: tone, size: 20)
                 if let branch = session.gitBranch, !branch.isEmpty {
                     Text(branch)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Theme.font(11, weight: .medium))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .lineLimit(1)
                         .padding(.horizontal, 7).padding(.vertical, 2)
@@ -1182,7 +1180,7 @@ struct AgentSessionDetail: View {
                         HStack(spacing: 5) {
                             Image(systemName: "network").font(.system(size: 12))
                             Text(activeTeamRun != nil && workerCount > 0 ? "协作 \(workerCount)" : "协作")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(Theme.font(12, weight: .medium))
                             if let dot = teamDotColor {
                                 Circle().fill(dot).frame(width: 6, height: 6)
                             }
@@ -1211,7 +1209,7 @@ struct AgentSessionDetail: View {
                     Button { openInspector(.sideChats) } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 11.5))
-                            Text("\(sideCount)").font(.system(size: 11.5, weight: .medium))
+                            Text("\(sideCount)").font(Theme.font(11.5, weight: .medium))
                         }
                         .foregroundStyle(Theme.nexAgentMuted)
                         .padding(.horizontal, 8).padding(.vertical, 4)
@@ -1482,7 +1480,7 @@ private struct AgentTerminalPane: View {
                 Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
                 TextField("在终端输出中查找…", text: $findQuery)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .focused($findFocused)
                     .onSubmit {
                         if !findMatches.isEmpty { findIndex = (findIndex + 1) % findMatches.count }
@@ -1494,7 +1492,7 @@ private struct AgentTerminalPane: View {
                     Text(label).font(.system(size: 11, design: .monospaced)).foregroundStyle(findMatches.isEmpty ? Theme.danger : Theme.nexAgentMuted)
                 }
                 Button { findCaseSensitive.toggle() } label: {
-                    Text("Aa").font(.system(size: 11, weight: .semibold))
+                    Text("Aa").font(Theme.font(11, weight: .semibold))
                         .foregroundStyle(findCaseSensitive ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                         .padding(.horizontal, 5).padding(.vertical, 2)
                         .background(findCaseSensitive ? Theme.nexAgentSoft : .clear, in: RoundedRectangle(cornerRadius: 4))
@@ -1529,7 +1527,7 @@ private struct AgentTerminalPane: View {
                         #endif
                         showToast("已复制匹配行")
                     }
-                    .buttonStyle(.plain).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.nexAgentAccent)
+                    .buttonStyle(.plain).font(Theme.font(10.5, weight: .medium)).foregroundStyle(Theme.nexAgentAccent)
                 }
             }
         }
@@ -1648,9 +1646,9 @@ private struct AgentTerminalPane: View {
             if let button, let action {
                 Button(button, action: action)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Theme.onInk)
                     .padding(.horizontal, 9).padding(.vertical, 4)
-                    .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: ToneRadius.sm, style: .continuous))
                     .buttonStyle(.plain)
             }
         }
@@ -1936,7 +1934,6 @@ private struct AgentTranscript: View {
     var branching = false
     var branch: ((String) -> Void)?
     var onNote: ((CliItem) -> Void)?
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var following = true
     private var shouldFollow: Bool { following && editing == nil && revision == nil && selectedMessageID == nil }
     @State private var visibleTurns = AgentVisibleTurnsBox()
@@ -2035,7 +2032,6 @@ private struct AgentTranscript: View {
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         let t = model.transcript(key)
         let direct = pending.filter { !$0.queueSubmission }
         let sent = direct.filter { $0.waiting(in: t.items) }
@@ -2964,7 +2960,7 @@ private struct AgentRevisionEditor: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 TextEditor(text: $edit.draft)
-                    .font(.system(size: 15)).foregroundStyle(Theme.nexAgentInk)
+                    .font(Theme.font(15)).foregroundStyle(Theme.nexAgentInk)
                     .scrollContentBackground(.hidden).frame(height: 82)
                     .focused($focused).accessibilityLabel("编辑消息")
                     .disabled(sending || edit.expired)
@@ -3001,7 +2997,7 @@ private struct AgentRevisionEditor: View {
                     .buttonStyle(.plain)
                     .disabled(sending || unavailable || edit.message.isEmpty || validation != nil)
                 }
-                .font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
+                .font(Theme.font(14, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
             }
             .padding(12)
             .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 14))
@@ -3029,7 +3025,7 @@ private struct AgentReplyActionLabel: View {
             Text(title).lineLimit(1)
             if disclosure { Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium)) }
         }
-        .font(.system(size: 12))
+        .font(Theme.font(12))
         .padding(.horizontal, 4)
         #if os(macOS)
         .frame(minHeight: 24)
@@ -3461,7 +3457,7 @@ struct AgentExecutionDetails: View {
                         .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted).accessibilityLabel("清空搜索")
                 }
             }
-            .font(.system(size: 13)).padding(10)
+            .font(Theme.font(13)).padding(10)
             .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9))
             .padding(12)
             if let error = detail?.error {
@@ -3570,7 +3566,7 @@ struct AgentExecutionDetails: View {
                     .monospacedDigit()
                     .foregroundStyle(Theme.nexAgentMuted)
                 Text(verbatim: item.text)
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     .lineSpacing(3)
                     .textSelection(.enabled)
                     .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentInk)
@@ -3590,9 +3586,9 @@ private struct AgentThinkingRow: View {
             Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "brain").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                    Text("思考").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
+                    Text("思考").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.nexAgentInk)
                     Text(preview.isEmpty ? "思考过程" : preview)
-                        .font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                        .font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                     Spacer(minLength: 4)
                     Text(timeLabel).font(.caption2).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
@@ -3711,7 +3707,7 @@ private struct AgentToolRow: View {
                             leadingMark
                             if !actionLabel.isEmpty {
                                 Text(actionLabel)
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(Theme.font(12, weight: .medium))
                                     .foregroundStyle(Theme.nexAgentInk)
                                     .fixedSize()
                             }
@@ -3761,12 +3757,12 @@ private struct AgentToolRow: View {
                         leadingMark
                         if !actionLabel.isEmpty {
                             Text(actionLabel)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(Theme.font(12, weight: .medium))
                                 .foregroundStyle(Theme.nexAgentInk)
                                 .fixedSize()
                         }
                         Text(chipText)
-                            .font(kind.isMonoChip ? .system(size: 11.5, design: .monospaced) : .system(size: 12))
+                            .font(kind.isMonoChip ? .system(size: 11.5, design: .monospaced) : Theme.font(12))
                             .foregroundStyle(open ? Theme.nexAgentInk : Theme.nexAgentMuted)
                             .lineLimit(1)
                             .truncationMode(kind == .read || kind == .edit ? .head : .tail)
@@ -3782,14 +3778,14 @@ private struct AgentToolRow: View {
             if open {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(isMessage ? "来自 \(sender)" : item.name)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Theme.font(11, weight: .medium))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                     Divider().overlay(Theme.nexAgentBorder)
                     if isMessage {
                         if let output = item.output, !output.isEmpty {
-                            Text(output).font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentInk)
+                            Text(output).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentInk)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 10).padding(.vertical, 8)
@@ -3853,9 +3849,9 @@ private struct AgentToolRow: View {
                             Image(systemName: item.status == .error ? "xmark" : item.status == .running ? "clock" : "checkmark")
                                 .font(.system(size: 10, weight: .semibold))
                             Text(item.status == .error ? "失败" : item.status == .running ? "运行中" : "成功")
-                                .font(.system(size: 11))
+                                .font(Theme.font(11))
                         }
-                        .foregroundStyle(item.status == .error ? Theme.danger : item.status == .running ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+                        .foregroundStyle(item.status == .error ? Theme.danger : item.status == .running ? Theme.nexAgentAccent : Theme.done)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                     }
                 }
@@ -3907,7 +3903,7 @@ struct AgentRequestMinimizedBar: View {
             HStack(spacing: 9) {
                 Circle().fill(Theme.approval).frame(width: 8, height: 8)
                 Text(summaryLabel)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -3919,15 +3915,13 @@ struct AgentRequestMinimizedBar: View {
                         .background(Theme.nexAgentInset, in: Capsule())
                 }
                 Text("去处理")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(Theme.font(11.5, weight: .semibold))
+                    .foregroundStyle(Theme.onInk)
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .background(Theme.nexAgentSolid, in: Capsule())
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
-            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.approval.opacity(0.45)))
-            .shadow(color: Theme.shadowInk.opacity(0.06), radius: 8, y: 2)
+            .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3960,6 +3954,9 @@ struct AgentRequestCard: View {
     @State private var busyAlways = false
     @State private var error = ""
     @State private var detailItem: RequestDetailItem?
+    #if os(macOS)
+    @State private var keyMonitor = ToneRequestKeyMonitor()
+    #endif
 
     private static let optionLetters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
     private var request: CliRequest { record.view }
@@ -3986,7 +3983,14 @@ struct AgentRequestCard: View {
             other = [:]
             error = ""
             detailItem = nil
+            #if os(macOS)
+            installKeyMonitor()
+            #endif
         }
+        #if os(macOS)
+        .onAppear { installKeyMonitor() }
+        .onDisappear { keyMonitor.remove() }
+        #endif
         .sheet(item: $detailItem) { item in
             requestDetailSheet(item)
         }
@@ -4001,7 +4005,7 @@ struct AgentRequestCard: View {
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text(item.title)
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(Theme.font(14.5, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
                 Spacer(minLength: 0)
@@ -4030,12 +4034,12 @@ struct AgentRequestCard: View {
                             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     } else {
                         Text(item.text)
-                            .font(.system(size: 14.5))
+                            .font(Theme.font(14.5))
                             .foregroundStyle(Theme.nexAgentInk)
                             .textSelection(.enabled)
                         if let desc = item.description, !desc.isEmpty {
                             Text(desc)
-                                .font(.system(size: 13))
+                                .font(Theme.font(13))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .textSelection(.enabled)
                         }
@@ -4085,7 +4089,7 @@ struct AgentRequestCard: View {
                 Image(systemName: "clock")
                     .font(.system(size: 12, weight: .medium))
                 Text("已过期 · Agent 没等到你的回复")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Theme.font(12, weight: .medium))
                 Spacer(minLength: 0)
             }
             .foregroundStyle(Theme.approval)
@@ -4095,7 +4099,7 @@ struct AgentRequestCard: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
                 if !isQuestion && !request.summary.isEmpty {
@@ -4113,7 +4117,7 @@ struct AgentRequestCard: View {
                 Spacer(minLength: 0)
                 if let onDismiss {
                     Button("忽略", action: onDismiss)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(Theme.font(12.5, weight: .medium))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .padding(.horizontal, 12)
                         .frame(height: 30)
@@ -4125,45 +4129,52 @@ struct AgentRequestCard: View {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 11.5, weight: .semibold))
                         Text("让它重试")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(Theme.font(12.5, weight: .medium))
                     }
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(Theme.onInk)
                     .padding(.horizontal, 12)
                     .frame(height: 30)
-                    .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TonePressStyle(.button))
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
             .padding(.bottom, 10)
         }
         .frame(maxWidth: 560, alignment: .leading)
-        .background(Theme.nexAgentSurface, in: shape)
         .clipShape(shape)
-        .overlay(shape.strokeBorder(Theme.nexAgentBorderStrong))
-        .shadow(color: Theme.shadowInk.opacity(0.06), radius: 10, y: 3)
+        .cardSurface(shape, fill: Theme.nexAgentSurface)
         .accessibilityLabel(isQuestion ? "已过期的提问" : "\(request.tool) 的权限请求已过期")
     }
 
     private func resolvedPill(_ state: CliCardState) -> some View {
-        let dotColor: Color = switch state {
-        case .denied: Theme.danger
-        case .allowed, .always, .answered: Theme.nexAgentAccent
-        default: Theme.nexAgentMuted
-        }
+        let isOK = state == .allowed || state == .always || state == .answered
         let label = request.kind == .question
             ? (request.questions?.map(\.question).joined(separator: " / ") ?? (request.summary.isEmpty ? "提问" : request.summary))
             : request.tool
-        return HStack(spacing: 7) {
-            Circle().fill(dotColor).frame(width: 7, height: 7)
-            Text(label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-            Text("· \(state.text)").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+        return HStack(spacing: 8) {
+            ZStack {
+                Circle().fill(isOK ? Theme.done : (state == .denied ? Theme.danger.opacity(0.14) : Theme.nexAgentInset))
+                if isOK {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.onDone)
+                } else if state == .denied {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.danger)
+                } else {
+                    Circle().fill(Theme.nexAgentMuted).frame(width: 5, height: 5)
+                }
+            }
+            .frame(width: 18, height: 18)
+            Text(label).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+            Text("· \(state.text)").font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted)
         }
-        .padding(.horizontal, 14).padding(.vertical, 6)
-        .background(Theme.nexAgentSurface, in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
+        .padding(.leading, 6).padding(.trailing, 14).padding(.vertical, 5)
+        .raisedSurface(Capsule(), fill: Theme.nexAgentSurface)
     }
 
     @ViewBuilder
@@ -4184,8 +4195,8 @@ struct AgentRequestCard: View {
         let bodyContent = VStack(alignment: .leading, spacing: 10) {
             if !isModal {
                 HStack(spacing: 4) {
-                    Text(request.tool).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
-                    Text("· \(AgentToolKind.classify(request.tool).requestVerb)").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                    Text(request.tool).font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
+                    Text("· \(AgentToolKind.classify(request.tool).requestVerb)").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted)
                     queueBadge
                 }
             }
@@ -4210,7 +4221,7 @@ struct AgentRequestCard: View {
                         Button("详情") {
                             detailItem = RequestDetailItem(title: "\(request.tool) 完整内容", text: request.summary, description: nil, mono: true, pickLabel: nil)
                         }
-                        .font(.system(size: 12, weight: .medium))
+                        .font(Theme.font(12, weight: .medium))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .padding(.horizontal, 11).padding(.vertical, 10)
                         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -4223,17 +4234,15 @@ struct AgentRequestCard: View {
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger) }
         }
 
-        let actionBar = HStack(spacing: 3) {
-            islandButton(busy == .deny ? "拒绝中…" : "拒绝", role: .deny) { submit(.deny) }
+        let actionBar = HStack(spacing: 6) {
+            islandButton("拒绝", role: .deny, keyHint: "Esc", spinning: busy == .deny) { submit(.deny) }
             if request.offersAlways {
-                islandButton(busyAlways ? "处理中…" : "总是", role: .secondary) { submit(.allow, always: true) }
+                islandButton("总是", role: .secondary, spinning: busyAlways) { submit(.allow, always: true) }
                     .help("本会话总是允许")
                     .accessibilityLabel("本会话总是允许")
             }
-            islandButton(busy == .allow && !busyAlways ? "允许中…" : "允许", role: .primary) { submit(.allow) }
+            islandButton("允许", role: .primary, keyHint: "↩", spinning: busy == .allow && !busyAlways) { submit(.allow) }
         }
-        .padding(4)
-        .background(Theme.nexAgentInset, in: Capsule())
         .disabled(busy != nil)
 
         return Group {
@@ -4255,10 +4264,8 @@ struct AgentRequestCard: View {
                     bodyContent
                     HStack { Spacer(); actionBar }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 12)
-                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                .shadow(color: Theme.shadowInk.opacity(0.05), radius: 8, y: 2)
+                .padding(.horizontal, 16).padding(.vertical, 14)
+                .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
             }
         }
     }
@@ -4270,9 +4277,9 @@ struct AgentRequestCard: View {
         @ViewBuilder footer: () -> FooterContent
     ) -> some View {
         #if os(iOS)
-        let shape = UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
+        let shape = UnevenRoundedRectangle(topLeadingRadius: ToneRadius.xl, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: ToneRadius.xl, style: .continuous)
         #else
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous)
         #endif
         return VStack(spacing: 0) {
             #if os(iOS)
@@ -4290,14 +4297,14 @@ struct AgentRequestCard: View {
                         .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
                 queueBadge
                 Spacer(minLength: 4)
                 if let onMinimize {
                     Button("收起", action: onMinimize)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(Theme.font(12, weight: .medium))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -4320,9 +4327,8 @@ struct AgentRequestCard: View {
             footer()
                 .padding(.horizontal, 16).padding(.vertical, 11)
         }
-        .background(Theme.nexAgentSurface, in: shape)
-        .overlay(shape.strokeBorder(Theme.nexAgentBorderStrong))
-        .shadow(color: Theme.shadowInk.opacity(0.18), radius: 24, y: 6)
+        .cardSurface(shape, fill: Theme.nexAgentSurface)
+        .shadow(color: Theme.shadowInk.opacity(0.14), radius: 22, y: 8)
     }
 
     private var questionIsland: some View {
@@ -4354,25 +4360,21 @@ struct AgentRequestCard: View {
         let footerBar = HStack {
             if multiQ && !isFirst {
                 islandButton("上一题", role: .deny) { step = max(0, currentStep - 1) }
-                    .padding(4)
-                    .background(Theme.nexAgentInset, in: Capsule())
                     .disabled(busy != nil)
             }
             Spacer()
-            HStack(spacing: 3) {
-                islandButton(busy == .deny ? "拒绝中…" : "拒绝", role: .deny) { submit(.deny) }
+            HStack(spacing: 6) {
+                islandButton("拒绝", role: .deny, keyHint: "Esc", spinning: busy == .deny) { submit(.deny) }
                 if multiQ && !isLast {
-                    islandButton((entry?.optional == true && !currentAnswered) ? "跳过" : "下一题", role: .primary, disabled: !canAdvance) {
+                    islandButton((entry?.optional == true && !currentAnswered) ? "跳过" : "下一题", role: .primary, disabled: !canAdvance, keyHint: "↩") {
                         step = min(questions.count - 1, currentStep + 1)
                     }
                     .disabled(!canAdvance)
                 } else {
-                    islandButton(busy == .allow ? "提交中…" : "提交", role: .primary, disabled: !complete) { submit(.allow) }
+                    islandButton("提交", role: .primary, disabled: !complete, keyHint: "↩", spinning: busy == .allow) { submit(.allow) }
                         .disabled(!complete)
                 }
             }
-            .padding(4)
-            .background(Theme.nexAgentInset, in: Capsule())
             .disabled(busy != nil)
         }
         return Group {
@@ -4389,9 +4391,7 @@ struct AgentRequestCard: View {
                     footerBar
                 }
                 .padding(16)
-                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                .shadow(color: Theme.shadowInk.opacity(0.05), radius: 8, y: 2)
+                .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
             }
         }
     }
@@ -4427,13 +4427,13 @@ struct AgentRequestCard: View {
                 }
                 if (!isModal || multiQ), let header = question.header, !header.isEmpty {
                     Text(header)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(Theme.font(11, weight: .semibold))
                         .foregroundStyle(Theme.nexAgentAccent)
                         .padding(.horizontal, 8).padding(.vertical, 2)
                         .background(Theme.nexAgentSoft, in: Capsule())
                 }
                 Text(question.question)
-                    .font(.system(size: AgentRequestType.question, weight: .semibold))
+                    .font(Theme.font(AgentRequestType.question, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(isModal ? nil : AgentRequestType.questionLines)
                     .truncationMode(.tail)
@@ -4446,7 +4446,7 @@ struct AgentRequestCard: View {
             if question.options.isEmpty {
                 TextField(question.optional ? "输入回复（可选）…" : "输入回复…", text: otherBinding(index))
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(Theme.font(13))
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
@@ -4469,12 +4469,12 @@ struct AgentRequestCard: View {
                                     optionBadge(selected: on, multi: question.multiSelect, marker: letter)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(option.label)
-                                            .font(.system(size: AgentRequestType.option, weight: .medium))
+                                            .font(Theme.font(AgentRequestType.option, weight: .medium))
                                             .foregroundStyle(Theme.nexAgentInk)
                                             .lineLimit(2)
                                         if let description = option.description, !description.isEmpty {
                                             Text(description)
-                                                .font(.system(size: AgentRequestType.optionDetail))
+                                                .font(Theme.font(AgentRequestType.optionDetail))
                                                 .foregroundStyle(Theme.nexAgentMuted)
                                                 .lineLimit(2)
                                         }
@@ -4499,7 +4499,7 @@ struct AgentRequestCard: View {
                                         pickLabel: option.label
                                     )
                                 }
-                                .font(.system(size: 12, weight: .medium))
+                                .font(Theme.font(12, weight: .medium))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .padding(.horizontal, 11).padding(.vertical, 10)
                                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -4519,7 +4519,7 @@ struct AgentRequestCard: View {
                                 HStack(spacing: 10) {
                                     optionBadge(selected: otherOn, multi: question.multiSelect, marker: "…")
                                     Text(question.multiSelect ? "其他补充" : "其他（自定义输入）")
-                                        .font(.system(size: 13, weight: .medium))
+                                        .font(Theme.font(13, weight: .medium))
                                         .foregroundStyle(Theme.nexAgentInk)
                                     Spacer(minLength: 0)
                                 }
@@ -4531,7 +4531,7 @@ struct AgentRequestCard: View {
                             if otherOn {
                                 TextField(question.multiSelect ? "输入补充内容…" : "输入自定义回复…", text: otherBinding(index))
                                     .textFieldStyle(.plain)
-                                    .font(.system(size: 13))
+                                    .font(Theme.font(13))
                                     .padding(.horizontal, 10).padding(.vertical, 7)
                                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
@@ -4561,7 +4561,7 @@ struct AgentRequestCard: View {
                     .fill(selected ? Theme.nexAgentSolid : Color.clear)
                     .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(selected ? Theme.nexAgentSolid : Theme.nexAgentBorderStrong, lineWidth: 1.5))
                 if selected {
-                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color.white)
+                    Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.onInk)
                 }
             }
             .frame(width: 17, height: 17)
@@ -4570,7 +4570,7 @@ struct AgentRequestCard: View {
                 Circle().fill(selected ? Theme.nexAgentSolid : Theme.nexAgentInset)
                 Text(selected ? "✓" : marker)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(selected ? Color.white : Theme.nexAgentMuted)
+                    .foregroundStyle(selected ? Theme.onInk : Theme.nexAgentMuted)
             }
             .frame(width: 24, height: 24)
         }
@@ -4578,19 +4578,96 @@ struct AgentRequestCard: View {
 
     private enum IslandRole { case deny, secondary, primary }
 
-    private func islandButton(_ title: String, role: IslandRole, disabled: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: role == .primary ? .semibold : .medium))
-                .foregroundStyle(role == .primary ? Color.white : role == .deny ? Theme.nexAgentMuted : Theme.nexAgentInk)
-                .padding(.horizontal, role == .primary ? 15 : 11)
-                .padding(.vertical, 6)
-                .background(role == .primary ? Theme.nexAgentSolid : Color.clear, in: Capsule())
-                .contentShape(Capsule())
+    private func islandButton(
+        _ title: String,
+        role: IslandRole,
+        disabled: Bool = false,
+        keyHint: String? = nil,
+        spinning: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        return Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(Theme.font(13, weight: role == .primary ? .semibold : .medium))
+                #if os(macOS)
+                if let keyHint {
+                    Text(keyHint)
+                        .font(Theme.font(11.5))
+                        .opacity(0.55)
+                }
+                #endif
+            }
+            .foregroundStyle(role == .primary ? Theme.onInk : role == .deny ? Theme.nexAgentMuted : Theme.nexAgentInk)
+            .opacity(spinning ? 0 : 1)
+            .overlay {
+                if spinning {
+                    ProgressView().controlSize(.small).scaleEffect(0.72)
+                }
+            }
+            .padding(.horizontal, role == .primary ? 14 : 12)
+            .frame(height: 32)
+            .background(role == .primary ? Theme.ink : Color.clear, in: shape)
+            .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TonePressStyle(.button))
         .opacity(disabled ? 0.42 : 1)
     }
+
+    #if os(macOS)
+    private func installKeyMonitor() {
+        keyMonitor.install { code in handleKey(code) }
+    }
+
+    private func handleKey(_ code: UInt16) -> Bool {
+        guard model.cardState(record) == .pending,
+              request.kind != .secretFill,
+              request.kind != .secretReveal,
+              detailItem == nil,
+              busy == nil else {
+            return false
+        }
+        guard let window = NSApp.keyWindow,
+              window.attachedSheet == nil,
+              isModal ? true : (!(window is NSPanel) && window.sheetParent == nil) else {
+            return false
+        }
+        let isReturn = code == 36 || code == 76
+        if let textView = window.firstResponder as? NSTextView {
+            if textView.hasMarkedText() { return false }
+            if isReturn {
+                if request.kind == .question || !textView.string.isEmpty { return false }
+            } else if !isModal && !textView.string.isEmpty {
+                return false
+            }
+        }
+        if code == 53 {
+            submit(.deny)
+            return true
+        }
+        guard isReturn else { return false }
+        if request.kind == .question {
+            let questions = request.questions ?? []
+            let multiQ = questions.count > 1
+            let currentStep = min(step, max(0, questions.count - 1))
+            let isLast = currentStep >= questions.count - 1
+            let entry = questions.indices.contains(currentStep) ? questions[currentStep] : nil
+            let currentAnswered = entry.map { CliRequestStore.questionAnswered($0, index: currentStep, selection: selection, other: other) } ?? false
+            let canAdvance = currentAnswered || (entry?.optional ?? false)
+            if multiQ && !isLast {
+                guard canAdvance else { return false }
+                step = min(questions.count - 1, currentStep + 1)
+                return true
+            }
+            guard CliRequestStore.answersComplete(questions, selection, other: other) else { return false }
+            submit(.allow)
+            return true
+        }
+        submit(.allow)
+        return true
+    }
+    #endif
 
     private func submit(_ decision: CliDecision, always: Bool = false) {
         busy = decision; busyAlways = always; error = ""
@@ -4680,7 +4757,6 @@ private struct AgentComposer: View {
     var onWillSend: (() -> Void)? = nil
     let onKeyChange: (CliSessionKey) -> Void
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     @State private var localCelebrate = 0
     @State private var editedQueueText = ""
@@ -4951,7 +5027,6 @@ private struct AgentComposer: View {
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         let draftPresence = DraftPresenceState(
             key: session.key,
             nonempty: !draft.isEmpty,
@@ -5197,18 +5272,18 @@ private struct AgentComposer: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Theme.nexAgentAccent)
                     Text(hint)
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .foregroundStyle(Theme.nexAgentInk)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
                     Button { Task { await takeover() } } label: {
                         Text(takingOver ? "接管中…" : "分叉接管")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.white)
+                            .font(Theme.font(12, weight: .medium))
+                            .foregroundStyle(Theme.onInk)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .background(Theme.nexAgentAccent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .background(Theme.nexAgentAccent, in: RoundedRectangle(cornerRadius: ToneRadius.sm, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(sending || takingOver || compactInstructions != nil)
@@ -5223,10 +5298,10 @@ private struct AgentComposer: View {
             if let currentGoal = goal {
                 HStack(spacing: 8) {
                     Image(systemName: "target").font(.system(size: 13)).foregroundStyle(Theme.nexAgentAccent)
-                    Text("目标").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
+                    Text("目标").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
                     TextField("想持续完成什么？", text: Binding(get: { currentGoal }, set: { goal = $0 }))
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                     Button { goal = nil } label: {
                         Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                     }
@@ -5257,7 +5332,7 @@ private struct AgentComposer: View {
                                 ForEach(files) { file in
                                     HStack(spacing: 5) {
                                         Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                        Text(file.name).font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                                        Text(file.name).font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
                                         Button { files.removeAll { $0.id == file.id } } label: {
                                             Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                                         }
@@ -5275,7 +5350,7 @@ private struct AgentComposer: View {
                                             showingNotesPopover.toggle()
                                         } label: {
                                             Label("\(notes.count) 条注释", systemImage: "text.bubble")
-                                                .font(.system(size: 12.5, weight: .medium))
+                                                .font(Theme.font(12.5, weight: .medium))
                                         }
                                         .popover(isPresented: $showingNotesPopover, arrowEdge: .bottom) { composerNotesPopover }
                                         Button {
@@ -5305,7 +5380,7 @@ private struct AgentComposer: View {
                     TextField(stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能", text: $draft, axis: .vertical)
                         .lineLimit(2...6)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 14))
+                        .font(Theme.font(14))
                         .focused($composerFocused)
                         .frame(minHeight: 34, alignment: .topLeading)
                         .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
@@ -5334,7 +5409,7 @@ private struct AgentComposer: View {
                         }
                         #endif
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         AgentComposerAdd(
                             images: $images,
                             files: $files,
@@ -5345,13 +5420,16 @@ private struct AgentComposer: View {
                             permissions: permissionChoice
                         )
                         .disabled(compactInstructions != nil)
-                        if tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
-                        Spacer(minLength: 8)
-                        modelChip
                         #if os(macOS)
+                        modelChip
                         if (canSetOnSend || canConfigureProtocol || (stopped && canSetOnResume)) && !effortLevels.isEmpty && catalog.models.count <= 8 {
                             effortButton
                         }
+                        #endif
+                        if tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
+                        Spacer(minLength: 8)
+                        #if os(iOS)
+                        modelChip
                         #endif
                         AgentTelemetryControl(
                             usage: session.context,
@@ -5367,17 +5445,17 @@ private struct AgentComposer: View {
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || compactInstructions != nil,
                                         onSend: { Task { await send() } }) { error = $0 }
                             .id(session.key)
-                        if running && !sending && !hasPayload {
-                            Button { Task { await interrupt() } } label: {
-                                Image(systemName: "stop.circle.fill").font(.system(size: 26))
-                            }
-                            .buttonStyle(.plain).foregroundStyle(Theme.nexAgentInk).accessibilityLabel("停止")
-                        } else {
-                            Button { Task { await send() } } label: {
-                                Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
-                            }
-                            .buttonStyle(.plain).foregroundStyle(canSend ? Theme.nexAgentSolid : Theme.offline)
-                            .disabled(!canSend || clearingNotes).accessibilityLabel("发送")
+                        let showStop = running && !sending && !hasPayload
+                        let sendMode: ComposerSendButton.Mode = showStop
+                            ? .stop
+                            : (canSend && !clearingNotes ? .ready : .disabled)
+                        ComposerSendButton(
+                            mode: sendMode,
+                            helpText: showStop ? "停止" : "发送 (Return)",
+                            accessibilityLabelText: showStop ? "停止" : "发送"
+                        ) {
+                            if showStop { Task { await interrupt() } }
+                            else { Task { await send() } }
                         }
                     }
                     .padding(.horizontal, 10).padding(.bottom, 8)
@@ -5413,26 +5491,26 @@ private struct AgentComposer: View {
                 }
                 HStack(alignment: .top, spacing: 10) {
                     Text("\(index + 1).")
-                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                        .font(Theme.font(13, weight: .medium).monospacedDigit())
                         .foregroundStyle(Theme.nexAgentMuted)
                         .frame(minWidth: 18, alignment: .leading)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("所选文本:")
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.nexAgentMuted)
                         Text(note.quote)
-                            .font(.system(size: 13.5))
+                            .font(Theme.font(13.5))
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(4)
                         Text("用户评论:")
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .padding(.top, 8)
                         if editingNoteId == note.id {
                             HStack(spacing: 6) {
                                 TextField("编辑注释", text: $editingNoteBody)
                                     .textFieldStyle(.plain)
-                                    .font(.system(size: 13))
+                                    .font(Theme.font(13))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
                                     .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -5464,7 +5542,7 @@ private struct AgentComposer: View {
                             .padding(.top, 2)
                         } else {
                             Text(note.body)
-                                .font(.system(size: 13.5))
+                                .font(Theme.font(13.5))
                                 .foregroundStyle(Theme.nexAgentInk)
                         }
                     }
@@ -5611,12 +5689,12 @@ private struct AgentComposer: View {
     }
 
     private var modelChipLabel: some View {
-        HStack(spacing: 3) {
-            Text(modelTitle).font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+        HStack(spacing: 4) {
+            Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(0.78))
                 .lineLimit(1).truncationMode(.tail)
             #if os(macOS)
             if canSetOnResume || canSetOnSend {
-                Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
+                Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
             #endif
         }
@@ -5624,9 +5702,9 @@ private struct AgentComposer: View {
         .frame(maxWidth: 110, alignment: .trailing)
         .frame(height: 34)
         #else
-        .padding(.horizontal, 6).frame(height: 28)
+        .padding(.horizontal, 8).frame(height: 32)
         #endif
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
     }
 
     private func setEffort(_ level: String) {
@@ -5641,7 +5719,7 @@ private struct AgentComposer: View {
                 Text(CliLaunches.effortLabel(selectedEffort))
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold))
             }
-            .font(.system(size: 12))
+            .font(Theme.font(12))
             .foregroundStyle(Theme.nexAgentMuted)
             .padding(.horizontal, 7).frame(height: 28)
             .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 7))
@@ -5990,9 +6068,9 @@ struct AgentContextRing: View {
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("上下文").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                    Text("上下文").font(Theme.font(13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
                     Spacer()
-                    if let share = CliContext.share(usage) { Text("\(Int((share * 100).rounded()))%").font(.system(size: 15, weight: .semibold)).monospacedDigit() }
+                    if let share = CliContext.share(usage) { Text("\(Int((share * 100).rounded()))%").font(Theme.font(15, weight: .semibold)).monospacedDigit() }
                 }
                 if let share = CliContext.share(usage) {
                     GeometryReader { geo in

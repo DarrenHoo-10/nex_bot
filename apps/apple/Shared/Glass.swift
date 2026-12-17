@@ -1,14 +1,81 @@
 import SwiftUI
 import NexClientKit
+#if os(macOS)
+import AppKit
+#endif
 
-// The floating glass workspace of `src/personal/glass.css`, shared by the Mac and iOS apps:
-// translucent panels, card bubbles, the document card, the tool capsule and the journal rows.
+// Tone surfaces, hierarchy, press feedback, bubbles and shared inspector controls
+// (`docs/plans/2026-12-16-tone-ui-redesign.md` §2–§3, `src/personal/tone.css`, `motion.css`).
+
+// MARK: - Radius & Motion
+
+enum ToneRadius {
+    static let sm: CGFloat = 6
+    static let md: CGFloat = 10
+    static let lg: CGFloat = 16
+    static let xl: CGFloat = 22
+}
+
+enum ToneAnimation {
+    static func standard(reduceMotion: Bool) -> Animation {
+        reduceMotion ? .linear(duration: 0.12) : .timingCurve(0.23, 1, 0.32, 1, duration: 0.20)
+    }
+
+    static func sheet(reduceMotion: Bool) -> Animation {
+        reduceMotion ? .linear(duration: 0.14) : .timingCurve(0.16, 1, 0.3, 1, duration: 0.30)
+    }
+
+    static func tactile(reduceMotion: Bool) -> Animation {
+        reduceMotion ? .linear(duration: 0.12) : .timingCurve(0.22, 1.08, 0.36, 1, duration: 0.38)
+    }
+}
+
+enum TonePressTarget {
+    case button
+    case row
+    case icon
+
+    var scale: CGFloat {
+        switch self {
+        case .button: 0.96
+        case .row: 0.985
+        case .icon: 0.94
+        }
+    }
+}
+
+/// Quick press-down (90ms) and damped release (200ms); collapses to an opacity fade under Reduce Motion.
+struct TonePressStyle: ButtonStyle {
+    let target: TonePressTarget
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    init(_ target: TonePressTarget = .button) {
+        self.target = target
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && isEnabled
+        configuration.label
+            .scaleEffect(!reduceMotion && pressed ? target.scale : 1)
+            .opacity(reduceMotion && pressed ? 0.82 : 1)
+            .animation(
+                reduceMotion
+                    ? .linear(duration: 0.10)
+                    : (pressed
+                        ? .timingCurve(0.23, 1, 0.32, 1, duration: 0.09)
+                        : .timingCurve(0.22, 1.04, 0.36, 1, duration: 0.20)),
+                value: pressed
+            )
+    }
+}
 
 // MARK: - Surfaces
 
 enum GlassLift { case float, card, none }
 
-/// A translucent panel: material, tint, a light edge and a soft shadow. Reduce Transparency swaps it for an opaque fill.
+/// A translucent floating overlay (menus, popovers, toasts). Sidebars and content panes stay opaque.
+/// Reduce Transparency swaps the material for an opaque card fill.
 struct GlassSurface<S: InsettableShape>: ViewModifier {
     let shape: S
     var strong = false
@@ -27,24 +94,81 @@ struct GlassSurface<S: InsettableShape>: ViewModifier {
                     shape.fill(strong ? Theme.glassStrong : Theme.glass)
                 }
             }
-            .overlay { shape.strokeBorder(Theme.glassEdge, lineWidth: 1) }
-            .shadow(color: Theme.shadowInk.opacity(lift == .none ? 0 : dark ? 0.4 : 0.13), radius: lift == .float ? 22 : 12, y: lift == .float ? 14 : 8)
-            .shadow(color: Theme.shadowInk.opacity(lift == .none ? 0 : dark ? 0.25 : 0.06), radius: 3, y: 2)
+            .overlay {
+                shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: Theme.shadowInk.opacity(lift == .none ? 0 : dark ? 0.52 : 0.14), radius: lift == .float ? 20 : 12, y: lift == .float ? 12 : 6)
+            .shadow(color: Theme.shadowInk.opacity(lift == .none ? 0 : dark ? 0.30 : 0.06), radius: 2.5, y: 1.5)
     }
 }
 
-/// An opaque card with a subtle border and soft card shadow (message bubbles, document cards, journal tiles).
+/// An opaque paper card with a 0.5pt hairline ring and layered soft shadow (no stacked 1pt border).
 struct CardSurface<S: InsettableShape>: ViewModifier {
     let shape: S
     var fill: Color = Theme.card
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
+        let dark = scheme == .dark
         content
-            .background(shape.fill(fill))
-            .overlay { shape.strokeBorder(Theme.border, lineWidth: 1) }
-            .shadow(color: Theme.shadowInk.opacity(scheme == .dark ? 0.28 : 0.055), radius: 14, y: 6)
-            .shadow(color: Theme.shadowInk.opacity(scheme == .dark ? 0.25 : 0.04), radius: 1.5, y: 1)
+            .background {
+                if dark {
+                    shape.fill(fill.shadow(.inner(color: Color.white.opacity(0.05), radius: 0, y: 1)))
+                } else {
+                    shape.fill(fill)
+                }
+            }
+            .overlay {
+                shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: Theme.shadowInk.opacity(dark ? 0.42 : 0.08), radius: 14, y: 6)
+            .shadow(color: Theme.shadowInk.opacity(dark ? 0.30 : 0.04), radius: 1.5, y: 1)
+    }
+}
+
+/// A raised control or selected sidebar row: 0.5pt hairline ring plus a crisp short shadow.
+struct RaisedSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    var fill: Color = Theme.thumb
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        let dark = scheme == .dark
+        content
+            .background {
+                if dark {
+                    shape.fill(fill.shadow(.inner(color: Color.white.opacity(0.05), radius: 0, y: 1)))
+                } else {
+                    shape.fill(fill)
+                }
+            }
+            .overlay {
+                shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: Theme.shadowInk.opacity(dark ? 0.46 : 0.06), radius: 3, y: 1.5)
+            .shadow(color: Theme.shadowInk.opacity(dark ? 0.28 : 0.05), radius: 1, y: 0.5)
+    }
+}
+
+/// A recessed trough for segmented controls and search fields (`--trough` + `--recessed`).
+struct RecessedSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    var fill: Color = Theme.trough
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        let dark = scheme == .dark
+        content
+            .background(
+                shape.fill(fill.shadow(.inner(color: Color.black.opacity(dark ? 0.35 : 0.08), radius: 1, y: 1)))
+            )
+            .overlay {
+                shape.strokeBorder(dark ? Color.white.opacity(0.06) : Color(hex: 0x1A1A17).opacity(0.06), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
@@ -55,17 +179,79 @@ extension View {
     func cardSurface<S: InsettableShape>(_ shape: S, fill: Color = Theme.card) -> some View {
         modifier(CardSurface(shape: shape, fill: fill))
     }
+    func raisedSurface<S: InsettableShape>(_ shape: S, fill: Color = Theme.thumb) -> some View {
+        modifier(RaisedSurface(shape: shape, fill: fill))
+    }
+    func recessedSurface<S: InsettableShape>(_ shape: S, fill: Color = Theme.trough) -> some View {
+        modifier(RecessedSurface(shape: shape, fill: fill))
+    }
 }
 
-/// Bubble outlines: 18pt corners, with the 6pt tail corner on the last message of a group (`theme.css`).
+/// Recessed segmented control with a raised paper thumb that slides across (`motion.css` `.seg`).
+struct ToneSegmentedControl<Option: Hashable, Label: View>: View {
+    let options: [Option]
+    let selection: Option
+    var vertical = false
+    var expandItems = false
+    let onSelect: (Option) -> Void
+    @ViewBuilder let label: (Option, Bool) -> Label
+    @Namespace private var thumbNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let layout = vertical
+            ? AnyLayout(VStackLayout(spacing: 2))
+            : AnyLayout(HStackLayout(spacing: 2))
+        layout {
+            ForEach(options, id: \.self) { option in
+                let active = option == selection
+                Button {
+                    if option == selection {
+                        onSelect(option)
+                        return
+                    }
+                    withAnimation(ToneAnimation.tactile(reduceMotion: reduceMotion)) {
+                        onSelect(option)
+                    }
+                } label: {
+                    label(option, active)
+                        .frame(maxWidth: expandItems && !vertical ? .infinity : nil)
+                        .background {
+                            if active {
+                                if reduceMotion {
+                                    Capsule()
+                                        .fill(Color.clear)
+                                        .raisedSurface(Capsule())
+                                        .transition(.opacity)
+                                } else {
+                                    Capsule()
+                                        .fill(Color.clear)
+                                        .raisedSurface(Capsule())
+                                        .matchedGeometryEffect(id: "tone-seg-thumb", in: thumbNamespace)
+                                }
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(TonePressStyle(.button))
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .id(vertical)
+        .padding(3)
+        .recessedSurface(Capsule())
+    }
+}
+
+/// Bubble outlines matching `src/personal/tone.css` (20pt outer corners, 7pt top corner on the sender's side).
 enum Bubble {
     static func assistant(tail: Bool) -> UnevenRoundedRectangle {
-        UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: tail ? 6 : 18, bottomTrailingRadius: 18, topTrailingRadius: 18, style: .continuous)
+        UnevenRoundedRectangle(topLeadingRadius: 7, bottomLeadingRadius: 20, bottomTrailingRadius: 20, topTrailingRadius: 20, style: .continuous)
     }
-    static let user = UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: 18, bottomTrailingRadius: 6, topTrailingRadius: 18, style: .continuous)
+    static let user = UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 20, topTrailingRadius: 7, style: .continuous)
 }
 
-/// A round glass icon button (header actions, toolbars). Active state uses soft brand fill + border like Web.
+/// Flat icon button for header actions and toolbars (`tone.css:132-137`).
 struct RoundGlassButton: View {
     let symbol: String
     let label: String
@@ -73,27 +259,31 @@ struct RoundGlassButton: View {
     var badgeDot = false
     var size: CGFloat = 34
     let action: () -> Void
+    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: size * 0.42, weight: .medium))
-                .foregroundStyle(selected ? Theme.brand : Theme.foreground)
+                .foregroundStyle(selected || hovering ? Theme.foreground : Theme.muted)
                 .frame(width: size, height: size)
-                .background { Circle().fill(selected ? Theme.brandSoft : .clear) }
-                .glass(Circle(), strong: selected, lift: .card)
-                .overlay { if selected { Circle().strokeBorder(Theme.brand.opacity(0.45), lineWidth: 1) } }
+                .background {
+                    Circle().fill(selected || hovering ? Theme.wash : .clear)
+                }
                 .overlay(alignment: .topTrailing) {
                     if badgeDot {
                         Circle()
                             .fill(Theme.brand)
                             .frame(width: 7.5, height: 7.5)
                             .overlay(Circle().stroke(Theme.card, lineWidth: 1.5))
-                            .offset(x: -1, y: 1)
+                            .offset(x: -2, y: 2)
                     }
                 }
                 .contentShape(Circle())
         }
-        .plainActionFeedback()
+        .buttonStyle(TonePressStyle(.icon))
+        #if os(macOS)
+        .onHover { hovering = $0 }
+        #endif
         .help(label).accessibilityLabel(label)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -116,15 +306,10 @@ extension AgentAppearance {
     var accent: Color { Color(hex: accentHex) }
 }
 
-/// The unified NexBot Bright-Blue user bubble gradient (`--me-a` to `--me-b` in `src/personal/theme.css`).
+/// Flat ink user bubble fill retained under the legacy `LinearGradient` signature for iOS compatibility.
 func userBubbleGradient(accentHex: UInt32 = Theme.defaultAccent, dark: Bool) -> LinearGradient {
-    let top: UInt32 = dark ? 0x4678F2 : 0x4B81F8
-    let bottom: UInt32 = dark ? 0x2B59D4 : 0x2D60E5
-    return LinearGradient(
-        colors: [Color(hex: top), Color(hex: bottom)],
-        startPoint: UnitPoint(x: 0.33, y: 0),
-        endPoint: UnitPoint(x: 0.67, y: 1)
-    )
+    let color = Color(hex: dark ? 0xE9E8E3 : 0x1A1A17)
+    return LinearGradient(colors: [color, color], startPoint: .top, endPoint: .bottom)
 }
 
 /// `color-mix(in srgb, a weight, b)`.
@@ -136,11 +321,11 @@ func mixHex(_ a: UInt32, _ b: UInt32, _ weight: Double) -> UInt32 {
     return channel(16) << 16 | channel(8) << 8 | channel(0)
 }
 
-/// Text colour of chat Markdown; white inside the user bubble.
+/// Text colour of chat Markdown; `Theme.onUserBubble` inside the user bubble.
 private struct ChatInkKey: EnvironmentKey { static let defaultValue: Color = Theme.foreground }
 private struct ChatOnAccentKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
-    /// True inside the user bubble, where code spans and links sit on the identity colour.
+    /// True inside the user bubble, where code spans and links sit on the ink bubble.
     var chatOnAccent: Bool {
         get { self[ChatOnAccentKey.self] }
         set { self[ChatOnAccentKey.self] = newValue }
@@ -167,6 +352,7 @@ struct DocumentCard<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @State private var open = false
     @State private var measuredTall: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let clamp: CGFloat = 230
     private var tall: Bool { measuredTall ?? initiallyTall }
     private var clamped: Bool { tall && !open }
@@ -177,8 +363,8 @@ struct DocumentCard<Content: View>: View {
             if !outline.isEmpty {
                 OutlineFlow(spacing: 6) {
                     ForEach(Array(outline.enumerated()), id: \.offset) { _, title in
-                        Button { withAnimation(.easeOut(duration: 0.2)) { open = true } } label: {
-                            Text(title).font(.system(size: 11.5)).lineLimit(1).foregroundStyle(Theme.muted)
+                        Button { withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) { open = true } } label: {
+                            Text(title).font(Theme.font(12)).lineLimit(1).foregroundStyle(Theme.muted)
                                 .padding(.horizontal, 10).padding(.vertical, 3)
                                 .background(Theme.wash, in: Capsule()).contentShape(Capsule())
                         }
@@ -203,12 +389,12 @@ struct DocumentCard<Content: View>: View {
                 }
                 .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, tall ? 4 : 14)
             if tall {
-                Button { withAnimation(.easeOut(duration: 0.2)) { open.toggle() } } label: {
+                Button { withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) { open.toggle() } } label: {
                     HStack(spacing: 4) {
                         Text(open ? "收起" : "展开全文")
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(open ? 180 : 0))
                     }
-                    .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                    .font(Theme.font(12)).foregroundStyle(Theme.muted)
                     .padding(.horizontal, 6).padding(.vertical, 4).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -310,21 +496,21 @@ struct ToolCapsuleLabel: View {
             if !summary.symbols.isEmpty {
                 HStack(spacing: -5) {
                     ForEach(summary.symbols, id: \.self) { symbol in
-                        Image(systemName: symbol).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.identityAccent)
+                        Image(systemName: symbol).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.muted)
                             .frame(width: 22, height: 22)
-                            .background(Theme.card, in: Circle())
-                            .overlay(Circle().strokeBorder(Theme.glassStrong, lineWidth: 2))
+                            .background(Theme.secondary, in: Circle())
+                            .overlay(Circle().strokeBorder(Theme.card, lineWidth: 2))
                     }
                 }
                 .accessibilityHidden(true)
             }
             (Text("\(summary.count) 项操作") + (summary.failed > 0 ? Text(" · \(summary.failed) 项失败").foregroundStyle(Theme.danger) : Text("")))
-                .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                .font(Theme.font(12)).foregroundStyle(Theme.muted)
             Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.muted)
                 .rotationEffect(.degrees(expanded ? 180 : 0)).accessibilityHidden(true)
         }
         .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 5)
-        .glass(Capsule(), lift: .none)
+        .raisedSurface(Capsule(), fill: Theme.card)
         .contentShape(Capsule())
         .accessibilityElement(children: .combine)
         .accessibilityLabel("执行记录 \(summary.count) 项操作" + (summary.failed > 0 ? "，\(summary.failed) 项失败" : ""))
@@ -333,41 +519,25 @@ struct ToolCapsuleLabel: View {
 
 // MARK: - Inspector parts
 
-/// Segmented rounded-rect tabs of the agent panel (`theme.css:865-880`).
+/// Recessed pill segmented tabs of the agent panel (`tone.css:313-327`).
 struct PillTabs<T: Hashable>: View {
     let items: [T]
     let title: (T) -> String
     @Binding var selection: T
 
     var body: some View {
-        let outer = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let inner = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        HStack(spacing: 2) {
-            ForEach(items, id: \.self) { item in
-                let on = selection == item
-                Button { withAnimation(.easeOut(duration: 0.15)) { selection = item } } label: {
-                    Text(title(item)).font(.system(size: 12.5, weight: on ? .semibold : .medium))
-                        .foregroundStyle(on ? Theme.brandInk : Theme.muted)
-                        .frame(maxWidth: .infinity).padding(.vertical, 6)
-                        .background {
-                            if on {
-                                inner.fill(Theme.card)
-                                    .overlay(inner.strokeBorder(Theme.border, lineWidth: 0.8))
-                                    .shadow(color: Theme.shadowInk.opacity(0.08), radius: 2.5, y: 1)
-                            }
-                        }
-                        .contentShape(inner)
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(on ? .isSelected : [])
-            }
+        ToneSegmentedControl(options: items, selection: selection, expandItems: true) { item in
+            selection = item
+        } label: { item, on in
+            Text(title(item))
+                .font(Theme.font(12.5, weight: on ? .semibold : .medium))
+                .foregroundStyle(on ? Theme.foreground : Theme.muted)
+                .padding(.vertical, 6)
         }
-        .padding(3)
-        .background(Theme.wash, in: outer)
     }
 }
 
-/// A large avatar with a soft NexBot bright-blue halo (`theme.css:859-864`).
+/// A large avatar with a subtle neutral halo.
 struct HeroHalo<Content: View>: View {
     let accent: Color
     @ViewBuilder let content: () -> Content
@@ -377,9 +547,9 @@ struct HeroHalo<Content: View>: View {
     var body: some View {
         ZStack {
             Circle()
-                .fill(RadialGradient(colors: [Theme.brand.opacity(0.22), .clear], center: .center, startRadius: 0, endRadius: 56))
+                .fill(RadialGradient(colors: [Theme.foreground.opacity(0.07), .clear], center: .center, startRadius: 0, endRadius: 56))
                 .frame(width: 124, height: 124).blur(radius: 6)
-                .scaleEffect(pulse ? 1.05 : 0.96).opacity(pulse ? 1 : 0.78)
+                .scaleEffect(reduceMotion ? 1 : (pulse ? 1.05 : 0.96)).opacity(pulse ? 1 : 0.78)
             content()
         }
         .frame(width: 132, height: 132)
@@ -389,6 +559,31 @@ struct HeroHalo<Content: View>: View {
         }
     }
 }
+
+#if os(macOS)
+/// Local keyDown monitor for Esc (53) and Return/Enter (36, 76) on macOS approval and request cards.
+@MainActor
+final class ToneRequestKeyMonitor {
+    private var token: Any?
+
+    func install(_ handler: @escaping @MainActor (_ keyCode: UInt16) -> Bool) {
+        remove()
+        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let code = event.keyCode
+            guard code == 53 || code == 36 || code == 76 else { return event }
+            let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            guard flags.isEmpty else { return event }
+            let handled = MainActor.assumeIsolated { handler(code) }
+            return handled ? nil : event
+        }
+    }
+
+    func remove() {
+        if let token { NSEvent.removeMonitor(token) }
+        token = nil
+    }
+}
+#endif
 
 /// Tone of a run status.
 enum RunTone { case success, warn, live, pending }

@@ -100,7 +100,7 @@ struct NativeGroupAvatar: View {
                             AgentAvatar(appearance: .of(bot, in: workspace.bots), size: cell)
                         } else {
                             Text(id == nil ? workspace.account?.initial ?? "我" : "助")
-                                .font(.system(size: max(6, cell * 0.55), weight: .medium))
+                                .font(Theme.font(max(6, cell * 0.55), weight: .medium))
                                 .foregroundStyle(Theme.brand).frame(width: cell, height: cell)
                                 .background(Theme.brand.opacity(0.12), in: RoundedRectangle(cornerRadius: cell * 0.2))
                         }

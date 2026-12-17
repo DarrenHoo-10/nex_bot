@@ -8,7 +8,6 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
@@ -72,26 +71,22 @@ struct MainView: View {
     }
 
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
-        if ui.page != .library && ui.page != .me {
+        if ui.page != .library {
             let expandedWidth = min(ui.railWidth, widthLimit)
             ZStack(alignment: .trailing) {
-                ContactsList(workspace: workspace, agents: agents)
-                    .frame(width: ui.railOpen ? expandedWidth : 74)
+                ContactsList(
+                    workspace: workspace,
+                    agents: agents,
+                    botUnread: totalBotUnread,
+                    agentWaiting: agentWaitingCount
+                )
+                    .frame(width: ui.railOpen ? expandedWidth : 68)
                     .padding(.top, topInset)
-                    .background {
-                        if ui.agentsVisible {
-                            Theme.nexAgentNav
-                        } else {
-                            ZStack {
-                                Rectangle().fill(.ultraThinMaterial)
-                                Theme.sidebar
-                            }
-                        }
-                    }
+                    .background(Theme.sidebar.ignoresSafeArea())
                     .overlay(alignment: .trailing) {
                         Rectangle()
-                            .fill(ui.agentsVisible ? Theme.nexAgentBorder : Theme.border)
-                            .frame(width: 1)
+                            .fill(Theme.border)
+                            .frame(width: 0.5)
                     }
                 if ui.railOpen {
                     Color.clear
@@ -142,8 +137,7 @@ struct MainView: View {
         }()
         let hasRightDrawer = reading || previewingCard != nil
         let showPinnedPane = !visiblePinnedSessions.isEmpty
-        let navRailWidth: CGFloat = ui.navRailOpen ? 64 : 0
-        let contentWidth = max(320, windowWidth - navRailWidth)
+        let contentWidth = max(320, windowWidth)
         let readerWidth = min(560, max(248, contentWidth * 0.32))
         let pinnedWidth = min(540, max(320, contentWidth * 0.38))
         let allowsInspector = !hasRightDrawer || contentWidth >= 1380
@@ -153,54 +147,51 @@ struct MainView: View {
             ? max(340 + reserved, 260 + pinnedWidth)
             : hasRightDrawer ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
         let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, contentWidth - required))
+        let modeTransition: AnyTransition = reduceMotion
+            ? .opacity
+            : .asymmetric(
+                insertion: .opacity.combined(with: .offset(x: ui.agentsVisible ? 8 : -8)),
+                removal: .opacity
+            )
+        let trailingDrawerTransition: AnyTransition = reduceMotion
+            ? .opacity
+            : .move(edge: .trailing).combined(with: .opacity)
         return HStack(spacing: 0) {
-            if ui.navRailOpen {
-                WorkspaceNavRail(
-                    active: ui.rootTab,
-                    botUnread: totalBotUnread,
-                    agentWaiting: agentWaitingCount,
-                    initial: workspace.account?.initial ?? "N",
-                    connected: workspace.connection == .connected,
-                    onCollapse: { ui.navRailOpen = false },
-                    onSelect: { ui.selectTab($0) }
-                )
-                .padding(.top, topInset)
-            }
             contactRail(widthLimit: widthLimit, topInset: topInset)
             VStack(spacing: 0) {
-                Group {
-                    switch ui.page {
-                    case .todos:
-                        TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.page = .conversation; workspace.select(id) }
-                    case .library:
-                        MemoryLibraryView(workspace: workspace, initialItemID: ui.libraryItemID) {
-                            ui.libraryItemID = nil
-                            ui.page = .conversation
+                ZStack {
+                    Group {
+                        switch ui.page {
+                        case .todos:
+                            TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.page = .conversation; workspace.select(id) }
+                        case .library:
+                            MemoryLibraryView(workspace: workspace, initialItemID: ui.libraryItemID) {
+                                ui.libraryItemID = nil
+                                ui.page = .conversation
+                            }
+                            .background(Theme.card)
+                        case .agents:
+                            AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                        case .conversation:
+                            if let id = workspace.selectedBotID, workspace.bot(id) != nil {
+                                if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
+                                else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
+                            } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
+                            else { EmptyChat(noAgents: false) }
                         }
-                        .background(Theme.card)
-                    case .agents:
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, boardOpen: Bindable(ui).agentBoard, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
-                    case .me:
-                        MacMeView(workspace: workspace)
-                    case .conversation:
-                        if let id = workspace.selectedBotID, workspace.bot(id) != nil {
-                            if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                            else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
-                        } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
-                        else { EmptyChat(noAgents: false) }
                     }
+                    .id(ui.rootTab)
+                    .transition(modeTransition)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .clipped()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 UpdateBanner()
                 NoticeBanner(workspace: workspace)
             }
             .padding(.top, topInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                if ui.agentsVisible {
-                    Theme.nexAgentCanvas.ignoresSafeArea()
-                }
-            }
+            .background(Theme.card.ignoresSafeArea())
             if reading, let reader {
                 ChatFileReader(workspace: workspace, botID: reader.botID, target: reader.target) { AgentUI.shared.reader = nil }
                     .id(reader.target)
@@ -229,16 +220,11 @@ struct MainView: View {
                 InspectorView(workspace: workspace, botID: id)
                     .frame(width: inspectorWidth)
                     .padding(.top, topInset)
-                    .background {
-                        ZStack {
-                            Rectangle().fill(.ultraThinMaterial)
-                            Theme.sidebar
-                        }
-                    }
+                    .background(Theme.card.ignoresSafeArea())
                     .overlay(alignment: .leading) {
                         Rectangle().fill(Theme.border).frame(width: 1)
                     }
-                    .transition(.opacity)
+                    .transition(trailingDrawerTransition)
             }
             if showPinnedPane {
                 AgentPinnedSessionsPane(
@@ -262,33 +248,22 @@ struct MainView: View {
                 .overlay(alignment: .leading) {
                     Rectangle().fill(Theme.nexAgentBorder).frame(width: 1)
                 }
-                .transition(.opacity)
+                .transition(trailingDrawerTransition)
             }
         }
         .agentMultiSessionActions(agentMultiActions)
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
-        let motion: Animation? = reduceMotion ? nil : .easeOut(duration: 0.15)
+        let motion = ToneAnimation.sheet(reduceMotion: reduceMotion)
         GeometryReader { proxy in
             // A hidden title bar can still report a safe area. Only add the missing clearance.
             columns(windowWidth: proxy.size.width, topInset: max(0, 36 - proxy.safeAreaInsets.top))
         }
-        .background { WorkspaceSurface(kind: ui.agentsVisible ? .nexAgent : .stage) }
-        .overlay(alignment: .leading) {
-            if !ui.navRailOpen {
-                WorkspaceNavRailExpandHandle(
-                    agentSurface: ui.agentsVisible,
-                    botUnread: ui.rootTab != .bot ? totalBotUnread : 0,
-                    agentWaiting: ui.rootTab != .agent ? agentWaitingCount : 0,
-                    onExpand: { ui.navRailOpen = true }
-                )
-            }
-        }
-        .animation(motion, value: ui.navRailOpen)
+        .background { WorkspaceSurface(kind: .stage) }
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
+        .animation(motion, value: ui.rootTab)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
         .onChange(of: pinnedScope, initial: true) { _, scope in
             guard let scope else { return }
@@ -447,8 +422,8 @@ private struct EmptyChat: View {
     var body: some View {
         VStack(spacing: 8) {
             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 28)).foregroundStyle(Theme.muted)
-            Text(noAgents ? "还没有 Agent" : "选择一个 Agent").font(.system(size: 15, weight: .semibold))
-            Text(noAgents ? "请先在 Core 中创建 Agent。" : "从左侧选择会话。").font(.system(size: 12)).foregroundStyle(Theme.muted)
+            Text(noAgents ? "还没有 Agent" : "选择一个 Agent").font(Theme.font(15, weight: .semibold))
+            Text(noAgents ? "请先在 Core 中创建 Agent。" : "从左侧选择会话。").font(Theme.font(12)).foregroundStyle(Theme.muted)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -461,7 +436,7 @@ struct NoticeBanner: View {
         if let notice = workspace.notice {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(notice).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                Text(notice).font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
             .padding(.horizontal, 16).padding(.vertical, 7)
             .glass(Capsule(), strong: true, lift: .card)
@@ -510,12 +485,12 @@ func message(of error: Error) -> String {
                       let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
                       let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { mbLog("snapshot ERR no image"); break }
                 do { try png.write(to: URL(fileURLWithPath: arg)); mbLog("snapshot \(arg) \(image.width)x\(image.height)") } catch { mbLog("snapshot ERR \(error)") }
-            case "accountmenu": ui.selectTab(.me)
+            case "accountmenu": ui.accountMenuOpen = true
             case "tab":
                 switch arg {
                 case "bot": ui.selectTab(.bot)
                 case "agent": ui.selectTab(.agent)
-                case "me": ui.selectTab(.me)
+                case "me": ui.accountMenuOpen = true
                 default: break
                 }
             case "logoutcancel": ui.logoutConfirmOpen = false
@@ -567,7 +542,7 @@ func message(of error: Error) -> String {
                     if let n = f.count > 1 ? Int(f[1]) : 0, page.results.indices.contains(n) { workspace.openSearchResult(page.results[n]) }
                 } catch { mbLog("searchopen ERR \(message(of: error))") }
             case "latest": if let id = workspace.selectedBotID { workspace.showLatest(botID: id) }
-            case "dark", "light", "system": UserDefaults.standard.set(parts[0], forKey: AppearanceOverride.key)
+            case "dark", "light", "system": UserDefaults.standard.set(parts[0], forKey: AppAppearance.storageKey)
             default: break
             }
         }

@@ -4,6 +4,7 @@ import NexClientKit
 struct ComposerModelLabel: View {
     let workspace: WorkspaceStore
     let bot: Bot?
+    @State private var hovering = false
 
     var body: some View {
         let choice = bot.flatMap { workspace.agentModelChoice($0.id) }
@@ -11,21 +12,23 @@ struct ComposerModelLabel: View {
         let model = (choice?.model.isEmpty == false ? choice?.model : connection?.defaultModel) ?? workspace.state?.config?.defaultModel ?? ""
         let name = model.isEmpty ? "未连接模型" : (connection?.displayName(model) ?? model)
         let effort = ReasoningLevel.chatLevel(choice?.reasoning).label
-        HStack(spacing: 3) {
+        HStack(spacing: 4) {
             Text(name).lineLimit(1).truncationMode(.tail)
             #if os(macOS)
             if !model.isEmpty { Text(effort).foregroundStyle(Theme.muted).fixedSize() }
-            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold))
+            Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.muted)
             #endif
         }
-        .font(.system(size: 12))
-        .foregroundStyle(Theme.nexAgentMuted)
+        .font(Theme.font(13, weight: .medium))
+        .foregroundStyle(hovering ? Theme.foreground : Theme.foreground.opacity(0.78))
         #if os(iOS)
         .frame(maxWidth: 110, alignment: .trailing).frame(height: 34)
         #else
-        .padding(.horizontal, 6).frame(height: 28)
+        .padding(.horizontal, 8).frame(height: 32)
+        .background(hovering ? Theme.wash : .clear, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+        .onHover { hovering = $0 }
         #endif
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
         .accessibilityLabel("选择模型")
         .accessibilityValue(model.isEmpty ? name : "\(name) · \(effort)")
     }

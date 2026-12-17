@@ -26,7 +26,7 @@ struct AgentAttentionBadgeView: View {
         case .tag(let text, let tone):
             let style = colors(for: tone)
             Text(text)
-                .font(.system(size: 11, weight: .medium))
+                .font(Theme.font(11, weight: .medium))
                 .foregroundStyle(style.fg)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
@@ -71,7 +71,7 @@ struct AgentOwnerAvatar: View {
                     .fill(Theme.nexAgentSoft)
                     .overlay {
                         Text(initial)
-                            .font(.system(size: 10, weight: .medium))
+                            .font(Theme.font(10, weight: .medium))
                             .foregroundStyle(Theme.nexAgentInk)
                     }
                     .frame(width: 16, height: 16)
@@ -103,7 +103,7 @@ struct AgentOwnerPickerSheet: View {
         VStack(spacing: 0) {
             HStack {
                 Text(title)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(Theme.font(14, weight: .semibold))
                     .foregroundStyle(Theme.nexAgentInk)
                 Spacer()
                 Button("取消") { dismiss() }
@@ -147,7 +147,7 @@ struct AgentOwnerPickerSheet: View {
                             HStack(spacing: 10) {
                                 AgentAvatar(appearance: .of(bot, in: bots), size: 22)
                                 Text(bot.name)
-                                    .font(.system(size: 13.5))
+                                    .font(Theme.font(13.5))
                                     .foregroundStyle(Theme.nexAgentInk)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
@@ -226,10 +226,10 @@ struct AgentSessionOwnerBar: View {
                         ForEach(Array(dispatch.doneWhen.enumerated()), id: \.offset) { _, item in
                             HStack(alignment: .top, spacing: 6) {
                                 Text("•")
-                                    .font(.system(size: 12))
+                                    .font(Theme.font(12))
                                     .foregroundStyle(Theme.nexAgentMuted)
                                 Text(item)
-                                    .font(.system(size: 12.5))
+                                    .font(Theme.font(12.5))
                                     .foregroundStyle(Theme.nexAgentMuted)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -242,7 +242,7 @@ struct AgentSessionOwnerBar: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         if let question = dispatch.question, !question.isEmpty {
                             Text(question)
-                                .font(.system(size: 13))
+                                .font(Theme.font(13))
                                 .foregroundStyle(Theme.nexAgentInk)
                                 .lineLimit(3)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -251,7 +251,7 @@ struct AgentSessionOwnerBar: View {
                         Button("去回复") {
                             onOpenBot(owner.botId)
                         }
-                        .font(.system(size: 13, weight: .medium))
+                        .font(Theme.font(13, weight: .medium))
                         .foregroundStyle(Theme.nexAgentAccent)
                         .buttonStyle(.plain)
                         .fixedSize()
@@ -276,7 +276,7 @@ struct AgentSessionOwnerBar: View {
             HStack(spacing: 6) {
                 AgentOwnerAvatar(botId: owner.botId, name: owner.name, bots: bots)
                 Text("\(owner.name) 负责")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(Theme.font(13, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
             }
@@ -291,7 +291,7 @@ struct AgentSessionOwnerBar: View {
             criteriaExpanded.toggle()
         } label: {
             Text("完成标准")
-                .font(.system(size: 12.5, weight: .medium))
+                .font(Theme.font(12.5, weight: .medium))
                 .foregroundStyle(Theme.nexAgentAccent)
                 .contentShape(Rectangle())
         }
@@ -347,7 +347,7 @@ struct AgentSessionOwnerBar: View {
             if let dispatch = view.dispatch {
                 if !dispatch.title.isEmpty {
                     Text("· \(dispatch.title)")
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -377,7 +377,7 @@ struct AgentSessionOwnerBar: View {
                 HStack(spacing: 6) {
                     if !dispatch.title.isEmpty {
                         Text(dispatch.title)
-                            .font(.system(size: 12.5))
+                            .font(Theme.font(12.5))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(1)
                             .truncationMode(.tail)

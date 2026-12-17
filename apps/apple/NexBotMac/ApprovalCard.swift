@@ -1,14 +1,21 @@
 import SwiftUI
+import AppKit
 import NexClientKit
 
-/// Pending tool approval with approve / deny, shown above the composer.
+/// Pending tool approval shown above the composer (`request-cards.css`):
+/// paper card with 0.5pt hairline and soft shadow; buttons ordered 拒绝 · 始终允许 · 允许一次 (ink).
+/// Responds to Esc (deny) and Return/Enter (allow once) when not actively composing text.
 struct ApprovalCard: View {
     let workspace: WorkspaceStore
     let approval: Approval
     var jobTitle: String? = nil
-    @State private var busy = false
+    @State private var busyChoice: String? = nil
     @State private var error: String?
     @State private var showArguments = false
+    @State private var keyMonitor = ToneRequestKeyMonitor()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var busy: Bool { busyChoice != nil }
 
     /// Pretty arguments; memory.forget also lists the 清理范围 from the authorization snapshot.
     private var argumentsText: String {
@@ -38,52 +45,121 @@ struct ApprovalCard: View {
     }
 
     private var standardCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
             Text("\(botName) 需要你的批准" + (jobTitle.map { " · 后台任务「\($0)」" } ?? ""))
-                .font(.system(size: 13, weight: .semibold))
-            Text(approval.rememberLabel ?? approval.title).font(.system(size: 11)).foregroundStyle(Theme.muted)
-            Button { showArguments.toggle() } label: {
+                .font(Theme.font(14, weight: .semibold))
+                .foregroundStyle(Theme.foreground)
+            Text(approval.rememberLabel ?? approval.title)
+                .font(Theme.font(13))
+                .foregroundStyle(Theme.muted)
+            Button {
+                withAnimation(ToneAnimation.standard(reduceMotion: reduceMotion)) {
+                    showArguments.toggle()
+                }
+            } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).rotationEffect(.degrees(showArguments ? 90 : 0))
-                    Text("查看具体操作").font(.system(size: 11))
+                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).rotationEffect(.degrees(showArguments ? 90 : 0))
+                    Text("查看具体操作").font(Theme.font(12.5))
                 }
                 .foregroundStyle(Theme.muted).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .padding(.top, 2)
             if showArguments {
                 ScrollView([.vertical, .horizontal]) {
                     Text(argumentsText.isEmpty ? "无参数" : argumentsText)
-                        .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                        .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                        .foregroundStyle(Theme.foreground)
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 160)
-                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                .padding(.top, 2)
             }
-            HStack(spacing: 8) {
-                Button("允许一次") { decide(true) }.buttonStyle(ConversationActionButtonStyle())
-                if approval.canRemember {
-                    Button("始终允许") { decide(true, remember: true) }.buttonStyle(ConversationActionButtonStyle())
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                Button { decide(false, key: "deny") } label: {
+                    actionLabel("拒绝", hint: "Esc", spinning: busyChoice == "deny")
                 }
-                Button("拒绝") { decide(false) }.buttonStyle(ConversationActionButtonStyle(tone: .dark))
+                .buttonStyle(ConversationActionButtonStyle(tone: .dark))
+                if approval.canRemember {
+                    Button { decide(true, remember: true, key: "always") } label: {
+                        actionLabel("始终允许", hint: nil, spinning: busyChoice == "always")
+                    }
+                    .buttonStyle(ConversationActionButtonStyle(tone: .light))
+                }
+                Button { decide(true, key: "once") } label: {
+                    actionLabel("允许一次", hint: "↩", spinning: busyChoice == "once")
+                }
+                .buttonStyle(ConversationActionButtonStyle(tone: .ink))
             }
             .disabled(busy)
-            if busy { ProgressView().controlSize(.small) }
-            if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            .padding(.top, 6)
+            if let error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
         }
-        .padding(14)
+        .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.approval, lineWidth: 1))
+        .cardSurface(shape, fill: Theme.card)
+        .onAppear {
+            keyMonitor.install { code in handleKey(code) }
+        }
+        .onChange(of: approval.id) { _, _ in
+            keyMonitor.install { code in handleKey(code) }
+        }
+        .onDisappear {
+            keyMonitor.remove()
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approval-card")
     }
 
-    private func decide(_ allow: Bool, remember: Bool = false) {
-        busy = true; error = nil
+    private func actionLabel(_ title: String, hint: String?, spinning: Bool) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+            if let hint {
+                Text(hint)
+                    .font(Theme.font(11.5))
+                    .opacity(0.55)
+            }
+        }
+        .opacity(spinning ? 0 : 1)
+        .overlay {
+            if spinning {
+                ProgressView().controlSize(.small).scaleEffect(0.72)
+            }
+        }
+    }
+
+    private func handleKey(_ code: UInt16) -> Bool {
+        guard !busy else { return false }
+        guard workspace.approvals.first(where: { $0.botID == approval.botID && !$0.isPlanProposal })?.id == approval.id else {
+            return false
+        }
+        guard let window = NSApp.keyWindow, !(window is NSPanel), window.attachedSheet == nil, window.sheetParent == nil else {
+            return false
+        }
+        if let textView = window.firstResponder as? NSTextView {
+            if textView.hasMarkedText() || !textView.string.isEmpty { return false }
+        }
+        if code == 53 {
+            decide(false, key: "deny")
+            return true
+        }
+        if code == 36 || code == 76 {
+            decide(true, key: "once")
+            return true
+        }
+        return false
+    }
+
+    private func decide(_ allow: Bool, remember: Bool = false, key: String) {
+        guard !busy else { return }
+        busyChoice = key; error = nil
         Task {
             do { try await workspace.decide(approval, allow: allow, remember: remember) }
             catch { self.error = CoreError.wrap(error).message }
-            busy = false
+            busyChoice = nil
         }
     }
 }

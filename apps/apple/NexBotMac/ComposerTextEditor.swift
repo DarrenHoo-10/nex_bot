@@ -5,6 +5,8 @@ import SwiftUI
 struct ComposerTextEditor: NSViewRepresentable {
     @Binding var text: String
     var focused: FocusState<Bool>.Binding
+    /// Editor font passed in by the host so this file stays standalone for `ComposerTextEditorChecks`.
+    var font: NSFont = .systemFont(ofSize: 14)
     /// Called with a picture pasted from the clipboard (PNG bytes and a file name).
     var onPasteImage: (Data, String) -> Void = { _, _ in }
     /// Called with a long plain-text paste (> 200 chars). Returning true consumes the paste without mutating the editor.
@@ -24,7 +26,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         editor.isRichText = false
         editor.drawsBackground = false
         editor.focusRingType = .none
-        editor.font = .systemFont(ofSize: 14)
+        editor.font = font
         editor.textColor = .labelColor
         editor.isVerticallyResizable = true
         editor.isHorizontallyResizable = false
@@ -40,6 +42,7 @@ struct ComposerTextEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let editor = scroll.documentView as? ComposerNSTextView else { return }
+        if editor.font != font { editor.font = font }
         editor.onKey = onKey
         editor.onPasteImage = onPasteImage
         editor.onPasteLongText = onPasteLongText

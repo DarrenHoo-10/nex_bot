@@ -63,7 +63,7 @@ struct ConversationSearchResults: View {
                     if search.isLoading {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text("正在搜索…").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                            Text("正在搜索…").font(Theme.font(12)).foregroundStyle(Theme.muted)
                         }
                         .frame(maxWidth: .infinity).padding(.top, 20)
                     } else if search.isEmpty {
@@ -75,10 +75,10 @@ struct ConversationSearchResults: View {
                                 .background(Theme.secondary, in: Circle())
                                 .accessibilityHidden(true)
                             Text("没有找到会话记录")
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(Theme.font(12.5, weight: .semibold))
                                 .foregroundStyle(Theme.foreground)
                             Text("换个关键词试试")
-                                .font(.system(size: 11.5))
+                                .font(Theme.font(11.5))
                                 .foregroundStyle(Theme.muted)
                         }
                         .frame(maxWidth: .infinity)
@@ -86,16 +86,16 @@ struct ConversationSearchResults: View {
                     }
                     if let error = search.error {
                         VStack(spacing: 8) {
-                            Text(error).font(.system(size: 12)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
+                            Text(error).font(Theme.font(12)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
                             Button { Task { await search.retry() } } label: {
-                                Text("重试").font(.system(size: 12)).foregroundStyle(Theme.brand).contentShape(Rectangle())
+                                Text("重试").font(Theme.font(12)).foregroundStyle(Theme.brand).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                         .frame(maxWidth: .infinity).padding(.top, 28)
                     } else if search.hasMore && !search.isLoading {
                         Button { Task { await search.loadMore() } } label: {
-                            Text("加载更多结果").font(.system(size: 12)).foregroundStyle(Theme.brand)
+                            Text("加载更多结果").font(Theme.font(12)).foregroundStyle(Theme.brand)
                                 .frame(maxWidth: .infinity).frame(height: 32).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -151,14 +151,14 @@ struct ConversationSearchResults: View {
     private func row(_ match: ConversationMatch, active: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(match.botName).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Text(match.botName).font(Theme.font(13, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 4)
                 if let at = match.createdAt {
-                    Text(TimeFormat.formatTime(at)).font(.system(size: 10)).foregroundStyle(Theme.muted)
+                    Text(TimeFormat.formatTime(at)).font(Theme.font(10)).foregroundStyle(Theme.muted)
                 }
             }
             Text(highlightedSnippet(match.snippet, query: search.query))
-                .font(.system(size: 12))
+                .font(Theme.font(12))
                 .foregroundStyle(Theme.muted)
                 .lineLimit(3)
                 .multilineTextAlignment(.leading)
@@ -174,7 +174,7 @@ struct ConversationSearchResults: View {
         for segment in SearchExcerpt.segments(snippet: snippet, query: query) {
             var part = AttributedString(segment.text)
             if segment.isHit {
-                part.font = .system(size: 12, weight: .semibold)
+                part.font = Theme.font(12, weight: .semibold)
                 part.foregroundColor = Theme.foreground
                 part.backgroundColor = Theme.brandSoft
             }

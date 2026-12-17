@@ -65,12 +65,12 @@ struct NexBotThinkingSection<Content: View>: View {
                     .frame(width: 16, height: 16)
 
                     Text("思考")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(Theme.font(12.5, weight: .medium))
                         .foregroundStyle(Theme.foreground)
 
                     if !open && !preview.isEmpty {
                         Text(preview)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.foreground.opacity(0.72))
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -148,7 +148,7 @@ struct NexBotToolStepsList: View {
                             .frame(width: 16, height: 16)
 
                             Text(step.label)
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(Theme.font(12.5, weight: .medium))
                                 .foregroundStyle(Theme.foreground)
                                 .fixedSize(horizontal: true, vertical: false)
 
@@ -168,7 +168,7 @@ struct NexBotToolStepsList: View {
 
                             if step.status != "succeeded" {
                                 Text(ToolLabels.statusText(step.status))
-                                    .font(.system(size: 11.5))
+                                    .font(Theme.font(11.5))
                                     .foregroundStyle(isFailed ? Theme.danger : Theme.muted)
                                     .fixedSize(horizontal: true, vertical: false)
                             }

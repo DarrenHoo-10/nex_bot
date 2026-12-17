@@ -322,7 +322,7 @@ struct MoreContent<Content: View>: View {
             Button { withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() } } label: {
                 HStack(spacing: 5) {
                     Text(CliTranscript.formatWorkDuration(durationMs) ?? "更多内容")
-                        .font(.system(size: 13))
+                        .font(Theme.font(13))
                         .foregroundStyle(Theme.muted)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .medium))

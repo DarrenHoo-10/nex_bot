@@ -24,41 +24,28 @@ final class UIState {
     var composerFocusTick = 0
     var inspectorVisible = true
     var inspectorTab = InspectorTab.work
-    /// The left sidebar is open; closed it is an avatar-only dock. Persisted under the web key `nexbot.rail` ("0" = closed).
+    /// The left sidebar is open; closed it collapses to a compact dock. Persisted under the web key `nexbot.rail` ("0" = closed).
     static let railKey = "nexbot.rail"
     var railOpen = UserDefaults.standard.string(forKey: UIState.railKey) != "0" {
         didSet { UserDefaults.standard.set(railOpen ? "1" : "0", forKey: UIState.railKey) }
     }
-    /// The far-left 3-tab navigation rail (`Bot` / `Agent` / `我的`) is open; persisted under `nexbot.navRail` ("0" = closed).
-    static let navRailKey = "nexbot.navRail"
-    var navRailOpen = UserDefaults.standard.string(forKey: UIState.navRailKey) != "0" {
-        didSet { UserDefaults.standard.set(navRailOpen ? "1" : "0", forKey: UIState.navRailKey) }
-    }
     var accountMenuOpen = false
     /// The sidebar search text; non-empty replaces the contact list with message hits.
     var contactSearch = ""
-    /// Top-level three-tab navigation (`Bot`, `Agent`, `我的`) in the far-left rail.
-    enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent", me = "我的" }
+    /// Top-level two-mode switch (`Bot`, `Agent`) at the top of the Mac sidebar.
+    enum RootTab: String, CaseIterable, Hashable { case bot = "Bot", agent = "Agent" }
     /// One main pane at a time; switching back to NexBot restores the selected conversation.
-    enum Page { case conversation, todos, library, agents, me }
+    enum Page { case conversation, todos, library, agents }
     var page = Page.conversation
     var agentsVisible: Bool { page == .agents }
-    var rootTab: RootTab {
-        switch page {
-        case .agents: .agent
-        case .me: .me
-        case .conversation, .todos, .library: .bot
-        }
-    }
+    var rootTab: RootTab { page == .agents ? .agent : .bot }
     func selectTab(_ tab: RootTab) {
         accountMenuOpen = false
         switch tab {
         case .bot:
-            if page == .agents || page == .me || page == .library { page = .conversation }
+            if page != .conversation { page = .conversation }
         case .agent:
             page = .agents
-        case .me:
-            page = .me
         }
     }
     func toggleMode() { page = agentsVisible ? .conversation : .agents }
@@ -116,12 +103,6 @@ final class UIState {
     func openInspector(_ tab: InspectorTab) { inspectorVisible = true; inspectorTab = tab }
 }
 
-/// App-wide appearance override stored in `@AppStorage("nexbot.dark")`: "system", "light" or "dark".
-enum AppearanceOverride {
-    static let key = "nexbot.dark"
-    static func scheme(_ raw: String) -> ColorScheme? { raw == "dark" ? .dark : raw == "light" ? .light : nil }
-}
-
 /// Quitting stops the bundled executor first (without revoking the device), so no `node` child is left behind.
 final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -159,7 +140,16 @@ struct NexBotMacApp: App {
     @State private var preferences = ContactPreferences()
     @NSApplicationDelegateAdaptor(ExecutorAppDelegate.self) private var appDelegate
     @State private var device = LocalDeviceController.shared
-    @AppStorage(AppearanceOverride.key) private var appearance = "system"
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
+
+    init() {
+        AppAppearance.migrateLegacyIfNeeded()
+        AppFonts.register()
+    }
+
+    private var preferredScheme: ColorScheme? {
+        (AppAppearance(rawValue: appearance) ?? .system).colorScheme
+    }
 
     var body: some Scene {
         Window("NexBot", id: "main") {
@@ -168,7 +158,7 @@ struct NexBotMacApp: App {
                 .environment(ui)
                 .environment(preferences)
                 .environment(device)
-                .preferredColorScheme(AppearanceOverride.scheme(appearance))
+                .preferredColorScheme(preferredScheme)
                 .task {
                     device.attach(model)
                     #if DEBUG
@@ -207,7 +197,7 @@ struct NexBotMacApp: App {
                 .environment(model)
                 .environment(ui)
                 .environment(device)
-                .preferredColorScheme(AppearanceOverride.scheme(appearance))
+                .preferredColorScheme(preferredScheme)
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1020, height: 760)
@@ -257,7 +247,7 @@ struct RootView: View {
     }
 }
 
-/// The account avatar of the web sidebar: blue gradient circle (emerald in NexAgent mode) with initial and green online dot.
+/// Flat ink account avatar matching `src/personal/tone.css:342-347`.
 struct PersonAvatar: View {
     var initial = "N"
     var size: CGFloat = 34
@@ -265,16 +255,17 @@ struct PersonAvatar: View {
     var agentMode = false
 
     var body: some View {
-        let colors: [Color] = agentMode
-            ? [Color(hex: 0x38BA72), Color(hex: 0x097246)]
-            : [Color(hex: 0x5285FF), Color(hex: 0x2859DC)]
         Circle()
-            .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+            .fill(Theme.ink)
             .frame(width: size, height: size)
-            .overlay(Text(initial).font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(.white))
+            .overlay(Text(initial).font(Theme.font(size * 0.42, weight: .semibold)).foregroundStyle(Theme.onInk))
             .overlay(alignment: .bottomTrailing) {
-                if online { Circle().fill(Theme.success).frame(width: size * 0.3, height: size * 0.3)
-                    .overlay(Circle().stroke(Theme.background, lineWidth: 2)) }
+                if online {
+                    Circle()
+                        .fill(Theme.success)
+                        .frame(width: max(8, size * 0.3), height: max(8, size * 0.3))
+                        .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
+                }
             }
             .accessibilityHidden(true)
     }

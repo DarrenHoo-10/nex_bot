@@ -14,7 +14,6 @@ struct AgentTaskBoardView: View {
     private var peekAction: ((CliSessionKey) -> Void)? { onPeekSession ?? envPeek.map { action in { key in action(key) } } }
     private var pinAction: ((CliSessionKey) -> Void)? { onOpenSideSession ?? envPin.map { action in { key in action(key) } } }
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var tab: CliBoardTab = .open
     @State private var supervisionOpen = false
     @State private var expandedDispatches: Set<String> = []
@@ -49,7 +48,6 @@ struct AgentTaskBoardView: View {
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider().overlay(Theme.nexAgentBorder)
@@ -149,14 +147,14 @@ struct AgentTaskBoardView: View {
     #if os(macOS)
     private var titleCluster: some View {
         Text("任务")
-            .font(.system(size: 15, weight: .semibold))
+            .font(Theme.font(15, weight: .semibold))
             .foregroundStyle(Theme.nexAgentInk)
     }
 
     private var supervisionButton: some View {
         Button { supervisionOpen = true } label: {
             Label("自动处理", systemImage: "slider.horizontal.3")
-                .font(.system(size: 12, weight: .medium))
+                .font(Theme.font(12, weight: .medium))
                 .foregroundStyle(Theme.nexAgentInk)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -207,7 +205,7 @@ struct AgentTaskBoardView: View {
                         .font(.system(size: 24))
                         .foregroundStyle(Theme.nexAgentMuted.opacity(0.7))
                     Text(tab == .open ? "没有进行中的任务" : "24 小时内没有结束的任务")
-                        .font(.system(size: 13.5))
+                        .font(Theme.font(13.5))
                         .foregroundStyle(Theme.nexAgentMuted)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -272,18 +270,18 @@ struct AgentTaskBoardView: View {
                             .accessibilityLabel(dispatch.status.label)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(titleText)
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(Theme.font(13.5, weight: .semibold))
                                 .foregroundStyle(Theme.nexAgentInk)
                                 .lineLimit(1)
                             if !subtitle.isEmpty {
                                 Text(subtitle)
-                                    .font(.system(size: 12))
+                                    .font(Theme.font(12))
                                     .foregroundStyle(Theme.nexAgentMuted)
                                     .lineLimit(1)
                             }
                             if dispatch.status == .needsUser, let question = dispatch.question, !question.isEmpty {
                                 Text(question)
-                                    .font(.system(size: 12.5))
+                                    .font(Theme.font(12.5))
                                     .foregroundStyle(Theme.nexAgentInk)
                                     .lineLimit(2)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -310,7 +308,7 @@ struct AgentTaskBoardView: View {
                     } label: {
                         HStack(spacing: 3) {
                             Text("完成标准")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(Theme.font(11.5, weight: .medium))
                             Image(systemName: expanded ? "chevron.down" : "chevron.right")
                                 .font(.system(size: 9.5, weight: .semibold))
                         }
@@ -329,7 +327,7 @@ struct AgentTaskBoardView: View {
                         confirmingCancelDispatch = dispatch
                     } label: {
                         Text("取消派活")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(Theme.font(11.5, weight: .medium))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -345,10 +343,10 @@ struct AgentTaskBoardView: View {
                     ForEach(Array(dispatch.doneWhen.enumerated()), id: \.offset) { _, item in
                         HStack(alignment: .top, spacing: 6) {
                             Text("•")
-                                .font(.system(size: 12))
+                                .font(Theme.font(12))
                                 .foregroundStyle(Theme.nexAgentMuted)
                             Text(item)
-                                .font(.system(size: 12.5))
+                                .font(Theme.font(12.5))
                                 .foregroundStyle(Theme.nexAgentMuted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -409,7 +407,7 @@ struct AgentTaskBoardView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(run.title)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(Theme.font(13.5, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentInk)
                             .lineLimit(1)
                         Spacer(minLength: 6)
@@ -431,12 +429,12 @@ struct AgentTaskBoardView: View {
                                 .monospacedDigit()
                         }
                     }
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.nexAgentMuted)
 
                     if let driving = drivingDispatch {
                         Text("来自 \(driving.botName) 派活「\(driving.title)」")
-                            .font(.system(size: 11.5))
+                            .font(Theme.font(11.5))
                             .foregroundStyle(Theme.nexAgentAccent)
                             .lineLimit(1)
                     }
@@ -475,7 +473,7 @@ struct AgentTaskBoardView: View {
             if !run.isLive, let summary = run.summary, !summary.isEmpty {
                 Divider().overlay(Theme.nexAgentBorder)
                 Text(summary)
-                    .font(.system(size: 12))
+                    .font(Theme.font(12))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -483,21 +481,28 @@ struct AgentTaskBoardView: View {
                     .padding(.vertical, 10)
             }
         }
-        .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
     }
 
     @ViewBuilder
     private func taskRow(_ task: CliBoardTask, in run: CliBoardRun) -> some View {
         let rowBody = VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
-                Image(systemName: taskSymbol(task.status))
+                Group {
+                    if task.status == .succeeded {
+                        Image(systemName: "checkmark.circle.fill")
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(Theme.onDone, Theme.done)
+                    } else {
+                        Image(systemName: taskSymbol(task.status))
+                            .foregroundStyle(taskColor(task.status))
+                    }
+                }
                     .font(.system(size: 12.5))
-                    .foregroundStyle(taskColor(task.status))
                     .frame(width: 16)
                     .accessibilityLabel(task.status.label)
                 Text(task.title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
                 Spacer(minLength: 6)
@@ -506,7 +511,7 @@ struct AgentTaskBoardView: View {
 
             if let waiting = run.waitingText(for: task) {
                 Text(waiting)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(2)
                     .padding(.leading, 24)
@@ -514,7 +519,7 @@ struct AgentTaskBoardView: View {
 
             if (task.status == .failed || task.status == .blocked), let note = task.note, !note.isEmpty {
                 Text(note)
-                    .font(.system(size: 11.5))
+                    .font(Theme.font(11.5))
                     .foregroundStyle(Theme.danger)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -552,9 +557,9 @@ struct AgentTaskBoardView: View {
             HStack(spacing: 4) {
                 if let role = task.role, !role.isEmpty {
                     Text(role)
-                        .font(.system(size: 11))
+                        .font(Theme.font(11))
                     Text("·")
-                        .font(.system(size: 11))
+                        .font(Theme.font(11))
                 }
                 Text(worker)
                     .font(.system(size: 11, design: .monospaced))
@@ -563,7 +568,7 @@ struct AgentTaskBoardView: View {
             .lineLimit(1)
         } else if let role = task.role, !role.isEmpty {
             Text(role)
-                .font(.system(size: 11))
+                .font(Theme.font(11))
                 .foregroundStyle(Theme.nexAgentMuted)
                 .lineLimit(1)
         }
@@ -585,7 +590,7 @@ struct AgentTaskBoardView: View {
         switch status {
         case .waiting, .ready, .cancelled: Theme.nexAgentMuted
         case .running: Theme.nexAgentInk
-        case .succeeded: Theme.success
+        case .succeeded: Theme.done
         case .failed, .blocked: Theme.danger
         }
     }
@@ -604,7 +609,7 @@ struct AgentTaskBoardView: View {
     private func sectionHeader(_ title: String, count: Int) -> some View {
         HStack(spacing: 6) {
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(Theme.font(12, weight: .semibold))
                 .foregroundStyle(Theme.nexAgentMuted)
             Text("\(count)")
                 .font(.caption)

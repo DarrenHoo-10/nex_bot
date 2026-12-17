@@ -161,7 +161,6 @@ struct AgentPinnedSessionsPane: View {
     let openAssistant: (String) -> Void
     let openInMain: (CliSessionKey) -> Void
 
-    @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var hoveredTab: CliSessionKey?
 
     private var visibleKeys: [CliSessionKey] {
@@ -196,7 +195,6 @@ struct AgentPinnedSessionsPane: View {
     }
 
     var body: some View {
-        let _ = nexAgentSkinRaw
         let tabs = visibleKeys
         let current = activeKey
         VStack(spacing: 0) {
@@ -277,7 +275,7 @@ struct AgentPinnedSessionsPane: View {
                             .frame(width: 6, height: 6)
                     }
                     Text(title)
-                        .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                        .font(Theme.font(11.5, weight: selected ? .semibold : .regular))
                         .foregroundStyle(selected ? Theme.nexAgentInk : Theme.nexAgentMuted)
                         .lineLimit(1)
                         .frame(maxWidth: 148, alignment: .leading)

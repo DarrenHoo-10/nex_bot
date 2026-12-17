@@ -30,7 +30,16 @@ targets:
     platform: macOS
     sources:
       - NexBotMac
-      - Shared
+      - path: Shared
+        excludes:
+          - Fonts
+          - "Fonts/**"
+      - path: Shared/Fonts
+        includes:
+          - "*.ttf"
+          - "Inter-OFL.txt"
+        buildPhase: resources
+        optional: true
       - path: ../../public/feishu-logo.png
         buildPhase: resources
       - path: ../../public/companions
@@ -81,7 +90,16 @@ targets:
     platform: iOS
     sources:
       - NexBotiOS
-      - Shared
+      - path: Shared
+        excludes:
+          - Fonts
+          - "Fonts/**"
+      - path: Shared/Fonts
+        includes:
+          - "*.ttf"
+          - "Inter-OFL.txt"
+        buildPhase: resources
+        optional: true
       - path: ../../public/feishu-logo.png
         buildPhase: resources
       - path: ../../public/companions

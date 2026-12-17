@@ -134,7 +134,7 @@ struct AttachmentChips: View {
                                 VStack(spacing: 3) {
                                     Image(systemName: file.canRetry ? "arrow.clockwise.circle.fill" : "exclamationmark.circle.fill")
                                         .font(.system(size: 18)).foregroundStyle(.white)
-                                    if file.canRetry { Text("重试").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white) }
+                                    if file.canRetry { Text("重试").font(Theme.font(10, weight: .semibold)).foregroundStyle(.white) }
                                 }
                                 .padding(8)
                                 .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -162,8 +162,8 @@ struct AttachmentChips: View {
             else if file.errorMessage != nil { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 13)).foregroundStyle(Theme.danger) }
             else { Image(systemName: "doc.text").font(.system(size: 14)).foregroundStyle(Theme.foreground) }
             VStack(alignment: .leading, spacing: 1) {
-                Text(file.name).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
-                if file.isUploading { Text("正在上传…").font(.system(size: 10)).foregroundStyle(Theme.muted) }
+                Text(file.name).font(Theme.font(12)).lineLimit(1).truncationMode(.middle)
+                if file.isUploading { Text("正在上传…").font(Theme.font(10)).foregroundStyle(Theme.muted) }
                 if let message = file.errorMessage {
                     if file.canRetry {
                         Button { Task { await conversation.retryAttachment(file) } } label: {
@@ -171,11 +171,11 @@ struct AttachmentChips: View {
                                 Image(systemName: "arrow.clockwise").font(.system(size: 9))
                                 Text("点击重试 · \(message)").lineLimit(1)
                             }
-                            .font(.system(size: 10)).foregroundStyle(Theme.danger)
+                            .font(Theme.font(10)).foregroundStyle(Theme.danger)
                         }
                         .buttonStyle(.plain)
                     } else {
-                        Text(message).font(.system(size: 10)).foregroundStyle(Theme.danger).lineLimit(2)
+                        Text(message).font(Theme.font(10)).foregroundStyle(Theme.danger).lineLimit(2)
                     }
                 }
             }
@@ -232,7 +232,7 @@ private struct MacComposerVideoTile: View {
                         VStack(spacing: 3) {
                             Image(systemName: file.canRetry ? "arrow.clockwise.circle.fill" : "exclamationmark.circle.fill")
                                 .font(.system(size: 18)).foregroundStyle(.white)
-                            if file.canRetry { Text("重试").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white) }
+                            if file.canRetry { Text("重试").font(Theme.font(10, weight: .semibold)).foregroundStyle(.white) }
                         }
                         .padding(8)
                         .background(Theme.danger.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -293,7 +293,7 @@ struct AttachmentCard: View {
                 Button { AgentUI.shared.reader = (conversation.botID, .attachment(link)) } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "doc.text").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                        Text(link.name).font(.system(size: 13)).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle).frame(maxWidth: 280, alignment: .leading)
+                        Text(link.name).font(Theme.font(13)).foregroundStyle(Theme.foreground).lineLimit(1).truncationMode(.middle).frame(maxWidth: 280, alignment: .leading)
                     }
                     .padding(.leading, 12).padding(.vertical, 8).contentShape(Rectangle())
                 }
@@ -309,7 +309,7 @@ struct AttachmentCard: View {
             .buttonStyle(.plain).onHover { hover = $0 }
             .background(hover ? Theme.secondary : Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
-            if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
         }
     }
 
@@ -587,7 +587,7 @@ struct ChatImageViewer: View {
                 } else if let current, failedIDs.contains(current.id) {
                     VStack(spacing: 8) {
                         Image(systemName: "photo").font(.system(size: 28)).foregroundStyle(Theme.muted)
-                        Text("无法加载图片").font(.system(size: 13)).foregroundStyle(Theme.muted)
+                        Text("无法加载图片").font(Theme.font(13)).foregroundStyle(Theme.muted)
                     }
                 } else {
                     ProgressView().controlSize(.regular)
@@ -625,7 +625,7 @@ struct ChatImageViewer: View {
                     .help("上一张").accessibilityLabel("上一张")
 
                     Text("\(safeIndex + 1) / \(items.count)")
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .font(Theme.font(12, weight: .medium).monospacedDigit())
                         .foregroundStyle(.white)
                         .frame(minWidth: 46)
 
@@ -644,12 +644,12 @@ struct ChatImageViewer: View {
                 .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, 16)
             }
             if !error.isEmpty {
-                Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger)
+                Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(Theme.card, in: Capsule())
                     .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 68 : 28)
             } else if !statusText.isEmpty {
-                Text(statusText).font(.system(size: 12)).foregroundStyle(.white)
+                Text(statusText).font(Theme.font(12)).foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(.black.opacity(0.75), in: Capsule())
                     .frame(maxHeight: .infinity, alignment: .bottom).padding(.bottom, hasMultiple ? 68 : 28)

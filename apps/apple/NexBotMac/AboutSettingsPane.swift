@@ -15,14 +15,14 @@ struct AboutSettingsPane: View {
                         BrandMark(size: 42)
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
-                                Text("NexBot").font(.system(size: 16, weight: .bold))
+                                Text("NexBot").font(Theme.font(16, weight: .semibold))
                                 Text(updater.current.isEmpty ? "—" : "v\(updater.current)")
                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                                     .foregroundStyle(Theme.brandInk)
                                     .padding(.horizontal, 8).padding(.vertical, 2)
                                     .background(Theme.brandSoft, in: Capsule())
                             }
-                            Text("macOS 原生客户端").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                            Text("macOS 原生客户端").font(Theme.font(12)).foregroundStyle(Theme.muted)
                         }
                         Spacer()
                         if case .ready = updater.status {
@@ -60,13 +60,18 @@ struct AboutSettingsPane: View {
                                 EmptyView()
                             }
                         }
-                        .font(.system(size: 12))
+                        .font(Theme.font(12))
                         .accessibilityIdentifier("update-status")
                     }
-                    if let installError { Text(installError).font(.system(size: 12)).foregroundStyle(Theme.danger) }
+                    if let installError { Text(installError).font(Theme.font(12)).foregroundStyle(Theme.danger) }
                     else if case .ready = updater.status, let checkError = updater.checkError {
-                        Text("检查更新失败：\(checkError)").font(.system(size: 12)).foregroundStyle(Theme.danger)
+                        Text("检查更新失败：\(checkError)").font(Theme.font(12)).foregroundStyle(Theme.danger)
                     }
+                    Hairline()
+                    Text("本软件使用了 MiSans 字体（小米，依 MiSans 字体知识产权许可协议使用）与 Inter（SIL Open Font License 1.1）")
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

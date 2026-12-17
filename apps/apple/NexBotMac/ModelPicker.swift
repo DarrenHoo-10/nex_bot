@@ -104,7 +104,7 @@ struct ModelListView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
                 TextField("", text: $query, prompt: Text("搜索模型名称…").foregroundStyle(Theme.muted.opacity(0.7)))
-                    .textFieldStyle(.plain).font(.system(size: 13)).autocorrectionDisabled()
+                    .textFieldStyle(.plain).font(Theme.font(13)).autocorrectionDisabled()
                     .focused($searchFocused)
                     .onSubmit { chooseActive() }
                     .onKeyPress(.downArrow) { move(active + 1); return .handled }
@@ -122,7 +122,7 @@ struct ModelListView: View {
             Hairline()
             HStack {
                 let listed = rows.filter { !$0.custom }.count
-                Text("\(listed) 个模型" + (selected.map { " · 已选 \($0.count)" } ?? "")).font(.system(size: 11)).foregroundStyle(Theme.muted)
+                Text("\(listed) 个模型" + (selected.map { " · 已选 \($0.count)" } ?? "")).font(Theme.font(11)).foregroundStyle(Theme.muted)
                 Spacer()
             }
             .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
@@ -134,7 +134,7 @@ struct ModelListView: View {
                     .padding(.horizontal, 6)
                 }
                 .frame(height: listHeight)
-                .overlay { if rows.isEmpty { Text("没有匹配的模型").font(.system(size: 12)).foregroundStyle(Theme.muted) } }
+                .overlay { if rows.isEmpty { Text("没有匹配的模型").font(Theme.font(12)).foregroundStyle(Theme.muted) } }
                 .onChange(of: active) { if rows.indices.contains(active) { proxy.scrollTo(rows[active].id) } }
                 .onChange(of: rows.first?.id) { proxy.scrollTo(rows.first?.id, anchor: .top) }
             }
@@ -173,10 +173,10 @@ struct ModelListView: View {
                     Image(systemName: checked ? "checkmark.square.fill" : "square").font(.system(size: 14))
                         .foregroundStyle(checked ? Theme.brand : Theme.muted)
                 }
-                Text(title).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
+                Text(title).font(Theme.font(13)).lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(checked && selected == nil ? Theme.brand : Theme.foreground)
                 if !row.custom && options[row.model]?.imageInput == true {
-                    Text("视觉").font(.system(size: 9.5, weight: .medium)).foregroundStyle(Theme.muted)
+                    Text("视觉").font(Theme.font(9.5, weight: .medium)).foregroundStyle(Theme.muted)
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Theme.wash, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
@@ -261,7 +261,7 @@ struct ModelPickerPopover: View {
             if source != nil, models == nil {
                 Hairline()
                 Button { reload(force: true) } label: {
-                    Text(loader.error != nil ? "重试" : "刷新列表").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                    Text(loader.error != nil ? "重试" : "刷新列表").font(Theme.font(12)).foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity).frame(height: 34).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).disabled(loader.loading)
@@ -279,7 +279,7 @@ struct ModelPickerPopover: View {
     }
 
     private func status(_ text: String, danger: Bool = false) -> some View {
-        Text(text).font(.system(size: 12)).foregroundStyle(danger ? Theme.danger : Theme.muted)
+        Text(text).font(Theme.font(12)).foregroundStyle(danger ? Theme.danger : Theme.muted)
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 8).textSelection(.enabled)
             .accessibilityAddTraits(.updatesFrequently)
     }
@@ -310,10 +310,10 @@ struct ModelPickerField: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let title { Text(title).font(.system(size: 12, weight: .medium)) }
+            if let title { Text(title).font(Theme.font(12, weight: .medium)) }
             Button { isOpen.toggle() } label: {
                 HStack(spacing: 8) {
-                    Text(displayValue).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                    Text(displayValue).font(Theme.font(12)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(value.isEmpty && emptyLabel == nil ? Theme.muted : Theme.foreground)
                     Spacer(minLength: 6)
                     Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(Theme.muted)

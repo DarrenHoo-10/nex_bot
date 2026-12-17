@@ -121,7 +121,7 @@ private struct DictationHoldFieldModifier: ViewModifier {
                             .frame(width: 24, height: 24)
                             .overlay(Circle().strokeBorder(Color.secondary.opacity(0.65), lineWidth: 1.4))
                         Text("可按住 转文字")
-                            .font(.system(size: 15))
+                            .font(Theme.font(15))
                             .lineLimit(1)
                         Spacer(minLength: 0)
                     }
@@ -359,7 +359,7 @@ private struct DictationBackdropView: View {
                             ScrollView(.vertical, showsIndicators: false) {
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(controller.preview)
-                                        .font(.system(size: 19, weight: .medium))
+                                        .font(Theme.font(19, weight: .medium))
                                         .lineSpacing(4)
                                         .foregroundStyle(surfaceInk)
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -375,14 +375,14 @@ private struct DictationBackdropView: View {
                         HStack(spacing: 8) {
                             waveBars
                             Text("识别中")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(Theme.font(12, weight: .semibold))
                         }
                         .foregroundStyle(surfaceInk.opacity(0.68))
                     } else {
                         HStack(spacing: 12) {
                             waveBars
                             Text(bubbleStatusText)
-                                .font(.system(size: 16, weight: .medium))
+                                .font(Theme.font(16, weight: .medium))
                                 .foregroundStyle(surfaceInk.opacity(0.8))
                         }
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
@@ -396,7 +396,7 @@ private struct DictationBackdropView: View {
                 .shadow(color: .black.opacity(0.28), radius: 18, y: 8)
 
                 Text(cueText)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(Theme.font(14, weight: .medium))
                     .foregroundStyle(cueColor)
             }
             .padding(.horizontal, 24)
@@ -459,7 +459,7 @@ private struct DictationBackdropView: View {
                 ZStack(alignment: .topLeading) {
                     if controller.editText.isEmpty {
                         Text("编辑或输入文字…")
-                            .font(.system(size: 18, weight: .medium))
+                            .font(Theme.font(18, weight: .medium))
                             .foregroundStyle(Self.editInk.opacity(0.38))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 8)
@@ -467,7 +467,7 @@ private struct DictationBackdropView: View {
                     }
 
                     TextEditor(text: Binding(get: { controller.editText }, set: { controller.updateEditText($0) }))
-                        .font(.system(size: 18, weight: .medium))
+                        .font(Theme.font(18, weight: .medium))
                         .foregroundStyle(Self.editInk)
                         .scrollContentBackground(.hidden)
                         .focused($editorFocused)
@@ -490,7 +490,7 @@ private struct DictationBackdropView: View {
                         controller.cancel()
                     } label: {
                         Text("取消")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(Theme.font(15, weight: .semibold))
                             .foregroundStyle(Color.white.opacity(0.9))
                             .frame(maxWidth: .infinity, minHeight: 46)
                             .background(Color.white.opacity(0.14), in: Capsule())
@@ -502,7 +502,7 @@ private struct DictationBackdropView: View {
                         controller.confirmEdit()
                     } label: {
                         Text("确认")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(Theme.font(15, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity, minHeight: 46)
                             .background(Color.white.opacity(0.24), in: Capsule())
@@ -516,7 +516,7 @@ private struct DictationBackdropView: View {
                         controller.sendEdit()
                     } label: {
                         Text("发送")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(Theme.font(15, weight: .semibold))
                             .foregroundStyle(Self.sendInk)
                             .frame(maxWidth: .infinity, minHeight: 46)
                             .background(Self.sendColor, in: Capsule())
@@ -552,7 +552,7 @@ private struct DictationBackdropView: View {
 
     private func zonePill(title: String, active: Bool, activeBg: Color, activeFg: Color) -> some View {
         Text(title)
-            .font(.system(size: 15, weight: .semibold))
+            .font(Theme.font(15, weight: .semibold))
             .foregroundStyle(active ? activeFg : Color.white.opacity(0.88))
             .frame(minWidth: 108, minHeight: 54)
             .padding(.horizontal, 14)

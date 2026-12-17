@@ -203,13 +203,12 @@ struct AgentStatsPlot: Sendable {
 /// A single plot-wide hit area keeps sparse and sub-point-width buckets selectable.
 struct AgentStatsChart: View {
     let plot: AgentStatsPlot
-    let palette: NexAgentPalette
     @State private var selection: Int?
     @State private var showTable = false
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
 
     private var colors: [Color] {
-        if plot.series.count == 1 && plot.slots.isEmpty { return [palette.accent] }
+        if plot.series.count == 1 && plot.slots.isEmpty { return [Theme.nexAgentAccent] }
         let slots = [
             Theme.dynamic(light: 0x257DE0, dark: 0x338CED), Theme.dynamic(light: 0xF47230, dark: 0xE76624),
             Theme.dynamic(light: 0x00B894, dark: 0x00A888), Theme.dynamic(light: 0xF2A600, dark: 0xD28E05),
@@ -221,7 +220,6 @@ struct AgentStatsChart: View {
     }
 
     var body: some View {
-        let p = palette
         if let last = plot.buckets.indices.last(where: { index in plot.series.contains { $0.values[index] != nil } }) {
             let index = selection.flatMap { plot.buckets.indices.contains($0) ? $0 : nil } ?? last
             let inks = colors
@@ -230,9 +228,9 @@ struct AgentStatsChart: View {
                     Text(plot.kind == .cache ? "缓存命中率" : plot.unit)
                     Spacer()
                     Button(showTable ? "图表" : "明细") { showTable.toggle() }
-                        .buttonStyle(.plain).foregroundStyle(p.accent)
+                        .buttonStyle(.plain).foregroundStyle(Theme.nexAgentAccent)
                 }
-                .font(.caption).foregroundStyle(p.muted)
+                .font(.caption).foregroundStyle(Theme.nexAgentMuted)
                 if showTable {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(plot.buckets.indices, id: \.self) { i in readout(i, colors: inks) }
@@ -250,14 +248,14 @@ struct AgentStatsChart: View {
                             Text(shortDate(plot.buckets[plot.buckets.count - 1]))
                         }
                     }
-                    .font(.caption).monospacedDigit().foregroundStyle(p.muted).lineLimit(1).minimumScaleFactor(0.75)
+                    .font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentMuted).lineLimit(1).minimumScaleFactor(0.75)
                     readout(index, colors: inks)
                 }
             }
         } else {
             let noSamples = !plot.buckets.isEmpty && (plot.kind == .speed || plot.kind == .cache)
             Text(noSamples ? "暂无采样" : "暂无数据")
-                .font(.callout).foregroundStyle(p.muted).frame(maxWidth: .infinity, minHeight: 100)
+                .font(.callout).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity, minHeight: 100)
         }
     }
 
@@ -269,7 +267,7 @@ struct AgentStatsChart: View {
     private func readout(_ index: Int, colors: [Color]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text(plot.buckets[index]).foregroundStyle(palette.muted)
+                Text(plot.buckets[index]).foregroundStyle(Theme.nexAgentMuted)
                 Spacer(minLength: 6)
                 if plot.totals.indices.contains(index) {
                     Text(plot.totals[index].formatted() + " Tokens").fontWeight(.medium)
@@ -283,7 +281,7 @@ struct AgentStatsChart: View {
                         let trace = plot.series[s]
                         HStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 2).fill(colors[s]).frame(width: 9, height: 9)
-                            Text(trace.label).foregroundStyle(palette.muted).lineLimit(2).truncationMode(.middle)
+                            Text(trace.label).foregroundStyle(Theme.nexAgentMuted).lineLimit(2).truncationMode(.middle)
                                 .help(trace.label)
                             Spacer(minLength: 0)
                             Text(plot.text(trace.values[index])).fontWeight(.semibold).fixedSize()
@@ -292,16 +290,16 @@ struct AgentStatsChart: View {
                     }
                 }
             }
-            if plot.annotations.indices.contains(index) { Text(plot.annotations[index]).foregroundStyle(palette.muted) }
+            if plot.annotations.indices.contains(index) { Text(plot.annotations[index]).foregroundStyle(Theme.nexAgentMuted) }
         }
-        .font(.caption).monospacedDigit().foregroundStyle(palette.ink)
+        .font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentInk)
         .padding(.top, 6).overlay(alignment: .top) { Divider() }
     }
 
     private func graph(_ index: Int, colors: [Color]) -> some View {
         let data = plot
-        let drawing = PlotDrawing(data: data, peak: data.maximum(), colors: colors, surface: palette.surface,
-                                  guide: palette.muted.opacity(0.6), highContrast: differentiate)
+        let drawing = PlotDrawing(data: data, peak: data.maximum(), colors: colors, surface: Theme.nexAgentSurface,
+                                  guide: Theme.nexAgentMuted.opacity(0.6), highContrast: differentiate)
         return GeometryReader { geo in
             let width = max(1, geo.size.width)
             Canvas { context, size in

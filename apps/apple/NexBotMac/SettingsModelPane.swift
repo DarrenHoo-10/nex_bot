@@ -47,8 +47,8 @@ struct SettingsModelPane: View {
                 Button { selected = item.id } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "shippingbox").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                        Text(item.name).font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.tail)
-                        if item.isDefault { Text("默认").font(.system(size: 9.5)).foregroundStyle(Theme.brand).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 4)) }
+                        Text(item.name).font(Theme.font(12.5, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                        if item.isDefault { Text("默认").font(Theme.font(9.5)).foregroundStyle(Theme.brand).padding(.horizontal, 5).padding(.vertical, 1).background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: 4)) }
                         Spacer(minLength: 4)
                         Circle().fill(item.usable ? Theme.success : Theme.offline.opacity(0.5)).frame(width: 7, height: 7)
                     }
@@ -60,7 +60,7 @@ struct SettingsModelPane: View {
                 .buttonStyle(.plain).accessibilityLabel(item.name).accessibilityAddTraits(selected == item.id ? .isSelected : [])
             }
             Button { selected = "new" } label: {
-                HStack(spacing: 6) { Image(systemName: "plus").font(.system(size: 11)); Text("添加供应商").font(.system(size: 12)) }
+                HStack(spacing: 6) { Image(systemName: "plus").font(.system(size: 11)); Text("添加供应商").font(Theme.font(12)) }
                     .foregroundStyle(Theme.muted).frame(maxWidth: .infinity).frame(height: 34)
                     .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                     .contentShape(Rectangle())
@@ -124,7 +124,7 @@ private struct ProviderForm: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 10) {
                 Image(systemName: "shippingbox").font(.system(size: 16))
-                Text(connection?.name ?? "添加供应商").font(.system(size: 16, weight: .semibold)).lineLimit(1)
+                Text(connection?.name ?? "添加供应商").font(Theme.font(16, weight: .semibold)).lineLimit(1)
                 Spacer()
                 if let connection {
                     Toggle("", isOn: Binding(get: { connection.enabled }, set: { value in run { try await workspace.updateConnection(connection, enabled: value) } }))
@@ -162,11 +162,11 @@ private struct ProviderForm: View {
                             savedIndicator
                         }
                     }
-                    if let error { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+                    if let error { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
                 }
                 .transition(.opacity)
             } else if let error {
-                Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled)
+                Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled)
             }
         }
         .disabled(saving)
@@ -202,7 +202,7 @@ private struct ProviderForm: View {
     private func connectionSummary(_ connection: ModelConnection) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("连接").font(.system(size: 13, weight: .semibold))
+                Text("连接").font(Theme.font(13, weight: .semibold))
                 Spacer()
                 if saved { savedIndicator }
                 if folded {
@@ -214,7 +214,7 @@ private struct ProviderForm: View {
                         focusedField = .name
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Theme.font(12, weight: .medium))
                     .foregroundStyle(Theme.muted)
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     .background(Theme.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -237,11 +237,11 @@ private struct ProviderForm: View {
     private func summaryRow(_ label: String, value: String, mono: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label)
-                .font(.system(size: 12.5))
+                .font(Theme.font(12.5))
                 .foregroundStyle(Theme.muted)
                 .frame(width: 76, alignment: .leading)
             Text(value)
-                .font(mono ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
+                .font(mono ? .system(size: 12, design: .monospaced) : Theme.font(12.5))
                 .tracking(mono ? 1.2 : 0)
                 .foregroundStyle(Theme.foreground)
                 .lineLimit(1)
@@ -253,7 +253,7 @@ private struct ProviderForm: View {
     private var savedIndicator: some View {
         HStack(spacing: 5) {
             Image(systemName: "checkmark").font(.system(size: 11))
-            Text("已保存").font(.system(size: 12))
+            Text("已保存").font(Theme.font(12))
         }
         .foregroundStyle(Theme.muted)
     }
@@ -262,7 +262,7 @@ private struct ProviderForm: View {
         fieldContainer(label: "名称", field: .name) {
             TextField("", text: $name, prompt: Text("例如：公司 API").foregroundStyle(Theme.muted.opacity(0.7)))
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(Theme.font(12.5))
                 .autocorrectionDisabled()
                 .focused($focusedField, equals: .name)
                 .onSubmit { save() }
@@ -274,7 +274,7 @@ private struct ProviderForm: View {
         fieldContainer(label: "Base URL", field: .endpoint) {
             TextField("", text: $endpoint, prompt: Text("https://api.example.com/v1").foregroundStyle(Theme.muted.opacity(0.7)))
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(Theme.font(12.5))
                 .autocorrectionDisabled()
                 .focused($focusedField, equals: .endpoint)
                 .onSubmit { save() }
@@ -288,7 +288,7 @@ private struct ProviderForm: View {
         let isError = note?.isError == true
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
-            Text("API Key").font(.system(size: 12, weight: .medium))
+            Text("API Key").font(Theme.font(12, weight: .medium))
             HStack(spacing: 6) {
                 Group {
                     let prompt = Text(connection?.configured == true ? "留空保留已保存的 Key" : "输入 API Key").foregroundStyle(Theme.muted.opacity(0.7))
@@ -323,7 +323,7 @@ private struct ProviderForm: View {
         let isError = note?.isError == true
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(.system(size: 12, weight: .medium))
+            Text(label).font(Theme.font(12, weight: .medium))
             content()
                 .padding(.horizontal, 12).frame(height: 40)
                 .background(Theme.card, in: shape)
@@ -337,7 +337,7 @@ private struct ProviderForm: View {
     private func fieldNoteView(_ note: ProviderFieldNote?) -> some View {
         if let note {
             Text(note.text)
-                .font(.system(size: 11.5))
+                .font(Theme.font(11.5))
                 .foregroundStyle(note.isError ? Theme.danger : Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -567,36 +567,36 @@ private struct ProviderModels: View {
         VStack(alignment: .leading, spacing: 10) {
             Hairline().padding(.vertical, 14)
             HStack {
-                Text("模型列表").font(.system(size: 13, weight: .semibold))
+                Text("模型列表").font(Theme.font(13, weight: .semibold))
                 Spacer()
                 MBButton(title: loading ? "获取中…" : "获取模型", enabled: !loading) { Task { await load() } }
             }
             HStack(spacing: 8) {
                 TextField("", text: $custom, prompt: Text("手动添加模型 ID").foregroundStyle(Theme.muted.opacity(0.7)))
-                    .textFieldStyle(.plain).font(.system(size: 12)).padding(.horizontal, 10).frame(height: 32)
+                    .textFieldStyle(.plain).font(Theme.font(12)).padding(.horizontal, 10).frame(height: 32)
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
                     .onSubmit(addCustom).accessibilityLabel("添加模型 ID")
                 MBButton(title: "添加模型", enabled: !custom.trimmingCharacters(in: .whitespaces).isEmpty, action: addCustom)
             }
-            if !error.isEmpty { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
-            if let failure = autosave?.error, !failure.isEmpty { Text(failure).font(.system(size: 11)).foregroundStyle(Theme.danger) }
-            if !notice.isEmpty { Text(notice).font(.system(size: 10)).foregroundStyle(Theme.muted) }
+            if !error.isEmpty { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            if let failure = autosave?.error, !failure.isEmpty { Text(failure).font(Theme.font(11)).foregroundStyle(Theme.danger) }
+            if !notice.isEmpty { Text(notice).font(Theme.font(10)).foregroundStyle(Theme.muted) }
             HStack(spacing: 10) {
-                Text("\(all.count) 个模型 · 已启用 \(enabled.count)\(autosave?.busy == true ? " · 保存中…" : "")").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                Text("\(all.count) 个模型 · 已启用 \(enabled.count)\(autosave?.busy == true ? " · 保存中…" : "")").font(Theme.font(11)).foregroundStyle(Theme.muted)
                 Spacer()
                 if all.count > 12 || !query.isEmpty {
-                    TextField("", text: $query, prompt: Text("搜索").foregroundStyle(Theme.muted.opacity(0.7))).textFieldStyle(.roundedBorder).font(.system(size: 11)).frame(width: 120).accessibilityLabel("搜索模型")
+                    TextField("", text: $query, prompt: Text("搜索").foregroundStyle(Theme.muted.opacity(0.7))).textFieldStyle(.roundedBorder).font(Theme.font(11)).frame(width: 120).accessibilityLabel("搜索模型")
                 }
-                Button("全选") { bulk(true) }.buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(Theme.brand).disabled(rows.isEmpty || rows.allSatisfy(enabled.contains))
-                Button("全不选") { bulk(false) }.buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(Theme.brand).disabled(!rows.contains(where: enabled.contains))
+                Button("全选") { bulk(true) }.buttonStyle(.plain).font(Theme.font(11.5)).foregroundStyle(Theme.brand).disabled(rows.isEmpty || rows.allSatisfy(enabled.contains))
+                Button("全不选") { bulk(false) }.buttonStyle(.plain).font(Theme.font(11.5)).foregroundStyle(Theme.brand).disabled(!rows.contains(where: enabled.contains))
             }
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.element) { index, model in
                     if index > 0 { Hairline() }
                     row(model)
                 }
-                if rows.isEmpty { Text(loading ? "正在获取模型…" : "没有模型，可点「获取模型」或手动添加").font(.system(size: 12)).foregroundStyle(Theme.muted).padding(14).frame(maxWidth: .infinity, alignment: .leading) }
+                if rows.isEmpty { Text(loading ? "正在获取模型…" : "没有模型，可点「获取模型」或手动添加").font(Theme.font(12)).foregroundStyle(Theme.muted).padding(14).frame(maxWidth: .infinity, alignment: .leading) }
             }
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
@@ -617,7 +617,7 @@ private struct ProviderModels: View {
             HStack(spacing: 8) {
                 ScrollView(.horizontal) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(name).font(.system(size: 12.5, weight: .medium)).foregroundStyle(on ? Theme.foreground : Theme.muted)
+                        Text(name).font(Theme.font(12.5, weight: .medium)).foregroundStyle(on ? Theme.foreground : Theme.muted)
                         if name != model { Text(model).font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted) }
                     }
                     .fixedSize()
@@ -646,7 +646,7 @@ private struct ProviderModels: View {
     }
 
     private func tag(_ text: String, accent: Bool = false) -> some View {
-        Text(text).font(.system(size: 9.5)).foregroundStyle(accent ? Theme.brand : Theme.muted).padding(.horizontal, 5).padding(.vertical, 1)
+        Text(text).font(Theme.font(9.5)).foregroundStyle(accent ? Theme.brand : Theme.muted).padding(.horizontal, 5).padding(.vertical, 1)
             .background(accent ? Theme.brandSoft : Color.clear, in: RoundedRectangle(cornerRadius: 4))
             .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(accent ? Color.clear : Theme.border))
     }
@@ -694,8 +694,8 @@ private struct ModelOptionsEditor: View {
                 limitField("上下文窗口", text: $context, automatic: info?.automatic.contextWindow)
                 limitField("最大输出", text: $output, automatic: info?.automatic.maxOutputTokens)
             }
-            Toggle("支持图片输入", isOn: $imageInput).toggleStyle(.checkbox).font(.system(size: 12))
-            if !error.isEmpty { Text(error).font(.system(size: 11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            Toggle("支持图片输入", isOn: $imageInput).toggleStyle(.checkbox).font(Theme.font(12))
+            if !error.isEmpty { Text(error).font(Theme.font(11)).foregroundStyle(Theme.danger).textSelection(.enabled) }
             HStack { Spacer(); MBButton(title: "取消", action: close); MBButton(title: saving ? "保存中…" : "保存", kind: .brand, busy: saving, action: save) }
         }
         .padding(12).background(Theme.wash)
@@ -714,9 +714,9 @@ private struct ModelOptionsEditor: View {
 
     private func limitField(_ label: String, text: Binding<String>, automatic: Int?) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.system(size: 11)).foregroundStyle(Theme.muted)
+            Text(label).font(Theme.font(11)).foregroundStyle(Theme.muted)
             TextField("", text: text, prompt: Text(automatic.map { "自动 · \($0.formatted())" } ?? "自动").foregroundStyle(Theme.muted.opacity(0.7)))
-                .textFieldStyle(.plain).font(.system(size: 12)).padding(.horizontal, 10).frame(height: 32)
+                .textFieldStyle(.plain).font(Theme.font(12)).padding(.horizontal, 10).frame(height: 32)
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
                 .accessibilityLabel(label)

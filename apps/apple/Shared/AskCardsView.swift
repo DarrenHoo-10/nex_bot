@@ -70,9 +70,9 @@ func nextUserAnswer(
 }
 
 private enum AskPalette {
-    static let done = Theme.dynamic(light: 0x1A1A17, dark: 0x3DD68C)
-    static let inkPrimary = Theme.dynamic(light: 0x1A1A17, dark: 0xF0F0EC)
-    static let onInkPrimary = Theme.dynamic(light: 0xFDFDFC, dark: 0x111110)
+    static let done = Theme.done
+    static let inkPrimary = Theme.ink
+    static let onInkPrimary = Theme.onInk
     static let trough = Theme.secondary
 }
 
@@ -106,7 +106,7 @@ private struct ChoiceAskCard: View {
                     .foregroundStyle(Theme.muted)
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -115,7 +115,7 @@ private struct ChoiceAskCard: View {
 
             if let note, !note.isEmpty {
                 Text(note)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -133,9 +133,7 @@ private struct ChoiceAskCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 0.75))
-        .shadow(color: Theme.shadowInk.opacity(0.06), radius: 10, y: 4)
+        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("推荐：\(title)")
     }
@@ -146,18 +144,18 @@ private struct ChoiceAskCard: View {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("推荐")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Theme.font(11, weight: .medium))
                         .foregroundStyle(AskPalette.onInkPrimary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(AskPalette.inkPrimary, in: Capsule())
                     Text(option.label)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(Theme.font(14, weight: .semibold))
                         .foregroundStyle(Theme.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                     if let detail = option.detail {
                         Text(detail)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -171,7 +169,7 @@ private struct ChoiceAskCard: View {
                         .accessibilityLabel("已选")
                 } else if !settled {
                     Text("选这个")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(Theme.font(12.5, weight: .medium))
                         .foregroundStyle(AskPalette.onInkPrimary)
                         .padding(.horizontal, 11)
                         .frame(height: 28)
@@ -195,12 +193,12 @@ private struct ChoiceAskCard: View {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(option.label)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(Theme.font(13.5, weight: .medium))
                         .foregroundStyle(Theme.foreground)
                         .fixedSize(horizontal: false, vertical: true)
                     if let detail = option.detail {
                         Text(detail)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -283,7 +281,7 @@ private struct ConnectAskStack: View {
                     withAnimation(.easeOut(duration: 0.2)) { expanded = true }
                 } label: {
                     Text("还有 \(connects.count - 1) 个连接请求")
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .foregroundStyle(Theme.muted)
                         .padding(.horizontal, 8)
                         .frame(height: 26)
@@ -295,9 +293,9 @@ private struct ConnectAskStack: View {
     }
 
     private func stackEdge(inset: CGFloat, offsetY: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
+        RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous)
             .fill(Theme.card)
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 0.75))
+            .overlay(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
             .frame(height: 28)
             .padding(.horizontal, inset)
             .offset(y: offsetY)
@@ -331,13 +329,13 @@ private struct ConnectAskCard: View {
                     .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 0.5))
                     .accessibilityHidden(true)
                 Text("需要连接 \(tool)")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(Theme.font(13.5, weight: .semibold))
                     .foregroundStyle(Theme.foreground)
             }
 
             if !note.isEmpty {
                 Text(note)
-                    .font(.system(size: 12.5))
+                    .font(Theme.font(12.5))
                     .foregroundStyle(Theme.muted)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -347,7 +345,7 @@ private struct ConnectAskCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(sources.enumerated()), id: \.offset) { _, source in
                         Text(source)
-                            .font(.system(size: 12))
+                            .font(Theme.font(12))
                             .foregroundStyle(Theme.foreground)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -369,7 +367,7 @@ private struct ConnectAskCard: View {
                     Spacer(minLength: 0)
                     Button { reply(TaskAsk.connectDeclineAnswer(tool)) } label: {
                         Text("不用了")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(Theme.font(12.5, weight: .medium))
                             .foregroundStyle(Theme.muted)
                             .padding(.horizontal, 12)
                             .frame(height: 30)
@@ -381,7 +379,7 @@ private struct ConnectAskCard: View {
                     if visited {
                         Button { reply(TaskAsk.connectReadyAnswer(tool)) } label: {
                             Text("连好了，继续")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(Theme.font(12.5, weight: .medium))
                                 .foregroundStyle(AskPalette.onInkPrimary)
                                 .padding(.horizontal, 12)
                                 .frame(height: 30)
@@ -396,7 +394,7 @@ private struct ConnectAskCard: View {
                             onConnect(TaskAskConnectDestination.destination(for: tool))
                         } label: {
                             Text("去连接")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(Theme.font(12.5, weight: .medium))
                                 .foregroundStyle(AskPalette.onInkPrimary)
                                 .padding(.horizontal, 12)
                                 .frame(height: 30)
@@ -412,9 +410,7 @@ private struct ConnectAskCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.borderStrong, lineWidth: 0.75))
-        .shadow(color: Theme.shadowInk.opacity(0.06), radius: 10, y: 4)
+        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous))
         .opacity(settled ? 0.7 : 1)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("需要连接 \(tool)")

@@ -32,7 +32,7 @@ struct LoginView: View {
     private var loginCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             BrandMark(size: 56)
-            Text("登录 NexBot").font(.system(size: 26, weight: .bold)).padding(.top, 26)
+            Text("登录 NexBot").font(Theme.font(26, weight: .semibold)).padding(.top, 26)
 
             if model.phase == .resuming {
                 resuming
@@ -47,29 +47,27 @@ struct LoginView: View {
             }
             if case .loggedOut(let error?) = model.phase {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12)).foregroundStyle(Theme.danger)
+                    .font(Theme.font(12)).foregroundStyle(Theme.danger)
                     .textSelection(.enabled).padding(.top, 14)
                     .accessibilityIdentifier("login-error")
             }
             if model.phase != .resuming, model.hasSavedLogin, model.accountChoice == nil {
                 Button("使用已保存的登录重新连接") { Task { await model.retryResume() } }
-                    .buttonStyle(.link).font(.system(size: 12)).padding(.top, 10)
+                    .buttonStyle(.link).font(Theme.font(12)).padding(.top, 10)
                     .disabled(model.isLoggingIn || model.isSendingCode)
             }
         }
         .padding(36)
         .frame(width: 420)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.borderStrong))
-        .shadow(color: Theme.shadowInk.opacity(0.10), radius: 28, y: 12)
+        .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
     }
 
     private var resuming: some View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.regular)
-            Text("正在恢复登录…").font(.system(size: 13)).foregroundStyle(Theme.muted)
+            Text("正在恢复登录…").font(Theme.font(13)).foregroundStyle(Theme.muted)
             Button("改用其他账号登录") { Task { await model.switchAccount() } }
-                .buttonStyle(.link).font(.system(size: 12))
+                .buttonStyle(.link).font(Theme.font(12))
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .contain)
@@ -77,11 +75,11 @@ struct LoginView: View {
     }
 
     private func field<C: View>(_ label: String, active: Bool, @ViewBuilder _ content: () -> C) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         return VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(.system(size: 12, weight: .medium))
+            Text(label).font(Theme.font(12, weight: .medium))
             content()
-                .textFieldStyle(.plain).font(.system(size: 14)).autocorrectionDisabled()
+                .textFieldStyle(.plain).font(Theme.font(14)).autocorrectionDisabled()
                 .padding(.horizontal, 14).frame(height: 44)
                 .background(Theme.card, in: shape)
                 .overlay(shape.strokeBorder(active ? Theme.brand : Theme.borderStrong, lineWidth: active ? 1.2 : 1))
@@ -133,7 +131,7 @@ struct LoginView: View {
             Button("去注册") { NSWorkspace.shared.open(URL(string: "https://user.nexorai.com.cn/register/nexbot")!) }
                 .buttonStyle(.plain).foregroundStyle(Theme.brand)
         }
-        .font(.system(size: 13)).frame(maxWidth: .infinity).padding(.top, 8)
+        .font(Theme.font(13)).frame(maxWidth: .infinity).padding(.top, 8)
     }
 
     private var canSubmit: Bool {
@@ -167,7 +165,7 @@ struct LoginView: View {
         loginButton(enabled: canVerify, action: verify)
         if model.loginMethods.password {
             Button("已有邮箱账号？用邮箱登录") { mode = .password; focus = .email }
-                .buttonStyle(.link).font(.system(size: 13)).frame(maxWidth: .infinity)
+                .buttonStyle(.link).font(Theme.font(13)).frame(maxWidth: .infinity)
         }
     }
 
@@ -197,11 +195,11 @@ struct LoginView: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 if self.model.isLoggingIn { ProgressView().controlSize(.small) }
-                Text(self.model.isLoggingIn ? "正在登录…" : "登录").font(.system(size: 14, weight: .semibold))
+                Text(self.model.isLoggingIn ? "正在登录…" : "登录").font(Theme.font(14, weight: .semibold))
             }
-            .foregroundStyle(.white).frame(maxWidth: .infinity).frame(height: 44)
-            .background(Theme.brand.opacity(enabled ? 1 : 0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .shadow(color: enabled ? Theme.brand.opacity(0.24) : .clear, radius: 10, y: 4)
+            .foregroundStyle(Theme.onInk).frame(maxWidth: .infinity).frame(height: 44)
+            .background(Theme.ink.opacity(enabled ? 1 : 0.45), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+            .shadow(color: enabled ? Theme.shadowInk.opacity(0.14) : .clear, radius: 10, y: 4)
             .contentShape(Rectangle())
         }
         .plainActionFeedback()

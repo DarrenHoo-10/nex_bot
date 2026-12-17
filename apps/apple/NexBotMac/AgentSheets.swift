@@ -30,9 +30,9 @@ struct AgentEditorSheet: View {
                 FieldLabel(text: "补充身份、职责与沟通方式（选填）")
                 DialogTextEditor(placeholder: "补充身份、职责与沟通方式", text: $instructions, height: 124).accessibilityLabel("补充身份、职责与沟通方式（选填）")
                 Text("名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。")
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                    .font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
             }
-            if let error { Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            if let error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
             HStack(spacing: 8) {
                 DialogButton(title: "保存", kind: .primary, disabled: !valid || busy, action: save)
                     .keyboardShortcut(.defaultAction)
@@ -91,7 +91,7 @@ struct PolicyEditorSheet: View {
                         HStack(spacing: 8) {
                             Image(systemName: (PolicyCatalog.universalActions.contains(action.id) || selected.contains(action.id)) ? "checkmark.square.fill" : "square")
                                 .font(.system(size: 14)).foregroundStyle((PolicyCatalog.universalActions.contains(action.id) || selected.contains(action.id)) ? Theme.brand : Theme.muted)
-                            Text(action.label).font(.system(size: 12)).foregroundStyle(Theme.foreground).multilineTextAlignment(.leading)
+                            Text(action.label).font(Theme.font(12)).foregroundStyle(Theme.foreground).multilineTextAlignment(.leading)
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 10).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
@@ -104,8 +104,8 @@ struct PolicyEditorSheet: View {
                     .accessibilityValue((PolicyCatalog.universalActions.contains(action.id) || selected.contains(action.id)) ? "已选择" : "未选择")
                 }
             }
-            Text(PolicyCatalog.footnote).font(.system(size: 11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-            if let error { Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            Text(PolicyCatalog.footnote).font(Theme.font(11)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            if let error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
             HStack(spacing: 8) {
                 DialogButton(title: "保存", kind: .primary, disabled: busy, action: save).keyboardShortcut(.defaultAction)
                 DialogButton(title: "取消") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -172,7 +172,7 @@ struct MemoryEditorSheet: View {
                     .labelsHidden().pickerStyle(.menu).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if let error { Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
+            if let error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger).textSelection(.enabled) }
             HStack(spacing: 8) {
                 DialogButton(title: "保存", kind: .primary, disabled: !valid || busy, action: save)
                 DialogButton(title: "取消") { dismiss() }.keyboardShortcut(.cancelAction)

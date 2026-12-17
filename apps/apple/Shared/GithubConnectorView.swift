@@ -176,14 +176,14 @@ struct GithubConnectorView: View {
                     HStack(spacing: 16) {
                         GithubMark(size: 60)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("GitHub").font(.system(size: 24, weight: .semibold))
-                            Text("github.com").font(.system(size: 13)).foregroundStyle(Theme.muted)
+                            Text("GitHub").font(Theme.font(24, weight: .semibold))
+                            Text("github.com").font(Theme.font(13)).foregroundStyle(Theme.muted)
                         }
                     }
-                    Text("仓库、PR、CI 与 issue。").font(.system(size: 14.5)).foregroundStyle(Theme.muted)
+                    Text("仓库、PR、CI 与 issue。").font(Theme.font(14.5)).foregroundStyle(Theme.muted)
                 }
                 if let message = authorization.error ?? feedback {
-                    Text(message).font(.system(size: 13)).foregroundStyle(authorization.error != nil || failed ? Theme.danger : Theme.muted)
+                    Text(message).font(Theme.font(13)).foregroundStyle(authorization.error != nil || failed ? Theme.danger : Theme.muted)
                         .accessibilityIdentifier("github-feedback")
                 }
                 section("账户") {
@@ -202,8 +202,8 @@ struct GithubConnectorView: View {
                                 Divider().overlay(Theme.border)
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(GithubTools.label(name)).font(.system(size: 14))
-                                        Text(GithubTools.detail(name)).font(.system(size: 12)).foregroundStyle(Theme.muted)
+                                        Text(GithubTools.label(name)).font(Theme.font(14))
+                                        Text(GithubTools.detail(name)).font(Theme.font(12)).foregroundStyle(Theme.muted)
                                     }
                                     Spacer(minLength: 8)
                                     if usable.contains(name) { Image(systemName: "checkmark").foregroundStyle(Theme.success) }
@@ -211,7 +211,7 @@ struct GithubConnectorView: View {
                             }
                         }.padding(.top, 8)
                     } label: {
-                        Text(accounts.isEmpty ? "\(names.count) 个工具" : "可用 \(usable.count)/\(names.count) 个").font(.system(size: 14))
+                        Text(accounts.isEmpty ? "\(names.count) 个工具" : "可用 \(usable.count)/\(names.count) 个").font(Theme.font(14))
                     }.tint(Theme.muted).padding(18).githubSurface().accessibilityIdentifier("github-tools")
                 }
                 if !accounts.isEmpty || !monitors.isEmpty {
@@ -224,7 +224,7 @@ struct GithubConnectorView: View {
                             if !accounts.isEmpty {
                                 if !monitors.isEmpty { Divider().overlay(Theme.border) }
                                 Button { addingMonitor = true } label: {
-                                    HStack(spacing: 8) { Image(systemName: "plus"); Text("添加监视") }.font(.system(size: 14))
+                                    HStack(spacing: 8) { Image(systemName: "plus"); Text("添加监视") }.font(Theme.font(14))
                                 }.buttonStyle(.borderless).foregroundStyle(monitors.isEmpty ? Theme.brand : Theme.muted).padding(18)
                             }
                         }.githubSurface()
@@ -276,7 +276,7 @@ struct GithubConnectorView: View {
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.system(size: 13)).foregroundStyle(Theme.muted).padding(.leading, 18)
+            Text(title).font(Theme.font(13)).foregroundStyle(Theme.muted).padding(.leading, 18)
             content()
         }
     }
@@ -284,9 +284,9 @@ struct GithubConnectorView: View {
     private func accountRow(_ account: ConnectorView) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(account.account ?? "令牌连接").font(.system(size: 14)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(account.account ?? "令牌连接").font(Theme.font(14)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Text(account.statusChip).font(.system(size: 12)).foregroundStyle(account.isReady ? Theme.success : Theme.muted).fixedSize()
+                Text(account.statusChip).font(Theme.font(12)).foregroundStyle(account.isReady ? Theme.success : Theme.muted).fixedSize()
                 Menu {
                     Button("测试连接") { perform { _ = try await workspace.testConnector(account.id); return "连接成功" } }.disabled(!account.hasToken)
                     Button(account.enabled ? "停用" : "启用") { perform { try await workspace.setConnectorEnabled(account.id, enabled: !account.enabled); return nil } }
@@ -299,7 +299,7 @@ struct GithubConnectorView: View {
                     #endif
                     .fixedSize().disabled(locked).accessibilityLabel("管理 \(account.account ?? "令牌") 账户")
             }
-            if let error = account.error { Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger) }
+            if let error = account.error { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger) }
             if !account.hasToken && oauthAvailable { Button("重新授权") { connect(account.id) }.disabled(locked) }
         }.accessibilityIdentifier("github-account-\(account.id)")
     }
@@ -307,15 +307,15 @@ struct GithubConnectorView: View {
     @ViewBuilder private var authorizationControls: some View {
         if let url = authorization.authorizationURL {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("等待 GitHub 授权").font(.system(size: 13)) }
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("等待 GitHub 授权").font(Theme.font(13)) }
                 HStack(spacing: 18) {
                     Button("继续授权") { launch(url) }
                     Button("取消连接") { authorization.cancel() }
-                }.font(.system(size: 13)).buttonStyle(.borderless)
+                }.font(Theme.font(13)).buttonStyle(.borderless)
             }.accessibilityIdentifier("github-authorizing")
         } else if let url = authorization.deviceURL {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("等待 GitHub 授权").font(.system(size: 13)) }
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("等待 GitHub 授权").font(Theme.font(13)) }
                 if let code = authorization.userCode {
                     HStack(spacing: 10) {
                         Text("在 GitHub 设备页输入 \(code)").font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
@@ -328,7 +328,7 @@ struct GithubConnectorView: View {
                 HStack(spacing: 18) {
                     Button("打开设备页") { launch(url) }
                     Button("取消连接") { authorization.cancel() }
-                }.font(.system(size: 13)).buttonStyle(.borderless)
+                }.font(Theme.font(13)).buttonStyle(.borderless)
             }.accessibilityIdentifier("github-authorizing")
         } else {
             VStack(alignment: .leading, spacing: 12) {
@@ -338,14 +338,14 @@ struct GithubConnectorView: View {
                             if authorization.starting { ProgressView().controlSize(.small) }
                             else if !accounts.isEmpty { Image(systemName: "plus") }
                             Text(authorization.starting ? "准备连接…" : accounts.isEmpty ? "连接 GitHub" : "添加其他账户")
-                        }.font(.system(size: 14, weight: .medium))
+                        }.font(Theme.font(14, weight: .medium))
                     }.buttonStyle(.borderless).foregroundStyle(accounts.isEmpty ? Theme.brand : Theme.muted).disabled(locked)
                 }
                 HStack(spacing: 8) {
                     SecureField(oauthAvailable ? "或粘贴个人令牌（PAT）" : "粘贴 GitHub 个人令牌（PAT）", text: $token).autocorrectionDisabled()
                         .onSubmit { Task { await saveToken() } }
                     Button("用令牌连接") { Task { await saveToken() } }.disabled(token.isEmpty || locked)
-                }.font(.system(size: 13))
+                }.font(Theme.font(13))
             }
         }
     }
@@ -393,9 +393,9 @@ extension GithubConnectorView {
         let botName = workspace.bot(monitor.botId)?.name ?? "已归档助手"
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(monitor.name).font(.system(size: 14, weight: .medium))
+                Text(monitor.name).font(Theme.font(14, weight: .medium))
                 Spacer(minLength: 0)
-                Text(monitor.enabled ? "已启用" : "已停用").font(.system(size: 12)).foregroundStyle(monitor.enabled ? Theme.success : Theme.muted).fixedSize()
+                Text(monitor.enabled ? "已启用" : "已停用").font(Theme.font(12)).foregroundStyle(monitor.enabled ? Theme.success : Theme.muted).fixedSize()
                 Menu {
                     Button(monitor.enabled ? "停用" : "启用") { perform { try await workspace.toggleGithubMonitor(monitor.id, enabled: !monitor.enabled); return nil } }
                     Button("编辑") { monitorEditor = monitor }
@@ -407,10 +407,10 @@ extension GithubConnectorView {
                     #endif
                     .fixedSize().disabled(busy).accessibilityLabel("管理监视 \(monitor.name)")
             }
-            Text(monitor.repos.joined(separator: "、")).font(.system(size: 12)).foregroundStyle(Theme.muted).textSelection(.enabled)
+            Text(monitor.repos.joined(separator: "、")).font(Theme.font(12)).foregroundStyle(Theme.muted).textSelection(.enabled)
             Text("投递至 \(botName) · \(ciModeLabel(monitor.ciMode)) · \(monitor.delivery == "task" ? "任务" : "通知") · 每 \(max(1, monitor.intervalSeconds / 60)) 分钟\(monitor.webhookConfigured ? " · Webhook 已配置" : "")")
-                .font(.system(size: 12)).foregroundStyle(Theme.muted)
-            if let error = monitor.lastError { Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger) }
+                .font(Theme.font(12)).foregroundStyle(Theme.muted)
+            if let error = monitor.lastError { Text(error).font(Theme.font(12)).foregroundStyle(Theme.danger) }
         }.accessibilityIdentifier("github-monitor-\(monitor.id)")
     }
     private func ciModeLabel(_ mode: String) -> String {
@@ -546,7 +546,7 @@ struct GithubMonitorEditor: View {
                 TextField("静音仓库（逗号分隔）", text: $muted)
                 if existing == nil { Toggle("同时生成 Webhook（实时推送）", isOn: $webhook) }
                 if existing?.webhookConfigured == true { Toggle("重新生成 Webhook 密钥", isOn: $regenerate) }
-                if let errorText { Text(errorText).font(.system(size: 12)).foregroundStyle(Theme.danger) }
+                if let errorText { Text(errorText).font(Theme.font(12)).foregroundStyle(Theme.danger) }
                 Button { Task { await save() } } label: {
                     HStack(spacing: 6) { if busy { ProgressView().controlSize(.small) }; Text(busy ? "保存中…" : "保存监视") }
                 }.disabled(!valid || busy)

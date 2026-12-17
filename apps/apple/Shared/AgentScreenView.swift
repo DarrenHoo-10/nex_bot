@@ -88,7 +88,7 @@ struct AgentScreenView: View {
                                         Image(systemName: "iphone")
                                             .font(.system(size: 16))
                                         Text("查看\(label)")
-                                            .font(.system(size: 12.5))
+                                            .font(Theme.font(12.5))
                                     }
                                     .foregroundStyle(Theme.muted)
                                 }
@@ -102,7 +102,7 @@ struct AgentScreenView: View {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
                                 .font(.system(size: 11, weight: .semibold))
                             Text("放大")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(Theme.font(12.5, weight: .medium))
                         }
                         .foregroundStyle(Self.onInk)
                         .padding(.horizontal, 11)
@@ -133,14 +133,14 @@ struct AgentScreenView: View {
                     LiveScreenDot(reduceMotion: reduceMotion)
                 }
                 Text(label)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.foreground)
                 if !activeSummary.isEmpty {
                     Text("·")
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .foregroundStyle(Theme.muted)
                     Text(activeSummary)
-                        .font(.system(size: 12.5))
+                        .font(Theme.font(12.5))
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
                         .truncationMode(.tail)

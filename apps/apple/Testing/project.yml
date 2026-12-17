@@ -31,7 +31,10 @@ targetTemplates:
         buildPhase: resources
       - path: ../Shared/RoleAvatarOptions.swift
       - path: ../Shared/Theme.swift
+      - path: ../Shared/AppAppearance.swift
+      - path: ../Shared/AppFonts.swift
       - path: ../Shared/Glass.swift
+      - path: ../Shared/MessageComposerAppearance.swift
       - path: ../Shared/DictationButton.swift
       - path: ../Shared/DictationMicrophone.swift
       - path: ../Shared/DictationOverlay.swift

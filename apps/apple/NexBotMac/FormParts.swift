@@ -16,17 +16,21 @@ struct MBButton: View {
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         Button(action: action) {
             HStack(spacing: 6) {
                 if busy { ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 14, height: 14) }
                 else if let icon { Image(systemName: icon).font(.system(size: 11, weight: .medium)) }
-                Text(title).font(.system(size: 12.5, weight: kind == .primary || kind == .brand ? .semibold : .medium))
+                Text(title).font(Theme.font(12.5, weight: kind == .primary || kind == .brand ? .semibold : .medium))
             }
             .foregroundStyle(foreground)
             .padding(.horizontal, 14).frame(minWidth: minWidth).frame(height: 34)
             .background(background, in: shape)
-            .overlay(shape.strokeBorder(borderColor))
+            .overlay {
+                if kind == .secondary || kind == .danger {
+                    shape.strokeBorder(borderColor, lineWidth: 1)
+                }
+            }
             .opacity(enabled ? (hovering ? 0.92 : 1) : 0.45)
             .contentShape(Rectangle())
         }
@@ -37,14 +41,15 @@ struct MBButton: View {
 
     private var foreground: Color {
         switch kind {
-        case .primary, .brand: .white
+        case .primary, .brand: Theme.onInk
         case .secondary: Theme.foreground
         case .danger: hovering ? .white : Theme.danger
         }
     }
     private var background: Color {
         switch kind {
-        case .primary, .brand: Theme.brand
+        case .primary: Theme.ink
+        case .brand: Theme.brand
         case .secondary: hovering ? Theme.wash : Theme.card
         case .danger: hovering ? Theme.danger : Theme.card
         }
@@ -63,7 +68,7 @@ struct MBChip: View {
     let text: String
     var tone = Tone.muted
     var body: some View {
-        Text(text).font(.system(size: 10, weight: .medium)).foregroundStyle(color)
+        Text(text).font(Theme.font(10, weight: .medium)).foregroundStyle(color)
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(fill, in: Capsule())
     }
@@ -90,13 +95,13 @@ struct MBInput: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(.system(size: 12, weight: .medium))
+            Text(label).font(Theme.font(12, weight: .medium))
             Group {
                 if secure { SecureField("", text: $text, prompt: Text(placeholder).foregroundStyle(Theme.muted.opacity(0.7))) }
                 else { TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(Theme.muted.opacity(0.7))) }
             }
             .textFieldStyle(.plain)
-            .font(.system(size: 12.5, design: mono ? .monospaced : .default))
+            .font(mono ? .system(size: 12.5, design: .monospaced) : Theme.font(12.5))
             .autocorrectionDisabled()
             .focused($focused)
             .padding(.horizontal, 12).frame(height: 40)
@@ -105,7 +110,7 @@ struct MBInput: View {
             .overlay(shape.stroke(focused ? Theme.brandSoft : .clear, lineWidth: 3))
             .accessibilityLabel(label)
             .accessibilityIdentifier(identifier ?? label)
-            if let hint { Text(hint).font(.system(size: 10.5)).foregroundStyle(Theme.muted) }
+            if let hint { Text(hint).font(Theme.font(10.5)).foregroundStyle(Theme.muted) }
         }
     }
 }
@@ -117,15 +122,15 @@ struct MBSelect: View {
     let options: [(value: String, title: String)]
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(label).font(.system(size: 12, weight: .medium))
+            Text(label).font(Theme.font(12, weight: .medium))
             Picker(label, selection: $selection) {
                 ForEach(options, id: \.value) { Text($0.title).tag($0.value) }
             }
             .labelsHidden().pickerStyle(.menu)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 6).frame(height: 38)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.border))
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous).strokeBorder(Theme.border))
         }
     }
 }
@@ -135,7 +140,7 @@ struct MBPageBar: View {
     let title: String
     var body: some View {
         VStack(spacing: 0) {
-            HStack { Text(title).font(.system(size: 14, weight: .semibold)); Spacer() }
+            HStack { Text(title).font(Theme.font(14, weight: .semibold)); Spacer() }
                 .padding(.horizontal, 28).frame(height: 64)
             Hairline()
         }
@@ -150,7 +155,7 @@ struct MBBanner: View {
         HStack(spacing: 8) {
             Image(systemName: isError ? "exclamationmark.circle" : "checkmark").font(.system(size: 11, weight: .medium))
                 .foregroundStyle(isError ? Theme.danger : Theme.foreground)
-            Text(text).font(.system(size: 12)).foregroundStyle(isError ? Theme.danger : Theme.foreground)
+            Text(text).font(Theme.font(12)).foregroundStyle(isError ? Theme.danger : Theme.foreground)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
         }
@@ -167,8 +172,7 @@ struct MBCard<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {
         content.padding(padding).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
+            .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous))
     }
 }
 
@@ -187,7 +191,7 @@ struct MBModal<Content: View>: View {
                 .onTapGesture { if canClose { close() } }
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
-                    Text(title).font(.system(size: 16, weight: .bold))
+                    Text(title).font(Theme.font(16, weight: .semibold))
                     Spacer()
                     Button(action: close) {
                         Image(systemName: "xmark").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted)
@@ -198,9 +202,8 @@ struct MBModal<Content: View>: View {
                 content
             }
             .padding(24).frame(width: width)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
-            .shadow(color: .black.opacity(0.18), radius: 24, y: 8)
+            .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous))
+            .shadow(color: Theme.shadowInk.opacity(0.18), radius: 24, y: 10)
             Button("") { if canClose { close() } }.keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0)
         }
         .transition(.opacity)
@@ -215,8 +218,8 @@ struct MBInfoRow: View {
     var labelWidth: CGFloat = 76
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 0) {
-            Text(label).font(.system(size: 11)).foregroundStyle(Theme.muted).frame(width: labelWidth, alignment: .leading)
-            Text(value).font(.system(size: 11, design: mono ? .monospaced : .default)).textSelection(.enabled)
+            Text(label).font(Theme.font(11)).foregroundStyle(Theme.muted).frame(width: labelWidth, alignment: .leading)
+            Text(value).font(mono ? .system(size: 11, design: .monospaced) : Theme.font(11)).textSelection(.enabled)
             Spacer(minLength: 0)
         }
     }
@@ -232,7 +235,7 @@ struct MBDisclosure<Content: View>: View {
             Button { open.toggle() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "triangleshape.fill").rotationEffect(.degrees(open ? 180 : 90)).font(.system(size: 6))
-                    Text(title).font(.system(size: 11))
+                    Text(title).font(Theme.font(11))
                     Spacer()
                 }
                 .contentShape(Rectangle())
