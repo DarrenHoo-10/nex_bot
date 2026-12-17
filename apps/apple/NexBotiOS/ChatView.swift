@@ -21,6 +21,8 @@ struct ChatView: View {
     @State private var knownMemories: [String: String]?
     @State private var memoryNotice: String?
     @State private var jobSheet: JobSheetItem?
+    /// iPad: the file open beside the chat, as on Web; iPhone pushes the file page.
+    @State private var reader: ChatFileTarget?
     @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
     @State private var actionMessageID: String?
@@ -226,10 +228,34 @@ struct ChatView: View {
                 )
                 .id(topicID)
             } else {
-                transcriptReader(conv)
-                    .safeAreaInset(edge: .top, spacing: 0) { topInsetBar }
-                    .safeAreaInset(edge: .bottom, spacing: 0) { bottomInsetBar(conv) }
-                    .chatFileLinks { nav.push(.file(bot: botID, target: $0)) }
+                // Docked like Web and the NexAgent session: the list ends above the composer and the canvas fills
+                // from the composer to the bottom edge. As a transparent safe-area inset, messages scrolled under it
+                // and showed around the card and below it.
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        transcriptReader(conv)
+                            .frame(maxHeight: .infinity)
+                            .safeAreaInset(edge: .top, spacing: 0) { topInsetBar }
+                        bottomInsetBar(conv)
+                            .background(Theme.canvas.ignoresSafeArea(edges: .bottom))
+                    }
+                    .chatFileLinks { openFileTarget($0) }
+                    if sizeClass == .regular, let reader {
+                        Rectangle().fill(Theme.hairline).frame(width: 0.5).ignoresSafeArea(edges: .bottom)
+                        // Web's file reader column: clamp(320px, 40vw, 720px)
+                        ChatFileReader(workspace: workspace, botID: botID, target: reader) { self.reader = nil }
+                            .id(reader)
+                            .containerRelativeFrame(.horizontal) { width, _ in min(max(320, width * 0.4), 720) }
+                            .background(Theme.canvas.ignoresSafeArea(edges: .bottom))
+                    }
+                }
+            }
+        }
+        .onChange(of: sizeClass) { _, size in
+            // an iPhone-width window shows the open file as its own page
+            if size != .regular, let open = reader {
+                reader = nil
+                nav.push(.file(bot: botID, target: open))
             }
         }
         .background(Theme.canvas.ignoresSafeArea())
@@ -472,7 +498,7 @@ struct ChatView: View {
                 transcriptHeader(conv, proxy: proxy)
                 transcriptRows(conv)
                 optimisticRows(conv)
-                if conv.isLoaded && conv.timelineItems.isEmpty && conv.optimisticMessages.isEmpty && conv.streaming.isEmpty && livePlans.isEmpty && !processing { welcome }
+                if conv.isLoaded && conv.timelineIsEmpty && conv.optimisticMessages.isEmpty && conv.streaming.isEmpty && livePlans.isEmpty && !processing { welcome }
                 ForEach(conv.streaming, id: \.taskId) { part in
                     StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
                 }
@@ -685,7 +711,7 @@ struct ChatView: View {
                                )
                            },
                            onOpenLibrary: { nav.openLibrary(itemID: $0) },
-                           onOpenAttachment: { id, name in nav.push(.file(bot: botID, target: .attachment(AttachmentLink(id: id, name: name)))) },
+                           onOpenAttachment: { id, name in openFileTarget(.attachment(AttachmentLink(id: id, name: name))) },
                            onAnswerAsk: { text in await conv.send(text: text, plain: true) },
                            onConnectAsk: { nav.openSettings(for: $0) },
                            onQuote: { author, text in quote = QuoteDraft(author: author, text: text) },
@@ -745,7 +771,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (!atBottom && !conv.timelineItems.isEmpty) || focusedID != nil {
+        if (!atBottom && !conv.timelineIsEmpty) || focusedID != nil {
             let showBadge = focusedID == nil && unseenCount > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }
@@ -934,7 +960,11 @@ struct ChatView: View {
     }
 
     private func openFile(_ path: String) {
-        nav.push(.file(bot: botID, target: .path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path))))
+        openFileTarget(.path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path)))
+    }
+
+    private func openFileTarget(_ target: ChatFileTarget) {
+        if sizeClass == .regular { reader = target } else { nav.push(.file(bot: botID, target: target)) }
     }
 
     /// A tool step: `device.read` opens its file, others the call preview (local fallback when unavailable).

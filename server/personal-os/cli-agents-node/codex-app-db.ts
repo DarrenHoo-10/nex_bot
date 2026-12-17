@@ -38,6 +38,8 @@ const THREAD_COLUMNS = [
   "archived",
   "agent_role",
   "attached_thread_parent_id",
+  "created_at",
+  "created_at_ms",
   "updated_at",
   "updated_at_ms",
   "recency_at_ms",
@@ -199,6 +201,7 @@ export class CodexAppDb {
         }
         const rollout = text(row.rollout_path);
         if (rollout && exists(rollout)) continue; // the rollout scan has it
+        const createdAt = epochMs(row.created_at_ms) ?? epochMs(row.created_at);
         const session: LocalSession = {
           engine: "codex",
           nativeId: id,
@@ -207,6 +210,7 @@ export class CodexAppDb {
           title: clipUnits(shortTitle(title), CLI_LIMITS.title),
           // the App owns the chat: not stopped, and nex_bot never continues it in a terminal of its own
           state: archived ? "stopped" : "idle",
+          ...(createdAt && createdAt > 0 ? { createdAt } : {}),
           lastActivityAt: at,
           ...(archived ? { archived: true } : { liveIn: "desktop" as const }),
           transcript: "",

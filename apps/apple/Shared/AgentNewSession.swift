@@ -231,7 +231,7 @@ private struct AgentBranchPicker: View {
 
 private enum AgentWorktreeTab: Hashable { case named, new }
 
-/// One of the three tabs in the row above the box: project, CLI, session options.
+/// One of the chips in the row above the box: project, CLI, branch/worktree, and permissions.
 private struct AgentPickChip<Label: View>: View {
     var active = false
     var dashed = false
@@ -259,6 +259,7 @@ struct AgentNewSessionPage: View {
     @State private var calendarDays: [CliStatsCalendarDay] = []
     @State private var streakDays = 0
     #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var pushedStatsDate: String? = nil
     #endif
     @State private var deviceId = ""
@@ -293,6 +294,8 @@ struct AgentNewSessionPage: View {
     @State private var textCards: [PastedTextCard] = []
     @State private var previewingPastedCard: PastedTextCard?
     @State private var suppressPasteDetect = false
+    /// Return, the send key and a dictation send can land together; one tap starts one session.
+    @State private var lastStartAt: Date?
     @State private var chosenModel = ""
     @State private var effort = ""
     private static let savedPermissionsKey = "nexagent.new-session.permissions"
@@ -320,6 +323,7 @@ struct AgentNewSessionPage: View {
 
     @State private var modeOf: [CliEngine: CliPermissionMode] = AgentNewSessionPage.loadSavedPermissions()
     @State private var images: [CliImageUpload] = []
+    @State private var files: [CliFileUpload] = []
     @State private var imageError = ""
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
@@ -411,7 +415,7 @@ struct AgentNewSessionPage: View {
             let parts = [head, baseBranch.isEmpty ? "" : "基于 \(baseBranch)", newBranch].filter { !$0.isEmpty }
             return parts.joined(separator: " · ")
         }
-        return selectedBranch.isEmpty ? "分支、Worktree 与权限" : "分支 · \(selectedBranch)"
+        return selectedBranch.isEmpty ? "分支与 Worktree" : "分支 · \(selectedBranch)"
     }
     private var fullMessage: String {
         textCards.isEmpty ? message.trimmingCharacters(in: .whitespacesAndNewlines) : PastedTextCard.combine(draft: message, cards: textCards)
@@ -579,7 +583,7 @@ struct AgentNewSessionPage: View {
                         .padding(16)
                 }
                 .background(Theme.nexAgentCanvas)
-                .navigationTitle("会话设置")
+                .navigationTitle("分支与 Worktree")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -589,18 +593,6 @@ struct AgentNewSessionPage: View {
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: presenting(.model)) {
-            AgentComposerModelOptions(
-                catalog: catalog,
-                model: $chosenModel,
-                levels: effortLevels,
-                selection: selectedEffort,
-                chooseEffort: { effort = $0 },
-                loading: loadingModels,
-                error: modelError,
-                onRetry: { Task { await reloadModels() } }
-            )
         }
         .sheet(item: $previewingPastedCard) { card in
             PastedTextPreviewPane(
@@ -813,7 +805,12 @@ struct AgentNewSessionPage: View {
     }
 
     private var options: some View {
-        HStack(spacing: 8) {
+        #if os(iOS)
+        let chipSpacing: CGFloat = 6
+        #else
+        let chipSpacing: CGFloat = 8
+        #endif
+        return HStack(spacing: chipSpacing) {
             Button { picker = picker == .directory ? nil : .directory } label: {
                 AgentPickChip(active: picker == .directory, dashed: dir == nil) {
                     Image(systemName: "folder").foregroundStyle(Theme.nexAgentMuted)
@@ -885,9 +882,6 @@ struct AgentNewSessionPage: View {
                         }
                         #endif
                     }
-                    if canChoosePermissions && selectedPermissions != .full {
-                        Image(systemName: "exclamationmark.shield").foregroundStyle(Theme.approval)
-                    }
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
                 }
                 #if os(macOS)
@@ -905,10 +899,42 @@ struct AgentNewSessionPage: View {
                     sessionOptions
                         .padding(14)
                 }
-                .frame(width: 336)
+                .frame(width: 376)
                 .frame(maxHeight: 540)
             }
             #endif
+
+            if canChoosePermissions {
+                let currentPermission = CliPermissions.label(engine: engine, mode: selectedPermissions)
+                Menu {
+                    ForEach(permissionModes, id: \.self) { mode in
+                        Button {
+                            modeOf[engine] = mode
+                            Self.savePermission(mode, for: engine)
+                        } label: {
+                            let title = CliPermissions.label(engine: engine, mode: mode)
+                            if selectedPermissions == mode {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                    }
+                } label: {
+                    AgentPickChip {
+                        Image(systemName: selectedPermissions == .full ? "checkmark.shield" : "exclamationmark.shield")
+                            .foregroundStyle(selectedPermissions == .full ? Theme.nexAgentMuted : Theme.approval)
+                        #if os(macOS)
+                        Text(currentPermission)
+                        #endif
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                    }
+                }
+                .menuStyle(.button).buttonStyle(.plain).fixedSize()
+                .help("权限 · \(currentPermission)")
+                .accessibilityLabel("权限")
+                .accessibilityValue(currentPermission)
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 4)
@@ -1043,39 +1069,6 @@ struct AgentNewSessionPage: View {
                 .padding(.horizontal, 10).padding(.vertical, 8)
                 .background(Theme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-
-            if canChoosePermissions {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("权限").font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentMuted)
-                    VStack(spacing: 4) {
-                        ForEach(permissionModes, id: \.self) { mode in
-                            let chosen = selectedPermissions == mode
-                            Button {
-                                modeOf[engine] = mode
-                                Self.savePermission(mode, for: engine)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: mode == .full ? "shield.lefthalf.filled" : "shield")
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(chosen ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                                    Text(CliPermissions.label(engine: engine, mode: mode))
-                                        .font(Theme.font(13, weight: chosen ? .semibold : .regular))
-                                        .foregroundStyle(chosen ? Theme.nexAgentAccent : Theme.nexAgentInk)
-                                    Spacer()
-                                    if chosen {
-                                        Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
-                                    }
-                                }
-                                .padding(.horizontal, 10).padding(.vertical, 7)
-                                .background(chosen ? Theme.nexAgentSoft : Theme.nexAgentInset.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(chosen ? Theme.nexAgentAccent.opacity(0.5) : Theme.nexAgentBorder))
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -1106,21 +1099,6 @@ struct AgentNewSessionPage: View {
             q.isEmpty || item.name.lowercased().contains(q) || (item.branch ?? "").lowercased().contains(q)
         }
         return VStack(alignment: .leading, spacing: 10) {
-            if activeNamed.count >= 4 {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                    TextField("搜索常用工作树…", text: $namedQuery)
-                        .textFieldStyle(.plain).font(Theme.font(12.5)).autocorrectionDisabled()
-                    if !namedQuery.isEmpty {
-                        Button { namedQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                        }.buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 8).frame(height: 32)
-                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-
             if activeNamed.isEmpty {
                 VStack(spacing: 8) {
                     Text("还没有常用工作树").font(.caption).foregroundStyle(Theme.nexAgentMuted)
@@ -1144,78 +1122,100 @@ struct AgentNewSessionPage: View {
                 .padding(12)
                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else {
-                VStack(spacing: 3) {
-                    ForEach(visible) { item in
-                        let isSelected = item.id == selectedNamed?.id
-                        if editingNamedId == item.id {
-                            HStack(spacing: 6) {
-                                TextField("显示名称", text: $editingNamedText)
-                                    .textFieldStyle(.roundedBorder).font(Theme.font(12.5))
-                                    .onSubmit { Task { await saveRename(item) } }
-                                Button("保存") { Task { await saveRename(item) } }
-                                    .font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentAccent)
-                                    .buttonStyle(.plain).disabled(worktreeBusy || editingNamedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                Button("取消") { editingNamedId = nil }
-                                    .font(.caption).foregroundStyle(Theme.nexAgentMuted).buttonStyle(.plain)
+                VStack(spacing: 4) {
+                    if activeNamed.count >= 4 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                            TextField("搜索常用工作树…", text: $namedQuery)
+                                .textFieldStyle(.plain).font(Theme.font(12.5)).autocorrectionDisabled()
+                            if !namedQuery.isEmpty {
+                                Button { namedQuery = "" } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                                }.buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 6).padding(.vertical, 4)
-                            .background(Theme.nexAgentSoft.opacity(0.4), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        } else {
-                            let liveBranch = isSelected ? (worktreeCurrentBranch ?? item.branch) : item.branch
-                            HStack(spacing: 6) {
-                                Button {
-                                    worktreeActionError = ""
-                                    selectNamed(item)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        if isSelected {
-                                            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
+                        }
+                        .padding(.horizontal, 8).frame(height: 32)
+                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    VStack(spacing: 2) {
+                        ForEach(visible) { item in
+                            let isSelected = item.id == selectedNamed?.id
+                            if editingNamedId == item.id {
+                                HStack(spacing: 6) {
+                                    TextField("显示名称", text: $editingNamedText)
+                                        .textFieldStyle(.roundedBorder).font(Theme.font(12.5))
+                                        .onSubmit { Task { await saveRename(item) } }
+                                    Button("保存") { Task { await saveRename(item) } }
+                                        .font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentAccent)
+                                        .buttonStyle(.plain).disabled(worktreeBusy || editingNamedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    Button("取消") { editingNamedId = nil }
+                                        .font(.caption).foregroundStyle(Theme.nexAgentMuted).buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 6).padding(.vertical, 4)
+                                .background(Theme.nexAgentSoft.opacity(0.4), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            } else {
+                                let liveBranch = isSelected ? (worktreeCurrentBranch ?? item.branch) : item.branch
+                                HStack(spacing: 4) {
+                                    Button {
+                                        worktreeActionError = ""
+                                        selectNamed(item)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Text(item.name)
+                                                .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
+                                                .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentInk)
+                                                .lineLimit(1).truncationMode(.tail)
+                                            if isSelected && worktreeDirty {
+                                                Circle().fill(Theme.approval).frame(width: 6, height: 6)
+                                            }
+                                            Spacer(minLength: 4)
+                                            Text(liveBranch ?? "分离 HEAD")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+                                                .lineLimit(1).truncationMode(.middle)
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(isSelected ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                            Group {
+                                                if isSelected {
+                                                    Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
+                                                }
+                                            }
+                                            .frame(width: 14)
                                         }
-                                        Text(item.name)
-                                            .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
-                                            .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentInk)
-                                            .lineLimit(1).truncationMode(.tail)
-                                        if isSelected && worktreeDirty {
-                                            Circle().fill(Theme.approval).frame(width: 6, height: 6)
-                                        }
-                                        Spacer(minLength: 4)
-                                        Text(liveBranch ?? "分离 HEAD")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentMuted)
-                                            .lineLimit(1).truncationMode(.middle)
-                                            .padding(.horizontal, 6).padding(.vertical, 2)
-                                            .background(isSelected ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .padding(.vertical, 6).padding(.leading, 8).padding(.trailing, 2)
+                                        .contentShape(Rectangle())
                                     }
-                                    .padding(.vertical, 6).padding(.leading, 8).padding(.trailing, 4)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help(item.path)
+                                    .buttonStyle(.plain)
+                                    .help(item.path)
 
-                                Button {
-                                    worktreeActionError = ""
-                                    editingNamedId = item.id
-                                    editingNamedText = item.name
-                                } label: {
-                                    Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                        .frame(width: 24, height: 24).contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain).help("重命名")
+                                    Button {
+                                        worktreeActionError = ""
+                                        editingNamedId = item.id
+                                        editingNamedText = item.name
+                                    } label: {
+                                        Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                                            .frame(width: 24, height: 24).contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain).help("重命名")
 
-                                Button { Task { await removeNamed(item) } } label: {
-                                    Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                        .frame(width: 24, height: 24).contentShape(Rectangle())
+                                    Button { Task { await removeNamed(item) } } label: {
+                                        Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                                            .frame(width: 24, height: 24).contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain).help("移除记录（不删目录）").disabled(worktreeBusy)
                                 }
-                                .buttonStyle(.plain).help("移除记录（不删目录）").disabled(worktreeBusy)
+                                .padding(.trailing, 4)
+                                .background(isSelected ? Theme.nexAgentSoft.opacity(0.6) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
-                            .padding(.trailing, 4)
-                            .background(isSelected ? Theme.nexAgentSoft.opacity(0.6) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        if visible.isEmpty {
+                            Text("没有匹配的常用工作树").font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.vertical, 10)
                         }
                     }
-                    if visible.isEmpty {
-                        Text("没有匹配的常用工作树").font(.caption).foregroundStyle(Theme.nexAgentMuted).padding(.vertical, 10)
-                    }
                 }
+                .padding(5)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Theme.nexAgentBorder))
             }
 
             if !staleNamed.isEmpty {
@@ -1367,6 +1367,28 @@ struct AgentNewSessionPage: View {
                         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
                     }
                 )
+                // attachments sit above the text, as in every other composer
+                AgentImageDrafts(images: $images)
+                if !files.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(files) { file in
+                                HStack(spacing: 5) {
+                                    Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                                    Text(file.name).font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                                    Button { files.removeAll { $0.id == file.id } } label: {
+                                        Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("移除附件")
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                            }
+                        }
+                    }
+                }
                 TextField("要做什么？", text: $message, axis: .vertical)
                     .lineLimit(3...8).textFieldStyle(.plain).font(Theme.font(15))
                     .focused($focused)
@@ -1380,6 +1402,7 @@ struct AgentNewSessionPage: View {
                         disabled: blocker != nil,
                         onTapToType: { focused = true },
                         onSend: start,
+                        onInsert: { suppressPasteDetect = true },
                         onError: { imageError = $0 }
                     )
                     #if os(macOS)
@@ -1387,10 +1410,9 @@ struct AgentNewSessionPage: View {
                         textCards.append(PastedTextCard(text: longText))
                     }
                     #endif
-                AgentImageDrafts(images: $images)
                 if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
                 HStack(spacing: 8) {
-                    AgentComposerAdd(images: $images, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
+                    AgentComposerAdd(images: $images, files: $files, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
                     #if os(macOS)
                     // one menu for model and effort beside the add button, as on the web
                     if canChoose {
@@ -1420,26 +1442,44 @@ struct AgentNewSessionPage: View {
                         .accessibilityLabel("模型设置")
                         .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
                     }
-                    #endif
-                    Spacer(minLength: 0)
-                    #if os(iOS)
+                    #else
+                    // model beside the add button, as on Web, Windows and Android; phones show the name only
                     if canChoose {
                         Button { picker = .model } label: {
                             HStack(spacing: 4) {
                                 Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
-                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                                if horizontalSizeClass == .regular && !effortLevels.isEmpty {
+                                    Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                                }
+                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
                             }
-                            .font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted)
+                            .font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
                             .padding(.horizontal, 8).frame(height: 30)
-                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .frame(maxWidth: 160, alignment: .trailing)
+                        .frame(maxWidth: horizontalSizeClass == .regular ? 260 : 170, alignment: .leading)
+                        // anchored to the chip like Web's menu: a popover on iPad, a sheet on iPhone
+                        .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
+                            AgentComposerModelOptions(
+                                catalog: catalog,
+                                model: $chosenModel,
+                                levels: effortLevels,
+                                selection: selectedEffort,
+                                chooseEffort: { effort = $0 },
+                                loading: loadingModels,
+                                error: modelError,
+                                onRetry: { Task { await reloadModels() } }
+                            )
+                        }
                         .accessibilityLabel("模型设置")
+                        .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
                     }
                     #endif
+                    Spacer(minLength: 0)
                     if let client {
-                        DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start) { imageError = $0 }
+                        DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start,
+                                        onInsert: { suppressPasteDetect = true }) { imageError = $0 }
                     }
                     ComposerSendButton(
                         mode: ready && !dictating ? .ready : .disabled,
@@ -1460,6 +1500,7 @@ struct AgentNewSessionPage: View {
 
     private func start() {
         guard !dictating, ready, let dir else { return }
+        if let last = lastStartAt, Date().timeIntervalSince(last) < 1.5 { return }
         let wtBranch = creatingNewWorktree ? newBranch.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let wtName = wtBranch != nil && !customNewWorktreeName.isEmpty ? customNewWorktreeName : nil
         let targetSwitchBranch: String? = selectedNamed != nil
@@ -1469,8 +1510,15 @@ struct AgentNewSessionPage: View {
             ? (worktreeDirtySwitch ? worktreeDirtyAction : nil)
             : (wtBranch == nil && switchingInPlace ? dirtyAction : nil)
         let targetSwitchCreate = selectedNamed != nil && worktreeSwitching && worktreeCreateBranch
+        // Without `/attach` on the computer, only small text files can ride inside the message (same rule as a session).
+        if !files.isEmpty, device?.cliAgents?.features.contains("attach") != true,
+           files.contains(where: { CliLaunches.inlineText($0.data) == nil }) {
+            imageError = "这台电脑目前只能附加小型文本文件"
+            return
+        }
         let chosenPermissions = canChoosePermissions ? selectedPermissions : nil
         if let chosenPermissions { Self.savePermission(chosenPermissions, for: engine) }
+        lastStartAt = Date()
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
                                                 message: fullMessage, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
@@ -1479,7 +1527,8 @@ struct AgentNewSessionPage: View {
                                                 worktreeName: wtName,
                                                 switchBranch: targetSwitchBranch,
                                                 switchDirty: targetSwitchDirty,
-                                                switchCreate: targetSwitchCreate))
+                                                switchCreate: targetSwitchCreate,
+                                                files: files.map { CliLaunchFile(name: $0.name, data: $0.data) }))
         if let chosenPermissions {
             AgentDrafts.permissions[key] = (chosenPermissions, false)
         }
@@ -1760,9 +1809,13 @@ struct AgentComposerModelOptions: View {
                     }
                 }
                 if !levels.isEmpty {
-                    ChatEffortChoices(levels: levels, selection: selection, label: CliLaunches.effortLabel,
-                                      tint: Theme.nexAgentAccent, choose: chooseEffort)
-                        .disabled(disabled)
+                    // its own group at the top of the list, like the effort block that opens Web's model menu
+                    Section {
+                        ChatEffortChoices(levels: levels, selection: selection, label: CliLaunches.effortLabel,
+                                          tint: Theme.nexAgentAccent, choose: chooseEffort)
+                            .disabled(disabled)
+                            .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 4, trailing: 14))
+                    }
                 }
                 if catalog.models.count > 8 || !trimmedQuery.isEmpty {
                     HStack(spacing: 6) {
@@ -1799,6 +1852,8 @@ struct AgentComposerModelOptions: View {
             .navigationTitle("模型").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
+        // a popover takes its ideal size; a sheet on iPhone ignores it and uses the detents
+        .frame(idealWidth: 360, idealHeight: 540)
         .presentationDetents([.medium, .large])
     }
 

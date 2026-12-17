@@ -246,6 +246,8 @@ export interface CliSessionWire {
   context?: CliContextUsage;
   /** verified real-time streaming TPS & TTFT observed by the executor */
   telemetry?: CliSessionTelemetry;
+  /** epoch ms when the session was originally created, when reported by the device */
+  createdAt?: number;
   /** epoch ms */
   lastActivityAt: number;
   /** True when the native harness has archived this session. */
@@ -260,8 +262,10 @@ export interface CliSessionView extends CliSessionWire {
   deviceId: string;
   hidden: boolean;
   online: boolean;
-  /** epoch ms when Core first recorded this session; absent on legacy Core */
+  /** epoch ms when the session was created (falls back to Core first_seen_at when unreported) */
   createdAt?: number;
+  /** user-defined sort score (higher = earlier); when absent, sessions sort by createdAt descending */
+  sortOrder?: number;
   /** Commands supported by the current session transport, available before device discovery completes. */
   commands?: SkillOption[];
   /** Last permission mode Core started or continued this session with, when known. */
@@ -1721,6 +1725,7 @@ function sessionWire(value: unknown): CliSessionWire {
     // a usage this side cannot read is left out rather than dropping the row
     context: present(o, "context") ? guard(() => contextUsage(rec(o.context))) ?? undefined : undefined,
     telemetry: present(o, "telemetry") ? guard(() => sessionTelemetry(rec(o.telemetry))) ?? undefined : undefined,
+    createdAt: optInt(o, "createdAt", 0, COUNTER_MAX),
     lastActivityAt,
     archived: optBool(o, "archived") === true ? true : undefined,
     writerUnknown: optBool(o, "writerUnknown"),
@@ -1760,7 +1765,8 @@ function sessionView(value: unknown): CliSessionView {
   const permissions = present(o, "permissions") ? guard(() => oneOf(o.permissions, CLI_PERMISSION_MODES)) ?? undefined : undefined;
   const commands = present(o, "commands") ? skillRows(o.commands) : undefined;
   const createdAt = optInt(o, "createdAt", 0, COUNTER_MAX);
-  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), createdAt, permissions, commands });
+  const sortOrder = optFinite(o, "sortOrder", -1e15, 1e15);
+  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), createdAt, sortOrder, permissions, commands });
 }
 
 function sessionActivity(value: unknown): CliSessionActivity {
@@ -3293,4 +3299,80 @@ export function modelFailureReason(text: string): string | null {
   if (status === 529 || status >= 500 || /overloaded|unavailable|internal server/i.test(raw)) return "模型服务暂时不可用";
   if (/timeout|timed out|ECONN|ENOTFOUND|network|fetch failed|socket/i.test(raw)) return "连接不上模型服务";
   return "模型服务返回了错误";
+}
+
+export interface CliSessionSortUpdate {
+  key: CliSessionKey;
+  sortOrder: number | null;
+}
+
+export interface SortableCliSession {
+  key: CliSessionKey;
+  createdAt?: number;
+  lastActivityAt: number;
+  sortOrder?: number;
+}
+
+/** Effective sort score (higher = earlier): user-defined sortOrder first, else real createdAt, else lastActivityAt. */
+export function sessionSortScore(session: Pick<SortableCliSession, "createdAt" | "lastActivityAt" | "sortOrder">): number {
+  return session.sortOrder ?? session.createdAt ?? session.lastActivityAt;
+}
+
+/** User-defined sortOrder descending (when set), falling back to createdAt descending, then lastActivityAt descending, then key. */
+export function compareSessionsByOrder(a: SortableCliSession, b: SortableCliSession): number {
+  const scoreDiff = sessionSortScore(b) - sessionSortScore(a);
+  if (scoreDiff !== 0) return scoreDiff;
+  const createdA = a.createdAt ?? a.lastActivityAt;
+  const createdB = b.createdAt ?? b.lastActivityAt;
+  return createdB - createdA || b.lastActivityAt - a.lastActivityAt || a.key.localeCompare(b.key);
+}
+
+/** Computes the minimal `sortOrder` updates to place `movingKey` before or after `targetKey` among `siblings`. */
+export function computeSessionSortUpdates(
+  siblings: readonly SortableCliSession[],
+  movingKey: CliSessionKey,
+  targetKey: CliSessionKey,
+  after: boolean,
+): CliSessionSortUpdate[] {
+  if (movingKey === targetKey) return [];
+  const ordered = [...siblings].sort(compareSessionsByOrder);
+  const from = ordered.findIndex((s) => s.key === movingKey);
+  if (from < 0) return [];
+  const [moving] = ordered.splice(from, 1);
+  const targetIdx = ordered.findIndex((s) => s.key === targetKey);
+  if (targetIdx < 0) return [];
+  const insertAt = targetIdx + (after ? 1 : 0);
+  if (insertAt === from) return [];
+  ordered.splice(insertAt, 0, moving);
+
+  const above = insertAt > 0 ? sessionSortScore(ordered[insertAt - 1]) : undefined;
+  const below = insertAt + 1 < ordered.length ? sessionSortScore(ordered[insertAt + 1]) : undefined;
+
+  if (above === undefined && below !== undefined) {
+    return [{ key: movingKey, sortOrder: below + 1 }];
+  }
+  if (below === undefined && above !== undefined) {
+    return [{ key: movingKey, sortOrder: above - 1 }];
+  }
+  if (above !== undefined && below !== undefined) {
+    const mid = (above + below) / 2;
+    if (mid < above && mid > below) {
+      return [{ key: movingKey, sortOrder: mid }];
+    }
+    let start = insertAt - 1;
+    const end = insertAt + 1;
+    const anchor = sessionSortScore(ordered[end]);
+    while (start > 0 && sessionSortScore(ordered[start - 1]) <= anchor + (end - start + 1)) {
+      start -= 1;
+    }
+    const updates: CliSessionSortUpdate[] = [];
+    for (let i = start; i <= end - 1; i += 1) {
+      const nextScore = anchor + (end - i);
+      if (ordered[i].sortOrder !== nextScore) {
+        updates.push({ key: ordered[i].key, sortOrder: nextScore });
+      }
+    }
+    return updates;
+  }
+  return [];
 }

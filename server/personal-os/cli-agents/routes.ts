@@ -229,6 +229,7 @@ export class CliAgentRoutes {
         case "/api/cli-agents/queue/steer": return await this.queueSteer(data);
         case "/api/cli-agents/queue/resume": return await this.queueResume(request, data);
         case "/api/cli-agents/sessions/branch": return await this.branchSession(request, data);
+        case "/api/cli-agents/sessions/reorder": return this.reorderSessions(data);
         case "/api/cli-agents/sessions/rename": return await this.sessionUpdate(request, data, "rename");
         case "/api/cli-agents/sessions/archive": return await this.sessionUpdate(request, data, "archive");
         case "/api/cli-agents/sessions/restore": return await this.sessionUpdate(request, data, "restore");
@@ -984,6 +985,24 @@ export class CliAgentRoutes {
     return { status: 200, body: { outcome: result.outcome } };
   }
 
+  private reorderSessions(data: Record<string, unknown>): CliRouteResult {
+    if (!Array.isArray(data.orders) || !data.orders.length || data.orders.length > 500) return cliErrorResult("invalid");
+    const orders: Array<{ key: string; sortOrder: number | null }> = [];
+    for (const raw of data.orders) {
+      if (!raw || typeof raw !== "object") return cliErrorResult("invalid");
+      const entry = raw as Record<string, unknown>;
+      const key = this.key(entry.key);
+      if (!key) return cliErrorResult("invalid");
+      const value = entry.sortOrder;
+      if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < -1e15 || value > 1e15)) {
+        return cliErrorResult("invalid");
+      }
+      orders.push({ key, sortOrder: value });
+    }
+    const count = this.hub.reorder(orders);
+    return { status: 200, body: { ok: true, count } };
+  }
+
   private hide(data: Record<string, unknown>): CliRouteResult {
     if (typeof data.hidden !== "boolean") return cliErrorResult("invalid");
     if (Array.isArray(data.keys)) {
@@ -1156,6 +1175,7 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/queue/steer",
   "/api/cli-agents/queue/resume",
   "/api/cli-agents/sessions/branch",
+  "/api/cli-agents/sessions/reorder",
   "/api/cli-agents/sessions/rename",
   "/api/cli-agents/sessions/archive",
   "/api/cli-agents/sessions/restore",
