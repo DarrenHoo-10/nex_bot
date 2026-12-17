@@ -754,6 +754,163 @@ struct AgentSessionList: View {
         .frame(minHeight: WorkspaceDirectory.labelHeight)
     }
 
+    // The directory body is split into these pieces: as one expression it is too large for the type checker.
+    /// 新建会话, 时间线 and 任务 at the top of the list.
+    @ViewBuilder
+    private var directoryActions: some View {
+            if !archivedMode {
+                Button(action: onCreate) {
+                    Label("新建会话", systemImage: "plus").font(Theme.font(13, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .center)
+                        .raisedSurface(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous), fill: Theme.nexAgentSurface)
+                        .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+                }
+                .buttonStyle(TonePressStyle(.button)).foregroundStyle(Theme.nexAgentInk)
+                .disabled(model.devices.isEmpty)
+            }
+            if let onTimeline {
+                let waiting = model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
+                Button(action: onTimeline) {
+                    HStack {
+                        Label("时间线", systemImage: "calendar.day.timeline.left")
+                        Spacer()
+                        if waiting > 0 {
+                            Text("\(waiting)").font(.caption2.weight(.semibold)).monospacedDigit()
+                                .padding(.horizontal,6).padding(.vertical,2)
+                                .foregroundStyle(Theme.approval).background(Theme.approval.opacity(0.16),in:Capsule())
+                                .accessibilityLabel("\(waiting) 个等你处理")
+                        }
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.navigationHeight)
+                    .background(timelineSelected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            if let onBoard {
+                let openTasks = model.openTaskCount
+                Button(action: onBoard) {
+                    HStack {
+                        Label("任务", systemImage: "checklist")
+                        Spacer()
+                        if openTasks > 0 {
+                            Text("\(openTasks)").font(.caption2.weight(.semibold)).monospacedDigit()
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .foregroundStyle(Theme.nexAgentAccent).background(Theme.nexAgentSoft, in: Capsule())
+                                .accessibilityLabel("\(openTasks) 项进行中")
+                        }
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.navigationHeight)
+                    .background(boardSelected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+    }
+
+    /// The search field and the error, loading and empty notices under the directory header.
+    @ViewBuilder
+    private func directoryNotices(groupsEmpty: Bool) -> some View {
+            if searchOpen {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
+                    searchFieldInput
+                    if !filter.isEmpty {
+                        Button { filter = ""; searchFocused = true } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
+                    }
+                }
+                .padding(.horizontal, 9).frame(height: 32)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(searchFocused ? Theme.nexAgentAccent : Theme.nexAgentBorder, lineWidth: searchFocused ? 1.5 : 1))
+            }
+
+            if !searchError.isEmpty {
+                Text(searchError).font(.caption2).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6)
+            }
+
+            if model.removalError != nil || !actionError.isEmpty {
+                HStack(spacing: 6) {
+                    Text(model.removalError ?? actionError).font(.caption).foregroundStyle(Theme.danger)
+                    Spacer()
+                    Button {
+                        if model.removalError != nil { model.removalError = nil } else { actionError = "" }
+                    } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
+                }
+                .padding(.horizontal, 6)
+            }
+
+            if !model.loaded {
+                ProgressView().frame(maxWidth: .infinity).padding(.top, 24)
+            } else if groupsEmpty {
+                Text("还没有电脑接入").font(.footnote).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity).padding(.top, 24)
+            }
+    }
+
+    /// Pinned sessions, then the sessions by time or by device and project, then the archive switch.
+    @ViewBuilder
+    private func directorySessions(
+        attentionResult: CliAttentionListResult,
+        sessionsByKey: [CliSessionKey: CliSession],
+        pending: [CliSessionKey: Int],
+        flat: [CliSession],
+        renderedDevices: [RenderedDevice],
+        single: Bool,
+        archivedCount: Int
+    ) -> some View {
+        let matchedActive = attentionResult.matchedActive
+        let displayedActive = attentionResult.displayedActive
+        let activeChips = attentionResult.chips
+        let effectiveFilter = attentionResult.effectiveFilter
+        let collapsesDirectory = attentionResult.collapsesDirectory
+            if !matchedActive.isEmpty {
+                pinned(
+                    displayedActive,
+                    matchedCount: matchedActive.count,
+                    chips: activeChips,
+                    effectiveFilter: effectiveFilter,
+                    sessionsByKey: sessionsByKey,
+                    pending: pending
+                )
+            }
+
+            if byTime {
+                if flat.isEmpty && model.loaded {
+                    Text(archivedMode ? "没有已归档的会话" : query.isEmpty ? "暂无会话" : "没有匹配的会话")
+                        .font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                        .frame(maxWidth: .infinity).padding(.top, 16)
+                } else {
+                    ForEach(flat) { session in
+                        let binding = model.teamIndex.workerBySession[session.key]
+                        let ctx = binding.map { b in b.worker.role.map { "协作 · \($0)" } ?? "协作" } ?? CliSessions.projectLabel(session)
+                        row(session, asked: pending[session.key] ?? 0, context: ctx, snippet: contentHits[session.key], depth: 0, hasChildren: false, section: "flat")
+                    }
+                }
+            } else if !collapsesDirectory {
+                ForEach(renderedDevices) { rendered in device(rendered, pending: pending, single: single) }
+                if archivedMode && archivedCount == 0 {
+                    Text("没有已归档的会话")
+                        .font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                        .frame(maxWidth: .infinity).padding(.top, 16)
+                }
+            }
+
+            Button { archivedMode.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox").font(.system(size: 12))
+                    Text(archivedMode ? "返回会话目录" : archivedCount > 0 ? "已归档 (\(archivedCount))" : "已归档").font(Theme.font(12))
+                }
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.horizontal, 6).padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+    }
+
     var body: some View {
         let groups = model.allGroups
         let pending = model.pendingCounts
@@ -887,139 +1044,22 @@ struct AgentSessionList: View {
 
         ScrollView {
             LazyVStack(alignment: .leading, spacing: WorkspaceDirectory.gap) {
-                if !archivedMode {
-                    Button(action: onCreate) {
-                        Label("新建会话", systemImage: "plus").font(Theme.font(13, weight: .medium))
-                            .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .center)
-                            .raisedSurface(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous), fill: Theme.nexAgentSurface)
-                            .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
-                    }
-                    .buttonStyle(TonePressStyle(.button)).foregroundStyle(Theme.nexAgentInk)
-                    .disabled(model.devices.isEmpty)
-                }
-                if let onTimeline {
-                    let waiting = model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
-                    Button(action: onTimeline) {
-                        HStack {
-                            Label("时间线", systemImage: "calendar.day.timeline.left")
-                            Spacer()
-                            if waiting > 0 {
-                                Text("\(waiting)").font(.caption2.weight(.semibold)).monospacedDigit()
-                                    .padding(.horizontal,6).padding(.vertical,2)
-                                    .foregroundStyle(Theme.approval).background(Theme.approval.opacity(0.16),in:Capsule())
-                                    .accessibilityLabel("\(waiting) 个等你处理")
-                            }
-                        }
-                        .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.navigationHeight)
-                        .background(timelineSelected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                if let onBoard {
-                    let openTasks = model.openTaskCount
-                    Button(action: onBoard) {
-                        HStack {
-                            Label("任务", systemImage: "checklist")
-                            Spacer()
-                            if openTasks > 0 {
-                                Text("\(openTasks)").font(.caption2.weight(.semibold)).monospacedDigit()
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .foregroundStyle(Theme.nexAgentAccent).background(Theme.nexAgentSoft, in: Capsule())
-                                    .accessibilityLabel("\(openTasks) 项进行中")
-                            }
-                        }
-                        .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.navigationHeight)
-                        .background(boardSelected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                directoryActions
 
                 // Directory title, appearance, sorting, projects, notifications and search.
                 directoryHeader(single: single, deviceID: groups.first?.device.id)
 
-                if searchOpen {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
-                        searchFieldInput
-                        if !filter.isEmpty {
-                            Button { filter = ""; searchFocused = true } label: {
-                                Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("清除搜索")
-                        }
-                    }
-                    .padding(.horizontal, 9).frame(height: 32)
-                    .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(searchFocused ? Theme.nexAgentAccent : Theme.nexAgentBorder, lineWidth: searchFocused ? 1.5 : 1))
-                }
+                directoryNotices(groupsEmpty: groups.isEmpty)
 
-                if !searchError.isEmpty {
-                    Text(searchError).font(.caption2).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6)
-                }
-
-                if model.removalError != nil || !actionError.isEmpty {
-                    HStack(spacing: 6) {
-                        Text(model.removalError ?? actionError).font(.caption).foregroundStyle(Theme.danger)
-                        Spacer()
-                        Button {
-                            if model.removalError != nil { model.removalError = nil } else { actionError = "" }
-                        } label: { Image(systemName: "xmark").font(.system(size: 10)).foregroundStyle(Theme.nexAgentMuted) }.buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 6)
-                }
-
-                if !model.loaded {
-                    ProgressView().frame(maxWidth: .infinity).padding(.top, 24)
-                } else if groups.isEmpty {
-                    Text("还没有电脑接入").font(.footnote).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity).padding(.top, 24)
-                }
-
-                if !matchedActive.isEmpty {
-                    pinned(
-                        displayedActive,
-                        matchedCount: matchedActive.count,
-                        chips: activeChips,
-                        effectiveFilter: effectiveFilter,
-                        sessionsByKey: sessionsByKey,
-                        pending: pending
-                    )
-                }
-
-                if byTime {
-                    if flat.isEmpty && model.loaded {
-                        Text(archivedMode ? "没有已归档的会话" : query.isEmpty ? "暂无会话" : "没有匹配的会话")
-                            .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                            .frame(maxWidth: .infinity).padding(.top, 16)
-                    } else {
-                        ForEach(flat) { session in
-                            let binding = model.teamIndex.workerBySession[session.key]
-                            let ctx = binding.map { b in b.worker.role.map { "协作 · \($0)" } ?? "协作" } ?? CliSessions.projectLabel(session)
-                            row(session, asked: pending[session.key] ?? 0, context: ctx, snippet: contentHits[session.key], depth: 0, hasChildren: false, section: "flat")
-                        }
-                    }
-                } else if !collapsesDirectory {
-                    ForEach(renderedDevices) { rendered in device(rendered, pending: pending, single: single) }
-                    if archivedMode && archivedCount == 0 {
-                        Text("没有已归档的会话")
-                            .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                            .frame(maxWidth: .infinity).padding(.top, 16)
-                    }
-                }
-
-                Button { archivedMode.toggle() } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox").font(.system(size: 12))
-                        Text(archivedMode ? "返回会话目录" : archivedCount > 0 ? "已归档 (\(archivedCount))" : "已归档").font(Theme.font(12))
-                    }
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .padding(.horizontal, 6).padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                directorySessions(
+                    attentionResult: attentionResult,
+                    sessionsByKey: sessionsByKey,
+                    pending: pending,
+                    flat: flat,
+                    renderedDevices: renderedDevices,
+                    single: single,
+                    archivedCount: archivedCount
+                )
             }
             #if os(iOS)
             .padding(.horizontal, WorkspaceDirectory.inset)
