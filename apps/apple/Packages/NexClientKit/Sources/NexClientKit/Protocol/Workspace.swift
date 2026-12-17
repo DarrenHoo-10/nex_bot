@@ -128,16 +128,20 @@ public struct CliAgentsSummary: Codable, Sendable, Hashable {
     public var running: Int
     /// Sessions that need the user (error, needs_you, decide). Nil from Cores without attention tracking.
     public var needsYou: Int?
-    public init(waiting: Int = 0, running: Int = 0, needsYou: Int? = nil) {
+    /// Workspace-wide automation pause toggle. Nil from older Cores.
+    public var paused: Bool?
+    public init(waiting: Int = 0, running: Int = 0, needsYou: Int? = nil, paused: Bool? = nil) {
         self.waiting = waiting
         self.running = running
         self.needsYou = needsYou
+        self.paused = paused
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         waiting = c.lenient(.init("waiting"))?.intValue ?? 0
         running = c.lenient(.init("running"))?.intValue ?? 0
         needsYou = c.lenient(.init("needsYou"))?.intValue
+        paused = c.lenient(.init("paused"))?.boolValue
     }
     /// The Agent tab badge: what needs the user, or the waiting count from older Cores.
     public var badge: Int { needsYou ?? waiting }

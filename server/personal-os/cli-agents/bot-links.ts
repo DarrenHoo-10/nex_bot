@@ -25,6 +25,7 @@ import { IdentityError } from "../identity-provider.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { isHumanSendActor, type CliInputGuard } from "./attention.ts";
 import { CliOpError, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
+import { LEADING_BOT_SENDER_HEADER } from "./sender-label.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
 
 /** How long after a turn end the cache gets to receive the closing text (as the supervisor waits). */
@@ -129,11 +130,11 @@ function cut(value: string, max: number): string {
   return value.slice(0, end);
 }
 
-/** Stable hash of the prompt sent to a CLI session, ignoring leading injected memory context and line endings. */
+/** Stable hash of the prompt sent to a CLI session, ignoring leading injected memory context, Bot sender header and line endings. */
 export function dispatchPromptHash(raw: string): string {
   let cleaned = (raw ?? "").replace(/\r\n?/g, "\n");
   for (;;) {
-    const stripped = cleaned.replace(LEADING_MEMORY_CONTEXT, "");
+    const stripped = cleaned.replace(LEADING_MEMORY_CONTEXT, "").replace(LEADING_BOT_SENDER_HEADER, "");
     if (stripped === cleaned) break;
     cleaned = stripped;
   }

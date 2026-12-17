@@ -49,6 +49,7 @@ const fixture = vi.hoisted(() => ({
   uploadAttachment: vi.fn(),
   fetchStatsOverview: vi.fn(),
   fetchStatsQuotas: vi.fn(),
+  setAutomationPause: vi.fn(),
 }));
 
 vi.mock("./api", async (importOriginal) => ({ ...(await importOriginal<typeof import("./api")>()), ...fixture }));
@@ -143,6 +144,8 @@ beforeEach(() => {
   fixture.sendMessage.mockResolvedValue({});
   fixture.stopSession.mockResolvedValue({ outcome: "ok" });
   fixture.hideSession.mockResolvedValue({});
+  fixture.setAutomationPause.mockReset();
+  fixture.setAutomationPause.mockImplementation(async (paused: boolean) => ({ paused }));
   socket = new FakeSocket();
   stream = new CliStream({ url: "ws://test", createSocket: () => socket });
   container = document.createElement("div");
@@ -3199,5 +3202,27 @@ describe("side chats from Core", () => {
 
     await mount({ devices: [device()], sessions: [session()] }, undefined, { canViewTimeline: true });
     expect(container.querySelector(".na-timeline-entry")?.textContent).toContain("时间线");
+  });
+
+  it("shows the top pause banner when automation is paused via summary push and resumes on click", async () => {
+    await mount({ devices: [device()], sessions: [session()] }, "dev1:claude:s1");
+    expect(container.querySelector(".cli-pause-banner")).toBeNull();
+
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "summary", waiting: 0, running: 0, paused: true });
+    });
+    await flush();
+
+    const banner = container.querySelector(".cli-pause-banner");
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain("已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。");
+    const resumeBtn = button("恢复", banner!);
+    expect(resumeBtn).not.toBeNull();
+
+    await click(resumeBtn);
+    await flush();
+    expect(fixture.setAutomationPause).toHaveBeenCalledWith(false);
+    expect(container.querySelector(".cli-pause-banner")).toBeNull();
   });
 });

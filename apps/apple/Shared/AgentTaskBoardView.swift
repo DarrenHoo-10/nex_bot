@@ -63,8 +63,12 @@ struct AgentTaskBoardView: View {
         .navigationTitle("任务")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("自动处理") { supervisionOpen = true }
+                Button(model.automationPaused ? "恢复" : "全部暂停") {
+                    toggleAutomationPause()
+                }
+                .disabled(model.automationPauseBusy)
             }
         }
         #else
@@ -123,12 +127,14 @@ struct AgentTaskBoardView: View {
                 Spacer(minLength: 8)
                 segmentedPicker.frame(width: 156)
                 supervisionButton
+                pauseButton
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     titleCluster
                     Spacer(minLength: 8)
                     supervisionButton
+                    pauseButton
                 }
                 segmentedPicker.frame(maxWidth: 180)
             }
@@ -166,7 +172,32 @@ struct AgentTaskBoardView: View {
         .buttonStyle(.plain)
         .help("自动处理设置")
     }
+
+    private var pauseButton: some View {
+        let paused = model.automationPaused
+        return Button { toggleAutomationPause() } label: {
+            Text(paused ? "恢复" : "全部暂停")
+                .font(Theme.font(12, weight: .medium))
+                .foregroundStyle(paused ? Theme.approval : Theme.nexAgentInk)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(paused ? Theme.approval.opacity(0.14) : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(paused ? Theme.approval.opacity(0.35) : Theme.nexAgentBorder))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.automationPauseBusy)
+    }
     #endif
+
+    private func toggleAutomationPause() {
+        let target = !model.automationPaused
+        Task {
+            cancelError = nil
+            do { try await model.setAutomationPaused(target) }
+            catch { cancelError = CliErrorText.text(for: error, fallback: target ? "全部暂停失败" : "恢复失败") }
+        }
+    }
 
     // MARK: - Error / Body
 

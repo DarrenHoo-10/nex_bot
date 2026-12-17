@@ -92,6 +92,34 @@ struct AgentSessionsView: View {
         }
     }
 
+    private var pauseBanner: some View {
+        Group {
+            if model.automationPaused {
+                HStack(spacing: 8) {
+                    Text("已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。")
+                        .font(.caption)
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("恢复") {
+                        Task {
+                            errorText = ""
+                            do { try await model.setAutomationPaused(false) }
+                            catch { errorText = CliErrorText.text(for: error, fallback: "恢复失败") }
+                        }
+                    }
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.nexAgentAccent)
+                    .disabled(model.automationPauseBusy)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                .background(Theme.nexAgentInset)
+                .overlay(alignment: .bottom) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
+            }
+        }
+    }
+
     private var banner: some View {
         let text = !errorText.isEmpty ? errorText : (model.loadError ?? "")
         return Group {
@@ -137,6 +165,7 @@ struct AgentSessionsView: View {
     private var layout: some View {
         let canViewTimeline = workspace.state?.workspaceAdmin == true
         return VStack(spacing: 0) {
+            pauseBanner
             Group {
                 if let target = composing {
                     AgentNewSessionPage(model: model, client: workspace.client, target: target, onOpenStatsDate: openStatsDate) { _ in composing = nil }.id(target.id)
@@ -187,6 +216,7 @@ struct AgentSessionsView: View {
     #else
     private var layout: some View {
         VStack(spacing: 0) {
+            pauseBanner
             list { key in autoFocusKey = nil; model.select(key); pushed = key }
             banner
         }
@@ -206,10 +236,13 @@ struct AgentSessionsView: View {
             .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(isPresented: $boardOpen) {
-            AgentTaskBoardView(model: model) { key in
-                model.select(key)
-                boardOpen = false
-                DispatchQueue.main.async { pushed = key }
+            VStack(spacing: 0) {
+                pauseBanner
+                AgentTaskBoardView(model: model) { key in
+                    model.select(key)
+                    boardOpen = false
+                    DispatchQueue.main.async { pushed = key }
+                }
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .navigationTitle("任务")
@@ -217,7 +250,8 @@ struct AgentSessionsView: View {
             .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(item: $pushed) { key in
-            Group {
+            VStack(spacing: 0) {
+                pauseBanner
                 AgentSessionDetail(model: model, workspace: workspace, key: key, autoFocusComposer: autoFocusKey == key, openAssistant: openAssistant) { next in
                     guard pushed == key else { return }
                     model.select(next); pushed = next

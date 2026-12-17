@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import type { CliDeviceView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
-import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, parseWorkbenchRows, type CliWorkbenchSession, type WorkbenchRef } from "./api";
+import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, parseWorkbenchRows, setAutomationPause, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
 import { dropMissingTranscripts, forgetTranscript } from "./transcript-cache";
@@ -17,10 +17,13 @@ export function useWorkbench(stream: CliStream, active: boolean) {
   const [attention, setAttention] = useState<AttentionSnapshot>();
   const [tree, setTree] = useState<CliWorkbenchSession[]>([]);
   const [runs, updateRuns] = useState<CliTeamRunView[]>([]);
+  const [paused, setPaused] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
   const changing = useRef(new Set<CliSessionKey>());
+  const pauseInFlight = useRef(false);
   const [pendingRemoval, setPendingRemoval] = useState<ReadonlySet<CliSessionKey>>(() => new Set());
   const [status, setStatus] = useState(stream.status);
   const requests = useCliRequests(stream);
@@ -28,7 +31,7 @@ export function useWorkbench(stream: CliStream, active: boolean) {
   const currentRead = useRef<AbortController | null>(null);
   // List, tree, teams and cards are pushed separately. A late HTTP answer may fill in
   // sections that haven't arrived, but must not undo a newer push in any other section.
-  const versions = useRef({ list: 0, tree: 0, teams: 0, requests: 0 });
+  const versions = useRef({ list: 0, tree: 0, teams: 0, requests: 0, pause: 0 });
   const setRuns = useCallback((change: SetStateAction<CliTeamRunView[]>) => {
     versions.current.teams++;
     updateRuns(change);
@@ -56,6 +59,7 @@ export function useWorkbench(stream: CliStream, active: boolean) {
       }
       if (before.requests === now.requests) mergeRequests(snapshot.requests ?? []);
       if (before.tree === now.tree) setTree(snapshot.workbench ?? []);
+      if (before.pause === now.pause && typeof snapshot.paused === "boolean") setPaused(snapshot.paused);
       setLoaded(true);
       if (before.teams === now.teams) {
         // A missing field, unlike an empty array, identifies an older Core.
@@ -108,6 +112,23 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     }
   }, [reload, stream, teams.index]);
 
+  const togglePause = useCallback(async (next: boolean) => {
+    if (pauseInFlight.current) return;
+    pauseInFlight.current = true;
+    setPauseBusy(true);
+    setActionError("");
+    try {
+      const result = await setAutomationPause(next);
+      versions.current.pause++;
+      setPaused(result.paused);
+    } catch (cause) {
+      setActionError(cliErrorText(cause, next ? "全部暂停失败" : "恢复失败"));
+    } finally {
+      pauseInFlight.current = false;
+      setPauseBusy(false);
+    }
+  }, []);
+
   useEffect(() => {
     setAttention(undefined);
     const off = stream.on((event) => {
@@ -152,6 +173,11 @@ export function useWorkbench(stream: CliStream, active: boolean) {
         const { runs, run } = message;
         if (runs) setRuns(runs);
         else if (run) setRuns((current) => mergeRun(current, run));
+      } else if (message.type === "summary") {
+        if (typeof message.paused === "boolean") {
+          revision.pause++;
+          setPaused(message.paused);
+        }
       } else if (message.type === "requests" || message.type === "request.resolved") {
         revision.requests++;
       }
@@ -195,6 +221,6 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     };
   }, [active, stream, reload]);
 
-  return { devices, sessions, setSessions, attention, tree, teams, requests, loaded, error, setError, status, reload,
+  return { devices, sessions, setSessions, attention, tree, teams, requests, paused, pauseBusy, togglePause, loaded, error, setError, status, reload,
     pendingRemoval, removeFromDirectory, actionError, setActionError };
 }

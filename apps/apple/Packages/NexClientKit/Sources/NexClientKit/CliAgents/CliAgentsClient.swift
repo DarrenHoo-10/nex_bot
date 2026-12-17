@@ -658,6 +658,22 @@ extension CoreClient {
         return try await send(put, as: CliSupervision.self)
     }
 
+    public func cliPauseState() async throws -> Bool {
+        struct Res: Decodable, Sendable { let paused: Bool }
+        let res: Res = try await get(Self.cliBase + "/pause")
+        return res.paused
+    }
+
+    public func cliSetPaused(_ paused: Bool) async throws -> Bool {
+        struct Req: Encodable { let paused: Bool }
+        struct Res: Decodable, Sendable { let paused: Bool }
+        let body = try JSONEncoder().encode(Req(paused: paused))
+        var put = try request(Self.cliBase + "/pause", query: [], body: body)
+        put.httpMethod = "PUT"
+        let res: Res = try await send(put, as: Res.self)
+        return res.paused
+    }
+
     // MARK: Multi-agent collaboration ("协作")
 
     private static func teamPathComponent(_ raw: String) -> String {

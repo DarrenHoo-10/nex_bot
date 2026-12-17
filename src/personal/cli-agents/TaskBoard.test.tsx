@@ -523,4 +523,24 @@ describe("TaskBoard", () => {
     await act(async () => root.unmount());
     expect(pendingSignal?.aborted).toBe(true);
   });
+
+  it("shows 全部暂停 / 恢复 text button on the right of the header and triggers onTogglePause", async () => {
+    vi.mocked(fetchBoard).mockResolvedValue(sampleBoard());
+    const onTogglePause = vi.fn();
+    const { props } = await renderBoard({ paused: false, onTogglePause });
+
+    const pauseBtn = container.querySelector<HTMLButtonElement>(".tb-head .tb-pause-btn");
+    expect(pauseBtn).not.toBeNull();
+    expect(pauseBtn!.textContent?.trim()).toBe("全部暂停");
+    await act(async () => { pauseBtn!.click(); });
+    expect(onTogglePause).toHaveBeenCalledWith(true);
+
+    await act(async () => {
+      root.render(<TaskBoard {...props} paused={true} onTogglePause={onTogglePause} />);
+    });
+    const resumeBtn = container.querySelector<HTMLButtonElement>(".tb-head .tb-pause-btn");
+    expect(resumeBtn!.textContent?.trim()).toBe("恢复");
+    await act(async () => { resumeBtn!.click(); });
+    expect(onTogglePause).toHaveBeenCalledWith(false);
+  });
 });

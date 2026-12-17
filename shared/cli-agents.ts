@@ -1518,7 +1518,7 @@ export type ServerMessage =
   | { type: "term.size"; sid: number; cols: number; rows: number }
   | { type: "term.closed"; sid: number; reason: string }
   | { type: "error"; code: CliErrorCode; req?: string; message?: string }
-  | { type: "summary"; waiting: number; running: number }
+  | { type: "summary"; waiting: number; running: number; paused?: boolean }
   /** the full pending list of one session, sent on subscribe and on every change */
   | { type: "requests"; key: CliSessionKey; requests: CliRequestView[] }
   | { type: "request.resolved"; key: CliSessionKey; id: string; by: CliRequestResolvedBy }
@@ -2994,7 +2994,12 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
           message: optStr(o, "message", CLI_LIMITS.message),
         });
       case "summary":
-        return { type: "summary", waiting: int(o.waiting, 0, 1_000_000), running: int(o.running, 0, 1_000_000) };
+        return pick({
+          type: "summary" as const,
+          waiting: int(o.waiting, 0, 1_000_000),
+          running: int(o.running, 0, 1_000_000),
+          paused: present(o, "paused") ? bool(o.paused) : undefined,
+        });
       case "requests": {
         const sessionKey = key(o.key);
         const requests = arr(o.requests, CLI_LIMITS.requestsPerSession).map(requestView);

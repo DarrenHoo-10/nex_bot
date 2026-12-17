@@ -4,11 +4,12 @@
 // Which Agent may drive which session, and the dispatches a titled cli.send opens,
 // are decided in bot-links.ts.
 import { createHash } from "node:crypto";
-import { CLI_ERROR_TEXT, type CliItem } from "../../../shared/cli-agents.ts";
+import { CLI_ERROR_TEXT, MAX_SEND_TEXT, utf8ByteLength, type CliItem } from "../../../shared/cli-agents.ts";
 import type { Row } from "../store.ts";
 import { hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR, type BotLinks } from "./bot-links.ts";
 import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts";
-import { CliOpError, type CliAgentHub } from "./hub.ts";
+import { AUTOMATION_PAUSED_ERROR, CliOpError, type CliAgentHub } from "./hub.ts";
+import { prependBotSenderHeader } from "./sender-label.ts";
 import { isCliToolAction, validateCliToolArgs } from "./tool-args.ts";
 
 export { CLI_TOOL_ACTIONS, cliToolDevice, isCliToolAction, validateCliToolArgs, type CliToolAction } from "./tool-args.ts";
@@ -112,6 +113,16 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
     const botId = String(call.bot_id);
     const actor = `bot:${botId}`;
     const detail = { botId, toolCallId: String(call.id) };
+    const assertNotPaused = () => {
+      if (hub.automationPaused?.()) throw new CliOpError("paused", AUTOMATION_PAUSED_ERROR);
+    };
+    const labelBotBody = (raw: string): string => {
+      const botRow = store.get?.("SELECT name FROM bots WHERE id=?", botId);
+      const botName = typeof botRow?.name === "string" && botRow.name.trim() ? botRow.name.trim() : botId;
+      const labeled = prependBotSenderHeader(botName, raw);
+      if (utf8ByteLength(labeled) > MAX_SEND_TEXT) throw new CliOpError("too_large");
+      return labeled;
+    };
     try {
       if (action === "cli.list") {
         const { devices, sessions } = hub.list();
@@ -136,6 +147,7 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         return readView(await hub.items(actor, key, typeof args.before === "string" ? args.before : undefined));
       }
       if (action === "cli.start") {
+        assertNotPaused();
         const deviceId = String(args.deviceId), engine = args.engine as "claude" | "codex", rawCwd = String(args.cwd);
         if (hasDotSegment(rawCwd)) throw new Error("目录不能包含 . 或 .. 段");
         const cwd = normalizeCwd(rawCwd);
@@ -180,30 +192,35 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         if (!links) throw new Error("能力尚未配置");
         const verdict = String(args.verdict);
         if (verdict === "rework") {
+          assertNotPaused();
           links.checkWrite(botId, key);
           if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
           await guard?.wait(key, { shouldAbort: isTaskStopped });
           if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
+          assertNotPaused();
         }
-        const reviewed = await links.review(call, args, (body) => hub.send(actor, key, body));
+        const reviewed = await links.review(call, args, (body) => hub.send(actor, key, labelBotBody(body)));
         store.audit("cli.review", "cli_session", key, { ...detail, verdict, ...(typeof args.text === "string" ? { length: args.text.length } : {}) });
         return reviewed;
       }
       if (action === "cli.send") {
+        assertNotPaused();
         const body = String(args.text);
         links?.checkWrite(botId, key);
         if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
         await guard?.wait(key, { shouldAbort: isTaskStopped });
         if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
+        assertNotPaused();
         links?.checkWrite(botId, key);
         if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
+        const delivered = labelBotBody(body);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log
           store.audit("cli.send", "cli_session", key, { ...detail, length: body.length, ...(typeof args.title === "string" ? { dispatch: true } : {}) });
         };
-        if (links) return await links.send(call, key, args, () => { auditSend(); return hub.send(actor, key, body); });
+        if (links) return await links.send(call, key, args, () => { auditSend(); return hub.send(actor, key, delivered); });
         auditSend();
-        await hub.send(actor, key, body);
+        await hub.send(actor, key, delivered);
         return { sent: true, key };
       }
       links?.checkWrite(botId, key);

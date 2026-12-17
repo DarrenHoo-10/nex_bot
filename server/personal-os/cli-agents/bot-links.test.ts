@@ -457,7 +457,7 @@ describe("dispatches", () => {
     expect(f.result("d-send")).toEqual({ sent: true, key: k1, dispatchId });
     const conversationId = f.app.store.get("SELECT conversation_id FROM tasks WHERE id=?", taskId)?.conversation_id;
     expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", conversation_id: conversationId, title: "修解析器", after_turn: 0 });
-    expect(d1.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "修复解析器的空行问题" });
+    expect(d1.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "[来自 Bot「甲」，不是用户本人]\n修复解析器的空行问题" });
 
     // the conversation is busy when the session's turn ends: the result waits
     let release!: () => void;
@@ -513,7 +513,7 @@ describe("dispatches", () => {
     d1.turn("s1", 1);
     expect(await f.settled("r-rework-1")).toBe("succeeded");
     expect(f.result("r-rework-1")).toEqual({ reviewed: true, key: k1, dispatchId, status: "running", reworks: 1 });
-    expect(d1.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "补一组压测" });
+    expect(d1.ops("send").at(-1)?.args).toMatchObject({ ref: "claude:s1", text: "[来自 Bot「甲」，不是用户本人]\n补一组压测" });
     expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", rework_count: 1, after_turn: 1 });
     await f.idle(a);
 

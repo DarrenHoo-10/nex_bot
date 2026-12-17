@@ -971,4 +971,26 @@ describe("notes", () => {
     const write = await f.app.cliRoutes.handle({ method: "POST", pathname: "/api/cli-agents/notes", search: new URLSearchParams(), sessionId: "s", owner: false, data: { key: "d:claude:a", message: "m", quote: "q", body: "b" } });
     expect(write?.status).toBe(403);
   });
+
+  it("refuses non-human actors attempting to resume a paused queue while allowing the human owner", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "human-only-resume");
+    const key = await sessionOn(f, device, "r1", "running");
+    const queued = await f.call("cli-agents/send", { key, text: "排队消息", delivery: "queue", clientMessageId: "m-resume-1", requestId: ids.request() });
+    expect(queued.status).toBe(200);
+    await f.call("cli-agents/interrupt", { key, requestId: ids.request() });
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "stopped" });
+
+    for (const actor of ["bot:b1", "team:run1:lead", "supervisor", "system", "bot-links", ""]) {
+      expect(() => f.app.cliWorkbench.resume(actor, key)).toThrow("只有用户本人可以恢复暂停的队列");
+    }
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "stopped" });
+
+    device.sessions([runningWire("r1", { state: "idle" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle", "idle");
+    const resumed = await f.call("cli-agents/queue/resume", { key });
+    expect(resumed.status).toBe(200);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
+    await until(() => device.ops("send").some((op) => op.args.text === "排队消息"), "queued message sent after human resume");
+  });
 });

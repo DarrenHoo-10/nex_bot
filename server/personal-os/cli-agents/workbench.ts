@@ -29,6 +29,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { isCodexInputHint } from "../codex-delivery.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
+import { isHumanSendActor } from "./attention.ts";
 import { CliOpError, TrackedOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import type { CliImages } from "./images.ts";
 
@@ -927,9 +928,11 @@ export class CliAgentWorkbench {
     }
   }
 
-  /** Clears whatever pause holds the queue and tries the head again. */
+  /** Clears whatever pause holds the queue and tries the head again. Human-only. */
   resume(actor: string, key: string): void {
-    void actor;
+    if (!isHumanSendActor(actor)) {
+      throw new CliOpError("invalid", "只有用户本人可以恢复暂停的队列");
+    }
     const row = this.resolve(key);
     const workbenchId = String(row.id);
     this.store.run("UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=? WHERE workbench_id=?", now(), workbenchId);

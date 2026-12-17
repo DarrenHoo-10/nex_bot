@@ -76,6 +76,9 @@ export interface TaskBoardProps {
   onPin?(key: CliSessionKey): void;
   onBack?(): void;
   settings?: ReactNode;
+  paused?: boolean;
+  pauseBusy?: boolean;
+  onTogglePause?(paused: boolean): void | Promise<void>;
 }
 
 type BoardTab = "active" | "ended";
@@ -409,6 +412,9 @@ export function TaskBoard({
   onPin,
   onBack,
   settings,
+  paused = false,
+  pauseBusy = false,
+  onTogglePause,
 }: TaskBoardProps) {
   const [board, setBoard] = useState<CliBoard | null>(null);
   const [error, setError] = useState("");
@@ -579,6 +585,17 @@ export function TaskBoard({
             </button>
           </div>
           {settings ? <div className="tb-settings">{settings}</div> : null}
+          {onTogglePause ? (
+            <button
+              type="button"
+              className="tb-pause-btn"
+              data-paused={paused ? "1" : undefined}
+              disabled={pauseBusy}
+              onClick={() => void onTogglePause(!paused)}
+            >
+              {paused ? "恢复" : "全部暂停"}
+            </button>
+          ) : null}
         </div>
       </header>
 

@@ -98,6 +98,9 @@ public final class CliAgentsModel {
     public private(set) var transcripts: [CliSessionKey: Transcript] = [:]
     @ObservationIgnored private var closedTranscripts: [CliSessionKey: Date] = [:]
     public private(set) var supervision: CliSupervision?
+    /// Workspace-wide automation pause toggle (Bot dispatches, Team deliveries, automatic supervision).
+    public private(set) var automationPaused = false
+    public private(set) var automationPauseBusy = false
     /// New sessions being started, newest first.
     public private(set) var launches: [CliLaunch] = []
     /// The first message of a session started here, until its transcript holds it.
@@ -135,6 +138,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var workbenchGeneration = 0
     @ObservationIgnored private var teamGeneration = 0
+    @ObservationIgnored private var pauseGeneration = 0
     @ObservationIgnored private var boardGeneration = 0
     @ObservationIgnored private var boardRequest = 0
     @ObservationIgnored private var boardDebounceTask: Task<Void, Never>?
@@ -437,6 +441,7 @@ public final class CliAgentsModel {
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
         catalogs.removeAll(); supervision = nil
+        automationPaused = false; automationPauseBusy = false; pauseGeneration = 0
     }
 
     /// The token changed or the app came back: connect again now.
@@ -463,10 +468,13 @@ public final class CliAgentsModel {
     public func refresh() async {
         guard authorized else { return }
         snapshotRequest += 1
-        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration
+        let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration
         do {
             let snapshot = try await clientProvider().cliSnapshot()
             guard authorized, request == snapshotRequest else { return }
+            if pauseMine == pauseGeneration, let paused = snapshot.paused {
+                automationPaused = paused
+            }
             let deleted = Set(snapshot.deletedKeys)
             for key in deleted.subtracting(deletedKeys) { discardTranscript(key) }
             deletedKeys = deleted
@@ -1778,6 +1786,15 @@ public final class CliAgentsModel {
         supervision = try await clientProvider().cliSaveSupervision(transientRetry: transientRetry, usageLimit: usageLimit, wakeup: wakeup, triage: triage, decide: decide, wake: wake)
     }
 
+    public func setAutomationPaused(_ paused: Bool) async throws {
+        guard !automationPauseBusy else { return }
+        automationPauseBusy = true
+        defer { automationPauseBusy = false }
+        let next = try await clientProvider().cliSetPaused(paused)
+        pauseGeneration += 1
+        automationPaused = next
+    }
+
     // MARK: Notifications
 
     /// The bell. Turning it on is the caller's job after the system permission was granted.
@@ -2006,7 +2023,12 @@ public final class CliAgentsModel {
             if Self.boardDispatchSignature(of: next) != prevSig {
                 scheduleBoardRefresh()
             }
-        case .summary, .pong, .termOpened, .termSize, .termClosed, .error:
+        case .summary(_, _, let paused):
+            if let paused {
+                pauseGeneration += 1
+                if automationPaused != paused { automationPaused = paused }
+            }
+        case .pong, .termOpened, .termSize, .termClosed, .error:
             break
         }
     }

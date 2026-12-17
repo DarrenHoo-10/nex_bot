@@ -49,7 +49,9 @@ import {
   type CliTeamWorkerView,
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
-import { CliOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { isHumanSendActor } from "./attention.ts";
+import { AUTOMATION_PAUSED_ERROR, CliOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { prependTeamSenderHeader } from "./sender-label.ts";
 import { readView } from "./tools.ts";
 import type { CliAgentWorkbench } from "./workbench.ts";
 
@@ -252,6 +254,7 @@ export class CliAgentTeamScheduler {
   private readonly deliveryTimers = new Map<string, NodeJS.Timeout>();
   private readonly delivering = new Set<string>();
   private readonly sweepTimer: NodeJS.Timeout;
+  private automationResumedAt = 0;
   private closed = false;
 
   constructor(
@@ -275,6 +278,9 @@ export class CliAgentTeamScheduler {
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onList((delta) => this.onListDelta(delta)));
     this.detach.add(hub.onRequests((message) => this.onRequestEvent(message)));
+    this.detach.add(hub.onAutomationPauseChange((paused) => {
+      if (!paused) this.onAutomationResumed();
+    }));
 
     const sweepMs = tuning.sweepMs ?? 60_000;
     this.sweepTimer = setInterval(() => this.sweep(), sweepMs);
@@ -298,6 +304,15 @@ export class CliAgentTeamScheduler {
   /** Called by HTTP routes whenever the human user sends a message to a session. */
   recordUserInput(key: string): void {
     this.userInputAt.set(key, this.clock());
+  }
+
+  private onAutomationResumed(): void {
+    if (this.closed) return;
+    this.automationResumedAt = this.clock();
+    for (const run of this.store.all("SELECT id FROM cli_team_runs WHERE status='active'")) {
+      void this.launchReadyTasks(String(run.id));
+    }
+    this.scheduleDeliveryScan();
   }
 
   /** Reconciles in-flight dispatches, queued mail, waiting dependencies, and ready tasks after Core starts. */
@@ -708,6 +723,9 @@ export class CliAgentTeamScheduler {
   }
 
   resumeRun(actor: string, runId: string): CliTeamRunView {
+    if (!isHumanSendActor(actor)) {
+      throw new CliOpError("invalid", "只有用户本人可以恢复已暂停的协作");
+    }
     const row = this.requireRun(runId);
     if (row.status !== "paused") throw new CliOpError("conflict", "当前协作未暂停");
     const ts = this.clock();
@@ -893,7 +911,7 @@ export class CliAgentTeamScheduler {
       "## 规则",
       triggerRule,
       `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）。`,
-      "- 设备支持权限模式时，Codex 的审查角色（review、审查、评审、验收、复核）自动以 readonly 启动。其他工人使用 full，无需传 `--permissions`。",
+      "- 设备支持权限模式时，Codex 的审查角色（review、审查、评审、验收、复核）自动以 readonly 启动，Claude Code 的审查角色自动以 plan 启动。其他工人使用 full，无需传 `--permissions`。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
       "- 派完或发完消息后立即结束本轮，不要轮询；工人汇报后会自动叫醒你。",
       "- 要求协作者汇报时用精炼简报（`--brief` + 审查附 `--findings`），主会话卡片会直接展示简报。",
@@ -997,29 +1015,33 @@ export class CliAgentTeamScheduler {
         return { engine, hasEngine, enabled, catalog };
       }),
     );
-    const rows = catalogs.map(({ engine, hasEngine, enabled, catalog }) => ({
-      engine,
-      label: ENGINE_DISPLAY[engine],
-      installed: hasEngine,
-      enabled,
-      permissions: (this.canReviewReadonly(deviceId, engine) ? ["full", "readonly"] : ["full"]) as CliPermissionMode[],
-      defaultPermission: "full" as CliPermissionMode,
-      ...(catalog?.current ? { currentModel: catalog.current } : {}),
-      ...(catalog?.models.length
-        ? {
-            models: catalog.models.map((m) => ({
-              id: m.id,
-              label: m.label,
-              ...(m.efforts?.length ? { efforts: m.efforts } : {}),
-            })),
-          }
-        : {}),
-    }));
+    const rows = catalogs.map(({ engine, hasEngine, enabled, catalog }) => {
+      const reviewMode = this.reviewPermissions(deviceId, engine);
+      return {
+        engine,
+        label: ENGINE_DISPLAY[engine],
+        installed: hasEngine,
+        enabled,
+        permissions: (reviewMode ? ["full", reviewMode] : ["full"]) as CliPermissionMode[],
+        defaultPermission: "full" as CliPermissionMode,
+        ...(catalog?.current ? { currentModel: catalog.current } : {}),
+        ...(catalog?.models.length
+          ? {
+              models: catalog.models.map((m) => ({
+                id: m.id,
+                label: m.label,
+                ...(m.efforts?.length ? { efforts: m.efforts } : {}),
+              })),
+            }
+          : {}),
+      };
+    });
     const lines: string[] = [];
     for (const row of rows) {
       const statusText = !row.installed ? "未安装" : !row.enabled ? "已禁用" : "可用";
       const curModel = row.currentModel ? ` | 默认模型: ${row.currentModel}` : "";
-      const permissionText = row.permissions.includes("readonly") ? "full（审查角色自动 readonly）" : "full";
+      const reviewMode = row.permissions.find((mode) => mode !== "full");
+      const permissionText = reviewMode ? `full（审查角色自动 ${reviewMode}）` : "full";
       lines.push(`- ${row.engine} (${row.label}): ${statusText} | 权限: ${permissionText}${curModel}`);
       if (row.models?.length) {
         const preview = row.models.slice(0, 15).map((m) => formatModelEntry(m)).join(", ");
@@ -1038,12 +1060,18 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private canReviewReadonly(deviceId: string, engine: CliEngine): boolean {
-    return engine === "codex" && this.hub.hasFeature(deviceId, "permissions") && this.hub.hasFeature(deviceId, "permissionModes");
+  private reviewPermissions(deviceId: string, engine: CliEngine): CliPermissionMode | null {
+    if (!this.hub.hasFeature(deviceId, "permissions") || !this.hub.hasFeature(deviceId, "permissionModes")) {
+      return null;
+    }
+    if (engine === "codex") return "readonly";
+    if (engine === "claude") return "plan";
+    return null;
   }
 
   private workerPermissions(deviceId: string, engine: CliEngine, role: string): CliPermissionMode {
-    return /review|审查|评审|验收|复核/i.test(role) && this.canReviewReadonly(deviceId, engine) ? "readonly" : "full";
+    if (!/review|审查|评审|验收|复核/i.test(role)) return "full";
+    return this.reviewPermissions(deviceId, engine) ?? "full";
   }
 
   private async cmdStart(deviceId: string, leadRef: CliSessionRef, leadKey: CliSessionKey, args: Record<string, unknown>): Promise<TeamCallResult> {
@@ -1094,7 +1122,7 @@ export class CliAgentTeamScheduler {
       if (!isCliModel(model!)) return { ok: false, error: `无效的模型名：${model}` };
     }
 
-    // Use Codex's native readonly mode for reviews. Claude plan and AGY can prompt for approval.
+    // Use Codex's native readonly mode and Claude Code's plan mode for reviews; AGY has no reliable readonly mode.
     const effectivePermissions = this.workerPermissions(deviceId, engine, role ?? "");
 
     const leadSession = this.hub.session(leadKey);
@@ -1295,7 +1323,7 @@ export class CliAgentTeamScheduler {
   }
 
   private async launchReadyTasks(runId: string): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.hub.automationPaused()) return;
     const run = this.store.get("SELECT * FROM cli_team_runs WHERE id=?", runId);
     if (!run || run.status !== "active") return;
     // Never fail ready tasks while the run's device is temporarily offline (e.g. right after Core restart);
@@ -1372,6 +1400,9 @@ export class CliAgentTeamScheduler {
       }
       if (run.status !== "active") {
         return { ok: false, error: "当前协作未处于进行中，未启动工人", deferred: run.status === "paused" };
+      }
+      if (this.hub.automationPaused()) {
+        return { ok: false, error: AUTOMATION_PAUSED_ERROR, deferred: true };
       }
       if (worker.status === "stopped" || task.status === "cancelled") {
         return { ok: false, error: "该工人任务已停止" };
@@ -1811,7 +1842,7 @@ export class CliAgentTeamScheduler {
     let followUp = false;
     if (needsFollowUp) {
       followUp = true;
-      this.reopenWorkerFollowUp(runId, workerId, String(worker.session_key), String(latestTask!.id), ts);
+      this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), ts);
     }
 
     const leadEngine = this.hub.session(leadKey)?.engine;
@@ -2581,6 +2612,8 @@ export class CliAgentTeamScheduler {
       const run = this.store.get("SELECT * FROM cli_team_runs WHERE id=?", runId);
       if (!run || run.status !== "active") return;
       const isLead = String(mails[0]!.recipient) === "lead";
+      // Workspace-wide pause halts new deliveries to workers while keeping pending mails queued until resumed.
+      if (!isLead && this.hub.automationPaused()) return;
 
       const session = this.hub.session(targetKey);
       const queue = this.workbench.queueForSessionKey(targetKey);
@@ -2589,8 +2622,8 @@ export class CliAgentTeamScheduler {
       );
       const ts = this.clock();
 
-      // Check 10-minute max hold expiry first
-      const expired = mails.filter((m) => ts - Number(m.created_at) >= this.maxHoldMs);
+      // Check 10-minute max hold expiry first (do not penalize time spent under workspace-wide pause).
+      const expired = mails.filter((m) => ts - Math.max(Number(m.created_at), this.automationResumedAt) >= this.maxHoldMs);
       if (expired.length && (!session || !session.online || session.state !== "idle" || this.hub.requests(targetKey).length > 0 || queueBlocked)) {
         for (const m of expired) {
           this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='timeout' WHERE id=? AND status='pending'", String(m.id));
@@ -2755,10 +2788,19 @@ export class CliAgentTeamScheduler {
       }
     });
     if (retryIn !== undefined) {
-      // The workbench pauses a session's queue after a failed send; this failure was our own team mail, so lift
-      // that pause or every retry would wait behind it until the mail times out.
-      const queue = this.workbench.queueForSessionKey(targetKey);
-      if (queue?.paused && queue.pauseReason === "failed") this.workbench.resume(`team:${runId}:retry`, targetKey);
+      // The workbench pauses a session's queue after a failed send; this failure was our own team mail, so withdraw
+      // that failed entry and clear only our failed pause without ever resuming a user-stopped queue.
+      if (outboxId) {
+        const failedEntry = this.store.get("SELECT id, status, version FROM cli_agent_outbox WHERE id=?", outboxId);
+        if (failedEntry && failedEntry.status === "failed") {
+          try {
+            this.workbench.withdrawEntry({ entryId: String(failedEntry.id), expectedVersion: Number(failedEntry.version) });
+          } catch {
+            // already withdrawn or changed
+          }
+        }
+      }
+      this.workbench.clearTeamPause(targetKey, "failed");
       this.scheduleRetryAfter(targetKey, retryIn);
     }
     this.notifyRun(runId);
@@ -2836,7 +2878,9 @@ export class CliAgentTeamScheduler {
           );
           runsTouched.add(runId);
         }
-      } else if (status === "pending" && ts - Number(mail.created_at) >= this.maxHoldMs) {
+      } else if (status === "pending" && String(mail.recipient).startsWith("worker:") && this.hub.automationPaused()) {
+        stillPending = true;
+      } else if (status === "pending" && ts - Math.max(Number(mail.created_at), this.automationResumedAt) >= this.maxHoldMs) {
         try {
           this.workbench.withdrawEntry({ entryId: String(outbox.id), expectedVersion: Number(outbox.version) });
           this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='timeout' WHERE id=? AND status='queued'", mailId);
@@ -2934,7 +2978,7 @@ export class CliAgentTeamScheduler {
           ...(taskBrief.goal ? { goal: taskBrief.goal } : {}),
           ...(taskBrief.brief ? { brief: taskBrief.brief } : {}),
         };
-        const fullBody = [
+        const fullBody = prependTeamSenderHeader([
           workerRules(),
           "",
           `任务：${taskTitle}`,
@@ -2943,7 +2987,7 @@ export class CliAgentTeamScheduler {
           payload.baseRef ? `基线提交：${String(payload.baseRef)}` : "",
           "",
           body,
-        ].filter(Boolean).join("\n");
+        ].filter(Boolean).join("\n"));
         const maxBytes = session.engine === "agy" || session.sendVia === "acp" ? MAX_SEND_TEXT : STRUCTURED_MAX_BYTES;
         const fullText = buildTeamEnvelope(cardMeta, fullBody);
         // Never exceed the channel send limit; oversized tasks stay in the ledger for `nex task`
@@ -3338,6 +3382,7 @@ export class CliAgentTeamScheduler {
 
     const nudgedTurn = dispatch.nudged_turn === null ? null : Number(dispatch.nudged_turn);
     if (nudgedTurn === null) {
+      if (this.hub.automationPaused()) return;
       // First silent turn: send one fixed nudge
       this.store.run("UPDATE cli_team_dispatches SET nudged_turn=?, updated_at=? WHERE id=?", turn, this.clock(), dispatchId);
       this.enqueueMail({
@@ -3545,7 +3590,7 @@ export class CliAgentTeamScheduler {
     this.stoppedTimers.delete(workerId);
   }
 
-  private reopenWorkerFollowUp(runId: string, workerId: string, sessionKey: string, taskId: string, ts: number): void {
+  private reopenWorkerFollowUp(runId: string, workerId: string, taskId: string, ts: number): void {
     const dispatchId = id();
     this.store.transaction(() => {
       this.store.run("UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=?", ts, workerId);
@@ -3566,15 +3611,6 @@ export class CliAgentTeamScheduler {
       });
       this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
     });
-    // If the worker's workbench queue was paused by a prior stop, resume it so the new follow-up can deliver.
-    const queue = this.workbench.queueForSessionKey(sessionKey);
-    if (queue?.paused && queue.pauseReason === "stopped") {
-      try {
-        this.workbench.resume(`team:${runId}:lead`, sessionKey);
-      } catch {
-        // ignore if session disappeared
-      }
-    }
   }
 
   private withdrawTeamOutboxEntries(sessionKey: string): void {

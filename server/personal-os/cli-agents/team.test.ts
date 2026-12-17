@@ -597,7 +597,9 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   it.each([
     { agent: "codex", role: "Code Reviewer", modes: true, expected: "readonly" },
     { agent: "codex", role: "复核", modes: false, expected: "full" },
-    { agent: "claude", role: "审查", modes: true, expected: "full" },
+    { agent: "claude", role: "审查", modes: true, expected: "plan" },
+    { agent: "claude", role: "审查", modes: false, expected: "full" },
+    { agent: "claude", role: "实现", modes: true, expected: "full" },
     { agent: "agy", role: "评审", modes: true, expected: "full" },
   ])("launches $agent $role with $expected (permissionModes: $modes) and shows the same mode", async ({ agent, role, modes, expected }) => {
     const { f, dev, leadRef, leadKey } = await launchFixture(CLI_FEATURES.filter((feature) => modes || feature !== "permissionModes"));
@@ -1415,5 +1417,88 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(inbox).toContain("已停止重试；可以 `nex stop agy-1`");
     expect(followUps()[1]).toMatchObject({ status: "held", hold_reason: "invalid" });
     expect((await dev.teamCall(leadRef, "status")).text).toContain("（投递失败）");
+  });
+
+  it("labels structured worker task deliveries without duplicating From headers, holds worker deliveries during workspace-wide pause and resumes afterwards, and prevents Team from resuming user-stopped queues", async () => {
+    const f = await fixture();
+    const dev = await connectDevice(f);
+    const leadRef: CliSessionRef = "claude:lead-pause";
+    const leadKey = `${dev.id}:${leadRef}`;
+    dev.sessions([{
+      engine: "claude", nativeId: "lead-pause", configDir: "C:/cfg", cwd: "C:/repo", title: "主控暂停测试",
+      state: "idle", liveIn: "nexbot", sendVia: "inbox", terminal: "hc://lead-pause", lastActivityAt: Date.now(),
+    }], { full: true });
+    await until(() => f.app.cliHub.session(leadKey), "lead registered");
+
+    // 1. Agents listing reflects Claude review auto-plan alongside Codex auto-readonly.
+    const agents = await dev.teamCall(leadRef, "agents");
+    expect(agents.ok).toBe(true);
+    expect(agents.text).toContain("full（审查角色自动 plan）");
+    expect(agents.text).toContain("full（审查角色自动 readonly）");
+
+    // 2. Structured initial task delivery carries `[来自协作 Team，不是用户本人]` inside the envelope body.
+    const started = await dev.teamCall(leadRef, "start", { agent: "agy", title: "首轮实现", body: "请实现核心模块" });
+    expect(started.ok).toBe(true);
+    const agyRef = dev.started[0]!.ref as CliSessionRef;
+    const agyKey = `${dev.id}:${agyRef}`;
+    const firstDelivery = await until(() => dev.sentTexts.find((s) => s.ref === agyRef), "initial task delivered");
+    expect(firstDelivery.text).toMatch(/^<!-- nexagent-team:[\s\S]*?-->\n\[来自协作 Team，不是用户本人\]\n/);
+
+    // 3. Follow-up structured mail already has `[NexAgent team] From ...` and does not duplicate the Team header.
+    expect((await dev.teamCall(agyRef, "report", { outcome: "succeeded", body: "首轮完成" })).ok).toBe(true);
+    await until(() => dev.sentTexts.some((s) => s.ref === leadRef && s.text.includes("首轮完成")), "report delivered to lead");
+    const leadMsg = dev.sentTexts.find((s) => s.ref === leadRef && s.text.includes("首轮完成"))!;
+    expect(leadMsg.text).toContain("[NexAgent team] From agy-1");
+    expect(leadMsg.text).not.toContain("[来自协作 Team，不是用户本人]");
+
+    // 4. Pause workspace automation -> Team queues new worker messages without delivering, then delivers after resume.
+    expect((await f.call("cli-agents/pause", { paused: true }, "PUT")).status).toBe(200);
+    const beforePausedCount = dev.sentTexts.filter((s) => s.ref === agyRef).length;
+    const sendWhilePaused = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "暂停期间排队的跟进" });
+    expect(sendWhilePaused.ok).toBe(true);
+    await wait(120);
+    expect(dev.sentTexts.filter((s) => s.ref === agyRef)).toHaveLength(beforePausedCount);
+    const pendingMail = f.app.store.get("SELECT status FROM cli_team_mail WHERE type='message' ORDER BY seq DESC LIMIT 1");
+    expect(pendingMail?.status).toBe("pending");
+
+    // Resuming workspace automation delivers the queued worker message.
+    expect((await f.call("cli-agents/pause", { paused: false }, "PUT")).status).toBe(200);
+    const resumedMsg = await until(
+      () => dev.sentTexts.find((s) => s.ref === agyRef && s.text.includes("暂停期间排队的跟进")),
+      "queued worker message delivered after resume",
+    );
+    expect(resumedMsg.text).toContain("[NexAgent team] From 主会话");
+    expect(resumedMsg.text).not.toContain("[来自协作 Team，不是用户本人]");
+
+    // 5. Non-human actor cannot resume a paused Team run.
+    const runId = (await f.get(`cli-agents/teams?lead=${encodeURIComponent(leadKey)}`)).data.runs[0].id as string;
+    expect((await f.call(`cli-agents/teams/${runId}/pause`, {})).status).toBe(200);
+    for (const actor of ["bot:b1", "team:other:lead", "supervisor", "system", ""]) {
+      expect(() => f.app.cliTeams.resumeRun(actor, runId)).toThrow("只有用户本人可以恢复已暂停的协作");
+    }
+    expect((await f.call(`cli-agents/teams/${runId}/resume`, {})).status).toBe(200);
+
+    // 6. Team follow-up cannot resume a worker queue that the user manually stopped/paused.
+    expect((await dev.teamCall(agyRef, "report", { outcome: "succeeded", body: "第二轮完成" })).ok).toBe(true);
+    dev.sessions([{
+      engine: "agy", nativeId: agyRef.slice(4), configDir: "C:/cfg", cwd: "C:/repo", title: "首轮实现",
+      state: "running", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    }]);
+    await until(() => f.app.cliHub.session(agyKey)?.state === "running", "worker running");
+    await f.app.cliWorkbench.submit("owner-session", agyKey, {
+      text: "用户排队的消息", delivery: "queue", clientMessageId: "user-q-1", requestId: "user-q-1",
+    });
+    await f.app.cliWorkbench.stop("owner-session", agyKey);
+    expect(f.app.cliWorkbench.queueForSessionKey(agyKey)).toMatchObject({ paused: true, pauseReason: "stopped" });
+    dev.sessions([{
+      engine: "agy", nativeId: agyRef.slice(4), configDir: "C:/cfg", cwd: "C:/repo", title: "首轮实现",
+      state: "idle", liveIn: "background", sendVia: "acp", lastActivityAt: Date.now(),
+    }]);
+    await until(() => f.app.cliHub.session(agyKey)?.state === "idle", "worker idle again");
+    const followOnStopped = await dev.teamCall(leadRef, "send", { worker: "agy-1", body: "不应自动解开用户暂停的队列" });
+    expect(followOnStopped.ok).toBe(true);
+    await wait(100);
+    expect(f.app.cliWorkbench.queueForSessionKey(agyKey)).toMatchObject({ paused: true, pauseReason: "stopped" });
+    expect(dev.sentTexts.some((s) => s.ref === agyRef && s.text.includes("不应自动解开用户暂停的队列"))).toBe(false);
   });
 });

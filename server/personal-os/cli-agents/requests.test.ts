@@ -132,7 +132,7 @@ describe("pending requests", () => {
 
   it("counts a session with a pending request as waiting, and stops when it closes", async () => {
     const { f, device, key } = await ready();
-    expect(f.app.cliHub.summary()).toEqual({ waiting: 0, running: 0 });
+    expect(f.app.cliHub.summary()).toEqual({ waiting: 0, running: 0, paused: false });
     device.send(permission("r1"));
     await until(() => f.app.cliHub.summary().waiting === 1, "waiting");
     device.send({ type: "cli.request.resolved", id: "r1", by: "terminal" });

@@ -59,6 +59,26 @@
 .tb-title small { font-size: 12px; color: var(--tb-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tb-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .tb-settings { display: inline-flex; align-items: center; }
+.task-board .tb-pause-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--tb-hair);
+  border-radius: 8px;
+  background: var(--tb-inset);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--tb-ink);
+  white-space: nowrap;
+}
+.task-board .tb-pause-btn:hover:not(:disabled) { background: var(--tb-wash); }
+.task-board .tb-pause-btn[data-paused="1"] {
+  border-color: transparent;
+  background: var(--tb-warn-bg);
+  color: var(--tb-warn-ink);
+}
 .task-board .tb-icon { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--tb-muted); }
 .task-board .tb-icon:hover:not(:disabled) { background: var(--tb-wash); color: var(--tb-ink); }
 .task-board .tb-back { display: none; margin-left: -10px; }
