@@ -24,7 +24,7 @@ export function ModeSwitch({ active, botUnread, agentWaiting, compact = false, o
     },
     {
       value: "agent", title: "Agent", data: { "data-tab": "agent" },
-      ariaLabel: showAgent ? `Agent，${agentWaiting} 个等你处理` : "Agent",
+      ariaLabel: showAgent ? `Agent，${agentWaiting} 个需要你处理` : "Agent",
       label: <><BrandMark size={16} agent/>{compact ? null : <span>Agent</span>}{showAgent ? <span className="mode-badge" data-testid="cli-waiting">{compact ? "" : count(agentWaiting)}</span> : null}</>,
     },
   ];

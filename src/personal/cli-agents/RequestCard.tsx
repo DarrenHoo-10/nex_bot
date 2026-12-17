@@ -372,7 +372,8 @@ export function RequestCard({
     const timer = window.setTimeout(() => setShown((current) => (current.serial === serial ? { ...current, from: undefined } : current)), SLIDE_MS);
     return () => {
       window.clearTimeout(timer);
-      for (const animation of animations) animation.cancel();
+      // Cancelling rejects `finished`; nothing waits on it, so the rejection is expected and dropped.
+      for (const animation of animations) { animation.finished.catch(() => {}); animation.cancel(); }
     };
   }, [shown.serial, shown.from, shown.back]);
 

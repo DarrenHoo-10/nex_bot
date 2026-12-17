@@ -641,6 +641,8 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
       return {};
     });
     await act(async () => { sources[0].emit("change", sync); await new Promise((resolve) => setTimeout(resolve, 200)); });
+    // The live reply plays out at a reading pace (StreamingEdge); wait for the whole of it.
+    await act(async () => { for (let i = 0; i < 40 && !(container.querySelector(".transcript")?.textContent ?? "").includes("另一段"); i++) await new Promise((resolve) => setTimeout(resolve, 50)); });
     const transcript = container.querySelector(".transcript")!.textContent ?? "";
     expect(transcript.split("完整回复").length - 1).toBe(1);
     expect(transcript).toContain("另一段");
@@ -980,20 +982,20 @@ describe("Tool steps in the chat (Web, Electron and Android WebView)", () => {
     await act(async () => { more.click(); });
     expect(more.parentElement?.textContent).toContain("正在记录偏好");
     expect(more.parentElement?.querySelector('[title="复制内容"]')).toBeNull();
-    const row = container.querySelector<HTMLButtonElement>(".step-row");
+    const row = container.querySelector<HTMLButtonElement>(".step-list .step-row");
     expect(row?.textContent).toContain("写入长期记忆");
     expect(container.querySelector('[data-right="closed"]')).not.toBeNull();
     await act(async () => { row!.click(); });
     expect(container.querySelector(".message-tools")).toBeNull();
-    const detail = container.querySelector(".step-detail");
+    const detail = container.querySelector(".step-list .step-detail");
     expect(detail?.textContent).toContain("写入内容");
     expect(detail?.textContent).toContain("报告用中文写，先给结论再给依据。");
     expect(detail?.textContent).not.toContain("saved");
     expect(fixture.api.mock.calls.some(([route]) => String(route).startsWith("preview?callId=call1"))).toBe(true);
     expect(container.querySelector(".preview-card")).toBeNull();
     expect(container.querySelector('[data-right="closed"]')).not.toBeNull();
-    await act(async () => { container.querySelector<HTMLButtonElement>(".step-row")!.click(); });
-    expect(container.querySelector(".step-detail")).toBeNull();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".step-list .step-row")!.click(); });
+    expect(container.querySelector(".step-list .step-detail")).toBeNull();
   });
 });
 
