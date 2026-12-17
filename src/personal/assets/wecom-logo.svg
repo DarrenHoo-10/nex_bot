@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <linearGradient id="wc-blue" x1="10" y1="6" x2="32" y2="36" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3B93FF"/>
+      <stop offset="1" stop-color="#1D66E6"/>
+    </linearGradient>
+    <linearGradient id="wc-green" x1="22" y1="20" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#47D16C"/>
+      <stop offset="1" stop-color="#22A84A"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#wc-blue)" d="M21 7C11.61 7 4 13.49 4 21.5c0 4.35 2.25 8.25 5.8 10.9l-1.5 5.25a.9.9 0 0 0 1.28 1.05l5.95-3.05c1.73.55 3.57.85 5.47.85 9.39 0 17-6.49 17-14.5S30.39 7 21 7Z"/>
+  <circle cx="15" cy="18.2" r="2.1" fill="#fff"/>
+  <circle cx="23.4" cy="18.2" r="2.1" fill="#fff"/>
+  <path fill="url(#wc-green)" stroke="#fff" stroke-width="2.6" stroke-linejoin="round" d="M31.5 20.5c-6.9 0-12.5 4.7-12.5 10.5s5.6 10.5 12.5 10.5c1.45 0 2.84-.21 4.13-.6l4.42 2.26a.75.75 0 0 0 1.06-.88l-1.12-3.93c2.47-1.92 4.01-4.51 4.01-7.35 0-5.8-5.6-10.5-12.5-10.5Z"/>
+  <circle cx="27.4" cy="31" r="1.75" fill="#fff"/>
+  <circle cx="35.6" cy="31" r="1.75" fill="#fff"/>
+</svg>
