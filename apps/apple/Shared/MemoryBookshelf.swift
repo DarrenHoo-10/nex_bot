@@ -47,17 +47,6 @@ private struct ShelfSearch: Equatable {
     let retry: Int
 }
 
-struct LibraryAppearancePicker: View {
-    @AppStorage("nexbot.dark") private var appearance = "system"
-    var body: some View {
-        Picker("外观", selection: $appearance) {
-            Text("跟随系统").tag("system")
-            Text("浅色").tag("light")
-            Text("深色").tag("dark")
-        }
-    }
-}
-
 struct LibraryNotice: View {
     let model: LibraryModel
     var body: some View {
@@ -83,7 +72,6 @@ struct MemoryBookshelf: View {
     @State private var collapsed = false
     @State private var sort = ShelfSort.original
     @State private var grid = true
-    @State private var confirmComposition = false
     @State private var query = ""
     @State private var hits: [LibrarySearchHit]?
     @State private var searchError: String?
@@ -145,10 +133,6 @@ struct MemoryBookshelf: View {
         .libraryFind(enabled: visible && !browsing && !searching && selection == nil) { searching = true }
         .sheet(item: $selection) { selected in LibraryItemSheet(model: model, itemID: selected.id) }
         .sheet(isPresented: $showingCreateBook) { createBookSheet }
-        .alert("开启后台整理？", isPresented: $confirmComposition) {
-            Button("取消", role: .cancel) {}
-            Button("开启") { changeOption(true) }
-        } message: { Text("后台整理章节会额外调用记忆模型。") }
         .onChange(of: shelf.revision) { _, _ in
             selection = nil
             if case .contributor(let name) = section, !contributors.contains(where: { $0.name == name }) { select(.books) }
@@ -194,16 +178,15 @@ struct MemoryBookshelf: View {
                     }
                 }
             }
-            Divider()
-            HStack {
-                if let name = model.workspace.account?.displayName, !name.isEmpty {
+            if let name = model.workspace.account?.displayName, !name.isEmpty {
+                Divider()
+                HStack {
                     Text(verbatim: String(name.prefix(1))).font(.headline).foregroundStyle(Theme.brandInk)
                         .frame(width: 32, height: 32).background(Theme.brandSoft, in: Circle())
                     Text(verbatim: name).font(.body.weight(.medium)).lineLimit(1)
-                }
-                Spacer()
-                options
-            }.padding(.horizontal, 6).padding(.bottom, 16)
+                    Spacer()
+                }.padding(.horizontal, 6).padding(.bottom, 16)
+            }
         }
         .buttonStyle(.plain).padding(.horizontal, 13).background(Theme.background)
         .overlay(alignment: .trailing) { Divider() }
@@ -252,17 +235,6 @@ struct MemoryBookshelf: View {
         }
     }
 
-    @ViewBuilder private var menuOptions: some View {
-        Button { Task { await model.refresh() } } label: { Label("刷新知识库", systemImage: "arrow.clockwise") }
-        LibraryAppearancePicker()
-        Toggle("后台整理章节（额外调用记忆模型）", isOn: Binding(get: { shelf.composeEnabled }, set: { enabled in
-            if enabled { confirmComposition = true } else { changeOption(false) }
-        }))
-        .disabled(model.savingOption || (!shelf.enabled && !shelf.composeEnabled))
-    }
-
-    private func changeOption(_ enabled: Bool) { Task { await model.setComposition(enabled) } }
-
     private var createBookSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -310,11 +282,6 @@ struct MemoryBookshelf: View {
         .frame(minWidth: 340, idealWidth: 480)
     }
 
-    private var options: some View {
-        Menu { menuOptions } label: { Image(systemName: "gearshape").frame(width: 36, height: 40) }
-            .libraryMenuStyle().accessibilityLabel("知识库设置").help("知识库设置")
-    }
-
     private var navigationMenu: some View {
         Menu {
             navigationRows(inMenu: true)
@@ -325,9 +292,10 @@ struct MemoryBookshelf: View {
                     }
                 }
             }
-            Divider()
-            if collapsed { Button("展开导航") { collapsed = false } }
-            menuOptions
+            if collapsed {
+                Divider()
+                Button("展开导航") { collapsed = false }
+            }
         } label: { Image(systemName: "line.3.horizontal").frame(width: 36, height: 44) }
         .libraryMenuStyle().accessibilityLabel("知识库导航")
     }

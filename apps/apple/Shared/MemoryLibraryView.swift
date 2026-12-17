@@ -231,7 +231,6 @@ final class LibraryModel {
     private(set) var shelf: MemoryShelf?
     private(set) var failure: String?
     private(set) var legacy = false
-    private(set) var savingOption = false
     var notice: String?
     private var stopped = false
     @ObservationIgnored private var version = 0
@@ -301,17 +300,6 @@ final class LibraryModel {
             else if shelf == nil { failure = e.message }
             else { notice = e.message }
         }
-    }
-
-    func setComposition(_ enabled: Bool) async {
-        guard current, !savingOption, let shelf, shelf.composeEnabled != enabled else { return }
-        savingOption = true
-        defer { savingOption = false }
-        do {
-            try await workspace.setLibraryComposition(enabled: enabled)
-            guard current, !Task.isCancelled else { return }
-            version += 1; self.shelf?.composeEnabled = enabled
-        } catch { if !handle(error) { notice = CoreError.wrap(error).message } }
     }
 
     func record(_ change: LibraryReadingUpdate) async {

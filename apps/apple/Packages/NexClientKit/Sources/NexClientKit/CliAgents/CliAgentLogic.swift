@@ -1458,15 +1458,21 @@ public struct CliRequestStore: Sendable, Equatable {
         }
     }
 
-    /// The cards shown above the box: open ones, and closed ones for `closedShowMs` after they closed. Open cards first.
+    /// The cards shown above the box: open ones, closed ones for `closedShowMs` after they closed, and timed-out
+    /// requests indefinitely until retried or dismissed (§11). Open cards first.
     /// Closed `secret-reveal` cards stay mounted for 35 s so the user's 30 s countdown finishes cleanly.
     public static let revealClosedShowMs = 35_000
-    private static func closedDuration(for record: CliRequestRecord) -> Int {
-        record.view.kind == .secretReveal ? revealClosedShowMs : closedShowMs
+    private static func closedDuration(for record: CliRequestRecord) -> Int? {
+        if record.by == .timeout { return nil }
+        return record.view.kind == .secretReveal ? revealClosedShowMs : closedShowMs
     }
 
     public func shown(_ key: CliSessionKey, now: Int) -> [CliRequestRecord] {
-        let list = (records[key] ?? []).filter { !$0.closed || now < ($0.closedAt ?? 0) + Self.closedDuration(for: $0) }
+        let list = (records[key] ?? []).filter { record in
+            guard record.closed else { return true }
+            guard let duration = Self.closedDuration(for: record) else { return true }
+            return now < (record.closedAt ?? 0) + duration
+        }
         return list.filter { !$0.closed } + list.filter(\.closed)
     }
 
@@ -1490,7 +1496,13 @@ public struct CliRequestStore: Sendable, Equatable {
         var next: Int?
         for list in records.values {
             for r in list {
-                let at = r.closed ? (r.closedAt ?? 0) + Self.closedDuration(for: r) + 1 : r.view.expiresAt + Self.expiryGraceMs + 1
+                let at: Int
+                if r.closed {
+                    guard let duration = Self.closedDuration(for: r) else { continue }
+                    at = (r.closedAt ?? 0) + duration + 1
+                } else {
+                    at = r.view.expiresAt + Self.expiryGraceMs + 1
+                }
                 if at <= now { continue }
                 if next == nil || at < next! { next = at }
             }

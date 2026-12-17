@@ -125,6 +125,64 @@ public struct CliStatsSummary: Decodable, Sendable {
     public let codeFileTouchCount: Int
     public let estimatedCosts: [CliStatsEstimatedCost]?
     public let estimatedSavings: [CliStatsEstimatedCost]?
+
+    public init(
+        totalTokens: Int = 0,
+        inputTokens: Int = 0,
+        inputContextTokens: Int? = nil,
+        outputTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        reasoningTokens: Int = 0,
+        cacheHitRate: CliStatsMetricDouble = CliStatsMetricDouble(),
+        outputTps: CliStatsMetricDouble = CliStatsMetricDouble(),
+        activeTimeMs: Int = 0,
+        activeDays: Int = 0,
+        currentStreakDays: Int = 0,
+        longestStreakDays: Int = 0,
+        sessionCount: Int = 0,
+        childSessionCount: Int = 0,
+        modelRequestCount: Int = 0,
+        messageCount: Int? = nil,
+        userMessageCount: Int? = nil,
+        toolCallCount: Int = 0,
+        skillUseCount: Int = 0,
+        codeAddedLines: Int = 0,
+        codeRemovedLines: Int = 0,
+        generatedCodeLines: Int? = nil,
+        tokensPerCodeLine: CliStatsMetricDouble? = nil,
+        codeFileTouchCount: Int = 0,
+        estimatedCosts: [CliStatsEstimatedCost]? = nil,
+        estimatedSavings: [CliStatsEstimatedCost]? = nil
+    ) {
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.inputContextTokens = inputContextTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
+        self.cacheHitRate = cacheHitRate
+        self.outputTps = outputTps
+        self.activeTimeMs = activeTimeMs
+        self.activeDays = activeDays
+        self.currentStreakDays = currentStreakDays
+        self.longestStreakDays = longestStreakDays
+        self.sessionCount = sessionCount
+        self.childSessionCount = childSessionCount
+        self.modelRequestCount = modelRequestCount
+        self.messageCount = messageCount
+        self.userMessageCount = userMessageCount
+        self.toolCallCount = toolCallCount
+        self.skillUseCount = skillUseCount
+        self.codeAddedLines = codeAddedLines
+        self.codeRemovedLines = codeRemovedLines
+        self.generatedCodeLines = generatedCodeLines
+        self.tokensPerCodeLine = tokensPerCodeLine
+        self.codeFileTouchCount = codeFileTouchCount
+        self.estimatedCosts = estimatedCosts
+        self.estimatedSavings = estimatedSavings
+    }
 }
 
 public struct CliStatsCalendarDay: Decodable, Sendable, Identifiable {
@@ -133,6 +191,13 @@ public struct CliStatsCalendarDay: Decodable, Sendable, Identifiable {
     public let totalTokens: Int
     public let activeTimeMs: Int
     public let level: Int
+
+    public init(date: String, totalTokens: Int = 0, activeTimeMs: Int = 0, level: Int = 0) {
+        self.date = date
+        self.totalTokens = totalTokens
+        self.activeTimeMs = activeTimeMs
+        self.level = level
+    }
 }
 
 public struct CliStatsHourlyBucket: Decodable, Sendable, Identifiable {
@@ -161,6 +226,11 @@ public struct CliStatsHourlyBucket: Decodable, Sendable, Identifiable {
 public struct CliStatsHourlyDistribution: Decodable, Sendable {
     public let peakHour: Int?
     public let buckets: [CliStatsHourlyBucket]
+
+    public init(peakHour: Int? = nil, buckets: [CliStatsHourlyBucket] = []) {
+        self.peakHour = peakHour
+        self.buckets = buckets
+    }
 }
 
 public struct CliStatsOverviewResponse: Decodable, Sendable {
@@ -184,6 +254,50 @@ public struct CliStatsOverviewResponse: Decodable, Sendable {
     public let devices: [CliStatsDeviceOption]
     public let availableAgents: [String]
     public let availableModels: [String]
+
+    public init(
+        configured: Bool = true,
+        error: String? = nil,
+        period: String = "7d",
+        range: CliStatsRange? = nil,
+        deviceId: String? = nil,
+        installationId: String? = nil,
+        summary: CliStatsSummary? = nil,
+        ranking: CliStatsRanking? = nil,
+        sync: CliStatsSyncInfo? = nil,
+        trendGranularity: String? = nil,
+        trendUnavailable: Bool? = nil,
+        trendPoints: [CliStatsTrendPoint]? = nil,
+        agents: [CliStatsBreakdownItem]? = nil,
+        models: [CliStatsBreakdownItem]? = nil,
+        topSkills: [CliStatsSkillItem]? = nil,
+        calendar: [CliStatsCalendarDay] = [],
+        hourlyDistribution: CliStatsHourlyDistribution? = nil,
+        devices: [CliStatsDeviceOption] = [],
+        availableAgents: [String] = [],
+        availableModels: [String] = []
+    ) {
+        self.configured = configured
+        self.error = error
+        self.period = period
+        self.range = range
+        self.deviceId = deviceId
+        self.installationId = installationId
+        self.summary = summary
+        self.ranking = ranking
+        self.sync = sync
+        self.trendGranularity = trendGranularity
+        self.trendUnavailable = trendUnavailable
+        self.trendPoints = trendPoints
+        self.agents = agents
+        self.models = models
+        self.topSkills = topSkills
+        self.calendar = calendar
+        self.hourlyDistribution = hourlyDistribution
+        self.devices = devices
+        self.availableAgents = availableAgents
+        self.availableModels = availableModels
+    }
 }
 
 public struct CliStatsBreakdownItem: Decodable, Sendable, Identifiable {
@@ -201,6 +315,36 @@ public struct CliStatsBreakdownItem: Decodable, Sendable, Identifiable {
     public let cacheHitRate: CliStatsMetricDouble
     public let outputTps: CliStatsMetricDouble
     public let estimatedCosts: [CliStatsEstimatedCost]?
+
+    public init(
+        key: String,
+        name: String,
+        totalTokens: Int = 0,
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        reasoningTokens: Int = 0,
+        requestCount: Int = 0,
+        share: Double = 0,
+        cacheHitRate: CliStatsMetricDouble = CliStatsMetricDouble(),
+        outputTps: CliStatsMetricDouble = CliStatsMetricDouble(),
+        estimatedCosts: [CliStatsEstimatedCost]? = nil
+    ) {
+        self.key = key
+        self.name = name
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
+        self.requestCount = requestCount
+        self.share = share
+        self.cacheHitRate = cacheHitRate
+        self.outputTps = outputTps
+        self.estimatedCosts = estimatedCosts
+    }
 }
 
 public struct CliStatsTrendPoint: Decodable, Sendable, Identifiable {

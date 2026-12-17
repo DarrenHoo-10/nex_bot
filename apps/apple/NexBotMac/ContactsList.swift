@@ -11,6 +11,7 @@ struct ContactsList: View {
     @Environment(ContactPreferences.self) private var preferences
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
+    @State private var searchKeyboard = ConversationSearchKeyboard()
     @State private var groupTarget: NativeGroupTarget?
     @State private var pendingCreatedGroupID: String?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
@@ -70,7 +71,7 @@ struct ContactsList: View {
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if searching {
                     NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupTarget = $0 }
-                    ConversationSearchResults(workspace: workspace, query: trimmedQuery)
+                    ConversationSearchResults(workspace: workspace, query: trimmedQuery, keyboard: searchKeyboard)
                         .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
                 } else {
                     let g = groups
@@ -176,6 +177,23 @@ struct ContactsList: View {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Theme.muted)
                 TextField("搜索会话记录", text: Bindable(ui).contactSearch).textFieldStyle(.plain).font(.system(size: 12.5)).accessibilityLabel("搜索会话记录")
                     .focused($searchFocused)
+                    .onSubmit {
+                        if searching { _ = searchKeyboard.handle(.enter) }
+                    }
+                    .onKeyPress(.downArrow) {
+                        searching && searchKeyboard.handle(.down) ? .handled : .ignored
+                    }
+                    .onKeyPress(.upArrow) {
+                        searching && searchKeyboard.handle(.up) ? .handled : .ignored
+                    }
+                    .onKeyPress(.escape) {
+                        guard !ui.contactSearch.isEmpty else { return .ignored }
+                        ui.contactSearch = ""
+                        return .handled
+                    }
+                    .onExitCommand {
+                        if !ui.contactSearch.isEmpty { ui.contactSearch = "" }
+                    }
                     .onChange(of: query) { if query.count > ConversationSearch.maxLength { ui.contactSearch = String(query.prefix(ConversationSearch.maxLength)) } }
                 if !query.isEmpty {
                     Button { ui.contactSearch = "" } label: {

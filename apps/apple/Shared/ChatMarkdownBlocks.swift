@@ -298,92 +298,27 @@ private struct ChatMarkdownCodeBlock: View {
     let text: String
     let fontSize: CGFloat
     @Environment(\.chatOnAccent) private var onAccent
-    @State private var copied = false
 
     private var langLabel: String {
         (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var showHeader: Bool {
-        !onAccent && (!langLabel.isEmpty || text.contains("\n"))
-    }
-
     var body: some View {
-        let codeSize = max(11.5, fontSize - 1.5)
-        let cardFill = onAccent ? Color.white.opacity(0.14) : Theme.secondary
-        let cardBorder = onAccent ? Color.white.opacity(0.22) : Theme.border
-
-        VStack(alignment: .leading, spacing: 0) {
-            if showHeader {
-                HStack(spacing: 8) {
-                    if !langLabel.isEmpty {
-                        Text(langLabel)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Theme.muted)
+        let lower = langLabel.lowercased()
+        if !onAccent && (lower == "diff" || lower == "patch" || (lower.isEmpty && TextDiff.looksLikePatch(text))) {
+            let files = TextDiff.parsePatch(text)
+            if !files.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(files.enumerated()), id: \.offset) { _, file in
+                        DiffBlockView(file: file, fontSize: fontSize)
                     }
-                    Spacer(minLength: 8)
-                    copyButton
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                Rectangle()
-                    .fill(Theme.border)
-                    .frame(height: 1)
+            } else {
+                CodeBlockView(code: text, language: langLabel, fontSize: fontSize, onAccent: onAccent)
             }
-
-            HStack(alignment: .top, spacing: 0) {
-                ScrollView(.horizontal, showsIndicators: true) {
-                    Text(text)
-                        .font(.system(size: codeSize, design: .monospaced))
-                        .foregroundStyle(onAccent ? .white : Theme.foreground)
-                        .lineSpacing(4.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                }
-                if !onAccent && !showHeader {
-                    copyButton
-                        .padding(.trailing, 10)
-                        .padding(.top, 9)
-                }
-            }
+        } else {
+            CodeBlockView(code: text, language: langLabel, fontSize: fontSize, onAccent: onAccent)
         }
-        .frame(maxWidth: onAccent ? nil : .infinity, alignment: .leading)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(cardBorder, lineWidth: 1)
-        )
-    }
-
-    private var copyButton: some View {
-        Button {
-            #if os(macOS)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            #else
-            UIPasteboard.general.string = text
-            #endif
-            copied = true
-            Task {
-                try? await Task.sleep(for: .milliseconds(1400))
-                copied = false
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11))
-                Text(copied ? "已复制" : "复制")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .foregroundStyle(copied ? Theme.success : Theme.muted)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(copied ? "已复制代码" : "复制代码")
     }
 }
 

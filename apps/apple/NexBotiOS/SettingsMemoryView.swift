@@ -10,6 +10,8 @@ struct SettingsMemoryView: View {
             PageHeading(title: "长期记忆")
             MemorySettingsSection(workspace: workspace, onConfigure: { nav.openSettings(.model) })
                 .padding(14).cardStyle()
+            LibraryPreferencesSection(workspace: workspace)
+                .padding(14).cardStyle()
             CoreMemorySection(workspace: workspace)
         }
     }

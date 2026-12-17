@@ -785,6 +785,17 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(store.nextExpiry(now: closedAt), closedAt + CliRequestStore.closedShowMs + 1, "the clock wakes up when it leaves")
     }
 
+    func testTimedOutRequestStaysShownUntilDismissed() throws {
+        var store = CliRequestStore()
+        store.setPending("k", [cliRequest("a", key: "k", expires: 10_000)])
+        store.resolve("k", "a", by: .timeout)
+        let record = try XCTUnwrap(store.records["k"]?.first)
+        let closedAt = try XCTUnwrap(record.closedAt)
+        XCTAssertEqual(CliRequestStore.state(of: record, now: closedAt + 1_000_000), .expired)
+        XCTAssertEqual(store.shown("k", now: closedAt + 1_000_000).map(\.id), ["a"])
+        XCTAssertNil(store.nextExpiry(now: closedAt))
+    }
+
     func testSessionWideAllow() throws {
         let json = #"{"id":"r1","key":"k","kind":"permission","tool":"Read","summary":"C:\\Temp\\a.png","detail":"{\n  \"file_path\": \"C:\\\\Temp\\\\a.png\"\n}","always":true,"createdAt":1,"expiresAt":99}"#
         let offered = try JSONDecoder().decode(CliRequest.self, from: Data(json.utf8))

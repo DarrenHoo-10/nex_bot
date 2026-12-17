@@ -36,6 +36,7 @@ targetTemplates:
       - path: ../Shared/DictationMicrophone.swift
       - path: ../Shared/DictationOverlay.swift
       - path: ../Shared/ChatMarkdownBlocks.swift
+      - path: ../Shared/CodeBlockView.swift
       - path: ../Shared/MarkdownText.swift
       - path: ../Shared/ToolStepDetailView.swift
       - path: ../Shared/RoutineOccurrenceDetailView.swift
@@ -66,6 +67,7 @@ targetTemplates:
       - path: ../Shared/AgentSessionSheets.swift
       - path: ../Shared/AgentNewSession.swift
       - path: ../Shared/AgentStatsView.swift
+      - path: ../Shared/AgentInsightCardsView.swift
       - path: ../Shared/AgentStatsChart.swift
       - path: ../Shared/AgentTokenCalendarView.swift
       - path: ../Shared/AgentComposerTelemetry.swift
