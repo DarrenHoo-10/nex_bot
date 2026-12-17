@@ -4768,6 +4768,9 @@ private struct AgentComposer: View {
     private var offered: [String] {
         let effectiveModel = chosenModel.isEmpty ? session.model ?? catalog.current ?? "" : chosenModel
         let explicit = catalog.models.first { $0.id == effectiveModel }?.efforts
+        if session.engine == .agy || session.engine == .zcode {
+            return explicit ?? []
+        }
         if let explicit, !explicit.isEmpty { return explicit }
         return CliLaunches.efforts[session.engine] ?? []
     }

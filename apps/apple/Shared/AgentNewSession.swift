@@ -423,6 +423,9 @@ struct AgentNewSessionPage: View {
     private var offered: [String] {
         let m = chosenModel.isEmpty ? fallbackModel : chosenModel
         let explicit = catalog.models.first { $0.id == m }?.efforts
+        if engine == .agy || engine == .zcode {
+            return explicit ?? []
+        }
         if let explicit, !explicit.isEmpty { return explicit }
         return CliLaunches.efforts[engine] ?? []
     }
