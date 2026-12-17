@@ -2525,6 +2525,8 @@ export class CliAgentHub {
       hidden: row.hidden === 1,
       online: this.caps.has(deviceId),
     };
+    const createdAt = Number(row.first_seen_at);
+    if (Number.isFinite(createdAt) && createdAt > 0) view.createdAt = createdAt;
     if (row.git_branch !== null) view.gitBranch = String(row.git_branch);
     if (row.waiting_for !== null) view.waitingFor = String(row.waiting_for);
     if (row.live_in !== null) view.liveIn = row.live_in as CliSessionView["liveIn"];

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { newlyWaiting, notifyWaiting, sessionStates } from "./notifications";
-import { canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, moveSession, normalizePath, orderProjects, orderSessions, projectGroups, rememberProjects, rememberSessions, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
 
 describe("grouping", () => {
   it("groups by computer, then agent, newest first, online computers first", () => {
@@ -349,6 +349,29 @@ describe("project order", () => {
     expect(moveProject(["a", "b", "c"], "c", "a", false)).toEqual(["c", "a", "b"]);
     expect(moveProject(["a", "b", "c"], "a", "b", true)).toEqual(["b", "a", "c"]);
     expect(moveProject(["a", "b"], "a", "missing", true)).toEqual(["a", "b"]);
+  });
+});
+
+describe("session order", () => {
+  const row = (id: string, createdAt: number | undefined, lastActivityAt: number) => ({
+    key: `dev1:claude:${id}` as const,
+    createdAt,
+    lastActivityAt,
+  });
+
+  it("orders unseen sessions by createdAt descending and falls back to lastActivityAt", () => {
+    const rows = [row("old", 10, 99), row("new", 30, 1), row("mid", 20, 50)];
+    expect([...rows].sort(byCreatedDesc).map((r) => r.key)).toEqual(["dev1:claude:new", "dev1:claude:mid", "dev1:claude:old"]);
+    const legacy = [row("a", undefined, 10), row("b", undefined, 30), row("c", undefined, 20)];
+    expect(orderSessions(legacy, []).map((r) => r.key)).toEqual(["dev1:claude:b", "dev1:claude:c", "dev1:claude:a"]);
+  });
+
+  it("keeps saved order across activity updates and puts newly created sessions first", () => {
+    const saved = ["dev1:claude:b", "dev1:claude:a"];
+    const rows = [row("a", 10, 999), row("b", 20, 1), row("c", 5, 2)];
+    expect(orderSessions(rows, saved).map((r) => r.key)).toEqual(["dev1:claude:c", "dev1:claude:b", "dev1:claude:a"]);
+    expect(rememberSessions(rows, saved)).toEqual(["dev1:claude:c", "dev1:claude:b", "dev1:claude:a"]);
+    expect(moveSession(saved, "dev1:claude:a", "dev1:claude:b", false)).toEqual(["dev1:claude:a", "dev1:claude:b"]);
   });
 });
 

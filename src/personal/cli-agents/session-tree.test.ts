@@ -366,6 +366,56 @@ describe("project order", () => {
   });
 });
 
+describe("session order", () => {
+  const cwd = String.raw`D:\work\alpha`;
+  const rowOf = (title: string) => [...container.querySelectorAll(".cli-row")].find((entry) => entry.querySelector(".cli-row-title")?.textContent === title)!;
+  const nodeOf = (title: string) => rowOf(title).closest(".na-node")!;
+  const fireDrag = (target: Element, type: string, clientY = 0) => act(async () => {
+    const event = new Event(type, { bubbles: true, cancelable: true }) as Event & { dataTransfer: unknown; clientY: number };
+    Object.assign(event, { dataTransfer: { setData: vi.fn(), effectAllowed: "", dropEffect: "" }, clientY });
+    target.dispatchEvent(event);
+  });
+
+  it("orders by createdAt descending, stays stable when activity changes, and puts new sessions first", async () => {
+    await mount([
+      session({ nativeId: "a", title: "早创建", cwd, createdAt: recent(20), lastActivityAt: recent(1) }),
+      session({ nativeId: "b", title: "晚创建", cwd, createdAt: recent(5), lastActivityAt: recent(5) }),
+    ]);
+    expect(titles(project("alpha"))).toEqual(["晚创建", "早创建"]);
+    // earlier-created session becomes active again: order stays fixed
+    await mount([
+      session({ nativeId: "a", title: "早创建", cwd, createdAt: recent(20), lastActivityAt: now }),
+      session({ nativeId: "b", title: "晚创建", cwd, createdAt: recent(5), lastActivityAt: recent(5) }),
+    ]);
+    expect(titles(project("alpha"))).toEqual(["晚创建", "早创建"]);
+    // newly created session goes to the top
+    await mount([
+      session({ nativeId: "a", title: "早创建", cwd, createdAt: recent(20), lastActivityAt: now }),
+      session({ nativeId: "b", title: "晚创建", cwd, createdAt: recent(5), lastActivityAt: recent(5) }),
+      session({ nativeId: "c", title: "最新创建", cwd, createdAt: now, lastActivityAt: now }),
+    ]);
+    expect(titles(project("alpha"))).toEqual(["最新创建", "晚创建", "早创建"]);
+  });
+
+  it("reorders sibling sessions by dragging and persists the order without moving projects", async () => {
+    await mount([
+      session({ nativeId: "a", title: "甲", cwd, createdAt: recent(30), lastActivityAt: recent(30) }),
+      session({ nativeId: "b", title: "乙", cwd, createdAt: recent(20), lastActivityAt: recent(20) }),
+      session({ nativeId: "c", title: "丙", cwd, createdAt: recent(10), lastActivityAt: recent(10) }),
+    ]);
+    expect(titles(project("alpha"))).toEqual(["丙", "乙", "甲"]);
+    await fireDrag(rowOf("甲"), "dragstart");
+    await fireDrag(nodeOf("丙"), "dragover", -100);
+    await fireDrag(nodeOf("丙"), "drop", -100);
+    expect(titles(project("alpha"))).toEqual(["甲", "丙", "乙"]);
+    expect(JSON.parse(localStorage.getItem("nexagent.sessionOrder")!)[device().id]).toEqual([
+      `${device().id}:claude:a`,
+      `${device().id}:claude:c`,
+      `${device().id}:claude:b`,
+    ]);
+  });
+});
+
 describe("time view", () => {
   it("lists every session by time alone, without computers, projects or branches", async () => {
     await mount([

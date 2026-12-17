@@ -1,10 +1,10 @@
 import { userErrorText } from "../../lib/http-errors";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { CompanionsMenu } from "./CompanionsMenu";
 import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, moveSession, orderProjects, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, rememberSessions, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
@@ -93,12 +93,12 @@ interface PendingFork {
 }
 type Action = "id"|"rename"|"fork"|"archive"|"delete";
 
-const ORDER_KEY="nexagent.projectOrder", TIME_KEY="nexagent.timeSort";
-type ProjectOrder = Record<string, string[]>;
-function readOrder():ProjectOrder{
-  try{const value=JSON.parse(localStorage.getItem(ORDER_KEY)||"{}");return value&&typeof value==="object"&&!Array.isArray(value)?value as ProjectOrder:{}}catch{return {}}
+const ORDER_KEY="nexagent.projectOrder", SESSION_ORDER_KEY="nexagent.sessionOrder", TIME_KEY="nexagent.timeSort";
+type OrderMap = Record<string, string[]>;
+function readOrderMap(key:string):OrderMap{
+  try{const value=JSON.parse(localStorage.getItem(key)||"{}");return value&&typeof value==="object"&&!Array.isArray(value)?Object.fromEntries(Object.entries(value as OrderMap).map(([entryKey,list])=>[entryKey,Array.isArray(list)?list.filter((item):item is string=>typeof item==="string"):[]])):{} }catch{return {}}
 }
-function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
+function writeOrderMap(key:string,order:OrderMap){try{localStorage.setItem(key,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
 export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,onCancelDispatch,onVisibleOrder}:SessionListProps) {
@@ -115,9 +115,12 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   const [contentHits,setContentHits]=useState<ReadonlyMap<CliSessionKey,string>>(()=>new Map());
   /** sessions by time alone: no computers, projects or branches */
   const [byTime,setByTime]=useState(readTimeSort);
-  const [order,setOrder]=useState<ProjectOrder>(readOrder);
+  const [order,setOrder]=useState<OrderMap>(()=>readOrderMap(ORDER_KEY));
+  const [sessionOrder,setSessionOrder]=useState<OrderMap>(()=>readOrderMap(SESSION_ORDER_KEY));
   const [drag,setDrag]=useState<{device:string;key:string}|null>(null);
   const [drop,setDrop]=useState<{key:string;after:boolean}|null>(null);
+  const [sessionDrag,setSessionDrag]=useState<{device:string;project:string;parent:CliSessionKey|null;key:CliSessionKey}|null>(null);
+  const [sessionDrop,setSessionDrop]=useState<{key:CliSessionKey;after:boolean}|null>(null);
   /** projects hidden from the list per computer; the manager and archive still show them */
   const [hiddenProjects,setHiddenProjectsState]=useState<HiddenProjects>(readHiddenProjects);
   /** the device whose projects the manager dialog is open for */
@@ -197,7 +200,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     back.current=()=>{if(searchOpen){closeSearch();return true}if(archived){setArchived(false);return true}return false};
     return ()=>{back.current=null};
   });
-  function saveOrder(device:string,next:string[]){setOrder(current=>{const all={...current,[device]:next};writeOrder(all);return all})}
+  function saveOrder(device:string,next:string[]){setOrder(current=>{const all={...current,[device]:next};writeOrderMap(ORDER_KEY,all);return all})}
+  function saveSessionOrder(device:string,next:string[]){setSessionOrder(current=>{const all={...current,[device]:next};writeOrderMap(SESSION_ORDER_KEY,all);return all})}
   function saveHiddenProjects(next:HiddenProjects){setHiddenProjectsState(next);writeHiddenProjects(next)}
   function twist(id:string,name:string){const open=!!filter||!closed.has(id);return <button className="na-twist" disabled={!!filter} title={filter?"搜索时自动展开":undefined} aria-expanded={open} aria-label={(open?"收起":"展开")+name} onClick={()=>toggle(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}</button>}
   const forkKey=forking?.key;
@@ -271,7 +275,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     const shown=askedSession(s,asked);
     return asked>0 || (shown.online && (shown.state==="running"||shown.state==="waiting")) || binding?.worker.status==="waiting";
   };
-  function sessions(rows:CliSessionView[],parents:ReadonlyMap<CliSessionKey,CliSessionKey|null>,parent:CliSessionKey|null,depth:number,ancestors:Set<string>):ReactNode {
+  type SessionOrderCtx={deviceId:string;projectKey:string;saved:readonly string[];all:readonly CliSessionView[]};
+  function sessions(rows:CliSessionView[],parents:ReadonlyMap<CliSessionKey,CliSessionKey|null>,parent:CliSessionKey|null,depth:number,ancestors:Set<string>,orderCtx:SessionOrderCtx):ReactNode {
     const keys=new Set(rows.map(s=>s.key));
     // a parent outside `rows` leaves the row at the top level
     const actualParent=(s:CliSessionView)=>{const p=parents.get(s.key);return p&&keys.has(p)?p:null};
@@ -286,17 +291,28 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         primary.push(entry);
       }
     }
-    primary.sort((a,b)=>b.lastActivityAt-a.lastActivityAt);
+    const ordered=orderSessions(primary,orderCtx.saved);
     const renderNode=(s:CliSessionView,historyStyle=false)=>{
       const creatingChild=forking?.parent.key===s.key && !forkReady;
       const has=creatingChild || rows.some(c=>actualParent(c)===s.key);
-      return <div key={s.key} className="na-node">
-        {row(s,has,undefined,{historyStyle})}
+      const movableSession=!byTime && !filter && !archived && !historyStyle && !isLaunchKey(s.key) && editing?.key!==s.key && ordered.length>1;
+      const canDropSession=movableSession && !!sessionDrag && sessionDrag.device===orderCtx.deviceId && sessionDrag.project===orderCtx.projectKey && sessionDrag.parent===parent && sessionDrag.key!==s.key;
+      const dropHere=canDropSession && sessionDrop?.key===s.key;
+      return <div key={s.key} className="na-node" data-drop={dropHere?(sessionDrop.after?"after":"before"):undefined}
+        onDragOver={canDropSession?e=>{e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect="move";const box=e.currentTarget.getBoundingClientRect();const after=e.clientY>box.top+Math.min(box.height,36)/2;if(sessionDrop?.key!==s.key||sessionDrop.after!==after)setSessionDrop({key:s.key,after})}:undefined}
+        onDrop={canDropSession?e=>{e.preventDefault();e.stopPropagation();const full=[...rememberSessions(orderCtx.all,orderCtx.saved)];if(!full.includes(sessionDrag.key))full.unshift(sessionDrag.key);saveSessionOrder(orderCtx.deviceId,moveSession(full,sessionDrag.key,s.key,!!sessionDrop?.after));setSessionDrag(null);setSessionDrop(null)}:undefined}>
+        {row(s,has,undefined,{
+          historyStyle,
+          draggable:movableSession,
+          dragging:sessionDrag?.key===s.key,
+          onDragStart:movableSession?e=>{e.stopPropagation();e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",label(s));setSessionDrag({device:orderCtx.deviceId,project:orderCtx.projectKey,parent,key:s.key})}:undefined,
+          onDragEnd:movableSession?()=>{setSessionDrag(null);setSessionDrop(null)}:undefined,
+        })}
         {has&&(filter||!closed.has(s.key))&&depth<24?<div className="na-branch">
           {creatingChild && <div className="na-node"><div className="cli-row" role="status" aria-label="正在创建分支"><span className="na-twist"/>
             <div className="cli-row-main"><LoaderCircle className="na-busy-icon" size={14}/><span className="cli-row-title">{forking.title}</span></div>
           </div></div>}
-          {sessions(rows,parents,s.key,depth+1,new Set([...ancestors,s.key]))}
+          {sessions(rows,parents,s.key,depth+1,new Set([...ancestors,s.key]),orderCtx)}
         </div>:null}
       </div>;
     };
@@ -313,7 +329,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       for(const bucket of historyByRun)bucket.items.sort((a,b)=>b.lastActivityAt-a.lastActivityAt);
     }
     return <>
-      {primary.map(s=>renderNode(s,!!parent && !!workerBinding(s.key) && !workerBinding(s.key)!.isActiveRun))}
+      {ordered.map(s=>renderNode(s,!!parent && !!workerBinding(s.key) && !workerBinding(s.key)!.isActiveRun))}
       {historical.length && parent ? <>
         <button type="button" className="na-older na-team-history-toggle" aria-expanded={historyExpanded} onClick={()=>toggleTeamHistory(parent)}>
           {historyExpanded?<ChevronDown size={13}/>:<ChevronRight size={13}/>}
@@ -342,7 +358,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   });
   const spacePeek = canSpacePeek ?? (typeof window === "undefined" ? true : window.innerWidth > 720);
   /** One session row, and under it the conversation line a content search matched. */
-  function row(s:CliSessionView,has:boolean,context?:string,options?:{historyStyle?:boolean}):ReactNode {
+  function row(s:CliSessionView,has:boolean,context?:string,options?:{historyStyle?:boolean;draggable?:boolean;dragging?:boolean;onDragStart?:(e:ReactDragEvent<HTMLDivElement>)=>void;onDragEnd?:()=>void}):ReactNode {
       visibleKeys.add(s.key);
       const asked=pending?.get(s.key)||0;
       const binding=workerBinding(s.key);
@@ -362,7 +378,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const slot:RowSlot="tree";
       const rowClass="cli-row "+(s.key===selectedKey?"is-selected":"")+(binding?" is-worker":"")+(options?.historyStyle?" is-team-history":"");
       return <>
-        <div className={rowClass} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
+        <div className={rowClass} draggable={options?.draggable||undefined} data-dragging={options?.dragging?"1":undefined} onDragStart={options?.onDragStart} onDragEnd={options?.onDragEnd} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
           {has?twist(s.key,label(s)):<span className="na-twist"/>}
           {editing?.key===s.key && editing.slot===slot ? <div className="cli-row-main na-editing-name">
             <HarnessMark agentId={s.engine} size="sm"/>
@@ -452,11 +468,14 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(mine.length&&onHideProjectSessions)void onHideProjectSessions(device,mine,hidden).catch(cause=>setError(userErrorText(cause)));
   }
   const allListedSessions=groups.flatMap(({agents})=>listed(agents));
-  /** new projects to remember in front, per computer, once this render is on screen */
-  const remembered:ProjectOrder={};
+  /** new projects and sessions to remember in front, per computer, once this render is on screen */
+  const remembered:OrderMap={};
+  const rememberedSessions:OrderMap={};
   useEffect(()=>{
     const changed=Object.entries(remembered).filter(([device,next])=>!sameList(next,order[device]??[]));
-    if(changed.length)setOrder(current=>{const all={...current,...Object.fromEntries(changed)};writeOrder(all);return all});
+    if(changed.length)setOrder(current=>{const all={...current,...Object.fromEntries(changed)};writeOrderMap(ORDER_KEY,all);return all});
+    const changedSessions=Object.entries(rememberedSessions).filter(([device,next])=>!sameList(next,sessionOrder[device]??[]));
+    if(changedSessions.length)setSessionOrder(current=>{const all={...current,...Object.fromEntries(changedSessions)};writeOrderMap(SESSION_ORDER_KEY,all);return all});
   });
   const flat=byTime?allListedSessions.filter(s=>found(s,{label:"",root:""})).sort((a,b)=>b.lastActivityAt-a.lastActivityAt):[];
   // one computer that is online needs no computer row: its projects are the list
@@ -490,7 +509,12 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       const all=listed(agents);
       const grouped=groupProjects(all);
       const saved=order[device.id]??[];
-      if(!archived)remembered[device.id]=rememberProjects(grouped,saved);
+      const savedSessions=sessionOrder[device.id]??[];
+      const persistableSessions=all.filter(s=>!isLaunchKey(s.key));
+      if(!archived){
+        remembered[device.id]=rememberProjects(grouped,saved);
+        rememberedSessions[device.id]=rememberSessions(persistableSessions,savedSessions);
+      }
       const projects=orderProjects(grouped,saved);
       const now=Date.now();
       return <section className="cli-device" key={device.id} data-single={single||undefined}>{single?null:<header>{twist(device.id,device.name)}<Monitor size={15}/><strong>{device.name}</strong><small className={device.online?"na-online":undefined}>{device.online?"在线":"离线"}</small><button className="icon-button" aria-label={"管理 "+device.name+" 的项目"} title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(device.id)}><AlignJustify size={15}/></button></header>}
@@ -519,7 +543,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             onDragEnd={()=>{setDrag(null);setDrop(null)}}>
             {twist(id,project.label)}<strong title={project.roots.length>1?project.roots.join("\n"):project.root||project.label}>{project.label}</strong>
             {!project.scratch&&project.root?<button type="button" className="icon-button na-folder-new" aria-label={"在 "+project.label+" 中新建会话"} title="新建会话" onClick={()=>onNew(device.id,project.root)}><Plus size={14}/></button>:null}
-            <button type="button" className="icon-button na-project-more" aria-label={project.label+" 的项目操作"} title="项目操作" aria-haspopup="menu" aria-expanded={projectMenu?.device===device.id&&projectMenu.key===project.key} onClick={e=>{e.stopPropagation();const b=e.currentTarget.getBoundingClientRect();setProjectMenu({device:device.id,key:project.key,label:project.label,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button></div>{filter||!closed.has(id)?<div className="na-branch">{sessions(shown,parents,null,0,new Set())}
+            <button type="button" className="icon-button na-project-more" aria-label={project.label+" 的项目操作"} title="项目操作" aria-haspopup="menu" aria-expanded={projectMenu?.device===device.id&&projectMenu.key===project.key} onClick={e=>{e.stopPropagation();const b=e.currentTarget.getBoundingClientRect();setProjectMenu({device:device.id,key:project.key,label:project.label,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button></div>{filter||!closed.has(id)?<div className="na-branch">{sessions(shown,parents,null,0,new Set(),{deviceId:device.id,projectKey:project.key,saved:savedSessions,all:persistableSessions})}
           {olderCount>0?<button type="button" className="na-older" aria-expanded={open} onClick={()=>toggleEarlier(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}<span>更早 {olderCount}</span></button>:null}
         </div>:null}</div>
       })}</section>

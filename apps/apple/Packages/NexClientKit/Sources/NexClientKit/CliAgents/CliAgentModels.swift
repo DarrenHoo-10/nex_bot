@@ -102,6 +102,8 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     /// Last permission mode Core started or continued this session with, when known.
     public var permissions: CliPermissionMode?
     public var commands: [ChatSkill] = []
+    /// Epoch milliseconds when Core first recorded this session; absent on legacy Core.
+    public var createdAt: Int? = nil
     /// Epoch milliseconds.
     public var lastActivityAt: Int
     /// True when the native harness has archived this session.
@@ -122,19 +124,19 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     public init(key: CliSessionKey, deviceId: String, hidden: Bool = false, archived: Bool = false, online: Bool = true, engine: CliEngine = .claude, nativeId: String,
                 configDir: String = "", cwd: String, title: String = "", gitBranch: String? = nil, state: CliSessionState = .idle,
                 waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, cliVersion: String? = nil,
-                lastActivityAt: Int = 0, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
+                lastActivityAt: Int = 0, createdAt: Int? = nil, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
                 telemetry: CliSessionTelemetry? = nil, sendVia: String? = nil,
                 forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil) {
         self.key = key; self.deviceId = deviceId; self.hidden = hidden; self.archived = archived; self.online = online; self.engine = engine; self.nativeId = nativeId
         self.configDir = configDir; self.cwd = cwd; self.title = title; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
-        self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt
+        self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt
         self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.telemetry = telemetry; self.sendVia = sendVia
         self.forkOf = forkOf; self.sideOf = sideOf; self.permissions = permissions
     }
 
     enum CodingKeys: String, CodingKey {
         case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
-        case cliVersion, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands
+        case cliVersion, createdAt, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands
     }
 
     public init(from decoder: Decoder) throws {
@@ -157,6 +159,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
         sendVia = try? c.decodeIfPresent(String.self, forKey: .sendVia)
         model = try c.decodeIfPresent(String.self, forKey: .model)
         cliVersion = try c.decodeIfPresent(String.self, forKey: .cliVersion)
+        createdAt = try? c.decodeIfPresent(Int.self, forKey: .createdAt)
         lastActivityAt = try c.decode(Int.self, forKey: .lastActivityAt)
         writerUnknown = try c.decodeIfPresent(Bool.self, forKey: .writerUnknown) ?? false
         repoRoot = try? c.decodeIfPresent(String.self, forKey: .repoRoot)

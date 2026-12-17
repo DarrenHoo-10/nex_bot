@@ -260,6 +260,8 @@ export interface CliSessionView extends CliSessionWire {
   deviceId: string;
   hidden: boolean;
   online: boolean;
+  /** epoch ms when Core first recorded this session; absent on legacy Core */
+  createdAt?: number;
   /** Commands supported by the current session transport, available before device discovery completes. */
   commands?: SkillOption[];
   /** Last permission mode Core started or continued this session with, when known. */
@@ -1757,7 +1759,8 @@ function sessionView(value: unknown): CliSessionView {
   if (o.key !== expected) fail();
   const permissions = present(o, "permissions") ? guard(() => oneOf(o.permissions, CLI_PERMISSION_MODES)) ?? undefined : undefined;
   const commands = present(o, "commands") ? skillRows(o.commands) : undefined;
-  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), permissions, commands });
+  const createdAt = optInt(o, "createdAt", 0, COUNTER_MAX);
+  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), createdAt, permissions, commands });
 }
 
 function sessionActivity(value: unknown): CliSessionActivity {

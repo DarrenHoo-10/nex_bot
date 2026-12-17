@@ -80,6 +80,7 @@ export function launchRow(launch: Launch): CliSessionView {
     ...(launch.branch || launch.switchBranch ? { gitBranch: launch.branch || launch.switchBranch } : {}),
     ...(launch.permissions ? { permissions: launch.permissions } : {}),
     state: launch.phase === "failed" ? "stopped" : "running",
+    createdAt: launch.createdAt,
     lastActivityAt: launch.createdAt,
     hidden: false,
     online: true,

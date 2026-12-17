@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -94,13 +94,27 @@ export function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
+function computePreviewSourceHash(srcDir, scriptPath) {
+  const hash = createHash("sha256");
+  hash.update(readFileSync(scriptPath));
+  const entries = readdirSync(srcDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    hash.update(`\0${entry.name}\0`);
+    hash.update(readFileSync(path.join(srcDir, entry.name)));
+  }
+  return hash.digest("hex");
+}
+
 /**
  * Compiles the x64 C++/WinRT WGC preview helper (`apps/windows-computer-preview/main.cpp`)
  * into `<outDir>/nex-computer-preview.exe` and writes its SHA-256 digest file.
+ * Reuses an existing staged binary automatically when its sources and digest are unchanged.
  */
 export function buildWindowsComputerPreview({
   root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
   outDir = path.join(root, "dist-native", "computer-preview", "win32-x64"),
+  force = false,
 } = {}) {
   if (process.platform !== "win32") {
     throw new Error("nex-computer-preview.exe can only be built on Windows");
@@ -115,10 +129,21 @@ export function buildWindowsComputerPreview({
   mkdirSync(outDir, { recursive: true });
   const binaryPath = path.join(outDir, "nex-computer-preview.exe");
   const sha256Path = path.join(outDir, "nex-computer-preview.sha256");
+  const sourceHashPath = path.join(outDir, ".source-sha256");
+  const sourceHash = computePreviewSourceHash(srcDir, fileURLToPath(import.meta.url));
+  if (!force && existsSync(binaryPath) && existsSync(sha256Path) && existsSync(sourceHashPath)) {
+    const savedSource = readFileSync(sourceHashPath, "utf8").trim();
+    const expected = readFileSync(sha256Path, "utf8").trim().split(/\s+/)[0]?.toLowerCase();
+    if (savedSource === sourceHash && expected && sha256File(binaryPath).toLowerCase() === expected) {
+      console.log("Windows preview helper up to date:", binaryPath);
+      return { binaryPath, sha256: expected, sha256Path };
+    }
+  }
   const objPath = path.join(outDir, "main.obj");
   const pdbPath = path.join(outDir, "nex-computer-preview.pdb");
   rmSync(binaryPath, { force: true });
   rmSync(sha256Path, { force: true });
+  rmSync(sourceHashPath, { force: true });
   rmSync(objPath, { force: true });
 
   let buildEnv = process.env;
@@ -182,6 +207,7 @@ export function buildWindowsComputerPreview({
 
   const sha256 = sha256File(binaryPath);
   writeFileSync(sha256Path, `${sha256}  nex-computer-preview.exe\n`, "utf8");
+  writeFileSync(sourceHashPath, `${sourceHash}\n`, "utf8");
   return { binaryPath, sha256, sha256Path };
 }
 
