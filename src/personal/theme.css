@@ -5327,6 +5327,23 @@
     .na-stage .cli-app .na-ctx-quota-box { grid-column: 3; padding-top: 0; border-top: 0; }
   }
 
+  .na-stage .cli-app .na-message-box .cli-composer-actions {
+    justify-content: flex-start;
+    min-width: 0;
+    container-type: inline-size;
+  }
+  @container (max-width: 440px) {
+    .na-stage .cli-app .na-message-box .cli-composer-actions .na-tel-cache,
+    .na-stage .cli-app .na-message-box .cli-composer-actions .na-tps-wrap {
+      display: none;
+    }
+  }
+  @container (max-width: 360px) {
+    .na-stage .cli-app .na-message-box .cli-composer-actions .na-tel-pills {
+      display: none;
+    }
+  }
+
   @media (max-width: 600px) {
     .na-stage .cli-app .na-tel-pills {
       display: none;

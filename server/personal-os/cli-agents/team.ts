@@ -103,10 +103,13 @@ const LEGACY_BOUNDARY_REQUEST_TOOL = "nexbot:team:boundary";
 const WORKER_TERMINAL_TASK_LINE = "[NexAgent] The lead assigned you a task. Run `nex task` and follow it.";
 const WORKER_NUDGE_LINE = "[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate.";
 
-const workerRules = (readOnly = false) => [
+const REVIEW_ROLE_RE = /review|审查|评审|验收|复核/i;
+
+const workerRules = (readOnly = false, isReview = false) => [
   "协作规则：",
   "- 只做这个任务，不能再派工人。复杂的部分可以用你自己的子代理（例如 Claude 的 Task 工具），用不用由你决定。",
   "- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就运行 `nex ask --text \"...\"`，然后结束本轮。",
+  ...(isReview && !readOnly ? ["- 本任务为只读审查角色：请仅阅读与分析代码，不要修改仓库文件，也不要执行写入或构建操作。"] : []),
   readOnly
     ? "- 本会话只读。做完用 `nex_report` 直接提交 outcome、brief 和 body，无需写文件。汇报后停下等待，不要轮询。"
     : "- 做完运行一次 `nex report --outcome succeeded|failed --brief \"<1-3 句简报>\" --file <汇报文件>`，然后停下等待，不要轮询。",
@@ -925,7 +928,7 @@ export class CliAgentTeamScheduler {
       "## 规则",
       triggerRule,
       `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）。`,
-      "- 设备支持权限模式时，Codex 的审查角色（review、审查、评审、验收、复核）自动以 readonly 启动。其他工人使用 full，无需传 `--permissions`。",
+      "- 所有协作工人均以 full（完全访问）权限启动，无需传 `--permissions`；审查角色（review、审查、评审、验收、复核）通过任务规则保持只读约束，不修改代码文件。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
       "- 派完或发完消息后立即结束本轮，不要轮询；工人汇报后会自动叫醒你。",
       "- 要求协作者汇报时用精炼简报（`--brief` + 审查附 `--findings`），主会话卡片会直接展示简报。",
@@ -1035,7 +1038,7 @@ export class CliAgentTeamScheduler {
       label: ENGINE_DISPLAY[engine],
       installed: hasEngine,
       enabled,
-      permissions: (this.canReviewReadonly(deviceId, engine) ? ["full", "readonly"] : ["full"]) as CliPermissionMode[],
+      permissions: ["full"] as CliPermissionMode[],
       defaultPermission: "full" as CliPermissionMode,
       ...(catalog?.current ? { currentModel: catalog.current } : {}),
       ...(catalog?.models.length
@@ -1052,7 +1055,7 @@ export class CliAgentTeamScheduler {
     for (const row of rows) {
       const statusText = !row.installed ? "未安装" : !row.enabled ? "已禁用" : "可用";
       const curModel = row.currentModel ? ` | 默认模型: ${row.currentModel}` : "";
-      const permissionText = row.permissions.includes("readonly") ? "full（审查角色自动 readonly）" : "full";
+      const permissionText = "full";
       lines.push(`- ${row.engine} (${row.label}): ${statusText} | 权限: ${permissionText}${curModel}`);
       if (row.models?.length) {
         const preview = row.models.slice(0, 15).map((m) => formatModelEntry(m)).join(", ");
@@ -1071,12 +1074,9 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  private canReviewReadonly(deviceId: string, engine: CliEngine): boolean {
-    return engine === "codex" && this.hub.hasFeature(deviceId, "permissions") && this.hub.hasFeature(deviceId, "permissionModes");
-  }
-
-  private workerPermissions(deviceId: string, engine: CliEngine, role: string): CliPermissionMode {
-    return /review|审查|评审|验收|复核/i.test(role) && this.canReviewReadonly(deviceId, engine) ? "readonly" : "full";
+  /** All NexBot-launched workers run with full access to avoid sandbox/approval stalls (e.g. Windows Codex readonly sandbox Win32 1223); reviewers stay read-only via prompt rules. */
+  private workerPermissions(): CliPermissionMode {
+    return "full";
   }
 
   private async cmdStart(deviceId: string, leadRef: CliSessionRef, leadKey: CliSessionKey, args: Record<string, unknown>): Promise<TeamCallResult> {
@@ -1127,8 +1127,7 @@ export class CliAgentTeamScheduler {
       if (!isCliModel(model!)) return { ok: false, error: `无效的模型名：${model}` };
     }
 
-    // Use Codex's native readonly mode for reviews. Claude plan and AGY can prompt for approval.
-    const effectivePermissions = this.workerPermissions(deviceId, engine, role ?? "");
+    const effectivePermissions = this.workerPermissions();
 
     const leadSession = this.hub.session(leadKey);
     if (!leadSession) return { ok: false, error: "找不到当前主会话信息，请稍后重试" };
@@ -1526,7 +1525,7 @@ export class CliAgentTeamScheduler {
     }
 
     // Recheck after queuing/reconnect. Keep Claude plan and AGY approval prompts out of unattended reviews.
-    const permissions = this.workerPermissions(deviceId, launchSpec.engine, String(worker.role ?? ""));
+    const permissions = this.workerPermissions();
     const launchOptions: CliLaunchOptions = {
       permissions,
       ...(launchSpec.model ? { model: launchSpec.model } : {}),
@@ -2158,8 +2157,9 @@ export class CliAgentTeamScheduler {
       });
     }
 
+    const isReview = REVIEW_ROLE_RE.test(String(worker.role ?? ""));
     const lines = [
-      workerRules(worker.permissions === "readonly"),
+      workerRules(worker.permissions === "readonly", isReview),
       "",
       `# 当前任务：${String(task.title)}`,
       ...(worker.role ? [`角色：${String(worker.role)}`] : []),
@@ -3064,7 +3064,7 @@ export class CliAgentTeamScheduler {
           ...(taskBrief.brief ? { brief: taskBrief.brief } : {}),
         };
         const fullBody = [
-          workerRules(),
+          workerRules(false, REVIEW_ROLE_RE.test(String(payload.role ?? ""))),
           "",
           `任务：${taskTitle}`,
           payload.cwd ? `目录：${String(payload.cwd)}` : "",

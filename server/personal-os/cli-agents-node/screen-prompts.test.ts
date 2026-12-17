@@ -122,6 +122,30 @@ describe("parsePromptScreen", () => {
     expect(promptCard(parsePromptScreen(CODEX_QUESTION_LAST)!, "codex").summary).toBe("git init probe2");
   });
 
+  it("joins wrapped continuation lines inside numbered Codex approval options", () => {
+    const wrapped = [
+      "  Would you like to run the following command?",
+      "",
+      "  Environment: local",
+      "  Reason: 沙箱启动失败，是否允许在当前工作树只读查看 Git 差异",
+      "",
+      "  $ git rev-parse HEAD; git diff --no-ext-diff --no-color -U3 HEAD -- apps/apple src/personal",
+      "",
+      "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again for commands that start with `git rev-parse HEAD; git",
+      "     diff --no-color -U3 HEAD -- apps/apple src/personal` (p)",
+      "  3. No, and tell Codex what to do differently (esc)",
+      "",
+      "  Press enter to confirm or esc to cancel",
+    ].join("\n");
+    const prompt = parsePromptScreen(wrapped)!;
+    expect(prompt).not.toBeNull();
+    expect(prompt.options).toHaveLength(3);
+    expect(prompt.allow?.key).toBe("y");
+    expect(prompt.always?.key).toBe("p");
+    expect(prompt.deny?.key).toBe("esc");
+  });
+
   it("reads Claude's workspace trust dialog and bypass permissions warning", () => {
     const trust = [
       " Accessing workspace:",
