@@ -2222,8 +2222,7 @@ public final class CliAgentsModel {
         prefetchTask = nil
         guard authorized, let scope = authorizedScope, hasServerList, started, connected else { return }
         let candidates = hotSessions().filter { session in
-            session.key != selectedKey
-                && subscribed[session.key] == nil
+            subscribed[session.key] == nil
                 && !CliLaunches.isLaunchKey(session.key)
                 && prefetchedActivity["\(scope)\0\(session.key)"] != session.lastActivityAt
         }
@@ -2238,7 +2237,7 @@ public final class CliAgentsModel {
     private func runHotPrefetch(scope: String, candidates: [CliSession]) async {
         for session in candidates {
             guard !Task.isCancelled, authorized, authorizedScope == scope, started, connected, let activeStream = stream else { return }
-            if session.key == selectedKey || subscribed[session.key] != nil { continue }
+            if subscribed[session.key] != nil { continue }
             let stampKey = "\(scope)\0\(session.key)"
             if prefetchedActivity[stampKey] == session.lastActivityAt { continue }
             let cached = await contentCache.load(StoredTail.self, scope: scope, key: "cli-tail:" + session.key)

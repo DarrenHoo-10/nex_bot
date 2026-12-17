@@ -134,6 +134,8 @@ export interface CliAgentsWorkspaceProps {
   accountScope?: string;
   /** Keep directory state without mounting a second interactive workspace. */
   active?: boolean;
+  /** Keep the stream alive while hidden so hot sessions prefetch in the background on launch. */
+  prefetch?: boolean;
   stream?: CliStream;
 }
 
@@ -147,8 +149,8 @@ function SideDraftComposer(props: ComposerProps) {
 
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
-}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
-function Workspace({ active = true, accountScope, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch);
+function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -159,7 +161,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
   const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
-    pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
+    pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, prefetch);
   const attention = review ? undefined : snapshot;
   const [dispatchCancel, setDispatchCancel] = useState<{ key: CliSessionKey; title: string } | null>(null);
   const confirmCancelDispatch = (key: CliSessionKey, title: string) => {
@@ -240,11 +242,12 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   const prefetchedHot = useRef(new Map<string, number>());
   useEffect(() => {
     const scope = localCacheScope();
-    if (!active || review || !serverLoaded || status !== "open" || !scope) return;
+    if ((!active && !prefetch) || review || !serverLoaded || status !== "open" || !scope) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    const activeKey = active ? selectedKey : null;
     const candidates = selectHotSessions(sessions).filter(session =>
-      session.key !== selectedKey && !isLaunchKey(session.key) && prefetchedHot.current.get(`${scope}\0${session.key}`) !== session.lastActivityAt);
+      session.key !== activeKey && !isLaunchKey(session.key) && prefetchedHot.current.get(`${scope}\0${session.key}`) !== session.lastActivityAt);
     if (!candidates.length) return;
     const controller = new AbortController();
     const wait = (ms: number) => new Promise<void>((resolve) => {
@@ -268,7 +271,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
       clearTimeout(timer);
       controller.abort();
     };
-  }, [active, review, serverLoaded, status, sessions, selectedKey, stream]);
+  }, [active, prefetch, review, serverLoaded, status, sessions, selectedKey, stream]);
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
   const launcher = useLaunches(
