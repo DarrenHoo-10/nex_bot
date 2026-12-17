@@ -247,7 +247,15 @@ export class CliAgentWorkbench {
     // Only return ordinary `send`/`queue` rows with no `op_id` to `pending`; `steer` (e.g. questionId answers
     // sent without an outbox `op_id`), revisions (`revises_message_id`), and `compact` must move to `uncertain`
     // so they are never re-sent as plain text.
-    for (const row of store.all("SELECT id,workbench_id,seq,op_id,delivery,revises_message_id FROM cli_agent_outbox WHERE status='claimed'")) {
+    for (const row of store.all(
+      `SELECT id,workbench_id,seq,op_id,delivery,revises_message_id FROM cli_agent_outbox
+       WHERE status='claimed'
+         AND (
+           seq=? OR revises_message_id IS NOT NULL OR op_id IS NOT NULL
+           OR EXISTS (SELECT 1 FROM cli_agent_workbench w WHERE w.id=cli_agent_outbox.workbench_id AND w.pending_handoff_json IS NOT NULL)
+         )`,
+      COMPACT_SEQ,
+    )) {
       const wbId = String(row.workbench_id);
       if (row.seq === COMPACT_SEQ || row.revises_message_id !== null || row.op_id !== null || (row.delivery !== "send" && row.delivery !== "queue")) {
         store.run("UPDATE cli_agent_outbox SET status='uncertain',version=version+1,updated_at=? WHERE id=?", now(), row.id);
