@@ -113,7 +113,7 @@ const floatFailures = new Map<string, FloatFailure>();
 const floatPending = new Set<string>();
 const floatListeners = new Map<string, () => void>();
 
-export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null}); }
+export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]); }
 
 /** What was typed while a session was being started follows it to the session it became. */
 export function transferComposerDraft(from:string,to:string, keepSettings = false){
@@ -122,6 +122,8 @@ export function transferComposerDraft(from:string,to:string, keepSettings = fals
   if(draft && !drafts.has(to))drafts.set(to,draft);
   const extra=getExtras(from), current=getExtras(to);
   if((extra.files.length||extra.restored.length||extra.pastes.length) && !current.files.length && !current.restored.length && !current.pastes.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored,pastes:extra.pastes});
+  const pendingNotes=readNotes(from);
+  if(pendingNotes.length && !readNotes(to).length)storeNotes(to,pendingNotes);
   transferGoal(from,to);
   discardComposerDraft(from);
   if (!keepSettings) { saveLaunch(from,{model:"",effort:""});savePermission(from,null); }
@@ -140,7 +142,7 @@ export function deliveryNote(result: unknown): string {
   return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
 
-import { useReview, type Note } from "./WorkbenchReview";
+import { readNotes, storeNotes, useReview, type Note } from "./WorkbenchReview";
 
 export interface SideDraftOptions {
   id:string; quote:string; message?:string; model:string; effort:string;

@@ -124,6 +124,7 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
   HTMLElement.prototype.showPopover ??= function () {}; HTMLElement.prototype.hidePopover ??= function () {};
   localStorage.clear();
+  sessionStorage.clear();
   fixture.fetchModels.mockReset();
   fixture.fetchModels.mockResolvedValue({ models: [] });
   fixture.fetchStatsOverview.mockReset();
@@ -1874,7 +1875,6 @@ describe("session pane", () => {
   it("returns focus after saving a note and sends an annotation-only message on the next Enter", async () => {
     const row = session({ state: "running" });
     fixture.fetchItems.mockResolvedValue({ items: [userItem("u", 1), assistantItem("a", 2, "原文片段")], more: false });
-    fixture.createNote.mockImplementation(async (_key, note) => ({ ...note, version: 1 }));
     fixture.sendMessage.mockResolvedValue({ messageId: "q1", queued: true, status: "pending" });
     await mount({ devices: [device()], sessions: [row] }, row.key);
     const paragraph = transcript().querySelector('[data-testid="cli-assistant"] p')!;
@@ -1897,8 +1897,11 @@ describe("session pane", () => {
       document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options }));
     });
     await enter({ isComposing: true });
+    expect(container.querySelector(".na-notes-chip")).toBeNull();
     expect(fixture.createNote).not.toHaveBeenCalled();
     await enter();
+    expect(fixture.createNote).not.toHaveBeenCalled();
+    expect(container.querySelector(".na-notes-chip")).not.toBeNull();
     expect(document.activeElement).toBe(container.querySelector('[data-testid=cli-composer] textarea'));
     await enter({ repeat: true });
     await enter({ shiftKey: true });

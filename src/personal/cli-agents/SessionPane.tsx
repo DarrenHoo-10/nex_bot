@@ -126,8 +126,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     document.addEventListener("click",closeOutside,true);
     return ()=>document.removeEventListener("click",closeOutside,true);
   },[teamOpen]);
-  // Core keeps the notes; the isolated review fixture keeps them in the tab
-  const {notes,update:updateNotes,error:noteError,dismissError:dismissNoteError}=useNotes(session.key,!review);
+  // Pending annotations stay local to this client until sent.
+  const {notes,update:updateNotes}=useNotes(session.key);
   const composerInput = useRef<HTMLTextAreaElement>(null);
   // Only a local annotation action should move focus. Loading saved notes must not.
   const changeTranscriptNotes = useCallback((next: typeof notes) => {
@@ -691,7 +691,6 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           </div>
         </div>
       ) : null}
-      {noteError?<div role="alert" className="cli-banner">{noteError}<button type="button" className="text-button" onClick={dismissNoteError}>关闭</button></div>:null}
       {branchError?<div role="alert" className="cli-banner">{branchError}<button type="button" className="text-button" onClick={()=>setBranchError("")}>关闭</button></div>:null}
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       <div className="cli-pane-main">

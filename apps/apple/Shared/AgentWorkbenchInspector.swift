@@ -453,16 +453,11 @@ private struct AgentNotesPane: View {
     @Binding var notes: [CliNote]
     let onSaved: () -> Void
 
-    @State private var loading = false
-    @State private var error = ""
     @State private var newQuote = ""
     @State private var newBody = ""
     @State private var newMessageId = ""
-    @State private var pendingNote: (id: String, messageId: String, quote: String, body: String)?
-    @State private var saving = false
     @State private var editing: CliNote?
     @State private var editBody = ""
-    @State private var conflictRemoteBody: String?
 
     private var latestRealMessage: CliItem? {
         model.transcript(session.key).items.last { ($0.kind == .assistant || $0.kind == .user) && !$0.id.isEmpty }
@@ -474,8 +469,7 @@ private struct AgentNotesPane: View {
     }
 
     private var canSaveNew: Bool {
-        !saving
-            && !effectiveMessageId.isEmpty
+        !effectiveMessageId.isEmpty
             && !newQuote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !newBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -484,12 +478,7 @@ private struct AgentNotesPane: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    if !error.isEmpty {
-                        Text(error).font(.caption).foregroundStyle(Theme.danger)
-                    }
-                    if loading && notes.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity).padding(.top, 20)
-                    } else if notes.isEmpty {
+                    if notes.isEmpty {
                         Text("还没有会话笔记，请在回复下方点击「记笔记」或填写引用内容后保存；保存的笔记会自动附带在下次发送中。")
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted)
                             .padding(.top, 12)
@@ -522,7 +511,7 @@ private struct AgentNotesPane: View {
                     .textFieldStyle(.plain)
                     .font(Theme.font(12.5))
                     .lineLimit(2...5)
-                    .onSubmit { if canSaveNew { Task { await saveNew() } } }
+                    .onSubmit { if canSaveNew { saveNew() } }
                     .padding(8)
                     .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.nexAgentBorder))
@@ -532,7 +521,7 @@ private struct AgentNotesPane: View {
                         Text("暂无可批注的对话消息").font(.caption2).foregroundStyle(Theme.nexAgentMuted)
                     }
                     Spacer()
-                    Button(saving ? "保存中…" : "保存笔记") { Task { await saveNew() } }
+                    Button("保存笔记") { saveNew() }
                         .buttonStyle(.borderedProminent)
                         .tint(Theme.brand)
                         .controlSize(.small)
@@ -542,7 +531,6 @@ private struct AgentNotesPane: View {
             .padding(12)
             .background(Theme.nexAgentSurface)
         }
-        .task(id: session.key) { await load() }
         .onChange(of: draft, initial: true) { _, next in
             guard let next else { return }
             newMessageId = next.messageId
@@ -573,15 +561,6 @@ private struct AgentNotesPane: View {
                     .foregroundStyle(Theme.nexAgentMuted)
                     .padding(.top, note.quote.isEmpty ? 0 : 6)
                 if editing?.id == note.id {
-                    if let remote = conflictRemoteBody {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("远端最新版本：").font(.caption2.weight(.semibold)).foregroundStyle(Theme.approval)
-                            Text(remote).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                        }
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 6))
-                    }
                     TextField("编辑注释", text: $editBody, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(Theme.font(13))
@@ -589,8 +568,8 @@ private struct AgentNotesPane: View {
                         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8))
                     HStack {
                         Spacer()
-                        Button("取消") { editing = nil; conflictRemoteBody = nil }.buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                        Button("保存") { Task { await saveEdit(note) } }
+                        Button("取消") { editing = nil }.buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                        Button("保存") { saveEdit(note) }
                             .buttonStyle(.borderedProminent).tint(Theme.brand).controlSize(.mini)
                             .disabled(editBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -605,7 +584,7 @@ private struct AgentNotesPane: View {
                 } label: { Image(systemName: "pencil").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }
                 .buttonStyle(.plain)
                 Button {
-                    Task { await remove(note) }
+                    remove(note)
                 } label: { Image(systemName: "trash").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted) }
                 .buttonStyle(.plain)
             }
@@ -615,89 +594,31 @@ private struct AgentNotesPane: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.nexAgentBorder))
     }
 
-    private func load() async {
-        loading = true; error = ""
-        defer { loading = false }
-        do { notes = try await model.notes(for: session.key) }
-        catch { self.error = CliErrorText.text(for: error, fallback: "笔记读取失败") }
-    }
-
-    private func saveNew() async {
-        let rawQuote = newQuote
-        let rawBody = newBody
-        let quote = rawQuote.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func saveNew() {
+        let quote = newQuote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = newBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let msgId = effectiveMessageId
-        guard !saving, !quote.isEmpty, !body.isEmpty, !msgId.isEmpty else { return }
-        saving = true; error = ""
-        let noteId: String
-        if let existing = pendingNote, existing.messageId == msgId, existing.quote == quote, existing.body == body {
-            noteId = existing.id
-        } else {
-            noteId = UUID().uuidString
-            pendingNote = (noteId, msgId, quote, body)
-        }
-        defer { saving = false }
+        guard !quote.isEmpty, !body.isEmpty, !msgId.isEmpty else { return }
         let nextNum = (notes.map(\.num).max() ?? 0) + 1
-        do {
-            let saved = try await model.createNote(key: session.key, id: noteId, message: msgId, quote: quote, body: body, num: nextNum)
-            if let idx = notes.firstIndex(where: { $0.id == saved.id }) { notes[idx] = saved } else { notes.append(saved) }
-            pendingNote = nil
-            if saved.quote == quote && saved.body == body {
-                let unchanged = newBody == rawBody && newQuote == rawQuote
-                if newBody == rawBody { newBody = "" }
-                if newQuote == rawQuote { newQuote = ""; newMessageId = "" }
-                if unchanged { onSaved() }
-            }
-        } catch {
-            self.error = CliErrorText.text(for: error, fallback: "笔记保存失败")
-        }
+        notes.append(CliNote(id: UUID().uuidString, message: msgId, num: nextNum, quote: quote, body: body))
+        newBody = ""
+        newQuote = ""
+        newMessageId = ""
+        onSaved()
     }
 
-    private func isConflict(_ error: Error) -> Bool {
-        let wrapped = CoreError.wrap(error)
-        return wrapped.status == 409 || wrapped.code == "conflict"
-    }
-
-    private func saveEdit(_ note: CliNote) async {
+    private func saveEdit(_ note: CliNote) {
         let body = editBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { return }
-        error = ""
-        do {
-            let updated = try await model.updateNote(id: note.id, expectedVersion: note.version, body: body)
-            if let idx = notes.firstIndex(where: { $0.id == note.id }) { notes[idx] = updated }
-            editing = nil
-            conflictRemoteBody = nil
-        } catch {
-            if isConflict(error) {
-                if let latest = try? await model.notes(for: session.key) {
-                    notes = latest
-                    if let remote = latest.first(where: { $0.id == note.id }) {
-                        editing = remote
-                        conflictRemoteBody = remote.body
-                    }
-                }
-                self.error = "笔记已在其他端更新，请对照上方远端内容后再次保存"
-            } else {
-                self.error = CliErrorText.text(for: error, fallback: "笔记更新失败")
-            }
+        if let idx = notes.firstIndex(where: { $0.id == note.id }) {
+            notes[idx].body = body
         }
+        editing = nil
     }
 
-    private func remove(_ note: CliNote) async {
-        error = ""
-        do {
-            try await model.deleteNote(id: note.id, expectedVersion: note.version)
-            notes.removeAll { $0.id == note.id }
-            if editing?.id == note.id { editing = nil }
-        } catch {
-            if isConflict(error) {
-                if let latest = try? await model.notes(for: session.key) { notes = latest }
-                self.error = "笔记已在其他端更新，已刷新列表，请再次确认删除"
-            } else {
-                self.error = CliErrorText.text(for: error, fallback: "笔记删除失败")
-            }
-        }
+    private func remove(_ note: CliNote) {
+        notes.removeAll { $0.id == note.id }
+        if editing?.id == note.id { editing = nil }
     }
 }
 
