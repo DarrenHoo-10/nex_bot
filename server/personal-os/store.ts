@@ -27,7 +27,7 @@ import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, typ
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
 import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
-import { botLinkSchema } from "./cli-agents/bot-link-schema.ts";
+import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
 import { connectionSchema, modelNameSchema } from "./connection-schema.ts";
 import { vaultSchema, vaultSchemaV2 } from "./vault-schema.ts";
@@ -998,6 +998,10 @@ CREATE TABLE personal_connector_deliveries (
         this.db.exec(cliAttentionSchema);
       }
       this.insert("schema_migrations", { version: 100, checksum: hash("v100-reconcile-pr33-migrations"), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=101")) this.transaction(() => {
+      this.db.exec(dispatchChecksSchema);
+      this.insert("schema_migrations", { version: 101, checksum: hash(dispatchChecksSchema), applied_at: now() });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

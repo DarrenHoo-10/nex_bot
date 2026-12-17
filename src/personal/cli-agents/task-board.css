@@ -320,11 +320,15 @@
 .tb-expand-btn svg { transition: transform 140ms ease; }
 .tb-dispatch-item[data-expanded="1"] .tb-expand-btn svg { transform: rotate(90deg); }
 
+.tb-decisions,
+.tb-criteria {
+  padding: 2px 12px 10px 28px;
+}
+
 /* Read-only completion criteria list */
 .tb-criteria {
   list-style: none;
   margin: 0;
-  padding: 2px 12px 10px 28px;
   display: flex;
   flex-direction: column;
   gap: 5px;

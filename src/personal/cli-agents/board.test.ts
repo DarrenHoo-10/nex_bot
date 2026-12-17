@@ -38,6 +38,7 @@ function makeDispatch(overrides: Partial<CliBoardDispatch> = {}): CliBoardDispat
     status: "running",
     reworkCount: 0,
     doneWhen: ["单测通过", "类型检查通过"],
+    checks: [],
     createdAt: 1_000_000,
     updatedAt: 1_060_000,
     ...overrides,
@@ -119,6 +120,21 @@ describe("parseBoard", () => {
     expect(parsed.runs[0]!.tasks).toHaveLength(2);
     expect(parsed.runs[0]!.tasks[1]!.sessionKey).toBeNull();
     expect(parsed.runs[0]!.tasks[1]!.after).toEqual(["t-1"]);
+  });
+
+  it("parses check results and indexes every linked collaboration, including old snapshots", () => {
+    const checks = [
+      { item: "git:clean", ok: true, detail: "" },
+      { item: "git:pushed", ok: false, detail: "当前分支没有上游分支" },
+      { item: "file:report", ok: null, detail: "设备离线，未检查" },
+    ];
+    const board = parseBoard({ at: 1, runs: [], dispatches: [
+      { ...makeDispatch(), checks: [...checks, { item: "bad" }], teamRunIds: ["a", "b"] },
+      { ...makeDispatch({ id: "old", teamRunId: "legacy" }), checks: undefined },
+    ] });
+    expect(board.dispatches[0]).toMatchObject({ checks, teamRunId: "b" });
+    expect(board.dispatches[1]?.checks).toEqual([]);
+    expect([...dispatchByTeamRun(board.dispatches).keys()]).toEqual(["a", "b", "legacy"]);
   });
 
   it("drops malformed entries individually instead of failing the whole board", () => {

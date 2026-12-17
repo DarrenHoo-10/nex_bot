@@ -53,7 +53,7 @@ function isGitMissing(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "ENOENT";
 }
 
-function gitRunner(options: DeviceGitOptions): (cwd: string, args: string[]) => Promise<string> {
+export function gitRunner(options: DeviceGitOptions): (cwd: string, args: string[]) => Promise<string> {
   return (
     options.run ??
     ((cwd, args) =>

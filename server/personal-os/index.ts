@@ -332,6 +332,7 @@ export async function createPersonalApp(options: AppOptions) {
   // Which Agent looks after which sessions and projects, and the work Agents hand to sessions (bot-links.ts).
   let notifyAttention: (() => void) | undefined;
   const botLinks = new BotLinks(store, cliHub, {
+    inputGuard: cliInputGuard,
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
     mainConversation: (botId) => agents.mainConversation(botId),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
@@ -1714,9 +1715,11 @@ export async function createPersonalApp(options: AppOptions) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
         botLinks.unlink(text(data.key, 400)); json(response, 200, { ok: true }); return;
       }
-      if (url.pathname === "/api/bots/dispatches/cancel") {
+      if (url.pathname === "/api/bots/dispatches/cancel" || url.pathname === "/api/bots/dispatches/accept") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        const result = botLinks.cancelDispatch({ id: data.id, key: data.key });
+        const result = url.pathname.endsWith("/accept")
+          ? botLinks.acceptDispatch(text(data.id, 128))
+          : botLinks.cancelDispatch({ id: data.id, key: data.key });
         cliAttention.flush();
         json(response, 200, { ok: true, ...result }); return;
       }

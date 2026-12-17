@@ -106,6 +106,13 @@ final class CliBoardTests: XCTestCase {
                     "doneWhen": ["能切页", 123, "  ", "无警告"],
                     "question": "需要保留旧路由吗？",
                     "teamRunId": "run-1",
+                    "teamRunIds": ["run-old", "run-1"],
+                    "checks": [
+                        ["item": "git:clean", "ok": true, "detail": ""],
+                        ["item": "git:pushed", "ok": false, "detail": "当前分支没有上游分支"],
+                        ["item": "file:out", "ok": NSNull(), "detail": "设备离线，未检查"],
+                        ["item": "bad", "ok": "yes"],
+                    ],
                     "createdAt": 1_759_999_000_000,
                     "updatedAt": 1_759_999_900_000,
                 ],
@@ -187,12 +194,16 @@ final class CliBoardTests: XCTestCase {
         XCTAssertEqual(d1.doneWhen, ["能切页", "无警告"])
         XCTAssertEqual(d1.question, "需要保留旧路由吗？")
         XCTAssertEqual(d1.teamRunId, "run-1")
+        XCTAssertEqual(d1.teamRunIds, ["run-old", "run-1"])
+        XCTAssertEqual(board.dispatchByTeamRunId()["run-old"]?.id, d1.id)
+        XCTAssertEqual(d1.checks.map(\.label), ["✓ git:clean", "✗ git:pushed · 当前分支没有上游分支", "file:out · 设备离线，未检查"])
 
         let d2 = board.dispatches[1]
         XCTAssertEqual(d2.botName, "b2")
         XCTAssertEqual(d2.status, .accepted)
         XCTAssertEqual(d2.reworkCount, 0)
         XCTAssertEqual(d2.doneWhen, [])
+        XCTAssertTrue(d2.checks.isEmpty)
         XCTAssertNil(d2.question)
         XCTAssertNil(d2.teamRunId)
 

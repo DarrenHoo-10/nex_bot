@@ -2301,6 +2301,12 @@ export class CliAgentHub {
     return { key: cliKey(parsed.deviceId, result.ref), terminal: result.terminal };
   }
 
+  dispatchChecks(actor: string, key: string, items: string[]) {
+    const { deviceId, ref } = this.requireKey(key);
+    this.requireFeature(deviceId, "dispatchChecks");
+    return this.op(actor, deviceId, key, "dispatch_checks", { ref, items });
+  }
+
   send(actor: string, key: string, text: string) {
     const parsed = this.requireKey(key);
     return this.op(actor, parsed.deviceId, key, "send", { ref: parsed.ref, text });

@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import type { CliBoard } from "../../../shared/cli-board";
-import { cancelDispatch, CliApiError, fetchBoard } from "./api";
+import { acceptDispatch, cancelDispatch, CliApiError, fetchBoard } from "./api";
 import { session } from "./fixtures";
 import type { CliStream, StreamEvent } from "./stream";
 import { TaskBoard, type TaskBoardProps } from "./TaskBoard";
@@ -14,6 +14,7 @@ vi.mock("./api", async (original) => {
   return {
     ...actual,
     fetchBoard: vi.fn(),
+    acceptDispatch: vi.fn().mockResolvedValue({ ok: true, accepted: true }),
     cancelDispatch: vi.fn().mockResolvedValue({ ok: true, cancelled: true }),
   };
 });
@@ -51,6 +52,10 @@ function sampleBoard(): CliBoard {
         status: "needs_user",
         reworkCount: 1,
         doneWhen: ["补齐回归测试", "确认无破坏性变更"],
+        checks: [
+          { item: "git:clean", ok: true, detail: "" },
+          { item: "file:out", ok: false, detail: "文件不存在" },
+        ],
         question: "是否允许同时修改回调地址？",
         teamRunId: "run-active",
         createdAt: NOW - 15 * 60_000,
@@ -65,6 +70,7 @@ function sampleBoard(): CliBoard {
         status: "running",
         reworkCount: 0,
         doneWhen: [],
+        checks: [],
         createdAt: NOW - 30_000,
         updatedAt: NOW - 30_000,
       },
@@ -77,6 +83,7 @@ function sampleBoard(): CliBoard {
         status: "accepted",
         reworkCount: 0,
         doneWhen: ["同步更新 README"],
+        checks: [],
         teamRunId: "run-ended",
         createdAt: NOW - 3 * 3_600_000,
         updatedAt: NOW - 2 * 3_600_000,
@@ -409,6 +416,18 @@ describe("TaskBoard", () => {
     expect(container.querySelector(".tb-dispatch-item")).not.toBeNull();
   });
 
+  it("shows checks and lets the owner accept only the dispatch awaiting a decision", async () => {
+    vi.mocked(fetchBoard).mockResolvedValueOnce(sampleBoard()).mockResolvedValueOnce({ at: NOW + 1, dispatches: [], runs: [] });
+    await renderBoard();
+    const [question, running] = container.querySelectorAll(".tb-dispatch-item");
+    expect([...question!.querySelectorAll(".tb-task-sub")].map((el) => el.textContent)).toEqual(["✓ git:clean", "✗ file:out · 文件不存在"]);
+    expect(running!.textContent).not.toContain("算完成");
+    const accept = [...question!.querySelectorAll("button")].find((b) => b.textContent === "算完成")!;
+    await act(async () => accept.click());
+    expect(acceptDispatch).toHaveBeenCalledWith("d-need");
+    expect(fetchBoard).toHaveBeenCalledTimes(2);
+  });
+
   it("cancels an open dispatch from the board after confirmation (#2)", async () => {
     vi.mocked(fetchBoard)
       .mockResolvedValueOnce(sampleBoard())
@@ -417,7 +436,7 @@ describe("TaskBoard", () => {
     await renderBoard();
 
     const firstDispatch = container.querySelectorAll(".tb-dispatch-item")[0]!;
-    const cancelBtn = firstDispatch.querySelector<HTMLButtonElement>('[aria-label="取消派活"]')!;
+    const cancelBtn = [...firstDispatch.querySelectorAll("button")].find((b) => b.textContent === "取消这一单")!;
     await act(async () => cancelBtn.click());
     const dialog = container.querySelector("dialog")!;
     expect(dialog.textContent).toContain("取消派活「修复登录鉴权」？");

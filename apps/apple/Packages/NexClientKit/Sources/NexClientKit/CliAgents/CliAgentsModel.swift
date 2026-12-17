@@ -655,6 +655,11 @@ public final class CliAgentsModel {
         try await clientProvider().unlinkBotSession(key: key)
     }
 
+    public func acceptDispatch(id: String) async throws {
+        try await clientProvider().acceptBotDispatch(id: id)
+        if boardVisible { await refreshBoard() }
+    }
+
     /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes the board if visible.
     public func cancelDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {
         try await clientProvider().cancelBotDispatch(id: id, key: key)

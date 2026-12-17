@@ -12,6 +12,7 @@ import {
   type CliBoardTask,
   type CliBoardTaskStatus,
 } from "../../../shared/cli-board";
+import { parseDispatchChecks } from "../../../shared/cli-dispatch";
 import { CLI_TEAM_RUN_STATUSES, isRunLive, type CliTeamRunStatus } from "../../../shared/cli-team";
 
 export const BOARD_DISPATCH_STATUSES: readonly CliBoardDispatchStatus[] = [
@@ -105,7 +106,9 @@ export function parseBoardDispatch(value: unknown): CliBoardDispatch | null {
     ? row.doneWhen.map(nonEmptyString).filter((item): item is string => item !== null)
     : [];
   const question = nonEmptyString(row.question);
-  const teamRunId = nonEmptyString(row.teamRunId);
+  const teamRunIds = Array.isArray(row.teamRunIds)
+    ? row.teamRunIds.map(nonEmptyString).filter((id): id is string => id !== null) : [];
+  const teamRunId = teamRunIds.at(-1) ?? nonEmptyString(row.teamRunId);
   return {
     id,
     botId,
@@ -115,6 +118,8 @@ export function parseBoardDispatch(value: unknown): CliBoardDispatch | null {
     status: row.status,
     reworkCount,
     doneWhen,
+    checks: parseDispatchChecks(row.checks),
+    ...(teamRunIds.length ? { teamRunIds } : {}),
     ...(question ? { question } : {}),
     ...(teamRunId ? { teamRunId } : {}),
     createdAt,
@@ -276,16 +281,14 @@ export function formatWaitingDependencies(
 export function dispatchByTeamRun(dispatches: readonly CliBoardDispatch[]): Map<string, CliBoardDispatch> {
   const byRun = new Map<string, CliBoardDispatch>();
   for (const dispatch of dispatches) {
-    if (!dispatch.teamRunId) continue;
-    const existing = byRun.get(dispatch.teamRunId);
-    if (!existing) {
-      byRun.set(dispatch.teamRunId, dispatch);
-      continue;
+    const ids = dispatch.teamRunIds ?? (dispatch.teamRunId ? [dispatch.teamRunId] : []);
+    for (const id of ids) {
+      const existing = byRun.get(id);
+      if (!existing || (isDispatchOpen(dispatch.status) && !isDispatchOpen(existing.status)) ||
+          (isDispatchOpen(dispatch.status) === isDispatchOpen(existing.status) && dispatch.updatedAt > existing.updatedAt)) {
+        byRun.set(id, dispatch);
+      }
     }
-    const preferNext =
-      (isDispatchOpen(dispatch.status) && !isDispatchOpen(existing.status)) ||
-      (isDispatchOpen(dispatch.status) === isDispatchOpen(existing.status) && dispatch.updatedAt > existing.updatedAt);
-    if (preferNext) byRun.set(dispatch.teamRunId, dispatch);
   }
   return byRun;
 }

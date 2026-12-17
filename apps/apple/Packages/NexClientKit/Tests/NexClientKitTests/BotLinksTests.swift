@@ -142,6 +142,8 @@ final class BotLinksTests: XCTestCase {
         XCTAssertEqual(core.recorded("/api/bots/sessions/link").first?.json["key"] as? String, "d1:claude:s1")
         try await client.unlinkBotSession(key: "d1:claude:s1")
         XCTAssertEqual(core.recorded("/api/bots/sessions/unlink").first?.json["key"] as? String, "d1:claude:s1")
+        try await client.acceptBotDispatch(id: "disp-decide")
+        XCTAssertEqual(core.recorded("/api/bots/dispatches/accept").first?.json["id"] as? String, "disp-decide")
         try await client.cancelBotDispatch(id: "disp-1")
         XCTAssertEqual(core.recorded("/api/bots/dispatches/cancel").first?.json["id"] as? String, "disp-1")
         try await client.cancelBotDispatch(key: "d1:claude:s1")

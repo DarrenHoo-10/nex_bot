@@ -466,6 +466,24 @@ describe("read and watch", () => {
     expect(pushes().at(-1)).toMatchObject({ view: "conversation", reset: true, epoch: 2, items: [] });
   });
 
+  it("checks files only in the referenced session and rejects commands and path traversal", async () => {
+    claudeTranscript(CID(1), "检查输出");
+    writeFileSync(path.join(workDir, "result.txt"), "private content");
+    const t = setup();
+    await t.start();
+    const ref = `claude:${CID(1)}` as const;
+    expect(await t.call("dispatch_checks", { ref, items: ["file:result.txt", "file:missing"] })).toMatchObject({
+      ok: true, result: { checks: [
+        { item: "file:result.txt", ok: true, detail: "" },
+        { item: "file:missing", ok: false, detail: "文件不存在" },
+      ] },
+    });
+    for (const item of ["file:../result.txt", "git:fetch", "echo bad"]) {
+      expect(await t.call("dispatch_checks", { ref, items: [item] })).toMatchObject({ ok: false, error: { code: "invalid" } });
+    }
+    expect(await t.call("dispatch_checks", { ref: `claude:${CID(9)}`, items: ["git:clean"] })).toMatchObject({ ok: false, error: { code: "not_found" } });
+  });
+
   it("answers not_found for an unknown session and invalid for a garbled message", async () => {
     const t = setup();
     await t.start();
@@ -1581,7 +1599,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate"]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks"]);
   });
 
   it("starts and continues with the model and effort the user picked", async () => {

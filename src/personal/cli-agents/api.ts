@@ -72,6 +72,10 @@ export function reportDraft(key: CliSessionKey, active: boolean) {
   return call<{ ok: true }>("/draft", { key, active });
 }
 
+export function acceptDispatch(id: string) {
+  return api<{ ok: true; accepted: boolean }>("bots/dispatches/accept", { id });
+}
+
 export function cancelDispatch(target: { id?: string; key?: CliSessionKey }) {
   return api<{ ok: true; cancelled: boolean; id?: string; key?: CliSessionKey }>("bots/dispatches/cancel", target);
 }

@@ -509,6 +509,18 @@ describe("parseCliAgentsCapability", () => {
 });
 
 describe("parseCliOpArgs", () => {
+  it("restricts dispatch checks to session-scoped, read-only predicates", () => {
+    const ref = `codex:${UUID}`;
+    expect(CLI_OP_MUTATING.has("dispatch_checks")).toBe(false);
+    for (const item of ["git:fetch", "git:status; id", "file:/tmp/a", "file:C:\\tmp", "file:../secret", "file:sub\\..\\a", "file:", "file:a\nb"]) {
+      expect(parseCliOpArgs("dispatch_checks", { ref, items: [item] })).toBeNull();
+    }
+    expect(parseCliOpArgs("dispatch_checks", { ref, items: ["git:clean"], command: "ls" })).toBeNull();
+    expect(parseCliOpArgs("dispatch_checks", { ref, items: ["git:clean"], cwd: "/" })).toBeNull();
+    expect(parseCliOpArgs("dispatch_checks", { ref, items: Array(7).fill("git:clean") })).toBeNull();
+    expect(parseCliOpResult("dispatch_checks", { checks: [{ item: "git:clean", ok: false, detail: "" }] })).toBeNull();
+  });
+
   it("keeps commands optional and validates command metadata like skills", () => {
     const row = { name: "plugin:review", description: "Review changes" };
     expect(parseCliOpResult("skills", { skills: [row] })).toEqual({ skills: [row] });
@@ -760,6 +772,7 @@ describe("parseCoreCliMessage", () => {
       interrupt: { ref },
       answer: { id: "req-1", decision: "allow", answers: { "Which one?": "A" }, message: "ok" },
       git: { ref, action: "info" },
+      dispatch_checks: { ref, items: ["git:clean", "git:pushed", "file:docs/result.md"] },
       search: { query: "部署 main", limit: 20 },
       history_image: { ref, itemId: "message", locator: `history:0:${"a".repeat(64)}` },
       attach: { ref, name: "截图.png", data: "aGk=" },

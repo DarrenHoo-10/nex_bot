@@ -2,6 +2,7 @@
 // `GET /api/cli-agents/board` answers a `CliBoard`; owner-only like the other cli-agents routes.
 // Pure TypeScript with no Node or DOM APIs so Core and the Web UI share it.
 import type { CliSessionKey } from "./cli-agents.ts";
+import type { DispatchCheck } from "./cli-dispatch.ts";
 import type { CliTeamRunStatus } from "./cli-team.ts";
 
 export type CliBoardDispatchStatus = "running" | "reviewing" | "needs_user" | "accepted" | "cancelled";
@@ -17,9 +18,12 @@ export interface CliBoardDispatch {
   status: CliBoardDispatchStatus;
   reworkCount: number;
   doneWhen: string[];
+  checks: DispatchCheck[];
   /** what the Bot asked the user, while `needs_user` */
   question?: string;
-  /** the newest collaboration run the dispatched session leads whose lifetime overlaps this dispatch (an open dispatch has no end) */
+  /** All explicitly linked runs, in launch order. Older snapshots supplied just teamRunId. */
+  teamRunIds?: string[];
+  /** The latest linked run, or the overlapping run inferred for pre-101 dispatches. */
   teamRunId?: string;
   createdAt: number;
   updatedAt: number;
