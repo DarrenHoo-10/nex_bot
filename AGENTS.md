@@ -60,10 +60,12 @@ limits.
    template. Verify over the public URL: the HTML and every referenced asset
    match the local build byte for byte, `/health` is 200 and unauthenticated
    API calls are 401.
-3. **Every client the change touches.** Web UI code is shared by Web, Windows
-   (loaded from Core, and bundled in the installer) and Android (bundled in the
-   APK). macOS and iOS are native SwiftUI in `apps/apple`: when a UI behaviour
-   changes, update its Apple equivalent in the same task. During release
+3. **Every client the change touches.** Web UI code (`src/personal/`) is shared
+   by Web (loaded live from Core), Windows (bundled into `resources/client-ui` and
+   served locally by `installLocalUi`, overriding Core's static assets), and
+   Android (bundled into `assets/workspace/` and served exclusively from the APK
+   by `WorkspaceScreen.kt`). macOS and iOS are native SwiftUI in `apps/apple`:
+   when a UI behaviour changes, update its Apple equivalent in the same task. During release
    preparation, use `ssh mac-air` for Apple builds and tests. Copy sources into a
    fresh temporary directory there, convert CRLF to LF (a Windows checkout
    breaks bash scripts), and never touch the user's existing checkouts.
@@ -82,11 +84,18 @@ limits.
    `xcrun simctl create`, pass it as `SIM_ID`, and delete the simulator afterwards
    so the user's booted simulator is never used.
 4. **Packages.** Ship only the platforms affected by the changes since the last
-   release (plus Core when server, shared, or web UI changed), unless the user
-   explicitly asks for all four client platforms or a specific subset. Web UI
-   (`src/personal/`) is loaded live from Core by Web, Windows, and Android, so a
-   Web-only change can ship Core alone unless updating offline client bundles is
-   also desired. Run local builds (Core, Windows, Android) and the Mac Air SSH
+   release, unless the user explicitly asks for all four client platforms or a
+   specific subset:
+   - `server/` only (excluding `cli-agents-node/`): deploy Core alone.
+   - `server/personal-os/cli-agents-node/` or desktop runtime: deploy Core and
+     rebuild Windows and Mac.
+   - `src/personal/` or `shared/`: deploy Core and rebuild **Windows and Android**
+     (both serve bundled Web UI assets rather than loading live from Core; only
+     plain browser Web updates from Core alone).
+   - `apps/apple/` or `apps/mac-computer/`: rebuild Mac and iOS.
+   - `electron/` or `apps/windows-computer-preview/`: rebuild Windows; `android/`
+     (Kotlin/resources/manifest): rebuild Android.
+   Run local builds (Core, Windows, Android) and the Mac Air SSH
    build in parallel when building multiple targets. Build every shipped artifact
    from the pushed commit:
    Windows `pnpm package:client:win` (pass `NEXBOT_REUSE_UI=1` after `build:core`
@@ -112,7 +121,7 @@ limits.
    `apksigner` (same certificate as the published build), Mac/iOS version, signature
    and bundle contents.
 
-   默认按变更范围按需打包与发布（仅构建本次改动涉及的平台；如只改 Web UI 且无需更新离线壳包，可只部署 Core）；如用户明确指定全量四端或特定平台，则按用户要求执行。未重发的平台保留其最新已验证版本。
+   默认按变更范围按需打包与发布（注意：只有纯浏览器 Web 会在线加载 Core 的 UI，Windows 与 Android 均默认读取安装包内内置的 UI 副本；因此只要改动 `src/personal/` 或 `shared/`，必须同步重打 Windows 与 Android；仅改纯后端 `server/` 且不涉及 `cli-agents-node/` 时才可只部署 Core）。如用户明确指定全量四端或特定平台，则按用户要求执行。未重发的平台保留其最新已验证版本。
 5. **Publish.** Create a GitHub pre-release tagged `nexbot-v<windows>-preview.N`
    (or `nexbot-apple-v<version>-preview.N` only when the user explicitly requests
    an Apple-only release) at the build commit, with a
