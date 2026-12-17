@@ -1543,7 +1543,8 @@ public final class CliAgentsModel {
     }
 
     @discardableResult
-    public func forkWorkbenchSession(_ parent: CliSession, title: String = "", kind: CliWorkbenchKind = .fork, requestId: String = UUID().uuidString, model: String? = nil, effort: String? = nil, permissions: CliPermissionMode? = nil) async throws -> CliSessionKey {
+    /// `forkAt` ends a `.fork` at that reply (computers listing `forkAt` only); without it the branch carries the whole session.
+    public func forkWorkbenchSession(_ parent: CliSession, title: String = "", kind: CliWorkbenchKind = .fork, requestId: String = UUID().uuidString, model: String? = nil, effort: String? = nil, permissions: CliPermissionMode? = nil, forkAt: CliForkPoint? = nil) async throws -> CliSessionKey {
         let client = clientProvider()
         let created = try await client.cliBranchSession(parentKey: parent.key, title: title, requestId: requestId, kind: kind)
         // If a previous attempt already bound this logical row, return its key without starting a duplicate CLI.
@@ -1552,7 +1553,8 @@ public final class CliAgentsModel {
         }
         do {
             // Only `.fork` copies parent transcript via `forkFrom`; `.side` starts a clean side-chat bound to `parentId`.
-            let key = try await client.cliStart(deviceId: parent.deviceId, engine: parent.engine, cwd: parent.cwd, model: model, effort: effort, permissions: permissions, parentId: created.id, forkFrom: kind == .fork ? parent.key : nil)
+            let key = try await client.cliStart(deviceId: parent.deviceId, engine: parent.engine, cwd: parent.cwd, model: model, effort: effort, permissions: permissions, parentId: created.id, forkFrom: kind == .fork ? parent.key : nil,
+                                                forkAt: kind == .fork ? forkAt : nil)
             await refresh()
             return key
         } catch {

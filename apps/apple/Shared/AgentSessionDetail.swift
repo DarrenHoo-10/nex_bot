@@ -304,14 +304,12 @@ struct AgentSessionDetail: View {
     /// Once opened for this session, the terminal view stays mounted (hidden when closed) so PTY survives tab/panel toggles.
     @State private var terminalMounted = false
     @State private var inspectorTab: AgentWorkbenchTab = .git
-    @State private var noteDraft: AgentNoteDraft?
     @State private var notes: [CliNote] = []
     @State private var sideChatPrefill: String?
     @State private var previewingPastedCard: PastedTextCard?
     @State private var expandPastedCardRequest: PastedTextCard?
     @State private var noteFocusRequest = 0
     #if os(iOS)
-    @State private var focusAfterInspector = false
     #endif
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
@@ -706,23 +704,23 @@ struct AgentSessionDetail: View {
                 revision: $revision,
                 onSelectSession: { onKeyChange($0) },
                 branching: branchingSession,
-                branch: canForkCliSession ? { _ in
+                branch: canForkCliSession ? { itemId in
                     guard !branchingSession else { return }
                     branchingSession = true
+                    // the branch ends at this reply where the computer can cut a session; older ones carry it whole
+                    let forkAt: CliForkPoint? = model.device(session.deviceId)?.cliAgents?.features.contains("forkAt") == true
+                        ? CliForkPoint(itemId: itemId, turnId: model.transcript(key).items.first { $0.id == itemId }?.turnId)
+                        : nil
                     Task {
                         defer { branchingSession = false }
                         do {
-                            let forkedKey = try await model.forkWorkbenchSession(session, title: "", kind: .fork, requestId: UUID().uuidString)
+                            let forkedKey = try await model.forkWorkbenchSession(session, title: "", kind: .fork, requestId: UUID().uuidString, forkAt: forkAt)
                             onKeyChange(forkedKey)
                         } catch {
                             branchError = CliErrorText.text(for: error, fallback: "分支会话启动失败")
                         }
                     }
-                } : nil,
-                onNote: { item in
-                    noteDraft = AgentNoteDraft(messageId: item.id, quote: item.text)
-                    openInspector(.notes)
-                }
+                } : nil
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(key)
@@ -809,7 +807,6 @@ struct AgentSessionDetail: View {
                 onPreviewPastedCard: { openPastedTextPreview($0) },
                 noteFocusRequest: noteFocusRequest,
                 editingRevision: revision != nil,
-                onOpenNotes: { openInspector(.notes) },
                 onOpenInSide: CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil ? { text in
                     sideChatPrefill = text
                     openInspector(.sideChats)
@@ -890,17 +887,12 @@ struct AgentSessionDetail: View {
         }
         .toolbar { sessionToolbar(session, teamRuns: teamRuns, sideCount: sideCount, launch: launch, regular: regular, pagedExecution: pagedExecution) }
         // iPhone only: iPad shows the workspace, pasted text and the team in the side panel or a popover.
-        .sheet(isPresented: Binding(get: { !regular && sidePaneOpen && sidePaneMode == .inspector }, set: { if !$0 { sidePaneOpen = false } }), onDismiss: {
-            if focusAfterInspector { focusAfterInspector = false; noteFocusRequest += 1 }
-        }) {
+        .sheet(isPresented: Binding(get: { !regular && sidePaneOpen && sidePaneMode == .inspector }, set: { if !$0 { sidePaneOpen = false } })) {
             AgentWorkbenchInspector(
                 model: model,
                 session: session,
                 tab: $inspectorTab,
-                noteDraft: $noteDraft,
-                notes: $notes,
                 sideChatPrefill: $sideChatPrefill,
-                onNoteSaved: { focusAfterInspector = true },
                 onOpenTerminal: attach ? { openTerminalPane() } : nil,
                 onClose: { sidePaneOpen = false }
             )
@@ -1133,13 +1125,7 @@ struct AgentSessionDetail: View {
                     model: model,
                     session: session,
                     tab: $inspectorTab,
-                    noteDraft: $noteDraft,
-                    notes: $notes,
                     sideChatPrefill: $sideChatPrefill,
-                    onNoteSaved: {
-                        if overlay { sidePaneOpen = false }
-                        noteFocusRequest += 1
-                    },
                     executionTarget: executionTarget,
                     onOpenTerminal: attach ? { openTerminalPane() } : nil,
                     onClose: { sidePaneOpen = false }
@@ -1309,7 +1295,7 @@ struct AgentSessionDetail: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(sidePaneOpen && sidePaneMode == .inspector ? "收起工作区面板" : "展开 Git 工作区 / 笔记 / 侧聊")
+                .help(sidePaneOpen && sidePaneMode == .inspector ? "收起工作区面板" : "展开 Git 工作区 / 侧聊")
                 .accessibilityLabel("Git 工作区")
             }
             .workspaceHeaderRow()
@@ -3460,9 +3446,9 @@ private struct AgentReplyText: View {
                 quoted.text = displayedText
                 onNote(quoted)
             } label: {
-                AgentReplyActionLabel(title: "笔记", symbol: "note.text.badge.plus")
+                AgentReplyActionLabel(title: "注释", symbol: "text.bubble")
             }
-            .help("添加到会话笔记").accessibilityLabel("记笔记")
+            .help("添加注释，随下一条消息发送").accessibilityLabel("添加注释")
         }
     }
 
@@ -4955,7 +4941,6 @@ private struct AgentComposer: View {
     let onPreviewPastedCard: (PastedTextCard) -> Void
     let noteFocusRequest: Int
     let editingRevision: Bool
-    let onOpenNotes: () -> Void
     var onOpenInSide: ((String) -> Void)? = nil
     var onWillSend: (() -> Void)? = nil
     let onKeyChange: (CliSessionKey) -> Void

@@ -159,7 +159,7 @@ interface BlockViewProps {
   coreAuto?: boolean;
   coreDebounce?: boolean;
   coreVerdict?: CliTranslationVerdictRecord;
-  onBranch?: (messageId: string) => void;
+  onBranch?: (messageId: string, turnId?: string) => void;
   branching?: boolean;
   execution?: ReactNode;
   canAnnotate?: boolean;
@@ -208,8 +208,9 @@ const BlockView = memo(function BlockView({
     [coreKey, block.id, coreGeneration, coreAuto, coreDebounce, coreVerdict],
   );
   const handleBranch = useMemo(
-    () => (onBranch ? () => onBranch(block.id) : undefined),
-    [onBranch, block.id],
+    // the reply and its turn: a branch made here ends at this reply
+    () => (onBranch ? () => onBranch(block.id, block.kind === "assistant" ? block.item.turnId : undefined) : undefined),
+    [onBranch, block],
   );
   const findAttrs = {
     "data-find-id": block.id,
@@ -452,7 +453,7 @@ export function EchoMessage({ text, images, messageKey }: MessageEcho & { messag
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, teamRuns, onStop }: { onStop?(): Promise<unknown>; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, teamRuns, onStop }: { onStop?(): Promise<unknown>; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.

@@ -28,6 +28,7 @@ import {
   type CliDeviceView,
   type CliEngine,
   type CliErrorCode,
+  type CliForkPoint,
   type CliGitBranches,
   type CliItem,
   type CliLaunchOptions,
@@ -310,7 +311,7 @@ export const startSession = (
   deviceId: string,
   engine: CliEngine,
   cwd: string,
-  options: { branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; worktreeName?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; createDir?: boolean } & CliLaunchOptions = {},
+  options: { branch?: string; branchDirty?: "discard" | "keep"; branchCreate?: boolean; worktreeBranch?: string; worktreeBaseBranch?: string; worktreeName?: string; requestId?: string; parentId?: string; forkFrom?: CliSessionKey; forkAt?: CliForkPoint; createDir?: boolean } & CliLaunchOptions = {},
 ) =>
   call<{ key: CliSessionKey; cwd?: string }>("/start", {
     deviceId, engine, cwd,
@@ -324,6 +325,7 @@ export const startSession = (
     ...(options.requestId ? { requestId: options.requestId } : {}),
     ...(options.parentId ? { parentId: options.parentId } : {}),
     ...(options.forkFrom ? { forkFrom: options.forkFrom } : {}),
+    ...(options.forkFrom && options.forkAt ? { forkAt: options.forkAt } : {}),
     ...launchBody(options),
   });
 export const continueSession = (key: CliSessionKey, options: CliLaunchOptions = {}) => call<{ key: CliSessionKey }>("/continue", { key, ...launchBody(options) });

@@ -6,6 +6,14 @@ import ImageIO
 // `code` is Core's machine-readable code; `CliErrorText.text(for:)` turns one into the line to show.
 
 private struct CliKeyBody: Encodable { let key: String }
+
+/// Where a branch ends: the reply it was made from and that reply's turn (as items carry it). Only for computers that
+/// list the `forkAt` feature; without it a branch carries the whole session.
+public struct CliForkPoint: Encodable, Sendable, Hashable {
+    public let itemId: String
+    public let turnId: String?
+    public init(itemId: String, turnId: String? = nil) { self.itemId = itemId; self.turnId = turnId }
+}
 private struct CliContinueBody: Encodable { let key: String; let effort: String?; let model: String?; var permissions: String? = nil }
 private struct CliStartBody: Encodable {
     let deviceId: String; let engine: String; let cwd: String
@@ -19,6 +27,7 @@ private struct CliStartBody: Encodable {
     var permissions: String? = nil
     var parentId: String? = nil
     var forkFrom: String? = nil
+    var forkAt: CliForkPoint? = nil
 }
 private struct CliSendBody: Encodable {
     let key: String; let text: String
@@ -141,7 +150,8 @@ extension CoreClient {
     /// takes a while to check out: this request waits longer than the others.
     /// `permissions` is "full" or "ask"; nil leaves the computer's default (full access for a new session).
     public func cliStart(deviceId: String, engine: CliEngine, cwd: String, worktreeBranch: String? = nil, requestId: String? = nil, model: String? = nil, effort: String? = nil, createDir: Bool = false,
-                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, branchCreate: Bool? = nil, worktreeBaseBranch: String? = nil, worktreeName: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil) async throws -> CliSessionKey {
+                         permissions: CliPermissionMode? = nil, branch: String? = nil, branchDirty: String? = nil, branchCreate: Bool? = nil, worktreeBaseBranch: String? = nil, worktreeName: String? = nil, parentId: String? = nil, forkFrom: CliSessionKey? = nil,
+                         forkAt: CliForkPoint? = nil) async throws -> CliSessionKey {
         let trimmedWorktree = worktreeBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let wtBranch = trimmedWorktree?.isEmpty == false ? trimmedWorktree : nil
         let trimmedBase = worktreeBaseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -156,7 +166,8 @@ extension CoreClient {
                                 worktreeBranch: wtBranch, worktreeBaseBranch: wtBase, worktreeName: wtName,
                                 requestId: wtBranch == nil ? nil : requestId,
                                 model: model?.isEmpty == false ? model : nil, effort: effort?.isEmpty == false ? effort : nil, createDir: createDir && wtBranch == nil ? true : nil,
-                                permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom)
+                                permissions: permissions?.rawValue, parentId: parentId, forkFrom: forkFrom,
+                                forkAt: forkFrom != nil ? forkAt : nil)
         let r: CliKeyResult = try await send(request(Self.cliBase + "/start", query: [], body: JSONEncoder().encode(body), timeout: 60), as: CliKeyResult.self)
         return r.key
     }

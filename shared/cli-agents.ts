@@ -799,10 +799,22 @@ export interface CliError {
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "forkAt";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "forkAt"];
+
+/** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
+ * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
+export interface CliForkPoint { itemId: string; turnId?: string }
+
+export function parseCliForkPoint(value: unknown): CliForkPoint | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { itemId, turnId } = value as Record<string, unknown>;
+  const valid = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= CLI_LIMITS.itemId;
+  if (!valid(itemId) || (turnId !== undefined && !valid(turnId))) return null;
+  return turnId === undefined ? { itemId } : { itemId, turnId };
+}
 
 export function canCompactSession(session: CliSessionView, features?: readonly string[]): boolean {
   return features?.includes("compact") === true && session.online && session.state !== "stopped" && !session.archived && !session.hidden &&
@@ -1137,6 +1149,8 @@ export interface CliOpArgs {
      * the CLI resumes it into a new session id instead of starting blank. A device
      * that does not list the engine in `capability.forkEngines` must not be sent it. */
     forkFrom?: CliSessionRef;
+    /** with `forkFrom`: the branch ends at this reply instead of carrying the whole session */
+    forkAt?: CliForkPoint;
     /** make `cwd` (and missing parents) first; only sent to executors that list `dirs` */
     createDir?: boolean;
     /** launch options; only sent to executors that list `launchOptions` */
@@ -2195,6 +2209,12 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       // a fork resumes a session of the engine being started, never another one
       if (!forkFrom.startsWith(`${engine}:`)) fail();
     }
+    let forkAt: CliForkPoint | undefined;
+    if (present(o, "forkAt")) {
+      const point = parseCliForkPoint(o.forkAt);
+      if (!point || !forkFrom) fail();
+      forkAt = point;
+    }
     const branchDirty = present(o, "branchDirty") ? oneOf(o.branchDirty, ["discard", "keep"] as const) : undefined;
     const branchCreate = present(o, "branchCreate") ? bool(o.branchCreate) || undefined : undefined;
     const createDir = present(o, "createDir") ? bool(o.createDir) || undefined : undefined;
@@ -2216,6 +2236,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
       branchDirty,
       branchCreate,
       forkFrom,
+      forkAt,
       createDir,
       team,
       ...launchOptions(o, engine),
