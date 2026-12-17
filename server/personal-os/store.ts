@@ -948,6 +948,57 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliAttentionSchema);
       this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=100")) this.transaction(() => {
+      // Compensation migration for databases that ran pre-merge PR #33 (where 97=BotLink, 98=Attention
+      // and bot_cli_dispatches lacked prompt_hash/delivery_task_id/delivery_attempts). On normally upgraded
+      // databases every object below already exists, so this runs as a no-op.
+      const hasObject = (type: "table" | "index" | "trigger", name: string) =>
+        Boolean(this.get("SELECT 1 FROM sqlite_master WHERE type=? AND name=?", type, name));
+      if (!hasObject("table", "todo_attachments")) {
+        this.db.exec(todoAttachmentsSchema);
+      } else {
+        if (!hasObject("index", "todo_attachments_attachment")) {
+          this.db.exec("CREATE INDEX todo_attachments_attachment ON todo_attachments(attachment_id);");
+        }
+        for (const op of ["INSERT", "UPDATE", "DELETE"]) {
+          const trigger = `sync_todo_attachments_${op}`;
+          if (!hasObject("trigger", trigger)) {
+            this.db.exec(`CREATE TRIGGER ${trigger} AFTER ${op} ON todo_attachments BEGIN INSERT INTO sync_events(kind,created_at) VALUES('state',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;`);
+          }
+        }
+      }
+      const botLinkTables = ["bot_projects", "bot_cli_sessions", "bot_cli_dispatches"];
+      const botLinkIndexes = [
+        "bot_projects_bot",
+        "bot_cli_sessions_bot",
+        "bot_cli_dispatches_active",
+        "bot_cli_dispatches_bot",
+        "bot_cli_dispatches_session",
+      ];
+      if (botLinkTables.some((t) => !hasObject("table", t)) || botLinkIndexes.some((idx) => !hasObject("index", idx))) {
+        this.db.exec(botLinkSchema);
+      }
+      const dispatchCols = new Set(
+        this.all("PRAGMA table_info(bot_cli_dispatches)").map((col) => String(col.name)),
+      );
+      if (!dispatchCols.has("prompt_hash")) {
+        this.db.exec("ALTER TABLE bot_cli_dispatches ADD COLUMN prompt_hash TEXT;");
+      }
+      if (!dispatchCols.has("delivery_task_id")) {
+        this.db.exec("ALTER TABLE bot_cli_dispatches ADD COLUMN delivery_task_id TEXT;");
+      }
+      if (!dispatchCols.has("delivery_attempts")) {
+        this.db.exec("ALTER TABLE bot_cli_dispatches ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (
+        !hasObject("table", "cli_session_attention")
+        || !hasObject("index", "cli_session_attention_scope")
+        || !hasObject("index", "cli_agent_ops_session")
+      ) {
+        this.db.exec(cliAttentionSchema);
+      }
+      this.insert("schema_migrations", { version: 100, checksum: hash("v100-reconcile-pr33-migrations"), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }

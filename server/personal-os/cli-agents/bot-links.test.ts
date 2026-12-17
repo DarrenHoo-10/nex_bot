@@ -11,10 +11,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPersonalApp } from "../index.ts";
 import { ClientIdentity } from "../clients.ts";
 import { CoreStore, hash } from "../store.ts";
+import { DeviceGateway } from "../devices.ts";
 import { directory } from "../policy.ts";
 import { startFakeModel, type FakeScript } from "../../runtime/pi/p0/fake-model.ts";
 import type { CliAgentsCapability, CliItem } from "../../../shared/cli-agents.ts";
-import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR } from "./bot-links.ts";
+import { BotLinks, cwdWithin, DISPATCH_RESULT_MAX, dispatchPromptHash, dispatchWakeText, hasDotSegment, normalizeCwd, TRANSCRIPT_VERIFY_MAX_PAGES, WAITING_SESSION_ERROR } from "./bot-links.ts";
+import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { CliAgentHub, CliOpError } from "./hub.ts";
 import { cliToolExecutor } from "./tools.ts";
 import { CliInputGuard, INPUT_GUARD_ABORTED_MESSAGE } from "./attention.ts";
@@ -43,10 +45,14 @@ const wire = (nativeId: string, cwd: string, state: "idle" | "running" | "waitin
 interface Device {
   id: string;
   msgs: Array<Record<string, any>>;
+  /** The session's last prompt, by ref, recorded on send ops or set directly for synthetic tests. */
+  prompts: Record<string, string>;
   /** The session's last reply, by ref, returned by a read with the time of the read. */
   replies: Record<string, string>;
-  /** Full item list override, by ref, returned by a read op when set. */
+  /** Full item list override, by ref, returned by a read op when set (paginated by `before` / `limit`). */
   readItems: Record<string, CliItem[]>;
+  /** Optional error returned for a read op on the given ref. */
+  readError: Record<string, { code: string; message?: string }>;
   send(message: unknown): void;
   /** Drops the device's link to Core. */
   close(): void;
@@ -81,7 +87,7 @@ async function fixture() {
     const ws = new WebSocket(app.origin.replace("http:", "ws:") + "/dcp/v1/connect", { headers: { Authorization: "Bearer " + pair.token } });
     cleanups.push(() => { ws.terminate(); });
     const device: Device = {
-      id: String(pair.deviceId), msgs: [], replies: {}, readItems: {},
+      id: String(pair.deviceId), msgs: [], prompts: {}, replies: {}, readItems: {}, readError: {},
       send: (message) => ws.send(JSON.stringify(message)),
       close: () => ws.terminate(),
       ops: (op) => device.msgs.filter((m) => m.type === "cli.op" && (!op || m.op === op)),
@@ -94,10 +100,33 @@ async function fixture() {
       device.msgs.push(message);
       if (message.type !== "cli.op") return;
       const ref = String(message.args?.ref);
+      if (message.op === "send" && typeof message.args?.text === "string") {
+        device.prompts[ref] = message.args.text;
+      }
+      if (message.op === "read" && device.readError[ref]) {
+        device.send({ type: "cli.reply", opId: message.opId, ok: false, error: device.readError[ref] });
+        return;
+      }
       const customItems = device.readItems[ref];
+      const prompt = device.prompts[ref];
       const reply = device.replies[ref];
+      const paginate = (items: CliItem[]) => {
+        const limit = typeof message.args?.limit === "number" && message.args.limit > 0 ? message.args.limit : items.length || 40;
+        const before = typeof message.args?.before === "string" ? message.args.before : undefined;
+        const end = before ? items.findIndex((item) => item.id === before) : items.length;
+        if (end <= 0) return { items: [] as CliItem[], more: false };
+        const start = Math.max(0, end - limit);
+        return { items: items.slice(start, end), more: start > 0 };
+      };
+      const defaultItems = (): CliItem[] => {
+        if (!reply) return [];
+        const ts = Date.now();
+        return prompt
+          ? [{ kind: "user", id: "u" + (++itemNo), ts: ts - 1, text: prompt }, { kind: "assistant", id: "a" + (++itemNo), ts, text: reply }]
+          : [{ kind: "assistant", id: "a" + (++itemNo), ts, text: reply }];
+      };
       const result = message.op === "read"
-        ? { items: customItems ?? (reply ? [{ kind: "assistant", id: "a" + (++itemNo), ts: Date.now(), text: reply }] : []), more: false }
+        ? (customItems ? paginate(customItems) : { items: defaultItems(), more: false })
         : message.op === "start" ? { ref: "claude:fresh-" + (++started), terminal: "term-1" }
           : message.op === "send" ? { turn: 1, started: true }
             : message.op === "interrupt" ? { outcome: "ok" } : {};
@@ -806,6 +835,7 @@ describe("review fixes", () => {
     const dA1 = await fast.send(caller(a), d1.key("s1"), { text: "做A1", title: "A1" }, deliver);
     expect(f.dispatch(String(dA1.dispatchId))).toMatchObject({ after_turn: 2, base_turn: 1, base_ended_at: t1 });
     f.fake.scripts.push(f.say("收到A1"));
+    d1.prompts["claude:s1"] = "做A1";
     d1.replies["claude:s1"] = "A1 完成";
     d1.turn("s1", 2, "end", t1 + 50);
     // Not immediately reviewing before recheckMs elapses
@@ -825,6 +855,7 @@ describe("review fixes", () => {
     await wait(160);
     expect(f.dispatch(String(dA2.dispatchId))?.status).toBe("running");
     f.fake.scripts.push(f.say("收到A2"));
+    d1.prompts["claude:s2"] = "做A2";
     d1.replies["claude:s2"] = "A2 第三轮完成";
     d1.turn("s2", 3, "end", t1 + 100);
     await until(() => f.dispatch(String(dA2.dispatchId))?.status === "reviewing", "A2 reviewing");
@@ -842,6 +873,7 @@ describe("review fixes", () => {
     cleanups.push(() => restartedLinks.close());
     // Fresh turn after device restart (turn=1, endedAt > base_ended_at, within STALE window) is collected with empty in-memory seen!
     f.fake.scripts.push(f.say("收到C"));
+    d1.prompts["claude:s3"] = "做C";
     d1.replies["claude:s3"] = "重启后第一轮";
     d1.turn("s3", 1, "end", t3 + 50);
     await until(() => f.dispatch(String(dC.dispatchId))?.status === "reviewing", "C reviewing");
@@ -876,6 +908,7 @@ describe("review fixes", () => {
     const idD = String(dD.dispatchId);
     const sent1 = Number(f.dispatch(idD)?.sent_at);
     f.fake.scripts.push(f.say("收到D第一轮"));
+    d1.prompts["claude:s4"] = "做D";
     d1.replies["claude:s4"] = "第一轮结果";
     const tsD1 = Date.now() + 100;
     d1.turn("s4", 1, "end", tsD1);
@@ -886,6 +919,7 @@ describe("review fixes", () => {
     const sent2 = Number(f.dispatch(idD)?.sent_at);
     expect(sent2).toBeGreaterThan(sent1);
     f.fake.scripts.push(f.say("收到D返工轮"));
+    d1.prompts["claude:s4"] = "补细节";
     d1.replies["claude:s4"] = "返工结果";
     // Same turn number (1) after device restart, newer endedAt:
     d1.turn("s4", 1, "end", tsD1 + 100);
@@ -900,6 +934,7 @@ describe("review fixes", () => {
     const sent3 = Number(f.dispatch(idD)?.sent_at);
     expect(sent3).toBeGreaterThan(sent2);
     f.fake.scripts.push(f.say("收到D第三轮"));
+    d1.prompts["claude:s4"] = "继续";
     d1.turn("s4", 1, "end", tsD1 + 200);
     await until(() => f.dispatch(idD)?.status === "reviewing" && f.dispatch(idD)?.delivered_at !== null, "D round 3 delivered");
     await f.idle(a);
@@ -944,6 +979,7 @@ describe("review fixes", () => {
     expect(f.app.store.get("SELECT conversation_id FROM assistant_conversations WHERE bot_id=?", rep)).toBeUndefined();
     const repDispatch = await f.links.send({ bot_id: rep, task_id: null, conversation_id: null }, k2, { text: "修", title: "替身单" }, async () => undefined);
     f.fake.scripts.push(f.tool("rep-accept", { action: "cli.review", key: k2, verdict: "accepted" }), f.say("已验收"));
+    d1.prompts["claude:s2"] = "修";
     d1.replies["claude:s2"] = "替身结果";
     d1.turn("s2", 1);
     expect(await f.settled("rep-accept")).toBe("succeeded");
@@ -958,6 +994,7 @@ describe("review fixes", () => {
     expect(f.app.store.get("SELECT conversation_id FROM assistant_conversations WHERE bot_id=?", sub)).toBeUndefined();
     const subDispatch = await f.links.send({ bot_id: sub, task_id: null, conversation_id: childConv }, k3, { text: "查", title: "委派单" }, async () => undefined);
     f.fake.scripts.push(f.say("子助手主对话收到"));
+    d1.prompts["claude:s3"] = "查";
     d1.replies["claude:s3"] = "查完了";
     d1.turn("s3", 1);
     await until(() => f.dispatch(String(subDispatch.dispatchId))?.delivered_at !== null, "delegated dispatch delivered");
@@ -1212,6 +1249,7 @@ describe("scheduling fixes and directory isolation", () => {
     const d1Res = await fast.send(caller(a), k1, { text: "并行重构", title: "重构一" }, deliver);
     const id1 = String(d1Res.dispatchId);
     insertRun("run-1", k1, "active");
+    d1.prompts["claude:s1"] = "并行重构";
     d1.replies["claude:s1"] = "主会话最后回复";
     d1.turn("s1", 1);
     await wait(100);
@@ -1235,6 +1273,7 @@ describe("scheduling fixes and directory isolation", () => {
     const d2Res = await fast.send(caller(a), k2, { text: "继续", title: "运行中单" }, deliver);
     const id2 = String(d2Res.dispatchId);
     insertRun("run-2", k2, "active");
+    d1.prompts["claude:s2"] = "继续";
     d1.replies["claude:s2"] = "已启动协作";
     d1.turn("s2", 1);
     await until(() => f.app.cliHub.lastTurn(k2)?.turn === 1, "s2 turn 1");
@@ -1260,6 +1299,7 @@ describe("scheduling fixes and directory isolation", () => {
     const d3Res = await fast.send(caller(a), k3, { text: "拆任务", title: "取消单" }, deliver);
     const id3 = String(d3Res.dispatchId);
     insertRun("run-3", k3, "active");
+    d1.prompts["claude:s3"] = "拆任务";
     d1.replies["claude:s3"] = "已派发工人";
     d1.turn("s3", 1);
     await wait(100);
@@ -1285,6 +1325,7 @@ describe("scheduling fixes and directory isolation", () => {
       return origItems(...args);
     });
     try {
+      d1.prompts["claude:s4"] = "竞态";
       d1.replies["claude:s4"] = "竞态回复";
       d1.turn("s4", 1);
       await wait(120);
@@ -1301,6 +1342,7 @@ describe("scheduling fixes and directory isolation", () => {
     const longEnd = Date.now();
     insertRun("run-5", k5, "finished", { summary: "关键协作结论", createdAt: longEnd, finishedAt: longEnd });
     f.fake.scripts.push(f.say("收到五"));
+    d1.prompts["claude:s5"] = "长回复";
     d1.replies["claude:s5"] = "长".repeat(DISPATCH_RESULT_MAX + 500);
     d1.turn("s5", 1);
     await until(() => f.dispatch(id5)?.status === "reviewing", "s5 reviewing");
@@ -1314,6 +1356,7 @@ describe("scheduling fixes and directory isolation", () => {
     const d6Res = await fast.send(caller(a), k6, { text: "普通活", title: "无协作单" }, deliver);
     const id6 = String(d6Res.dispatchId);
     f.fake.scripts.push(f.say("收到六"));
+    d1.prompts["claude:s6"] = "普通活";
     d1.replies["claude:s6"] = "普通完成";
     d1.turn("s6", 1);
     await until(() => f.dispatch(id6)?.status === "reviewing", "s6 reviewing");
@@ -1622,8 +1665,8 @@ describe("scheduling fixes and directory isolation", () => {
     expect(deliveredSessions).toEqual([undefined]);
     expect(f.dispatch("d-exp")).toMatchObject({ delivery_task_id: createdTasks[0], delivery_attempts: 1 });
 
-    // Simulate that the first wakeup task was cancelled (e.g. temporary identity failure): drain retries after deliveryRetryMs.
-    f.app.store.run("UPDATE tasks SET status='cancelled',ended_at=? WHERE id=?", clock + 100, createdTasks[0]);
+    // Simulate that the first wakeup task was cancelled by recoverable auth loss: drain retries after deliveryRetryMs.
+    f.app.runtime.cancel(createdTasks[0], TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
     clock += 1_500;
     custom.drain();
     expect(deliveredKeys).toHaveLength(2);
@@ -1670,5 +1713,525 @@ describe("scheduling fixes and directory isolation", () => {
       { key: k2, text: "不应发出", title: "已停任务单" },
     )).rejects.toThrow(INPUT_GUARD_ABORTED_MESSAGE);
     expect(d1.ops("send")).toHaveLength(0);
+  }, 60_000);
+});
+
+describe("PR #33 residual fixes", () => {
+  it("verifies prompt_hash via bounded backward paging and refuses unverified/offline-cache/empty/error pages (1.1)", async () => {
+    const f = await fixture();
+    f.app.botLinks.close();
+    const d1 = await f.connect("机器一", [
+      wire("s1", "/w/many-ok", "idle"),
+      wire("s2", "/w/many-mismatch", "idle"),
+      wire("s3", "/w/many-cap", "idle"),
+      wire("s4", "/w/empty", "idle"),
+      wire("s5", "/w/error", "idle"),
+      wire("s6", "/w/legacy", "idle"),
+    ]);
+    const d2 = await f.connect("机器二", [wire("s7", "/w/offline", "idle")]);
+    const a = f.bot("甲");
+    const hooks = {
+      systemInput: (botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId?: string, display?: string) =>
+        f.app.agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
+      mainConversation: (botId: string) => f.app.agents.mainConversation(botId),
+      publish: (botId: string, content: string, sourceKey: string) => { f.app.agents.publish(botId, "system", "activity", content, sourceKey); },
+      changed: () => f.app.changed(),
+    };
+    const fast = new BotLinks(f.app.store, f.app.cliHub, hooks, 25, 60);
+    cleanups.push(() => fast.close());
+    const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
+    const deliver = async () => undefined;
+    const makeTools = (prefix: string, count: number, baseTs: number): CliItem[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        kind: "tool" as const,
+        id: `${prefix}-t-${idx + 1}`,
+        ts: baseTs + idx,
+        name: "Bash",
+        input: `cmd ${idx + 1}`,
+        status: "ok" as const,
+        output: "ok",
+      }));
+
+    // 1. >50 tool items with matching user prompt on an older page: bounded `before` paging finds prompt and collects.
+    const k1 = d1.key("s1");
+    const r1 = await fast.send(caller(a), k1, { text: "执行大量工具任务", title: "多工具匹配" }, deliver);
+    const id1 = String(r1.dispatchId);
+    const base1 = Date.now() - 10_000;
+    d1.readItems["claude:s1"] = [
+      { kind: "user", id: "u-many-ok", ts: base1 - 1, text: "执行大量工具任务" },
+      ...makeTools("ok", 60, base1),
+      { kind: "assistant", id: "a-many-ok", ts: base1 + 100, text: "60个工具后完成" },
+    ];
+    f.fake.scripts.push(f.say("收到多工具匹配"));
+    d1.turn("s1", 1);
+    await until(() => f.dispatch(id1)?.status === "reviewing", "paged match reviewing");
+    expect(f.dispatch(id1)?.result_text).toBe("60个工具后完成");
+    expect(d1.ops("read").some((op) => op.args?.ref === "claude:s1" && typeof op.args?.before === "string")).toBe(true);
+    await f.idle(a);
+
+    // 2. >50 tool items with mismatched user prompt on an older page: refuses collection.
+    const k2 = d1.key("s2");
+    const r2 = await fast.send(caller(a), k2, { text: "Bot派活文案", title: "多工具失配" }, deliver);
+    const id2 = String(r2.dispatchId);
+    const base2 = Date.now() - 10_000;
+    d1.readItems["claude:s2"] = [
+      { kind: "user", id: "u-many-other", ts: base2 - 1, text: "用户自己的另一轮对话" },
+      ...makeTools("bad", 60, base2),
+      { kind: "assistant", id: "a-many-other", ts: base2 + 100, text: "用户轮次的回复" },
+    ];
+    d1.turn("s2", 1);
+    await wait(120);
+    expect(f.dispatch(id2)?.status).toBe("running");
+    expect(d1.ops("read").some((op) => op.args?.ref === "claude:s2" && typeof op.args?.before === "string")).toBe(true);
+
+    // 3. Tool items exceeding the page cap with no user message: stays pending recovery, does NOT collect, respects cap.
+    const k3 = d1.key("s3");
+    const r3 = await fast.send(caller(a), k3, { text: "超页数上限", title: "超上限" }, deliver);
+    const id3 = String(r3.dispatchId);
+    const base3 = Date.now() - 20_000;
+    const readsBeforeCap = d1.ops("read").filter((op) => op.args?.ref === "claude:s3").length;
+    d1.readItems["claude:s3"] = [
+      ...makeTools("cap", TRANSCRIPT_VERIFY_MAX_PAGES * 40 + 20, base3),
+      { kind: "assistant", id: "a-cap", ts: base3 + 10_000, text: "找不到用户边界的回复" },
+    ];
+    d1.turn("s3", 1);
+    await wait(160);
+    expect(f.dispatch(id3)?.status).toBe("running");
+    const readsForCap = d1.ops("read").filter((op) => op.args?.ref === "claude:s3").length - readsBeforeCap;
+    expect(readsForCap).toBe(TRANSCRIPT_VERIFY_MAX_PAGES);
+
+    // 4. Empty transcript page: stays running (pending recovery), never enters reviewing.
+    const k4 = d1.key("s4");
+    const r4 = await fast.send(caller(a), k4, { text: "空页任务", title: "空页" }, deliver);
+    const id4 = String(r4.dispatchId);
+    d1.readItems["claude:s4"] = [];
+    d1.turn("s4", 1);
+    await wait(120);
+    expect(f.dispatch(id4)?.status).toBe("running");
+
+    // 5. Device read throws error: stays pending recovery (not reviewing), and recovers once readable on idle list.
+    const k5 = d1.key("s5");
+    const r5 = await fast.send(caller(a), k5, { text: "异常后恢复", title: "读取异常" }, deliver);
+    const id5 = String(r5.dispatchId);
+    d1.send({ type: "cli.items", ref: "claude:s5", items: [{ kind: "assistant", id: "old-err-cache", ts: Date.now() - 5000, text: "旧缓存回复" }] });
+    await until(() => f.app.cliHub.recentItems(k5, 10).length > 0, "s5 cache seeded");
+    d1.readError["claude:s5"] = { code: "invalid", message: "simulated read failure" };
+    d1.turn("s5", 1);
+    await wait(120);
+    expect(f.dispatch(id5)?.status).toBe("running");
+
+    // Clear the read error and provide the real transcript; idle session update triggers recovery.
+    delete d1.readError["claude:s5"];
+    d1.readItems["claude:s5"] = [
+      { kind: "user", id: "u-s5-real", ts: Date.now() - 500, text: "异常后恢复" },
+      { kind: "assistant", id: "a-s5-real", ts: Date.now(), text: "恢复后的真实回复" },
+    ];
+    f.fake.scripts.push(f.say("收到异常恢复"));
+    d1.send({ type: "cli.sessions", full: false, removes: [], seq: ++seq, upserts: [wire("s5", "/w/error", "idle")] });
+    await until(() => f.dispatch(id5)?.status === "reviewing", "s5 recovered after read error");
+    expect(f.dispatch(id5)?.result_text).toBe("恢复后的真实回复");
+    await f.idle(a);
+
+    // 6. Device offline with only an old assistant message in cache: must NOT collect stale cached reply.
+    const k7 = d2.key("s7");
+    d2.send({ type: "cli.items", ref: "claude:s7", items: [{ kind: "assistant", id: "old-off-a", ts: Date.now() - 5000, text: "离线旧回复" }] });
+    await until(() => f.app.cliHub.recentItems(k7, 10).length > 0, "s7 cache seeded");
+    const r7 = await fast.send(caller(a), k7, { text: "离线派活", title: "离线缓存" }, deliver);
+    const id7 = String(r7.dispatchId);
+    d2.turn("s7", 1);
+    d2.close();
+    await until(() => f.app.cliHub.session(k7)?.online === false || undefined, "d2 offline");
+    await wait(120);
+    expect(f.dispatch(id7)?.status).toBe("running");
+
+    // Also test direct cache fallback when hub.items() returns cached assistant-only items (e.g. offline/timeout fallback).
+    const itemsSpy = vi.spyOn(f.app.cliHub, "items").mockResolvedValue({
+      items: [{ kind: "assistant", id: "old-off-a", ts: Date.now() - 5000, text: "离线旧回复" }],
+      more: false,
+    });
+    try {
+      const k4b = d1.key("s4");
+      d1.turn("s4", 2);
+      await wait(120);
+      expect(f.dispatch(id4)?.status).toBe("running");
+      expect(k4b).toBe(k4);
+    } finally {
+      itemsSpy.mockRestore();
+    }
+
+    // 7. Legacy dispatch without prompt_hash keeps existing behavior (collects assistant-only reply).
+    const k6 = d1.key("s6");
+    const r6 = await fast.send(caller(a), k6, { text: "旧派活", title: "无哈希旧单" }, deliver);
+    const id6 = String(r6.dispatchId);
+    f.app.store.run("UPDATE bot_cli_dispatches SET prompt_hash=NULL WHERE id=?", id6);
+    d1.readItems["claude:s6"] = [
+      { kind: "assistant", id: "a-legacy-only", ts: Date.now(), text: "旧单无用户消息回复" },
+    ];
+    f.fake.scripts.push(f.say("收到旧单"));
+    d1.turn("s6", 1);
+    await until(() => f.dispatch(id6)?.status === "reviewing", "legacy dispatch reviewing");
+    expect(f.dispatch(id6)?.result_text).toBe("旧单无用户消息回复");
+    await f.idle(a);
+  }, 90_000);
+
+  it("does not re-wake after user stops review task via runtime.cancel(), while still retrying auth loss and failures (R1)", async () => {
+    const f = await fixture();
+    f.app.botLinks.close();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/stop-user", "idle"), wire("s2", "/w/stop-auth", "idle"), wire("s3", "/w/fail-retry", "idle")]);
+    const a = f.bot("甲"), b = f.bot("乙"), c = f.bot("丙");
+    let clock = 800_000;
+    const links = new BotLinks(f.app.store, f.app.cliHub, {
+      systemInput: (botId, conversationId, content, sourceKey, sessionId, display) =>
+        f.app.agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
+      mainConversation: (botId) => f.app.agents.mainConversation(botId),
+      publish: (botId, content, sourceKey) => { f.app.agents.publish(botId, "system", "activity", content, sourceKey); },
+      changed: () => f.app.changed(),
+    }, 20, 40, { deliveryRetryMs: 1_000, clock: () => clock });
+    cleanups.push(() => links.close());
+
+    // 1. User stops an actively running review wakeup via real runtime.cancel() -> advancing retry clock produces NO second wakeup.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const reqBefore = f.fake.requests.length;
+    f.fake.scripts.push({ kind: "openai-text", text: "慢验收", waitFor: gate });
+    f.app.store.insert("bot_cli_dispatches", {
+      id: "d-user-stop", bot_id: a, session_key: d1.key("s1"), conversation_id: null, session_id: null,
+      title: "用户停止验收", done_when_json: "[]", status: "reviewing", rework_count: 0, after_turn: 1,
+      sent_at: 799_000, result_turn: 1, result_reason: "end", result_text: "结果一", delivered_at: null,
+      created_at: 799_000, updated_at: 799_000,
+    });
+    links.drain();
+    const firstTaskId = String(f.dispatch("d-user-stop")?.delivery_task_id ?? "");
+    expect(firstTaskId).toBeTruthy();
+    await until(() => f.fake.requests.length > reqBefore, "review worker started");
+
+    f.app.runtime.cancel(firstTaskId);
+    release();
+    await until(() => f.app.store.get("SELECT status,ended_at FROM tasks WHERE id=?", firstTaskId)?.ended_at !== null, "user cancel finished");
+    expect(f.app.store.get("SELECT status FROM tasks WHERE id=?", firstTaskId)?.status).toBe("cancelled");
+
+    clock += 5_000;
+    links.drain();
+    clock += 60_000;
+    links.drain();
+    expect(f.app.store.all("SELECT id FROM agent_messages WHERE source_key LIKE 'cli-dispatch:d-user-stop:%'")).toHaveLength(1);
+    expect(f.app.store.all("SELECT id FROM conversation_inputs WHERE client_message_id LIKE 'cli-dispatch:d-user-stop:%'")).toHaveLength(1);
+    expect(f.dispatch("d-user-stop")).toMatchObject({ status: "reviewing", delivery_task_id: firstTaskId, delivery_attempts: 1 });
+    // Manual cancellation path remains available.
+    expect(links.cancelDispatch({ id: "d-user-stop" })).toMatchObject({ cancelled: true, id: "d-user-stop" });
+    expect(f.dispatch("d-user-stop")?.status).toBe("cancelled");
+
+    // 2. Temporary auth loss cancels wakeup -> advancing retry clock retries with :r1.
+    let releaseAuth!: () => void;
+    const authGate = new Promise<void>((resolve) => { releaseAuth = resolve; });
+    const reqBeforeAuth = f.fake.requests.length;
+    f.fake.scripts.push({ kind: "openai-text", text: "首次授权中断", waitFor: authGate });
+    f.app.store.insert("bot_cli_dispatches", {
+      id: "d-auth-lost", bot_id: b, session_key: d1.key("s2"), conversation_id: null, session_id: null,
+      title: "授权故障重试", done_when_json: "[]", status: "reviewing", rework_count: 0, after_turn: 1,
+      sent_at: 799_000, result_turn: 1, result_reason: "end", result_text: "结果二", delivered_at: null,
+      created_at: 799_000, updated_at: 799_000,
+    });
+    links.drain();
+    const authTask1 = String(f.dispatch("d-auth-lost")?.delivery_task_id ?? "");
+    expect(authTask1).toBeTruthy();
+    await until(() => f.fake.requests.length > reqBeforeAuth, "auth worker started");
+    f.app.runtime.cancel(authTask1, TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
+    releaseAuth();
+    await until(() => f.app.store.get("SELECT ended_at FROM tasks WHERE id=?", authTask1)?.ended_at !== null, "auth cancel finished");
+
+    f.fake.scripts.push(f.say("重试验收成功"));
+    clock += 2_000;
+    links.drain();
+    const authTask2 = String(f.dispatch("d-auth-lost")?.delivery_task_id ?? "");
+    expect(authTask2).toBeTruthy();
+    expect(authTask2).not.toBe(authTask1);
+    expect(f.dispatch("d-auth-lost")?.delivery_attempts).toBe(2);
+    expect(f.app.store.all("SELECT source_key FROM agent_messages WHERE source_key LIKE 'cli-dispatch:d-auth-lost:%' ORDER BY seq").map((r) => r.source_key))
+      .toEqual(["cli-dispatch:d-auth-lost:799000", "cli-dispatch:d-auth-lost:799000:r1"]);
+    await f.idle(b);
+
+    // 3. Transient task failure still retries after deliveryRetryMs.
+    const convC = f.app.agents.mainConversation(c);
+    const failedTask = f.app.store.accept(convC, "review", "cli-dispatch:d-fail:799000", f.app.store.session, undefined, "system");
+    f.app.runtime.finishTask(failedTask, "failed", "临时模型超时");
+    f.app.store.insert("bot_cli_dispatches", {
+      id: "d-fail", bot_id: c, session_key: d1.key("s3"), conversation_id: convC, session_id: null,
+      title: "失败重试", done_when_json: "[]", status: "reviewing", rework_count: 0, after_turn: 1,
+      sent_at: 799_000, result_turn: 1, result_reason: "end", result_text: "结果三",
+      delivered_at: clock, delivery_task_id: failedTask, delivery_attempts: 1,
+      created_at: 799_000, updated_at: 799_000,
+    });
+    f.fake.scripts.push(f.say("失败后重投成功"));
+    clock += 2_000;
+    links.drain();
+    expect(f.dispatch("d-fail")?.delivery_attempts).toBe(2);
+    expect(f.dispatch("d-fail")?.delivery_task_id).not.toBe(failedTask);
+    await f.idle(c);
+  }, 90_000);
+
+  it("binds cli.review to its dispatch so late verdicts from cancelled A never mutate new dispatch B (R2)", async () => {
+    const f = await fixture();
+    const d1 = await f.connect("机器一", [wire("s1", "/w/r2-bound", "idle"), wire("s2", "/w/r2-fallback", "idle")]);
+    const a = f.bot("甲");
+    const [k1, k2] = [d1.key("s1"), d1.key("s2")];
+    const deliver = vi.fn(async () => undefined);
+
+    // 1. Delivery-task bound path: cancel A, create B (first running, then reviewing), late verdicts from A's delivery task fail and leave B untouched.
+    const convA = f.app.agents.mainConversation(a);
+    const resA = await f.links.send({ bot_id: a, task_id: null, conversation_id: convA }, k1, { text: "做A", title: "旧单A" }, deliver);
+    const idA = String(resA.dispatchId);
+    const taskA = f.app.store.accept(convA, "验收A", "r2-wake-a", f.app.store.session, undefined, "system");
+    f.app.store.run(
+      "UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=?,delivery_task_id=?,delivery_attempts=1 WHERE id=?",
+      Date.now(), taskA, idA,
+    );
+
+    expect(f.links.cancelDispatch({ id: idA })).toMatchObject({ cancelled: true, id: idA });
+    expect(f.dispatch(idA)?.status).toBe("cancelled");
+
+    const resB = await f.links.send({ bot_id: a, task_id: null, conversation_id: convA }, k1, { text: "做B", title: "新单B" }, deliver);
+    const idB = String(resB.dispatchId);
+    expect(f.dispatch(idB)?.status).toBe("running");
+
+    deliver.mockClear();
+    const callFromA = { bot_id: a, task_id: taskA, conversation_id: convA };
+    for (const args of [
+      { key: k1, verdict: "cancelled" },
+      { key: k1, verdict: "accepted" },
+      { key: k1, verdict: "rework", text: "旧任务返工" },
+      { key: k1, verdict: "needs_user", text: "旧任务提问" },
+    ]) {
+      await expect(f.links.review(callFromA, args, deliver)).rejects.toThrow("已取消");
+      expect(f.dispatch(idB)).toMatchObject({ status: "running", rework_count: 0, question: null });
+    }
+    expect(deliver).not.toHaveBeenCalled();
+
+    // Even when B reaches reviewing, A's late accepted/rework/cancelled/needs_user still cannot touch B.
+    const taskB = f.app.store.accept(f.app.store.createConversation(a, "B对话"), "验收B", "r2-wake-b", f.app.store.session, undefined, "system");
+    f.app.store.run(
+      "UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=?,delivery_task_id=?,delivery_attempts=1 WHERE id=?",
+      Date.now(), taskB, idB,
+    );
+    for (const args of [
+      { key: k1, verdict: "accepted" },
+      { key: k1, verdict: "rework", text: "旧任务返工" },
+      { key: k1, verdict: "cancelled" },
+      { key: k1, verdict: "needs_user", text: "旧任务提问" },
+    ]) {
+      await expect(f.links.review(callFromA, args, deliver)).rejects.toThrow("已取消");
+      expect(f.dispatch(idB)).toMatchObject({ status: "reviewing", rework_count: 0, question: null });
+    }
+    expect(deliver).not.toHaveBeenCalled();
+
+    // B's own delivery task can still review B normally.
+    expect(await f.links.review({ bot_id: a, task_id: taskB, conversation_id: convA }, { key: k1, verdict: "accepted" }, deliver))
+      .toEqual({ reviewed: true, key: k1, dispatchId: idB, status: "accepted" });
+    expect(f.dispatch(idB)?.status).toBe("accepted");
+
+    // 2. Fallback path (task not linked via delivery_task_id): an older task started BEFORE B was created cannot touch B.
+    const oldConv = f.app.store.createConversation(a, "旧对话");
+    const oldTask = f.app.store.accept(oldConv, "旧任务", "r2-old-task", f.app.store.session);
+    const oldTaskCreatedAt = Number(f.app.store.get("SELECT created_at FROM tasks WHERE id=?", oldTask)?.created_at);
+    f.app.store.run("UPDATE tasks SET created_at=? WHERE id=?", oldTaskCreatedAt - 5_000, oldTask);
+    // B2 is opened from another conversation of the same Bot.
+    const otherConv = f.app.store.createConversation(a, "另一段对话");
+    const resB2 = await f.links.send({ bot_id: a, task_id: null, conversation_id: otherConv }, k2, { text: "做B2", title: "后建新单B2" }, deliver);
+    const idB2 = String(resB2.dispatchId);
+    f.app.store.run("UPDATE bot_cli_dispatches SET created_at=?,updated_at=?,status='reviewing' WHERE id=?", oldTaskCreatedAt - 1_000, oldTaskCreatedAt - 1_000, idB2);
+
+    const callFromOld = { bot_id: a, task_id: oldTask, conversation_id: oldConv };
+    for (const args of [
+      { key: k2, verdict: "accepted" },
+      { key: k2, verdict: "rework", text: "旧任务返工" },
+      { key: k2, verdict: "cancelled" },
+    ]) {
+      await expect(f.links.review(callFromOld, args, deliver)).rejects.toThrow("不能操作之后新建的派活");
+      expect(f.dispatch(idB2)).toMatchObject({ status: "reviewing", rework_count: 0 });
+    }
+
+    // A dispatch the task opened itself (same conversation, after it started) stays within its reach.
+    f.app.store.run("UPDATE bot_cli_dispatches SET conversation_id=? WHERE id=?", oldConv, idB2);
+    expect(await f.links.review(callFromOld, { key: k2, verdict: "rework", text: "自己派的单返工" }, deliver))
+      .toMatchObject({ reviewed: true, key: k2, dispatchId: idB2 });
+    f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',conversation_id=? WHERE id=?", otherConv, idB2);
+
+    // A newer manual task started after B2 can review B2 via the fallback path.
+    const newerConv = f.app.store.createConversation(a, "新对话");
+    const newerTask = f.app.store.accept(newerConv, "手动取消B2", "r2-newer-task", f.app.store.session);
+    expect(await f.links.review({ bot_id: a, task_id: newerTask, conversation_id: newerConv }, { key: k2, verdict: "cancelled" }, deliver))
+      .toEqual({ reviewed: true, key: k2, dispatchId: idB2, status: "cancelled" });
+    expect(f.dispatch(idB2)?.status).toBe("cancelled");
+  }, 60_000);
+
+  it("reconciles pre-merge PR #33 databases (97=BotLink, 98=Attention) via migration 100 without affecting normal DBs (R7)", async () => {
+    // Exact pre-merge schemas from 0f02582f4 (97=BotLink without 3 columns, 98=Attention without cli_agent_ops_session).
+    const preMergeBotLinkSchema = `
+CREATE TABLE IF NOT EXISTS bot_projects (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL REFERENCES bots(id),
+  device_id TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  UNIQUE (workspace_id, owner_user_id, device_id, cwd)
+) STRICT;
+CREATE INDEX IF NOT EXISTS bot_projects_bot ON bot_projects(bot_id);
+CREATE TABLE IF NOT EXISTS bot_cli_sessions (
+  session_key TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL REFERENCES bots(id),
+  origin TEXT NOT NULL CHECK (origin IN ('started','linked','assigned')),
+  created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS bot_cli_sessions_bot ON bot_cli_sessions(bot_id);
+CREATE TABLE IF NOT EXISTS bot_cli_dispatches (
+  id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL REFERENCES bots(id),
+  session_key TEXT NOT NULL,
+  conversation_id TEXT,
+  session_id TEXT,
+  title TEXT NOT NULL,
+  done_when_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(done_when_json)),
+  status TEXT NOT NULL CHECK (status IN ('running','reviewing','accepted','needs_user','cancelled')),
+  rework_count INTEGER NOT NULL DEFAULT 0 CHECK (rework_count BETWEEN 0 AND 2),
+  after_turn INTEGER NOT NULL DEFAULT 0,
+  base_turn INTEGER,
+  base_ended_at INTEGER,
+  sent_at INTEGER NOT NULL,
+  result_turn INTEGER,
+  result_reason TEXT,
+  result_error TEXT,
+  result_text TEXT,
+  question TEXT,
+  delivered_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS bot_cli_dispatches_active ON bot_cli_dispatches(session_key) WHERE status IN ('running','reviewing');
+CREATE INDEX IF NOT EXISTS bot_cli_dispatches_bot ON bot_cli_dispatches(bot_id,status);
+CREATE INDEX IF NOT EXISTS bot_cli_dispatches_session ON bot_cli_dispatches(session_key,created_at);
+`;
+    const preMergeAttentionSchema = `
+CREATE TABLE IF NOT EXISTS cli_session_attention (
+  session_key TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  owner_user_id TEXT NOT NULL,
+  phase TEXT CHECK (phase IS NULL OR phase IN ('error','needs_you','decide','done','working','dispatched','reviewing','idle')),
+  phase_since INTEGER,
+  turn_ended_at INTEGER,
+  turn_device_ended_at INTEGER,
+  turn_reason TEXT CHECK (turn_reason IS NULL OR turn_reason IN ('end','error','interrupted')),
+  turn_error TEXT,
+  turn_by_bot INTEGER NOT NULL DEFAULT 0 CHECK (turn_by_bot IN (0, 1)),
+  seen_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(workspace_id, owner_user_id);
+`;
+
+    // 1. Build an isolated pre-merge PR #33 DB (migrations 1..96 + old 97=BotLink + old 98=Attention).
+    const preDir = mkdtempSync(path.join(os.tmpdir(), "nex-bot-links-r7-pre-"));
+    cleanups.push(() => rmSync(preDir, { recursive: true, force: true }));
+    const key = randomBytes(32);
+    let preStore = new CoreStore(preDir, key, "synthetic");
+    const botId = preStore.createBot("升级助手");
+    const at = Date.now();
+    preStore.transaction(() => {
+      preStore.db.exec(`
+        DROP TABLE IF EXISTS todo_attachments;
+        DROP TABLE IF EXISTS bot_cli_dispatches;
+        DROP TABLE IF EXISTS bot_cli_sessions;
+        DROP TABLE IF EXISTS bot_projects;
+        DROP TABLE IF EXISTS cli_session_attention;
+        DROP INDEX IF EXISTS cli_agent_ops_session;
+        DELETE FROM schema_migrations WHERE version >= 97;
+      `);
+      preStore.db.exec(preMergeBotLinkSchema);
+      preStore.insert("schema_migrations", { version: 97, checksum: hash(preMergeBotLinkSchema), applied_at: at });
+      preStore.db.exec(preMergeAttentionSchema);
+      preStore.insert("schema_migrations", { version: 98, checksum: hash(preMergeAttentionSchema), applied_at: at });
+      preStore.insert("bot_cli_dispatches", {
+        id: "legacy-disp-1", bot_id: botId, session_key: "dev-1:claude:s1", title: "升级前旧单",
+        status: "running", sent_at: at, created_at: at, updated_at: at,
+      });
+    });
+    preStore.close();
+
+    // Open with current CoreStore -> migration 100 repairs missing table, columns, indexes, and triggers.
+    preStore = new CoreStore(preDir, key, "synthetic");
+    cleanups.push(() => preStore.close());
+    expect(preStore.get("SELECT version FROM schema_migrations WHERE version=99")?.version).toBe(99);
+    expect(preStore.get("SELECT version FROM schema_migrations WHERE version=100")?.version).toBe(100);
+
+    // todo_attachments table, index, and 3 sync triggers exist and work.
+    expect(preStore.get("SELECT name FROM sqlite_master WHERE type='table' AND name='todo_attachments'")?.name).toBe("todo_attachments");
+    expect(preStore.get("SELECT name FROM sqlite_master WHERE type='index' AND name='todo_attachments_attachment'")?.name).toBe("todo_attachments_attachment");
+    for (const op of ["INSERT", "UPDATE", "DELETE"]) {
+      expect(preStore.get("SELECT name FROM sqlite_master WHERE type='trigger' AND name=?", `sync_todo_attachments_${op}`)?.name)
+        .toBe(`sync_todo_attachments_${op}`);
+    }
+    preStore.insert("todos", {
+      id: "todo-1", ...preStore.scope(), title: "验证附件", priority: "普通", status: "todo", created_at: at, updated_at: at,
+    });
+    preStore.insert("todo_attachments", { todo_id: "todo-1", attachment_id: "att-1", sort_order: 0, created_at: at });
+    expect(preStore.get("SELECT attachment_id FROM todo_attachments WHERE todo_id='todo-1'")?.attachment_id).toBe("att-1");
+
+    // bot_cli_dispatches has all three new columns and preserves existing rows.
+    const cols = new Set(preStore.all("PRAGMA table_info(bot_cli_dispatches)").map((c) => String(c.name)));
+    expect(cols.has("prompt_hash")).toBe(true);
+    expect(cols.has("delivery_task_id")).toBe(true);
+    expect(cols.has("delivery_attempts")).toBe(true);
+    expect(preStore.get("SELECT id,title,prompt_hash,delivery_task_id,delivery_attempts FROM bot_cli_dispatches WHERE id='legacy-disp-1'"))
+      .toEqual({ id: "legacy-disp-1", title: "升级前旧单", prompt_hash: null, delivery_task_id: null, delivery_attempts: 0 });
+
+    // cli_agent_ops_session index exists.
+    expect(preStore.get("SELECT name FROM sqlite_master WHERE type='index' AND name='cli_agent_ops_session'")?.name).toBe("cli_agent_ops_session");
+
+    // BotLinks recover() and drain() run cleanly on the migrated DB without errors.
+    const gateway = new DeviceGateway(preStore, () => {});
+    const hub = new CliAgentHub(preStore, gateway, () => {}, { graceMs: 0 });
+    const links = new BotLinks(preStore, hub, {
+      systemInput: () => null,
+      mainConversation: () => "",
+      publish: () => {},
+      changed: () => {},
+    });
+    cleanups.push(async () => { links.close(); await hub.close(); gateway.close(); });
+    expect(() => links.recover()).not.toThrow();
+    expect(() => links.drain()).not.toThrow();
+
+    // 2. Normal upgraded database: reopening and re-running migration 100 is a safe no-op.
+    const normalDir = mkdtempSync(path.join(os.tmpdir(), "nex-bot-links-r7-normal-"));
+    cleanups.push(() => rmSync(normalDir, { recursive: true, force: true }));
+    let normalStore = new CoreStore(normalDir, key, "synthetic");
+    const normalBot = normalStore.createBot("正常助手");
+    normalStore.insert("todos", {
+      id: "todo-normal", ...normalStore.scope(), title: "正常待办", priority: "普通", status: "todo", created_at: at, updated_at: at,
+    });
+    normalStore.insert("todo_attachments", { todo_id: "todo-normal", attachment_id: "att-normal", sort_order: 1, created_at: at });
+    normalStore.insert("bot_cli_dispatches", {
+      id: "normal-disp", bot_id: normalBot, session_key: "dev-1:claude:s2", title: "正常单",
+      status: "accepted", prompt_hash: "abc", delivery_task_id: "t1", delivery_attempts: 1,
+      sent_at: at, created_at: at, updated_at: at,
+    });
+    const schemaBefore = normalStore.all("SELECT type,name,sql FROM sqlite_master WHERE name IN ('todo_attachments','todo_attachments_attachment','sync_todo_attachments_INSERT','sync_todo_attachments_UPDATE','sync_todo_attachments_DELETE','bot_cli_dispatches','cli_session_attention','cli_agent_ops_session') ORDER BY type,name");
+    normalStore.close();
+
+    // Reopen normally and also re-run migration 100 after deleting its marker.
+    normalStore = new CoreStore(normalDir, key, "synthetic");
+    expect(normalStore.all("SELECT version FROM schema_migrations WHERE version=100")).toHaveLength(1);
+    normalStore.run("DELETE FROM schema_migrations WHERE version=100");
+    normalStore.close();
+    normalStore = new CoreStore(normalDir, key, "synthetic");
+    cleanups.push(() => normalStore.close());
+    expect(normalStore.all("SELECT version FROM schema_migrations WHERE version=100")).toHaveLength(1);
+    const schemaAfter = normalStore.all("SELECT type,name,sql FROM sqlite_master WHERE name IN ('todo_attachments','todo_attachments_attachment','sync_todo_attachments_INSERT','sync_todo_attachments_UPDATE','sync_todo_attachments_DELETE','bot_cli_dispatches','cli_session_attention','cli_agent_ops_session') ORDER BY type,name");
+    expect(schemaAfter).toEqual(schemaBefore);
+    expect(normalStore.get("SELECT attachment_id FROM todo_attachments WHERE todo_id='todo-normal'")?.attachment_id).toBe("att-normal");
+    expect(normalStore.get("SELECT prompt_hash,delivery_task_id,delivery_attempts FROM bot_cli_dispatches WHERE id='normal-disp'"))
+      .toEqual({ prompt_hash: "abc", delivery_task_id: "t1", delivery_attempts: 1 });
   }, 60_000);
 });
