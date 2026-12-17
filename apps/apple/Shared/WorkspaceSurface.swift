@@ -96,6 +96,7 @@ struct WorkspaceSurface: View {
             }
             .frame(width: w, height: h)
             .clipped()
+            .drawingGroup()
         }
     }
 }

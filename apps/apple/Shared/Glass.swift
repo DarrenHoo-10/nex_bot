@@ -18,7 +18,7 @@ struct GlassSurface<S: InsettableShape>: ViewModifier {
 
     func body(content: Content) -> some View {
         let dark = scheme == .dark
-        content
+        let base = content
             .background {
                 if reduce {
                     shape.fill(strong ? Theme.card : Theme.sidebar)
@@ -28,8 +28,13 @@ struct GlassSurface<S: InsettableShape>: ViewModifier {
                 }
             }
             .overlay { shape.strokeBorder(Theme.glassEdge, lineWidth: 1) }
-            .shadow(color: Theme.shadowInk.opacity(lift == .none ? 0 : dark ? 0.4 : 0.13), radius: lift == .float ? 22 : 12, y: lift == .float ? 14 : 8)
-            .shadow(color: Theme.shadowInk.opacity(lift == .none ? 0 : dark ? 0.25 : 0.06), radius: 3, y: 2)
+        if lift == .none {
+            base
+        } else {
+            base
+                .shadow(color: Theme.shadowInk.opacity(dark ? 0.4 : 0.13), radius: lift == .float ? 22 : 12, y: lift == .float ? 14 : 8)
+                .shadow(color: Theme.shadowInk.opacity(dark ? 0.25 : 0.06), radius: 3, y: 2)
+        }
     }
 }
 
@@ -41,10 +46,11 @@ struct CardSurface<S: InsettableShape>: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(shape.fill(fill))
+            .background {
+                shape.fill(fill)
+                    .shadow(color: Theme.shadowInk.opacity(scheme == .dark ? 0.28 : 0.06), radius: 12, y: 4)
+            }
             .overlay { shape.strokeBorder(Theme.border, lineWidth: 1) }
-            .shadow(color: Theme.shadowInk.opacity(scheme == .dark ? 0.28 : 0.055), radius: 14, y: 6)
-            .shadow(color: Theme.shadowInk.opacity(scheme == .dark ? 0.25 : 0.04), radius: 1.5, y: 1)
     }
 }
 

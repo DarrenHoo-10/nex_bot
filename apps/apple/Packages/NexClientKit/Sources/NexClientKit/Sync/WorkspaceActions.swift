@@ -146,6 +146,7 @@ extension WorkspaceStore {
             if before != nil { return cached }
             let topicHead = state?.historySeq ?? -1
             if !topicCatchUpRequired && (cached.sync.cursor == expected.cursor || topicHead == (cached.messages.last?.seq ?? 0)) {
+                flushPendingTopicDeltasNow()
                 var current = cached
                 current.streaming = topicLiveReplies
                 return current

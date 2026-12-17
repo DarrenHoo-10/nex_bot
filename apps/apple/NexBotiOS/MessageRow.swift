@@ -49,22 +49,73 @@ struct ChatMarkdown: View {
 
 /// One conversation message: user gradient bubble, assistant card bubble or document card, A2A markers, the tool
 /// capsule and message actions. Consecutive replies of one group show the avatar and time once.
-struct MessageRow: View {
+struct MessageRow: View, Equatable {
     let message: AgentMessage
     let workspace: WorkspaceStore
     let botName: String
     @Binding var actionMessageID: String?
-    var bot: Bot?
+    let isSelected: Bool
+    let bot: Bot?
     /// Last message of its group: it carries the avatar and the time.
-    var groupEnd = true
-    var hasJobReply = false
-    var onOpenImage: ((String, AttachmentLink, UIImage, Data?) -> Void)? = nil
-    var onQuote: (_ author: String, _ text: String) -> Void = { _, _ in }
-    var onOpenStep: (ToolStep) -> Void = { _ in }
-    var onOpenFile: ((String) -> Void)? = nil
-    var onOpenPeer: (String) -> Void = { _ in }
-    var onOpenJob: (String) -> Void = { _ in }
-    var onReplyJob: (Job) -> Void = { _ in }
+    let groupEnd: Bool
+    let hasJobReply: Bool
+    let onOpenImage: ((String, AttachmentLink, UIImage, Data?) -> Void)?
+    let onQuote: (_ author: String, _ text: String) -> Void
+    let onOpenStep: (ToolStep) -> Void
+    let onOpenFile: ((String) -> Void)?
+    let onOpenPeer: (String) -> Void
+    let onOpenJob: (String) -> Void
+    let onReplyJob: (Job) -> Void
+    private let hasOpenImage: Bool
+    private let hasOpenFile: Bool
+
+    init(
+        message: AgentMessage,
+        workspace: WorkspaceStore,
+        botName: String,
+        actionMessageID: Binding<String?>,
+        isSelected: Bool,
+        bot: Bot? = nil,
+        groupEnd: Bool = true,
+        hasJobReply: Bool = false,
+        onOpenImage: ((String, AttachmentLink, UIImage, Data?) -> Void)? = nil,
+        onQuote: @escaping (_ author: String, _ text: String) -> Void = { _, _ in },
+        onOpenStep: @escaping (ToolStep) -> Void = { _ in },
+        onOpenFile: ((String) -> Void)? = nil,
+        onOpenPeer: @escaping (String) -> Void = { _ in },
+        onOpenJob: @escaping (String) -> Void = { _ in },
+        onReplyJob: @escaping (Job) -> Void = { _ in }
+    ) {
+        self.message = message
+        self.workspace = workspace
+        self.botName = botName
+        self._actionMessageID = actionMessageID
+        self.isSelected = isSelected
+        self.bot = bot
+        self.groupEnd = groupEnd
+        self.hasJobReply = hasJobReply
+        self.onOpenImage = onOpenImage
+        self.onQuote = onQuote
+        self.onOpenStep = onOpenStep
+        self.onOpenFile = onOpenFile
+        self.onOpenPeer = onOpenPeer
+        self.onOpenJob = onOpenJob
+        self.onReplyJob = onReplyJob
+        self.hasOpenImage = onOpenImage != nil
+        self.hasOpenFile = onOpenFile != nil
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.message == rhs.message
+            && lhs.workspace === rhs.workspace
+            && lhs.botName == rhs.botName
+            && lhs.isSelected == rhs.isSelected
+            && lhs.bot == rhs.bot
+            && lhs.groupEnd == rhs.groupEnd
+            && lhs.hasJobReply == rhs.hasJobReply
+            && lhs.hasOpenImage == rhs.hasOpenImage
+            && lhs.hasOpenFile == rhs.hasOpenFile
+    }
     @Environment(\.colorScheme) private var scheme
     @State private var folded = true
     @State private var copied = false
@@ -152,7 +203,7 @@ struct MessageRow: View {
     }
 
     @ViewBuilder private var messageActions: some View {
-        if actionMessageID == message.id && quotable {
+        if isSelected && quotable {
             HStack(spacing: 14) {
                 Button { actionMessageID = nil; onQuote(author, parsed.body) } label: {
                     Label("引用", systemImage: "arrow.turn.up.left")
@@ -187,8 +238,7 @@ struct MessageRow: View {
                 ChatMarkdown(source: split.body, hug: true)
                     .environment(\.chatInk, .white).environment(\.chatOnAccent, true)
                     .padding(.horizontal, 16).padding(.vertical, 9)
-                    .background(userBubbleGradient(accentHex: accentHex, dark: scheme == .dark), in: Bubble.user)
-                    .shadow(color: Color(hex: accentHex).opacity(0.26), radius: 9, y: 6)
+                    .background(Bubble.user.fill(userBubbleGradient(accentHex: accentHex, dark: scheme == .dark)).shadow(color: Color(hex: accentHex).opacity(0.26), radius: 9, y: 6))
                     .chatActionTrigger(message.id, active: $actionMessageID)
             }
             if !files.isEmpty {
@@ -219,7 +269,7 @@ struct MessageRow: View {
                 if quotable && !replied { reply(body).chatActionTrigger(message.id, active: $actionMessageID) }
                 else { reply(body) }
             }
-            if groupEnd || message.role != "assistant" || actionMessageID == message.id {
+            if groupEnd || message.role != "assistant" || isSelected {
                 HStack(spacing: 10) {
                     if groupEnd || message.role != "assistant" { time }
                     messageActions

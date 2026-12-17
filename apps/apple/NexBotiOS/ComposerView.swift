@@ -3,6 +3,23 @@ import PhotosUI
 import UniformTypeIdentifiers
 import NexClientKit
 
+@MainActor
+private enum ComposerPreviewCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 16
+        return c
+    }()
+
+    static func image(id: String, data: Data) -> UIImage? {
+        let key = "\(id):\(data.count)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let decoded = UIImage(data: data) else { return nil }
+        cache.setObject(decoded, forKey: key, cost: data.count)
+        return decoded
+    }
+}
+
 /// A message the next send quotes.
 struct QuoteDraft: Equatable {
     var author: String
@@ -409,14 +426,14 @@ struct ComposerView: View {
 
     private func composerPicture(_ file: PendingAttachment) -> some View {
         ZStack(alignment: .topTrailing) {
-            if let preview = file.preview, let image = UIImage(data: preview) {
+            if let preview = file.preview, let image = ComposerPreviewCache.image(id: file.id, data: preview) {
                 Button {
                     if file.canRetry {
                         Task { await conversation.retryAttachment(file) }
                     } else {
                         let imageDrafts = conversation.attachments.filter { !$0.isVideo && $0.preview != nil }
                         let items: [ImagePreviewItem] = imageDrafts.compactMap { draft in
-                            guard let bytes = draft.preview, let uiImage = UIImage(data: bytes) else { return nil }
+                            guard let bytes = draft.preview, let uiImage = ComposerPreviewCache.image(id: draft.id, data: bytes) else { return nil }
                             return ImagePreviewItem(
                                 id: draft.id,
                                 initialImage: uiImage,

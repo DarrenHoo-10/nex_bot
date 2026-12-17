@@ -14,6 +14,7 @@ struct ContactsView: View {
     @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
+    @State private var agentTabMounted = false
 
     private var groups: (pinned: [Bot], rest: [Bot]) { preferences.groups(of: workspace.bots) }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -29,8 +30,8 @@ struct ContactsView: View {
                     if nav.sideRailOpen {
                         RootSideRail(
                             active: nav.rootTab,
-                            botUnread: totalBotUnread,
-                            agentWaiting: agentWaitingCount,
+                            botUnread: nav.rootTab != .bot ? totalBotUnread : 0,
+                            agentWaiting: nav.rootTab != .agent ? agentWaitingCount : 0,
                             initial: accountInitial(workspace),
                             connected: workspace.connection == .connected,
                             onCollapse: { nav.sideRailOpen = false },
@@ -95,8 +96,8 @@ struct ContactsView: View {
                         .safeAreaInset(edge: .bottom, spacing: 0) {
                             RootBottomTabBar(
                                 active: nav.rootTab,
-                                botUnread: totalBotUnread,
-                                agentWaiting: agentWaitingCount,
+                                botUnread: nav.rootTab != .bot ? totalBotUnread : 0,
+                                agentWaiting: nav.rootTab != .agent ? agentWaitingCount : 0,
                                 initial: accountInitial(workspace),
                                 connected: workspace.connection == .connected,
                                 onSelect: { nav.selectTab($0) }
@@ -107,6 +108,9 @@ struct ContactsView: View {
         }
         .onChange(of: isSplit, initial: true) { _, split in
             nav.isSplit = split
+        }
+        .onChange(of: nav.rootTab, initial: true) { _, tab in
+            if tab == .agent && !agentTabMounted { agentTabMounted = true }
         }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: $showCreateHub, onDismiss: {
@@ -146,52 +150,70 @@ struct ContactsView: View {
     }
 
     @ViewBuilder private var sidebarColumn: some View {
-        switch nav.rootTab {
-        case .me:
-            MeView(model: model, workspace: workspace)
-        case .agent:
-            VStack(spacing: 0) {
-                header
-                AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
-                    nav.rootTab = .bot
-                    workspace.select(id)
-                    preferences.selectedAgentID = id
-                    if !isSplit { nav.openChat(id) }
-                }
-            }
-        case .bot:
-            VStack(spacing: 0) {
-                header
-                searchField
-                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
-                    .disabled(workspace.state == nil)
+        let showBot = nav.rootTab == .bot
+        let showAgent = nav.rootTab == .agent
+        ZStack {
+            botTabColumn
+                .opacity(showBot ? 1 : 0)
+                .allowsHitTesting(showBot)
+                .accessibilityHidden(!showBot)
+                .disabled(!showBot)
+                .zIndex(showBot ? 1 : 0)
+            if agentTabMounted || showAgent {
                 VStack(spacing: 0) {
-                    Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
-                        HStack {
-                            Label("待办", systemImage: "checklist")
-                            Spacer(minLength: 8)
-                            if let summary = workspace.state?.todoSummary {
-                                TodoCountBadge(count: summary.total, attention: summary.attention)
-                            }
+                    header
+                    AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
+                        nav.rootTab = .bot
+                        workspace.select(id)
+                        preferences.selectedAgentID = id
+                        if !isSplit { nav.openChat(id) }
+                    }
+                }
+                .opacity(showAgent ? 1 : 0)
+                .allowsHitTesting(showAgent)
+                .accessibilityHidden(!showAgent)
+                .disabled(!showAgent)
+                .zIndex(showAgent ? 1 : 0)
+            }
+            if nav.rootTab == .me {
+                MeView(model: model, workspace: workspace)
+                    .zIndex(2)
+            }
+        }
+    }
+
+    private var botTabColumn: some View {
+        VStack(spacing: 0) {
+            header
+            searchField
+                .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+                .disabled(workspace.state == nil)
+            VStack(spacing: 0) {
+                Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                    HStack {
+                        Label("待办", systemImage: "checklist")
+                        Spacer(minLength: 8)
+                        if let summary = workspace.state?.todoSummary {
+                            TodoCountBadge(count: summary.total, attention: summary.attention)
                         }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                Divider().padding(.horizontal, 12)
+                Button { nav.push(.library) } label: {
+                    Label("知识库", systemImage: "books.vertical")
                         .padding(.horizontal, 12)
                         .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
                         .contentShape(Rectangle())
-                    }
-                    Divider().padding(.horizontal, 12)
-                    Button { nav.push(.library) } label: {
-                        Label("知识库", systemImage: "books.vertical")
-                            .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.navigationHeight, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
                 }
-                .buttonStyle(.plain).font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
-                .glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
-                .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
-                .disabled(workspace.state == nil)
-                content
             }
+            .buttonStyle(.plain).font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.foreground)
+            .glass(RoundedRectangle(cornerRadius: 16), strong: true, lift: .card)
+            .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+            .disabled(workspace.state == nil)
+            content
         }
     }
 

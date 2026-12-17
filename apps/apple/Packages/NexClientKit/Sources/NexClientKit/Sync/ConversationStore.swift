@@ -161,15 +161,20 @@ public final class ConversationStore {
         } else {
             awaitingFreshUnread = false
         }
-        let excludedTaskIDs = topicActiveTaskIDs
-        let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
-        let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
-        let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
-        let nextStreaming = streaming.filter { item in
-            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
-            if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
-            return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
+        let nextStreaming: [StreamingText]
+        if streaming.isEmpty {
+            nextStreaming = []
+        } else {
+            let excludedTaskIDs = topicActiveTaskIDs
+            let completedTaskIDs = Set((workspace.state?.tasks ?? []).filter { $0.botID == botID && !$0.isUnfinished }.map(\.id))
+            let committedTaskIDs = Set(history.filter { $0.role == "assistant" }.compactMap(\.taskID))
+            let committed = Set(history.filter { $0.role == "assistant" }.map { "\($0.taskID ?? "")\u{1}\($0.content.trimmingCharacters(in: .whitespacesAndNewlines))" })
+            nextStreaming = streaming.filter { item in
+                let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !item.text.isEmpty, !excludedTaskIDs.contains(item.taskId) else { return false }
+                if completedTaskIDs.contains(item.taskId) && committedTaskIDs.contains(item.taskId) { return false }
+                return !committed.contains("\(item.taskId)\u{1}\(trimmed)")
+            }
         }
         if self.streaming != nextStreaming { self.streaming = nextStreaming }
         deltaLengths = Dictionary(uniqueKeysWithValues: nextStreaming.map { ($0.taskId, $0.text.utf16.count) })

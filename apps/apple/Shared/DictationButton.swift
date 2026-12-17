@@ -57,6 +57,7 @@ final class DictationController: ObservableObject {
     private var released: Bool { isFinishing || isEditing }
     private var finalText: String?
     private var pointerStartedAt: Date?
+    private var lastLevelAt: Date = .distantPast
     private var maxDragDistance: CGFloat = 0
     private var reader: Task<Void, Never>?
     private var writer: Task<Void, Never>?
@@ -89,6 +90,7 @@ final class DictationController: ObservableObject {
         self.slowConnect = false
         self.awaitingPermission = false
         self.level = 0
+        self.lastLevelAt = .distantPast
         self.preview = ""
         self.editText = ""
         self.elapsedSeconds = 0
@@ -144,10 +146,16 @@ final class DictationController: ObservableObject {
                     Task { @MainActor in
                         guard let self, self.id == id, !self.released else { return }
                         self.audioDeadline?.cancel(); self.audioDeadline = nil
-                        self.micReady = true
-                        self.waitingMic = false
-                        if value >= Self.speechLevelThreshold { self.heardSpeech = true }
-                        self.level = self.level * 0.35 + value * 0.65
+                        if !self.micReady { self.micReady = true }
+                        if self.waitingMic { self.waitingMic = false }
+                        if value >= Self.speechLevelThreshold && !self.heardSpeech { self.heardSpeech = true }
+                        let now = Date()
+                        guard now.timeIntervalSince(self.lastLevelAt) >= 0.05 else { return }
+                        let smoothed = self.level * 0.35 + value * 0.65
+                        if abs(smoothed - self.level) >= 0.015 || (smoothed == 0 && self.level != 0) {
+                            self.lastLevelAt = now
+                            self.level = smoothed
+                        }
                     }
                 }
                 capturing = true
@@ -182,13 +190,13 @@ final class DictationController: ObservableObject {
                         ready = true
                         deadline?.cancel()
                         statusCue?.cancel(); statusCue = nil
-                        slowConnect = false
+                        if slowConnect { slowConnect = false }
                         if released { timeout(id, seconds: 9) }
                         pump(stream, to: socket, id: id)
                     case .transcript(let words, let final):
                         guard ready else { fail(id, error: "听写协议不兼容，请更新客户端"); return }
                         statusCue?.cancel(); statusCue = nil
-                        slowConnect = false
+                        if slowConnect { slowConnect = false }
                         if final {
                             finalText = words
                             stopRecognition()
@@ -200,13 +208,14 @@ final class DictationController: ObservableObject {
                                     if hasWords { editText = words }
                                     else if editText.isEmpty { editError = Self.noSpeechMessage }
                                 }
-                            } else if hasWords {
+                            } else if hasWords && preview != words {
                                 preview = words
                             }
                             return
                         } else if phase != .editing {
-                            if !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                || preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if (!words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+                               preview != words {
                                 preview = words
                             }
                         }
@@ -348,9 +357,10 @@ final class DictationController: ObservableObject {
         micReady = false
         heardSpeech = false
         waitingMic = false
-        slowConnect = false
-        level = 0
-        preview = ""
+        if slowConnect { slowConnect = false }
+        if level != 0 { level = 0 }
+        lastLevelAt = .distantPast
+        if !preview.isEmpty { preview = "" }
         editText = ""
         existingDraft = ""
         elapsedSeconds = 0

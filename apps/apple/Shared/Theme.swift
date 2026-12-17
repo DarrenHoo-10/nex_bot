@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 /// Design tokens aligned with the NexBot Bright-Blue Design System (`src/personal/theme.css`)
@@ -125,10 +126,7 @@ enum NexAgentSkin: String, CaseIterable, Identifiable {
     }
 
     static var current: NexAgentSkin {
-        guard let raw = UserDefaults.standard.string(forKey: storageKey), let skin = NexAgentSkin(rawValue: raw) else {
-            return .atelier
-        }
-        return skin
+        NexAgentSkinCache.shared.current
     }
 
     var palette: NexAgentPalette {
@@ -139,6 +137,47 @@ enum NexAgentSkin: String, CaseIterable, Identifiable {
         case .amber: .amber
         case .cobalt: .cobalt
         }
+    }
+}
+
+/// In-memory cache of `nexagent.skin` synced via `UserDefaults.didChangeNotification` so `Theme.nexAgent*`
+/// reads do not hit `UserDefaults` on every SwiftUI body evaluation.
+private final class NexAgentSkinCache: @unchecked Sendable {
+    static let shared = NexAgentSkinCache()
+    private let lock = NSLock()
+    private var cached: NexAgentSkin
+    private var observer: NSObjectProtocol?
+
+    private init() {
+        cached = Self.read()
+        observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: nil
+        ) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    var current: NexAgentSkin {
+        lock.lock()
+        defer { lock.unlock() }
+        return cached
+    }
+
+    private func refresh() {
+        let next = Self.read()
+        lock.lock()
+        cached = next
+        lock.unlock()
+    }
+
+    private static func read() -> NexAgentSkin {
+        guard let raw = UserDefaults.standard.string(forKey: NexAgentSkin.storageKey),
+              let skin = NexAgentSkin(rawValue: raw) else {
+            return .atelier
+        }
+        return skin
     }
 }
 

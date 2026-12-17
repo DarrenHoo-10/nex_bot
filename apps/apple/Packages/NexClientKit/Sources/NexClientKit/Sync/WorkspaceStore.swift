@@ -303,6 +303,10 @@ public final class WorkspaceStore {
     @ObservationIgnored private var needsLiveCatchUp = true
     @ObservationIgnored private var refreshQueued = false
     public private(set) var topicLiveReplies: [StreamingText] = []
+    @ObservationIgnored private var pendingTopicDeltas: [(taskID: String, text: String)] = []
+    @ObservationIgnored private var topicDeltaLengths: [String: Int] = [:]
+    @ObservationIgnored private var topicDeltaFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var lastTopicDeltaFlushAt: Date = .distantPast
     public private(set) var topicRecovery = 0
     @ObservationIgnored var topicCatchUpRequired = true
 
@@ -323,7 +327,7 @@ public final class WorkspaceStore {
         self.client = client; self.timing = timing
     }
 
-    deinit { midnightTask?.cancel() }
+    deinit { midnightTask?.cancel(); topicDeltaFlushTask?.cancel() }
 
     /// The (cached) conversation for a bot. Drafts and the send retry record live as long as the store.
     public func conversation(for botID: String) -> ConversationStore {
@@ -370,7 +374,7 @@ public final class WorkspaceStore {
         let id = conversationID ?? ""
         guard activeTopic?.bot != botID || activeTopic?.id != id else { return }
         activeTopic = (botID, id)
-        topicLiveReplies = []
+        resetTopicLiveReplies()
         serial += 1
         if started { openStream(); scheduleRefresh(after: 0) }
     }
@@ -378,17 +382,67 @@ public final class WorkspaceStore {
     public func leaveTopics(botID: String) {
         guard activeTopic?.bot == botID else { return }
         activeTopic = nil
-        topicLiveReplies = []
+        resetTopicLiveReplies()
         serial += 1
         if started { openStream(); scheduleRefresh(after: 0) }
     }
 
     public func updateTopicLiveReplies(_ replies: [StreamingText], botID: String, conversationID: String) {
         guard activeTopic?.bot == botID, activeTopic?.id == conversationID else { return }
-        topicLiveReplies = replies.map { reply in
+        flushPendingTopicDeltasNow()
+        let next = replies.map { reply in
             if let live = topicLiveReplies.first(where: { $0.taskId == reply.taskId }), live.text.hasPrefix(reply.text) { return live }
             return reply
         }
+        if topicLiveReplies != next { topicLiveReplies = next }
+        topicDeltaLengths = Dictionary(uniqueKeysWithValues: next.map { ($0.taskId, $0.text.utf16.count) })
+    }
+
+    private func resetTopicLiveReplies() {
+        topicDeltaFlushTask?.cancel()
+        topicDeltaFlushTask = nil
+        pendingTopicDeltas.removeAll()
+        topicDeltaLengths.removeAll()
+        lastTopicDeltaFlushAt = .distantPast
+        if !topicLiveReplies.isEmpty { topicLiveReplies = [] }
+    }
+
+    private func appendTopicLiveReply(taskID: String, offset: Int, text: String) -> Bool {
+        if let length = topicDeltaLengths[taskID] {
+            guard offset == length else { return false }
+            topicDeltaLengths[taskID] = length + text.utf16.count
+        } else {
+            guard offset == 0 else { return false }
+            topicDeltaLengths[taskID] = text.utf16.count
+        }
+        pendingTopicDeltas.append((taskID: taskID, text: text))
+        if topicDeltaFlushTask == nil && Date().timeIntervalSince(lastTopicDeltaFlushAt) >= 0.033 {
+            flushPendingTopicDeltasNow()
+        } else if topicDeltaFlushTask == nil {
+            topicDeltaFlushTask = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(33)) } catch { return }
+                self?.flushPendingTopicDeltasNow()
+            }
+        }
+        return true
+    }
+
+    func flushPendingTopicDeltasNow() {
+        topicDeltaFlushTask?.cancel()
+        topicDeltaFlushTask = nil
+        guard !pendingTopicDeltas.isEmpty else { return }
+        let batch = pendingTopicDeltas
+        pendingTopicDeltas.removeAll(keepingCapacity: true)
+        lastTopicDeltaFlushAt = Date()
+        var next = topicLiveReplies
+        for entry in batch {
+            if let idx = next.firstIndex(where: { $0.taskId == entry.taskID }) {
+                next[idx].text += entry.text
+            } else {
+                next.append(StreamingText(taskId: entry.taskID, text: entry.text))
+            }
+        }
+        if topicLiveReplies != next { topicLiveReplies = next }
     }
 
     /// Opens the conversation around a search hit: the window from 40 messages before it to 60 from it, see
@@ -600,7 +654,7 @@ public final class WorkspaceStore {
             needsLiveCatchUp = true
             if let topic = activeTopic, !topic.id.isEmpty {
                 topicCatchUpRequired = true
-                if state?.unfinishedTask(botID: topic.bot) != nil || !topicLiveReplies.isEmpty { topicRecovery += 1 }
+                if state?.unfinishedTask(botID: topic.bot) != nil || !topicLiveReplies.isEmpty || !pendingTopicDeltas.isEmpty { topicRecovery += 1 }
             }
         case .event(let e):
             lastFrame = Date()
@@ -614,7 +668,7 @@ public final class WorkspaceStore {
                 guard chatVisible, let delta = try? JSONDecoder().decode(Delta.self, from: Data(e.data.utf8)) else { return }
                 let applied: Bool
                 if activeTopic != nil {
-                    applied = ConversationStore.applyDelta(to: &topicLiveReplies, taskID: delta.taskId, offset: delta.offset, text: delta.text)
+                    applied = appendTopicLiveReply(taskID: delta.taskId, offset: delta.offset, text: delta.text)
                 } else if let botID = selectedBotID {
                     applied = conversation(for: botID).appendLiveReply(taskID: delta.taskId, offset: delta.offset, text: delta.text)
                 } else { return }
@@ -655,7 +709,7 @@ public final class WorkspaceStore {
         state = nil; sync = nil; sessions = []; managedDevices = []
         cliTranslationState = nil
         clearLocalAssets()
-        topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
+        topicWindows.removeAll(); recentTopicKeys.removeAll(); resetTopicLiveReplies()
         for c in conversations.values { c.reset(keepAcceptedOptimistic: preserveAcceptedOptimistic) }
     }
 
@@ -730,7 +784,7 @@ public final class WorkspaceStore {
         memoryEpochs = nextEpochs
         if let old = sync, !old.sameGeneration(as: next.sync) {
             clearLocalAssets()
-            topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
+            topicWindows.removeAll(); recentTopicKeys.removeAll(); resetTopicLiveReplies()
             for c in conversations.values { c.reset() }
         }
         if let current, let conv {

@@ -273,6 +273,10 @@ struct AgentPixelCompanions: View {
     @State private var celebrating = false
     @State private var bobbing = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var shouldAnimate: Bool { !reduceMotion && isEnabled && scenePhase == .active }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 5) {
@@ -281,10 +285,15 @@ struct AgentPixelCompanions: View {
             petButton(delay: 0.30, showSparkle: true) { terracottaBotSprite }
             petButton(delay: 0.45, showSparkle: true) { violetBuddySprite }
         }
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 1.7).repeatForever(autoreverses: true)) {
-                bobbing = true
+        .onChange(of: shouldAnimate, initial: true) { _, active in
+            if active {
+                withAnimation(.easeInOut(duration: 1.7).repeatForever(autoreverses: true)) {
+                    bobbing = true
+                }
+            } else {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { bobbing = false }
             }
         }
         .onChange(of: celebrateNonce) { _, _ in
@@ -306,9 +315,9 @@ struct AgentPixelCompanions: View {
         Button { triggerCelebration() } label: {
             ZStack(alignment: .top) {
                 sprite()
-                    .offset(y: reduceMotion ? 0 : (running ? (bobbing ? -4 : 0) : (bobbing ? -1.5 : 0)))
+                    .offset(y: !shouldAnimate ? 0 : (running ? (bobbing ? -4 : 0) : (bobbing ? -1.5 : 0)))
                     .animation(
-                        reduceMotion ? nil : .easeInOut(duration: running ? 0.55 : 1.7).repeatForever(autoreverses: true).delay(delay),
+                        !shouldAnimate ? nil : .easeInOut(duration: running ? 0.55 : 1.7).repeatForever(autoreverses: true).delay(delay),
                         value: bobbing
                     )
                 if showSparkle && celebrating {
@@ -331,6 +340,7 @@ struct AgentPixelCompanions: View {
             }
         }
         .frame(width: CGFloat(cols) * pixelSize, height: CGFloat(rows) * pixelSize)
+        .drawingGroup()
     }
 
     private var miniImpSprite: some View {

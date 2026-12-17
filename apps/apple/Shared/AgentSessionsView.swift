@@ -41,7 +41,6 @@ struct AgentSessionsView: View {
     var openStatsDate: ((String) -> Void)? = nil
     /// After 交给助手: show the assistant's conversation.
     let openAssistant: (String) -> Void
-    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @State private var errorText = ""
     #if os(macOS)
@@ -73,13 +72,6 @@ struct AgentSessionsView: View {
     var body: some View {
         let _ = nexAgentSkinRaw
         layout
-            #if os(macOS)
-            .task { model.start() }
-            .onDisappear { model.suspend() }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { model.reconnect() }
-            }
-            #endif
     }
 
     private var linkText: String {
@@ -237,6 +229,33 @@ struct AgentSessionsView: View {
     #endif
 }
 
+private final class ProjectOrderCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raw: String?
+    private var value: [String: [String]] = [:]
+
+    func decode(_ json: String) -> [String: [String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        if raw == json { return value }
+        let parsed = json.data(using: .utf8).flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) } ?? [:]
+        raw = json
+        value = parsed
+        return parsed
+    }
+}
+
+#if os(macOS)
+private struct HoverStateView<Content: View>: View {
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var hovered = false
+
+    var body: some View {
+        content(hovered).onHover { hovered = $0 }
+    }
+}
+#endif
+
 /// A new-session button, toolbar (timeline toggle + notification bell + full-text search), what is running pinned on top,
 /// then computers (only when there are several), draggable projects, 7-day history folding, and team worker trees.
 struct AgentSessionList: View {
@@ -275,21 +294,16 @@ struct AgentSessionList: View {
     @State private var actionError = ""
     /// the device whose projects the manager sheet is open for
     @State private var managingDevice: String?
-    #if os(macOS)
-    @State private var hoveredSession: CliSessionKey?
-    @State private var hoveredFolder: String?
-    #endif
     @FocusState private var searchFocused: Bool
 
     private static let recentMs = 7 * 24 * 3600 * 1000
     private static let foldMin = 2
+    private static let orderCache = ProjectOrderCache()
 
     private var query: String { filter.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var projectOrder: [String: [String]] {
-        guard let data = projectOrderJSON.data(using: .utf8),
-              let map = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
-        return map
+        Self.orderCache.decode(projectOrderJSON)
     }
 
     private func saveOrder(_ next: [String: [String]]) {
@@ -412,7 +426,22 @@ struct AgentSessionList: View {
     }
 
     /// Re-groups a device's sessions so team workers always sit in their lead's project folder.
-    private func projectFoldersForDevice(_ group: CliDeviceGroup) -> [CliFolderGroup] {
+    private func projectFoldersForDevice(_ group: CliDeviceGroup, orderMap: [String: [String]]) -> [CliFolderGroup] {
+        let saved = orderMap[group.device.id] ?? []
+        let hasTeamWorker = group.folders.contains { folder in folder.sessions.contains(where: model.isTeamWorker) }
+        if !hasTeamWorker {
+            let sorted: [CliFolderGroup] = group.folders.compactMap { folder in
+                let kept = listed(folder.sessions)
+                guard !kept.isEmpty else { return nil }
+                var copy = folder
+                copy.sessions = kept
+                return copy
+            }.sorted {
+                if $0.scratch != $1.scratch { return !$0.scratch }
+                return ($0.sessions.first?.lastActivityAt ?? 0) > ($1.sessions.first?.lastActivityAt ?? 0)
+            }
+            return CliSessions.orderProjects(sorted, saved: saved)
+        }
         let all = listed(group.folders.flatMap(\.sessions))
         let byKey = Dictionary(all.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
         var folders: [String: CliFolderGroup] = [:]
@@ -440,7 +469,7 @@ struct AgentSessionList: View {
             if $0.scratch != $1.scratch { return !$0.scratch }
             return ($0.sessions.first?.lastActivityAt ?? 0) > ($1.sessions.first?.lastActivityAt ?? 0)
         }
-        return CliSessions.orderProjects(sorted, saved: projectOrder[group.device.id] ?? [])
+        return CliSessions.orderProjects(sorted, saved: saved)
     }
 
     private func workerLiveNow(_ s: CliSession, binding: CliTeamWorkerBinding?, pending: [CliSessionKey: Int]) -> Bool {
@@ -640,12 +669,21 @@ struct AgentSessionList: View {
                 .filter { matches($0, folderLabel: CliSessions.projectLabel($0), root: $0.repoRoot ?? $0.cwd) }
                 .sorted { $0.lastActivityAt > $1.lastActivityAt }
             : []
-        let archivedCount = model.displaySessions.filter { !model.isDeleted($0) && !model.isSideSession($0) && !isFailedWorker($0) && model.isArchived($0) }.count
+        var archivedCount = 0
+        for g in groups {
+            for f in g.folders {
+                for s in f.sessions where !model.isDeleted(s) && !model.isSideSession(s) && !isFailedWorker(s) && model.isArchived(s) {
+                    archivedCount += 1
+                }
+            }
+        }
+        let orderMap = projectOrder
         let projectSignature = groups.map { "\($0.device.id):\($0.folders.map(\.id).joined(separator: ","))" }
 
         ScrollView {
             let _ = nexAgentSkinRaw
-            LazyVStack(alignment: .leading, spacing: WorkspaceDirectory.gap) {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: WorkspaceDirectory.gap) {
                 if !archivedMode {
                     Button(action: onCreate) {
                         Label("新建会话", systemImage: "plus").font(.system(size: 13, weight: .semibold))
@@ -780,6 +818,8 @@ struct AgentSessionList: View {
                 } else if groups.isEmpty {
                     Text("还没有电脑接入").font(.footnote).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity).padding(.top, 24)
                 }
+                }
+                .padding(.bottom, 4)
 
                 if !active.isEmpty { pinned(active, sessionsByKey: sessionsByKey, pending: pending) }
 
@@ -796,7 +836,7 @@ struct AgentSessionList: View {
                         }
                     }
                 } else {
-                    ForEach(groups) { group in device(group, pending: pending, single: single) }
+                    ForEach(groups) { group in device(group, pending: pending, single: single, orderMap: orderMap) }
                     if archivedMode && archivedCount == 0 {
                         Text("没有已归档的会话")
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted)
@@ -814,6 +854,7 @@ struct AgentSessionList: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.top, 4)
             }
             #if os(iOS)
             .padding(.horizontal, WorkspaceDirectory.inset)
@@ -932,224 +973,224 @@ struct AgentSessionList: View {
         #endif
     }
 
+    @ViewBuilder
     private func pinned(_ active: [CliSession], sessionsByKey: [CliSessionKey: CliSession], pending: [CliSessionKey: Int]) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Button { activeFolded.toggle() } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: activeFolded ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold))
-                    Text("进行中").font(.system(size: 11, weight: .semibold))
-                    if activeFolded, active.contains(where: { s in
-                        CliSessions.asked(s, pending: pending[s.key] ?? 0).state == .waiting
-                            || model.teamIndex.workerBySession[s.key]?.worker.status == .waiting
-                    }) {
-                        Circle().fill(Theme.approval).frame(width: 6, height: 6).accessibilityLabel("有会话等你处理")
-                    }
-                    Spacer()
-                    Text("\(active.count)").font(.system(size: 11))
+        Button { activeFolded.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: activeFolded ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold))
+                Text("进行中").font(.system(size: 11, weight: .semibold))
+                if activeFolded, active.contains(where: { s in
+                    CliSessions.asked(s, pending: pending[s.key] ?? 0).state == .waiting
+                        || model.teamIndex.workerBySession[s.key]?.worker.status == .waiting
+                }) {
+                    Circle().fill(Theme.approval).frame(width: 6, height: 6).accessibilityLabel("有会话等你处理")
                 }
-                .foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6).padding(.vertical, 3).contentShape(Rectangle())
+                Spacer()
+                Text("\(active.count)").font(.system(size: 11))
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(activeFolded ? "展开进行中" : "收起进行中")
-
-            if !activeFolded {
-                ForEach(active) { session in
-                    let binding = model.teamIndex.workerBySession[session.key]
-                    let leadSession = binding.flatMap { sessionsByKey[$0.run.leadKey] }
-                    let activeRun = model.teamIndex.activeRunByLead[session.key]
-                    let counts = model.teamIndex.activeWorkingWorkers(for: session.key, sessionsByKey: sessionsByKey, pending: pending)
-                    let teamSummary: (working: Int, paused: Bool)? = activeRun.flatMap { run in
-                        run.status.isLive && (counts.working > 0 || run.status == .paused) ? (counts.working, run.status == .paused) : nil
-                    }
-                    let workerSub: String? = binding.map { b in
-                        "协作 · 来自 \(leadSession.map { model.displayTitle(for: $0) } ?? b.run.title)"
-                    }
-                    let ctx = (binding != nil || teamSummary != nil) ? nil : CliSessions.projectLabel(session)
-                    VStack(alignment: .leading, spacing: 1) {
-                        row(session, asked: pending[session.key] ?? 0, context: ctx, snippet: nil, depth: 0, hasChildren: false, activeSection: true, teamSummary: teamSummary)
-                        if let workerSub {
-                            Text(workerSub).font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).padding(.leading, 44).padding(.bottom, 2)
-                        }
-                    }
-                }
-            }
-            Divider().overlay(Theme.nexAgentBorder).padding(.top, 4)
+            .foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6).padding(.vertical, 3).contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(activeFolded ? "展开进行中" : "收起进行中")
+
+        if !activeFolded {
+            ForEach(active) { session in
+                let binding = model.teamIndex.workerBySession[session.key]
+                let leadSession = binding.flatMap { sessionsByKey[$0.run.leadKey] }
+                let activeRun = model.teamIndex.activeRunByLead[session.key]
+                let counts = model.teamIndex.activeWorkingWorkers(for: session.key, sessionsByKey: sessionsByKey, pending: pending)
+                let teamSummary: (working: Int, paused: Bool)? = activeRun.flatMap { run in
+                    run.status.isLive && (counts.working > 0 || run.status == .paused) ? (counts.working, run.status == .paused) : nil
+                }
+                let workerSub: String? = binding.map { b in
+                    "协作 · 来自 \(leadSession.map { model.displayTitle(for: $0) } ?? b.run.title)"
+                }
+                let ctx = (binding != nil || teamSummary != nil) ? nil : CliSessions.projectLabel(session)
+                VStack(alignment: .leading, spacing: 1) {
+                    row(session, asked: pending[session.key] ?? 0, context: ctx, snippet: nil, depth: 0, hasChildren: false, activeSection: true, teamSummary: teamSummary)
+                    if let workerSub {
+                        Text(workerSub).font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).padding(.leading, 44).padding(.bottom, 2)
+                    }
+                }
+            }
+        }
+        Divider().overlay(Theme.nexAgentBorder).padding(.top, 4).padding(.bottom, 2)
     }
 
-    private func device(_ group: CliDeviceGroup, pending: [CliSessionKey: Int], single: Bool) -> some View {
+    @ViewBuilder
+    private func device(_ group: CliDeviceGroup, pending: [CliSessionKey: Int], single: Bool, orderMap: [String: [String]]) -> some View {
         let deviceNodeId = "dev:\(group.device.id)"
-        let orderedFolders = projectFoldersForDevice(group)
-        return VStack(alignment: .leading, spacing: 4) {
-            if !single {
-                HStack(spacing: 6) {
-                    Button { toggleNode(deviceNodeId) } label: {
-                        Image(systemName: isClosed(deviceNodeId) ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Theme.nexAgentMuted)
-                            .frame(width: 14, height: 14)
-                    }
-                    .buttonStyle(.plain)
-                    Circle().fill(group.device.online ? Theme.success : Theme.offline).frame(width: 7, height: 7)
-                    Text(group.device.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                    Text(group.device.online ? "\(group.count)" : "离线").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                    Spacer()
-                    if !archivedMode {
-                        Button { managingDevice = group.device.id } label: { Image(systemName: "line.3.horizontal") }
-                            .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
-                            .accessibilityLabel("管理 \(group.device.name) 的项目")
-                            .help("管理项目")
-                    }
+        let orderedFolders = projectFoldersForDevice(group, orderMap: orderMap)
+        if !single {
+            HStack(spacing: 6) {
+                Button { toggleNode(deviceNodeId) } label: {
+                    Image(systemName: isClosed(deviceNodeId) ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 14, height: 14)
+                }
+                .buttonStyle(.plain)
+                Circle().fill(group.device.online ? Theme.success : Theme.offline).frame(width: 7, height: 7)
+                Text(group.device.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                Text(group.device.online ? "\(group.count)" : "离线").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                Spacer()
+                if !archivedMode {
+                    Button { managingDevice = group.device.id } label: { Image(systemName: "line.3.horizontal") }
+                        .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
+                        .accessibilityLabel("管理 \(group.device.name) 的项目")
+                        .help("管理项目")
                 }
             }
-            if single || !isClosed(deviceNodeId) {
-                ForEach(orderedFolders) { folder in
-                    let folderId = folder.id
-                    let folderNodeId = "proj:\(group.device.id):\(folderId)"
-                    let tree = buildFolderTree(allEntries: folder.sessions, folderNodeId: folderNodeId, folderLabel: folder.label, root: folder.cwd, pending: pending)
-                    if !tree.rows.isEmpty {
-                        let dragPayload = "\(group.device.id)\n\(folderId)"
-                        let movable = !folder.scratch && query.isEmpty && !archivedMode
-                        let dropHere = dropTarget?.id == folderNodeId
-                        VStack(alignment: .leading, spacing: 2) {
-                            if dropHere && dropTarget?.after == false {
-                                Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
-                            }
-                            folderHeader(group: group, folder: folder, folderNodeId: folderNodeId, dragPayload: dragPayload, movable: movable)
-                            if dropHere && dropTarget?.after == true {
-                                Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
-                            }
+            .padding(.top, 4)
+        }
+        if single || !isClosed(deviceNodeId) {
+            ForEach(orderedFolders) { folder in
+                let folderId = folder.id
+                let folderNodeId = "proj:\(group.device.id):\(folderId)"
+                let tree = buildFolderTree(allEntries: folder.sessions, folderNodeId: folderNodeId, folderLabel: folder.label, root: folder.cwd, pending: pending)
+                if !tree.rows.isEmpty {
+                    let dragPayload = "\(group.device.id)\n\(folderId)"
+                    let movable = !folder.scratch && query.isEmpty && !archivedMode
+                    let dropHere = dropTarget?.id == folderNodeId
+                    if dropHere && dropTarget?.after == false {
+                        Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
+                    }
+                    folderHeader(group: group, folder: folder, folderNodeId: folderNodeId, dragPayload: dragPayload, movable: movable)
+                    if dropHere && dropTarget?.after == true {
+                        Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
+                    }
 
-                            if !isClosed(folderNodeId) {
-                                ForEach(tree.rows) { entry in
-                                    switch entry {
-                                    case .session(let s, let depth, let hasChildren, let historyStyle):
-                                        row(s, asked: pending[s.key] ?? 0, context: nil, snippet: contentHits[s.key], depth: depth, hasChildren: hasChildren, historyStyle: historyStyle)
-                                    case .pendingFork(_, let title, let depth):
-                                        HStack(spacing: 7) {
-                                            Color.clear.frame(width: 16, height: 14)
-                                            ProgressView().controlSize(.mini)
-                                            Text(title).font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
-                                            Spacer()
-                                        }
-                                        .padding(.leading, CGFloat(min(depth, 6) * 14) + 6)
-                                        .padding(.vertical, 6)
-                                    case .teamHistoryToggle(let leadKey, let count, let expanded, let depth):
-                                        Button {
-                                            if expanded { teamHistoryOpen.remove(leadKey) } else { teamHistoryOpen.insert(leadKey) }
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                                Text("历史协作 \(count)").font(.system(size: 11.5, weight: .medium))
-                                                Spacer()
-                                            }
-                                            .foregroundStyle(Theme.nexAgentMuted)
-                                            .padding(.leading, CGFloat(min(depth, 6) * 14) + 22)
-                                            .padding(.vertical, 4)
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                    case .teamHistoryHeader(_, let title, let status, let depth):
-                                        HStack(spacing: 6) {
-                                            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
-                                            Spacer()
-                                            Text(status).font(.system(size: 10.5)).foregroundStyle(Theme.nexAgentMuted)
-                                        }
-                                        .padding(.leading, CGFloat(min(depth, 6) * 14) + 24)
-                                        .padding(.trailing, 8).padding(.top, 4).padding(.bottom, 1)
-                                    }
+                    if !isClosed(folderNodeId) {
+                        ForEach(tree.rows) { entry in
+                            switch entry {
+                            case .session(let s, let depth, let hasChildren, let historyStyle):
+                                row(s, asked: pending[s.key] ?? 0, context: nil, snippet: contentHits[s.key], depth: depth, hasChildren: hasChildren, historyStyle: historyStyle)
+                            case .pendingFork(_, let title, let depth):
+                                HStack(spacing: 7) {
+                                    Color.clear.frame(width: 16, height: 14)
+                                    ProgressView().controlSize(.mini)
+                                    Text(title).font(.system(size: 12.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                                    Spacer()
                                 }
-
-                                if tree.olderCount > 0 {
-                                    let open = earlierOpen.contains(folderNodeId)
-                                    Button {
-                                        if open { earlierOpen.remove(folderNodeId) } else { earlierOpen.insert(folderNodeId) }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                            Text("更早 \(tree.olderCount)").font(.system(size: 11.5))
-                                            Spacer()
-                                        }
-                                        .foregroundStyle(Theme.nexAgentMuted)
-                                        .padding(.leading, 22).padding(.vertical, 4)
-                                        .contentShape(Rectangle())
+                                .padding(.leading, CGFloat(min(depth, 6) * 14) + 6)
+                                .padding(.vertical, 6)
+                            case .teamHistoryToggle(let leadKey, let count, let expanded, let depth):
+                                Button {
+                                    if expanded { teamHistoryOpen.remove(leadKey) } else { teamHistoryOpen.insert(leadKey) }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                                        Text("历史协作 \(count)").font(.system(size: 11.5, weight: .medium))
+                                        Spacer()
                                     }
-                                    .buttonStyle(.plain)
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .padding(.leading, CGFloat(min(depth, 6) * 14) + 22)
+                                    .padding(.vertical, 4)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
+                            case .teamHistoryHeader(_, let title, let status, let depth):
+                                HStack(spacing: 6) {
+                                    Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                                    Spacer()
+                                    Text(status).font(.system(size: 10.5)).foregroundStyle(Theme.nexAgentMuted)
+                                }
+                                .padding(.leading, CGFloat(min(depth, 6) * 14) + 24)
+                                .padding(.trailing, 8).padding(.top, 4).padding(.bottom, 1)
                             }
+                        }
+
+                        if tree.olderCount > 0 {
+                            let open = earlierOpen.contains(folderNodeId)
+                            Button {
+                                if open { earlierOpen.remove(folderNodeId) } else { earlierOpen.insert(folderNodeId) }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                                    Text("更早 \(tree.olderCount)").font(.system(size: 11.5))
+                                    Spacer()
+                                }
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.leading, 22).padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
-            if group.count == 0 && !archivedMode { Text("暂无会话").font(.caption).foregroundStyle(Theme.nexAgentMuted) }
         }
+        if group.count == 0 && !archivedMode { Text("暂无会话").font(.caption).foregroundStyle(Theme.nexAgentMuted) }
     }
 
     @ViewBuilder
     private func folderHeader(group: CliDeviceGroup, folder: CliFolderGroup, folderNodeId: String, dragPayload: String, movable: Bool) -> some View {
-        let header = HStack(spacing: 5) {
-            Button { toggleNode(folderNodeId) } label: {
-                Image(systemName: isClosed(folderNodeId) ? "chevron.right" : "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .frame(width: 14, height: 14)
-            }
-            .buttonStyle(.plain)
-            Text(folder.label).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-            Spacer()
-            if !archivedMode && !folder.scratch && !folder.cwd.isEmpty {
-                #if os(macOS)
-                let showFolderAdd = hoveredFolder == folderNodeId
-                Button { onNew(group.device.id, folder.cwd) } label: {
-                    Image(systemName: "plus").font(.system(size: 11.5)).frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+        func headerRow(showFolderAdd: Bool) -> some View {
+            #if !os(macOS)
+            let _ = showFolderAdd
+            #endif
+            return HStack(spacing: 5) {
+                Button { toggleNode(folderNodeId) } label: {
+                    Image(systemName: isClosed(folderNodeId) ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .frame(width: 14, height: 14)
                 }
-                .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
-                .opacity(showFolderAdd ? 1 : 0)
-                .allowsHitTesting(showFolderAdd)
-                .help("新建会话")
-                .accessibilityLabel("在 \(folder.label) 中新建会话")
-                #else
-                Button { onNew(group.device.id, folder.cwd) } label: {
-                    Image(systemName: "plus").font(.system(size: 12.5)).frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
-                .help("新建会话")
-                .accessibilityLabel("在 \(folder.label) 中新建会话")
-                #endif
-            }
-            if !archivedMode && !folder.scratch {
-                Menu {
-                    Button {
-                        hideProject(folder, of: group, hidden: true)
-                    } label: {
-                        Label("隐藏项目", systemImage: "eye.slash")
+                .buttonStyle(.plain)
+                Text(folder.label).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                Spacer()
+                if !archivedMode && !folder.scratch && !folder.cwd.isEmpty {
+                    #if os(macOS)
+                    Button { onNew(group.device.id, folder.cwd) } label: {
+                        Image(systemName: "plus").font(.system(size: 11.5)).frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
-                } label: {
-                    Image(systemName: "ellipsis").font(.system(size: 12.5)).frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
+                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
+                    .opacity(showFolderAdd ? 1 : 0)
+                    .allowsHitTesting(showFolderAdd)
+                    .help("新建会话")
+                    .accessibilityLabel("在 \(folder.label) 中新建会话")
+                    #else
+                    Button { onNew(group.device.id, folder.cwd) } label: {
+                        Image(systemName: "plus").font(.system(size: 12.5)).frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
+                    .help("新建会话")
+                    .accessibilityLabel("在 \(folder.label) 中新建会话")
+                    #endif
                 }
-                #if os(macOS)
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                #endif
-                .foregroundStyle(Theme.nexAgentMuted)
-                .accessibilityLabel("\(folder.label) 的项目操作")
-                .help("项目操作")
+                if !archivedMode && !folder.scratch {
+                    Menu {
+                        Button {
+                            hideProject(folder, of: group, hidden: true)
+                        } label: {
+                            Label("隐藏项目", systemImage: "eye.slash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 12.5)).frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    #endif
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .accessibilityLabel("\(folder.label) 的项目操作")
+                    .help("项目操作")
+                }
             }
+            .padding(.horizontal, 4).padding(.top, 6).padding(.bottom, 2)
+            .contentShape(Rectangle())
+            .opacity(draggingProject == dragPayload ? 0.45 : 1)
+            .help(folder.roots.count > 1 ? folder.roots.joined(separator: "\n") : folder.cwd)
         }
-        .padding(.horizontal, 4).padding(.top, 6).padding(.bottom, 2)
-        .contentShape(Rectangle())
         #if os(macOS)
-        .onHover { inside in
-            if inside { hoveredFolder = folderNodeId }
-            else if hoveredFolder == folderNodeId { hoveredFolder = nil }
-        }
+        let header = HoverStateView { headerRow(showFolderAdd: $0) }
+        #else
+        let header = headerRow(showFolderAdd: true)
         #endif
-        .opacity(draggingProject == dragPayload ? 0.45 : 1)
-        .help(folder.roots.count > 1 ? folder.roots.joined(separator: "\n") : folder.cwd)
 
         if movable {
             header
@@ -1279,11 +1320,13 @@ struct AgentSessionList: View {
         let title = model.displayTitle(for: session)
         let branchNodeId = "branch:\(session.key)"
         let isSelected = selected == session.key
-        #if os(macOS)
-        let isHovered = hoveredSession == session.key
-        let showMenu = isHovered || isSelected
-        #endif
-        return VStack(alignment: .leading, spacing: 3) {
+        func rowBody(isHovered: Bool) -> some View {
+            #if os(macOS)
+            let showMenu = isHovered || isSelected
+            #else
+            let _ = isHovered
+            #endif
+            return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 if hasChildren {
                     Button { toggleNode(branchNodeId) } label: {
@@ -1392,15 +1435,15 @@ struct AgentSessionList: View {
                     .padding(.leading, CGFloat(min(depth, 6) * 14) - 2)
             }
         }
-        #if os(macOS)
-        .onHover { inside in
-            if inside { hoveredSession = session.key }
-            else if hoveredSession == session.key { hoveredSession = nil }
-        }
-        #endif
         .opacity(model.isArchived(session) ? 0.65 : historyStyle ? 0.78 : 1)
         .contextMenu { if !CliLaunches.isLaunchKey(session.key) { sessionMenuItems(for: session) } }
         .help("\(agentName(session.engine)) · \(CliSessions.statusLabel(session))")
+        }
+        #if os(macOS)
+        return HoverStateView { rowBody(isHovered: $0) }
+        #else
+        return rowBody(isHovered: false)
+        #endif
     }
 }
 

@@ -13,6 +13,9 @@ struct MainView: View {
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
     @State private var selectedTodo: String?
+    @State private var agentsMounted = false
+    @State private var conversationMounted = false
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let inspectorWidth: CGFloat = 296
 
@@ -108,8 +111,8 @@ struct MainView: View {
             if ui.navRailOpen {
                 WorkspaceNavRail(
                     active: ui.rootTab,
-                    botUnread: totalBotUnread,
-                    agentWaiting: agentWaitingCount,
+                    botUnread: ui.rootTab != .bot ? totalBotUnread : 0,
+                    agentWaiting: ui.rootTab != .agent ? agentWaitingCount : 0,
                     initial: workspace.account?.initial ?? "N",
                     connected: workspace.connection == .connected,
                     onCollapse: { ui.navRailOpen = false },
@@ -119,23 +122,47 @@ struct MainView: View {
             }
             contactRail(widthLimit: widthLimit, topInset: topInset)
             VStack(spacing: 0) {
-                Group {
+                ZStack {
+                    if conversationMounted || ui.page == .conversation {
+                        Group {
+                            if let id = workspace.selectedBotID, workspace.bot(id) != nil {
+                                if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
+                                else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
+                            } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
+                            else { EmptyChat(noAgents: false) }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(ui.page == .conversation ? 1 : 0)
+                        .allowsHitTesting(ui.page == .conversation)
+                        .accessibilityHidden(ui.page != .conversation)
+                        .disabled(ui.page != .conversation)
+                        .zIndex(ui.page == .conversation ? 1 : 0)
+                    }
+                    if agentsMounted || ui.page == .agents {
+                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(ui.page == .agents ? 1 : 0)
+                            .allowsHitTesting(ui.page == .agents)
+                            .accessibilityHidden(ui.page != .agents)
+                            .disabled(ui.page != .agents)
+                            .zIndex(ui.page == .agents ? 1 : 0)
+                    }
                     switch ui.page {
                     case .todos:
                         TodosView(workspace: workspace, selected: $selectedTodo) { id in ui.page = .conversation; workspace.select(id) }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .zIndex(2)
                     case .library:
                         MemoryLibraryView(workspace: workspace) { ui.page = .conversation }
                             .background(Theme.card)
-                    case .agents:
-                        AgentSessionsView(model: agents, workspace: workspace, composing: Bindable(ui).agentComposing, timelineOpen: Bindable(ui).agentTimeline, openModelSettings: { ui.openSettings(.model) }, openStatsDate: { ui.openStatsDate($0) }) { id in ui.page = .conversation; workspace.select(id) }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .zIndex(2)
                     case .me:
                         MacMeView(workspace: workspace)
-                    case .conversation:
-                        if let id = workspace.selectedBotID, workspace.bot(id) != nil {
-                            if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
-                            else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
-                        } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
-                        else { EmptyChat(noAgents: false) }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .zIndex(2)
+                    case .conversation, .agents:
+                        EmptyView()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -241,6 +268,8 @@ struct MainView: View {
             if model.workspace !== workspace {
                 agents.stop()
                 if ui.page == .library { ui.page = .conversation }
+            } else if ui.agentsVisible {
+                agents.suspend()
             }
             AgentUI.shared.reader = nil
             AppUpdater.shared.stop()
@@ -250,8 +279,20 @@ struct MainView: View {
             if ui.agentsVisible || agents.notificationsOn { agents.reconnect() }
         }
         .onChange(of: ui.page == .conversation, initial: true) { _, visible in
+            if visible && !conversationMounted { conversationMounted = true }
             if !visible { AgentUI.shared.reader = nil }
             workspace.setChatVisible(visible)
+        }
+        .onChange(of: ui.agentsVisible, initial: true) { _, visible in
+            if visible {
+                if !agentsMounted { agentsMounted = true }
+                agents.start()
+            } else {
+                agents.suspend()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, (ui.agentsVisible || agents.notificationsOn) { agents.reconnect() }
         }
         .onChange(of: workspace.selectedBotID) { _, next in
             AgentUI.shared.reader = nil

@@ -82,17 +82,18 @@ struct PlushAvatarBody: View {
     var onKey = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isEnabled) private var isEnabled
     @State private var started = Date()
     @State private var playing = false
     @State private var hover = CGSize.zero
 
     private var small: Bool { size <= 48 }
-    private var moving: Bool { animated && !reduceMotion && scenePhase == .active }
+    private var moving: Bool { animated && !reduceMotion && scenePhase == .active && isEnabled }
 
     var body: some View {
         Group {
             if moving && playing {
-                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 20)) { context in
                     artwork(.sample(state: state, elapsed: context.date.timeIntervalSince(started), small: small))
                 }
             } else {

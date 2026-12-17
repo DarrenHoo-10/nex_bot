@@ -1,14 +1,44 @@
 import SwiftUI
 import NexClientKit
 
-struct AgentTokenCalendarView: View {
+struct AgentTokenCalendarView: View, Equatable {
     let days: [CliStatsCalendarDay]
-    var streak: Int = 0
-    var longestStreak: Int = 0
-    var activeDays: Int? = nil
-    var compact: Bool = false
-    var controlledSelectedDate: String? = nil
-    var onSelectDate: ((String) -> Void)? = nil
+    let streak: Int
+    let longestStreak: Int
+    let activeDays: Int?
+    let compact: Bool
+    let controlledSelectedDate: String?
+    let onSelectDate: ((String) -> Void)?
+    private let selectable: Bool
+
+    init(
+        days: [CliStatsCalendarDay],
+        streak: Int = 0,
+        longestStreak: Int = 0,
+        activeDays: Int? = nil,
+        compact: Bool = false,
+        controlledSelectedDate: String? = nil,
+        onSelectDate: ((String) -> Void)? = nil
+    ) {
+        self.days = days
+        self.streak = streak
+        self.longestStreak = longestStreak
+        self.activeDays = activeDays
+        self.compact = compact
+        self.controlledSelectedDate = controlledSelectedDate
+        self.onSelectDate = onSelectDate
+        self.selectable = onSelectDate != nil
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.days == rhs.days
+            && lhs.streak == rhs.streak
+            && lhs.longestStreak == rhs.longestStreak
+            && lhs.activeDays == rhs.activeDays
+            && lhs.compact == rhs.compact
+            && lhs.controlledSelectedDate == rhs.controlledSelectedDate
+            && lhs.selectable == rhs.selectable
+    }
 
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
     @Environment(\.colorScheme) private var colorScheme
@@ -35,13 +65,16 @@ struct AgentTokenCalendarView: View {
     }
 
     private static let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    private static let shanghaiCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = shanghaiTZ
+        return cal
+    }()
     private static let weekdayNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 
     private var todayString: String {
-        let fmt = DateFormatter()
-        fmt.timeZone = Self.shanghaiTZ
-        fmt.dateFormat = "yyyy-MM-dd"
-        return fmt.string(from: Date())
+        let c = Self.shanghaiCalendar.dateComponents([.year, .month, .day], from: Date())
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
     }
 
     private var currentMonth: String {
@@ -56,8 +89,7 @@ struct AgentTokenCalendarView: View {
     private func shiftMonth(_ month: String, by delta: Int) -> String {
         let parts = month.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 2 else { return month }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = Self.shanghaiTZ
+        let cal = Self.shanghaiCalendar
         var comps = DateComponents()
         comps.year = parts[0]
         comps.month = parts[1] + delta
@@ -71,8 +103,7 @@ struct AgentTokenCalendarView: View {
         let parts = month.split(separator: "-").compactMap { Int($0) }
         let y = parts.count == 2 ? parts[0] : 2026
         let m = parts.count == 2 ? parts[1] : 1
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = Self.shanghaiTZ
+        let cal = Self.shanghaiCalendar
         var comps = DateComponents()
         comps.year = y; comps.month = m; comps.day = 1
         guard let start = cal.date(from: comps),
@@ -87,8 +118,7 @@ struct AgentTokenCalendarView: View {
     private func parseYmd(_ date: String) -> (year: Int, month: Int, day: Int, weekday: String)? {
         let parts = date.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = Self.shanghaiTZ
+        let cal = Self.shanghaiCalendar
         var comps = DateComponents()
         comps.year = parts[0]; comps.month = parts[1]; comps.day = parts[2]
         guard let d = cal.date(from: comps) else { return nil }

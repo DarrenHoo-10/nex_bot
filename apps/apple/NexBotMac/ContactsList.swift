@@ -14,6 +14,7 @@ struct ContactsList: View {
     @State private var groupTarget: NativeGroupTarget?
     @State private var showCreateHub = false
     @State private var pendingCreatedGroupID: String?
+    @State private var agentsListMounted = false
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
 
     private var collapsed: Bool { !ui.railOpen }
@@ -23,78 +24,29 @@ struct ContactsList: View {
     private var searching: Bool { !collapsed && !trimmedQuery.isEmpty }
 
     var body: some View {
+        let showAgentsList = ui.agentsVisible && !collapsed
         VStack(spacing: 0) {
             topBar
-            if ui.agentsVisible && !collapsed {
-                let _ = nexAgentSkinRaw
-                let canViewTimeline = workspace.state?.workspaceAdmin == true
-                AgentSessionList(
-                    model: agents,
-                    selected: ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline) ? agents.selectedKey : nil,
-                    onSelect: { key in ui.agentTimeline = false; ui.agentComposing = nil; agents.select(key) },
-                    onCreate: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(session: agents.selected) },
-                    onNew: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
-                    onTimeline: canViewTimeline ? { ui.agentComposing = nil; ui.agentTimeline = true } : nil,
-                    timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil
-                )
-            } else {
-                searchField
-                VStack(spacing: collapsed ? 0 : 2) {
-                    WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
-                                        summary: workspace.state?.todoSummary) { ui.page = .todos }
-                    if !ui.agentsVisible {
-                        WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
-                            ui.page = .library
-                        }
-                    }
-                }
-                .disabled(workspace.state == nil)
-                if !collapsed {
-                    HStack {
-                        Text("对话")
-                        Spacer()
-                        Text("\(workspace.bots.count)")
-                    }
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, WorkspaceDirectory.labelInset)
-                    .frame(minHeight: WorkspaceDirectory.labelHeight)
-                    .padding(.top, WorkspaceDirectory.gap)
-                }
-
-                if workspace.state == nil {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        if !collapsed { Text(workspace.notice ?? "正在连接…").font(.system(size: 12)).foregroundStyle(Theme.muted) }
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if searching {
-                    NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupTarget = $0 }
-                    ConversationSearchResults(workspace: workspace, query: trimmedQuery)
-                        .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
-                } else {
-                    let g = groups
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupTarget = $0 }
-                            section("置顶", g.pinned, showHeader: true)
-                            section("我的 Agent", g.rest, showHeader: false)
-                            if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
-                                VStack(spacing: 8) {
-                                    Text("你的 Agent 会出现在这里").font(.system(size: 12)).foregroundStyle(Theme.muted)
-                                    Button { AgentUI.shared.createAgent() } label: {
-                                        Text("创建第一个 Agent").font(.system(size: 12)).foregroundStyle(Theme.brand).contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .frame(maxWidth: .infinity).padding(.top, 28)
-                            }
-                        }
-                    }
-                    .scrollIndicators(.never)
-                    .padding(.horizontal, collapsed ? -11 : 0)
-                    if collapsed { dockAdd }
+            ZStack(alignment: .top) {
+                botSidebar
+                    .opacity(showAgentsList ? 0 : 1)
+                    .allowsHitTesting(!showAgentsList)
+                    .accessibilityHidden(showAgentsList)
+                    .disabled(showAgentsList)
+                    .zIndex(showAgentsList ? 0 : 1)
+                if agentsListMounted || showAgentsList {
+                    agentSidebar
+                        .opacity(showAgentsList ? 1 : 0)
+                        .allowsHitTesting(showAgentsList)
+                        .accessibilityHidden(!showAgentsList)
+                        .disabled(!showAgentsList)
+                        .zIndex(showAgentsList ? 1 : 0)
                 }
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .onChange(of: showAgentsList, initial: true) { _, show in
+            if show && !agentsListMounted { agentsListMounted = true }
         }
         .padding(.horizontal, collapsed ? 11 : WorkspaceDirectory.inset).padding(.bottom, 10)
         .frame(maxHeight: .infinity)
@@ -124,6 +76,81 @@ struct ContactsList: View {
         #if DEBUG
         .task { await runAgentDebugCommands(workspace: workspace, ui: ui, preferences: preferences) }
         #endif
+    }
+
+    private var agentSidebar: some View {
+        let _ = nexAgentSkinRaw
+        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        return AgentSessionList(
+            model: agents,
+            selected: ui.agentComposing == nil && !(canViewTimeline && ui.agentTimeline) ? agents.selectedKey : nil,
+            onSelect: { key in ui.agentTimeline = false; ui.agentComposing = nil; agents.select(key) },
+            onCreate: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(session: agents.selected) },
+            onNew: { ui.agentTimeline = false; ui.agentComposing = AgentNewTarget(deviceId: $0, cwd: $1) },
+            onTimeline: canViewTimeline ? { ui.agentComposing = nil; ui.agentTimeline = true } : nil,
+            timelineSelected: canViewTimeline && ui.agentTimeline && ui.agentComposing == nil
+        )
+    }
+
+    private var botSidebar: some View {
+        VStack(spacing: 0) {
+            searchField
+            VStack(spacing: collapsed ? 0 : 2) {
+                WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
+                                    summary: workspace.state?.todoSummary) { ui.page = .todos }
+                if !ui.agentsVisible {
+                    WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
+                        ui.page = .library
+                    }
+                }
+            }
+            .disabled(workspace.state == nil)
+            if !collapsed {
+                HStack {
+                    Text("对话")
+                    Spacer()
+                    Text("\(workspace.bots.count)")
+                }
+                .font(.system(size: 11)).foregroundStyle(Theme.muted)
+                .padding(.horizontal, WorkspaceDirectory.labelInset)
+                .frame(minHeight: WorkspaceDirectory.labelHeight)
+                .padding(.top, WorkspaceDirectory.gap)
+            }
+
+            if workspace.state == nil {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    if !collapsed { Text(workspace.notice ?? "正在连接…").font(.system(size: 12)).foregroundStyle(Theme.muted) }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if searching {
+                NativeGroupRows(workspace: workspace, query: trimmedQuery, scrollSearch: true) { groupTarget = $0 }
+                ConversationSearchResults(workspace: workspace, query: trimmedQuery)
+                    .id(SearchIdentity(query: trimmedQuery, sync: workspace.sync))
+            } else {
+                let g = groups
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        NativeGroupRows(workspace: workspace, collapsed: collapsed) { groupTarget = $0 }
+                        section("置顶", g.pinned, showHeader: true)
+                        section("我的 Agent", g.rest, showHeader: false)
+                        if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
+                            VStack(spacing: 8) {
+                                Text("你的 Agent 会出现在这里").font(.system(size: 12)).foregroundStyle(Theme.muted)
+                                Button { AgentUI.shared.createAgent() } label: {
+                                    Text("创建第一个 Agent").font(.system(size: 12)).foregroundStyle(Theme.brand).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .frame(maxWidth: .infinity).padding(.top, 28)
+                        }
+                    }
+                }
+                .scrollIndicators(.never)
+                .padding(.horizontal, collapsed ? -11 : 0)
+                if collapsed { dockAdd }
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     // MARK: Top

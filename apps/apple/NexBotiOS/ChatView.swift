@@ -342,7 +342,7 @@ struct ChatView: View {
                 if focusedID == nil && message.id == conv.unreadAnchorID {
                     UnreadDivider()
                 }
-                MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", actionMessageID: $actionMessageID, bot: bot,
+                MessageRow(message: message, workspace: workspace, botName: bot?.name ?? "Agent", actionMessageID: $actionMessageID, isSelected: actionMessageID == message.id, bot: bot,
                            groupEnd: MessageGrouping.ends(message, next: nextMsg),
                            hasJobReply: hasJobReply,
                            onOpenImage: { msgID, link, image, data in
@@ -354,6 +354,7 @@ struct ChatView: View {
                            onOpenPeer: { nav.openChat($0) },
                            onOpenJob: { jobSheet = JobSheetItem(id: $0) },
                            onReplyJob: { job in quote = nil; conv.replyJob = JobReplyTarget(id: job.id, title: job.title) })
+                    .equatable()
                     .overlay {
                         if message.id == focusedID {
                             RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)

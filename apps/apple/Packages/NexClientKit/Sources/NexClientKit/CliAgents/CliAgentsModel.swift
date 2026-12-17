@@ -67,6 +67,12 @@ public final class CliAgentsModel {
     public private(set) var requests = CliRequestStore()
     @ObservationIgnored private var listBatch: (devices: [CliDevice], sessions: [CliSession])?
     @ObservationIgnored private var fragments: [CliSessionKey: (items: [CliItem], reset: Bool, more: Bool?, epoch: Int?, removeIds: [String]?, view: String?)] = [:]
+    @ObservationIgnored private var pendingTranscripts: [CliSessionKey: Transcript] = [:]
+    @ObservationIgnored private var transcriptFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var lastTranscriptFlushAt: Date = .distantPast
+    @ObservationIgnored private var pendingTelemetries: [CliSessionKey: CliSessionTelemetry] = [:]
+    @ObservationIgnored private var telemetryFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var lastTelemetryFlushAt: Date = .distantPast
     public private(set) var queues: [CliSessionKey: CliSessionQueue] = [:]
     private var compactRequests: [CliSessionKey: UUID] = [:]
     /// A claim can complete between two SwiftUI renders. Keep its original position and the native
@@ -253,6 +259,18 @@ public final class CliAgentsModel {
             return s.nativeSideParentKey == parentKey
         }.sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
+    public func sideSessionCount(of parentKey: CliSessionKey) -> Int {
+        func matches(_ s: CliSession) -> Bool {
+            guard !isDeleted(s) else { return false }
+            if let meta = workbenchMeta[s.key], meta.kind == .side { return meta.parent == parentKey }
+            return s.nativeSideParentKey == parentKey
+        }
+        let starting = launches.isEmpty ? Set<CliSessionKey>() : Set(launches.compactMap(\.target))
+        var count = 0
+        for launch in launches where matches(CliLaunches.row(launch)) { count += 1 }
+        for s in sessions where !starting.contains(s.key) && pendingRemovals[s.key] == nil && matches(s) { count += 1 }
+        return count
+    }
     public var allGroups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: true) }
     public var groups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: showHidden) }
     public var hiddenCount: Int { CliSessions.hiddenCount(sessions) }
@@ -335,6 +353,12 @@ public final class CliAgentsModel {
         readingFirstPage.removeAll()
         listBatch = nil
         fragments.removeAll()
+        transcriptFlushTask?.cancel(); transcriptFlushTask = nil
+        pendingTranscripts.removeAll()
+        lastTranscriptFlushAt = .distantPast
+        telemetryFlushTask?.cancel(); telemetryFlushTask = nil
+        pendingTelemetries.removeAll()
+        lastTelemetryFlushAt = .distantPast
         cachedTails.removeAll()
         for task in detailTasks.values { task.cancel() }
         detailTasks.removeAll(); visibleDetails.removeAll(); recentDetails.removeAll()
@@ -524,6 +548,8 @@ public final class CliAgentsModel {
         closedTranscripts[key] = nil
         cachedTails[key] = nil
         transcripts[key] = nil
+        pendingTranscripts.removeValue(forKey: key)
+        pendingTelemetries.removeValue(forKey: key)
         fragments[key] = nil
         queues[key] = nil
         queueAnchors[key] = nil
@@ -539,12 +565,13 @@ public final class CliAgentsModel {
         guard let count = subscribed[key] else { return }
         if count <= 1 {
             subscribed[key] = nil
-            openGeneration[key] = nil
+            if openGeneration[key] != nil { openGeneration.removeValue(forKey: key) }
             pendingSnapshots.remove(key)
             readingFirstPage.remove(key)
             clearDetails(key)
+            pendingTelemetries.removeValue(forKey: key)
             let prior = cachedTails.removeValue(forKey: key)
-            if var cached = transcripts[key], cached.loaded {
+            if var cached = pendingTranscripts.removeValue(forKey: key) ?? transcripts[key], cached.loaded {
                 cached.loadingOlder = false
                 cached.automaticPages = 0
                 cached.olderError = nil
@@ -561,8 +588,9 @@ public final class CliAgentsModel {
                     if !hasCurrentTail {
                         let tail = StoredTail(marks: [], items: cached.items, epoch: cached.epoch, translationEnabled: cached.translationEnabled, view: cached.view)
                         Task {
+                            let persistable = await Task.detached(priority: .utility) { tail.persistable }.value
                             guard authorized, scope == authorizedScope, closedTranscripts[key] != nil else { return }
-                            await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
+                            await contentCache.enqueue(persistable, scope: scope, key: "cli-tail:" + key)
                         }
                     }
                 }
@@ -572,11 +600,11 @@ public final class CliAgentsModel {
                     closedTranscripts.removeValue(forKey: oldest)
                     transcripts.removeValue(forKey: oldest)
                 }
-            } else { transcripts[key] = nil }
-            queues[key] = nil
-            queueAnchors[key] = nil
-            fragments[key] = nil
-            telemetries[key] = nil
+            } else if transcripts[key] != nil { transcripts.removeValue(forKey: key) }
+            if queues[key] != nil { queues.removeValue(forKey: key) }
+            if queueAnchors[key] != nil { queueAnchors.removeValue(forKey: key) }
+            fragments.removeValue(forKey: key)
+            if telemetries[key] != nil { telemetries.removeValue(forKey: key) }
             if let stream { Task { await stream.unsubscribeSession(key) } }
         } else { subscribed[key] = count - 1 }
     }
@@ -621,6 +649,7 @@ public final class CliAgentsModel {
     public func reloadTranscript(_ key: CliSessionKey) {
         guard let generation = openGeneration[key], authorized else { return }
         pendingSnapshots.insert(key)
+        pendingTranscripts.removeValue(forKey: key)
         transcripts[key]?.error = nil
         Task { if openGeneration[key] == generation { await loadTranscript(key) } }
     }
@@ -635,6 +664,7 @@ public final class CliAgentsModel {
         guard let generation = openGeneration[key] else { return }
         var requested = manual
         while authorized, openGeneration[key] == generation, !Task.isCancelled {
+            flushPendingTranscript(for: key)
             var t = transcript(key)
             guard t.loaded, t.more, !t.loadingOlder, let before = t.oldestCursor else { return }
             if !requested {
@@ -661,6 +691,7 @@ public final class CliAgentsModel {
         do {
             let page = try await clientProvider().cliItems(key: key, before: before)
             guard authorized, openGeneration[key] == generation, !Task.isCancelled else { return }
+            flushPendingTranscript(for: key)
             var next = transcript(key)
             guard next.epoch == t.epoch, next.view == t.view, next.oldestCursor == before else { return }
             let sameEpoch = next.view == nil ? (page.epoch == nil || next.epoch == 0 || page.epoch == next.epoch) : page.epoch == next.epoch
@@ -691,7 +722,55 @@ public final class CliAgentsModel {
         }
     }
 
-    private func publishTranscript(_ next: Transcript, key: CliSessionKey, savePage: Bool = false) {
+    private func publishTranscript(_ next: Transcript, key: CliSessionKey, savePage: Bool = false, immediate: Bool = true) {
+        if !immediate, !savePage, transcripts[key] != nil {
+            let current = pendingTranscripts[key] ?? transcripts[key]
+            guard current != next else { return }
+            pendingTranscripts[key] = next
+            if transcriptFlushTask == nil && Date().timeIntervalSince(lastTranscriptFlushAt) >= 0.05 {
+                flushPendingTranscriptsNow()
+            } else if transcriptFlushTask == nil {
+                transcriptFlushTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                    self?.flushPendingTranscriptsNow()
+                }
+            }
+            return
+        }
+        pendingTranscripts.removeValue(forKey: key)
+        commitTranscript(next, key: key, savePage: savePage)
+    }
+
+    private func flushPendingTranscript(for key: CliSessionKey) {
+        guard let pending = pendingTranscripts.removeValue(forKey: key) else { return }
+        if openGeneration[key] != nil { commitTranscript(pending, key: key, savePage: false) }
+    }
+
+    private func flushPendingTranscriptsNow() {
+        transcriptFlushTask?.cancel()
+        transcriptFlushTask = nil
+        guard !pendingTranscripts.isEmpty else { return }
+        let batch = pendingTranscripts
+        pendingTranscripts.removeAll(keepingCapacity: true)
+        lastTranscriptFlushAt = Date()
+        for (key, next) in batch where openGeneration[key] != nil {
+            commitTranscript(next, key: key, savePage: false)
+        }
+    }
+
+    private func flushPendingTelemetriesNow() {
+        telemetryFlushTask?.cancel()
+        telemetryFlushTask = nil
+        guard !pendingTelemetries.isEmpty else { return }
+        let batch = pendingTelemetries
+        pendingTelemetries.removeAll(keepingCapacity: true)
+        lastTelemetryFlushAt = Date()
+        for (key, telemetry) in batch where subscribed[key] != nil && telemetries[key] != telemetry {
+            telemetries[key] = telemetry
+        }
+    }
+
+    private func commitTranscript(_ next: Transcript, key: CliSessionKey, savePage: Bool) {
         guard transcripts[key] != next else { return }
         let previous = transcripts[key]
         transcripts[key] = next
@@ -710,8 +789,9 @@ public final class CliAgentsModel {
             let tail = StoredTail(marks: [], items: CliTranscript.cachedSuffix(next.items), epoch: next.epoch,
                                   translationEnabled: next.translationEnabled, view: next.view)
             Task {
+                let persistable = await Task.detached(priority: .utility) { tail.persistable }.value
                 guard authorized, openGeneration[key] == generation, transcript(key).epoch == next.epoch else { return }
-                await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
+                await contentCache.enqueue(persistable, scope: scope, key: "cli-tail:" + key)
             }
         }
     }
@@ -1199,6 +1279,7 @@ public final class CliAgentsModel {
 
     /// A launch whose session is listed and whose first message is out is done: the real row takes over.
     private func settleLaunches() {
+        guard !launches.isEmpty else { return }
         let listed = Set(sessions.map(\.key))
         let done = launches.filter { $0.phase == .sent && $0.target.map(listed.contains) == true }
         guard !done.isEmpty else { return }
@@ -1632,13 +1713,7 @@ public final class CliAgentsModel {
         case .output:
             terminal?.handle(event)
         case .message(let message):
-            let touchesRequestsOrList: Bool = switch message {
-            case .list, .listDelta, .requests, .requestResolved: true
-            default: false
-            }
-            if touchesRequestsOrList { touch() }
             apply(message)
-            if touchesRequestsOrList { scheduleExpiry() }
             switch message {
             case .termOpened, .termSize, .termClosed, .error: terminal?.handle(event)
             default: break
@@ -1652,7 +1727,22 @@ public final class CliAgentsModel {
             if subscribed[queue.sessionKey] != nil, queues[queue.sessionKey] != queue { receiveQueue(queue) }
         case .telemetry(let key, let telemetry):
             guard subscribed[key] != nil else { return }
-            if telemetries[key] != telemetry { telemetries[key] = telemetry }
+            guard let telemetry else {
+                pendingTelemetries.removeValue(forKey: key)
+                if telemetries[key] != nil { telemetries.removeValue(forKey: key) }
+                return
+            }
+            let current = pendingTelemetries[key] ?? telemetries[key]
+            guard current != telemetry else { return }
+            pendingTelemetries[key] = telemetry
+            if telemetryFlushTask == nil && Date().timeIntervalSince(lastTelemetryFlushAt) >= 0.25 {
+                flushPendingTelemetriesNow()
+            } else if telemetryFlushTask == nil {
+                telemetryFlushTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    self?.flushPendingTelemetriesNow()
+                }
+            }
         case .workbench(let rows):
             workbenchGeneration += 1
             setWorkbench(rows)
@@ -1667,41 +1757,82 @@ public final class CliAgentsModel {
             } else { listBatch?.sessions.append(contentsOf: sessions) }
         case .list(let newDevices, let newSessions):
             listBatch = nil
+            let wasLoaded = loaded
             summarySettingsRevision &+= 1
-            timelineRevision &+= 1
             generation += 1
-            if devices != newDevices { devices = newDevices }
-            if sessions != newSessions { sessions = newSessions }
+            let devicesChanged = devices != newDevices
+            if devicesChanged { devices = newDevices }
+            let sessionsChanged = sessions != newSessions
+            if sessionsChanged { sessions = newSessions }
             // the requests of every session that has some follow this list
-            requests.dropOpen()
-            loaded = true; loadError = nil
+            var requestsChanged = false
+            if requests.records.values.contains(where: { $0.contains { !$0.closed } }) {
+                var nextRequests = requests
+                nextRequests.dropOpen()
+                if nextRequests != requests {
+                    requests = nextRequests
+                    requestsChanged = true
+                }
+            }
+            if !loaded { loaded = true }
+            if loadError != nil { loadError = nil }
+            let changed = !wasLoaded || devicesChanged || sessionsChanged || requestsChanged
+            if changed {
+                touch()
+                timelineRevision &+= 1
+            }
             settleLaunches()
-            evaluateNotifications()
+            if changed || previousStates == nil { evaluateNotifications() }
+            if requestsChanged || !requests.records.isEmpty { scheduleExpiry() }
         case .listDelta(let upserts, let removes, let newDevices, let settingsChanged):
             if let batch = listBatch {
                 apply(.list(devices: batch.devices, sessions: batch.sessions + upserts))
                 return
             }
             if settingsChanged { summarySettingsRevision &+= 1 }
-            timelineRevision &+= 1
             generation += 1
             var next = sessions
-            for session in upserts {
-                if let at = next.firstIndex(where: { $0.key == session.key }) { next[at] = session } else { next.append(session) }
+            if upserts.count > 4 {
+                var indexByKey = Dictionary(next.enumerated().map { ($1.key, $0) }, uniquingKeysWith: { first, _ in first })
+                for session in upserts {
+                    if let at = indexByKey[session.key] {
+                        next[at] = session
+                    } else {
+                        indexByKey[session.key] = next.count
+                        next.append(session)
+                    }
+                }
+            } else {
+                for session in upserts {
+                    if let at = next.firstIndex(where: { $0.key == session.key }) { next[at] = session } else { next.append(session) }
+                }
             }
             if !removes.isEmpty {
                 let gone = Set(removes)
                 for key in gone { discardTranscript(key) }
                 next.removeAll { gone.contains($0.key) }
             }
-            if sessions != next { sessions = next }
-            if let newDevices, devices != newDevices { devices = newDevices }
+            let sessionsChanged = sessions != next
+            if sessionsChanged { sessions = next }
+            let devicesChanged: Bool
+            if let newDevices, devices != newDevices {
+                devices = newDevices
+                devicesChanged = true
+            } else {
+                devicesChanged = false
+            }
+            let changed = sessionsChanged || devicesChanged
+            if changed {
+                touch()
+                timelineRevision &+= 1
+            }
             settleLaunches()
-            evaluateNotifications()
+            if changed { evaluateNotifications() }
+            if changed && !requests.records.isEmpty { scheduleExpiry() }
         case .cachedItems(let key, let items, let more, let snapshot, let epoch, let view):
             fragments[key] = nil
             guard authorized, let scope = authorizedScope, let generation = openGeneration[key], view == nil || view == "conversation" else { return }
-            var t = transcript(key)
+            var t = pendingTranscripts.removeValue(forKey: key) ?? transcript(key)
             if let epoch, epoch < t.epoch { return }
             let prior = cachedTails[key].flatMap { $0.view == view ? $0 : nil }
             let cached = Dictionary(zip(prior?.marks ?? [], prior?.items ?? []), uniquingKeysWith: { _, last in last })
@@ -1717,8 +1848,9 @@ public final class CliAgentsModel {
             Task {
                 guard authorized, openGeneration[key] == generation else { return }
                 await stream?.updateSessionKnown(key, known: snapshot)
+                let persistable = await Task.detached(priority: .utility) { tail.persistable }.value
                 guard authorized, openGeneration[key] == generation else { return }
-                await contentCache.enqueue(tail.persistable, scope: scope, key: "cli-tail:" + key)
+                await contentCache.enqueue(persistable, scope: scope, key: "cli-tail:" + key)
                 if view == nil, more, openGeneration[key] == generation { await fillEarlierTurns(key) }
                 if openGeneration[key] == generation { await refreshTranslationEnabled(key) }
             }
@@ -1737,7 +1869,7 @@ public final class CliAgentsModel {
             let epoch = batch?.epoch ?? tailEpoch
             let view = batch?.view ?? tailView
             let removeIds = (batch?.removeIds ?? []) + (tailRemoveIds ?? [])
-            var t = transcript(key)
+            var t = pendingTranscripts[key] ?? transcript(key)
             guard view == nil || view == "conversation", (epoch ?? t.epoch) >= t.epoch else { return }
             if let tailEpoch, tailEpoch != epoch { reloadTranscript(key); return }
             if let tailView, tailView != view { reloadTranscript(key); return }
@@ -1753,7 +1885,7 @@ public final class CliAgentsModel {
                 t.epoch = synced.epoch; t.items = synced.items; t.more = synced.more
                 t.loaded = true; t.error = nil
             }
-            publishTranscript(t, key: key, savePage: reset)
+            publishTranscript(t, key: key, savePage: reset, immediate: reset)
             let prefetch = view == nil && reset && t.more
             if first || prefetch {
                 Task {
@@ -1763,10 +1895,22 @@ public final class CliAgentsModel {
                 }
             }
         case .requests(let key, let list):
-            requests.setPending(key, list)
-            evaluateNotifications()
+            var nextRequests = requests
+            nextRequests.setPending(key, list)
+            if nextRequests != requests {
+                requests = nextRequests
+                touch()
+                evaluateNotifications()
+                scheduleExpiry()
+            }
         case .requestResolved(let key, let id, let by):
-            requests.resolve(key, id, by: by)
+            var nextRequests = requests
+            nextRequests.resolve(key, id, by: by)
+            if nextRequests != requests {
+                requests = nextRequests
+                touch()
+                scheduleExpiry()
+            }
         case .summary, .pong, .termOpened, .termSize, .termClosed, .error:
             break
         }

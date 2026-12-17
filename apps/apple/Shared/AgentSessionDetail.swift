@@ -429,7 +429,7 @@ struct AgentSessionDetail: View {
         let leadTitle: String = workerBinding.flatMap { b in
             model.sessions.first(where: { $0.key == b.run.leadKey }).map { model.displayTitle(for: $0) } ?? b.run.title
         } ?? ""
-        let sideCount = model.sideSessions(of: key).count
+        let sideCount = model.sideSessionCount(of: key)
 
         let canForkCliSession: Bool = {
             guard !CliLaunches.isLaunchKey(session.key),
@@ -506,7 +506,6 @@ struct AgentSessionDetail: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .id(key)
             .agentFileLinks(model: model, key: key)
             .onChange(of: workspace.cliTranslationState, initial: true) { _, settings in
                 if let settings { model.applyTranslationEnabled(settings.version > 0 && settings.available, version: settings.version) }
@@ -1642,6 +1641,7 @@ private struct AgentTranscript: View {
     @State private var imageGallery: AgentImageGallerySelection?
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.isEnabled) private var isEnabled
     @State private var findOpen = false
     @State private var findQuery = ""
     @State private var findFocusTick = 0
@@ -1668,7 +1668,7 @@ private struct AgentTranscript: View {
         let duration = CliTranscript.formatWorkDuration(turn.info.durationMs)
         guard !pages.isEmpty || canOpen || (turn.conclusion != nil && duration != nil) else { return nil }
         let target = CliAgentsModel.ExecutionTarget(key: key, turnId: turn.id, epoch: epoch)
-        return AgentTurnFooter(pages: pages, duration: duration, open: canOpen ? { openExecution(target) } : nil)
+        return AgentTurnFooter(pages: pages, duration: duration, target: canOpen ? target : nil, open: canOpen ? { openExecution(target) } : nil)
     }
 
     private func presentation(_ t: CliAgentsModel.Transcript, direct: [AgentPendingSend], pendingCodexTurn: Bool) -> Presentation {
@@ -2056,7 +2056,7 @@ private struct AgentTranscript: View {
         }
         #if os(macOS)
         .onReceive(NotificationCenter.default.publisher(for: .nexSessionFind)) { _ in
-            guard controlActiveState == .key, !executionVisible else { return }
+            guard isEnabled, controlActiveState == .key, !executionVisible else { return }
             findOpen = true
             findFocusTick += 1
         }
@@ -2501,7 +2501,9 @@ private struct AgentTranscript: View {
         } else { startRevision = nil }
         let canTranslate = translate && !block.id.hasPrefix("after-guide:") && !guides.contains(where: { $0.tail?.id == block.id })
         let settled = translatable.contains(block.id)
+        let revisionTag: String? = startRevision != nil ? target.map { "\($0.key)|\($0.epoch)|\($0.turnID)|\($0.messageID)" } : nil
         return AgentBlockView(
+            sessionKey: key,
             block: block,
             guideStatus: guideStatus,
             loadImage: model.downloadImage,
@@ -2516,6 +2518,8 @@ private struct AgentTranscript: View {
             debounceTranslate: !settled && running,
             actions: conclusions.contains(block.id),
             selectedMessageID: $selectedMessageID,
+            isSelected: selectedMessageID == block.id,
+            revisionTag: revisionTag,
             startRevision: startRevision,
             onSelectSession: onSelectSession,
             branching: branching,
@@ -2523,6 +2527,7 @@ private struct AgentTranscript: View {
             onNote: conclusions.contains(block.id) ? onNote : nil,
             footer: footer
         )
+        .equatable()
     }
 }
 
@@ -2667,10 +2672,29 @@ private struct AgentReplyActionLabel: View {
     }
 }
 
-private struct AgentTurnFooter: View {
+private struct AgentTurnFooter: View, Equatable {
+    struct Identity: Equatable, Sendable {
+        let pages: [String]
+        let duration: String?
+        let target: CliAgentsModel.ExecutionTarget?
+        let hasOpen: Bool
+    }
+
     let pages: [String]
     let duration: String?
     let open: (() -> Void)?
+    let identity: Identity
+
+    init(pages: [String], duration: String?, target: CliAgentsModel.ExecutionTarget? = nil, open: (() -> Void)?) {
+        self.pages = pages
+        self.duration = duration
+        self.open = open
+        self.identity = Identity(pages: pages, duration: duration, target: target, hasOpen: open != nil)
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.identity == rhs.identity
+    }
 
     var body: some View {
         if !pages.isEmpty { AgentPageCards(paths: pages) }
@@ -2692,25 +2716,103 @@ private struct AgentTurnFooter: View {
 
 private enum AgentTranslateTrigger: Equatable { case auto, settled, manual }
 
-private struct AgentBlockView: View {
+private struct AgentBlockView: View, Equatable {
+    let sessionKey: CliSessionKey
     let block: CliBlock
-    var guideStatus: String? = nil
+    let guideStatus: String?
     let loadImage: (String) async throws -> Data
-    var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
-    var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
-    var translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?
-    var persistedVerdict: CliTranslationVerdict? = nil
-    var translationVersion: Int = 0
-    var autoTranslate = true
-    var debounceTranslate = false
-    var actions = true
+    let loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))?
+    let loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))?
+    let translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?
+    let persistedVerdict: CliTranslationVerdict?
+    let translationVersion: Int
+    let autoTranslate: Bool
+    let debounceTranslate: Bool
+    let actions: Bool
     @Binding var selectedMessageID: String?
-    var startRevision: (() -> Void)?
-    var onSelectSession: ((CliSessionKey) -> Void)?
-    var branching = false
-    var branch: ((String) -> Void)?
-    var onNote: ((CliItem) -> Void)?
-    var footer: AgentTurnFooter? = nil
+    let isSelected: Bool
+    let revisionTag: String?
+    let startRevision: (() -> Void)?
+    let onSelectSession: ((CliSessionKey) -> Void)?
+    let branching: Bool
+    let branch: ((String) -> Void)?
+    let onNote: ((CliItem) -> Void)?
+    let footer: AgentTurnFooter?
+    private let hasTranslate: Bool
+    private let hasOnSelectSession: Bool
+    private let hasBranch: Bool
+    private let hasOnNote: Bool
+    private let footerIdentity: AgentTurnFooter.Identity?
+
+    init(
+        sessionKey: CliSessionKey,
+        block: CliBlock,
+        guideStatus: String? = nil,
+        loadImage: @escaping (String) async throws -> Data,
+        loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil,
+        loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil,
+        translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?,
+        persistedVerdict: CliTranslationVerdict? = nil,
+        translationVersion: Int = 0,
+        autoTranslate: Bool = true,
+        debounceTranslate: Bool = false,
+        actions: Bool = true,
+        selectedMessageID: Binding<String?>,
+        isSelected: Bool,
+        revisionTag: String? = nil,
+        startRevision: (() -> Void)?,
+        onSelectSession: ((CliSessionKey) -> Void)?,
+        branching: Bool = false,
+        branch: ((String) -> Void)?,
+        onNote: ((CliItem) -> Void)?,
+        footer: AgentTurnFooter? = nil
+    ) {
+        self.sessionKey = sessionKey
+        self.block = block
+        self.guideStatus = guideStatus
+        self.loadImage = loadImage
+        self.loadOriginalImage = loadOriginalImage
+        self.loadVideo = loadVideo
+        self.translate = translate
+        self.persistedVerdict = persistedVerdict
+        self.translationVersion = translationVersion
+        self.autoTranslate = autoTranslate
+        self.debounceTranslate = debounceTranslate
+        self.actions = actions
+        self._selectedMessageID = selectedMessageID
+        self.isSelected = isSelected
+        self.revisionTag = revisionTag
+        self.startRevision = startRevision
+        self.onSelectSession = onSelectSession
+        self.branching = branching
+        self.branch = branch
+        self.onNote = onNote
+        self.footer = footer
+        self.hasTranslate = translate != nil
+        self.hasOnSelectSession = onSelectSession != nil
+        self.hasBranch = branch != nil
+        self.hasOnNote = onNote != nil
+        self.footerIdentity = footer?.identity
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessionKey == rhs.sessionKey
+            && lhs.block == rhs.block
+            && lhs.guideStatus == rhs.guideStatus
+            && lhs.persistedVerdict == rhs.persistedVerdict
+            && lhs.translationVersion == rhs.translationVersion
+            && lhs.autoTranslate == rhs.autoTranslate
+            && lhs.debounceTranslate == rhs.debounceTranslate
+            && lhs.actions == rhs.actions
+            && lhs.isSelected == rhs.isSelected
+            && lhs.revisionTag == rhs.revisionTag
+            && lhs.branching == rhs.branching
+            && lhs.hasTranslate == rhs.hasTranslate
+            && lhs.hasOnSelectSession == rhs.hasOnSelectSession
+            && lhs.hasBranch == rhs.hasBranch
+            && lhs.hasOnNote == rhs.hasOnNote
+            && lhs.footerIdentity == rhs.footerIdentity
+    }
 
     var body: some View {
         switch block {
@@ -2726,7 +2828,7 @@ private struct AgentBlockView: View {
                     Spacer(minLength: 40)
                     VStack(alignment: .trailing, spacing: 2) {
                         if sent {
-                            let selected = selectedMessageID == item.id
+                            let selected = isSelected
                             let toggle = { selectedMessageID = selected ? nil : item.id }
                             // Keep preview links, media buttons and text selection inside the bubble interactive.
                             bubble
@@ -3036,6 +3138,7 @@ struct AgentExecutionDetails: View {
     @State private var olderAnchor: String?
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.isEnabled) private var isEnabled
     @FocusState private var searchFocused: Bool
     #endif
 
@@ -3061,7 +3164,7 @@ struct AgentExecutionDetails: View {
                     #if os(macOS)
                     .focused($searchFocused)
                     .onReceive(NotificationCenter.default.publisher(for: .nexSessionFind)) { _ in
-                        if controlActiveState == .key { searchFocused = true }
+                        if isEnabled, controlActiveState == .key { searchFocused = true }
                     }
                     #endif
                 if !query.isEmpty {

@@ -364,6 +364,8 @@ private struct LiveWorkingCommandText: View {
     var mutedColor: Color = Theme.nexAgentMuted
     var inkColor: Color = Theme.nexAgentInk
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.scenePhase) private var scenePhase
     @State private var displayedText: String
     @State private var swapOpacity: Double = 1.0
     @State private var swapOffsetY: CGFloat = 0
@@ -378,13 +380,13 @@ private struct LiveWorkingCommandText: View {
 
     var body: some View {
         Group {
-            if reduceMotion {
+            if reduceMotion || !isEnabled || scenePhase != .active {
                 Text(displayedText)
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(mutedColor)
                     .lineLimit(1)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { context in
                     let p = (context.date.timeIntervalSinceReferenceDate / 2.4).truncatingRemainder(dividingBy: 1.0)
                     let center = -0.35 + p * 1.70
                     let base = mutedColor.opacity(0.88)
@@ -461,6 +463,8 @@ struct AgentWorkingRow: View {
     var preview: String? = nil
     var openDetails: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -480,36 +484,37 @@ struct AgentWorkingRow: View {
     }
 
     private var indicator: some View {
-        HStack(spacing: 9) {
+        let paused = reduceMotion || !isEnabled || scenePhase != .active
+        return HStack(spacing: 9) {
             if engine == .claude {
-                if reduceMotion {
+                if paused {
                     ClaudeEmberStarburst(size: 22, staticMode: true, time: 0)
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
                         ClaudeEmberStarburst(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
             } else if engine == .codex {
-                if reduceMotion {
+                if paused {
                     CodexStepBlossom(size: 21, staticMode: true, time: 0)
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
                         CodexStepBlossom(size: 21, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
             } else if engine == .agy {
-                if reduceMotion {
+                if paused {
                     GeminiStepSparkle(size: 22, staticMode: true, time: 0)
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
                         GeminiStepSparkle(size: 22, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
             } else {
-                if reduceMotion {
+                if paused {
                     NexAgentCompanionThinking(size: 23, staticMode: true, time: 0)
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
                         NexAgentCompanionThinking(size: 23, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
@@ -604,13 +609,15 @@ struct NexBotThinkingRow: View {
     let name: String
     let phrase: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         HStack(spacing: 10) {
-            if reduceMotion {
+            if reduceMotion || !isEnabled || scenePhase != .active {
                 NexBotCompanionThinking(size: 24, staticMode: true, time: 0)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
                     NexBotCompanionThinking(size: 24, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
                 }
             }

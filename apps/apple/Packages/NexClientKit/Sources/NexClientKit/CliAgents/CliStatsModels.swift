@@ -127,7 +127,7 @@ public struct CliStatsSummary: Decodable, Sendable {
     public let estimatedSavings: [CliStatsEstimatedCost]?
 }
 
-public struct CliStatsCalendarDay: Decodable, Sendable, Identifiable {
+public struct CliStatsCalendarDay: Decodable, Sendable, Equatable, Identifiable {
     public var id: String { date }
     public let date: String
     public let totalTokens: Int

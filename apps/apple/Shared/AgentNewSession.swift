@@ -454,6 +454,7 @@ struct AgentNewSessionPage: View {
                         brandHeader
                         if !calendarDays.isEmpty {
                             AgentTokenCalendarView(days: calendarDays, streak: streakDays, compact: true, onSelectDate: onOpenStatsDate)
+                                .equatable()
                                 .frame(maxWidth: 780)
                                 .padding(.horizontal, 20)
                         }
@@ -489,6 +490,7 @@ struct AgentNewSessionPage: View {
                                 pushedStatsDate = date
                             }
                         }
+                        .equatable()
                         .frame(maxWidth: 780)
                         .padding(.horizontal, 12)
                     }

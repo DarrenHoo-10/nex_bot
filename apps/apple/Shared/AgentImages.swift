@@ -122,7 +122,7 @@ struct AgentComposerAdd: View {
                         let ext = ChatAttachment.videoExtensions.contains(rawExt) ? rawExt : "mov"
                         addVideo("视频\(index + 1).\(ext)", bytes: bytes)
                     } else if let data = try? await item.loadTransferable(type: Data.self) {
-                        add("照片\(index + 1).jpg", bytes: data)
+                        await addAsync("照片\(index + 1).jpg", bytes: data)
                     }
                 }
             }
@@ -142,6 +142,7 @@ struct AgentComposerAdd: View {
 
     private func importAttachments(_ urls: [URL]) {
         var firstError: String?
+        var pendingImages: [(name: String, bytes: Data)] = []
         for url in urls {
             error = ""
             let permitted = url.startAccessingSecurityScopedResource()
@@ -159,27 +160,30 @@ struct AgentComposerAdd: View {
             let maxBytes = isVideo ? ChatAttachment.maxVideoBytes : isImage ? 32 * 1024 * 1024 : CoreClient.cliMaxAttachBytes
             let tooLarge = isVideo ? ChatAttachment.videoTooLargeMessage : isImage ? "图片不能超过 32 MB" : "单个附件不能超过 8 MB"
             if let size = resource?.fileSize, size > maxBytes { error = tooLarge; continue }
-            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else {
+            guard let bytes = try? Data(contentsOf: url, options: isImage ? [] : .mappedIfSafe), !bytes.isEmpty else {
                 error = "无法读取文件 \(name)"
                 continue
             }
             if bytes.count > maxBytes { error = tooLarge; continue }
             if isVideo { addVideo(name, bytes: bytes) }
-            else if isImage { add(name, bytes: bytes) }
+            else if isImage { pendingImages.append((name, bytes)) }
             else if let files { files.wrappedValue.append(CliFileUpload(name: name, data: bytes)) }
             else { error = "请选择图片或视频" }
         }
         error = firstError ?? ""
+        if !pendingImages.isEmpty {
+            Self.enqueueImages(pendingImages, images: $images, error: $error, preserveExistingError: firstError != nil)
+        }
     }
 
     private func paste() {
-        if !Self.pasteImageFromClipboard(to: &images, error: &error, requireImageOnly: false) {
+        if !Self.pasteImageFromClipboard(images: $images, error: $error, requireImageOnly: false) {
             error = "剪贴板里没有可用的图片"
         }
     }
 
-    private func add(_ name: String, bytes: Data) {
-        Self.append(name: name, bytes: bytes, to: &images, error: &error)
+    private func addAsync(_ name: String, bytes: Data) async {
+        await Self.appendAsync(name: name, bytes: bytes, images: $images, error: $error)
     }
 
     private func addVideo(_ name: String, bytes: Data) {
@@ -192,32 +196,36 @@ struct AgentComposerAdd: View {
     /// When `requireImageOnly` is true (direct Cmd+V inside the text box), plain-text clipboards return false
     /// so text paste continues normally.
     @discardableResult
-    static func pasteImageFromClipboard(to images: inout [CliImageUpload], error: inout String, requireImageOnly: Bool = false) -> Bool {
+    static func pasteImageFromClipboard(images: Binding<[CliImageUpload]>, error: Binding<String>, requireImageOnly: Bool = false) -> Bool {
         #if os(iOS)
         guard let bytes = UIPasteboard.general.image?.pngData() else { return false }
-        append(name: "粘贴的图片.png", bytes: bytes, to: &images, error: &error)
+        enqueueImages([("粘贴的图片.png", bytes)], images: images, error: error)
         return true
         #else
         let clipboard = NSPasteboard.general
         let files = (clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
         let media = files.filter { imageExtensions.contains($0.pathExtension.lowercased()) || ChatAttachment.isVideoFileName($0.lastPathComponent) }
         if !media.isEmpty {
+            var pendingImages: [(name: String, bytes: Data)] = []
             for url in media {
                 let isVideo = ChatAttachment.isVideoFileName(url.lastPathComponent)
                 let maxSize = isVideo ? ChatAttachment.maxVideoBytes : 32 * 1024 * 1024
                 if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maxSize {
-                    error = isVideo ? ChatAttachment.videoTooLargeMessage : "图片不能超过 32 MB"
+                    error.wrappedValue = isVideo ? ChatAttachment.videoTooLargeMessage : "图片不能超过 32 MB"
                     continue
                 }
-                guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe), !bytes.isEmpty else {
-                    error = isVideo ? "无法读取所选视频" : "无法读取所选图片"
+                guard let bytes = try? Data(contentsOf: url, options: isVideo ? .mappedIfSafe : []), !bytes.isEmpty else {
+                    error.wrappedValue = isVideo ? "无法读取所选视频" : "无法读取所选图片"
                     continue
                 }
                 if isVideo {
-                    appendVideo(name: url.lastPathComponent, bytes: bytes, to: &images, error: &error)
+                    appendVideo(name: url.lastPathComponent, bytes: bytes, to: &images.wrappedValue, error: &error.wrappedValue)
                 } else {
-                    append(name: url.lastPathComponent, bytes: bytes, to: &images, error: &error)
+                    pendingImages.append((url.lastPathComponent, bytes))
                 }
+            }
+            if !pendingImages.isEmpty {
+                enqueueImages(pendingImages, images: images, error: error, preserveExistingError: !error.wrappedValue.isEmpty)
             }
             return true
         }
@@ -225,7 +233,7 @@ struct AgentComposerAdd: View {
             return false
         }
         guard files.isEmpty, let bytes = clipboard.data(forType: .png) ?? clipboard.data(forType: .tiff) else { return false }
-        append(name: "粘贴的图片.png", bytes: bytes, to: &images, error: &error)
+        enqueueImages([("粘贴的图片.png", bytes)], images: images, error: error)
         return true
         #endif
     }
@@ -238,26 +246,74 @@ struct AgentComposerAdd: View {
         error = ""
     }
 
-    static func append(name: String, bytes: Data, to images: inout [CliImageUpload], error: inout String) {
-        guard images.count < ChatAttachment.maxCount else { error = "最多添加 5 张图片"; return }
-        guard !bytes.isEmpty, bytes.count <= 32 * 1024 * 1024 else { error = "图片不能超过 32 MB"; return }
-        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { error = "无法读取所选图片"; return }
+    private static func enqueueImages(
+        _ items: [(name: String, bytes: Data)],
+        images: Binding<[CliImageUpload]>,
+        error: Binding<String>,
+        preserveExistingError: Bool = false
+    ) {
+        Task {
+            for item in items {
+                await appendAsync(name: item.name, bytes: item.bytes, images: images, error: error, preserveExistingError: preserveExistingError)
+            }
+        }
+    }
+
+    private static func appendAsync(
+        name: String,
+        bytes: Data,
+        images: Binding<[CliImageUpload]>,
+        error: Binding<String>,
+        preserveExistingError: Bool = false
+    ) async {
+        guard images.wrappedValue.count < ChatAttachment.maxCount else {
+            if !preserveExistingError || error.wrappedValue.isEmpty { error.wrappedValue = "最多添加 5 张图片" }
+            return
+        }
+        guard !bytes.isEmpty, bytes.count <= 32 * 1024 * 1024 else {
+            if !preserveExistingError || error.wrappedValue.isEmpty { error.wrappedValue = "图片不能超过 32 MB" }
+            return
+        }
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.compressImage(name: name, bytes: bytes)
+        }.value
+        guard let upload = result.upload else {
+            if !preserveExistingError || error.wrappedValue.isEmpty { error.wrappedValue = result.error }
+            return
+        }
+        guard images.wrappedValue.count < ChatAttachment.maxCount else {
+            if !preserveExistingError || error.wrappedValue.isEmpty { error.wrappedValue = "最多添加 5 张图片" }
+            return
+        }
+        images.wrappedValue.append(upload)
+        if !preserveExistingError { error.wrappedValue = "" }
+    }
+
+    nonisolated private static func compressImage(name: String, bytes: Data) -> (upload: CliImageUpload?, error: String) {
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { return (nil, "无法读取所选图片") }
         for edge in [1920, 1440, 1024, 640] {
             let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                            kCGImageSourceThumbnailMaxPixelSize: edge] as CFDictionary
             let buffer = NSMutableData()
             guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options),
                   let output = CGImageDestinationCreateWithData(buffer, UTType.jpeg.identifier as CFString, 1, nil) else {
-                error = "无法读取所选图片"; return
+                return (nil, "无法读取所选图片")
             }
             CGImageDestinationAddImage(output, image, [kCGImageDestinationLossyCompressionQuality: 0.8,
                                                  kCGImageDestinationBackgroundColor: CGColor(gray: 1, alpha: 1)] as CFDictionary)
             guard CGImageDestinationFinalize(output), buffer.length > 0, buffer.length <= 512 * 1024 else { continue }
-            images.append(.init(name: (name as NSString).deletingPathExtension + ".jpg", data: buffer as Data))
-            error = ""
-            return
+            return (.init(name: (name as NSString).deletingPathExtension + ".jpg", data: buffer as Data), "")
         }
-        error = "图片压缩失败"
+        return (nil, "图片压缩失败")
+    }
+
+    static func append(name: String, bytes: Data, to images: inout [CliImageUpload], error: inout String) {
+        guard images.count < ChatAttachment.maxCount else { error = "最多添加 5 张图片"; return }
+        guard !bytes.isEmpty, bytes.count <= 32 * 1024 * 1024 else { error = "图片不能超过 32 MB"; return }
+        let result = Self.compressImage(name: name, bytes: bytes)
+        guard let upload = result.upload else { error = result.error; return }
+        images.append(upload)
+        error = ""
     }
 }
 
@@ -301,7 +357,7 @@ private struct AgentMacImagePasteModifier: ViewModifier {
             .onAppear {
                 box.active = active
                 box.paste = {
-                    AgentComposerAdd.pasteImageFromClipboard(to: &imagesBinding.wrappedValue, error: &errorBinding.wrappedValue, requireImageOnly: true)
+                    AgentComposerAdd.pasteImageFromClipboard(images: imagesBinding, error: errorBinding, requireImageOnly: true)
                 }
                 box.install()
             }

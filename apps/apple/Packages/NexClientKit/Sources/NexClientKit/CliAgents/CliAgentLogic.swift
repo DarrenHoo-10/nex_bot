@@ -71,14 +71,28 @@ public enum CliSessions {
     }
 
     /// The form paths are compared in: no Windows long-path prefix, one separator, no trailing slash, lower case.
+    private static let slashRunRegex = try! NSRegularExpression(pattern: #"[\\/]+"#)
+    private static let trailingSlashRegex = try! NSRegularExpression(pattern: #"[\\/]+$"#)
+    private static let driveRootRegex = try! NSRegularExpression(pattern: #"^[a-zA-Z]:$"#)
+    private static let codexScratchRegex = try! NSRegularExpression(pattern: #"/documents/codex/\d{4}-\d{2}-\d{2}(?:/|$)"#)
+    private static let zcodeScratchRegex = try! NSRegularExpression(pattern: #"/\.zcode/workspace/(?:default|\d{10,}-[0-9a-f]{6,}(?:-[0-9a-f]+)*)(?:/|$)"#)
+    private static let claudeWorktreeRootRegex = try! NSRegularExpression(pattern: #"^(.*?)[\\/]\.claude[\\/]worktrees(?:[\\/]|$)"#, options: .caseInsensitive)
+    private static let nexbotWorktreeRootRegex = try! NSRegularExpression(pattern: #"^(.*?)[\\/]\.nexbot-worktrees[\\/]([^\\/]+)(?:[\\/]|$)"#, options: .caseInsensitive)
+    private static let worktreeNameRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)"#, options: .caseInsensitive),
+        try! NSRegularExpression(pattern: #"[\\/]\.nexbot-worktrees[\\/][^\\/]+[\\/]([^\\/]+)"#, options: .caseInsensitive),
+    ]
+    private static let zhCNLocale = Locale(identifier: "zh-CN")
+
+    private static func regexMatches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
     public static func normalizePath(_ path: String) -> String {
-        var value = path
-        if value.lowercased().hasPrefix("\\\\?\\unc\\") {
-            value = "\\\\" + value.dropFirst(8)
-        } else if value.hasPrefix("\\\\?\\") {
-            value = String(value.dropFirst(4))
+        var value = stripLongPath(path)
+        if value.contains("\\") || value.contains("//") {
+            value = slashRunRegex.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: "/")
         }
-        value = value.replacingOccurrences(of: #"[\\/]+"#, with: "/", options: .regularExpression)
         if value.hasSuffix("/") { value.removeLast() }
         return value.lowercased()
     }
@@ -88,40 +102,44 @@ public enum CliSessions {
     public static func isScratchCwd(_ cwd: String) -> Bool {
         if cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         let clean = normalizePath(cwd)
-        if clean.range(of: #"/documents/codex/\d{4}-\d{2}-\d{2}(?:/|$)"#, options: .regularExpression) != nil { return true }
-        if clean.range(of: #"/\.zcode/workspace/(?:default|\d{10,}-[0-9a-f]{6,}(?:-[0-9a-f]+)*)(?:/|$)"#, options: .regularExpression) != nil { return true }
+        if clean.contains("/documents/codex/"), regexMatches(codexScratchRegex, in: clean) { return true }
+        if clean.contains("/.zcode/workspace/"), regexMatches(zcodeScratchRegex, in: clean) { return true }
         return false
     }
 
     /// Drops the Windows long-path prefix (`\\?\D:\x` -> `D:\x`, `\\?\UNC\h\s` -> `\\h\s`).
     public static func stripLongPath(_ path: String) -> String {
-        if path.lowercased().hasPrefix("\\\\?\\unc\\") { return "\\\\" + path.dropFirst(8) }
-        if path.hasPrefix("\\\\?\\") { return String(path.dropFirst(4)) }
-        return path
+        guard path.hasPrefix("\\\\?\\") else { return path }
+        let rest = path.dropFirst(4)
+        if rest.prefix(4).lowercased() == "unc\\" { return "\\\\" + rest.dropFirst(4) }
+        return String(rest)
     }
 
     private static func folderPath(_ path: String) -> String {
         let clean = stripLongPath(path)
-        let trimmed = clean.replacingOccurrences(of: #"[\\/]+$"#, with: "", options: .regularExpression)
-        return trimmed.isEmpty || trimmed.range(of: #"^[a-zA-Z]:$"#, options: .regularExpression) != nil ? clean : trimmed
+        guard clean.last == "/" || clean.last == "\\" else { return clean }
+        let trimmed = trailingSlashRegex.stringByReplacingMatches(in: clean, range: NSRange(clean.startIndex..., in: clean), withTemplate: "")
+        return trimmed.isEmpty || (trimmed.utf8.count == 2 && regexMatches(driveRootRegex, in: trimmed)) ? clean : trimmed
     }
 
     /// The repository root a linked-worktree cwd belongs to (`<root>/.claude/worktrees/<name>`,
     /// `<parent>/.nexbot-worktrees/<repo>/<name>`); any other cwd is its own root.
     public static func worktreeRoot(_ cwd: String) -> String {
         let clean = folderPath(cwd)
+        guard clean.range(of: "worktrees", options: .caseInsensitive) != nil else {
+            return clean.isEmpty ? cwd : clean
+        }
         let sep = clean.contains("\\") ? "\\" : "/"
-        if let regex = try? NSRegularExpression(pattern: #"^(.*?)[\\/]\.claude[\\/]worktrees(?:[\\/]|$)"#, options: .caseInsensitive),
-           let m = regex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
+        let fullRange = NSRange(clean.startIndex..., in: clean)
+        if let m = claudeWorktreeRootRegex.firstMatch(in: clean, range: fullRange),
            let r = Range(m.range(at: 1), in: clean) {
             let root = String(clean[r])
-            if root.isEmpty || root.range(of: #"^[a-zA-Z]:$"#, options: .regularExpression) != nil {
+            if root.isEmpty || (root.utf8.count == 2 && regexMatches(driveRootRegex, in: root)) {
                 return root + sep
             }
             return root
         }
-        if let regex = try? NSRegularExpression(pattern: #"^(.*?)[\\/]\.nexbot-worktrees[\\/]([^\\/]+)(?:[\\/]|$)"#, options: .caseInsensitive),
-           let m = regex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
+        if let m = nexbotWorktreeRootRegex.firstMatch(in: clean, range: fullRange),
            let r1 = Range(m.range(at: 1), in: clean),
            let r2 = Range(m.range(at: 2), in: clean) {
             return "\(clean[r1])\(sep)\(clean[r2])"
@@ -131,9 +149,10 @@ public enum CliSessions {
 
     /// The name of the linked worktree a cwd sits in, or nil.
     public static func worktreeName(_ cwd: String) -> String? {
-        for pattern in [#"[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)"#, #"[\\/]\.nexbot-worktrees[\\/][^\\/]+[\\/]([^\\/]+)"#] {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-               let m = regex.firstMatch(in: cwd, range: NSRange(cwd.startIndex..., in: cwd)),
+        guard cwd.range(of: "worktrees", options: .caseInsensitive) != nil else { return nil }
+        let fullRange = NSRange(cwd.startIndex..., in: cwd)
+        for regex in worktreeNameRegexes {
+            if let m = regex.firstMatch(in: cwd, range: fullRange),
                let r = Range(m.range(at: 1), in: cwd) {
                 return String(cwd[r])
             }
@@ -170,11 +189,12 @@ public enum CliSessions {
             known[s.deviceId] = CliDevice(id: s.deviceId, name: s.deviceId, online: s.online)
             order.append(s.deviceId)
         }
+        let byDevice = Dictionary(grouping: visible, by: \.deviceId)
         let recent: (CliSession, CliSession) -> Bool = { $0.lastActivityAt > $1.lastActivityAt }
         var groups: [CliDeviceGroup] = []
         for id in order {
             guard let device = known[id] else { continue }
-            let mine = visible.filter { $0.deviceId == id }.sorted(by: recent)
+            let mine = (byDevice[id] ?? []).sorted(by: recent)
             var folders: [String: CliFolderGroup] = [:]
             var folderOrder: [String] = []
             // a worktree sits under the repository it was made from; folders that show the same name are one project,
@@ -200,7 +220,7 @@ public enum CliSessions {
         }
         return groups.sorted {
             if $0.device.online != $1.device.online { return $0.device.online }
-            return $0.device.name.compare($1.device.name, locale: Locale(identifier: "zh-CN")) == .orderedAscending
+            return $0.device.name.compare($1.device.name, locale: Self.zhCNLocale) == .orderedAscending
         }
     }
 
@@ -989,9 +1009,20 @@ public enum CliTranscript {
         return unwrapped == text ? text : unwrapped.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let replyMarkerRegex = try! NSRegularExpression(pattern: #"(?:^|\r?\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\r?\n|$)"#, options: .caseInsensitive)
+    private static let quoteChipMarkerRegex = try! NSRegularExpression(pattern: #"@\[Quote(?::|\])"#, options: .caseInsensitive)
+    private static let commandRecordRegex = try! NSRegularExpression(pattern: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#)
+
     public static func hasUserQuoteMarkup(_ text: String) -> Bool {
-        text.range(of: #"(?:^|\r?\n)[ \t]*<!--\s*reply(?:\s+\d+)?\s*-->[ \t]*(?:\r?\n|$)"#, options: [.regularExpression, .caseInsensitive]) != nil
-            || text.range(of: #"@\[Quote(?::|\])"#, options: [.regularExpression, .caseInsensitive]) != nil
+        if text.contains("<!--"),
+           replyMarkerRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+            return true
+        }
+        if text.contains("@["),
+           quoteChipMarkerRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+            return true
+        }
+        return false
     }
 
     /// Parses Claude Code `<!-- reply N -->` quote-replies and Antigravity `@[Quote]` markers into structured parts
@@ -1108,10 +1139,13 @@ public enum CliTranscript {
     /// Splits serialized inline annotations (`引用「...」\n注释：...`) out of a sent user message
     /// while leaving side-chat quotes (`引用「...」\n\n...`) and plain text untouched (same rule as the web client).
     public static func parseSentAnnotations(_ raw: String) -> (text: String, annotations: [CliSentAnnotation]) {
-        let normalized = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        guard normalized.contains(annotationOpen), normalized.contains(annotationMid) else {
+        guard raw.contains(annotationOpen), raw.contains("注释：") else {
+            return (raw, [])
+        }
+        let normalized = raw.contains("\r")
+            ? raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : raw
+        guard normalized.contains(annotationMid) else {
             return (raw, [])
         }
         var annotations: [CliSentAnnotation] = []
@@ -1297,12 +1331,15 @@ public enum CliTranscript {
     /// A user record that is only a CLI command's bookkeeping (same rule as the web client).
     /// "[Request interrupted by user]", or "… for tool use" when the turn was stopped at a tool (same rule as the web client).
     public static func isInterruptRecord(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).range(of: #"^\[Request interrupted by user(?: for tool use)?\]$"#, options: .regularExpression) != nil
+        guard text.contains("Request interrupted by user") else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "[Request interrupted by user]" || trimmed == "[Request interrupted by user for tool use]"
     }
 
     public static func isCommandRecord(_ text: String) -> Bool {
-        CliCompact.instructions(in: text) != nil ||
-            text.range(of: #"^\s*(?:<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?</\1>\s*)+$"#, options: .regularExpression) != nil
+        if CliCompact.instructions(in: text) != nil { return true }
+        guard text.contains("<") else { return false }
+        return commandRecordRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
     /// Why a model call failed, in a few words, for an error the CLI recorded ("API Error: …"); nil for any other notice.
@@ -1377,11 +1414,19 @@ public struct CliRequestStore: Sendable, Equatable {
     public init() {}
 
     private mutating func put(_ key: CliSessionKey, _ list: [CliRequestRecord]) {
-        if list.isEmpty { records[key] = nil; return }
+        if list.isEmpty {
+            if records[key] != nil { records.removeValue(forKey: key) }
+            return
+        }
         let closed = list.filter(\.closed)
-        if closed.count <= Self.closedKeep { records[key] = list; return }
-        let drop = Set(closed.prefix(closed.count - Self.closedKeep).map(\.id))
-        records[key] = list.filter { !(drop.contains($0.id) && $0.closed) }
+        let finalList: [CliRequestRecord]
+        if closed.count <= Self.closedKeep {
+            finalList = list
+        } else {
+            let drop = Set(closed.prefix(closed.count - Self.closedKeep).map(\.id))
+            finalList = list.filter { !(drop.contains($0.id) && $0.closed) }
+        }
+        if records[key] != finalList { records[key] = finalList }
     }
 
     /// `requests` of a session is its whole pending list: it replaces the open cards. A card this app closed stays closed.
@@ -1405,7 +1450,7 @@ public struct CliRequestStore: Sendable, Equatable {
     public mutating func dropOpen() {
         var next: [CliSessionKey: [CliRequestRecord]] = [:]
         for (key, list) in records { let closed = list.filter(\.closed); if !closed.isEmpty { next[key] = closed } }
-        records = next
+        if next != records { records = next }
     }
 
     private mutating func close(_ key: CliSessionKey, _ id: String, by: CliResolvedBy?, decision: CliDecision?, always: Bool = false) {

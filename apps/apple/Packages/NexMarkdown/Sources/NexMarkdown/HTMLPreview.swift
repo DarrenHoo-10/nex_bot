@@ -10,11 +10,11 @@ public enum HTMLPreviewPart: Equatable, Sendable {
 /// is never interpolated into the trusted shell or evaluated in its context.
 public enum HTMLPreview {
     public static let sourceLimit = 500_000
-    public static var shell: String {
+    public static let shell: String = {
         guard let url = Bundle.module.url(forResource: "html-preview", withExtension: "html"),
               let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
         return text
-    }
+    }()
 
     public static func parts(_ source: String) -> [HTMLPreviewPart] {
         guard source.contains("html-preview") else { return [.markdown(source)] }

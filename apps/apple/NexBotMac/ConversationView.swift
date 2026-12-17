@@ -38,7 +38,7 @@ struct ConversationView: View {
 
     private var conversation: ConversationStore { workspace.conversation(for: botID) }
     private var bot: Bot? { workspace.bot(botID) }
-    private var isActive: Bool { activeState == .key && scenePhase == .active }
+    private var isActive: Bool { activeState == .key && scenePhase == .active && ui.page == .conversation }
     private var isMainChatActive: Bool { isActive && openTopicID == nil }
     private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID } }
 
@@ -369,13 +369,14 @@ private struct MessageList: View {
                                 if focusedID == nil && message.id == conversation.unreadAnchorID {
                                     UnreadDivider()
                                 }
-                                MessageRow(message: message, bot: bot, workspace: workspace, actionMessageID: $actionMessageID, joined: joined,
+                                MessageRow(message: message, bot: bot, workspace: workspace, actionMessageID: $actionMessageID, isSelected: actionMessageID == message.id, joined: joined,
                                            groupEnd: MessageGrouping.ends(message, next: nextMsg), hasJobReply: hasJobReply,
                                            onOpenImage: onOpenImage,
                                            onOpenGallery: { clickedLink, clickedImage, clickedData in
                                                openConversationGallery(messageID: message.id, link: clickedLink, image: clickedImage, data: clickedData)
                                            },
                                            onOpenVideo: onOpenVideo)
+                                    .equatable()
                                     .overlay {
                                         if message.id == focusedID {
                                             RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.primary, lineWidth: 2)
@@ -771,19 +772,59 @@ private struct AssistantFrame<Content: View>: View {
     }
 }
 
-private struct MessageRow: View {
+private struct MessageRow: View, Equatable {
     let message: AgentMessage
     let bot: Bot?
     let workspace: WorkspaceStore
     @Binding var actionMessageID: String?
+    let isSelected: Bool
     /// Continues the previous reply's group: a small gap and no avatar above it.
-    var joined = false
+    let joined: Bool
     /// Last message of its group: it carries the avatar and the time.
-    var groupEnd = true
-    var hasJobReply = false
+    let groupEnd: Bool
+    let hasJobReply: Bool
     let onOpenImage: (ChatImagePreview) -> Void
-    var onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)? = nil
+    let onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)?
     let onOpenVideo: (ChatVideoPreview) -> Void
+    private let hasOpenGallery: Bool
+
+    init(
+        message: AgentMessage,
+        bot: Bot?,
+        workspace: WorkspaceStore,
+        actionMessageID: Binding<String?>,
+        isSelected: Bool,
+        joined: Bool = false,
+        groupEnd: Bool = true,
+        hasJobReply: Bool = false,
+        onOpenImage: @escaping (ChatImagePreview) -> Void,
+        onOpenGallery: ((AttachmentLink, NSImage, Data?) -> Void)? = nil,
+        onOpenVideo: @escaping (ChatVideoPreview) -> Void
+    ) {
+        self.message = message
+        self.bot = bot
+        self.workspace = workspace
+        self._actionMessageID = actionMessageID
+        self.isSelected = isSelected
+        self.joined = joined
+        self.groupEnd = groupEnd
+        self.hasJobReply = hasJobReply
+        self.onOpenImage = onOpenImage
+        self.onOpenGallery = onOpenGallery
+        self.onOpenVideo = onOpenVideo
+        self.hasOpenGallery = onOpenGallery != nil
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.message == rhs.message
+            && lhs.bot == rhs.bot
+            && lhs.workspace === rhs.workspace
+            && lhs.isSelected == rhs.isSelected
+            && lhs.joined == rhs.joined
+            && lhs.groupEnd == rhs.groupEnd
+            && lhs.hasJobReply == rhs.hasJobReply
+            && lhs.hasOpenGallery == rhs.hasOpenGallery
+    }
     @Environment(UIState.self) private var ui
     @Environment(\.colorScheme) private var scheme
     @State private var copied = false
@@ -791,7 +832,7 @@ private struct MessageRow: View {
     private var peer: Bot? { workspace.bot(message.a2aPeerID ?? message.senderBotID ?? "") }
     private var botID: String { bot?.id ?? "" }
     private var accentHex: UInt32 { bot.map { workspace.appearance($0).accentHex } ?? Theme.defaultAccent }
-    private var actionsVisible: Bool { canAct && (actionMessageID == message.id || AgentUI.shared.alwaysShowActions) }
+    private var actionsVisible: Bool { canAct && (isSelected || AgentUI.shared.alwaysShowActions) }
 
     var body: some View {
         if message.todos.isEmpty {

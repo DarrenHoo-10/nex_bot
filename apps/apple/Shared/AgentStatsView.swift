@@ -745,6 +745,7 @@ private struct StatsDashboard: View {
                 activeDays: summary.activeDays,
                 controlledSelectedDate: selectedDate, onSelectDate: { focusDay($0) }
             )
+            .equatable()
             if let skills = data.topSkills, !skills.isEmpty {
                 sectionCard(p, title: "Skill 排行", trailing: {
                     Button("全部") { selectTab(.skills) }.buttonStyle(.plain).foregroundStyle(p.accent)
