@@ -6,6 +6,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { useCliSessionActions } from "./session-actions";
 import {
+  buildTeamReportBrief,
   isRunLive,
   isWorkerLive,
   TEAM_RUN_STATUS_LABEL,
@@ -191,7 +192,10 @@ function HistoryRunItem({
         </span>
       </summary>
       <div className="na-team-history-run-body">
-        {run.summary ? <p className="na-team-history-summary">{run.summary}</p> : null}
+        {run.summary ? (() => {
+          const brief = buildTeamReportBrief({ body: run.summary, outcome: run.status === "cancelled" ? "failed" : "succeeded" }).brief;
+          return brief ? <p className="na-team-history-summary" title={brief}>{brief}</p> : null;
+        })() : null}
         <div className="na-team-worker-list">
           {workers.map((worker) => (
             <WorkerRow

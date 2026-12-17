@@ -24,6 +24,7 @@ import type {
   CliBoardTaskStatus,
 } from "../../../shared/cli-board";
 import { ConfirmDialog } from "../ui/Dialog";
+import { buildTeamReportBrief } from "./team";
 import { cancelDispatch, cliErrorText, fetchBoard } from "./api";
 import {
   BOARD_DISPATCH_STATUS_LABEL,
@@ -374,9 +375,10 @@ function RunCard({
           ))}
         </div>
       ) : null}
-      {ended && run.summary ? (
-        <p className="tb-run-summary" title={run.summary}>{run.summary}</p>
-      ) : null}
+      {ended && run.summary ? (() => {
+        const brief = buildTeamReportBrief({ body: run.summary }).brief;
+        return brief ? <p className="tb-run-summary" title={brief}>{brief}</p> : null;
+      })() : null}
     </article>
   );
 }
