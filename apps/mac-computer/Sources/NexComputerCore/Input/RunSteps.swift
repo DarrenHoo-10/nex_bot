@@ -128,6 +128,17 @@ enum RunSteps {
         }
     }
 
+    static func hasUsableObservation(_ observation: ToolResult) -> Bool {
+        guard !observation.isError else { return false }
+        if let explicit = observation.structured?["observation_valid"]?.boolValue {
+            return explicit
+        }
+        let hasSnapshot = observation.structured?["snapshot_id"]?.stringValue?.isEmpty == false
+        let hasScreenshot = !observation.images.isEmpty
+            || (observation.structured?["screenshot"]?.objectValue != nil)
+        return hasSnapshot || hasScreenshot
+    }
+
     private static func observedWindow(from observation: ToolResult, options: ToolArgs) -> (pid: Int, windowId: Int)? {
         if let pid = observation.structured?["pid"]?.intValue, pid > 0,
            let wid = observation.structured?["window_id"]?.intValue, wid > 0 {
@@ -251,6 +262,9 @@ enum RunSteps {
             data["observation"] = observation.structured ?? .null
             if observation.isError {
                 data["observation_error"] = .string(observation.errorCode ?? "internal_error")
+            } else if !Self.hasUsableObservation(observation) {
+                let reason = observation.structured?["degraded_reason"]?.stringValue
+                data["observation_error"] = .string(reason?.isEmpty == false ? reason! : "observation_degraded")
             } else if let observedWindow = Self.observedWindow(from: observation, options: options) {
                 data["observed"] = ["pid": .int(observedWindow.pid), "window_id": .int(observedWindow.windowId)]
             } else {

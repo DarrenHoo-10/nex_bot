@@ -220,34 +220,36 @@ public enum ObserveTools {
         let axWindows = AXNode(appEl).allWindows
         guard !axWindows.isEmpty else { return nil }
 
-        var unknownNodes: [AXNode] = []
+        var indexedWindows: [(node: AXNode, id: CGWindowID)] = []
+        indexedWindows.reserveCapacity(axWindows.count)
+        var hasUnknown = false
         for axW in axWindows {
             let id = axW.windowID
             if id == windowId {
                 return axW
             }
             if id == 0 {
-                unknownNodes.append(axW)
+                hasUnknown = true
             }
+            indexedWindows.append((node: axW, id: id))
         }
-        guard !unknownNodes.isEmpty else { return nil }
+        guard hasUnknown else { return nil }
 
         var wins = WindowList.list(onScreenOnly: false, pid: pid)
         if !wins.contains(where: { $0.windowId == windowId }) {
-            if let info = windowInfo ?? WindowList.find(windowId: windowId) {
+            if let info = windowInfo ?? WindowList.find(windowId: windowId), info.pid == pid {
                 wins.append(info)
             } else {
                 return nil
             }
         }
 
-        let candidates: [(id: CGWindowID, frame: CGRect?, title: String, payload: AXNode)] = axWindows.map { axW in
-            let id = axW.windowID
-            if id != 0 {
-                return (id: id, frame: nil, title: "", payload: axW)
+        let candidates: [(id: CGWindowID, frame: CGRect?, title: String, payload: AXNode)] = indexedWindows.map { item in
+            if item.id != 0 {
+                return (id: item.id, frame: nil, title: "", payload: item.node)
             }
-            AXUIElementSetMessagingTimeout(axW.element, max(AXSafeReader.minMessagingTimeoutSec, timeoutSec))
-            return (id: 0, frame: axW.frame, title: axW.title, payload: axW)
+            AXUIElementSetMessagingTimeout(item.node.element, max(AXSafeReader.minMessagingTimeoutSec, timeoutSec))
+            return (id: 0, frame: item.node.frame, title: item.node.title, payload: item.node)
         }
         return matchAXWindowsByIdOrUniqueFrame(windows: wins, candidates: candidates)[windowId]
     }
@@ -339,7 +341,12 @@ public enum ObserveTools {
         let elements = walk?.elements ?? []
         let truncated = walk?.truncated ?? false
         let truncationReason = walk?.truncationReason
-        let isPartial = includeTree && (!axWindowResolved || (walk?.hasReadErrors == true) || truncationReason == "timeout")
+        let isPartial = includeTree && (!axWindowResolved || (walk?.isPartial ?? true))
+        // A max_elements cut is the caller's own limit, not a failed read: the shorter snapshot is still the
+        // freshest view and replaces the previous one (the diff below still skips it). Only read errors, timeouts,
+        // cancellation or an unresolved window keep the earlier complete snapshot.
+        let snapshotIsPartial = includeTree
+            && (!axWindowResolved || (walk?.hasReadErrors ?? true) || (walk?.truncated == true && walk?.truncationReason != "max_elements"))
 
         var sinceResolution: SinceResolution? = nil
         var diffResult: SnapshotDiffResult? = nil
@@ -354,42 +361,53 @@ public enum ObserveTools {
                 throw ToolError("user_aborted", "get_window_state cancelled")
             }
 
-            let id = store.nextId()
-            let snap = WindowSnapshot(
-                id: id,
-                pid: pid,
-                windowId: windowId,
-                params: params,
-                elements: elements,
-                appName: windowInfo.appName,
-                windowTitle: resolvedTitle,
-                windowFrame: windowInfo.bounds,
-                isPartial: isPartial,
-                incompleteSubtreeSignatures: walk?.incompleteSubtreeSignatures ?? []
-            )
-            if case .diff(let base) = sinceResolution {
-                if isPartial {
-                    sinceResolution = .full(reason: "full:partial_walk")
-                    diffResult = nil
-                } else {
-                    let computed = SnapshotDiff.compute(base: base, current: snap)
-                    if SnapshotDiff.shouldFallbackToFull(computed, currentElementCount: snap.elements.count) {
-                        sinceResolution = .full(reason: "full:too_many_changes")
+            if axWindowResolved, let walk, walk.totalWalkedElements > 0 {
+                let id = store.nextId()
+                let snap = WindowSnapshot(
+                    id: id,
+                    pid: pid,
+                    windowId: windowId,
+                    params: params,
+                    elements: elements,
+                    appName: windowInfo.appName,
+                    windowTitle: resolvedTitle,
+                    windowFrame: windowInfo.bounds,
+                    isPartial: snapshotIsPartial,
+                    incompleteSubtreeSignatures: walk.incompleteSubtreeSignatures
+                )
+                if case .diff(let base) = sinceResolution {
+                    if isPartial {
+                        sinceResolution = .full(reason: "full:partial_walk")
                         diffResult = nil
                     } else {
-                        diffResult = computed
+                        let computed = SnapshotDiff.compute(base: base, current: snap)
+                        if SnapshotDiff.shouldFallbackToFull(computed, currentElementCount: snap.elements.count) {
+                            sinceResolution = .full(reason: "full:too_many_changes")
+                            diffResult = nil
+                        } else {
+                            diffResult = computed
+                        }
                     }
                 }
-            }
 
-            if isCancelled() {
-                throw ToolError("user_aborted", "get_window_state cancelled")
-            }
-            if store.registerSnapshot(snap) {
-                snapshotId = id
+                if isCancelled() {
+                    throw ToolError("user_aborted", "get_window_state cancelled")
+                }
+                if store.registerSnapshot(snap) {
+                    snapshotId = id
+                } else {
+                    snapshotId = nil
+                    snapshotPreserved = true
+                }
             } else {
+                if case .diff = sinceResolution {
+                    sinceResolution = .full(reason: "full:partial_walk")
+                    diffResult = nil
+                }
                 snapshotId = nil
-                snapshotPreserved = true
+                if store.latest(pid: pid, windowId: windowId) != nil {
+                    snapshotPreserved = true
+                }
             }
         }
 
@@ -418,6 +436,10 @@ public enum ObserveTools {
             }
         }
 
+        let hasUsableTree = includeTree && axWindowResolved && snapshotId != nil && (walk?.totalWalkedElements ?? 0) > 0
+        let hasUsableScreenshot = captured != nil
+        let observationValid = hasUsableTree || hasUsableScreenshot
+
         let degradedReason: String? = degradedReasons.isEmpty ? nil : degradedReasons.joined(separator: ",")
 
         let header = TreeFormatter.formatHeader(
@@ -437,7 +459,8 @@ public enum ObserveTools {
             sinceStatus: sinceResolution?.statusString,
             query: query,
             partial: isPartial,
-            treeIncluded: includeTree
+            treeIncluded: includeTree,
+            snapshotPreserved: snapshotPreserved
         )
 
         var textParts: [String] = [header]
@@ -459,6 +482,7 @@ public enum ObserveTools {
             "truncated": .bool(truncated),
             "screenshot": screenshotJSON(captured, screenshotId: screenshotId),
             "window_frame": .rect(windowInfo.bounds),
+            "observation_valid": .bool(observationValid),
         ]
         if let screenshotId { structured["screenshot_id"] = .string(screenshotId) }
         if isPartial { structured["partial"] = .bool(true) }

@@ -326,6 +326,74 @@ public enum AppLauncherTool {
         let isTerminated: () -> Bool
     }
 
+    /// Checks `checkBeforeOpen` and immediately starts the LaunchServices open request in the same `MainActor`
+    /// synchronous turn (via `withCheckedThrowingContinuation`), leaving no cross-executor scheduling gap.
+    @MainActor
+    static func invokeOpenOnMain<App>(
+        checkBeforeOpen: () throws -> Void,
+        startOpen: (@escaping (Result<App, Error>) -> Void) -> Void
+    ) async throws -> App {
+        try await withCheckedThrowingContinuation { continuation in
+            do {
+                try checkBeforeOpen()
+            } catch {
+                continuation.resume(throwing: error)
+                return
+            }
+            startOpen { result in
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    /// Rejects protected targets before invoking LaunchServices (`completion: 1`).
+    /// Covers resolved/requested bundle IDs (including `creates_new_application_instance` and URL paths)
+    /// as well as protected running PIDs when an existing instance would be reused.
+    static func assertLaunchTargetNotProtected(
+        requestedBundleId: String?,
+        resolvedBundleId: String?,
+        existingInstance: LaunchedProcessInfo?,
+        willReuseExistingInstance: Bool,
+        isProtectedBundleID: (String?) -> Bool = Apps.isProtectedBundleID,
+        isProtectedPID: (pid_t) -> Bool = Apps.isProtectedPID
+    ) throws {
+        if isProtectedBundleID(requestedBundleId) || isProtectedBundleID(resolvedBundleId) {
+            throw Apps.selfTargetError()
+        }
+        if willReuseExistingInstance, let existing = existingInstance {
+            if isProtectedBundleID(existing.bundleId) || isProtectedPID(existing.pid) {
+                throw Apps.selfTargetError()
+            }
+        }
+    }
+
+    /// Rejects a protected target discovered only after LaunchServices already executed (`completion: 2`).
+    static func assertLaunchedProcessNotProtected(
+        launched: LaunchedProcessInfo,
+        resolvedBundleId: String?,
+        selfActivationSuppressed: Bool?,
+        isProtectedBundleID: (String?) -> Bool = Apps.isProtectedBundleID,
+        isProtectedPID: (pid_t) -> Bool = Apps.isProtectedPID
+    ) throws {
+        if isProtectedBundleID(launched.bundleId) || isProtectedPID(launched.pid) {
+            var structured: [String: JSONValue] = [
+                "pid": .int(Int(launched.pid)),
+                "bundle_id": .from(launched.bundleId ?? resolvedBundleId),
+                "name": .string(launched.name),
+                "already_running": .bool(false),
+            ]
+            if let selfActivationSuppressed {
+                structured["self_activation_suppressed"] = .bool(selfActivationSuppressed)
+            }
+            throw ToolError(
+                "self_target",
+                "nex-computer does not operate NexBot or its own process",
+                structured: .object(structured),
+                completion: 2
+            )
+        }
+    }
+
     public static func launch(
         bundleId: String?,
         name: String?,
@@ -361,13 +429,26 @@ public enum AppLauncherTool {
                 config.activates = false
                 config.hides = false
                 config.createsNewApplicationInstance = createsNew
-                try await MainActor.run { try checkBeforeOpen() }
                 let launchedApp: NSRunningApplication
                 do {
-                    if validatedURLs.isEmpty {
-                        launchedApp = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-                    } else {
-                        launchedApp = try await NSWorkspace.shared.open(validatedURLs, withApplicationAt: url, configuration: config)
+                    launchedApp = try await invokeOpenOnMain(checkBeforeOpen: checkBeforeOpen) { finish in
+                        let completion: (NSRunningApplication?, Error?) -> Void = { app, error in
+                            if let app {
+                                finish(.success(app))
+                            } else if let error {
+                                finish(.failure(error))
+                            } else {
+                                finish(.failure(ToolError(
+                                    "internal_error",
+                                    "failed to launch \(url.deletingPathExtension().lastPathComponent): no running application returned"
+                                )))
+                            }
+                        }
+                        if validatedURLs.isEmpty {
+                            NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: completion)
+                        } else {
+                            NSWorkspace.shared.open(validatedURLs, withApplicationAt: url, configuration: config, completionHandler: completion)
+                        }
                     }
                 } catch let err as ToolError {
                     throw err
@@ -405,6 +486,9 @@ public enum AppLauncherTool {
                     message: message,
                     structured: structured
                 )
+            },
+            hasProtectedRunningInstance: { bid, url, explicit in
+                await hasProtectedRunning(bundleId: bid, appURL: url, explicitPath: explicit)
             }
         )
     }
@@ -427,7 +511,10 @@ public enum AppLauncherTool {
         pollIntervalNs: UInt64 = 100_000_000,
         settleDelayNs: UInt64 = 150_000_000,
         sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
-        checkTicket: @escaping (Bool, String?, JSONValue?) throws -> Void
+        checkTicket: @escaping (Bool, String?, JSONValue?) throws -> Void,
+        isProtectedBundleID: (String?) -> Bool = Apps.isProtectedBundleID,
+        isProtectedPID: (pid_t) -> Bool = Apps.isProtectedPID,
+        hasProtectedRunningInstance: ((String?, URL, Bool) async -> Bool)? = nil
     ) async throws -> ToolResult {
         try checkTicket(false, nil, nil)
         let validatedURLs = try validateURLs(urls ?? [])
@@ -435,16 +522,52 @@ public enum AppLauncherTool {
         let resolved = try await resolveApp(bundleId, name, path)
         try checkTicket(false, nil, nil)
 
-        if let bid = resolved.bundleId, bid == NexComputer.bundleIdentifier {
-            throw ToolError("self_target", "nex-computer does not launch or operate itself")
+        // Check resolved/requested bundle ID before any LaunchServices call (including createsNewInstance and URLs).
+        try assertLaunchTargetNotProtected(
+            requestedBundleId: bundleId,
+            resolvedBundleId: resolved.bundleId,
+            existingInstance: nil,
+            willReuseExistingInstance: false,
+            isProtectedBundleID: isProtectedBundleID,
+            isProtectedPID: isProtectedPID
+        )
+
+        let existingRunning: LaunchedProcessInfo?
+        if !createsNewInstance {
+            existingRunning = await findRunningApp(resolved.bundleId, resolved.url, resolved.explicitPath)
+        } else {
+            existingRunning = nil
+        }
+
+        // When an explicit .app path was requested and another copy with the same bundle ID is already running at
+        // a different path, force a new instance so LaunchServices launches the requested bundle copy.
+        let forceNewForExplicitPath: Bool
+        if resolved.explicitPath && !createsNewInstance, let bid = resolved.bundleId, !bid.isEmpty {
+            let matchingPathRunning = existingRunning != nil
+            let otherCopyRunning = await hasOtherCopyRunning(bid, resolved.url)
+            forceNewForExplicitPath = !matchingPathRunning && otherCopyRunning
+        } else {
+            forceNewForExplicitPath = false
+        }
+
+        let willReuseExisting = !createsNewInstance && !forceNewForExplicitPath
+        try assertLaunchTargetNotProtected(
+            requestedBundleId: bundleId,
+            resolvedBundleId: resolved.bundleId,
+            existingInstance: existingRunning,
+            willReuseExistingInstance: willReuseExisting,
+            isProtectedBundleID: isProtectedBundleID,
+            isProtectedPID: isProtectedPID
+        )
+        if willReuseExisting, let hasProtectedRunningInstance,
+           await hasProtectedRunningInstance(resolved.bundleId, resolved.url, resolved.explicitPath)
+        {
+            throw Apps.selfTargetError()
         }
 
         // If already running and neither new instance nor URLs were requested, return its windows directly.
-        if !createsNewInstance && validatedURLs.isEmpty,
-           let running = await findRunningApp(resolved.bundleId, resolved.url, resolved.explicitPath)
-        {
+        if !createsNewInstance && validatedURLs.isEmpty, let running = existingRunning {
             try checkTicket(false, nil, nil)
-            try Apps.assertNotSelf(running.pid)
             let windows = windowsForPid(running.pid)
             try checkTicket(false, nil, nil)
             return formatLaunchResult(
@@ -457,16 +580,6 @@ public enum AppLauncherTool {
             )
         }
 
-        // When an explicit .app path was requested and another copy with the same bundle ID is already running at
-        // a different path, force a new instance so LaunchServices launches the requested bundle copy.
-        let forceNewForExplicitPath: Bool
-        if resolved.explicitPath && !createsNewInstance, let bid = resolved.bundleId, !bid.isEmpty {
-            let matchingPathRunning = await findRunningApp(resolved.bundleId, resolved.url, true) != nil
-            let otherCopyRunning = await hasOtherCopyRunning(bid, resolved.url)
-            forceNewForExplicitPath = !matchingPathRunning && otherCopyRunning
-        } else {
-            forceNewForExplicitPath = false
-        }
         try checkTicket(false, nil, nil)
 
         let priorFrontPid = await currentFrontmostPid()
@@ -480,7 +593,6 @@ public enum AppLauncherTool {
         )
 
         let pid = launchedApp.pid
-        try Apps.assertNotSelf(pid)
 
         var suppressed: Bool? = nil
         func checkAndRestorePriorFront() async {
@@ -488,6 +600,17 @@ public enum AppLauncherTool {
             if let restored = await restorePriorFront(prior, pid) {
                 suppressed = restored
             }
+        }
+
+        if isProtectedBundleID(launchedApp.bundleId) || isProtectedPID(pid) {
+            await checkAndRestorePriorFront()
+            try assertLaunchedProcessNotProtected(
+                launched: launchedApp,
+                resolvedBundleId: resolved.bundleId,
+                selfActivationSuppressed: suppressed,
+                isProtectedBundleID: isProtectedBundleID,
+                isProtectedPID: isProtectedPID
+            )
         }
 
         func abortAfterLaunch(_ message: String) async throws -> Never {
@@ -709,6 +832,23 @@ public enum AppLauncherTool {
         guard let pid = matchedPid else { return nil }
         return await MainActor.run {
             NSWorkspace.shared.runningApplications.first { !$0.isTerminated && $0.processIdentifier == pid }
+        }
+    }
+
+    private static func hasProtectedRunning(bundleId: String?, appURL: URL, explicitPath: Bool) async -> Bool {
+        let protectedPIDs = Apps.protectedPIDs()
+        let targetCanonical = canonicalBundlePath(appURL.path)
+        return await MainActor.run {
+            NSWorkspace.shared.runningApplications.contains { app in
+                guard !app.isTerminated, app.processIdentifier > 1 else { return false }
+                let matchesPath = app.bundleURL?.path.isEmpty == false
+                    && canonicalBundlePath(app.bundleURL!.path) == targetCanonical
+                let matchesBundle = !explicitPath
+                    && bundleId?.isEmpty == false
+                    && app.bundleIdentifier?.caseInsensitiveCompare(bundleId!) == .orderedSame
+                guard matchesPath || matchesBundle else { return false }
+                return protectedPIDs.contains(app.processIdentifier) || Apps.isProtectedBundleID(app.bundleIdentifier)
+            }
         }
     }
 

@@ -1913,4 +1913,227 @@ final class ObserveTests: XCTestCase {
             .uncertain
         )
     }
+
+    // MARK: 8. R2 review fixes (#8 observation validity, #10 max_elements truncation as partial)
+
+    func testObservationValidityDistinguishesUsableContentFromDegradedResults() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let params = SnapshotParams(query: nil, maxElements: 250, maxDepth: 25)
+        let winInfo = WindowInfo(
+            pid: 60, windowId: 600, appName: "Demo", title: "Editor",
+            bounds: bounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+        let shot = CapturedImage(
+            jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            width: 400, height: 300, nativeWidth: 800, nativeHeight: 600, scaleFactor: 2.0,
+            geometry: PixelGeometry(frame: bounds, imageSize: CGSize(width: 400, height: 300))
+        )
+
+        // 1. ax_window_unresolved without screenshot and NO prior snapshot:
+        //    must NOT register an empty snapshot, must keep snapshot_id:null / screenshot:null, observation_valid:false.
+        let emptyStore = SnapshotStore()
+        let noPriorUnresolved = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Editor",
+            includeTree: true,
+            axWindowResolved: false,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: nil,
+            initialDegradedReasons: ["ax_window_unresolved"],
+            store: emptyStore
+        )
+        XCTAssertFalse(noPriorUnresolved.isError)
+        XCTAssertEqual(noPriorUnresolved.structured?["observation_valid"]?.boolValue, false)
+        XCTAssertEqual(noPriorUnresolved.structured?["snapshot_id"]?.isNull, true)
+        XCTAssertEqual(noPriorUnresolved.structured?["screenshot"]?.isNull, true)
+        XCTAssertEqual(noPriorUnresolved.structured?["partial"]?.boolValue, true)
+        XCTAssertEqual(noPriorUnresolved.structured?["degraded_reason"]?.stringValue, "ax_window_unresolved")
+        XCTAssertNil(emptyStore.latest(pid: 60, windowId: 600))
+
+        // 2. ax_window_unresolved WITH a valid captured screenshot -> observation_valid:true (usable screenshot obtained).
+        let unresolvedWithShot = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Editor",
+            includeTree: true,
+            axWindowResolved: false,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: shot,
+            walk: nil,
+            initialDegradedReasons: ["ax_window_unresolved"],
+            store: emptyStore
+        )
+        XCTAssertFalse(unresolvedWithShot.isError)
+        XCTAssertEqual(unresolvedWithShot.structured?["observation_valid"]?.boolValue, true)
+        XCTAssertEqual(unresolvedWithShot.structured?["snapshot_id"]?.isNull, true)
+        XCTAssertNotNil(unresolvedWithShot.structured?["screenshot_id"]?.stringValue)
+        XCTAssertEqual(unresolvedWithShot.structured?["degraded_reason"]?.stringValue, "ax_window_unresolved")
+        XCTAssertEqual(unresolvedWithShot.images.count, 1)
+
+        // 3. Screenshot-only request where capture failed (px_capture_unavailable) -> observation_valid:false, keeps null fields & diagnostics.
+        let shotOnlyFailed = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Editor",
+            includeTree: false,
+            axWindowResolved: false,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: nil,
+            initialDegradedReasons: ["px_capture_unavailable"],
+            store: emptyStore
+        )
+        XCTAssertFalse(shotOnlyFailed.isError)
+        XCTAssertEqual(shotOnlyFailed.structured?["observation_valid"]?.boolValue, false)
+        XCTAssertEqual(shotOnlyFailed.structured?["snapshot_id"]?.isNull, true)
+        XCTAssertEqual(shotOnlyFailed.structured?["screenshot"]?.isNull, true)
+        XCTAssertEqual(shotOnlyFailed.structured?["degraded_reason"]?.stringValue, "px_capture_unavailable")
+
+        // 4. Tree-only observation with valid full walk -> observation_valid:true.
+        let tree = MockTreeNode(id: 1, role: "AXWindow", title: "Editor", children: [
+            MockTreeNode(id: 2, role: "AXButton", title: "Save"),
+        ])
+        let fullWalk = AXTreeWalker.walk(root: tree)
+        let validTreeObs = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Editor",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: fullWalk,
+            initialDegradedReasons: [],
+            store: emptyStore
+        )
+        XCTAssertEqual(validTreeObs.structured?["observation_valid"]?.boolValue, true)
+        XCTAssertNotNil(validTreeObs.structured?["snapshot_id"]?.stringValue)
+    }
+
+    func testMaxElementsTruncationSkipsDiffAndOmitsFalseRemovals() throws {
+        // Exact R2 #10 trigger: max_elements = 3.
+        // Observation 1: Window -> [Button A, Button B] (3 elements total -> complete snapshot, NOT truncated).
+        let bounds = CGRect(x: 0, y: 0, width: 600, height: 400)
+        let params = SnapshotParams(query: nil, maxElements: 3, maxDepth: 25)
+        let winInfo = WindowInfo(
+            pid: 70, windowId: 700, appName: "Demo", title: "App",
+            bounds: bounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+        let store = SnapshotStore()
+
+        let tree1 = MockTreeNode(id: 1, role: "AXWindow", title: "App", children: [
+            MockTreeNode(id: 2, role: "AXButton", title: "A"),
+            MockTreeNode(id: 3, role: "AXButton", title: "B"),
+        ])
+        let walk1 = AXTreeWalker.walk(root: tree1, maxElements: 3)
+        XCTAssertFalse(walk1.truncated)
+        XCTAssertFalse(walk1.isPartial)
+        XCTAssertEqual(walk1.elements.map(\.label), ["App", "A", "B"])
+
+        let obs1 = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "App",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: walk1,
+            initialDegradedReasons: [],
+            store: store
+        )
+        let trustedId = try XCTUnwrap(obs1.structured?["snapshot_id"]?.stringValue)
+        XCTAssertNil(obs1.structured?["partial"])
+        XCTAssertEqual(obs1.structured?["observation_valid"]?.boolValue, true)
+        let trustedSnap = try XCTUnwrap(store.snapshot(id: trustedId))
+        XCTAssertFalse(trustedSnap.isPartial)
+
+        // Observation 2: Button C inserted before A -> Window -> [Button C, Button A, Button B].
+        // With max_elements = 3 and since = "latest", walk stops after [Window, C, A], leaving B unvisited.
+        let tree2 = MockTreeNode(id: 1, role: "AXWindow", title: "App", children: [
+            MockTreeNode(id: 4, role: "AXButton", title: "C"),
+            MockTreeNode(id: 2, role: "AXButton", title: "A"),
+            MockTreeNode(id: 3, role: "AXButton", title: "B"),
+        ])
+        let walk2 = AXTreeWalker.walk(root: tree2, maxElements: 3)
+        XCTAssertTrue(walk2.truncated)
+        XCTAssertEqual(walk2.truncationReason, "max_elements")
+        XCTAssertTrue(walk2.isPartial)
+        XCTAssertEqual(walk2.elements.map(\.label), ["App", "C", "A"])
+
+        // Direct SnapshotDiff.compute must NOT report unvisited B as deterministically removed.
+        let truncatedSnap = WindowSnapshot(
+            id: "s00009999", pid: 70, windowId: 700, params: params,
+            elements: walk2.elements, appName: "Demo", windowTitle: "App", windowFrame: bounds,
+            isPartial: walk2.isPartial, incompleteSubtreeSignatures: walk2.incompleteSubtreeSignatures
+        )
+        let diff = SnapshotDiff.compute(base: trustedSnap, current: truncatedSnap)
+        XCTAssertTrue(diff.removed.isEmpty, "Unvisited element B must not be reported as removed: \(diff.removed.map(\.label))")
+        XCTAssertEqual(diff.unverifiedRemoved.map(\.label), ["B"])
+
+        // finalizeWindowObservation treats max_elements truncation as partial for diffing (full:partial_walk) and
+        // does NOT emit `- [2] AXButton "B"`. The cut is the caller's own limit, so the truncated walk is still the
+        // freshest view: it replaces the earlier snapshot and counts as a valid observation.
+        let obs2 = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "App",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: "latest",
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: walk2,
+            initialDegradedReasons: [],
+            store: store
+        )
+        XCTAssertFalse(obs2.isError)
+        XCTAssertEqual(obs2.structured?["truncated"]?.boolValue, true)
+        XCTAssertEqual(obs2.structured?["truncation_reason"]?.stringValue, "max_elements")
+        XCTAssertEqual(obs2.structured?["partial"]?.boolValue, true)
+        XCTAssertNil(obs2.structured?["snapshot_preserved"])
+        let freshId = try XCTUnwrap(obs2.structured?["snapshot_id"]?.stringValue)
+        XCTAssertNotEqual(freshId, trustedId)
+        XCTAssertEqual(obs2.structured?["since_status"]?.stringValue, "full:partial_walk")
+        XCTAssertEqual(obs2.structured?["observation_valid"]?.boolValue, true)
+        XCTAssertFalse(obs2.text.contains("- [2] AXButton \"B\""), obs2.text)
+        XCTAssertEqual(store.latest(pid: 70, windowId: 700)?.id, freshId)
+
+        // With no prior snapshot, a max_elements-truncated walk is stored as the latest snapshot; it records the
+        // root as an incomplete subtree, so a later diff against it never reports unvisited elements as removed.
+        let freshStore = SnapshotStore()
+        let firstTruncated = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "App",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: walk2,
+            initialDegradedReasons: [],
+            store: freshStore
+        )
+        XCTAssertEqual(firstTruncated.structured?["partial"]?.boolValue, true)
+        XCTAssertEqual(firstTruncated.structured?["observation_valid"]?.boolValue, true)
+        let partialId = try XCTUnwrap(firstTruncated.structured?["snapshot_id"]?.stringValue)
+        let stored = try XCTUnwrap(freshStore.snapshot(id: partialId))
+        XCTAssertEqual(freshStore.latest(pid: 70, windowId: 700)?.id, partialId)
+        XCTAssertFalse(stored.incompleteSubtreeSignatures.isEmpty)
+    }
 }

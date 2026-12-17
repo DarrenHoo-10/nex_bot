@@ -81,20 +81,10 @@ public enum WindowList {
         return w
     }
 
-    /// The AXWindow behind a CGWindowID: exact id match first, then the window whose frame matches.
-    public static func axWindow(pid: pid_t, windowId: CGWindowID) -> AXNode? {
-        let app = AXNode.application(pid: pid)
-        let candidates = app.allWindows
-        if let exact = candidates.first(where: { $0.windowID == windowId }) { return exact }
-        guard let info = find(windowId: windowId) else { return nil }
-        // Frame fallback only among windows whose id is unknown, and only when exactly one matches:
-        // never hand back a window that is known to be a different one.
-        let matches = candidates.filter { w in
-            guard w.windowID == 0, let f = w.frame else { return false }
-            return abs(f.minX - info.bounds.minX) < 2 && abs(f.minY - info.bounds.minY) < 2
-                && abs(f.width - info.bounds.width) < 2 && abs(f.height - info.bounds.height) < 2
-        }
-        return matches.count == 1 ? matches[0] : nil
+    /// The AXWindow behind a CGWindowID: exact id match first, then unique frame fallback across
+    /// all CG windows and AX candidates of the same process (reusing `ObserveTools.resolveAXWindow`).
+    public static func axWindow(pid: pid_t, windowId: CGWindowID, windowInfo: WindowInfo? = nil) -> AXNode? {
+        ObserveTools.resolveAXWindow(pid: pid, windowId: windowId, windowInfo: windowInfo, timeoutSec: 1.5)
     }
 
     /// The window under a global point (front-most layer-0 window), skipping the given pids.
@@ -207,10 +197,15 @@ public enum Apps {
         ToolError("self_target", "nex-computer does not operate NexBot or its own process")
     }
 
+    /// True when `pid` is this driver, one of its ancestors, or a protected NexBot process.
+    public static func isProtectedPID(_ pid: pid_t) -> Bool {
+        guard pid > 1 else { return false }
+        return protectedPIDs().contains(pid) || isProtectedBundleID(running(pid: pid)?.bundleIdentifier)
+    }
+
     /// NexBot, this driver, and its host ancestor chain never take input from us.
     public static func assertNotSelf(_ pid: pid_t) throws {
-        guard pid > 1 else { return }
-        if protectedPIDs().contains(pid) || isProtectedBundleID(running(pid: pid)?.bundleIdentifier) {
+        if isProtectedPID(pid) {
             throw selfTargetError()
         }
     }

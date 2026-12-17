@@ -733,6 +733,7 @@ public enum AXTreeWalker {
         var attributeReadErrorCount = 0
         var incompleteChildrenCount = 0
         var incompleteSubtreeSignatures: Set<String> = []
+        var rootSignature: String? = nil
 
         func checkStop() -> Bool {
             if truncated { return true }
@@ -770,6 +771,9 @@ public enum AXTreeWalker {
 
             let seg = signatureComponent(role: attrs.role, label: attrs.label, identifier: attrs.identifier, ordinal: ordinal)
             let sig = parentSignaturePath.map { "\($0)/\(seg)" } ?? seg
+            if isRoot {
+                rootSignature = sig
+            }
 
             if attrs.hadReadError {
                 attributeReadErrorCount += 1
@@ -850,6 +854,10 @@ public enum AXTreeWalker {
             siblingCounts: &rootCounts,
             isRoot: true
         )
+
+        if truncated, let rootSignature {
+            incompleteSubtreeSignatures.insert(rootSignature)
+        }
 
         let totalWalked = elements.count
         let filtered: [ElementRef]

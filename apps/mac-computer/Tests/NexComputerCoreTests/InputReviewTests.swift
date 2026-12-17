@@ -888,4 +888,762 @@ struct InputReviewTests {
         )
         #expect(confirmed.structured?["effect"] == "confirmed")
     }
+
+    // MARK: - R2 #2 Strict AX window matching for overlapping same-size windows
+
+    @Test func overlappingSameSizeWindowsNeverResolveOwnershipAsOwned() {
+        let sharedBounds = CGRect(x: 100, y: 100, width: 600, height: 400)
+        let winA = WindowInfo(
+            pid: 42, windowId: 100, appName: "Demo", title: "Doc A",
+            bounds: sharedBounds, layer: 0, isOnScreen: true, zIndex: 2, alpha: 1
+        )
+        let winB = WindowInfo(
+            pid: 42, windowId: 200, appName: "Demo", title: "Doc B",
+            bounds: sharedBounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+        let winAUntitled = WindowInfo(
+            pid: 42, windowId: 100, appName: "Demo", title: "",
+            bounds: sharedBounds, layer: 0, isOnScreen: true, zIndex: 2, alpha: 1
+        )
+        let winBUntitled = WindowInfo(
+            pid: 42, windowId: 200, appName: "Demo", title: "",
+            bounds: sharedBounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+
+        // Core R2 #2 trigger: A and B overlap with identical size; AX only exposes A with windowID == 0.
+        // Target is B (windowId 200), focused element's AXWindow is candidate 0 (A). Must be .unknown, NOT .owned!
+        let ownershipOnB = InputTarget.evaluateOwnershipWithWindowMatching(
+            targetPID: 42, targetWindowID: 200, nodePID: 42,
+            windowNodeID: 0, windowNodeCandidateIndex: 0,
+            selfWindowID: 0, selfCandidateIndex: nil,
+            ancestorWindowIDs: [],
+            cgWindows: [winAUntitled, winBUntitled],
+            axWindowCandidates: [(id: 0, frame: sharedBounds, title: "")]
+        )
+        #expect(ownershipOnB == .unknown)
+
+        // Even with distinct window titles where AX reports A's title, targeting B must still be .unknown.
+        let ownershipOnBWithTitles = InputTarget.evaluateOwnershipWithWindowMatching(
+            targetPID: 42, targetWindowID: 200, nodePID: 42,
+            windowNodeID: 0, windowNodeCandidateIndex: 0,
+            selfWindowID: 0, selfCandidateIndex: nil,
+            ancestorWindowIDs: [(windowID: 0, candidateIndex: 0, isApplication: false)],
+            cgWindows: [winA, winB],
+            axWindowCandidates: [(id: 0, frame: sharedBounds, title: "Doc A")]
+        )
+        #expect(ownershipOnBWithTitles == .unknown)
+
+        // Same-size untitled overlap with two unknown-ID AX candidates -> ambiguous for both A and B -> .unknown.
+        for targetID: CGWindowID in [100, 200] {
+            let ownership = InputTarget.evaluateOwnershipWithWindowMatching(
+                targetPID: 42, targetWindowID: targetID, nodePID: 42,
+                windowNodeID: 0, windowNodeCandidateIndex: 0,
+                selfWindowID: 0, selfCandidateIndex: nil,
+                ancestorWindowIDs: [],
+                cgWindows: [winAUntitled, winBUntitled],
+                axWindowCandidates: [
+                    (id: 0, frame: sharedBounds, title: ""),
+                    (id: 0, frame: sharedBounds, title: ""),
+                ]
+            )
+            #expect(ownership == .unknown)
+        }
+
+        // Unique mapping succeeds: single CG window matching geometry + single unknown-ID AX window -> .owned.
+        let otherBounds = CGRect(x: 800, y: 100, width: 500, height: 300)
+        let winOther = WindowInfo(
+            pid: 42, windowId: 300, appName: "Demo", title: "Other",
+            bounds: otherBounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+        let uniqueOwnership = InputTarget.evaluateOwnershipWithWindowMatching(
+            targetPID: 42, targetWindowID: 200, nodePID: 42,
+            windowNodeID: 0, windowNodeCandidateIndex: 0,
+            selfWindowID: 0, selfCandidateIndex: nil,
+            ancestorWindowIDs: [],
+            cgWindows: [winBUntitled, winOther],
+            axWindowCandidates: [(id: 0, frame: sharedBounds, title: "")]
+        )
+        #expect(uniqueOwnership == .owned)
+
+        // Exact non-zero ID on A claims A, leaving B as the sole unmatched CG window matching unknown candidate 1 -> .owned.
+        let afterExactClaim = InputTarget.evaluateOwnershipWithWindowMatching(
+            targetPID: 42, targetWindowID: 200, nodePID: 42,
+            windowNodeID: 0, windowNodeCandidateIndex: 1,
+            selfWindowID: 0, selfCandidateIndex: nil,
+            ancestorWindowIDs: [],
+            cgWindows: [winA, winB],
+            axWindowCandidates: [
+                (id: 100, frame: sharedBounds, title: "Doc A"),
+                (id: 0, frame: sharedBounds, title: ""),
+            ]
+        )
+        #expect(afterExactClaim == .owned)
+    }
+
+    // MARK: - R2 #3 Background pixel click text-field classification & batch stop
+
+    @Test func backgroundPixelTextHitClassificationAndBatchStop() async throws {
+        let pixel = CGPoint(x: 50, y: 20)
+        let hitRect = CGRect(x: 10, y: 10, width: 100, height: 30)
+        let disjointRect = CGRect(x: 200, y: 200, width: 100, height: 30)
+
+        // 1. Not a text control -> .notTextField (proceed normally).
+        #expect(PointerInput.classifyBackgroundPixelTextHit(
+            hasTextField: false, hitFrame: hitRect, fieldFrame: nil, pixel: pixel,
+            hitOwnership: .owned, fieldOwnership: .owned, fieldEnabled: true
+        ) == .notTextField)
+
+        // 2. Hit text control belongs to another window of the same app -> .notTextField.
+        #expect(PointerInput.classifyBackgroundPixelTextHit(
+            hasTextField: true, hitFrame: hitRect, fieldFrame: hitRect, pixel: pixel,
+            hitOwnership: .otherWindow, fieldOwnership: .otherWindow, fieldEnabled: false
+        ) == .notTextField)
+
+        // 3. Reported frames do not contain the clicked pixel -> .notTextField.
+        #expect(PointerInput.classifyBackgroundPixelTextHit(
+            hasTextField: true, hitFrame: disjointRect, fieldFrame: disjointRect, pixel: pixel,
+            hitOwnership: .unknown, fieldOwnership: .unknown, fieldEnabled: false
+        ) == .notTextField)
+
+        // 4. Hit text control whose ownership cannot be confirmed -> .unconfirmedOwnership (background_unavailable).
+        #expect(PointerInput.classifyBackgroundPixelTextHit(
+            hasTextField: true, hitFrame: hitRect, fieldFrame: nil, pixel: pixel,
+            hitOwnership: .unknown, fieldOwnership: .unknown, fieldEnabled: true
+        ) == .unconfirmedOwnership)
+        #expect(PointerInput.classifyBackgroundPixelTextHit(
+            hasTextField: true, hitFrame: hitRect, fieldFrame: hitRect, pixel: pixel,
+            hitOwnership: .owned, fieldOwnership: .unknown, fieldEnabled: true
+        ) == .unconfirmedOwnership)
+
+        // 5. Hit owned but disabled text control -> .disabled (element_disabled).
+        #expect(PointerInput.classifyBackgroundPixelTextHit(
+            hasTextField: true, hitFrame: hitRect, fieldFrame: nil, pixel: pixel,
+            hitOwnership: .owned, fieldOwnership: .owned, fieldEnabled: false
+        ) == .disabled)
+
+        // 6. Hit owned enabled text control (even via child element whose ancestor covers pixel) -> .focusable.
+        #expect(PointerInput.classifyBackgroundPixelTextHit(
+            hasTextField: true, hitFrame: nil, fieldFrame: hitRect, pixel: pixel,
+            hitOwnership: .owned, fieldOwnership: .owned, fieldEnabled: true
+        ) == .focusable)
+
+        // 7. In run_steps, both background_unavailable and element_disabled stop the batch before subsequent type_text.
+        for (errorCode, fallback) in [("background_unavailable", false), ("element_disabled", true)] {
+            var executed: [String] = []
+            let batch = try await RunSteps.run(ToolArgs([
+                "pid": 100, "window_id": 12,
+                "foreground_fallback": .bool(fallback),
+                "steps": [
+                    ["click": ["x": 50, "y": 20]],
+                    ["type_text": ["text": "must not type into previous field"]],
+                ],
+            ])) { name, _ in
+                executed.append(name)
+                return .error(errorCode, "refused", completion: 1)
+            }
+            #expect(executed == ["click"])
+            #expect(batch.isError)
+            #expect(batch.errorCode == errorCode)
+            #expect(batch.completion == 1)
+            #expect(batch.structured?["completed"] == 0)
+            #expect(batch.structured?["failed_at"] == 0)
+        }
+    }
+
+    // MARK: - R2 #13 Focus confirmation budget & post-query ticket/deadline enforcement
+
+    @Test func focusTextFieldRejectsOverBudgetOrAbortedQueriesAndSkipsPostDeadlinePoll() async throws {
+        // 1. Single AX query blocks past the 300ms deadline (e.g. 600ms) and then returns true:
+        //    must reject with background_unavailable and attempt restore under canRestore.
+        do {
+            let guardInst = InputGuard(ensureTap: { true })
+            let ticket = try guardInst.begin()
+            var fakeNow: TimeInterval = 100.0
+            var restored = false
+            do {
+                _ = try await PointerInput.focusTextFieldWithBudget(
+                    alreadyFocused: { false },
+                    setFocused: { true },
+                    isFocusedNow: { remainingSec in
+                        #expect(remainingSec <= 0.301)
+                        fakeNow += 0.6 // simulate 600ms blocked AX IPC
+                        return true
+                    },
+                    canRestore: { true },
+                    restorePrevious: { restored = true; return true },
+                    ticket: ticket,
+                    timeoutMs: 300,
+                    pollIntervalMs: 15,
+                    now: { fakeNow },
+                    pause: { ms in fakeNow += ms / 1000 }
+                )
+                Issue.record("Expected background_unavailable when AX query exceeded 300ms budget")
+            } catch let error as ToolError {
+                #expect(error.code == "background_unavailable")
+                #expect(error.completion == 1)
+                #expect(restored)
+            }
+        }
+
+        // 2. Emergency stop (double-Esc) fires while isFocusedNow is blocked, then query returns true:
+        //    must reject with user_aborted and restore previous focus when canRestore is true.
+        do {
+            let guardInst = InputGuard(ensureTap: { true })
+            let ticket = try guardInst.begin()
+            var fakeNow: TimeInterval = 200.0
+            var restored = false
+            do {
+                _ = try await PointerInput.focusTextFieldWithBudget(
+                    alreadyFocused: { false },
+                    setFocused: { true },
+                    isFocusedNow: { _ in
+                        let t = ProcessInfo.processInfo.systemUptime
+                        guardInst.recordKeyDown(Int64(kVK_Escape), at: t)
+                        guardInst.recordKeyDown(Int64(kVK_Escape), at: t + 0.05)
+                        fakeNow += 0.05
+                        return true
+                    },
+                    canRestore: { true },
+                    restorePrevious: { restored = true; return true },
+                    ticket: ticket,
+                    timeoutMs: 300,
+                    pollIntervalMs: 15,
+                    now: { fakeNow },
+                    pause: { ms in fakeNow += ms / 1000 }
+                )
+                Issue.record("Expected user_aborted when emergency stop fired during focus query")
+            } catch let error as ToolError {
+                #expect(error.code == "user_aborted")
+                #expect(restored)
+            }
+        }
+
+        // 3. Emergency stop during query when user has already moved focus elsewhere (canRestore == false):
+        //    must still throw user_aborted without calling restorePrevious.
+        do {
+            let guardInst = InputGuard(ensureTap: { true })
+            let ticket = try guardInst.begin()
+            var fakeNow: TimeInterval = 250.0
+            var restoreCalls = 0
+            do {
+                _ = try await PointerInput.focusTextFieldWithBudget(
+                    alreadyFocused: { false },
+                    setFocused: { true },
+                    isFocusedNow: { _ in
+                        let t = ProcessInfo.processInfo.systemUptime
+                        guardInst.recordKeyDown(Int64(kVK_Escape), at: t)
+                        guardInst.recordKeyDown(Int64(kVK_Escape), at: t + 0.05)
+                        return true
+                    },
+                    canRestore: { false },
+                    restorePrevious: { restoreCalls += 1; return true },
+                    ticket: ticket,
+                    timeoutMs: 300,
+                    pollIntervalMs: 15,
+                    now: { fakeNow },
+                    pause: { ms in fakeNow += ms / 1000 }
+                )
+                Issue.record("Expected user_aborted")
+            } catch let error as ToolError {
+                #expect(error.code == "user_aborted")
+                #expect(restoreCalls == 0)
+            }
+        }
+
+        // 4. Budget exhausted after final pause: MUST NOT execute an extra post-loop AX query.
+        do {
+            let guardInst = InputGuard(ensureTap: { true })
+            let ticket = try guardInst.begin()
+            var fakeNow: TimeInterval = 300.0
+            var queryCount = 0
+            var observedBudgets: [TimeInterval] = []
+            do {
+                _ = try await PointerInput.focusTextFieldWithBudget(
+                    alreadyFocused: { false },
+                    setFocused: { true },
+                    isFocusedNow: { remaining in
+                        queryCount += 1
+                        observedBudgets.append(remaining)
+                        // Would return true on a 5th (post-deadline) query if one were erroneously issued.
+                        return queryCount >= 5
+                    },
+                    canRestore: { false },
+                    restorePrevious: { false },
+                    ticket: ticket,
+                    timeoutMs: 60,
+                    pollIntervalMs: 15,
+                    now: { fakeNow },
+                    pause: { ms in fakeNow += ms / 1000 }
+                )
+                Issue.record("Expected background_unavailable when budget exhausted")
+            } catch let error as ToolError {
+                #expect(error.code == "background_unavailable")
+                #expect(queryCount == 4)
+                #expect(observedBudgets.count == 4)
+                #expect(observedBudgets.allSatisfy { $0 > 0 })
+                #expect(observedBudgets[0] > observedBudgets[3])
+            }
+        }
+
+        // 5. Confirmation within budget passes decreasing remaining budget and succeeds.
+        do {
+            let guardInst = InputGuard(ensureTap: { true })
+            let ticket = try guardInst.begin()
+            var fakeNow: TimeInterval = 400.0
+            var polls = 0
+            let handle = try await PointerInput.focusTextFieldWithBudget(
+                alreadyFocused: { false },
+                setFocused: { true },
+                isFocusedNow: { _ in
+                    polls += 1
+                    fakeNow += 0.01
+                    return polls == 2
+                },
+                canRestore: { true },
+                restorePrevious: { true },
+                ticket: ticket,
+                timeoutMs: 300,
+                pollIntervalMs: 15,
+                now: { fakeNow },
+                pause: { ms in fakeNow += ms / 1000 }
+            )
+            #expect(handle != nil)
+            #expect(polls == 2)
+        }
+    }
+
+    // MARK: - R2 #5 Emergency stop checks tightly bound to foreground activate/raise and launch_app
+
+    @Test func foregroundActivateAndRaiseRespectEmergencyStopAndSideEffectCompletion() async throws {
+        // 1. Emergency stop triggers while waiting to enter MainActor -> neither activate nor raise runs, completion=1.
+        do {
+            let guardInst = InputGuard(ensureTap: { true })
+            let ticket = try guardInst.begin()
+            var activated = false
+            var marked = false
+            var raised = false
+            do {
+                try await InputTarget.activateAndRaiseForForeground(
+                    sameApp: false,
+                    checkTicket: { after in
+                        try ExecutionContext.checkWriteTicket(ticket, afterSideEffect: after)
+                    },
+                    runOnMain: { body in
+                        // Abort fires during MainActor scheduling gap before the closure runs.
+                        let t = ProcessInfo.processInfo.systemUptime
+                        guardInst.recordKeyDown(Int64(kVK_Escape), at: t)
+                        guardInst.recordKeyDown(Int64(kVK_Escape), at: t + 0.05)
+                        try body()
+                    },
+                    activateApp: { activated = true },
+                    raiseWindow: { raised = true },
+                    markAppActivated: { marked = true },
+                    isFrontAndRaised: { true },
+                    pause: { _ in }
+                )
+                Issue.record("Expected user_aborted before activation")
+            } catch let error as ToolError {
+                #expect(error.code == "user_aborted")
+                #expect(error.completion == 1)
+                #expect(!activated)
+                #expect(!marked)
+                #expect(!raised)
+            }
+        }
+
+        // 2. Emergency stop fires AFTER activateApp and BEFORE raiseWindow -> raiseWindow does NOT run, completion=2.
+        do {
+            let guardInst = InputGuard(ensureTap: { true })
+            let ticket = try guardInst.begin()
+            var activated = false
+            var marked = false
+            var raised = false
+            var restored = false
+            do {
+                _ = try await InputTarget.deliverWithRestore(
+                    activate: {
+                        try await InputTarget.activateAndRaiseForForeground(
+                            sameApp: false,
+                            checkTicket: { after in
+                                try ExecutionContext.checkWriteTicket(ticket, afterSideEffect: after)
+                            },
+                            runOnMain: { body in try body() },
+                            activateApp: {
+                                activated = true
+                                let t = ProcessInfo.processInfo.systemUptime
+                                guardInst.recordKeyDown(Int64(kVK_Escape), at: t)
+                                guardInst.recordKeyDown(Int64(kVK_Escape), at: t + 0.05)
+                            },
+                            raiseWindow: { raised = true },
+                            markAppActivated: { marked = true },
+                            isFrontAndRaised: { true },
+                            pause: { _ in }
+                        )
+                    },
+                    action: { inputResult("hid-events") },
+                    restore: { restored = true; return true }
+                )
+                Issue.record("Expected user_aborted between activate and raise")
+            } catch let error as ToolError {
+                #expect(error.code == "user_aborted")
+                #expect(error.completion == 2)
+                #expect(activated)
+                #expect(marked)
+                #expect(!raised)
+                #expect(restored)
+            }
+        }
+
+        // 3. Emergency stop fires during wait AND wait exceeds 800ms deadline -> returns user_aborted (completion=2), not timeout.
+        do {
+            let guardInst = InputGuard(ensureTap: { true })
+            let ticket = try guardInst.begin()
+            var fakeNow: TimeInterval = 500.0
+            do {
+                try await InputTarget.activateAndRaiseForForeground(
+                    sameApp: true,
+                    timeoutSec: 0.8,
+                    pollIntervalMs: 15,
+                    now: { fakeNow },
+                    checkTicket: { after in
+                        try ExecutionContext.checkWriteTicket(ticket, afterSideEffect: after)
+                    },
+                    runOnMain: { body in try body() },
+                    activateApp: {},
+                    raiseWindow: {},
+                    markAppActivated: {},
+                    isFrontAndRaised: {
+                        // Simulate slow AX query exceeding 800ms during which double-Esc fires.
+                        let t = ProcessInfo.processInfo.systemUptime
+                        guardInst.recordKeyDown(Int64(kVK_Escape), at: t)
+                        guardInst.recordKeyDown(Int64(kVK_Escape), at: t + 0.05)
+                        fakeNow += 1.0
+                        return false
+                    },
+                    pause: { _ in
+                        try ticket.check()
+                    }
+                )
+                Issue.record("Expected user_aborted instead of timeout")
+            } catch let error as ToolError {
+                #expect(error.code == "user_aborted")
+                #expect(error.completion == 2)
+            }
+        }
+
+        // 4. launch_app invokeOpenOnMain runs checkBeforeOpen and startOpen synchronously on MainActor;
+        //    aborted ticket never invokes startOpen.
+        var checkOnMain = false
+        var startOnMain = false
+        let launchedVal: Int = try await AppLauncherTool.invokeOpenOnMain(
+            checkBeforeOpen: { checkOnMain = Thread.isMainThread },
+            startOpen: { finish in
+                startOnMain = Thread.isMainThread
+                finish(.success(77))
+            }
+        )
+        #expect(launchedVal == 77)
+        #expect(checkOnMain)
+        #expect(startOnMain)
+
+        var abortedStartCalled = false
+        do {
+            let _: Int = try await AppLauncherTool.invokeOpenOnMain(
+                checkBeforeOpen: { throw ToolError("user_aborted", "stopped", completion: 1) },
+                startOpen: { finish in
+                    abortedStartCalled = true
+                    finish(.success(1))
+                }
+            )
+            Issue.record("Expected user_aborted from invokeOpenOnMain")
+        } catch let error as ToolError {
+            #expect(error.code == "user_aborted")
+            #expect(error.completion == 1)
+            #expect(!abortedStartCalled)
+        }
+    }
+
+    // MARK: - R2 #7 launch_app protected target checks before & after LaunchServices
+
+    @Test func launchAppRejectsProtectedTargetsBeforeOpenAndReportsCompletion2AfterOpen() async throws {
+        // 1. Pure pre-open guard: rejects protected bundle IDs, allows test fixture, rejects protected reused PID.
+        for protectedBid in ["cn.nexorai.nexbot.mac", "CN.NEXORAI.NEXBOT", "cn.nexorai.nexbot.computer"] {
+            do {
+                try AppLauncherTool.assertLaunchTargetNotProtected(
+                    requestedBundleId: nil,
+                    resolvedBundleId: protectedBid,
+                    existingInstance: nil,
+                    willReuseExistingInstance: false
+                )
+                Issue.record("Expected \(protectedBid) to be rejected before open")
+            } catch let error as ToolError {
+                #expect(error.code == "self_target")
+                #expect(error.completion == 1)
+            }
+        }
+
+        // Test fixture must remain launchable.
+        try AppLauncherTool.assertLaunchTargetNotProtected(
+            requestedBundleId: Apps.fixtureBundleID,
+            resolvedBundleId: Apps.fixtureBundleID,
+            existingInstance: nil,
+            willReuseExistingInstance: false
+        )
+
+        // Existing protected host PID (non-NexBot bundle, e.g. Terminal) blocked when reusing existing instance.
+        let protectedHost = AppLauncherTool.LaunchedProcessInfo(
+            pid: 9999, bundleId: "com.apple.Terminal", name: "Terminal", isTerminated: { false }
+        )
+        do {
+            try AppLauncherTool.assertLaunchTargetNotProtected(
+                requestedBundleId: "com.apple.Terminal",
+                resolvedBundleId: "com.apple.Terminal",
+                existingInstance: protectedHost,
+                willReuseExistingInstance: true,
+                isProtectedPID: { $0 == 9999 }
+            )
+            Issue.record("Expected protected reused PID to be rejected before open")
+        } catch let error as ToolError {
+            #expect(error.code == "self_target")
+            #expect(error.completion == 1)
+        }
+
+        // 2. runLaunch with protected resolved bundle ID + createsNewInstance:true -> openApp NEVER called, completion=1.
+        let nexbotMac = AppLauncherTool.ResolvedApp(
+            url: URL(fileURLWithPath: "/Applications/NexBot.app"),
+            bundleId: "cn.nexorai.nexbot.mac",
+            name: "NexBot",
+            explicitPath: false
+        )
+        var openCalled = false
+        do {
+            _ = try await AppLauncherTool.runLaunch(
+                bundleId: "cn.nexorai.nexbot.mac", name: nil, path: nil, urls: nil, createsNewInstance: true,
+                resolveApp: { _, _, _ in nexbotMac },
+                findRunningApp: { _, _, _ in nil },
+                hasOtherCopyRunning: { _, _ in false },
+                currentFrontmostPid: { 10 },
+                openApp: { _, _, _, _ in
+                    openCalled = true
+                    return AppLauncherTool.LaunchedProcessInfo(pid: 88, bundleId: "cn.nexorai.nexbot.mac", name: "NexBot", isTerminated: { false })
+                },
+                windowsForPid: { _ in [] },
+                restorePriorFront: { _, _ in nil },
+                checkTicket: { _, _, _ in }
+            )
+            Issue.record("Expected self_target for createsNewInstance:true")
+        } catch let error as ToolError {
+            #expect(error.code == "self_target")
+            #expect(error.completion == 1)
+            #expect(!openCalled)
+        }
+
+        // 3. runLaunch with protected resolved bundle ID + URLs -> openApp NEVER called, completion=1.
+        do {
+            _ = try await AppLauncherTool.runLaunch(
+                bundleId: nil, name: "NexBot", path: nil, urls: ["https://example.com"], createsNewInstance: false,
+                resolveApp: { _, _, _ in nexbotMac },
+                findRunningApp: { _, _, _ in nil },
+                hasOtherCopyRunning: { _, _ in false },
+                currentFrontmostPid: { 10 },
+                openApp: { _, _, _, _ in
+                    openCalled = true
+                    return AppLauncherTool.LaunchedProcessInfo(pid: 88, bundleId: "cn.nexorai.nexbot.mac", name: "NexBot", isTerminated: { false })
+                },
+                windowsForPid: { _ in [] },
+                restorePriorFront: { _, _ in nil },
+                checkTicket: { _, _, _ in }
+            )
+            Issue.record("Expected self_target for protected app with URLs")
+        } catch let error as ToolError {
+            #expect(error.code == "self_target")
+            #expect(error.completion == 1)
+            #expect(!openCalled)
+        }
+
+        // 4. runLaunch reusing an existing protected host PID to open URLs -> openApp NEVER called, completion=1.
+        let hostApp = AppLauncherTool.ResolvedApp(
+            url: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"),
+            bundleId: "com.apple.Terminal",
+            name: "Terminal",
+            explicitPath: false
+        )
+        do {
+            _ = try await AppLauncherTool.runLaunch(
+                bundleId: "com.apple.Terminal", name: nil, path: nil, urls: ["https://example.com"], createsNewInstance: false,
+                resolveApp: { _, _, _ in hostApp },
+                findRunningApp: { _, _, _ in protectedHost },
+                hasOtherCopyRunning: { _, _ in false },
+                currentFrontmostPid: { 10 },
+                openApp: { _, _, _, _ in
+                    openCalled = true
+                    return protectedHost
+                },
+                windowsForPid: { _ in [] },
+                restorePriorFront: { _, _ in nil },
+                checkTicket: { _, _, _ in },
+                isProtectedPID: { $0 == 9999 }
+            )
+            Issue.record("Expected self_target before reusing protected PID for URL open")
+        } catch let error as ToolError {
+            #expect(error.code == "self_target")
+            #expect(error.completion == 1)
+            #expect(!openCalled)
+        }
+
+        // 5. Target whose protection is only discoverable AFTER openApp returns -> returns self_target with completion=2.
+        let opaqueWrapper = AppLauncherTool.ResolvedApp(
+            url: URL(fileURLWithPath: "/tmp/Wrapper.app"),
+            bundleId: nil,
+            name: "Wrapper",
+            explicitPath: true
+        )
+        var restoredPriorFront = false
+        do {
+            _ = try await AppLauncherTool.runLaunch(
+                bundleId: nil, name: nil, path: "/tmp/Wrapper.app", urls: nil, createsNewInstance: false,
+                resolveApp: { _, _, _ in opaqueWrapper },
+                findRunningApp: { _, _, _ in nil },
+                hasOtherCopyRunning: { _, _ in false },
+                currentFrontmostPid: { 10 },
+                openApp: { _, _, _, _ in
+                    openCalled = true
+                    return AppLauncherTool.LaunchedProcessInfo(pid: 7777, bundleId: "cn.nexorai.nexbot.mac", name: "NexBot", isTerminated: { false })
+                },
+                windowsForPid: { _ in [] },
+                restorePriorFront: { prior, launched in
+                    #expect(prior == 10)
+                    #expect(launched == 7777)
+                    restoredPriorFront = true
+                    return true
+                },
+                checkTicket: { _, _, _ in },
+                isProtectedPID: { $0 == 7777 }
+            )
+            Issue.record("Expected post-launch self_target with completion=2")
+        } catch let error as ToolError {
+            #expect(openCalled)
+            #expect(restoredPriorFront)
+            #expect(error.code == "self_target")
+            #expect(error.completion == 2)
+            #expect(error.structured?["pid"] == 7777)
+            #expect(error.structured?["self_activation_suppressed"] == true)
+        }
+    }
+
+    // MARK: - R2 #8 RunSteps omits `observed` when final observation has no usable tree or screenshot
+
+    @Test func runStepsDoesNotSetObservedForDegradedEmptyObservation() async throws {
+        let store = SnapshotStore()
+        let bounds = CGRect(x: 0, y: 0, width: 640, height: 480)
+        let winInfo = WindowInfo(
+            pid: 100, windowId: 12, appName: "Demo", title: "Main",
+            bounds: bounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+        let params = SnapshotParams(query: nil, maxElements: 250, maxDepth: 25)
+        let origEl = ElementRef(
+            index: 0, element: AXUIElementCreateSystemWide(), role: "AXWindow", subrole: "",
+            label: "Main", identifier: "", value: nil, frame: bounds, enabled: true,
+            focused: false, selected: false, actions: [], depth: 0, parentIndex: nil,
+            signature: "AXWindow|Main|#0"
+        )
+        store.register(WindowSnapshot(
+            id: "s00000010", pid: 100, windowId: 12, params: params,
+            elements: [origEl], appName: "Demo", windowTitle: "Main", windowFrame: bounds
+        ))
+
+        // 1. ax_window_unresolved without screenshot -> preserves diagnostics, MUST NOT set `observed`.
+        let degradedTreeObs = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Main",
+            includeTree: true,
+            axWindowResolved: false,
+            params: params,
+            since: "latest",
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: nil,
+            initialDegradedReasons: ["ax_window_unresolved"],
+            store: store
+        )
+        let batchAXUnresolved = try await RunSteps.run(ToolArgs([
+            "pid": 100, "window_id": 12,
+            "steps": [["click": ["x": 10, "y": 20]]],
+            "observe": [:],
+        ])) { name, _ in
+            if name == "get_window_state" { return degradedTreeObs }
+            return inputResult("pid-events")
+        }
+        #expect(!batchAXUnresolved.isError)
+        #expect(batchAXUnresolved.structured?["observed"] == nil)
+        #expect(batchAXUnresolved.structured?["observation_error"] == "ax_window_unresolved")
+        #expect(batchAXUnresolved.structured?["observation"]?["degraded_reason"] == "ax_window_unresolved")
+        #expect(batchAXUnresolved.structured?["observation"]?["snapshot_id"]?.isNull == true)
+        #expect(batchAXUnresolved.structured?["observation"]?["snapshot_preserved"] == true)
+        #expect(batchAXUnresolved.structured?["observation"]?["observation_valid"] == false)
+
+        // 2. Screenshot-only observation where capture failed (px_capture_unavailable) -> MUST NOT set `observed`.
+        let degradedShotObs = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Main",
+            includeTree: false,
+            axWindowResolved: false,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: nil,
+            initialDegradedReasons: ["px_capture_unavailable"],
+            store: store
+        )
+        let batchShotUnavailable = try await RunSteps.run(ToolArgs([
+            "pid": 100, "window_id": 12,
+            "steps": [["click": ["x": 10, "y": 20]]],
+            "observe": ["include_accessibility_tree": false, "include_screenshot": true],
+        ])) { name, _ in
+            if name == "get_window_state" { return degradedShotObs }
+            return inputResult("pid-events")
+        }
+        #expect(!batchShotUnavailable.isError)
+        #expect(batchShotUnavailable.structured?["observed"] == nil)
+        #expect(batchShotUnavailable.structured?["observation_error"] == "px_capture_unavailable")
+        #expect(batchShotUnavailable.structured?["observation"]?["screenshot"]?.isNull == true)
+        #expect(batchShotUnavailable.structured?["observation"]?["observation_valid"] == false)
+
+        // 3. Screenshot-only observation that actually captured a screenshot -> DOES set `observed`.
+        let validShot = CapturedImage(
+            jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            width: 320, height: 240, nativeWidth: 640, nativeHeight: 480, scaleFactor: 2.0,
+            geometry: PixelGeometry(frame: bounds, imageSize: CGSize(width: 320, height: 240))
+        )
+        let validShotObs = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Main",
+            includeTree: false,
+            axWindowResolved: false,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: validShot,
+            walk: nil,
+            initialDegradedReasons: [],
+            store: store
+        )
+        let batchValidShot = try await RunSteps.run(ToolArgs([
+            "pid": 100, "window_id": 12,
+            "steps": [["click": ["x": 10, "y": 20]]],
+            "observe": ["include_accessibility_tree": false, "include_screenshot": true],
+        ])) { name, _ in
+            if name == "get_window_state" { return validShotObs }
+            return inputResult("pid-events")
+        }
+        #expect(!batchValidShot.isError)
+        #expect(batchValidShot.structured?["observed"] == ["pid": 100, "window_id": 12])
+        #expect(batchValidShot.structured?["observation_error"] == nil)
+        #expect(batchValidShot.structured?["observation"]?["observation_valid"] == true)
+        #expect(batchValidShot.images.count == 1)
+    }
 }

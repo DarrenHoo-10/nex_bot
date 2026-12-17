@@ -308,7 +308,8 @@ public enum TreeFormatter {
         sinceStatus: String?,
         query: String?,
         partial: Bool = false,
-        treeIncluded: Bool = true
+        treeIncluded: Bool = true,
+        snapshotPreserved: Bool = true
     ) -> String {
         let titlePart = windowTitle.isEmpty ? "(untitled)" : sanitizeInline(windowTitle)
         let line1 = "# \(sanitizeInline(appName)) — \(titlePart)  pid=\(pid) window_id=\(windowId)"
@@ -326,7 +327,7 @@ public enum TreeFormatter {
                 meta.append("partial=true")
             }
         } else if treeIncluded && partial {
-            meta.append("snapshot=preserved")
+            meta.append(snapshotPreserved ? "snapshot=preserved" : "snapshot=none")
             meta.append("elements=\(elementCount)")
             if truncated, let reason = truncationReason {
                 meta.append("truncated=true(\(reason))")

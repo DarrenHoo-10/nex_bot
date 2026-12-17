@@ -167,24 +167,26 @@ enum PointerInput {
                         return result.pointing(landed)
                     }
                 }
-            } else if let pixel, let hit = target.hit(at: pixel) {
+            } else if let pixel, let rawHit = target.app?.element(at: pixel) {
                 if button == .left, count == 1 {
-                    focusChange = try await focusTextField(at: hit, target: target)
+                    focusChange = try await focusBackgroundPixelTextField(at: rawHit, pixel: pixel, target: target)
                 }
-                do {
-                    let action: String?
-                    switch kind {
-                    case .double: action = "AXOpen"
-                    case .right: action = kAXShowMenuAction
-                    case .click: action = button == .left && count == 1 ? kAXPressAction : nil
+                if target.owns(rawHit), rawHit.frame?.contains(pixel) == true {
+                    do {
+                        let action: String?
+                        switch kind {
+                        case .double: action = "AXOpen"
+                        case .right: action = kAXShowMenuAction
+                        case .click: action = button == .left && count == 1 ? kAXPressAction : nil
+                        }
+                        if let action, let node = rawHit.ancestorForInput({ $0.actions.contains(action) }),
+                           target.owns(node), let result = try perform(action, on: node, target: target) {
+                            return result.pointing(landed)
+                        }
+                    } catch {
+                        _ = focusChange?.restoreIfUnchanged()
+                        throw error
                     }
-                    if let action, let node = hit.ancestorForInput({ $0.actions.contains(action) }),
-                       target.owns(node), let result = try perform(action, on: node, target: target) {
-                        return result.pointing(landed)
-                    }
-                } catch {
-                    _ = focusChange?.restoreIfUnchanged()
-                    throw error
                 }
             }
         }
@@ -200,9 +202,53 @@ enum PointerInput {
         }
     }
 
-    static func isFieldFocused(_ field: AXNode, app: AXNode?) -> Bool {
+    enum BackgroundPixelTextHitDecision: Equatable {
+        case notTextField
+        case unconfirmedOwnership
+        case disabled
+        case focusable
+    }
+
+    static func classifyBackgroundPixelTextHit(
+        hasTextField: Bool,
+        hitFrame: CGRect?,
+        fieldFrame: CGRect?,
+        pixel: CGPoint,
+        hitOwnership: InputTarget.WindowOwnership,
+        fieldOwnership: InputTarget.WindowOwnership,
+        fieldEnabled: Bool
+    ) -> BackgroundPixelTextHitDecision {
+        guard hasTextField else { return .notTextField }
+        if hitOwnership == .otherWindow || fieldOwnership == .otherWindow {
+            return .notTextField
+        }
+        if hitFrame != nil || fieldFrame != nil {
+            let hitContains = hitFrame?.contains(pixel) == true
+            let fieldContains = fieldFrame?.contains(pixel) == true
+            if !hitContains && !fieldContains {
+                return .notTextField
+            }
+        }
+        if hitOwnership == .unknown || fieldOwnership == .unknown {
+            return .unconfirmedOwnership
+        }
+        if !fieldEnabled {
+            return .disabled
+        }
+        return .focusable
+    }
+
+    static func isFieldFocused(_ field: AXNode, app: AXNode?, messagingTimeoutSec: Float? = nil) -> Bool {
+        if let timeout = messagingTimeoutSec {
+            let bounded = max(AXSafeReader.minMessagingTimeoutSec, timeout)
+            if let app { AXUIElementSetMessagingTimeout(app.element, bounded) }
+            AXUIElementSetMessagingTimeout(field.element, bounded)
+        }
         if let current = app?.focusedElement {
             if CFEqual(current.element, field.element) { return true }
+            if let timeout = messagingTimeoutSec {
+                AXUIElementSetMessagingTimeout(current.element, max(AXSafeReader.minMessagingTimeoutSec, timeout))
+            }
             if let parent = current.parent, CFEqual(parent.element, field.element) { return true }
             return false
         }
@@ -217,7 +263,35 @@ enum PointerInput {
         restorePrevious: @escaping () -> Bool,
         ticket: InputGuard.Ticket,
         timeoutMs: Double = 300,
-        pollIntervalMs: Double = 15
+        pollIntervalMs: Double = 15,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        pause: ((Double) async throws -> Void)? = nil
+    ) async throws -> FocusChangeHandle? {
+        try await focusTextFieldWithBudget(
+            alreadyFocused: alreadyFocused,
+            setFocused: setFocused,
+            isFocusedNow: { _ in isFocusedNow() },
+            canRestore: canRestore,
+            restorePrevious: restorePrevious,
+            ticket: ticket,
+            timeoutMs: timeoutMs,
+            pollIntervalMs: pollIntervalMs,
+            now: now,
+            pause: pause
+        )
+    }
+
+    static func focusTextFieldWithBudget(
+        alreadyFocused: () -> Bool,
+        setFocused: () -> Bool,
+        isFocusedNow: (TimeInterval) -> Bool,
+        canRestore: @escaping () -> Bool,
+        restorePrevious: @escaping () -> Bool,
+        ticket: InputGuard.Ticket,
+        timeoutMs: Double = 300,
+        pollIntervalMs: Double = 15,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        pause: ((Double) async throws -> Void)? = nil
     ) async throws -> FocusChangeHandle? {
         if alreadyFocused() { return nil }
         try ticket.check()
@@ -229,51 +303,117 @@ enum PointerInput {
             return restorePrevious()
         }
         let clampedTimeout = min(max(timeoutMs, 0), 300)
-        let deadline = ProcessInfo.processInfo.systemUptime + clampedTimeout / 1000
-        do {
-            while true {
-                if isFocusedNow() { return handle }
-                try ticket.check()
-                let remainingMs = (deadline - ProcessInfo.processInfo.systemUptime) * 1000
-                if remainingMs <= 0 { break }
-                try await ticket.pause(ms: min(pollIntervalMs, remainingMs))
-            }
-        } catch {
-            if isFocusedNow() { _ = handle.restoreIfUnchanged() }
-            throw error
+        let deadline = now() + clampedTimeout / 1000
+        let budgetEpsilonSec: TimeInterval = 1e-6
+        let sleepStep: (Double) async throws -> Void = pause ?? { ms in
+            try await ticket.pause(ms: ms)
         }
-        if isFocusedNow() { return handle }
+        var checkedOnce = false
+        while true {
+            let remainingBefore = deadline - now()
+            if checkedOnce {
+                if remainingBefore <= budgetEpsilonSec { break }
+            } else if clampedTimeout > 0 ? (remainingBefore <= budgetEpsilonSec) : (remainingBefore < 0) {
+                break
+            }
+            checkedOnce = true
+            let focused = isFocusedNow(max(0, remainingBefore))
+            do {
+                try ticket.check()
+            } catch {
+                if focused { _ = handle.restoreIfUnchanged() }
+                throw error
+            }
+            let remainingAfter = deadline - now()
+            if focused {
+                if remainingAfter >= 0 {
+                    return handle
+                }
+                // Confirmation arrived only after the 300ms budget expired; treat as unconfirmed and try restoring.
+                _ = handle.restoreIfUnchanged()
+                break
+            }
+            if remainingAfter <= budgetEpsilonSec { break }
+            do {
+                try await sleepStep(min(pollIntervalMs, remainingAfter * 1000))
+                try ticket.check()
+            } catch {
+                if isFocusedNow(Double(AXSafeReader.minMessagingTimeoutSec)) {
+                    _ = handle.restoreIfUnchanged()
+                }
+                throw error
+            }
+        }
         throw ToolError("background_unavailable", "Could not confirm keyboard focus moved to the target text field")
     }
 
     /// Pid-targeted mouse events reach an app that is not active, but AppKit does not move keyboard focus for them,
     /// so text typed next would land in whichever field held focus before. Focus the clicked field through AX first
-    /// and confirm the move; the pixel click still follows and places the caret.
-    private static func focusTextField(at hit: AXNode, target: InputTarget) async throws -> FocusChangeHandle? {
-        guard let field = hit.ancestorForInput({ $0.isText || $0.isSecure }), target.owns(field),
-              field.enabled else { return nil }
-        return try await focusTextField(node: field, target: target)
+    /// and confirm the move; refuse to post pixel events if a text field's ownership is unconfirmed or it is disabled.
+    private static func focusBackgroundPixelTextField(
+        at hit: AXNode,
+        pixel: CGPoint,
+        target: InputTarget
+    ) async throws -> FocusChangeHandle? {
+        guard let field = hit.ancestorForInput({ $0.isText || $0.isSecure }) else { return nil }
+        let hitOwnership = target.ownership(of: hit)
+        let fieldOwnership = CFEqual(field.element, hit.element) ? hitOwnership : target.ownership(of: field)
+        let decision = classifyBackgroundPixelTextHit(
+            hasTextField: true,
+            hitFrame: hit.frame,
+            fieldFrame: CFEqual(field.element, hit.element) ? nil : field.frame,
+            pixel: pixel,
+            hitOwnership: hitOwnership,
+            fieldOwnership: fieldOwnership,
+            fieldEnabled: (hitOwnership == .owned && fieldOwnership == .owned) ? field.enabled : true
+        )
+        switch decision {
+        case .notTextField:
+            return nil
+        case .unconfirmedOwnership:
+            throw ToolError("background_unavailable", "Cannot confirm target text field belongs to the target window")
+        case .disabled:
+            throw ToolError("element_disabled", "Text field is disabled")
+        case .focusable:
+            return try await focusTextField(node: field, target: target)
+        }
     }
 
     private static func focusTextField(node field: AXNode, target: InputTarget) async throws -> FocusChangeHandle? {
+        let focusApp: AXNode? = target.window.map { AXNode(AXUIElementCreateApplication($0.pid)) } ?? target.app
+        defer {
+            AXUIElementSetMessagingTimeout(field.element, 0)
+            if target.window == nil, let app = target.app {
+                AXUIElementSetMessagingTimeout(app.element, 1.5)
+            }
+        }
         let previous = target.app?.focusedElement
         let previousFrontmost = Apps.frontmost?.processIdentifier
-        return try await focusTextField(
-            alreadyFocused: { isFieldFocused(field, app: target.app) },
-            setFocused: { field.set(kAXFocusedAttribute, kCFBooleanTrue) },
-            isFocusedNow: { isFieldFocused(field, app: target.app) },
+        return try await focusTextFieldWithBudget(
+            alreadyFocused: { isFieldFocused(field, app: focusApp, messagingTimeoutSec: 0.3) },
+            setFocused: {
+                AXUIElementSetMessagingTimeout(field.element, 0.3)
+                return field.set(kAXFocusedAttribute, kCFBooleanTrue)
+            },
+            isFocusedNow: { remainingSec in
+                let bounded = Float(min(max(remainingSec, Double(AXSafeReader.minMessagingTimeoutSec)), 0.3))
+                return isFieldFocused(field, app: focusApp, messagingTimeoutSec: bounded)
+            },
             canRestore: {
                 guard let previous, let window = target.window,
                       previous.pid == window.pid, !CFEqual(previous.element, field.element) else { return false }
                 guard Apps.frontmost?.processIdentifier == previousFrontmost else { return false }
-                if let focusedWindow = target.app?.node(kAXFocusedWindowAttribute)?.windowID,
+                if let focusedWindow = focusApp?.node(kAXFocusedWindowAttribute)?.windowID,
                    focusedWindow != 0, focusedWindow != window.windowId {
                     return false
                 }
-                return isFieldFocused(field, app: target.app)
+                defer { AXUIElementSetMessagingTimeout(field.element, 0) }
+                return isFieldFocused(field, app: focusApp, messagingTimeoutSec: 0.2)
             },
             restorePrevious: {
                 guard let previous else { return false }
+                AXUIElementSetMessagingTimeout(previous.element, 0.2)
+                defer { AXUIElementSetMessagingTimeout(previous.element, 0) }
                 return previous.set(kAXFocusedAttribute, kCFBooleanTrue)
             },
             ticket: target.ticket

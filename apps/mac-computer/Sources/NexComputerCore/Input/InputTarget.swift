@@ -161,6 +161,46 @@ struct InputTarget {
         return .unknown
     }
 
+    static func evaluateOwnershipWithWindowMatching(
+        targetPID: pid_t,
+        targetWindowID: CGWindowID,
+        nodePID: pid_t,
+        windowNodeID: CGWindowID?,
+        windowNodeCandidateIndex: Int?,
+        selfWindowID: CGWindowID,
+        selfCandidateIndex: Int?,
+        ancestorWindowIDs: [(windowID: CGWindowID, candidateIndex: Int?, isApplication: Bool)],
+        cgWindows: [WindowInfo],
+        axWindowCandidates: [(id: CGWindowID, frame: CGRect?, title: String)]
+    ) -> WindowOwnership {
+        let indexedCandidates = axWindowCandidates.enumerated().map { idx, c in
+            (id: c.id, frame: c.frame, title: c.title, payload: idx)
+        }
+        let resolvedIndex = ObserveTools.matchAXWindowsByIdOrUniqueFrame(
+            windows: cgWindows,
+            candidates: indexedCandidates
+        )[targetWindowID]
+        let winMatches = resolvedIndex != nil && windowNodeCandidateIndex == resolvedIndex
+        let selfMatches = resolvedIndex != nil && selfCandidateIndex == resolvedIndex
+        let ancestors = ancestorWindowIDs.map { item in
+            OwnershipChainNode(
+                windowID: item.windowID,
+                matchesTargetWindow: resolvedIndex != nil && item.candidateIndex == resolvedIndex,
+                isApplication: item.isApplication
+            )
+        }
+        return evaluateOwnership(
+            targetPID: targetPID,
+            targetWindowID: targetWindowID,
+            nodePID: nodePID,
+            windowNodeID: windowNodeID,
+            windowNodeMatchesTarget: winMatches,
+            selfWindowID: selfWindowID,
+            selfMatchesTarget: selfMatches,
+            ancestors: ancestors
+        )
+    }
+
     func ownership(of node: AXNode) -> WindowOwnership {
         guard let window, window.windowId != 0, node.pid == window.pid else { return .otherWindow }
         let winNode = node.windowNode
@@ -172,8 +212,8 @@ struct InputTarget {
         if selfID != 0 {
             return selfID == window.windowId ? .owned : .otherWindow
         }
-        // Unknown window ID (0): require explicit AXWindow match via kAXWindow or parent chain.
-        let targetAXWindow = WindowList.axWindow(pid: window.pid, windowId: window.windowId)
+        // Unknown window ID (0): require strict unique AXWindow match via kAXWindow or parent chain.
+        let targetAXWindow = WindowList.axWindow(pid: window.pid, windowId: window.windowId, windowInfo: window)
         let winMatches = winNode.flatMap { wn in targetAXWindow.map { CFEqual(wn.element, $0.element) } } ?? false
         let selfMatches = targetAXWindow.map { CFEqual(node.element, $0.element) } ?? false
         if winMatches || selfMatches { return .owned }
@@ -359,7 +399,7 @@ struct InputTarget {
     private func visible(_ point: CGPoint) throws -> CGPoint {
         if let window {
             guard window.isOnScreen, window.bounds.contains(point),
-                  WindowList.axWindow(pid: window.pid, windowId: window.windowId)?.minimized != true else {
+                  WindowList.axWindow(pid: window.pid, windowId: window.windowId, windowInfo: window)?.minimized != true else {
                 throw ToolError("window_not_visible", "Target point must be inside an on-screen, unminimized window")
             }
         } else {
@@ -473,12 +513,61 @@ struct InputTarget {
         return result
     }
 
+    /// Executes foreground activation and window raising with ticket checks immediately before each side effect
+    /// inside the same `MainActor` closure (and between activation and raising). Any abort after a side effect
+    /// has started throws `user_aborted` with `completion: 2`.
+    static func activateAndRaiseForForeground(
+        sameApp: Bool,
+        timeoutSec: TimeInterval = 0.8,
+        pollIntervalMs: Double = 15,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        checkTicket: @escaping (_ afterSideEffect: Bool) throws -> Void,
+        runOnMain: (@escaping () throws -> Void) async throws -> Void = { body in
+            try await MainActor.run { try body() }
+        },
+        activateApp: @escaping () -> Void,
+        raiseWindow: @escaping () -> Void,
+        markAppActivated: @escaping () -> Void,
+        isFrontAndRaised: () -> Bool,
+        pause: (Double) async throws -> Void
+    ) async throws {
+        try checkTicket(false)
+        try await runOnMain {
+            try checkTicket(false)
+            if !sameApp { markAppActivated() }
+            activateApp()
+            try checkTicket(true)
+            raiseWindow()
+        }
+        let deadline = now() + timeoutSec
+        var raised = false
+        while now() < deadline {
+            try checkTicket(true)
+            if isFrontAndRaised() {
+                raised = true
+                break
+            }
+            do {
+                try await pause(pollIntervalMs)
+            } catch var err as ToolError {
+                err.completion = 2
+                throw err
+            } catch {
+                throw ToolError("user_aborted", "Input stopped by the user", completion: 2)
+            }
+        }
+        try checkTicket(true)
+        guard raised else {
+            throw ToolError("timeout", "Target window did not become frontmost within 800 ms")
+        }
+    }
+
     /// Restore previous foreground app/window when the switch was caused by this operation.
     func deliver(_ action: () async throws -> ToolResult) async throws -> ToolResult {
         try ticket.check()
         guard foreground, let window else { return try await action() }
         let target = try Apps.requireRunning(pid: window.pid)
-        guard let axWindow = WindowList.axWindow(pid: window.pid, windowId: window.windowId) else {
+        guard let axWindow = WindowList.axWindow(pid: window.pid, windowId: window.windowId, windowInfo: window) else {
             throw ToolError("timeout", "Cannot raise the requested window")
         }
         let previous = Apps.frontmost
@@ -531,30 +620,35 @@ struct InputTarget {
 
         return try await Self.deliverWithRestore(
             activate: {
-                try ticket.check()
-                let deadline = ProcessInfo.processInfo.systemUptime + 0.8
-                if !sameApp { appActivatedByUs = true }
-                _ = await MainActor.run { target.activate(options: []) }
-                AXUIElementSetMessagingTimeout(axWindow.element, 0.3)
-                axWindow.perform(kAXRaiseAction)
-                var raised = false
-                while ProcessInfo.processInfo.systemUptime < deadline {
-                    if Apps.frontmost?.processIdentifier == window.pid && isRaised(window) {
-                        raised = true
-                        break
+                try await Self.activateAndRaiseForForeground(
+                    sameApp: sameApp,
+                    checkTicket: { afterSideEffect in
+                        try ExecutionContext.checkWriteTicket(ticket, afterSideEffect: afterSideEffect)
+                    },
+                    activateApp: { _ = target.activate(options: []) },
+                    raiseWindow: {
+                        AXUIElementSetMessagingTimeout(axWindow.element, 0.3)
+                        axWindow.perform(kAXRaiseAction)
+                    },
+                    markAppActivated: { appActivatedByUs = true },
+                    isFrontAndRaised: {
+                        Apps.frontmost?.processIdentifier == window.pid && isRaised(window)
+                    },
+                    pause: { ms in
+                        try await ticket.pause(ms: ms)
                     }
-                    try await ticket.pause(ms: 15)
-                }
-                guard raised else {
-                    throw ToolError("timeout", "Target window did not become frontmost within 800 ms")
-                }
-                try ticket.check()
+                )
             },
             action: {
-                let result = try await action()
-                // Allow the WindowServer to route the final HID pair before restoring focus.
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                return result
+                do {
+                    let result = try await action()
+                    // Allow the WindowServer to route the final HID pair before restoring focus.
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    return result
+                } catch var err as ToolError where err.code == "user_aborted" {
+                    err.completion = 2
+                    throw err
+                }
             },
             restore: restore
         )
