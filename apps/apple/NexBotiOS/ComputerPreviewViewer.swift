@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import NexClientKit
 
-/// Full-screen read-only live viewer for a bot operating the user's Mac (`WS /api/computer/stream`).
+/// Full-screen read-only live viewer for a bot operating the user's computer (`WS /api/computer/stream`).
 struct ComputerPreviewViewer: View {
     @State private var model: ComputerPreviewModel
     let onDismiss: () -> Void
@@ -11,9 +11,23 @@ struct ComputerPreviewViewer: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var chromeVisible = true
     @State private var autoHideTask: Task<Void, Never>?
+    @State private var isPrivacyHidden = false
 
-    init(workspace: WorkspaceStore, taskID: String, deviceID: String?, deviceName: String, onDismiss: @escaping () -> Void) {
-        _model = State(initialValue: ComputerPreviewModel(workspace: workspace, taskID: taskID, deviceID: deviceID, deviceName: deviceName))
+    init(
+        workspace: WorkspaceStore,
+        taskID: String,
+        deviceID: String?,
+        deviceName: String,
+        devicePlatform: String? = nil,
+        onDismiss: @escaping () -> Void
+    ) {
+        _model = State(initialValue: ComputerPreviewModel(
+            workspace: workspace,
+            taskID: taskID,
+            deviceID: deviceID,
+            deviceName: deviceName,
+            devicePlatform: devicePlatform
+        ))
         self.onDismiss = onDismiss
     }
 
@@ -44,8 +58,13 @@ struct ComputerPreviewViewer: View {
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
         .onAppear {
-            if scenePhase != .background {
-                model.connect()
+            if !model.isDemo {
+                if scenePhase == .background || scenePhase == .inactive {
+                    isPrivacyHidden = true
+                } else {
+                    isPrivacyHidden = false
+                    model.connect()
+                }
             }
             if isCompactHeight && !keepsChromePinned {
                 scheduleAutoHide()
@@ -53,17 +72,21 @@ struct ComputerPreviewViewer: View {
         }
         .onDisappear {
             cancelAutoHide()
-            model.disconnect()
+            model.disconnect(clearFrame: true)
         }
         .onChange(of: scenePhase) { _, phase in
-            // `.inactive` is transient (system alerts, Control Center); only leaving for the background disconnects.
+            guard !model.isDemo else { return }
             switch phase {
             case .active:
+                isPrivacyHidden = false
                 if !model.state.isEnded { model.connect() }
+            case .inactive:
+                isPrivacyHidden = true
             case .background:
-                model.disconnect()
-            default:
-                break
+                isPrivacyHidden = true
+                model.disconnect(clearFrame: true)
+            @unknown default:
+                isPrivacyHidden = true
             }
         }
         .onChange(of: isCompactHeight) { _, compact in
@@ -89,7 +112,7 @@ struct ComputerPreviewViewer: View {
 
     // MARK: - Stage (Read-only frame + placeholder)
 
-    static let frameHorizontalPadding: CGFloat = 4
+    static let frameHorizontalPadding: CGFloat = ComputerPreviewGeometry.defaultHorizontalPadding
 
     /// Computes the aspect-fit image rect inside `containerSize` after deducting `horizontalPadding` on both sides.
     static func fittedImageRect(
@@ -97,30 +120,25 @@ struct ComputerPreviewViewer: View {
         imageSize: CGSize,
         horizontalPadding: CGFloat = frameHorizontalPadding
     ) -> CGRect {
-        let availableWidth = max(0, containerSize.width - horizontalPadding * 2)
-        let availableHeight = max(0, containerSize.height)
-        guard availableWidth > 0, availableHeight > 0, imageSize.width > 0, imageSize.height > 0 else {
-            return .zero
-        }
-        let scale = min(availableWidth / imageSize.width, availableHeight / imageSize.height)
-        let fittedWidth = imageSize.width * scale
-        let fittedHeight = imageSize.height * scale
-        let originX = horizontalPadding + (availableWidth - fittedWidth) / 2
-        let originY = (availableHeight - fittedHeight) / 2
-        return CGRect(x: originX, y: originY, width: fittedWidth, height: fittedHeight)
+        ComputerPreviewGeometry.fittedImageRect(
+            containerSize: containerSize,
+            imageSize: imageSize,
+            horizontalPadding: horizontalPadding
+        )
     }
 
     /// Maps normalized frame coordinates (0...1) into the container coordinate space using the fitted image rect.
     static func pointerPosition(x: Double, y: Double, in imageRect: CGRect) -> CGPoint {
-        CGPoint(
-            x: imageRect.minX + CGFloat(x) * imageRect.width,
-            y: imageRect.minY + CGFloat(y) * imageRect.height
-        )
+        ComputerPreviewGeometry.pointerPosition(x: x, y: y, in: imageRect)
+    }
+
+    private var hidesFrameForPrivacy: Bool {
+        isPrivacyHidden || model.state.isPrivacyProtected
     }
 
     private var stageLayer: some View {
         ZStack {
-            if let image = model.frameImage {
+            if !hidesFrameForPrivacy, let image = model.frameImage {
                 GeometryReader { geo in
                     let imageRect = Self.fittedImageRect(
                         containerSize: geo.size,
@@ -160,6 +178,11 @@ struct ComputerPreviewViewer: View {
                     if let spec = placeholderSpec {
                         placeholderView(spec, showDetail: false)
                     }
+                }
+            } else if hidesFrameForPrivacy {
+                Color.black.ignoresSafeArea()
+                if !isPrivacyHidden, let spec = placeholderSpec {
+                    placeholderView(spec, showDetail: true)
                 }
             } else if let spec = placeholderSpec {
                 placeholderView(spec, showDetail: true)
@@ -386,7 +409,7 @@ struct ComputerPreviewViewer: View {
                         ProgressView()
                             .controlSize(.small)
                             .tint(.white)
-                        Text("正在停止…")
+                        Text(model.state.stopAccepted ? "已请求停止…" : "正在停止…")
                             .font(.system(size: 16, weight: .semibold))
                     } else {
                         Image(systemName: "stop.fill")
@@ -403,7 +426,7 @@ struct ComputerPreviewViewer: View {
             }
             .buttonStyle(ViewerCapsulePressStyle())
             .disabled(model.state.isStopping)
-            .accessibilityLabel(model.state.isStopping ? "正在停止" : "停止这次操作")
+            .accessibilityLabel(model.state.stopAccepted ? "已请求停止" : (model.state.isStopping ? "正在停止" : "停止这次操作"))
         }
     }
 
@@ -466,28 +489,24 @@ struct ComputerPreviewViewer: View {
                 detail: "bot 开始操作某个窗口后，这里会显示它的实时画面。"
             )
         case .paused:
-            switch model.state.pauseReason {
-            case .screenLocked:
-                return PlaceholderSpec(spinning: false, symbol: "lock.fill", title: "Mac 已锁屏", detail: "解锁后画面会自动恢复。")
-            case .windowHidden:
-                return PlaceholderSpec(spinning: false, symbol: "eye.slash", title: "窗口不可见", detail: "窗口被最小化或在其他桌面。")
-            case .windowGone:
-                return PlaceholderSpec(spinning: false, symbol: "macwindow", title: "窗口已关闭", detail: "等待 bot 打开或选中下一个窗口。")
-            case .desktopScope:
-                return PlaceholderSpec(spinning: false, symbol: "display", title: "桌面级操作不显示画面", detail: "为保护隐私，只显示 bot 正在操作的那个窗口。")
-            case .permission:
-                return PlaceholderSpec(spinning: false, symbol: "exclamationmark.triangle", title: "Mac 未开启录屏权限", detail: "在 Mac 的系统设置中给 NexBot 开启「录屏与系统录音」。")
-            case .captureFailed:
-                return PlaceholderSpec(spinning: false, symbol: "exclamationmark.triangle", title: "暂时无法获取画面", detail: "稍后会自动重试。")
-            case .noWindow, nil:
-                return PlaceholderSpec(spinning: false, symbol: "rectangle.dashed", title: "等待 bot 选中窗口", detail: "bot 开始操作某个窗口后，这里会显示它的实时画面。")
+            let reason = model.state.pauseReason ?? .noWindow
+            let copy = ComputerPreviewState.placeholderCopy(for: reason, platform: model.state.devicePlatform)
+            let symbol: String = switch reason {
+            case .screenLocked: "lock.fill"
+            case .windowHidden: "eye.slash"
+            case .windowGone: "macwindow"
+            case .desktopScope: "display"
+            case .permission, .captureFailed: "exclamationmark.triangle"
+            case .noWindow: "rectangle.dashed"
             }
+            return PlaceholderSpec(spinning: false, symbol: symbol, title: copy.title, detail: copy.detail)
         case .unsupported:
+            let copy = ComputerPreviewState.unsupportedCopy(platform: model.state.devicePlatform)
             return PlaceholderSpec(
                 spinning: false,
                 symbol: "display.trianglebadge.exclamationmark",
-                title: "这台设备暂不支持实时画面",
-                detail: "请把 Mac 上的 NexBot 更新到最新版本。"
+                title: copy.title,
+                detail: copy.detail
             )
         case .ended:
             switch model.state.endReason {
@@ -538,7 +557,7 @@ struct ComputerPreviewViewer: View {
 
     private func dismissViewer() {
         cancelAutoHide()
-        model.disconnect()
+        model.disconnect(clearFrame: true)
         onDismiss()
     }
 
@@ -573,144 +592,5 @@ private struct ViewerCapsulePressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(configuration.isPressed ? 0.85 : 1)
-    }
-}
-
-struct ComputerPointerMarkSample: Equatable {
-    let rippleDiameter: CGFloat?
-    let rippleOpacity: Double
-    let dotOpacity: Double
-}
-
-enum ComputerPointerMarkTimeline {
-    static let dotDiameter: CGFloat = 12
-    static let rippleEndDiameter: CGFloat = 48
-    static let rippleDuration: Double = 0.6
-    static let fadeOutDuration: Double = 0.3
-    static let totalDuration: Double = ComputerPreviewState.pointerMarkDuration
-    static let frozenRippleDiameter: CGFloat = 30
-    static let frozenRippleOpacity: Double = 0.5
-
-    static func frozenSample(reduceMotion: Bool) -> ComputerPointerMarkSample {
-        ComputerPointerMarkSample(
-            rippleDiameter: reduceMotion ? nil : frozenRippleDiameter,
-            rippleOpacity: reduceMotion ? 0 : frozenRippleOpacity,
-            dotOpacity: 1
-        )
-    }
-
-    static func sample(elapsed: Double, reduceMotion: Bool) -> ComputerPointerMarkSample? {
-        guard elapsed >= 0, elapsed < totalDuration else { return nil }
-
-        let rippleDiameter: CGFloat?
-        let rippleOpacity: Double
-        if !reduceMotion, elapsed < rippleDuration {
-            let progress = max(0, min(1, elapsed / rippleDuration))
-            let eased = 1 - pow(1 - progress, 3)
-            rippleDiameter = dotDiameter + (rippleEndDiameter - dotDiameter) * CGFloat(eased)
-            rippleOpacity = 0.9 * (1 - eased)
-        } else {
-            rippleDiameter = nil
-            rippleOpacity = 0
-        }
-
-        let fadeStart = totalDuration - fadeOutDuration
-        let dotOpacity: Double
-        if elapsed <= fadeStart {
-            dotOpacity = 1
-        } else {
-            let fadeProgress = max(0, min(1, (elapsed - fadeStart) / fadeOutDuration))
-            dotOpacity = 1 - fadeProgress
-        }
-
-        return ComputerPointerMarkSample(
-            rippleDiameter: rippleDiameter,
-            rippleOpacity: rippleOpacity,
-            dotOpacity: dotOpacity
-        )
-    }
-}
-
-private struct ComputerPointerMarkView: View {
-    let mark: ComputerPointerMark
-    let frozen: Bool
-    let currentTime: @MainActor () -> Double
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expired = false
-
-    private static let accent = Color(hex: 0x4D6BFE)
-
-    var body: some View {
-        Group {
-            if frozen {
-                render(ComputerPointerMarkTimeline.frozenSample(reduceMotion: reduceMotion))
-            } else if !expired {
-                TimelineView(.animation) { _ in
-                    let elapsed = currentTime() - mark.receivedAt
-                    if let sample = ComputerPointerMarkTimeline.sample(elapsed: elapsed, reduceMotion: reduceMotion) {
-                        render(sample)
-                    } else {
-                        Color.clear
-                            .frame(
-                                width: ComputerPointerMarkTimeline.rippleEndDiameter,
-                                height: ComputerPointerMarkTimeline.rippleEndDiameter
-                            )
-                    }
-                }
-            }
-        }
-        .task(id: mark) {
-            guard !frozen else { return }
-            expired = false
-            let remaining = ComputerPointerMarkTimeline.totalDuration - max(0, currentTime() - mark.receivedAt)
-            guard remaining > 0 else {
-                expired = true
-                return
-            }
-            try? await Task.sleep(for: .seconds(remaining))
-            guard !Task.isCancelled else { return }
-            expired = true
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    private func render(_ sample: ComputerPointerMarkSample) -> some View {
-        ZStack {
-            if let rippleDiameter = sample.rippleDiameter, sample.rippleOpacity > 0 {
-                Circle()
-                    .stroke(Self.accent, lineWidth: 2)
-                    .frame(width: rippleDiameter, height: rippleDiameter)
-                    .opacity(sample.rippleOpacity)
-            }
-            centerDot
-                .opacity(sample.dotOpacity)
-        }
-        .frame(
-            width: ComputerPointerMarkTimeline.rippleEndDiameter,
-            height: ComputerPointerMarkTimeline.rippleEndDiameter
-        )
-    }
-
-    private var centerDot: some View {
-        ZStack {
-            Circle()
-                .fill(Self.accent)
-                .frame(
-                    width: ComputerPointerMarkTimeline.dotDiameter,
-                    height: ComputerPointerMarkTimeline.dotDiameter
-                )
-                .overlay {
-                    Circle()
-                        .strokeBorder(.white, lineWidth: 2)
-                }
-            Circle()
-                .stroke(.black.opacity(0.25), lineWidth: 1)
-                .frame(
-                    width: ComputerPointerMarkTimeline.dotDiameter + 1,
-                    height: ComputerPointerMarkTimeline.dotDiameter + 1
-                )
-        }
     }
 }

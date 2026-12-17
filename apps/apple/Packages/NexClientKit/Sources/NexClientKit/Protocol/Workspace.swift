@@ -116,6 +116,10 @@ public struct AgentTask: RowBacked {
     public var computerDeviceName: String? {
         row.string("computer_device_name").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
     }
+    /// Normalized platform of that device (`"windows"`, `"macos"`, or `"linux"`), or nil.
+    public var computerDevicePlatform: String? {
+        WorkspaceState.normalizeComputerDevicePlatform(row.string("computer_device_platform"))
+    }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     /// Nil while the task is unfinished.
     public var endedAt: Date? { dateFromMilliseconds(row.double("ended_at")) }
@@ -275,11 +279,24 @@ public struct WorkspaceState: Codable, Sendable {
         }
         return best
     }
+    /// Normalizes a target computer platform (`"windows"`, `"macos"`, or `"linux"`), returning nil otherwise.
+    public static func normalizeComputerDevicePlatform(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "windows", "macos", "linux": return normalized
+        default: return nil
+        }
+    }
     /// Looks up a device's display name by id from `devices[]`.
     public func deviceName(for deviceID: String) -> String? {
         guard let raw = devices.first(where: { $0.id == deviceID })?.name else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+    /// Looks up a device's normalized platform by id from `devices[]`.
+    public func devicePlatform(for deviceID: String) -> String? {
+        Self.normalizeComputerDevicePlatform(devices.first(where: { $0.id == deviceID })?.platform)
     }
     public func jobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID } }
     /// Task plans belonging to `botID`.

@@ -3,10 +3,29 @@ import XCTest
 
 final class ComputerPreviewTests: XCTestCase {
 
+    /// Builds a minimal baseline JPEG (SOI + SOF0 + EOI) carrying `width` x `height`.
+    private static func makeMinimalJPEG(width: Int, height: Int, trailingPadding: Int = 0) -> Data {
+        var bytes: [UInt8] = [
+            0xFF, 0xD8,
+            0xFF, 0xC0,
+            0x00, 0x0B,
+            0x08,
+            UInt8((height >> 8) & 0xFF), UInt8(height & 0xFF),
+            UInt8((width >> 8) & 0xFF), UInt8(width & 0xFF),
+            0x01,
+            0x01, 0x11, 0x00,
+        ]
+        if trailingPadding > 0 {
+            bytes.append(contentsOf: repeatElement(UInt8(0x00), count: trailingPadding))
+        }
+        bytes.append(contentsOf: [0xFF, 0xD9])
+        return Data(bytes)
+    }
+
     // MARK: - Binary frame header parsing
 
     func testViewerFrameEncodeDecodeRoundTripAndByteLayout() throws {
-        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0x33, 0xFF, 0xD9])
+        let jpeg = Self.makeMinimalJPEG(width: 960, height: 600)
         let capturedAt: Double = 1_797_392_565_123.5
         let original = ComputerViewerFrame(seq: 0x0102_0304, width: 960, height: 600, capturedAt: capturedAt, jpeg: jpeg)
         let encoded = original.encode()
@@ -43,7 +62,7 @@ final class ComputerPreviewTests: XCTestCase {
         XCTAssertNil(ComputerViewerFrame.decode(Data([0x21] + Array(repeating: UInt8(0), count: 16))))
 
         // Wrong kind byte with valid payload length
-        var wrongKind = ComputerViewerFrame(seq: 1, width: 640, height: 420, capturedAt: 1000, jpeg: Data([0xFF, 0xD8])).encode()
+        var wrongKind = ComputerViewerFrame(seq: 1, width: 640, height: 420, capturedAt: 1000, jpeg: Self.makeMinimalJPEG(width: 640, height: 420)).encode()
         wrongKind[0] = 0x01
         XCTAssertNil(ComputerViewerFrame.decode(wrongKind))
         wrongKind[0] = 0x20
@@ -54,21 +73,96 @@ final class ComputerPreviewTests: XCTestCase {
 
     func testViewerFrameEnforcesMaxJpegBytesAndFiniteTimestamp() throws {
         // Exact 1.5 MB JPEG boundary is accepted
-        let exactPayload = Data(repeating: 0xAB, count: ComputerPreviewProtocol.maxJpegBytes)
+        let baseJpeg = Self.makeMinimalJPEG(width: 960, height: 600)
+        let exactPayload = Self.makeMinimalJPEG(
+            width: 960,
+            height: 600,
+            trailingPadding: ComputerPreviewProtocol.maxJpegBytes - baseJpeg.count
+        )
+        XCTAssertEqual(exactPayload.count, ComputerPreviewProtocol.maxJpegBytes)
         let exactEncoded = ComputerViewerFrame(seq: 11, width: 960, height: 600, capturedAt: 1234, jpeg: exactPayload).encode()
         let exactDecoded = try XCTUnwrap(ComputerViewerFrame.decode(exactEncoded))
         XCTAssertEqual(exactDecoded.seq, 11)
         XCTAssertEqual(exactDecoded.jpeg.count, ComputerPreviewProtocol.maxJpegBytes)
 
         // 1 byte over 1.5 MB is rejected before copying JPEG bytes
-        let oversizedPayload = Data(repeating: 0xCD, count: ComputerPreviewProtocol.maxJpegBytes + 1)
+        let oversizedPayload = Self.makeMinimalJPEG(
+            width: 960,
+            height: 600,
+            trailingPadding: ComputerPreviewProtocol.maxJpegBytes - baseJpeg.count + 1
+        )
         let oversizedEncoded = ComputerViewerFrame(seq: 12, width: 960, height: 600, capturedAt: 1234, jpeg: oversizedPayload).encode()
         XCTAssertNil(ComputerViewerFrame.decode(oversizedEncoded))
 
-        // Non-finite capturedAt values are rejected
-        for badTs in [Double.nan, Double.infinity, -Double.infinity] {
-            let badEncoded = ComputerViewerFrame(seq: 13, width: 640, height: 420, capturedAt: badTs, jpeg: Data([0xFF, 0xD8])).encode()
+        // Non-finite or negative capturedAt values are rejected; 0 is accepted
+        let validJpeg = Self.makeMinimalJPEG(width: 640, height: 420)
+        for badTs in [Double.nan, Double.infinity, -Double.infinity, -0.1, -1000] {
+            let badEncoded = ComputerViewerFrame(seq: 13, width: 640, height: 420, capturedAt: badTs, jpeg: validJpeg).encode()
             XCTAssertNil(ComputerViewerFrame.decode(badEncoded))
+        }
+        let zeroTs = ComputerViewerFrame(seq: 14, width: 640, height: 420, capturedAt: 0, jpeg: validJpeg).encode()
+        XCTAssertEqual(ComputerViewerFrame.decode(zeroTs)?.capturedAt, 0)
+    }
+
+    func testParseJpegDimensionsAndDecodeDimensionValidation() throws {
+        // SOF0 and SOF2 after APP0, fill bytes, and standalone restart marker
+        let complex = Data([
+            0xFF, 0xD8,
+            0xFF, 0xE0, 0x00, 0x04, 0xAA, 0xBB,
+            0xFF, 0xFF, 0xD0,
+            0xFF, 0xFF, 0xC2, 0x00, 0x0B, 0x08,
+            0x02, 0x58, // height 600
+            0x03, 0x20, // width 800
+            0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xD9,
+        ])
+        let parsed = try XCTUnwrap(ComputerPreviewProtocol.parseJpegDimensions(complex))
+        XCTAssertEqual(parsed.width, 800)
+        XCTAssertEqual(parsed.height, 600)
+
+        // Slice with non-zero startIndex parses identically
+        let slice = (Data([0x00, 0x01, 0x02]) + complex).dropFirst(3)
+        let sliceParsed = try XCTUnwrap(ComputerPreviewProtocol.parseJpegDimensions(slice))
+        XCTAssertEqual(sliceParsed.width, 800)
+        XCTAssertEqual(sliceParsed.height, 600)
+
+        // Malformed JPEG headers rejected
+        XCTAssertNil(ComputerPreviewProtocol.parseJpegDimensions(Data()))
+        XCTAssertNil(ComputerPreviewProtocol.parseJpegDimensions(Data([0x00, 0x00, 0xFF, 0xC0])))
+        XCTAssertNil(ComputerPreviewProtocol.parseJpegDimensions(Data([0xFF, 0xD8, 0xFF, 0xD9])))
+        XCTAssertNil(ComputerPreviewProtocol.parseJpegDimensions(Data([0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02])))
+        XCTAssertNil(ComputerPreviewProtocol.parseJpegDimensions(Data([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x06, 0x08, 0x01, 0x00, 0x01])))
+        XCTAssertNil(ComputerPreviewProtocol.parseJpegDimensions(Self.makeMinimalJPEG(width: 0, height: 100)))
+        XCTAssertNil(ComputerPreviewProtocol.parseJpegDimensions(Self.makeMinimalJPEG(width: 100, height: 0)))
+
+        // Mismatch between header and JPEG SOF dimensions
+        let mismatched = ComputerViewerFrame(
+            seq: 1, width: 640, height: 420, capturedAt: 100,
+            jpeg: Self.makeMinimalJPEG(width: 800, height: 600)
+        ).encode()
+        XCTAssertNil(ComputerViewerFrame.decode(mismatched))
+
+        // Zero, edge > 4096, and pixel count > 4_194_304 rejected
+        let invalidDims: [(UInt16, UInt16)] = [
+            (0, 100), (100, 0),
+            (4097, 1), (1, 4097),
+            (2049, 2048), (4096, 1025),
+        ]
+        for (w, h) in invalidDims {
+            let encoded = ComputerViewerFrame(
+                seq: 2, width: w, height: h, capturedAt: 100,
+                jpeg: Self.makeMinimalJPEG(width: Int(w), height: Int(h))
+            ).encode()
+            XCTAssertNil(ComputerViewerFrame.decode(encoded), "Expected rejection for \(w)x\(h)")
+        }
+
+        // Exact pixel boundaries accepted
+        for (w, h) in [(UInt16(2048), UInt16(2048)), (UInt16(4096), UInt16(1024))] {
+            let encoded = ComputerViewerFrame(
+                seq: 3, width: w, height: h, capturedAt: 100,
+                jpeg: Self.makeMinimalJPEG(width: Int(w), height: Int(h))
+            ).encode()
+            XCTAssertNotNil(ComputerViewerFrame.decode(encoded), "Expected acceptance for \(w)x\(h)")
         }
     }
 
@@ -714,8 +808,8 @@ final class ComputerPreviewTests: XCTestCase {
         await gate.releasePing()
         await eventually { socket.sentTypes() == ["ping"] }
 
-        // Push an invalid-kind binary frame and an oversized (> 1.5 MB) frame (both must be ignored) followed by a valid frame
-        let validFrame = ComputerViewerFrame(seq: 7, width: 640, height: 420, capturedAt: 2000, jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]))
+        // Push an invalid-kind binary frame (ignored) and an oversized (> 1.5 MB) frame (emits frameInvalid) followed by a valid frame
+        let validFrame = ComputerViewerFrame(seq: 7, width: 640, height: 420, capturedAt: 2000, jpeg: Self.makeMinimalJPEG(width: 640, height: 420))
         let oversizedFrame = ComputerViewerFrame(
             seq: 8,
             width: 960,
@@ -729,6 +823,8 @@ final class ComputerPreviewTests: XCTestCase {
         await eventually { await log.frames.count == 1 }
         let receivedFrame = await log.frames.first
         XCTAssertEqual(receivedFrame, validFrame)
+        let invalidCount = await log.frameInvalidCount
+        XCTAssertEqual(invalidCount, 1)
 
         // Server sends ended and closes socket -> stream must NOT reconnect
         socket.pushJSON(["type": "state", "taskId": "t1", "status": "ended", "reason": "finished"])
@@ -880,7 +976,324 @@ final class ComputerPreviewTests: XCTestCase {
         await stream.finish()
     }
 
-    // MARK: - Task model compatibility & active computer task selection
+    func testLatestFrameDecoderInvokesOnDecodeFailedWhenNotCancelled() {
+        let failures = PreviewFailureCounter()
+        let firstFailed = XCTestExpectation(description: "first failure reported")
+        let secondStarted = DispatchSemaphore(value: 0)
+        let releaseSecond = DispatchSemaphore(value: 0)
+        let secondDone = DispatchSemaphore(value: 0)
+
+        let decoder = LatestFrameDecoder<UInt32>(
+            decode: { frame in
+                if frame.seq == 2 {
+                    secondStarted.signal()
+                    releaseSecond.wait()
+                    secondDone.signal()
+                }
+                return nil
+            },
+            onDecoded: { _ in },
+            onDecodeFailed: {
+                let count = failures.increment()
+                if count == 1 { firstFailed.fulfill() }
+            }
+        )
+
+        let f1 = ComputerViewerFrame(seq: 1, width: 64, height: 64, capturedAt: 1, jpeg: Data([0x01]))
+        let f2 = ComputerViewerFrame(seq: 2, width: 64, height: 64, capturedAt: 2, jpeg: Data([0x02]))
+        decoder.enqueue(f1)
+        wait(for: [firstFailed], timeout: 2.0)
+        XCTAssertEqual(failures.value(), 1)
+
+        // Cancel while frame 2 is decoding -> onDecodeFailed must not fire
+        decoder.enqueue(f2)
+        XCTAssertEqual(secondStarted.wait(timeout: .now() + 2), .success)
+        decoder.cancel()
+        releaseSecond.signal()
+        XCTAssertEqual(secondDone.wait(timeout: .now() + 2), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(failures.value(), 1)
+    }
+
+    func testStreamCoalescesRapidFramesPreservesControlOrderAndDropsStaleFrameOnNonLiveState() async {
+        let socket = PreviewFakeSocket()
+        let supply = PreviewSocketSupply([socket])
+        let gate = PreviewSleepGate()
+        let request = URLRequest(url: URL(string: "wss://core.test/api/computer/stream?taskId=t1")!)
+        let stream = ComputerPreviewStream(
+            requestProvider: { request },
+            makeSocket: { supply.next($0) },
+            sleep: { try await gate.sleep($0) },
+            random: { 0 },
+            now: { 1000 }
+        )
+
+        var iterator = stream.events.makeAsyncIterator()
+        await stream.start()
+        await eventually { await stream.currentPhase() == .open }
+
+        let first = await iterator.next()
+        guard case .link(.connecting)? = first else { return XCTFail("Expected .connecting, got \(String(describing: first))") }
+        let second = await iterator.next()
+        guard case .link(.open)? = second else { return XCTFail("Expected .open, got \(String(describing: second))") }
+
+        // Pause consuming while pushing 20 frames and a control message
+        let jpeg = Self.makeMinimalJPEG(width: 320, height: 240)
+        for seq in UInt32(1)...UInt32(20) {
+            socket.pushData(ComputerViewerFrame(seq: seq, width: 320, height: 240, capturedAt: Double(seq), jpeg: jpeg).encode())
+        }
+        socket.pushJSON(["type": "pong"])
+        await eventually { socket.isWaitingForReceive }
+
+        let ctrl = await iterator.next()
+        guard case .message(.pong)? = ctrl else { return XCTFail("Expected .pong before coalesced frame, got \(String(describing: ctrl))") }
+        let latest = await iterator.next()
+        guard case .frame(let frame)? = latest else { return XCTFail("Expected coalesced frame, got \(String(describing: latest))") }
+        XCTAssertEqual(frame.seq, 20)
+
+        // Queued frames before a non-live state are dropped
+        for seq in UInt32(21)...UInt32(25) {
+            socket.pushData(ComputerViewerFrame(seq: seq, width: 320, height: 240, capturedAt: Double(seq), jpeg: jpeg).encode())
+        }
+        socket.pushJSON(["type": "state", "taskId": "t1", "status": "paused", "reason": "window_hidden"])
+        socket.pushJSON(["type": "pong"])
+        await eventually { socket.isWaitingForReceive }
+
+        let paused = await iterator.next()
+        guard case .message(.state(let pausedState))? = paused, pausedState.status == .paused else {
+            return XCTFail("Expected paused state, got \(String(describing: paused))")
+        }
+        let afterPaused = await iterator.next()
+        guard case .message(.pong)? = afterPaused else {
+            return XCTFail("Expected stale frame dropped before pong, got \(String(describing: afterPaused))")
+        }
+
+        // requestResync sends {"type":"resync"} on the open socket
+        await stream.requestResync()
+        XCTAssertEqual(socket.sentTypes(), ["resync"])
+
+        await stream.finish()
+    }
+
+    func testStreamTryAgainCode1013ClearsFrameAndReconnectsWithoutEnding() async {
+        let first = PreviewFakeSocket()
+        let second = PreviewFakeSocket()
+        let supply = PreviewSocketSupply([first, second])
+        let gate = PreviewSleepGate()
+        let request = URLRequest(url: URL(string: "wss://core.test/api/computer/stream?taskId=t1")!)
+        let stream = ComputerPreviewStream(
+            requestProvider: { request },
+            makeSocket: { supply.next($0) },
+            shouldReconnect: { true },
+            sleep: { try await gate.sleep($0) },
+            random: { 0 },
+            now: { 1000 }
+        )
+
+        let log = PreviewEventLog()
+        let consumer = Task { for await event in stream.events { await log.add(event) } }
+        defer { consumer.cancel() }
+
+        await stream.start()
+        await eventually { await stream.currentPhase() == .open }
+
+        first.pushJSON(["type": "state", "taskId": "t1", "status": "live", "deviceId": "d1", "app": "Safari", "title": "Docs"])
+        let frame = ComputerViewerFrame(seq: 1, width: 640, height: 420, capturedAt: 100, jpeg: Self.makeMinimalJPEG(width: 640, height: 420))
+        first.pushData(frame.encode())
+        await eventually { await log.frames.count == 1 }
+
+        first.finish(code: ComputerPreviewStream.tryAgainCode)
+        await eventually { await gate.reconnectWaits() == [0.5] }
+        await eventually {
+            let phases = await log.linkPhases
+            return phases.contains(.closed(code: ComputerPreviewStream.tryAgainCode)) && phases.last == .reconnecting
+        }
+
+        let ended = await stream.hasEnded()
+        XCTAssertFalse(ended)
+
+        var reducer = ComputerPreviewState(taskId: "t1", deviceId: "d1", deviceName: "Win")
+        for event in await log.events {
+            switch event {
+            case .link(let phase): reducer.apply(linkPhase: phase, now: 1000)
+            case .message(let msg): reducer.apply(msg, now: 1000)
+            case .frame(let f): reducer.apply(frame: f, now: 1000)
+            case .frameInvalid: break
+            }
+        }
+        XCTAssertFalse(reducer.isEnded)
+        XCTAssertFalse(reducer.hasFrame)
+        XCTAssertNil(reducer.app)
+        XCTAssertNil(reducer.title)
+        XCTAssertTrue(reducer.awaitingResync)
+        XCTAssertTrue(reducer.shouldReconnect)
+
+        await gate.releaseReconnect()
+        await eventually { await stream.currentPhase() == .open }
+        XCTAssertEqual(supply.count, 2)
+        await stream.finish()
+    }
+
+    func testStateScrubsOnSessionLostAnd4401AndPrivacyPauseAndUnboundWaiting() {
+        var base = ComputerPreviewState(
+            taskId: "t1",
+            deviceId: "d1",
+            deviceName: "Work Mac",
+            devicePlatform: "macos",
+            linkPhase: .open
+        )
+        base.apply(.state(ComputerViewerStateMessage(
+            taskId: "t1",
+            status: .live,
+            deviceId: "d1",
+            deviceName: "Work Mac",
+            devicePlatform: "macos",
+            app: "Safari",
+            title: "Secret"
+        )), now: 100)
+        base.apply(frame: ComputerViewerFrame(seq: 5, width: 640, height: 420, capturedAt: 500, jpeg: Data([0xFF, 0xD8])), now: 101)
+        base.apply(.step(ComputerViewerStep(
+            callId: "c1", text: "输入密码", status: .done, at: 500,
+            pointer: ComputerViewerPointer(x: 0.5, y: 0.5)
+        )), now: 102)
+        base.isStopping = true
+        base.stopAccepted = true
+        base.stopError = "err"
+
+        func assertScrubbed(_ state: ComputerPreviewState, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(state.viewerStatus, .ended, file: file, line: line)
+            XCTAssertEqual(state.endReason, .sessionLost, file: file, line: line)
+            XCTAssertTrue(state.isPrivacyProtected, file: file, line: line)
+            XCTAssertNil(state.deviceId, file: file, line: line)
+            XCTAssertNil(state.deviceName, file: file, line: line)
+            XCTAssertNil(state.devicePlatform, file: file, line: line)
+            XCTAssertNil(state.app, file: file, line: line)
+            XCTAssertNil(state.title, file: file, line: line)
+            XCTAssertTrue(state.steps.isEmpty, file: file, line: line)
+            XCTAssertFalse(state.hasFrame, file: file, line: line)
+            XCTAssertNil(state.lastFrameSeq, file: file, line: line)
+            XCTAssertNil(state.pointerMark, file: file, line: line)
+            XCTAssertNil(state.lastActivityAt, file: file, line: line)
+            XCTAssertNil(state.lastCapturedAt, file: file, line: line)
+            XCTAssertFalse(state.isStopping, file: file, line: line)
+            XCTAssertFalse(state.stopAccepted, file: file, line: line)
+            XCTAssertNil(state.stopError, file: file, line: line)
+            XCTAssertFalse(state.awaitingResync, file: file, line: line)
+        }
+
+        var sessionLost = base
+        sessionLost.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .ended, reason: "session_lost")), now: 110)
+        assertScrubbed(sessionLost)
+
+        var closed4401 = base
+        closed4401.apply(linkPhase: .closed(code: ComputerPreviewStream.unauthorizedCode), now: 110)
+        assertScrubbed(closed4401)
+
+        // Already finished task is not overwritten by trailing 4401
+        var finished = base
+        finished.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .ended, reason: "finished")), now: 110)
+        finished.apply(linkPhase: .closed(code: ComputerPreviewStream.unauthorizedCode), now: 111)
+        XCTAssertEqual(finished.endReason, .finished)
+        XCTAssertFalse(finished.isPrivacyProtected)
+        XCTAssertFalse(finished.stopAccepted)
+
+        // Privacy pauses clear frame and app/title and mark privacy-protected
+        for reason in ["screen_locked", "permission"] {
+            var paused = base
+            paused.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .paused, reason: reason)), now: 110)
+            XCTAssertTrue(paused.isPrivacyProtected)
+            XCTAssertFalse(paused.hasFrame)
+            XCTAssertNil(paused.app)
+            XCTAssertNil(paused.title)
+            XCTAssertNil(paused.pointerMark)
+        }
+
+        // Non-privacy pause preserves frame
+        var hidden = base
+        hidden.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .paused, reason: "window_hidden")), now: 110)
+        XCTAssertFalse(hidden.isPrivacyProtected)
+        XCTAssertTrue(hidden.hasFrame)
+
+        // Unbound waiting clears device identity and media
+        var waiting = base
+        waiting.apply(.state(ComputerViewerStateMessage(taskId: "t1", status: .waiting)), now: 110)
+        XCTAssertEqual(waiting.viewerStatus, .waiting)
+        XCTAssertNil(waiting.deviceId)
+        XCTAssertNil(waiting.deviceName)
+        XCTAssertNil(waiting.devicePlatform)
+        XCTAssertNil(waiting.app)
+        XCTAssertNil(waiting.title)
+        XCTAssertFalse(waiting.hasFrame)
+        XCTAssertNil(waiting.lastActivityAt)
+    }
+
+    func testDevicePlatformNormalizationDecodingAndPlaceholderCopy() throws {
+        XCTAssertEqual(WorkspaceState.normalizeComputerDevicePlatform("windows"), "windows")
+        XCTAssertEqual(WorkspaceState.normalizeComputerDevicePlatform("  MacOS \n"), "macos")
+        XCTAssertEqual(WorkspaceState.normalizeComputerDevicePlatform("LINUX"), "linux")
+        XCTAssertNil(WorkspaceState.normalizeComputerDevicePlatform("ios"))
+        XCTAssertNil(WorkspaceState.normalizeComputerDevicePlatform(""))
+        XCTAssertNil(WorkspaceState.normalizeComputerDevicePlatform(nil))
+
+        let winMsg = try XCTUnwrap(ComputerViewerMessage.parse(Data(
+            #"{"type":"state","taskId":"t1","status":"live","deviceId":"d1","devicePlatform":" Windows "}"#.utf8
+        )))
+        guard case .state(let winState) = winMsg else { return XCTFail("Expected state") }
+        XCTAssertEqual(winState.devicePlatform, "windows")
+
+        let unknownMsg = try XCTUnwrap(ComputerViewerMessage.parse(Data(
+            #"{"type":"state","taskId":"t1","status":"live","deviceId":"d1","devicePlatform":"freebsd"}"#.utf8
+        )))
+        guard case .state(let unknownState) = unknownMsg else { return XCTFail("Expected state") }
+        XCTAssertNil(unknownState.devicePlatform)
+
+        let workspaceJSON = """
+        {
+          "sync": {"cursor": 1, "privacyEpoch": 0, "coreId": "c", "bootId": "b"},
+          "bots": [{"id": "b1", "name": "助手"}],
+          "approvals": [],
+          "tasks": [
+            {"id": "t1", "bot_id": "b1", "status": "running", "computer_device_id": "d1", "computer_device_platform": "Windows", "created_at": 1000, "ended_at": null}
+          ],
+          "conversations": [], "routines": [], "occurrences": [],
+          "devices": [
+            {"id": "d1", "name": "Office PC", "status": "bound", "platform": "WINDOWS"},
+            {"id": "d2", "name": "Dev Box", "status": "bound", "platform": "linux"},
+            {"id": "d3", "name": "Phone", "status": "bound", "platform": "android"}
+          ],
+          "delegations": [], "onlineDevices": ["d1"], "connectors": [], "memories": [],
+          "journal": [], "usage": [], "directory": []
+        }
+        """
+        let workspace = try JSONDecoder().decode(WorkspaceState.self, from: Data(workspaceJSON.utf8))
+        XCTAssertEqual(workspace.tasks.first?.computerDevicePlatform, "windows")
+        XCTAssertEqual(workspace.devices.first?.platform, "WINDOWS")
+        XCTAssertEqual(workspace.devicePlatform(for: "d1"), "windows")
+        XCTAssertEqual(workspace.devicePlatform(for: "d2"), "linux")
+        XCTAssertNil(workspace.devicePlatform(for: "d3"))
+        XCTAssertNil(workspace.devicePlatform(for: "missing"))
+
+        // Only macos mentions Mac Screen Recording settings path
+        let macPerm = ComputerPreviewState.placeholderCopy(for: .permission, platform: "macos")
+        XCTAssertEqual(macPerm.title, "Mac 未开启录屏权限")
+        XCTAssertTrue(macPerm.detail?.contains("录屏与系统录音") == true)
+
+        for other in ["windows", "linux", nil] as [String?] {
+            let perm = ComputerPreviewState.placeholderCopy(for: .permission, platform: other)
+            XCTAssertFalse(perm.title.contains("Mac"))
+            XCTAssertFalse(perm.detail?.contains("录屏与系统录音") == true)
+            XCTAssertFalse(perm.detail?.contains("Mac") == true)
+        }
+        XCTAssertEqual(ComputerPreviewState.placeholderCopy(for: .screenLocked, platform: "macos").title, "Mac 已锁屏")
+        XCTAssertEqual(ComputerPreviewState.placeholderCopy(for: .screenLocked, platform: "windows").title, "Windows 已锁屏")
+        XCTAssertEqual(ComputerPreviewState.placeholderCopy(for: .screenLocked, platform: "linux").title, "Linux 已锁屏")
+        XCTAssertEqual(ComputerPreviewState.placeholderCopy(for: .screenLocked, platform: nil).title, "设备已锁屏")
+
+        XCTAssertEqual(ComputerPreviewState.unsupportedCopy(platform: "macos").detail, "请把 Mac 上的 NexBot 更新到最新版本。")
+        XCTAssertEqual(ComputerPreviewState.unsupportedCopy(platform: "windows").detail, "请把 Windows 上的 NexBot 更新到最新版本。")
+        XCTAssertEqual(ComputerPreviewState.unsupportedCopy(platform: "linux").detail, "仍可查看操作步骤。")
+        XCTAssertEqual(ComputerPreviewState.unsupportedCopy(platform: nil).detail, "仍可查看操作步骤。")
+    }
 
     func testTaskModelCompatibilityWithMissingAndNullComputerDeviceId() throws {
         let legacyJSON = """
@@ -992,6 +1405,7 @@ private final class PreviewFakeSocket: CliSocket, @unchecked Sendable {
 
     func cancel() { finish(code: nil) }
     var closeCode: Int { lock.withLock { code } }
+    var isWaitingForReceive: Bool { lock.withLock { waiter != nil && queue.isEmpty } }
 
     private func deliver(_ result: Result<CliSocketMessage, Error>) {
         lock.lock()
@@ -1117,4 +1531,21 @@ private actor PreviewEventLog {
             return acc
         }
     }
+    var frameInvalidCount: Int {
+        events.reduce(0) { acc, ev in
+            if case .frameInvalid = ev { return acc + 1 }
+            return acc
+        }
+    }
+    var linkPhases: [ComputerPreviewLinkPhase] {
+        events.compactMap { if case .link(let p) = $0 { return p } else { return nil } }
+    }
+}
+
+private final class PreviewFailureCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    @discardableResult
+    func increment() -> Int { lock.withLock { count += 1; return count } }
+    func value() -> Int { lock.withLock { count } }
 }

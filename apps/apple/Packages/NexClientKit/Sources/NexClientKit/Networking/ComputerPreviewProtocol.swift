@@ -6,8 +6,46 @@ public enum ComputerPreviewProtocol {
     public static let frameKind: UInt8 = 0x21
     public static let frameHeaderBytes = 17
     public static let maxJpegBytes = 1_500_000
+    public static let maxFrameEdge: Int = 4096
+    public static let maxFramePixels: Int = 4_194_304
     public static let pointerMarkDuration: Double = 1.2
     public static let pingMessage = #"{"type":"ping"}"#
+    public static let resyncMessage = #"{"type":"resync"}"#
+
+    /// Parses pixel dimensions from a JPEG SOF segment without decoding entropy data. Returns nil if malformed.
+    public static func parseJpegDimensions(_ data: Data) -> (width: Int, height: Int)? {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> (width: Int, height: Int)? in
+            let count = raw.count
+            guard count >= 4, raw[0] == 0xFF, raw[1] == 0xD8 else { return nil }
+            var i = 2
+            while i < count {
+                guard raw[i] == 0xFF else { return nil }
+                while i < count, raw[i] == 0xFF { i += 1 }
+                guard i < count else { return nil }
+                let marker = raw[i]
+                i += 1
+                if marker == 0x00 || marker == 0xD9 || marker == 0xDA { return nil }
+                if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) { continue }
+                guard i + 2 <= count else { return nil }
+                let segLen = (Int(raw[i]) << 8) | Int(raw[i + 1])
+                guard segLen >= 2, i + segLen <= count else { return nil }
+                let isSof =
+                    (marker >= 0xC0 && marker <= 0xC3)
+                    || (marker >= 0xC5 && marker <= 0xC7)
+                    || (marker >= 0xC9 && marker <= 0xCB)
+                    || (marker >= 0xCD && marker <= 0xCF)
+                if isSof {
+                    guard segLen >= 7 else { return nil }
+                    let height = (Int(raw[i + 3]) << 8) | Int(raw[i + 4])
+                    let width = (Int(raw[i + 5]) << 8) | Int(raw[i + 6])
+                    guard width >= 1, height >= 1 else { return nil }
+                    return (width: width, height: height)
+                }
+                i += segLen
+            }
+            return nil
+        }
+    }
 }
 
 extension CoreClient {
@@ -153,6 +191,7 @@ public struct ComputerViewerStateMessage: Sendable, Equatable, Hashable, Codable
     public var reason: String?
     public var deviceId: String?
     public var deviceName: String?
+    public let devicePlatform: String?
     public var app: String?
     public var title: String?
 
@@ -162,6 +201,7 @@ public struct ComputerViewerStateMessage: Sendable, Equatable, Hashable, Codable
         reason: String? = nil,
         deviceId: String? = nil,
         deviceName: String? = nil,
+        devicePlatform: String? = nil,
         app: String? = nil,
         title: String? = nil
     ) {
@@ -170,8 +210,27 @@ public struct ComputerViewerStateMessage: Sendable, Equatable, Hashable, Codable
         self.reason = reason
         self.deviceId = deviceId
         self.deviceName = deviceName
+        self.devicePlatform = WorkspaceState.normalizeComputerDevicePlatform(devicePlatform)
         self.app = app
         self.title = title
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case taskId, status, reason, deviceId, deviceName, devicePlatform, app, title
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = try c.decode(String.self, forKey: .taskId)
+        status = try c.decode(ComputerViewerStatus.self, forKey: .status)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId)
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
+        devicePlatform = WorkspaceState.normalizeComputerDevicePlatform(
+            try c.decodeIfPresent(String.self, forKey: .devicePlatform)
+        )
+        app = try c.decodeIfPresent(String.self, forKey: .app)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
     }
 
     public var pauseReason: ComputerPreviewPauseReason? {
@@ -191,7 +250,7 @@ public enum ComputerViewerMessage: Sendable, Equatable, Decodable {
     case pong
 
     private enum Keys: String, CodingKey {
-        case type, taskId, status, reason, deviceId, deviceName, app, title
+        case type, taskId, status, reason, deviceId, deviceName, devicePlatform, app, title
         case callId, text, at, pointer
         case capturedAt
     }
@@ -206,6 +265,7 @@ public enum ComputerViewerMessage: Sendable, Equatable, Decodable {
             let reason = try c.decodeIfPresent(String.self, forKey: .reason)
             let deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId)
             let deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
+            let devicePlatform = try c.decodeIfPresent(String.self, forKey: .devicePlatform)
             let app = try c.decodeIfPresent(String.self, forKey: .app)
             let title = try c.decodeIfPresent(String.self, forKey: .title)
             self = .state(ComputerViewerStateMessage(
@@ -214,6 +274,7 @@ public enum ComputerViewerMessage: Sendable, Equatable, Decodable {
                 reason: reason,
                 deviceId: deviceId,
                 deviceName: deviceName,
+                devicePlatform: devicePlatform,
                 app: app,
                 title: title
             ))
@@ -262,8 +323,9 @@ public struct ComputerViewerFrame: Sendable, Equatable {
     }
 
     /// Decodes a binary WebSocket message. Returns nil if too short (<= 17 bytes),
-    /// if the JPEG payload exceeds `ComputerPreviewProtocol.maxJpegBytes`, if `capturedAt` is non-finite,
-    /// or if the first byte is not `0x21`.
+    /// if the JPEG payload exceeds `ComputerPreviewProtocol.maxJpegBytes`, if `width`/`height` are out of bounds,
+    /// if `capturedAt` is non-finite or negative, if the first byte is not `0x21`,
+    /// or if the JPEG SOF dimensions do not match the header.
     public static func decode(_ data: Data) -> ComputerViewerFrame? {
         let payloadBytes = data.count - headerBytes
         guard payloadBytes > 0, payloadBytes <= ComputerPreviewProtocol.maxJpegBytes else { return nil }
@@ -275,13 +337,21 @@ public struct ComputerViewerFrame: Sendable, Equatable {
             | (UInt32(header[4]) << 24)
         let width = UInt16(header[5]) | (UInt16(header[6]) << 8)
         let height = UInt16(header[7]) | (UInt16(header[8]) << 8)
+        let widthInt = Int(width)
+        let heightInt = Int(height)
+        guard widthInt >= 1, widthInt <= ComputerPreviewProtocol.maxFrameEdge,
+              heightInt >= 1, heightInt <= ComputerPreviewProtocol.maxFrameEdge,
+              widthInt * heightInt <= ComputerPreviewProtocol.maxFramePixels else { return nil }
         var tsBits: UInt64 = 0
         for i in 0..<8 {
             tsBits |= UInt64(header[9 + i]) << (UInt64(i) * 8)
         }
         let capturedAt = Double(bitPattern: tsBits)
-        guard capturedAt.isFinite else { return nil }
-        let jpeg = Data(data.dropFirst(headerBytes))
+        guard capturedAt.isFinite, capturedAt >= 0 else { return nil }
+        let jpegSlice = data.dropFirst(headerBytes)
+        guard let dims = ComputerPreviewProtocol.parseJpegDimensions(jpegSlice),
+              dims.width == widthInt, dims.height == heightInt else { return nil }
+        let jpeg = Data(jpegSlice)
         return ComputerViewerFrame(seq: seq, width: width, height: height, capturedAt: capturedAt, jpeg: jpeg)
     }
 

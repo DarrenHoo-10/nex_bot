@@ -24,6 +24,17 @@ public struct ComputerPointerMark: Sendable, Equatable, Hashable {
     }
 }
 
+/// Platform-aware title and optional detail shown when the preview cannot display a live frame.
+public struct ComputerPreviewPlaceholderCopy: Sendable, Equatable {
+    public let title: String
+    public let detail: String?
+
+    public init(title: String, detail: String? = nil) {
+        self.title = title
+        self.detail = detail
+    }
+}
+
 /// Pure, testable state reducer for the live computer-preview viewer.
 public struct ComputerPreviewState: Sendable, Equatable {
     public static let maxVisibleSteps = 3
@@ -33,6 +44,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
     public var taskId: String
     public var deviceId: String?
     public var deviceName: String?
+    public var devicePlatform: String?
     public var app: String?
     public var title: String?
     public var linkPhase: ComputerPreviewLinkPhase = .connecting
@@ -49,6 +61,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
     /// Last `capturedAt` reported by the device (ms or s as sent by Core).
     public var lastCapturedAt: Double?
     public var isStopping = false
+    public var stopAccepted = false
     /// Most recent error returned by `/api/cancel`, cleared when retrying, reconnecting, or ending.
     public var stopError: String?
     /// Most recent click/pointer marker from a finished live step, timestamped in local seconds.
@@ -60,6 +73,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
         taskId: String,
         deviceId: String? = nil,
         deviceName: String? = nil,
+        devicePlatform: String? = nil,
         app: String? = nil,
         title: String? = nil,
         linkPhase: ComputerPreviewLinkPhase = .connecting,
@@ -69,6 +83,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
         hasFrame: Bool = false,
         lastActivityAt: Double? = nil,
         isStopping: Bool = false,
+        stopAccepted: Bool = false,
         stopError: String? = nil,
         pointerMark: ComputerPointerMark? = nil,
         awaitingResync: Bool = false
@@ -76,6 +91,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
         self.taskId = taskId
         self.deviceId = deviceId
         self.deviceName = deviceName
+        self.devicePlatform = WorkspaceState.normalizeComputerDevicePlatform(devicePlatform)
         self.app = app
         self.title = title
         self.linkPhase = linkPhase
@@ -85,6 +101,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
         self.hasFrame = hasFrame
         self.lastActivityAt = lastActivityAt
         self.isStopping = isStopping
+        self.stopAccepted = stopAccepted
         self.stopError = stopError
         self.pointerMark = pointerMark
         self.awaitingResync = awaitingResync
@@ -95,6 +112,11 @@ public struct ComputerPreviewState: Sendable, Equatable {
     public var pauseReason: ComputerPreviewPauseReason? { reason.flatMap(ComputerPreviewPauseReason.init(rawValue:)) }
     public var endReason: ComputerViewerEndReason? { reason.flatMap(ComputerViewerEndReason.init(rawValue:)) }
     public var isEnded: Bool { viewerStatus == .ended }
+    /// True when the displayed frame must be completely hidden with an opaque mask rather than dimmed through.
+    public var isPrivacyProtected: Bool {
+        (viewerStatus == .ended && endReason == .sessionLost)
+            || (viewerStatus == .paused && (pauseReason == .screenLocked || pauseReason == .permission))
+    }
     public var hasStopError: Bool { !(stopError?.isEmpty ?? true) }
     /// True when landscape auto-hide must stay suspended so ended / stopping / stop-error controls remain visible.
     public var keepsChromePinned: Bool { isEnded || isStopping || hasStopError }
@@ -147,17 +169,52 @@ public struct ComputerPreviewState: Sendable, Equatable {
         return now >= mark.receivedAt && now < mark.receivedAt + Self.pointerMarkDuration
     }
 
+    /// Clears frame metadata and any active pointer mark.
+    public mutating func clearFrame() {
+        hasFrame = false
+        lastFrameSeq = nil
+        frameWidth = nil
+        frameHeight = nil
+        pointerMark = nil
+    }
+
+    private mutating func scrubSession() {
+        viewerStatus = .ended
+        reason = ComputerViewerEndReason.sessionLost.rawValue
+        deviceId = nil
+        deviceName = nil
+        devicePlatform = nil
+        app = nil
+        title = nil
+        steps = []
+        clearFrame()
+        lastActivityAt = nil
+        lastCapturedAt = nil
+        isStopping = false
+        stopAccepted = false
+        stopError = nil
+        awaitingResync = false
+    }
+
     public mutating func apply(linkPhase next: ComputerPreviewLinkPhase, now: Double) {
         if viewerStatus == .ended, next == .reconnecting { return }
         linkPhase = next
-        if case .closed(let code) = next, code == ComputerPreviewStream.unauthorizedCode, viewerStatus != .ended {
-            viewerStatus = .ended
-            reason = ComputerViewerEndReason.sessionLost.rawValue
-            isStopping = false
-            stopError = nil
-            pointerMark = nil
-            awaitingResync = false
-            return
+        if case .closed(let code) = next {
+            if code == ComputerPreviewStream.unauthorizedCode {
+                if !isEnded || endReason == .sessionLost {
+                    scrubSession()
+                }
+                return
+            }
+            if code == ComputerPreviewStream.tryAgainCode {
+                if !isEnded {
+                    clearFrame()
+                    app = nil
+                    title = nil
+                    awaitingResync = true
+                }
+                return
+            }
         }
         if !isEnded, viewerStatus != nil, next == .idle || next == .reconnecting {
             awaitingResync = true
@@ -170,12 +227,34 @@ public struct ComputerPreviewState: Sendable, Equatable {
     public mutating func apply(_ message: ComputerViewerMessage, now: Double) {
         switch message {
         case .state(let state):
+            if state.status == .ended, state.endReason == .sessionLost {
+                scrubSession()
+                return
+            }
             let previousStatus = viewerStatus
             let wasAwaitingResync = awaitingResync
             let incomingDeviceId = state.deviceId.flatMap { $0.isEmpty ? nil : $0 }
             let incomingDeviceName = state.deviceName.flatMap { $0.isEmpty ? nil : $0 }
+            let incomingDevicePlatform = WorkspaceState.normalizeComputerDevicePlatform(state.devicePlatform)
+
+            if state.status == .waiting, incomingDeviceId == nil {
+                deviceId = nil
+                deviceName = nil
+                devicePlatform = nil
+                app = nil
+                title = nil
+                clearFrame()
+                lastActivityAt = nil
+                viewerStatus = .waiting
+                reason = state.reason
+                awaitingResync = false
+                return
+            }
+
             let deviceChanged = incomingDeviceId != nil && deviceId != nil && incomingDeviceId != deviceId
-            let shouldResetMedia = deviceChanged || state.status == .waiting || state.status == .unsupported
+            let isPrivacyPause = state.status == .paused
+                && (state.pauseReason == .screenLocked || state.pauseReason == .permission)
+            let shouldResetMedia = deviceChanged || state.status == .waiting || state.status == .unsupported || isPrivacyPause
 
             viewerStatus = state.status
             reason = state.reason
@@ -186,15 +265,16 @@ public struct ComputerPreviewState: Sendable, Equatable {
             }
             if deviceChanged {
                 deviceName = incomingDeviceName
-            } else if let name = incomingDeviceName {
-                deviceName = name
+                devicePlatform = incomingDevicePlatform
+            } else {
+                if let name = incomingDeviceName {
+                    deviceName = name
+                }
+                devicePlatform = incomingDevicePlatform ?? devicePlatform
             }
 
             if shouldResetMedia {
-                hasFrame = false
-                lastFrameSeq = nil
-                frameWidth = nil
-                frameHeight = nil
+                clearFrame()
             }
 
             if state.status == .live {
@@ -214,6 +294,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
 
             if state.status == .ended {
                 isStopping = false
+                stopAccepted = false
                 stopError = nil
             }
             if deviceChanged || state.status != .live {
@@ -263,16 +344,246 @@ public struct ComputerPreviewState: Sendable, Equatable {
             steps = Array(steps.prefix(Self.maxVisibleSteps))
         }
     }
+    /// Platform-aware placeholder copy for a paused preview reason.
+    public static func placeholderCopy(for reason: ComputerPreviewPauseReason, platform: String?) -> ComputerPreviewPlaceholderCopy {
+        let normalized = WorkspaceState.normalizeComputerDevicePlatform(platform)
+        switch reason {
+        case .screenLocked:
+            let title: String = switch normalized {
+            case "macos": "Mac 已锁屏"
+            case "windows": "Windows 已锁屏"
+            case "linux": "Linux 已锁屏"
+            default: "设备已锁屏"
+            }
+            return ComputerPreviewPlaceholderCopy(title: title, detail: "解锁后画面会自动恢复。")
+        case .permission:
+            switch normalized {
+            case "macos":
+                return ComputerPreviewPlaceholderCopy(
+                    title: "Mac 未开启录屏权限",
+                    detail: "在 Mac 的系统设置中给 NexBot 开启「录屏与系统录音」。"
+                )
+            case "windows":
+                return ComputerPreviewPlaceholderCopy(
+                    title: "Windows 无法获取画面权限",
+                    detail: "请确认应用权限与当前桌面会话。"
+                )
+            case "linux":
+                return ComputerPreviewPlaceholderCopy(
+                    title: "Linux 未开启录屏权限",
+                    detail: "请在系统设置中授予画面权限。"
+                )
+            default:
+                return ComputerPreviewPlaceholderCopy(
+                    title: "设备未开启录屏权限",
+                    detail: "请在设备系统设置中授予画面权限。"
+                )
+            }
+        case .windowHidden:
+            return ComputerPreviewPlaceholderCopy(title: "窗口不可见", detail: "窗口被最小化或在其他桌面。")
+        case .windowGone:
+            return ComputerPreviewPlaceholderCopy(title: "窗口已关闭", detail: "等待 bot 打开或选中下一个窗口。")
+        case .desktopScope:
+            return ComputerPreviewPlaceholderCopy(title: "桌面级操作不显示画面", detail: "为保护隐私，只显示 bot 正在操作的那个窗口。")
+        case .captureFailed:
+            return ComputerPreviewPlaceholderCopy(title: "暂时无法获取画面", detail: "稍后会自动重试。")
+        case .noWindow:
+            return ComputerPreviewPlaceholderCopy(title: "等待 bot 选中窗口", detail: "bot 开始操作某个窗口后，这里会显示它的实时画面。")
+        }
+    }
+
+    /// Platform-aware placeholder copy when the target device does not support live preview.
+    public static func unsupportedCopy(platform: String?) -> ComputerPreviewPlaceholderCopy {
+        switch WorkspaceState.normalizeComputerDevicePlatform(platform) {
+        case "macos":
+            return ComputerPreviewPlaceholderCopy(
+                title: "这台设备暂不支持实时画面",
+                detail: "请把 Mac 上的 NexBot 更新到最新版本。"
+            )
+        case "windows":
+            return ComputerPreviewPlaceholderCopy(
+                title: "此设备暂不支持实时画面",
+                detail: "请把 Windows 上的 NexBot 更新到最新版本。"
+            )
+        default:
+            return ComputerPreviewPlaceholderCopy(
+                title: "此设备暂不支持实时画面",
+                detail: "仍可查看操作步骤。"
+            )
+        }
+    }
+}
+
+/// Thread-safe FIFO control queue paired with a single-slot latest-frame buffer.
+private final class BoundedPreviewChannel: @unchecked Sendable {
+    private static let maxControlEvents = 512
+
+    private enum PopResult {
+        case event(ComputerPreviewStream.Event)
+        case finished
+        case empty
+    }
+
+    private struct State {
+        var controls: [ComputerPreviewStream.Event] = []
+        var latestFrame: ComputerViewerFrame?
+        var waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>?
+        var finished = false
+        var waiterToken: UInt64 = 0
+        var cancelledToken: UInt64 = 0
+    }
+
+    private let lock = NSLock()
+    private var state = State()
+
+    func pushFrame(_ frame: ComputerViewerFrame) {
+        let waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>? = lock.withLock {
+            guard !state.finished else { return nil }
+            if let existing = state.waiter, state.controls.isEmpty {
+                state.waiter = nil
+                return existing
+            }
+            state.latestFrame = frame
+            return nil
+        }
+        waiter?.resume(returning: .frame(frame))
+    }
+
+    func pushControl(_ event: ComputerPreviewStream.Event) {
+        let dropsFrame: Bool
+        switch event {
+        case .link(.closed), .link(.reconnecting), .link(.idle):
+            dropsFrame = true
+        case .message(.state(let stateMsg)) where stateMsg.status != .live:
+            dropsFrame = true
+        default:
+            dropsFrame = false
+        }
+
+        let waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>? = lock.withLock {
+            guard !state.finished else { return nil }
+            if dropsFrame {
+                state.latestFrame = nil
+            }
+            if let existing = state.waiter {
+                state.waiter = nil
+                return existing
+            }
+            if state.controls.count >= Self.maxControlEvents {
+                if let tickIndex = state.controls.firstIndex(where: {
+                    if case .message(.tick) = $0 { return true }
+                    return false
+                }) {
+                    state.controls.remove(at: tickIndex)
+                } else if let evictIndex = state.controls.firstIndex(where: {
+                    !Self.isProtectedControl($0)
+                }) {
+                    state.controls.remove(at: evictIndex)
+                } else if !Self.isProtectedControl(event) {
+                    return nil
+                }
+            }
+            state.controls.append(event)
+            return nil
+        }
+        waiter?.resume(returning: event)
+    }
+
+    func finish() {
+        let waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>? = lock.withLock {
+            state.finished = true
+            state.latestFrame = nil
+            let existing = state.waiter
+            state.waiter = nil
+            return existing
+        }
+        waiter?.resume(returning: nil)
+    }
+
+    func next() async -> ComputerPreviewStream.Event? {
+        switch popImmediate() {
+        case .event(let event): return event
+        case .finished: return nil
+        case .empty: break
+        }
+        let token = allocateWaiterToken()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<ComputerPreviewStream.Event?, Never>) in
+                switch registerWaiter(continuation, token: token) {
+                case .event(let event): continuation.resume(returning: event)
+                case .finished: continuation.resume(returning: nil)
+                case .empty: break
+                }
+            }
+        } onCancel: {
+            self.cancelWaiter(token: token)
+        }
+    }
+
+    private static func isProtectedControl(_ event: ComputerPreviewStream.Event) -> Bool {
+        switch event {
+        case .link, .message(.state): true
+        default: false
+        }
+    }
+
+    private func popImmediate() -> PopResult {
+        lock.withLock {
+            if Task.isCancelled { return .finished }
+            if !state.controls.isEmpty { return .event(state.controls.removeFirst()) }
+            if let frame = state.latestFrame {
+                state.latestFrame = nil
+                return .event(.frame(frame))
+            }
+            if state.finished { return .finished }
+            return .empty
+        }
+    }
+
+    private func allocateWaiterToken() -> UInt64 {
+        lock.withLock {
+            state.waiterToken &+= 1
+            return state.waiterToken
+        }
+    }
+
+    private func registerWaiter(
+        _ continuation: CheckedContinuation<ComputerPreviewStream.Event?, Never>,
+        token: UInt64
+    ) -> PopResult {
+        lock.withLock {
+            if Task.isCancelled || state.cancelledToken == token { return .finished }
+            if !state.controls.isEmpty { return .event(state.controls.removeFirst()) }
+            if let frame = state.latestFrame {
+                state.latestFrame = nil
+                return .event(.frame(frame))
+            }
+            if state.finished { return .finished }
+            state.waiter = continuation
+            return .empty
+        }
+    }
+
+    private func cancelWaiter(token: UInt64) {
+        let waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>? = lock.withLock {
+            state.cancelledToken = token
+            guard state.waiterToken == token, let existing = state.waiter else { return nil }
+            state.waiter = nil
+            return existing
+        }
+        waiter?.resume(returning: nil)
+    }
 }
 
 /// Read-only WebSocket client for `/api/computer/stream?taskId=<id>`.
-/// Sends only `{"type":"ping"}` every 15 s, stops reconnecting after receiving `ended` (or 4401),
+/// Sends only `{"type":"ping"}` every 15 s (and `{"type":"resync"}` on decode recovery), stops reconnecting after receiving `ended` (or 4401),
 /// and otherwise backs off from 0.5 s to 5 s while the task is still active.
 public actor ComputerPreviewStream {
     public enum Event: Sendable {
         case link(ComputerPreviewLinkPhase)
         case message(ComputerViewerMessage)
         case frame(ComputerViewerFrame)
+        case frameInvalid
     }
 
     public typealias Sleeper = @Sendable (Double) async throws -> Void
@@ -283,6 +594,7 @@ public actor ComputerPreviewStream {
     public static let pingInterval = 15.0
     public static let silenceLimit = 35.0
     public static let unauthorizedCode = 4401
+    public static let tryAgainCode = 1013
 
     private static let clockOrigin = ContinuousClock.now
 
@@ -300,7 +612,7 @@ public actor ComputerPreviewStream {
     }
 
     public nonisolated let events: AsyncStream<Event>
-    private let continuation: AsyncStream<Event>.Continuation
+    private let channel: BoundedPreviewChannel
     private let requestProvider: RequestProvider
     private let makeSocket: SocketFactory
     private let shouldReconnect: ActiveChecker
@@ -324,9 +636,12 @@ public actor ComputerPreviewStream {
         random: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
         now: @escaping @Sendable () -> Double = { ComputerPreviewStream.monotonicNow() }
     ) {
-        let pair = AsyncStream<Event>.makeStream(bufferingPolicy: .unbounded)
-        events = pair.stream
-        continuation = pair.continuation
+        let channel = BoundedPreviewChannel()
+        self.channel = channel
+        self.events = AsyncStream(
+            unfolding: { await channel.next() },
+            onCancel: { channel.finish() }
+        )
         self.requestProvider = requestProvider
         self.makeSocket = makeSocket
         self.shouldReconnect = shouldReconnect
@@ -371,13 +686,19 @@ public actor ComputerPreviewStream {
 
     public func finish() {
         stop()
-        continuation.finish()
+        channel.finish()
+    }
+
+    /// Requests a fresh frame/state resync on the active socket when connected.
+    public func requestResync() async {
+        guard phase == .open, !endedByServer, let socket else { return }
+        socket.send(.text(ComputerPreviewProtocol.resyncMessage))
     }
 
     private func setPhase(_ next: ComputerPreviewLinkPhase) {
         guard next != phase else { return }
         phase = next
-        continuation.yield(.link(next))
+        channel.pushControl(.link(next))
     }
 
     private func run(generation mine: Int) async {
@@ -424,6 +745,9 @@ public actor ComputerPreviewStream {
                 break
             }
             guard !Task.isCancelled, generation == mine, !endedByServer else { break }
+            if code == Self.tryAgainCode {
+                setPhase(.closed(code: Self.tryAgainCode))
+            }
             setPhase(.reconnecting)
             let delay = Self.reconnectDelay(attempt: attempt, random: random())
             attempt += 1
@@ -471,18 +795,21 @@ public actor ComputerPreviewStream {
     private func handle(_ message: CliSocketMessage) -> Bool {
         switch message {
         case .data(let data):
+            guard data.first == ComputerPreviewProtocol.frameKind else { return false }
             if let frame = ComputerViewerFrame.decode(data) {
-                continuation.yield(.frame(frame))
+                channel.pushFrame(frame)
+            } else {
+                channel.pushControl(.frameInvalid)
             }
             return false
         case .text(let text):
             guard let parsed = ComputerViewerMessage.parse(Data(text.utf8)) else { return false }
             if case .state(let state) = parsed, state.status == .ended {
                 endedByServer = true
-                continuation.yield(.message(parsed))
+                channel.pushControl(.message(parsed))
                 return true
             }
-            continuation.yield(.message(parsed))
+            channel.pushControl(.message(parsed))
             return false
         }
     }

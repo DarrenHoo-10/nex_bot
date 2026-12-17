@@ -126,7 +126,8 @@ targets:
       - path: ../NexBotiOS/FormParts.swift
       - path: ../NexBotiOS/ParitySupport.swift
       - path: ../NexBotiOS/Support.swift
-      - path: ../NexBotiOS/ComputerPreviewEntryBar.swift
+      - path: ../Shared/ComputerPreviewEntryBar.swift
+      - path: ../Shared/ComputerPreviewPointer.swift
       - path: ../NexBotiOS/ComputerPreviewModel.swift
       - path: ../NexBotiOS/ComputerPreviewViewer.swift
       - path: ../NexBotiOS/ToneSupport.swift

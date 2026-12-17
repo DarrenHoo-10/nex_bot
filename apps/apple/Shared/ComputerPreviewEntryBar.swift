@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Floating entry bar shown in `ChatView.bottomInsetBar` above `ComposerView` while a bot task
-/// is actively operating a Mac via `device.computer`.
+/// Floating entry bar shown above the chat composer while a bot task
+/// is actively operating a computer via `device.computer`.
 struct ComputerPreviewEntryBar: View {
     let deviceName: String
     let subtitle: String

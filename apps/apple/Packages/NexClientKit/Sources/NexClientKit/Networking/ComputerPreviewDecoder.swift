@@ -41,13 +41,16 @@ public final class LatestFrameDecoder<Image: Sendable>: @unchecked Sendable {
 
     private let decode: @Sendable (ComputerViewerFrame) -> Image?
     private let onDecoded: @Sendable (DecodedFrame) -> Void
+    private let onDecodeFailed: (@Sendable () -> Void)?
 
     public init(
         decode: @escaping @Sendable (ComputerViewerFrame) -> Image?,
-        onDecoded: @escaping @Sendable (DecodedFrame) -> Void
+        onDecoded: @escaping @Sendable (DecodedFrame) -> Void,
+        onDecodeFailed: (@Sendable () -> Void)? = nil
     ) {
         self.decode = decode
         self.onDecoded = onDecoded
+        self.onDecodeFailed = onDecodeFailed
     }
 
     public var isCancelled: Bool {
@@ -103,7 +106,12 @@ public final class LatestFrameDecoder<Image: Sendable>: @unchecked Sendable {
                 return item
             }
             guard let item = next else { return }
-            guard let image = decode(item.frame) else { continue }
+            guard let image = decode(item.frame) else {
+                if !isCancelled {
+                    onDecodeFailed?()
+                }
+                continue
+            }
             let shouldDeliver: Bool = lock.withLock {
                 !cancelled && item.generation > displayedGeneration
             }

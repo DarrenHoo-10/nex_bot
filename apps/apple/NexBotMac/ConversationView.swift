@@ -29,6 +29,7 @@ struct ConversationView: View {
     @State private var videoPreview: ChatVideoPreview?
     @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
+    @State private var computerPreviewTarget: ComputerPreviewMacTarget?
 
     private var dropHighlight: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.brand, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
@@ -41,6 +42,7 @@ struct ConversationView: View {
     private var isActive: Bool { activeState == .key && scenePhase == .active }
     private var isMainChatActive: Bool { isActive && openTopicID == nil }
     private var pendingApprovals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
+    private var activeComputerTask: AgentTask? { workspace.state?.activeComputerTask(botID: botID) }
 
     /// `version:updated_at` of every memory this agent can see; a change makes the 已更新记忆 pill appear.
     private var memorySignatures: [String: String] {
@@ -73,6 +75,22 @@ struct ConversationView: View {
                     onOpenTopic: { openTopicID = $0 }
                 )
                 VStack(spacing: 10) {
+                    if let task = activeComputerTask, let deviceID = task.computerDeviceId {
+                        let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
+                        let devicePlatform = task.computerDevicePlatform ?? workspace.state?.devicePlatform(for: deviceID)
+                        let phrase = task.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ComputerPreviewEntryBar(
+                            deviceName: deviceName,
+                            subtitle: phrase.isEmpty ? "点按查看实时画面" : phrase
+                        ) {
+                            computerPreviewTarget = ComputerPreviewMacTarget(
+                                taskID: task.id,
+                                deviceID: deviceID,
+                                deviceName: deviceName,
+                                devicePlatform: devicePlatform
+                            )
+                        }
+                    }
                     ForEach(pendingApprovals) { approval in
                         let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
                         ApprovalCard(workspace: workspace, approval: approval, jobTitle: jobTitle)
@@ -90,8 +108,9 @@ struct ConversationView: View {
             }
         }
         .overlay { if dropTargeted { dropHighlight } }
-        .onChange(of: botID) { messageSelection = nil }
+        .onChange(of: botID) { messageSelection = nil; computerPreviewTarget = nil }
         .onChange(of: openTopicID) { messageSelection = nil }
+        .onChange(of: workspace.state == nil) { _, isNil in if isNil { computerPreviewTarget = nil } }
         .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
         .overlay { if let videoPreview { ChatVideoViewer(preview: videoPreview) { self.videoPreview = nil } } }
         .dropDestination(for: URL.self) { urls, _ in
@@ -105,6 +124,19 @@ struct ConversationView: View {
         .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
         .onDisappear { conv.isActive = false }
         .sheet(item: Bindable(AgentUI.shared).job) { JobDetailView(workspace: workspace, jobID: $0.id) }
+        .sheet(item: $computerPreviewTarget) { target in
+            ComputerPreviewMacViewer(
+                workspace: workspace,
+                taskID: target.taskID,
+                deviceID: target.deviceID,
+                deviceName: target.deviceName,
+                devicePlatform: target.devicePlatform
+            ) {
+                computerPreviewTarget = nil
+            }
+            .id(target.id)
+            .frame(minWidth: 720, idealWidth: 980, minHeight: 480, idealHeight: 680)
+        }
     }
 
     private func trackMemory(_ new: [String: String]) {

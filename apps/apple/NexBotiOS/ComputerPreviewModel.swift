@@ -6,15 +6,18 @@ import NexClientKit
 /// Presentation item for opening the full-screen computer preview viewer from `ChatView`.
 struct ComputerPreviewSessionTarget: Identifiable, Equatable {
     enum Mode: Equatable {
-        case live(taskID: String, deviceID: String?, deviceName: String)
+        case live(taskID: String, deviceID: String?, deviceName: String, devicePlatform: String? = nil)
         case demo(ComputerPreviewDemoPreset)
     }
 
     let id: String
     let mode: Mode
 
-    static func live(taskID: String, deviceID: String?, deviceName: String) -> Self {
-        Self(id: "live:\(taskID)", mode: .live(taskID: taskID, deviceID: deviceID, deviceName: deviceName))
+    static func live(taskID: String, deviceID: String?, deviceName: String, devicePlatform: String? = nil) -> Self {
+        Self(
+            id: "live:\(taskID)",
+            mode: .live(taskID: taskID, deviceID: deviceID, deviceName: deviceName, devicePlatform: devicePlatform)
+        )
     }
 
     static func demo(_ preset: ComputerPreviewDemoPreset) -> Self {
@@ -66,11 +69,19 @@ final class ComputerPreviewModel {
     let forceCompactChrome: Bool
     let freezePointerMark: Bool
 
+    private struct StopTimeoutError: Error {}
+
+    private static let stopRequestTimeoutSeconds = 10.0
+    private static let stopConfirmTimeoutSeconds = 8.0
+
     @ObservationIgnored private let workspace: WorkspaceStore?
     @ObservationIgnored private var stream: ComputerPreviewStream?
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var stallTask: Task<Void, Never>?
+    @ObservationIgnored private var stopTask: Task<Void, Never>?
     @ObservationIgnored private var decoder: LatestFrameDecoder<UIImage>?
+    @ObservationIgnored private var decoderGeneration: UInt64 = 0
+    @ObservationIgnored private var lastResyncAt: Double = -.infinity
     @ObservationIgnored private let now: @Sendable () -> Double
 
     init(
@@ -78,7 +89,8 @@ final class ComputerPreviewModel {
         taskID: String,
         deviceID: String?,
         deviceName: String,
-        now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }
+        devicePlatform: String? = nil,
+        now: @escaping @Sendable () -> Double = { ComputerPreviewStream.monotonicNow() }
     ) {
         self.workspace = workspace
         self.isDemo = false
@@ -89,13 +101,14 @@ final class ComputerPreviewModel {
             taskId: taskID,
             deviceId: deviceID,
             deviceName: deviceName,
+            devicePlatform: devicePlatform,
             linkPhase: .connecting
         )
     }
 
     init(
         demo preset: ComputerPreviewDemoPreset,
-        now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }
+        now: @escaping @Sendable () -> Double = { ComputerPreviewStream.monotonicNow() }
     ) {
         self.workspace = nil
         self.isDemo = true
@@ -114,7 +127,7 @@ final class ComputerPreviewModel {
 
     var displayDeviceName: String {
         let name = state.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? "Mac" : name
+        return name.isEmpty ? "电脑" : name
     }
 
     func connect() {
@@ -149,8 +162,7 @@ final class ComputerPreviewModel {
         )
         stream = newStream
 
-        decoder?.cancel()
-        decoder = makeDecoder()
+        resetDecoder()
 
         eventTask = Task { [weak self] in
             for await event in newStream.events {
@@ -168,18 +180,30 @@ final class ComputerPreviewModel {
         Task { await newStream.start() }
     }
 
-    func disconnect() {
+    func disconnect(clearFrame: Bool = false) {
         guard !isDemo else { return }
         eventTask?.cancel()
         eventTask = nil
         stallTask?.cancel()
         stallTask = nil
+        let hadStopTask = stopTask != nil
+        stopTask?.cancel()
+        stopTask = nil
+        decoderGeneration &+= 1
         decoder?.cancel()
         decoder = nil
         let activeStream = stream
         stream = nil
         if let activeStream {
             Task { await activeStream.finish() }
+        }
+        if clearFrame {
+            frameImage = nil
+            state.clearFrame()
+        }
+        if hadStopTask, !state.isEnded {
+            state.isStopping = false
+            state.stopAccepted = false
         }
         if !state.isEnded {
             state.apply(linkPhase: .idle, now: now())
@@ -188,23 +212,86 @@ final class ComputerPreviewModel {
     }
 
     func requestStop() {
-        guard !state.isEnded, !state.isStopping else { return }
-        state.stopError = nil
+        guard !isDemo, !state.isEnded, !state.isStopping, let workspace else { return }
         state.isStopping = true
-        guard !isDemo, let workspace else { return }
+        state.stopAccepted = false
+        state.stopError = nil
         let taskID = state.taskId
-        Task { [weak self] in
-            do {
-                try await workspace.cancelTask(taskID)
-            } catch {
-                guard let self, !self.state.isEnded else { return }
-                self.state.isStopping = false
-                self.state.stopError = (error as? CoreError)?.message ?? error.localizedDescription
+        let requestTimeout = Self.stopRequestTimeoutSeconds
+        let confirmTimeout = Self.stopConfirmTimeoutSeconds
+        stopTask?.cancel()
+        stopTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, !Task.isCancelled {
+                    self.stopTask = nil
+                }
             }
+            do {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask { @MainActor in
+                        try await workspace.cancelTask(taskID)
+                    }
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(requestTimeout))
+                        throw StopTimeoutError()
+                    }
+                    _ = try await group.next()
+                    group.cancelAll()
+                }
+            } catch is CancellationError {
+                return
+            } catch is StopTimeoutError {
+                guard let self, !Task.isCancelled, !self.state.isEnded else { return }
+                await self.checkAndReconcileStopStatus(workspace: workspace, accepted: false)
+                return
+            } catch {
+                guard let self, !Task.isCancelled, !self.state.isEnded else { return }
+                self.state.isStopping = false
+                self.state.stopAccepted = false
+                self.state.stopError = (error as? CoreError)?.message ?? error.localizedDescription
+                return
+            }
+
+            guard let self, !Task.isCancelled, !self.state.isEnded else { return }
+            self.state.stopAccepted = true
+            do {
+                try await Task.sleep(for: .seconds(confirmTimeout))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, !self.state.isEnded else { return }
+            await self.checkAndReconcileStopStatus(workspace: workspace, accepted: true)
         }
     }
 
-    private func makeDecoder() -> LatestFrameDecoder<UIImage> {
+    private func checkAndReconcileStopStatus(workspace: WorkspaceStore, accepted: Bool) async {
+        _ = await workspace.refresh()
+        guard !Task.isCancelled, !state.isEnded else { return }
+        let taskID = state.taskId
+        if let task = workspace.state?.tasks.first(where: { $0.id == taskID }),
+           !task.isUnfinished || ["succeeded", "failed", "cancelled"].contains(task.status) {
+            let reason: ComputerViewerEndReason = switch task.status {
+            case "cancelled": .cancelled
+            case "failed": .failed
+            default: .finished
+            }
+            state.apply(.state(ComputerViewerStateMessage(
+                taskId: taskID,
+                status: .ended,
+                reason: reason.rawValue
+            )), now: now())
+            isDelayed = false
+            disconnect()
+            return
+        }
+        state.isStopping = false
+        state.stopAccepted = false
+        state.stopError = accepted
+            ? "已发送停止请求，设备尚未确认停止，可重试。"
+            : "停止请求超时，请重试"
+    }
+
+    private func makeDecoder(generation: UInt64) -> LatestFrameDecoder<UIImage> {
         LatestFrameDecoder<UIImage>(
             decode: { frame in
                 guard let raw = UIImage(data: frame.jpeg) else { return nil }
@@ -213,19 +300,40 @@ final class ComputerPreviewModel {
             onDecoded: { [weak self] decoded in
                 Task { @MainActor [weak self] in
                     guard let self,
+                          self.decoderGeneration == generation,
                           self.state.canAcceptDecodedFrame(deviceID: decoded.deviceID),
                           self.decoder?.commit(decoded) == true else { return }
                     self.frameImage = decoded.image
                     self.state.apply(frame: decoded.frame, now: self.now())
                     self.isDelayed = false
                 }
+            },
+            onDecodeFailed: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.decoderGeneration == generation else { return }
+                    self.handleDecodeFailure()
+                }
             }
         )
     }
 
     private func resetDecoder() {
+        decoderGeneration &+= 1
         decoder?.cancel()
-        decoder = state.isEnded ? nil : makeDecoder()
+        decoder = state.isEnded ? nil : makeDecoder(generation: decoderGeneration)
+    }
+
+    private func handleDecodeFailure() {
+        guard state.viewerStatus == .live else { return }
+        frameImage = nil
+        state.clearFrame()
+        let at = now()
+        if at - lastResyncAt >= 2.0 {
+            lastResyncAt = at
+            if let activeStream = stream {
+                Task { await activeStream.requestResync() }
+            }
+        }
     }
 
     private func handle(_ event: ComputerPreviewStream.Event) {
@@ -233,7 +341,19 @@ final class ComputerPreviewModel {
         switch event {
         case .link(let phase):
             state.apply(linkPhase: phase, now: at)
-            if state.isEnded {
+            if phase == .closed(code: ComputerPreviewStream.unauthorizedCode)
+                || (state.isEnded && state.endReason == .sessionLost) {
+                frameImage = nil
+                state.stopError = nil
+                isDelayed = false
+                disconnect(clearFrame: true)
+            } else if phase == .closed(code: ComputerPreviewStream.tryAgainCode) {
+                frameImage = nil
+                if !state.isEnded {
+                    resetDecoder()
+                    refreshDelay()
+                }
+            } else if state.isEnded {
                 isDelayed = false
                 disconnect()
             } else {
@@ -245,18 +365,27 @@ final class ComputerPreviewModel {
             if case .state(let msg) = message {
                 let incomingDeviceId = msg.deviceId.flatMap { $0.isEmpty ? nil : $0 }
                 let deviceChanged = incomingDeviceId != nil && state.deviceId != nil && incomingDeviceId != state.deviceId
-                clearsFrame = deviceChanged || msg.status == .waiting || msg.status == .unsupported
+                let isSessionLost = msg.status == .ended && msg.endReason == .sessionLost
+                let isPrivacyPause = msg.status == .paused
+                    && (msg.pauseReason == .screenLocked || msg.pauseReason == .permission)
+                clearsFrame = deviceChanged || msg.status == .waiting || msg.status == .unsupported || isSessionLost || isPrivacyPause
                 cancelsDecode = clearsFrame || msg.status == .paused || msg.status == .ended
             }
             state.apply(message, now: at)
             if clearsFrame {
                 frameImage = nil
+                if !state.isEnded {
+                    resetDecoder()
+                }
             }
             if state.isEnded {
+                stopTask?.cancel()
+                stopTask = nil
+                state.stopError = nil
                 isDelayed = false
-                disconnect()
+                disconnect(clearFrame: clearsFrame)
             } else {
-                if cancelsDecode {
+                if cancelsDecode && !clearsFrame {
                     resetDecoder()
                 }
                 refreshDelay()
@@ -267,6 +396,8 @@ final class ComputerPreviewModel {
             state.lastActivityAt = at
             isDelayed = false
             decoder?.enqueue(frame, deviceID: state.deviceId)
+        case .frameInvalid:
+            handleDecodeFailure()
         }
     }
 
@@ -351,6 +482,7 @@ final class ComputerPreviewModel {
                     taskId: "demo-locked",
                     deviceId: "dev-mac-mini",
                     deviceName: device,
+                    devicePlatform: "macos",
                     linkPhase: .open,
                     viewerStatus: .paused,
                     reason: ComputerPreviewPauseReason.screenLocked.rawValue
@@ -382,6 +514,7 @@ final class ComputerPreviewModel {
                     taskId: "demo-unsupported",
                     deviceId: "dev-mac-mini",
                     deviceName: device,
+                    devicePlatform: "macos",
                     linkPhase: .open,
                     viewerStatus: .unsupported
                 ),

@@ -76,7 +76,8 @@ struct ChatView: View {
     private var pendingPromptIDs: [String] { pendingPrompts.map(\.id) }
     private var activeSheetPrompt: PendingPrompt? {
         guard isPhone, openTopicID == nil, messageSelection == nil,
-              !showMemory, jobSheet == nil, imagePreview == nil, !switchingAssistant else { return nil }
+              !showMemory, jobSheet == nil, imagePreview == nil,
+              computerPreviewTarget == nil, !switchingAssistant else { return nil }
         return pendingPrompts.first { !dismissedPromptIDs.contains($0.id) }
     }
     private var activeSheetPromptBinding: Binding<PendingPrompt?> {
@@ -107,6 +108,7 @@ struct ChatView: View {
         let taskID: String
         let deviceID: String?
         let deviceName: String
+        let devicePlatform: String?
         let subtitle: String
         let isDemo: Bool
     }
@@ -114,12 +116,14 @@ struct ChatView: View {
     private var activeComputerBanner: ComputerBannerInfo? {
         if let task = workspace.state?.activeComputerTask(botID: botID),
            let deviceID = task.computerDeviceId {
-            let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "Mac"
+            let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
+            let devicePlatform = task.computerDevicePlatform ?? workspace.state?.devicePlatform(for: deviceID)
             let phrase = task.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
             return ComputerBannerInfo(
                 taskID: task.id,
                 deviceID: deviceID,
                 deviceName: deviceName,
+                devicePlatform: devicePlatform,
                 subtitle: phrase.isEmpty ? "点按查看实时画面" : phrase,
                 isDemo: false
             )
@@ -130,6 +134,7 @@ struct ChatView: View {
                 taskID: "debug-computer-pill",
                 deviceID: "debug-mac-mini",
                 deviceName: "Fan 的 Mac mini",
+                devicePlatform: "macos",
                 subtitle: "正在操作电脑界面",
                 isDemo: true
             )
@@ -197,7 +202,12 @@ struct ChatView: View {
                 case "computer-open":
                     // Same as tapping 「查看」 on the live entry bar (fixture runs cannot tap the simulator).
                     if let banner = activeComputerBanner, !banner.isDemo {
-                        computerPreviewTarget = .live(taskID: banner.taskID, deviceID: banner.deviceID, deviceName: banner.deviceName)
+                        computerPreviewTarget = .live(
+                            taskID: banner.taskID,
+                            deviceID: banner.deviceID,
+                            deviceName: banner.deviceName,
+                            devicePlatform: banner.devicePlatform
+                        )
                     }
                 default: break
                 }
@@ -310,7 +320,12 @@ struct ChatView: View {
                             if banner.isDemo {
                                 computerPreviewTarget = .demo(.live)
                             } else {
-                                computerPreviewTarget = .live(taskID: banner.taskID, deviceID: banner.deviceID, deviceName: banner.deviceName)
+                                computerPreviewTarget = .live(
+                                    taskID: banner.taskID,
+                                    deviceID: banner.deviceID,
+                                    deviceName: banner.deviceName,
+                                    devicePlatform: banner.devicePlatform
+                                )
                             }
                         }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -340,12 +355,13 @@ struct ChatView: View {
         .fullScreenCover(item: $computerPreviewTarget) { target in
             Group {
                 switch target.mode {
-                case .live(let taskID, let deviceID, let deviceName):
+                case .live(let taskID, let deviceID, let deviceName, let devicePlatform):
                     ComputerPreviewViewer(
                         workspace: workspace,
                         taskID: taskID,
                         deviceID: deviceID,
                         deviceName: deviceName,
+                        devicePlatform: devicePlatform,
                         onDismiss: { computerPreviewTarget = nil }
                     )
                 case .demo(let preset):
@@ -357,7 +373,8 @@ struct ChatView: View {
             }
             .id(target.id)
         }
-        .onChange(of: botID) { messageSelection = nil; actionMessageID = nil; dismissedPromptIDs = []; sheetError = nil }
+        .onChange(of: botID) { messageSelection = nil; actionMessageID = nil; dismissedPromptIDs = []; sheetError = nil; computerPreviewTarget = nil }
+        .onChange(of: workspace.state == nil) { _, isNil in if isNil { computerPreviewTarget = nil } }
         .onChange(of: openTopicID) { messageSelection = nil; actionMessageID = nil }
         .onChange(of: messageSelection != nil) { actionMessageID = nil }
     }
