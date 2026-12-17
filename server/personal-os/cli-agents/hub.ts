@@ -252,6 +252,7 @@ type KbCallMessage = Extract<DeviceCliMessage, { type: "cli.kb.call" }>;
  * native session key, so a browser that just subscribed gets the queue too. */
 export interface WorkbenchSink {
   queueForSessionKey(key: string): CliQueueView | null;
+  autoSendingKeys(keys: readonly string[]): Set<string>;
   list?(): CliWorkbenchSessionView[];
 }
 
@@ -327,6 +328,7 @@ export class CliAgentHub {
   private lastSummary = { waiting: 0, running: 0 };
   private readonly requestListeners = new Set<(message: ServerMessage) => void>();
   private readonly turnListeners = new Set<(event: CliTurnEvent) => void>();
+  private readonly transcriptListeners = new Set<(key: string) => void>();
   private readonly deviceOnlineListeners = new Set<(deviceId: string) => void>();
   private readonly deviceOfflineListeners = new Set<(deviceId: string) => void>();
   private readonly requestClosedListeners = new Set<(requestId: string, key: string, by: CliRequestResolvedBy) => void>();
@@ -420,6 +422,7 @@ export class CliAgentHub {
     this.summaryListeners.clear();
     this.requestListeners.clear();
     this.turnListeners.clear();
+    this.transcriptListeners.clear();
     this.teamListeners.clear();
     this.opSettledListeners.clear();
     this.startRequests.clear();
@@ -571,6 +574,7 @@ export class CliAgentHub {
             const endedAt = message.turns.reduce((end, turn) => Math.max(end, turn.endedAt ?? 0), 0);
             this.refreshTurnTail(key, endedAt);
           })) {
+            this.emitTranscriptChange(key);
             const view = this.viewOf(key);
             if (view) this.emitList({ upserts: [view], removes: [] });
           }
@@ -1226,6 +1230,7 @@ export class CliAgentHub {
       }
     });
     if (epoch > prevEpoch) this.itemEpochs.set(key, epoch);
+    if (!message.continues) this.emitTranscriptChange(key);
     this.notify(key, {
       type: "items",
       key: asKey(key),
@@ -1732,6 +1737,18 @@ export class CliAgentHub {
   /** The latest turn end Core saw for a session since it started. */
   lastTurn(key: string): CliTurnEvent | undefined {
     return this.lastTurns.get(key);
+  }
+
+  /** Cached bodies and the device ledger can both arrive after cli.turn. */
+  onTranscriptChange(listener: (key: string) => void): () => void {
+    this.transcriptListeners.add(listener);
+    return () => { this.transcriptListeners.delete(listener); };
+  }
+
+  private emitTranscriptChange(key: string) {
+    for (const listener of [...this.transcriptListeners]) {
+      try { listener(key); } catch { /* a broken listener must not stop the others */ }
+    }
   }
 
   /** Newest first. Reads the encrypted cache only; the device is not asked. */
@@ -2357,6 +2374,7 @@ export class CliAgentHub {
           } else this.cacheItems(key, items, { epoch });
         });
         if (advanced) this.itemEpochs.set(key, epoch);
+        if (!before) this.emitTranscriptChange(key);
         return page;
       } catch (error) {
         if (!(error instanceof CliOpError)) throw error;

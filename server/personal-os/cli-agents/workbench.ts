@@ -168,7 +168,11 @@ export class CliAgentWorkbench {
     private readonly store: CoreStore,
     private readonly images?: CliImages,
   ) {
-    hub.workbench = { queueForSessionKey: (key) => this.queueForSessionKey(key), list: () => this.list() };
+    hub.workbench = {
+      queueForSessionKey: (key) => this.queueForSessionKey(key),
+      autoSendingKeys: (keys) => this.autoSendingKeys(keys),
+      list: () => this.list(),
+    };
     this.store.run(
       `UPDATE cli_agent_queue_state SET paused=0,pause_reason=NULL,updated_at=?
        WHERE paused=1 AND pause_reason='stopped'
@@ -935,6 +939,27 @@ export class CliAgentWorkbench {
     this.pump(workbenchId);
   }
 
+  /** Keep the previous result quiet through the claim and send receipt, even
+   * when the device still reports idle until the next session update. */
+  private autoSendingKeys(keys: readonly string[]): Set<string> {
+    const active = new Set<string>();
+    if (!keys.length) return active;
+    for (const row of this.store.all(
+      `SELECT w.id,w.session_key,o.status FROM cli_agent_workbench w
+       LEFT JOIN cli_agent_queue_state q ON q.workbench_id=w.id
+       LEFT JOIN cli_agent_outbox o ON o.workbench_id=w.id AND o.status IN ('pending','claimed')
+       WHERE w.session_key IN (SELECT value FROM json_each(?))
+         AND w.deleted_at IS NULL AND COALESCE(q.paused,0)=0`,
+      JSON.stringify(keys),
+    )) {
+      const id = String(row.id);
+      if (row.status === "pending" || (row.status === "claimed" && this.pumping.has(id)) || this.awaitingTurnEnd.has(id)) {
+        active.add(String(row.session_key));
+      }
+    }
+    return active;
+  }
+
   queueForSessionKey(key: string): CliQueueView | null {
     const row = this.store.get("SELECT id FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", key);
     return row ? this.queueForWorkbench(String(row.id)) : null;
@@ -1118,7 +1143,6 @@ export class CliAgentWorkbench {
     const before = this.hub.lastTurn(key);
     const failure = await this.dispatch(this.entryActor(head), key, session.deviceId, "send", String(head.id), outcome);
     if (!failure) {
-      this.pushQueue(workbenchId);
       // A managed protocol response (ACP or background ZCode app-server) can finish before its send receipt.
       // Only an event for the turn this dispatch started can release the next message.
       // Internal `/model` and `/effort` switches never open an LLM turn.
@@ -1128,6 +1152,7 @@ export class CliAgentWorkbench {
       const alreadyEnded = turn !== null && ended !== before && ended?.turn === turn;
       if (!hiddenCommand && outcome.started && !alreadyEnded) this.awaitingTurnEnd.set(workbenchId, turn);
       else this.pump(workbenchId);
+      this.pushQueue(workbenchId);
       return;
     }
     if (failure.code === "unknown") {

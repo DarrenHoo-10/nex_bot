@@ -62,8 +62,9 @@ describe("connection", () => {
     stream.start();
     stream.subscribeList();
     last().open();
-    const valid = { type: "attention", sessions: [], needsYou: 0, unread: 0 };
-    for (const message of [{ type: "future" }, { ...valid, sessions: [null] }, valid]) {
+    const asked = { key: "dev1:claude:s1", phase: "asked", rank: 15, counted: false, since: 100 };
+    const valid = { type: "attention", sessions: [asked], needsYou: 0, unread: 1 };
+    for (const message of [{ type: "future" }, { ...valid, sessions: [null] }, { ...valid, sessions: [{ ...asked, phase: "future" }] }, valid]) {
       last().receive(JSON.stringify(message));
     }
     expect(events.filter(event => event.type === "message")).toEqual([{ type: "message", message: valid }]);

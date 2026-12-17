@@ -9,11 +9,14 @@ public enum CliAttentionPhase: String, Sendable, Hashable, Codable, CaseIterable
     case error
     case needsYou = "needs_you"
     case decide
+    case asked
     case done
     case working
     case dispatched
     case reviewing
     case idle
+
+    var isUnreadResult: Bool { self == .asked || self == .done }
 }
 
 /// Active dispatch status carried on `CliAttentionView`.
@@ -104,7 +107,7 @@ public struct CliAttentionOwner: Sendable, Hashable, Decodable {
 public struct CliAttentionView: Sendable, Hashable, Decodable {
     public var key: CliSessionKey
     public var phase: CliAttentionPhase
-    /// Smaller first: error 0, needs_you 10, decide 11, done 20, working 30, dispatched 31, reviewing 32, idle 40.
+    /// Smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40.
     public var rank: Int
     /// Counted in the Agent badge: error, needs_you, decide.
     public var counted: Bool
@@ -208,6 +211,7 @@ public struct CliAttentionPin: Sendable, Equatable {
 public enum CliAttentionTone: String, Sendable, Equatable {
     case danger
     case warn
+    case done
     case bot
     case muted
 }
@@ -244,7 +248,7 @@ public struct CliAttentionSeenTracker: Sendable, Equatable {
     public init() {}
 
     public mutating func begin(_ view: CliAttentionView) -> CliAttentionSeenKey? {
-        guard view.phase == .done || view.phase == .error else { return nil }
+        guard view.phase.isUnreadResult || view.phase == .error else { return nil }
         let token = CliAttentionSeenKey(key: view.key, since: view.since)
         guard recorded.insert(token).inserted else { return nil }
         return token
@@ -336,7 +340,7 @@ public enum CliAttention {
             if active.contains(where: { attention.byKey[$0.key]?.counted == true }) {
                 return .needsYou
             }
-            if active.contains(where: { attention.byKey[$0.key]?.phase == .done }) {
+            if active.contains(where: { attention.byKey[$0.key]?.phase.isUnreadResult == true }) {
                 return .done
             }
             return .none
@@ -353,6 +357,8 @@ public enum CliAttention {
             return .tag(text: asked > 1 ? "等你处理 \(asked)" : "等你处理", tone: .warn)
         case .decide:
             return .tag(text: "待你决定", tone: .warn)
+        case .asked:
+            return .tag(text: "在问你", tone: .done)
         case .dispatched:
             let count = view.dispatch?.reworkCount ?? 0
             return .tag(text: count > 0 ? "返工 \(count)/2" : "派活中", tone: .bot)

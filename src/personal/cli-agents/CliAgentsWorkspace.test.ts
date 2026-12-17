@@ -185,12 +185,12 @@ describe("Agent attention snapshots", () => {
   };
   const recent = Date.now();
   const row = (title: string, order = 0) => session({ title, nativeId: "attention-" + order, lastActivityAt: recent - order });
-  const ranks = { error: 0, needs_you: 10, decide: 11, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
+  const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
   function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
-    return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] < 20, ...extra };
+    return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
   }
   const push = (...sessions: CliAttentionView[]) => act(async () => socket.push({
-    type: "attention", sessions, needsYou: sessions.filter(s => s.counted).length, unread: sessions.filter(s => s.phase === "done").length,
+    type: "attention", sessions, needsYou: sessions.filter(s => s.counted).length, unread: sessions.filter(s => s.phase === "done" || s.phase === "asked").length,
   }));
   const pinned = () => [...container.querySelectorAll(".na-active .cli-row-title")].map(entry => entry.textContent);
   const head = () => container.querySelector<HTMLButtonElement>(".na-section-head")!;
@@ -247,6 +247,8 @@ describe("Agent attention snapshots", () => {
     await push(view(rows[3], "done"), view(rows[4], "working"));
     expect(head().querySelector('[aria-label="有新结果"]')).toBeTruthy();
     expect(head().querySelector("small")?.textContent).toBe("2");
+    await push(view(rows[3], "asked"));
+    expect(head().querySelector('[aria-label="有新结果"]')).toBeTruthy();
     await click(button("全部已读"));
     expect(bodies("cli-agents/seen")).toEqual([{ all: true }]);
     await push();
@@ -299,6 +301,9 @@ describe("Agent attention snapshots", () => {
     await push(view(s, "needs_you", { since: 200 }));
     await push(view(s, "error", { since: 300 }));
     expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    await push(view(s, "asked", { since: 400 }));
+    await push(view(s, "asked", { since: 400 }));
+    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }, { key: s.key }]);
   });
 
   it("retries a failed seen on the next focus without an error banner", async () => {

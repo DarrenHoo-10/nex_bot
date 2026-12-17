@@ -11,7 +11,7 @@ import { copyText } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
 import { useReview } from "./WorkbenchReview";
 import type { BackStep } from "../android-back";
-import type { AttentionSnapshot, CliAttentionPhase } from "./attention";
+import { isUnreadResult, type AttentionSnapshot, type CliAttentionPhase } from "./attention";
 import { AttentionStatus, focusMenuItem, OwnerAvatar, OwnerMenuItems, ResultDot, type OwnerActions } from "./SessionOwner";
 import { isLaunchKey } from "./launch-key";
 
@@ -97,7 +97,7 @@ const ATTENTION_FILTERS: readonly { id: AttentionFilter; label: string; matches:
   { id: "error", label: "出错", matches: (p) => p === "error" },
   { id: "needs_you", label: "等你处理", matches: (p) => p === "needs_you" },
   { id: "decide", label: "待你决定", matches: (p) => p === "decide" },
-  { id: "done", label: "新结果", matches: (p) => p === "done" },
+  { id: "done", label: "新结果", matches: isUnreadResult },
   { id: "dispatched", label: "派活中", matches: (p) => p === "dispatched" || p === "reviewing" },
 ];
 
@@ -590,7 +590,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   const sectionTitle = attention ? "需要关注" : "进行中";
   const waitingDot = activeFolded && active.some(s => attention ? attention.byKey.get(s.key)?.counted
     : askedSession(s,pending?.get(s.key)||0).state==="waiting" || workerBinding(s.key)?.worker.status==="waiting");
-  const doneDot = activeFolded && attention && active.some(s => attention.byKey.get(s.key)?.phase === "done");
+  const doneDot = activeFolded && attention && active.some(s => isUnreadResult(attention.byKey.get(s.key)?.phase));
   const heading = <button type="button" className="na-section-head" aria-expanded={!activeFolded} onClick={toggleActive}
     title={(activeFolded ? "展开" : "收起") + sectionTitle}>
     {activeFolded?<ChevronRight size={13}/>:<ChevronDown size={13}/>}<span>{sectionTitle}</span>

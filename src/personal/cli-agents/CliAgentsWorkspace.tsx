@@ -13,7 +13,7 @@ import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen } from "./api";
-import type { CliAttentionView } from "./attention";
+import { isUnreadResult, type CliAttentionView } from "./attention";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -161,7 +161,7 @@ function useSeen(view: CliAttentionView | undefined) {
   const seen = useRef(new Set<string>());
   const key = view?.key, since = view?.since, phase = view?.phase;
   useEffect(() => {
-    if (!key || since === undefined || (phase !== "done" && phase !== "error")) return;
+    if (!key || since === undefined || (!isUnreadResult(phase) && phase !== "error")) return;
     const result = JSON.stringify([key, since]);
     const read = () => {
       if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;

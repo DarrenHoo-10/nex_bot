@@ -19,7 +19,7 @@ final class CliAttentionTests: XCTestCase {
         error: String? = nil
     ) -> CliAttentionView {
         let defaultRanks: [CliAttentionPhase: Int] = [
-            .error: 0, .needsYou: 10, .decide: 11, .done: 20,
+            .error: 0, .needsYou: 10, .decide: 11, .asked: 15, .done: 20,
             .working: 30, .dispatched: 31, .reviewing: 32, .idle: 40,
         ]
         let r = rank ?? defaultRanks[phase] ?? 40
@@ -149,6 +149,36 @@ final class CliAttentionTests: XCTestCase {
     }
 
     // MARK: Sorting & selection pinning
+
+    func testAskedParsesAndSortsBetweenDecideAndDoneAsAnUnreadResult() throws {
+        let done = cliSession("d1:claude:done", at: 300)
+        let asked = cliSession("d1:claude:asked", at: 200)
+        let decide = cliSession("d1:claude:decide", at: 100)
+        let payload: [String: Any] = [
+            "type": "attention", "needsYou": 1, "unread": 2,
+            "sessions": [
+                ["key": done.key, "phase": "done", "rank": 20, "counted": false, "since": 300],
+                ["key": "d1:claude:future", "phase": "future", "rank": 12, "counted": false, "since": 1],
+                ["key": asked.key, "phase": "asked", "rank": 15, "counted": false, "since": 200],
+                ["key": decide.key, "phase": "decide", "rank": 11, "counted": true, "since": 100],
+            ],
+        ]
+        guard case .attention(let views, let needsYou, let unread)? = try parse(payload) else {
+            return XCTFail("expected .attention")
+        }
+        XCTAssertEqual(views.map(\.phase), [.done, .asked, .decide])
+        let snapshot = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
+        let question = try XCTUnwrap(snapshot.byKey[asked.key])
+        XCTAssertFalse(question.counted)
+        XCTAssertEqual(CliAttention.badge(for: question), .tag(text: "在问你", tone: .done))
+        let sorted = CliAttention.orderActive([done, asked, decide], attention: snapshot, selectedKey: nil, pin: nil)
+        XCTAssertEqual(sorted.sessions.map(\.key), [decide.key, asked.key, done.key])
+        XCTAssertEqual(CliAttention.foldedIndicator(active: [asked], attention: snapshot, legacyWaiting: { _ in false }), .done)
+        XCTAssertTrue(CliAttentionFilter.done.matches(question.phase))
+        var tracker = CliAttentionSeenTracker()
+        XCTAssertEqual(tracker.begin(question), CliAttentionSeenKey(key: asked.key, since: 200))
+        XCTAssertNil(tracker.begin(question))
+    }
 
     func testOrderActiveSortsByRankThenSinceAndPinsSelectedSession() {
         let a = cliSession("d1:claude:a", at: 500, title: "甲")

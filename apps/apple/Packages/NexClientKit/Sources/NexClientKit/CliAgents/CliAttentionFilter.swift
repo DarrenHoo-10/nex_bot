@@ -29,7 +29,7 @@ public enum CliAttentionFilter: String, Sendable, Hashable, CaseIterable, Identi
         case .error: phase == .error
         case .needsYou: phase == .needsYou
         case .decide: phase == .decide
-        case .done: phase == .done
+        case .done: phase.isUnreadResult
         case .dispatched: phase == .dispatched || phase == .reviewing
         }
     }

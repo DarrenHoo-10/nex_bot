@@ -13,15 +13,15 @@ import { SessionList, type SessionListProps } from "./SessionList";
 const searchSessions = vi.hoisted(() => vi.fn(async (_query: string, _signal?: AbortSignal): Promise<{ key: CliSessionKey; snippet: string }[]> => []));
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), searchSessions }));
 
-const ranks = { error: 0, needs_you: 10, decide: 11, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 } as const;
+const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 } as const;
 function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
-  return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] < 20, ...extra };
+  return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
 }
 function snapshotOf(...views: CliAttentionView[]): AttentionSnapshot {
   return {
     byKey: new Map(views.map((entry) => [entry.key, entry])),
     needsYou: views.filter((entry) => entry.counted).length,
-    unread: views.filter((entry) => entry.phase === "done").length,
+    unread: views.filter((entry) => entry.phase === "done" || entry.phase === "asked").length,
   };
 }
 
@@ -92,6 +92,22 @@ afterEach(async () => {
 });
 
 describe("attention status filters", () => {
+  it("orders asked between decide and done and includes it in 新结果", async () => {
+    const done = row("n", "测试完成");
+    const asked = row("q", "确认输入");
+    const decide = row("d", "架构方案");
+    const attention = snapshotOf(view(done, "done", { since: 300 }), view(asked, "asked"), view(decide, "decide"));
+    await mount([done, asked, decide], { attention });
+    expect(activeTitles()).toEqual(["架构方案", "确认输入", "测试完成"]);
+    for (const scope of [".na-active", ".cli-device"]) {
+      expect(container.querySelector(`${scope} [title="确认输入"] .cli-waiting-tag[data-tone="done"]`)?.textContent).toBe("在问你");
+    }
+    const results = filterButtons().find(btn => btn.dataset.filter === "done")!;
+    expect(results.textContent).toBe("新结果2");
+    await click(results);
+    expect(activeTitles()).toEqual(["确认输入", "测试完成"]);
+  });
+
   it("lists only non-zero filters (merging dispatched+reviewing), collapses projects when active, and clears on re-click or Escape", async () => {
     const err = row("e", "构建报错");
     const wait = row("w", "等你批准");

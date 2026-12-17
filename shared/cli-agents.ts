@@ -675,11 +675,12 @@ export type CliAnswerDecision = "allow" | "deny";
 // Session attention (Agent area phase 2)
 
 /** What the Agent area shows about a session beyond its own state. */
-export type CliAttentionPhase = "error" | "needs_you" | "decide" | "done" | "working" | "dispatched" | "reviewing" | "idle";
+export type CliAttentionPhase = "error" | "needs_you" | "decide" | "asked" | "done" | "working" | "dispatched" | "reviewing" | "idle";
 export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
   "error",
   "needs_you",
   "decide",
+  "asked",
   "done",
   "working",
   "dispatched",
@@ -706,7 +707,7 @@ export interface CliAttentionOwner {
 export interface CliAttentionView {
   key: CliSessionKey;
   phase: CliAttentionPhase;
-  /** smaller first: error 0, needs_you 10, decide 11, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
+  /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
   rank: number;
   /** counted in the Agent badge: error, needs_you, decide */
   counted: boolean;
