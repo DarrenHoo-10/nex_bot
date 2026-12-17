@@ -65,30 +65,46 @@ limits.
    preparation, use `ssh mac-air` for Apple builds and tests. Copy sources into a
    fresh temporary directory there, convert CRLF to LF (a Windows checkout
    breaks bash scripts), and never touch the user's existing checkouts.
-   Release builds come from a fresh `git clone` of the pushed
-   commit on the Mac (it reaches GitHub directly): run
-   `corepack pnpm install --frozen-lockfile` and `node scripts/build-nexbot-icons.mjs`
-   (the icon files are generated, not tracked; `release-preview.sh` also fetches the
-   MiSans and Inter fonts with `scripts/fetch-apple-fonts.mjs`, which are not tracked
-   either), create a dedicated simulator with
-   `xcrun simctl create` and pass it as `SIM_ID` to `release-preview.sh`, so the
-   user's booted simulator is never used. Delete the simulator and directory afterwards.
-4. **Packages.** Unless the user explicitly specifies a subset of platforms,
-   every release builds and publishes all four client platforms together
-   (Windows, Android, Mac, and iOS) from the pushed commit:
-   Windows `pnpm package:client:win`; Android
-   `./gradlew --no-daemon :app:assembleDebug`
-   in `android/` (JDK 17, Android SDK 36, the machine's debug key, so updates only
-   install over builds signed with it); Mac/iOS `apps/apple/scripts/release-preview.sh`
-   on the Mac (it skips its render tests unless `RENDER_TESTS=true`). Clients update by comparing version numbers, so bump the version
-   (`electron-builder.client.yml`, `android/app/build.gradle.kts`,
-   `apps/apple/project.yml`) for every platform you ship, and never replace the
-   bytes of an already published version or asset name. Check each exact artifact,
-   not only the source: Windows with `node scripts/smoke-shell-login.mjs --exe=<exe>`,
-   Android's version and `apksigner` (same certificate as the published build),
-   Mac/iOS version, signature and bundle contents.
+   Release builds reuse a dedicated persistent checkout on the Mac (e.g.
+   `~/nexbot-release`, separate from the user's own checkouts; the Mac reaches
+   GitHub directly): update it to the pushed commit with `git fetch --depth 1 origin <sha>`
+   and `git checkout --force <sha>` (keeping untracked caches such as `node_modules`,
+   `apps/apple/build/native`, `apps/apple/build/cache`, `apps/apple/Shared/Fonts`,
+   and `apps/mac-computer/.build` intact, or passing persistent `DERIVED_DATA_PATH`,
+   `NEXBOT_APPLE_CACHE_DIR`, `NEXBOT_FONT_CACHE_DIR`, `NEXBOT_MAC_COMPUTER_BUILD_DIR`,
+   and `NEX_HERDR_CORE_ARCHIVE_DIR`). Run `corepack pnpm install --frozen-lockfile --prefer-offline`
+   and `node scripts/build-nexbot-icons.mjs` (the icon files are generated, not tracked;
+   `release-preview.sh` also fetches and SHA-256-verifies MiSans and Inter with
+   `scripts/fetch-apple-fonts.mjs`). Only when `RENDER_TESTS=true` (or
+   `BUILD_IOS_SIMULATOR=true`) is a dedicated simulator needed: create one with
+   `xcrun simctl create`, pass it as `SIM_ID`, and delete the simulator afterwards
+   so the user's booted simulator is never used.
+4. **Packages.** Ship only the platforms affected by the changes since the last
+   release (plus Core when server, shared, or web UI changed), unless the user
+   explicitly asks for all four client platforms or a specific subset. Web UI
+   (`src/personal/`) is loaded live from Core by Web, Windows, and Android, so a
+   Web-only change can ship Core alone unless updating offline client bundles is
+   also desired. Run local builds (Core, Windows, Android) and the Mac Air SSH
+   build in parallel when building multiple targets. Build every shipped artifact
+   from the pushed commit:
+   Windows `pnpm package:client:win` (pass `NEXBOT_REUSE_UI=1` after `build:core`
+   on the same commit to reuse `dist-personal/server/ui`); Android
+   `./gradlew :app:assembleDebug`
+   in `android/` (reuses the Gradle daemon and configuration cache; JDK 17, Android
+   SDK 36, the machine's debug key, so updates only install over builds signed with
+   it); Mac/iOS `apps/apple/scripts/release-preview.sh`
+   on the Mac (skips render tests, `Testing` project generation, and the unused iOS
+   Simulator Debug build unless `RENDER_TESTS=true` or `BUILD_IOS_SIMULATOR=true`;
+   supports `PARALLEL_XCODEBUILD=true` when RAM allows). Clients update by comparing
+   version numbers, so bump the version (`electron-builder.client.yml`,
+   `android/app/build.gradle.kts`, `apps/apple/project.yml`) for every platform you
+   ship, and never replace the bytes of an already published version or asset name.
+   Check each exact artifact, not only the source: Windows with
+   `node scripts/smoke-shell-login.mjs --exe=<exe>`, Android's version and
+   `apksigner` (same certificate as the published build), Mac/iOS version, signature
+   and bundle contents.
 
-   如无用户特别指定，每次构建与发布都必须四端（Windows、Android、Mac、iOS）一起打包并同步发布；仅在用户明确指定时才可单独发布部分平台。
+   默认按变更范围按需打包与发布（仅构建本次改动涉及的平台；如只改 Web UI 且无需更新离线壳包，可只部署 Core）；如用户明确指定全量四端或特定平台，则按用户要求执行。未重发的平台保留其最新已验证版本。
 5. **Publish.** Create a GitHub pre-release tagged `nexbot-v<windows>-preview.N`
    (or `nexbot-apple-v<version>-preview.N` only when the user explicitly requests
    an Apple-only release) at the build commit, with a

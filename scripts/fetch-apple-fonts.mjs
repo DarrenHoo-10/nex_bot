@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 
 const target = path.resolve("apps/apple/Shared/Fonts");
+const cacheDir = process.env.NEXBOT_FONT_CACHE_DIR ? path.resolve(process.env.NEXBOT_FONT_CACHE_DIR) : "";
 const fonts = [
   {
     file: "MiSansVF.ttf",
@@ -33,6 +34,7 @@ const fonts = [
 
 const sha = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
 mkdirSync(target, { recursive: true });
+if (cacheDir) mkdirSync(cacheDir, { recursive: true });
 const work = mkdtempSync(path.join(os.tmpdir(), "nexbot-fonts-"));
 try {
   for (const font of fonts) {
@@ -40,6 +42,16 @@ try {
     if (existsSync(out) && sha(out) === font.sha256 && (!font.licence || existsSync(path.join(target, font.licence.file)))) {
       console.log(`${font.file}: already present`);
       continue;
+    }
+    if (cacheDir) {
+      const cached = path.join(cacheDir, font.file);
+      const cachedLicence = font.licence ? path.join(cacheDir, font.licence.file) : "";
+      if (existsSync(cached) && sha(cached) === font.sha256 && (!font.licence || existsSync(cachedLicence))) {
+        copyFileSync(cached, out);
+        if (font.licence) copyFileSync(cachedLicence, path.join(target, font.licence.file));
+        console.log(`${font.file}: copied from cache`);
+        continue;
+      }
     }
     const zip = path.join(work, path.basename(new URL(font.archive).pathname));
     console.log(`${font.file}: downloading ${font.archive}`);
@@ -54,6 +66,10 @@ try {
     if (digest !== font.sha256) throw new Error(`${font.file}: SHA-256 ${digest} does not match the pinned ${font.sha256}`);
     copyFileSync(extracted, out);
     if (font.licence) copyFileSync(path.join(unpacked, path.basename(font.licence.member)), path.join(target, font.licence.file));
+    if (cacheDir) {
+      copyFileSync(extracted, path.join(cacheDir, font.file));
+      if (font.licence) copyFileSync(path.join(unpacked, path.basename(font.licence.member)), path.join(cacheDir, font.licence.file));
+    }
     console.log(`${font.file}: verified`);
   }
 } finally {

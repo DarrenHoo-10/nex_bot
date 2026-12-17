@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { parse } from "yaml";
 import { buildFeishuAvatars } from "./build-feishu-avatars.mjs";
 import { stagePersonalComputerRuntime } from "./build-personal-computer.mjs";
+import { stagePdfRuntime } from "./stage-pdf-runtime.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const config = parse(readFileSync(path.join(root, "electron-builder.client.yml"), "utf8"));
 const { shell: htmlPreviewShell } = await import('./build-html-preview.mjs');
@@ -38,26 +39,21 @@ if (!coreOnly) await import("./build-client-executor.mjs");
 if (shellOnly) { console.log("Desktop client runtime prepared"); process.exit(0); }
 const serverOutput = path.join(output, "server");
 mkdirSync(path.join(serverOutput, "core"), { recursive: true });
-if (["win32", "darwin", "linux"].includes(process.platform)) await stagePersonalComputerRuntime();
-await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
-await buildFeishuAvatars(root, path.join(serverOutput, "ui"));
-const webVersion = config.extraMetadata.version;
-if (typeof webVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(webVersion)) throw new Error("Invalid NexBot release version");
-const indexHtml = path.join(serverOutput, "ui", "index.html");
-const html = readFileSync(indexHtml, "utf8");
-const revision = createHash("sha256").update(webVersion).update(html).digest("hex").slice(0, 16);
-const versionedHtml = html.replace("</head>", `<meta name="nexbot-web-version" content="${webVersion}"><meta name="nexbot-web-revision" content="${revision}"></head>`);
-writeFileSync(indexHtml, versionedHtml);
-writeFileSync(path.join(serverOutput, "ui", "personal.html"), versionedHtml);
-writeFileSync(path.join(serverOutput, "ui", "html-preview.html"), htmlPreviewShell);
 // These SDKs resolve package data relative to their CommonJS entry at runtime.
 const externalSdks = ["@larksuiteoapi/node-sdk", "@google-cloud/speech"];
-for (const name of externalSdks) {
+async function stageExternalSdk(name) {
   const manifest = realpathSync(path.join(root, "node_modules", name, "package.json"));
   const sdk = JSON.parse(readFileSync(manifest, "utf8"));
   const destination = path.join(serverOutput, "core/node_modules", name);
+  const entryOut = path.resolve(destination, sdk.main);
+  const markerPath = path.join(destination, ".staged-version");
+  const marker = `${sdk.version}|${sdk.main}|v1`;
+  const hasProtos = name !== "@google-cloud/speech" || (existsSync(path.join(destination, "build/protos")) && existsSync(path.join(destination, "proto")));
+  if (existsSync(markerPath) && readFileSync(markerPath, "utf8").trim() === marker && existsSync(entryOut) && hasProtos) {
+    return;
+  }
   await build({
-    entryPoints: [path.resolve(path.dirname(manifest), sdk.main)], outfile: path.resolve(destination, sdk.main),
+    entryPoints: [path.resolve(path.dirname(manifest), sdk.main)], outfile: entryOut,
     bundle: true, platform: "node", target: "node22", format: "cjs", legalComments: "linked",
   });
   copyFileSync(manifest, path.join(destination, "package.json"));
@@ -69,27 +65,38 @@ for (const name of externalSdks) {
     cpSync(path.resolve(path.dirname(gaxEntry), "../protos"), path.join(destination, "build/protos"), { recursive: true });
     cpSync(path.join(grpcDir, "proto"), path.join(destination, "proto"), { recursive: true });
   }
+  writeFileSync(markerPath, `${marker}\n`, "utf8");
 }
-await build({ entryPoints: ["server/personal-os/index.ts", "server/personal-os/workspaces.ts", "server/personal-os/worker.ts"].map((file) => path.join(root, file)), outdir: path.join(serverOutput, "core"), bundle: true, platform: "node", target: "node22", format: "esm", legalComments: "linked", define: { PI_BUNDLED_NODE: "true" }, external: ["pdfjs-dist/legacy/build/pdf.mjs", ...externalSdks], banner: { js: "import { createRequire as nexCreateRequire } from 'node:module'; const require = nexCreateRequire(import.meta.url);" } });
-await build({ entryPoints: [path.join(root, "server/personal-os/service.ts")], outfile: path.join(serverOutput, "core/service.js"), bundle: true, platform: "node", target: "node24", format: "esm", legalComments: "linked" });
+const uiTask = (async () => {
+  await viteBuild({ configFile: false, root, plugins: [react(), tailwindcss()], build: { outDir: path.join(serverOutput, "ui"), emptyOutDir: true } });
+  await buildFeishuAvatars(root, path.join(serverOutput, "ui"));
+  const webVersion = config.extraMetadata.version;
+  if (typeof webVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(webVersion)) throw new Error("Invalid NexBot release version");
+  const indexHtml = path.join(serverOutput, "ui", "index.html");
+  const html = readFileSync(indexHtml, "utf8");
+  const revision = createHash("sha256").update(webVersion).update(html).digest("hex").slice(0, 16);
+  const versionedHtml = html.replace("</head>", `<meta name="nexbot-web-version" content="${webVersion}"><meta name="nexbot-web-revision" content="${revision}"></head>`);
+  writeFileSync(indexHtml, versionedHtml);
+  writeFileSync(path.join(serverOutput, "ui", "personal.html"), versionedHtml);
+  writeFileSync(path.join(serverOutput, "ui", "html-preview.html"), htmlPreviewShell);
+})();
+// PDF.js keeps its fake-worker module adjacent and loads the canvas shim using
+// createRequire. Ship only its pruned legacy Node runtime plus the required native binary.
+const modules = path.join(serverOutput, "node_modules");
+const { pdfRequire } = stagePdfRuntime(root, modules);
+await Promise.all([
+  ["win32", "darwin", "linux"].includes(process.platform) ? stagePersonalComputerRuntime() : Promise.resolve(),
+  uiTask,
+  ...externalSdks.map(stageExternalSdk),
+  build({ entryPoints: ["server/personal-os/index.ts", "server/personal-os/workspaces.ts", "server/personal-os/worker.ts"].map((file) => path.join(root, file)), outdir: path.join(serverOutput, "core"), bundle: true, platform: "node", target: "node22", format: "esm", legalComments: "linked", define: { PI_BUNDLED_NODE: "true" }, external: ["pdfjs-dist/legacy/build/pdf.mjs", ...externalSdks], banner: { js: "import { createRequire as nexCreateRequire } from 'node:module'; const require = nexCreateRequire(import.meta.url);" } }),
+  build({ entryPoints: [path.join(root, "server/personal-os/service.ts")], outfile: path.join(serverOutput, "core/service.js"), bundle: true, platform: "node", target: "node24", format: "esm", legalComments: "linked" }),
+]);
 for (const file of ["schema.sql", "node-schema.sql", "agent-schema.sql", "memory-schema.sql", "memory-lifecycle-schema.sql", "client-schema.sql", "task-control-schema.sql", "identity-schema.sql"]) copyFileSync(path.join(root, "server", "personal-os", file), path.join(serverOutput, "core", file));
 cpSync(path.join(root, "server/personal-os/skills"), path.join(serverOutput, "core/skills"), { recursive: true });
 mkdirSync(path.join(serverOutput, "core/model-catalog"), { recursive: true });
 copyFileSync(path.join(root, "server/model-catalog/models-dev.snapshot.json"), path.join(serverOutput, "core/model-catalog/models-dev.snapshot.json"));
 const pi = JSON.parse(readFileSync(path.join(root, "node_modules/@earendil-works/pi-coding-agent/package.json"), "utf8"));
 writeFileSync(path.join(serverOutput, "package.json"), JSON.stringify({ name: pi.name, version: pi.version, type: "module", piConfig: pi.piConfig }));
-// PDF.js keeps its fake-worker module adjacent and loads the canvas shim using
-// createRequire. Ship only its runtime plus the required native platform binary.
-const modules = path.join(serverOutput, "node_modules"); mkdirSync(modules, { recursive: true });
-cpSync(realpathSync(path.join(root, "node_modules/pdfjs-dist")), path.join(modules, "pdfjs-dist"), { recursive: true, dereference: true });
-const pdfRequire = createRequire(realpathSync(path.join(root, "node_modules/pdfjs-dist/package.json")));
-const canvasFile = pdfRequire.resolve("@napi-rs/canvas/package.json");
-const canvasRequire = createRequire(canvasFile);
-const canvasNative = process.platform === "darwin" ? `@napi-rs/canvas-darwin-${process.arch}` : process.platform === "win32" ? `@napi-rs/canvas-win32-${process.arch}-msvc` : `@napi-rs/canvas-linux-${process.arch}-gnu`;
-for (const pkg of ["@napi-rs/canvas", canvasNative]) {
-  const packageFile = (pkg === "@napi-rs/canvas" ? pdfRequire : canvasRequire).resolve(`${pkg}/package.json`);
-  cpSync(path.dirname(packageFile), path.join(modules, pkg), { recursive: true, dereference: true });
-}
 const licenseDir = path.join(serverOutput, "licenses"); mkdirSync(licenseDir, { recursive: true });
 copyFileSync(pdfRequire.resolve("@napi-rs/canvas/LICENSE"), path.join(licenseDir, "canvas-LICENSE.txt"));
 copyFileSync(path.join(root, "third_party/rakazo/LICENSE"), path.join(licenseDir, "Rakazo-LICENSE.txt"));

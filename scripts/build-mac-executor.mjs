@@ -16,7 +16,7 @@ import { prepareTokenDanceCollector } from "./prepare-tokendance-collector.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const apple = path.join(root, "apps/apple");
 const buildDir = path.join(apple, "build");
-const cache = path.join(buildDir, "cache");
+const cache = process.env.NEXBOT_APPLE_CACHE_DIR ? path.resolve(process.env.NEXBOT_APPLE_CACHE_DIR) : path.join(buildDir, "cache");
 const stage = path.join(buildDir, "Executor");
 const reuse = process.argv.includes("--reuse-executor");
 if (process.platform !== "darwin") { console.error("The macOS executor can only be staged on macOS."); process.exit(2); }
@@ -26,7 +26,8 @@ if (!arch) { console.error("Unsupported CPU: " + process.arch); process.exit(2);
 if (spawnSync("swift", ["--version"], { stdio: "ignore" }).status !== 0) {
   throw new Error("Building NexComputer requires Swift. Install Xcode or the Command Line Tools and check xcode-select.");
 }
-const swiftArgs = ["build", "-c", "release", "--package-path", "apps/mac-computer", "--arch", arch === "x64" ? "x86_64" : arch];
+const scratchPath = process.env.NEXBOT_MAC_COMPUTER_BUILD_DIR ? path.resolve(process.env.NEXBOT_MAC_COMPUTER_BUILD_DIR) : undefined;
+const swiftArgs = ["build", "-c", "release", "--package-path", "apps/mac-computer", "--arch", arch === "x64" ? "x86_64" : arch, ...(scratchPath ? ["--scratch-path", scratchPath] : [])];
 const swift = spawnSync("swift", [...swiftArgs, "--product", "nex-computer"], { cwd: root, stdio: "inherit" });
 if (swift.status !== 0) throw new Error("Failed to build the NexComputer release executable");
 const binPath = spawnSync("swift", [...swiftArgs, "--show-bin-path"], { cwd: root, encoding: "utf8" });
@@ -37,7 +38,8 @@ if (!existsSync(nexComputer)) throw new Error(`NexComputer executable is missing
 const version = process.version; // pin the Node that builds the bundle (client-node uses node:sqlite)
 const executorOut = path.join(root, "dist-personal/client-executor");
 if (!reuse || !existsSync(path.join(executorOut, "client-node/client-node.js"))) {
-  const result = spawnSync(process.execPath, [path.join(root, "scripts/build-client-executor.mjs")], { cwd: root, stdio: "inherit" });
+  // macOS is native SwiftUI and does not bundle dist-personal/client-ui.
+  const result = spawnSync(process.execPath, [path.join(root, "scripts/build-client-executor.mjs"), "--no-ui"], { cwd: root, stdio: "inherit" });
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
@@ -86,14 +88,16 @@ if (!existsSync(path.join(plugin, ".claude-plugin/plugin.json"))) {
   rmSync(plugin, { recursive: true, force: true });
   cpSync(path.join(root, "server/personal-os/cli-agents-node/plugin"), plugin, { recursive: true });
 }
-await prepareHerdrCore({ root, platform: "darwin", arch, current: true });
+const [, tdCollector] = await Promise.all([
+  prepareHerdrCore({ root, platform: "darwin", arch, current: true }),
+  prepareTokenDanceCollector({ root, platform: "darwin", arch }),
+]);
 const herdrCore = path.join(root, "dist-native/herdr-core", `darwin-${arch}`);
 if (!existsSync(path.join(herdrCore, "herdr-core"))) throw new Error(`herdr-core is not staged at ${herdrCore}`);
 rmSync(path.join(next, "client-executor/herdr-core"), { recursive: true, force: true });
 cpSync(herdrCore, path.join(next, "client-executor/herdr-core"), { recursive: true });
 chmodSync(path.join(next, "client-executor/herdr-core/herdr-core"), 0o755);
 // Bundled TokenDance headless collector sidecar (macOS desktop only; yields cleanly if standalone TokenDance runs).
-const tdCollector = await prepareTokenDanceCollector({ root, platform: "darwin", arch });
 const tdDestDir = path.join(next, "client-executor/tokendance-collector");
 rmSync(tdDestDir, { recursive: true, force: true });
 if (tdCollector.staged && tdCollector.binaryPath) {
