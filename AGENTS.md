@@ -97,7 +97,13 @@ limits.
    it); Mac/iOS `apps/apple/scripts/release-preview.sh`
    on the Mac (skips render tests, `Testing` project generation, and the unused iOS
    Simulator Debug build unless `RENDER_TESTS=true` or `BUILD_IOS_SIMULATOR=true`;
-   supports `PARALLEL_XCODEBUILD=true` when RAM allows). Clients update by comparing
+   defaults to `MAC_ARCHS=arm64` to match `mac-arm64.dmg`; supports
+   `PARALLEL_XCODEBUILD=true` when RAM allows). For formal signing/TestFlight,
+   `apps/apple/scripts/release-signed.sh` automatically selects `/Applications/Xcode.app`
+   when the active iOS SDK is below 26 (App Store Connect requires iOS 26+ SDK) and
+   `DEVELOPER_DIR` is unset. When invoking Node `fetch` scripts (such as
+   `fetch-apple-fonts.mjs`) over a local proxy in non-interactive SSH on the Mac,
+   also set `NODE_USE_ENV_PROXY=1`. Clients update by comparing
    version numbers, so bump the version (`electron-builder.client.yml`,
    `android/app/build.gradle.kts`, `apps/apple/project.yml`) for every platform you
    ship, and never replace the bytes of an already published version or asset name.

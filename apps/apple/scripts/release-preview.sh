@@ -30,16 +30,17 @@ if [ "$NEED_SIM" = true ]; then
 fi
 failures=0
 check() { if "$@"; then return 0; else failures=$((failures + 1)); fi; }
+MAC_ARCHS="${MAC_ARCHS:-arm64}"
 if [ "${RENDER_ONLY:-false}" != true ]; then
   if [ "${PARALLEL_XCODEBUILD:-false}" = true ]; then
-    xcodebuild -project NexBot.xcodeproj -scheme NexBotMac -configuration Release -derivedDataPath "$MAC_DD" -destination 'platform=macOS' build CODE_SIGN_IDENTITY=- > build/release/mac-build.log 2>&1 &
+    xcodebuild -project NexBot.xcodeproj -scheme NexBotMac -configuration Release -derivedDataPath "$MAC_DD" -destination 'platform=macOS' ARCHS="$MAC_ARCHS" build CODE_SIGN_IDENTITY=- > build/release/mac-build.log 2>&1 &
     mac_pid=$!
     xcodebuild -project NexBot.xcodeproj -scheme NexBotiOS -configuration Release -derivedDataPath "$IOS_DD" -sdk iphoneos -destination 'generic/platform=iOS' build CODE_SIGNING_ALLOWED=NO > build/release/ios-build.log 2>&1 &
     ios_pid=$!
     if ! wait "$mac_pid"; then cat build/release/mac-build.log; failures=$((failures + 1)); fi
     if ! wait "$ios_pid"; then cat build/release/ios-build.log; failures=$((failures + 1)); fi
   else
-    check xcodebuild -project NexBot.xcodeproj -scheme NexBotMac -configuration Release -derivedDataPath "$MAC_DD" -destination 'platform=macOS' build CODE_SIGN_IDENTITY=-
+    check xcodebuild -project NexBot.xcodeproj -scheme NexBotMac -configuration Release -derivedDataPath "$MAC_DD" -destination 'platform=macOS' ARCHS="$MAC_ARCHS" build CODE_SIGN_IDENTITY=-
     check xcodebuild -project NexBot.xcodeproj -scheme NexBotiOS -configuration Release -derivedDataPath "$IOS_DD" -sdk iphoneos -destination 'generic/platform=iOS' build CODE_SIGNING_ALLOWED=NO
   fi
   if [ "$NEED_SIM" = true ]; then
