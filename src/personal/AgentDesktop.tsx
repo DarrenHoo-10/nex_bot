@@ -2117,7 +2117,7 @@ export function AgentDesktop() {
   </> : undefined;
 
   const cliWorkspace = (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
-    key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={Boolean(state.workspaceAdmin)}
+    key={workspaceScope} active={showingAgentWorkspace} dark={dark} collapsed={railClosed} canViewTimeline={false}
     accountScope={state.sync.coreId}
     sidebar={renderSidebar} sidebarList={wide} directoryFooter={bottomTabs} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
@@ -2141,7 +2141,7 @@ export function AgentDesktop() {
         blocked={!!(dialog || draftPreview || (dailyOpen && summary))} onExit={() => navigate("agent")} onSettings={() => openSettings("model")}/>
         : page === "settings" ? settingsMain
         : page === "me" ? <>
-          {desktop?.mode === "client" ? <header className="me-window-bar" aria-hidden="true"/> : null}
+          {desktop?.mode === "client" && desktop.platform !== "android" ? <header className="me-window-bar" aria-hidden="true"/> : null}
           {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
           <MePage userName={userDisplayName} connected={connected} theme={themePreference} onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
           {bottomTabs}

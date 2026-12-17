@@ -49,7 +49,7 @@ struct MainView: View {
     }
 
     private var mainAgentSessionKey: CliSessionKey? {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return (ui.agentComposing == nil && !ui.agentBoard && !(canViewTimeline && ui.agentTimeline)) ? agents.selectedKey : nil
     }
 

@@ -636,7 +636,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
         <main className="cli-main">
           {showingSettings ? settingsView : <>
           {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
-            <div className="na-directory-brand"><BrandMark agent size={23}/><strong>NexAgent</strong></div>
+            <div className="na-directory-brand"><BrandMark agent size={26}/><strong>NexAgent</strong></div>
           </header>}
           <CliFileOpenContext.Provider value={openFile}>
           <ExecutionDock.Provider value={{ host: executionHost, target: sideChats.execution, open: sideChats.openExecution, back: collapseSide }}>

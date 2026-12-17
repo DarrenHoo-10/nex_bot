@@ -118,7 +118,7 @@ struct AgentSessionsView: View {
 
     #if os(iOS)
     private func list(onSelect: @escaping (CliSessionKey) -> Void) -> some View {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return AgentSessionList(
             model: model,
             selected: composing == nil && !(canViewTimeline && timelineOpen) && !boardOpen ? model.selectedKey : nil,
@@ -136,7 +136,7 @@ struct AgentSessionsView: View {
 
     #if os(macOS)
     private var layout: some View {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return VStack(spacing: 0) {
             Group {
                 if let target = composing {
