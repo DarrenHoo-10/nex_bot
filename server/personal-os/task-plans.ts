@@ -1,9 +1,11 @@
 // NexBot task plans (docs/plans/2026-12-16-tone-ui-redesign.md §4.2). Before multi-step work with
 // effects, the assistant proposes the whole plan with plan.propose. That call always needs the
 // user's approval, which binds to these exact steps like any approval binds to its call. Approving
-// only lets the plan start: every later tool call is still checked by the usual rules. While it
-// works the assistant re-sends the same steps through plan.update, marking the finished ones done.
-// A plan is folded from those tool calls; nothing else is stored.
+// covers the plan's steps (user decision 2026-12-17): while it runs, the deletions that otherwise ask
+// under the standard approval mode go ahead without their own card (PLAN_COVERED_ACTIONS); a secret
+// sent to a site it is not registered for still asks. While it works the assistant re-sends the same
+// steps through plan.update, marking the finished ones done. A plan is folded from those tool calls;
+// nothing else is stored.
 import { optionalText, text, type CoreStore, type Row } from "./store.ts";
 
 export const PLAN_LIMITS = { minSteps: 2, maxSteps: 8, title: 60, step: 160, note: 80, summary: 160 } as const;
@@ -71,6 +73,36 @@ export function checkPlanUpdate(store: CoreStore, taskId: string, args: Record<s
   }
   const done = reported.filter((step) => step.done).length;
   return { ok: true, done, total: reported.length };
+}
+
+/** Actions that ask only under the standard approval mode; an approved, running plan covers them. */
+export const PLAN_COVERED_ACTIONS: ReadonlySet<string> = new Set(["secret.delete", "skill.delete"]);
+
+type PlanStore = Pick<CoreStore, "get">;
+
+/**
+ * The call id of this task's approved plan while it runs: the task's latest proposal was approved,
+ * and no update since then finished it (a summary, or every step done). A newer proposal, approved
+ * or not, replaces the old plan.
+ */
+export function runningPlan(store: PlanStore, taskId: string): string | undefined {
+  const proposal = store.get(`SELECT id,status,created_at,rowid seq FROM tool_calls WHERE task_id=? AND tool_name='plan.propose'
+    ORDER BY created_at DESC, rowid DESC LIMIT 1`, taskId);
+  if (!proposal || proposal.status !== "succeeded") return undefined;
+  const update = store.get(`SELECT arguments_json FROM tool_calls WHERE task_id=? AND tool_name='plan.update' AND status='succeeded'
+    AND (created_at>? OR (created_at=? AND rowid>?)) ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    taskId, proposal.created_at, proposal.created_at, proposal.seq);
+  const args = update ? parse(update.arguments_json) : undefined;
+  const steps = Array.isArray(args?.steps) ? args.steps as unknown[] : [];
+  const summarized = typeof args?.summary === "string" && args.summary.trim() !== "";
+  const allDone = steps.length > 0 && steps.every((step) => !!step && typeof step === "object" && (step as Partial<StepArg>).done === true);
+  return summarized || allDone ? undefined : String(proposal.id);
+}
+
+/** The running plan that lets this call go ahead without its own approval, if any. */
+export function planCoverage(store: PlanStore, taskId: string, action: string, check: { approvalRequired: boolean; secretOriginMismatch: boolean }) {
+  if (!check.approvalRequired || check.secretOriginMismatch || !PLAN_COVERED_ACTIONS.has(action)) return undefined;
+  return runningPlan(store, taskId);
 }
 
 function parse(json: unknown): Record<string, unknown> | undefined {
