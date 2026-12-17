@@ -11,7 +11,7 @@
 // CLI exits and the next message resumes the session (see sweepIdleSessions).
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, open, realpath, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -45,6 +45,7 @@ import {
   type CliItem,
   type CliLaunchOptions,
   type CliOp,
+  type CliForkPoint,
   type CliOpArgs,
   type CliOpResult,
   type CliPermissionMode,
@@ -71,7 +72,7 @@ import {
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { AgyError, AgyRuntime } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
-import { CodexDaemons, DaemonError, codexQueueEmpty, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
+import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
 import { lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
@@ -188,6 +189,8 @@ export interface CliAgentBridgeOptions {
   /** How long a new Codex terminal may wait for its session file. Default 10 minutes. */
   codexClaimMs?: number;
   prepareCodexThread?: typeof prepareCodexThread;
+  /** Test seam: the app-server fork a Codex branch starts from; on failure the branch falls back to `codex fork`. */
+  forkCodexThread?: typeof forkCodexThread;
   /** Maximum time to observe the resumed composer's first usable frame / a native receipt. */
   codexInputReadyMs?: number;
   codexReceiptMs?: number;
@@ -345,6 +348,39 @@ const normalizeDir = (dir: string, platform: NodeJS.Platform): string => {
   const resolved = (platform === "win32" ? path.win32 : path.posix).resolve(dir).replace(/[\\/]+$/, "");
   return platform === "win32" ? resolved.toLowerCase() : resolved;
 };
+
+/** Claude's `--fork-session` writes the branch's transcript only with the next message, so a new branch showed an empty
+ * conversation. Write the records under the branch id ourselves (what the CLI would write then) and resume that copy:
+ * the history is there at once, and messages the parent adds later stay out of the branch. */
+async function copyClaudeTranscript(parentFile: string, parentId: string, childId: string, at?: CliForkPoint): Promise<void> {
+  const text = await readFile(parentFile, "utf8");
+  // a record the CLI is still appending is left out
+  let complete = text.slice(0, text.lastIndexOf("\n") + 1);
+  if (at) complete = claudeRecordsThrough(complete, at.itemId);
+  if (!complete.trim()) throw new OpFailure("invalid", "此会话还没有可分叉的记录");
+  const body = complete.split(`"sessionId":"${parentId}"`).join(`"sessionId":"${childId}"`);
+  await writeFile(path.join(path.dirname(parentFile), `${childId}.jsonl`), body, { flag: "wx" });
+}
+
+/** The records up to and including the one a reply item came from: user items are the record's uuid, assistant
+ * blocks `<uuid>:<index>`. The branch resumes from there, so the CLI continues after that reply. */
+function claudeRecordsThrough(text: string, itemId: string): string {
+  const uuid = itemId.split(":", 1)[0];
+  if (!uuid) throw new OpFailure("not_found", "找不到这条回复");
+  const lines = text.split("\n");
+  let cut = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].includes(uuid)) continue;
+    try {
+      const record = JSON.parse(lines[i]) as { uuid?: unknown };
+      if (record?.uuid === uuid) cut = i;
+    } catch {
+      // not a whole record
+    }
+  }
+  if (cut < 0) throw new OpFailure("not_found", "找不到这条回复");
+  return lines.slice(0, cut + 1).join("\n") + "\n";
+}
 
 export class CliAgentBridge {
   private readonly platform: NodeJS.Platform;
@@ -2748,7 +2784,7 @@ export class CliAgentBridge {
   /** The session a `start` forks, checked before anything is launched. A fork runs where the parent
    * does (the CLI finds a transcript by its project directory) and, unlike `continue`, may run while
    * the parent is open elsewhere: it only reads the parent's history. */
-  private forkSource(args: CliOpArgs["start"]): { nativeId: string; row: CliSessionWire } | null {
+  private forkSource(args: CliOpArgs["start"]): { nativeId: string; row: CliSessionWire; transcript: string; at?: CliForkPoint } | null {
     if (!args.forkFrom) return null;
     const parent = parseCliRef(args.forkFrom);
     if (!parent || parent.engine !== args.engine) throw new OpFailure("invalid");
@@ -2756,8 +2792,9 @@ export class CliAgentBridge {
     if (!harnessFor(args.engine)?.features.fork) throw new OpFailure("invalid", "此入口不支持分叉");
     if (args.worktree) throw new OpFailure("invalid", "分叉不能同时新建工作树");
     const row = this.session(args.forkFrom);
-    if (!this.discovery.transcriptFor(args.forkFrom)) throw new OpFailure("invalid", "此会话没有本地记录，无法分叉");
-    return { nativeId: parent.nativeId, row };
+    const transcript = this.discovery.transcriptFor(args.forkFrom);
+    if (!transcript) throw new OpFailure("invalid", "此会话没有本地记录，无法分叉");
+    return { nativeId: parent.nativeId, row, transcript, ...(args.forkAt ? { at: args.forkAt } : {}) };
   }
 
   private async opStart(args: CliOpArgs["start"], budget: number): Promise<CliOpResult["start"]> {
@@ -2826,7 +2863,9 @@ export class CliAgentBridge {
     const size = clampTermSize(args.cols, args.rows);
     const features = harnessFor(args.engine)?.features;
     const preassigned = features?.hooks === true;
-    let nativeId: string | undefined = preassigned ? randomUUID() : undefined;
+    const claudeFork = !!fork && args.engine === "claude";
+    // a Claude branch is a copied transcript under an id chosen here (see copyClaudeTranscript)
+    let nativeId: string | undefined = preassigned || claudeFork ? randomUUID() : undefined;
     const newCodex = args.engine === "codex" && !fork;
     const known = new Set<string>();
     // A worktree start builds the tree here first; the requestId dedups so a
@@ -2864,12 +2903,39 @@ export class CliAgentBridge {
         (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, launchContext),
       ]);
     }
+    // A branch shows the parent's history from its first frame: Claude resumes a copy, Codex an app-server fork.
+    // Both CLIs' own fork commands write nothing until the next message, so the branch looked empty (Claude) or never
+    // got an id at all (Codex).
+    let resumeFork = false;
+    if (fork && claudeFork && nativeId) {
+      await copyClaudeTranscript(fork.transcript, fork.nativeId, nativeId, fork.at);
+      resumeFork = true;
+    } else if (fork && args.engine === "codex") {
+      cwd = await validateCwd(cwd, launchContext);
+      const home = this.launchEnvironment("codex", fork.row.configDir).CODEX_HOME ?? fork.row.configDir;
+      // a reply's turn as items carry it: the turn's first item, `<native turn id>:started`
+      const lastTurnId = fork.at ? /^(.+):started$/.exec(fork.at.turnId ?? "")?.[1] : undefined;
+      if (fork.at && !lastTurnId) throw new OpFailure("not_found", "找不到这条回复所在的轮次");
+      const forked = await (this.options.forkCodexThread ?? forkCodexThread)({ executable, home, cwd, parentId: fork.nativeId, ...(lastTurnId ? { lastTurnId } : {}) }, launchContext)
+        .catch((error: unknown) => {
+          // `codex fork` only copies the whole thread: a branch from one reply cannot fall back to it
+          if (lastTurnId) throw new OpFailure("invalid", error instanceof DaemonError ? error.message : "这台电脑的 Codex 不支持从指定回复分支");
+          this.log("info", `Codex app-server fork unavailable, using \`codex fork\`: ${String(error)}`);
+          return null;
+        });
+      if (forked) {
+        nativeId = forked;
+        codexHome = home;
+        noDaemon = await (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, launchContext);
+        resumeFork = true;
+      }
+    }
     const plan = await planLaunch(
       {
         engine: args.engine,
-        mode: fork ? "fork" : newCodex ? "resume" : "new",
+        mode: fork && !resumeFork ? "fork" : newCodex || resumeFork ? "resume" : "new",
         nativeId,
-        ...(fork ? { forkFrom: fork.nativeId } : {}),
+        ...(fork && !resumeFork ? { forkFrom: fork.nativeId } : {}),
         key: randomBytes(4).toString("hex"),
         cwd,
         executable,

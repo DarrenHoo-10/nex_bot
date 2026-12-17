@@ -6,7 +6,7 @@ import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
-import { type CliAnswerDecision, type CliDeviceView, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { type CliAnswerDecision, type CliDeviceView, type CliForkPoint, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
@@ -198,7 +198,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     const initial = readSelected();
     return initial === "timeline" && !canViewTimeline ? null : initial;
   });
-  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: CliSessionView, value?: { title?: string; row?: WorkbenchMeta; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
+  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: CliSessionView, value?: { title?: string; row?: WorkbenchMeta; launch?: CliLaunchOptions; forkAt?: CliForkPoint }): Promise<{ key?: CliSessionKey }> => {
     if (isLaunchKey(session.key)) throw new Error("会话还在启动");
     if (action === "fork") {
       // the branch row exists first; the device session binds to it on start
@@ -206,7 +206,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
       // forkFrom: the child carries the parent's conversation instead of starting blank
       let started: { key: CliSessionKey };
       try {
-        started = await startSession(session.deviceId, session.engine, session.cwd, { parentId: created.id, forkFrom: session.key, ...value?.launch });
+        started = await startSession(session.deviceId, session.engine, session.cwd, { parentId: created.id, forkFrom: session.key, ...(value?.forkAt ? { forkAt: value.forkAt } : {}), ...value?.launch });
       } catch (cause) {
         // a row that never got its session would sit in Core unseen: settle it,
         // and let the list show why (an old executor or a harness without fork)
@@ -293,11 +293,14 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     return !!dev?.online && dev.cliAgents?.terminal?.ready !== false && !!dev.cliAgents?.forkEngines?.includes(target.engine);
   }, [teams.index.workerBySession, listMeta]);
 
-  const forkCliSession = useCallback(async (target: CliSessionView) => {
-    const res = await runWorkbenchAction("fork", target);
+  /** From a reply (`at`): the branch ends there on executors that can cut a session; older ones carry it whole. */
+  const forkCliSession = useCallback(async (target: CliSessionView, at?: CliForkPoint) => {
+    const dev = devices.find((d) => d.id === target.deviceId);
+    const forkAt = at && dev?.cliAgents?.features?.includes("forkAt") ? at : undefined;
+    const res = await runWorkbenchAction("fork", target, forkAt ? { forkAt } : undefined);
     if (!res.key) throw new Error("分支会话启动失败");
     select(res.key);
-  }, [runWorkbenchAction, select]);
+  }, [runWorkbenchAction, select, devices]);
 
   useEffect(() => {
     if (!isLaunchKey(selection)) writeSelected(selection);
@@ -670,7 +673,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                     if (!res.key) throw new Error("分支会话启动失败");
                     return res.key;
                   } : undefined}
-                  onBranchReply={canForkTakeover ? () => forkCliSession(paneSession) : undefined}
+                  onBranchReply={canForkTakeover ? (itemId, turnId) => forkCliSession(paneSession, { itemId, ...(turnId ? { turnId } : {}) }) : undefined}
                   features={selectedDevice?.cliAgents?.features}
                   echo={launcher.echo(paneSession.key)}
                   onEchoSettled={launcher.clearEcho}
@@ -771,7 +774,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       compact
                       workspaceTelemetry={workspaceTelemetry}
                       companionsEnabled={companionsEnabled}
-                      onBranchReply={canForkCliSession(side, sideDevice) ? () => forkCliSession(side) : undefined}
+                      onBranchReply={canForkCliSession(side, sideDevice) ? (itemId, turnId) => forkCliSession(side, { itemId, ...(turnId ? { turnId } : {}) }) : undefined}
                       features={sideDevice?.cliAgents?.features}
                       onSideOpen={!isPinned && canSide(side) ? (q, m) => sideChats.open(side, q, m) : undefined}
                       onSelectSession={select}

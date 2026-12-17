@@ -314,6 +314,42 @@ export async function prepareCodexThread(
   }
 }
 
+/** Fork `parentId` natively through the app server and persist the copy at once, so the terminal resumes a known
+ * thread. `codex fork` in a terminal writes no rollout until the first message: the new thread had no ID to report,
+ * and Core kept a provisional session the branch could never leave. */
+export async function forkCodexThread(
+  input: { executable: string; home: string; cwd: string; parentId: string; lastTurnId?: string },
+  options: Pick<ProxyConnectorOptions, "platform" | "env"> = {},
+): Promise<string> {
+  const peer = await connectCodexProcess({ ...options, codexPath: async () => input.executable }, input.home, "stdio", input.cwd);
+  const rpc = new Rpc(peer, { notification() {}, request() {}, closed() {} });
+  const closed = new Promise<void>((resolve) => peer.onClose(resolve));
+  try {
+    await rpc.request("initialize", { clientInfo: { name: "nexbot", title: "NexBot", version: "1" }, capabilities: null }, 6_000);
+    rpc.notify("initialized");
+    const result = await rpc.request("thread/fork", {
+      threadId: input.parentId, cwd: input.cwd, ...(input.lastTurnId ? { lastTurnId: input.lastTurnId } : {}),
+    }, 20_000);
+    const thread = rec(result.thread);
+    const id = thread?.id;
+    if (!isCliNativeId(id) || id === input.parentId) throw new DaemonError("unknown", "Codex 没有返回分叉会话 ID");
+    // a Codex that ignores `lastTurnId` hands back the whole thread: say so rather than branch from the wrong place
+    const rawTurns = thread?.turns;
+    const turns: unknown[] = Array.isArray(rawTurns) ? rawTurns : [];
+    if (input.lastTurnId && turns.length && rec(turns.at(-1))?.id !== input.lastTurnId) {
+      // the copy it made anyway is nobody's: drop it
+      await rpc.request("thread/delete", { threadId: id }, 6_000).catch(() => undefined);
+      throw new DaemonError("invalid", "这台电脑的 Codex 版本不支持从指定回复分支，升级 Codex 后再试");
+    }
+    // like a new thread: naming it persists the rollout before any turn
+    await rpc.request("thread/name/set", { threadId: id, name: emptyCodexTitle(id) }, 6_000);
+    return id;
+  } finally {
+    rpc.close();
+    await closed;
+  }
+}
+
 /** Inspect the durable queue without resuming the thread or becoming its writer. */
 export async function codexQueueEmpty(options: ProxyConnectorOptions, home: string, cwd: string, threadId: string): Promise<boolean> {
   const peer = await connectCodexProcess(options, home, "stdio", cwd);

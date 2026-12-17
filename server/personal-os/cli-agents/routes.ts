@@ -21,6 +21,7 @@ import {
   isCliEngine,
   isCliModel,
   parseCliKey,
+  parseCliForkPoint,
   parseCliNoteContext,
   randomWorktreeName,
   utf8ByteLength,
@@ -817,6 +818,9 @@ export class CliAgentRoutes {
       if (!this.hub.session(source)) return cliErrorResult("not_found");
       forkRef = parsed.ref;
     }
+    // a branch made from one reply ends there
+    const forkAt = data.forkAt === undefined ? undefined : parseCliForkPoint(data.forkAt);
+    if (forkAt === null || (forkAt && !forkRef)) return cliErrorResult("invalid");
     if (createDir && withWorktree) return cliErrorResult("invalid", "新建目录不能同时新建工作树");
     this.store.audit("cli.start", "device", deviceId, {
       engine, cwd,
@@ -826,11 +830,12 @@ export class CliAgentRoutes {
       ...(switchBranch && branchCreate ? { branchCreate: true } : {}),
       ...(withWorktree ? { worktree: worktreeBranch, ...(worktreeBaseBranch ? { worktreeBaseBranch } : {}) } : {}),
       ...(forkRef ? { forkFrom: forkRef } : {}),
+      ...(forkAt ? { forkAt } : {}),
       ...launch, sessionId: request.sessionId,
     });
     const started = withWorktree && (this.extras.workbench || typeof this.hub.startWorktree === "function")
       ? await this.hub.startWorktree(request.sessionId, deviceId, engine, cwd, worktreeBranch as string, requestId as string, launch, worktreeBaseBranch as string | undefined)
-      : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty, branchCreate);
+      : await this.hub.start(request.sessionId, deviceId, engine, cwd, forkRef, launch, createDir, switchBranch as string | undefined, undefined, undefined, branchDirty, branchCreate, forkAt);
     if (withWorktree) {
       if (started.cwd) {
         try {

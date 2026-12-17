@@ -53,7 +53,7 @@ export interface SessionPaneProps extends DispatchActions {
   onFork?(): void;
   /** fork an externally opened session into a managed nex_bot terminal */
   onForkTakeover?(launch?: CliLaunchOptions): Promise<CliSessionKey>;
-  onBranchReply?(itemId: string): void | Promise<void>;
+  onBranchReply?(itemId: string, turnId?: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   onTerminalOpen?():void;
   onSideRestore?():void;
@@ -137,12 +137,12 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   const [branching, setBranching] = useState(false);
   const [branchError, setBranchError] = useState("");
   useEffect(() => { setBranching(false); setBranchError(""); }, [session.key]);
-  const handleBranchReply = useMemo(() => (onBranchReply ? async (itemId: string) => {
+  const handleBranchReply = useMemo(() => (onBranchReply ? async (itemId: string, turnId?: string) => {
     if (branching) return;
     setBranching(true);
     setBranchError("");
     try {
-      await onBranchReply(itemId);
+      await onBranchReply(itemId, turnId);
     } catch (cause) {
       setBranchError(cause instanceof Error && cause.message ? cause.message : "分支会话启动失败");
     } finally {
