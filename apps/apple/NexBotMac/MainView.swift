@@ -68,7 +68,7 @@ struct MainView: View {
     }
 
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
-        if ui.page != .library {
+        if ui.page != .library && ui.railOpen {
             let expandedWidth = min(ui.railWidth, widthLimit)
             ZStack(alignment: .trailing) {
                 ContactsList(
@@ -77,7 +77,7 @@ struct MainView: View {
                     botUnread: totalBotUnread,
                     agentWaiting: agentWaitingCount
                 )
-                    .frame(width: ui.railOpen ? expandedWidth : 68)
+                    .frame(width: expandedWidth)
                     .padding(.top, topInset)
                     .background(Theme.sidebar.ignoresSafeArea())
                     .overlay(alignment: .trailing) {
@@ -153,8 +153,16 @@ struct MainView: View {
         let trailingDrawerTransition: AnyTransition = reduceMotion
             ? .opacity
             : .move(edge: .trailing).combined(with: .opacity)
+        let railExpandAction: MacRailExpandAction? = (!ui.railOpen && ui.page != .library)
+            ? MacRailExpandAction(
+                hasBadge: totalBotUnread > 0 || agentWaitingCount > 0,
+                isAgentBadge: agentWaitingCount > 0,
+                open: { ui.railOpen = true }
+            )
+            : nil
         return HStack(spacing: 0) {
             contactRail(widthLimit: widthLimit, topInset: topInset)
+                .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
             VStack(spacing: 0) {
                 ZStack {
                     Group {
@@ -173,8 +181,25 @@ struct MainView: View {
                             if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                                 if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
                                 else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
-                            } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
-                            else { EmptyChat(noAgents: false) }
+                            } else if workspace.bots.isEmpty && workspace.state != nil {
+                                NoAgentsWelcome()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .overlay(alignment: .topLeading) {
+                                        if let railExpandAction {
+                                            MacRailExpandButton(action: railExpandAction)
+                                                .padding(.leading, 18).padding(.top, 12)
+                                        }
+                                    }
+                            } else {
+                                EmptyChat(noAgents: false)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .overlay(alignment: .topLeading) {
+                                        if let railExpandAction {
+                                            MacRailExpandButton(action: railExpandAction)
+                                                .padding(.leading, 18).padding(.top, 12)
+                                        }
+                                    }
+                            }
                         }
                     }
                     .id(ui.rootTab)
@@ -187,6 +212,7 @@ struct MainView: View {
                 NoticeBanner(workspace: workspace)
             }
             .padding(.top, topInset)
+            .environment(\.macRailExpand, railExpandAction)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.card.ignoresSafeArea())
             if reading, let reader {

@@ -180,6 +180,9 @@ struct NexBotMacApp: App {
                     .disabled(model.workspace == nil)
             }
             CommandGroup(after: .toolbar) {
+                Button(ui.railOpen ? "收起左栏" : "展开左栏") { ui.railOpen.toggle() }
+                    .keyboardShortcut("b", modifiers: .command)
+                    .disabled(model.workspace == nil || ui.page == .library)
                 Button("在会话中查找") { NotificationCenter.default.post(name: .nexSessionFind, object: nil) }
                     .keyboardShortcut("f", modifiers: .command)
                     .disabled(model.workspace == nil)
