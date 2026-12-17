@@ -68,7 +68,9 @@ limits.
    Release builds come from a fresh `git clone` of the pushed
    commit on the Mac (it reaches GitHub directly): run
    `corepack pnpm install --frozen-lockfile` and `node scripts/build-nexbot-icons.mjs`
-   (the icon files are generated, not tracked), create a dedicated simulator with
+   (the icon files are generated, not tracked; `release-preview.sh` also fetches the
+   MiSans and Inter fonts with `scripts/fetch-apple-fonts.mjs`, which are not tracked
+   either), create a dedicated simulator with
    `xcrun simctl create` and pass it as `SIM_ID` to `release-preview.sh`, so the
    user's booted simulator is never used. Delete the simulator and directory afterwards.
 4. **Packages.** Unless the user explicitly specifies a subset of platforms,
