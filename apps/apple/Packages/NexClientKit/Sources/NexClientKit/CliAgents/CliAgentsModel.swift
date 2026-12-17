@@ -583,17 +583,7 @@ public final class CliAgentsModel {
         boardError = nil
     }
 
-    // MARK: Attention & owner links
-
-    /// Assigns `botId` as the responsible Bot for `key` (`POST /api/bots/sessions/link`).
-    public func linkOwner(key: CliSessionKey, botId: String) async throws {
-        try await clientProvider().linkBotSession(botId: botId, key: key)
-    }
-
-    /// Removes an explicit Bot link from `key` (`POST /api/bots/sessions/unlink`).
-    public func unlinkOwner(key: CliSessionKey) async throws {
-        try await clientProvider().unlinkBotSession(key: key)
-    }
+    // MARK: Dispatches
 
     /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes the board if visible.
     public func cancelDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {

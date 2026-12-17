@@ -299,34 +299,6 @@ it("opens assistant details from its own button and switches assistants only aft
   expect(fixture.api.mock.calls.some(([route]) => route.startsWith("agents/messages?bot=other"))).toBe(true);
 });
 
-it("opens an Agent session from the inspector in the Agent area", async () => {
-  vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 1; addEventListener() {} removeEventListener() {} send() {} close() {} });
-  vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ devices: [], sessions: [], requests: [], runs: [], workbench: [], queues: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
-  const linked = { key: "dev1:claude:s1", deviceId: "dev1", engine: "claude", title: "修复登录", cwd: "/srv/app", state: "idle", online: true, lastActivityAt: 1, origin: "linked", dispatch: null };
-  const fallback = fixture.api.getMockImplementation()!;
-  fixture.api.mockImplementation(async (route: string) => route === "bots/links?botId=agent" ? { projects: [], sessions: [linked], candidates: [] }
-    : route === "clients" ? { sessions: [] } : fallback(route));
-  await import("./cli-agents/CliAgentsWorkspace");
-  await act(async () => { root.render(createElement(AgentDesktop, { key: "inspector-session" })); });
-  const toggle = container.querySelector<HTMLButtonElement>(".assistant-inspector-toggle")!;
-  if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => toggle.click());
-  const picked: unknown[] = [];
-  const listen = (event: Event) => picked.push({
-    key: (event as CustomEvent).detail,
-    pane: JSON.parse(sessionStorage.getItem("nexbot.cliOpenPane") ?? "null"),
-  });
-  window.addEventListener("nex-cli-select", listen);
-  try {
-    const row = container.querySelector<HTMLButtonElement>("#assistant-inspector .bot-link-open")!;
-    expect(row.textContent).toContain("修复登录");
-    await act(async () => row.click());
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(localStorage.getItem("nexbot.cliSelected")).toBe("dev1:claude:s1");
-    expect(picked).toEqual([{ key: linked.key, pane: { key: linked.key, at: expect.any(Number) } }]);
-    expect(container.querySelector('[data-page="cli"]')).toBeTruthy();
-  } finally { window.removeEventListener("nex-cli-select", listen); }
-});
-
 it("guides an empty workspace to create its first Agent", async () => {
   state = { ...state, bots: [] };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "no-agents" })); });

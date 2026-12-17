@@ -1,6 +1,5 @@
-// Which Agent looks after which Agent sessions (project directories, explicit links), the main Agent, the
-// cli.* rules that follow from them, and dispatches: a titled cli.send, its result coming back to the Agent,
-// cli.review. Everything runs in a temp directory against a fake model and simulated devices;
+// No Agent owns a session or a directory: every Agent drives every session through cli.*, and the only rule is one
+// open dispatch per session (a titled cli.send, its result coming back to the Agent that sent it, cli.review). Everything runs in a temp directory against a fake model and simulated devices;
 // no real session, assistant or model is touched.
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -246,7 +245,7 @@ describe("no main Agent", () => {
     const a = f.bot("甲"), b = f.bot("乙");
     expect(f.app.agents.contacts().map((contact) => contact.id)).toEqual([a, b]);
     expect(f.app.agents.contacts().every((contact) => !("is_main" in contact))).toBe(true);
-    expect(directory(f.app.store).every((entry) => !("role" in entry))).toBe(true);
+    expect(directory(f.app.store).every((entry) => !("role" in entry) && !("projects" in entry))).toBe(true);
     // a 0.9.94 client may still create with `main: true` or call /api/bots/main
     const created = await f.http("bots", { name: "丙", main: true });
     expect(created.status).toBe(200);
@@ -256,99 +255,58 @@ describe("no main Agent", () => {
   }, 60_000);
 });
 
-describe("who is responsible for a session", () => {
-  it("takes an explicit link first, then the longest project directory on the same device", async () => {
+describe("any Agent drives any session", () => {
+  it("lets two Agents send, interrupt and start anywhere, with one open dispatch per session reviewed only by its sender", async () => {
     const f = await fixture();
-    const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/app/api"), wire("s3", "/w/apple"), wire("s4", "/w/other/x")]);
-    const d2 = await f.connect("机器二", [wire("s1", "/w/app")]);
-    const a = f.bot("甲"), b = f.bot("乙"), c = f.bot("丙");
-    const L = f.links;
-    const pa = L.addProject(a, d1.id, "/w/app/", "App");
-    const pb = L.addProject(b, d1.id, "/w/app/api");
-    expect(L.projectsOf(a)).toEqual([expect.objectContaining({ id: pa, botId: a, deviceId: d1.id, cwd: "/w/app", label: "App" })]);
-    expect(L.ownerOf(d1.key("s1"))).toEqual({ botId: a, origin: "project", projectId: pa });
-    expect(L.ownerOf(d1.key("s2"))).toEqual({ botId: b, origin: "project", projectId: pb });
-    expect(L.ownerOf(d1.key("s3"))).toBeNull();
-    expect(L.ownerOf(d1.key("s4"))).toBeNull();
-    expect(L.ownerOf(d2.key("s1"))).toBeNull();
-
-    L.link(c, d1.key("s2"), "linked");
-    expect(L.ownerOf(d1.key("s2"))).toEqual({ botId: c, origin: "linked" });
-    L.unlink(d1.key("s2"));
-    expect(L.ownerOf(d1.key("s2"))?.botId).toBe(b);
-
-    expect(() => L.addProject(b, d1.id, "/w/app")).toThrow("该目录已由 甲 负责");
-    expect(L.addProject(a, d1.id, "/w/app", "App")).toBe(pa);
-    expect(() => L.addProject(a, d1.id, "w/rel")).toThrow("目录须为绝对路径");
-    expect(() => L.addProject(a, "no-such-device", "/w")).toThrow("设备不存在");
-
-    const view = L.view(a);
-    const deviceName = String(f.app.store.get("SELECT name FROM devices WHERE id=?", d1.id)?.name);
-    expect(view.projects).toEqual([expect.objectContaining({ id: pa, deviceId: d1.id, cwd: "/w/app", label: "App", deviceName })]);
-    expect(view.sessions).toEqual([expect.objectContaining({ key: d1.key("s1"), origin: "project", dispatch: null, cwd: "/w/app", online: true })]);
-    expect(view.candidates.map((session) => session.key).sort()).toEqual([d1.key("s3"), d1.key("s4"), d2.key("s1")].sort());
-
-    // an archived Agent gives its directories and links up
-    L.link(a, d1.key("s3"), "linked");
-    f.archive(a);
-    expect(L.ownerOf(d1.key("s1"))).toBeNull();
-    expect(L.ownerOf(d1.key("s3"))).toBeNull();
-    expect(f.app.store.get("SELECT id FROM bot_projects WHERE bot_id=?", a)).toBeUndefined();
-    expect(L.addProject(b, d1.id, "/w/app")).not.toBe(pa);
-  }, 60_000);
-});
-
-describe("cli.* rules for Agents", () => {
-  it("scopes the list, keeps starts inside the Agent's projects and refuses writes into another Agent's session", async () => {
-    const f = await fixture();
-    const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/app/api"), wire("s3", "/w/apple")]);
-    const a = f.bot("甲"), b = f.bot("乙"), m = f.bot("总管"), n = f.bot("散人");
-    f.links.addProject(a, d1.id, "/w/app");
-    f.links.addProject(b, d1.id, "/w/app/api");
-    const [k1, k2, k3] = [d1.key("s1"), d1.key("s2"), d1.key("s3")];
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/app/api")]);
+    const a = f.bot("甲"), b = f.bot("乙");
+    const [k1, k2] = [d1.key("s1"), d1.key("s2")];
     const start = (cwd: string) => ({ action: "cli.start", deviceId: d1.id, engine: "claude", cwd });
 
     f.fake.scripts.push(
       f.tool("a-list", { action: "cli.list" }),
-      f.tool("a-start-b", start("/w/app/api/new")),
-      f.tool("a-start-out", start("/w/apple")),
+      f.tool("a-send", { action: "cli.send", key: k1, text: "甲说" }),
+      f.tool("a-stop", { action: "cli.interrupt", key: k1 }),
       f.tool("a-start", start("/w/app/new")),
-      f.tool("a-read-b", { action: "cli.read", key: k2 }),
-      f.tool("a-send-b", { action: "cli.send", key: k2, text: "顺手改一下" }),
-      f.tool("a-stop-b", { action: "cli.interrupt", key: k2 }),
-      f.tool("a-send-own", { action: "cli.send", key: k1, text: "继续" }),
+      f.tool("a-dispatch", { action: "cli.send", key: k2, text: "修接口", title: "修接口" }),
       f.say("好"),
     );
-    await f.job(a, "rules-a");
-    expect(f.result("a-list").sessions).toEqual([expect.objectContaining({ key: k1, owner: { botId: a, name: "甲" } })]);
-    expect(f.result("a-list").total).toBe(1);
-    expect(f.result("a-start-b").error).toBe("该目录在 乙 负责的项目内，请用 agent.delegate 交给 乙，或请用户在 Agent 区更换负责的 Agent");
-    expect(f.result("a-start-out").error).toBe("该目录不在你负责的项目内");
-    const fresh = f.result("a-start").key as string;
-    expect(f.result("a-start")).toEqual({ started: true, key: fresh });
-    expect(f.app.store.get("SELECT bot_id,origin FROM bot_cli_sessions WHERE session_key=?", fresh)).toEqual({ bot_id: a, origin: "started" });
-    expect(f.call("a-read-b")?.status).toBe("succeeded");
-    expect(f.result("a-send-b").error).toBe("该会话由 乙 负责，请用 agent.delegate 交给 乙，或请用户在 Agent 区更换负责的 Agent");
-    expect(f.result("a-stop-b").error).toBe("该会话由 乙 负责，请用 agent.delegate 交给 乙，或请用户在 Agent 区更换负责的 Agent");
-    expect(f.result("a-send-own")).toEqual({ sent: true, key: k1 });
-    expect(d1.ops("start")).toHaveLength(1);
-    expect(d1.ops("send").map((op) => op.args.ref)).toEqual(["claude:s1"]);
-    expect(d1.ops("interrupt")).toHaveLength(0);
+    await f.job(a, "any-a");
+    f.fake.scripts.push(
+      f.tool("b-list", { action: "cli.list" }),
+      f.tool("b-send", { action: "cli.send", key: k1, text: "乙说" }),
+      f.tool("b-stop", { action: "cli.interrupt", key: k1 }),
+      f.tool("b-start", start("/w/app/new")),
+      f.tool("b-follow", { action: "cli.send", key: k2, text: "乙补一句" }),
+      f.tool("b-dispatch", { action: "cli.send", key: k2, text: "并行", title: "乙的单" }),
+      f.tool("b-review", { action: "cli.review", key: k2, verdict: "accepted" }),
+      f.say("好"),
+    );
+    await f.job(b, "any-b");
 
-    // Agents without projects see every session, each naming who is responsible
-    f.fake.scripts.push(f.tool("m-list", { action: "cli.list" }), f.say("好"));
-    await f.job(m, "rules-m");
-    const listed = f.result("m-list").sessions as Array<Record<string, any>>;
-    expect(listed.map((session) => session.key).sort()).toEqual([k1, k2, k3].sort());
-    expect(listed.find((session) => session.key === k1)?.owner).toEqual({ botId: a, name: "甲" });
-    expect(listed.find((session) => session.key === k2)?.owner).toEqual({ botId: b, name: "乙" });
-    expect(listed.find((session) => session.key === k3)).not.toHaveProperty("owner");
+    expect(f.result("a-list")).toMatchObject({ total: 2 });
+    expect((f.result("a-list").sessions as Array<Record<string, any>>).map((session) => session.key).sort()).toEqual([k1, k2].sort());
+    const listed = f.result("b-list").sessions as Array<Record<string, any>>;
+    expect(f.result("b-list").total).toBe(2);
+    expect(listed.every((session) => !("owner" in session))).toBe(true);
+    expect(listed.find((session) => session.key === k1)).not.toHaveProperty("dispatch");
+    expect(listed.find((session) => session.key === k2)?.dispatch).toEqual({ by: { botId: a, name: "甲" }, title: "修接口", status: "running", reworks: 0 });
 
-    f.fake.scripts.push(f.tool("n-list", { action: "cli.list" }), f.tool("n-start", start("/w/elsewhere")), f.tool("n-start-a", start("/w/app/x")), f.say("好"));
-    await f.job(n, "rules-n");
-    expect(f.result("n-list").sessions).toHaveLength(3);
-    expect(f.app.store.get("SELECT bot_id,origin FROM bot_cli_sessions WHERE session_key=?", f.result("n-start").key)).toEqual({ bot_id: n, origin: "started" });
-    expect(f.result("n-start-a").error).toContain("该目录在 甲 负责的项目内");
+    for (const id of ["a-send", "b-send"]) expect(f.result(id)).toEqual({ sent: true, key: k1 });
+    for (const id of ["a-stop", "b-stop"]) expect(f.result(id)).toEqual({ interrupted: true, key: k1 });
+    for (const id of ["a-start", "b-start"]) expect(f.result(id)).toEqual({ started: true, key: expect.any(String) });
+    expect(d1.ops("start").map((op) => op.args.cwd)).toEqual(["/w/app/new", "/w/app/new"]);
+    expect(d1.ops("interrupt")).toHaveLength(2);
+    expect(f.app.store.get("SELECT 1 FROM bot_cli_sessions")).toBeUndefined();
+
+    // An untitled send by another Agent goes through and leaves the open dispatch alone; a second dispatch is refused.
+    expect(f.result("b-follow")).toEqual({ sent: true, key: k2 });
+    const dispatchId = String(f.result("a-dispatch").dispatchId);
+    expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", bot_id: a });
+    expect(f.result("b-dispatch").error).toContain("该会话已有进行中的派活「修接口」");
+    expect(f.result("b-review").error).toBe("这一单由 甲 派出，只有它能验收");
+    expect(f.app.store.all("SELECT id FROM bot_cli_dispatches WHERE session_key=?", k2)).toHaveLength(1);
+    expect(d1.ops("send").map((op) => op.args.text)).toEqual(["甲说", "修接口", "乙说", "乙补一句"]);
   }, 90_000);
 });
 
@@ -364,30 +322,27 @@ describe("dispatches", () => {
     const first = await L.send(caller(a), k1, { text: "做", title: "一单", doneWhen: ["好了"] }, deliver);
     expect(first).toEqual({ sent: true, key: k1, dispatchId: expect.any(String) });
     expect(f.dispatch(String(first.dispatchId))).toMatchObject({ status: "running", bot_id: a, after_turn: 0, rework_count: 0, done_when_json: '["好了"]' });
-    expect(L.ownerOf(k1)).toEqual({ botId: a, origin: "linked" });
     await expect(L.send(caller(a), k1, { text: "又一单", title: "二单" }, deliver)).rejects.toThrow("该会话已有进行中的派活「一单」");
     expect(await L.send(caller(a), k1, { text: "补充" }, deliver)).toEqual({ sent: true, key: k1, dispatchId: first.dispatchId });
-    expect(L.listFor(a, f.app.cliHub.list().sessions).find((entry) => entry.session.key === k1)?.dispatch).toEqual({ title: "一单", status: "running", reworks: 0 });
+    expect(L.listFor(f.app.cliHub.list().sessions).find((entry) => entry.session.key === k1)?.dispatch).toEqual({ by: { botId: a, name: "甲" }, title: "一单", status: "running", reworks: 0 });
 
-    // a definite failure removes the dispatch and the link it made; an unknown outcome keeps them
+    // a definite failure removes the dispatch; an unknown outcome keeps it
     await expect(L.send(caller(a), k2, { text: "x", title: "失败单" }, async () => { throw new CliOpError("not_found"); })).rejects.toThrow();
     expect(f.app.store.get("SELECT id FROM bot_cli_dispatches WHERE session_key=?", k2)).toBeUndefined();
-    expect(L.ownerOf(k2)).toBeNull();
     await expect(L.send(caller(a), k2, { text: "x", title: "未知单" }, async () => { throw new CliOpError("unknown"); })).rejects.toThrow();
     expect(f.app.store.get("SELECT status FROM bot_cli_dispatches WHERE session_key=?", k2)?.status).toBe("running");
 
-    // a result waiting for review holds untitled sends, and only the responsible dispatching Agent reviews it
+    // a result waiting for review holds the dispatcher's untitled sends, and only the dispatching Agent reviews it
     f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=? WHERE id=?", Date.now(), String(first.dispatchId));
     await expect(L.send(caller(a), k1, { text: "再补充" }, deliver)).rejects.toThrow("这一轮结果还没验收，请先用 cli.review");
-    await expect(L.review(caller(b), { key: k1, verdict: "accepted" }, deliver)).rejects.toThrow("该会话由 甲 负责");
+    await expect(L.review(caller(b), { key: k1, verdict: "accepted" }, deliver)).rejects.toThrow("这一单由 甲 派出，只有它能验收");
     await expect(L.review(caller(a), { key: k2, verdict: "accepted" }, deliver)).rejects.toThrow("这一单还在进行中");
 
-    // a session moved to another Agent, or unlinked, loses its open dispatch
-    L.link(b, k2, "linked");
-    expect(f.app.store.get("SELECT status FROM bot_cli_dispatches WHERE session_key=?", k2)?.status).toBe("cancelled");
-    L.unlink(k1);
+    // the user cancels a dispatch by session key; archiving the Agent ends the rest of its open dispatches
+    expect(L.cancelDispatch({ key: k1 })).toEqual({ cancelled: true, id: String(first.dispatchId), key: k1 });
     expect(f.dispatch(String(first.dispatchId))?.status).toBe("cancelled");
-    expect(L.ownerOf(k1)).toBeNull();
+    f.archive(a);
+    expect(f.app.store.get("SELECT status FROM bot_cli_dispatches WHERE session_key=?", k2)?.status).toBe("cancelled");
   }, 60_000);
 
   it("brings the result back to the dispatching conversation once it is idle, exactly once", async () => {
@@ -497,49 +452,11 @@ describe("dispatches", () => {
 });
 
 describe("HTTP", () => {
-  it("reads and writes projects and session links", async () => {
+  it("returns 403 to a non-owner on dispatch cancel and never puts projects on bots in stateBody", async () => {
     const f = await fixture();
-    const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/other")]);
-    const k1 = d1.key("s1"), k2 = d1.key("s2");
-
-    const m = String((await f.http("bots", { name: "总管" })).data.id);
-    const a = String((await f.http("bots", { name: "甲" })).data.id);
-
-    const added = await f.http("bots/projects/add", { botId: a, deviceId: d1.id, cwd: "/w/app/", label: "App" });
-    expect(added.status).toBe(200);
-    const projectId = String(added.data.id);
-    expect(await f.http("bots/projects/add", { botId: m, deviceId: d1.id, cwd: "/w/app" })).toEqual({ status: 400, data: { error: "该目录已由 甲 负责" } });
-    expect((await f.http("bots/projects/add", { botId: m, deviceId: d1.id, cwd: "relative" })).status).toBe(400);
-    expect(await f.http("bots/sessions/link", { botId: a, key: k2 })).toEqual({ status: 200, data: { ok: true } });
-
-    const view = await f.http("bots/links?botId=" + encodeURIComponent(a));
-    expect(view.status).toBe(200);
-    expect(view.data.projects).toEqual([expect.objectContaining({ id: projectId, deviceId: d1.id, cwd: "/w/app", label: "App", deviceName: expect.any(String) })]);
-    expect((view.data.sessions as Array<Record<string, any>>).map((session) => [session.key, session.origin]).sort()).toEqual([[k1, "project"], [k2, "linked"]].sort());
-    expect(view.data.candidates).toEqual([]);
-    expect(view.data.devices).toEqual(expect.arrayContaining([expect.objectContaining({ id: d1.id, name: expect.any(String), online: true })]));
-    expect((await f.http("bots/links?botId=" + encodeURIComponent(m))).data.candidates).toEqual([]);
-
-    const state = await f.http("state");
-    const bots = state.data.bots as Array<Record<string, any>>;
-    expect(bots.find((bot) => bot.id === a)).toMatchObject({ projects: [{ id: projectId, deviceId: d1.id, cwd: "/w/app", label: "App" }] });
-    expect(bots.find((bot) => bot.id === m)).toMatchObject({ projects: [] });
-
-    expect(await f.http("bots/sessions/unlink", { key: k2 })).toEqual({ status: 200, data: { ok: true } });
-    const after = await f.http("bots/links?botId=" + encodeURIComponent(a));
-    expect((after.data.sessions as Array<Record<string, any>>).map((session) => session.key)).toEqual([k1]);
-    expect((after.data.candidates as Array<Record<string, any>>).map((session) => session.key)).toEqual([k2]);
-    expect(await f.http("bots/projects/remove", { id: projectId })).toEqual({ status: 200, data: { ok: true } });
-    expect(await f.http("bots/projects/remove", { id: projectId })).toEqual({ status: 400, data: { error: "项目不存在" } });
-    expect((await f.http("bots/links?botId=no-such-agent")).status).toBe(404);
-    expect((await f.http("bots/links?botId=" + encodeURIComponent(a), undefined, "wrong-token")).status).toBe(401);
-  }, 60_000);
-
-  it("returns 403 for non-owner sessions on link routes and hides bots[].projects in stateBody", async () => {
-    const f = await fixture();
-    const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/other")]);
+    const d1 = await f.connect("机器一", [wire("s1", "/w/app")]);
     const a = f.bot("甲");
-    const projectId = f.links.addProject(a, d1.id, "/w/app", "App");
+    const opened = await f.links.send({ bot_id: a, task_id: null, conversation_id: null }, d1.key("s1"), { text: "做", title: "一单" }, async () => undefined);
     const other = randomUUID();
     f.app.store.insert("users", { id: other, display_name: "合成成员", status: "active", created_at: Date.now() });
     f.app.store.insert("memberships", { workspace_id: f.app.store.workspace, user_id: other, status: "active", created_at: Date.now() });
@@ -552,12 +469,11 @@ describe("HTTP", () => {
     const memberSession = f.app.store.get("SELECT * FROM user_sessions WHERE token_hash=?", hash(memberToken))!;
     const ownerSession = f.app.store.get("SELECT * FROM user_sessions WHERE id=?", f.app.store.session)!;
 
-    // stateBody exposes bots[].projects only to the owner session
     for (const view of ["workspace", "summary", "full"] as const) {
-      const ownerBots = f.app.stateBody(ownerSession, view, f.app.origin).bots as Array<Record<string, unknown>>;
-      const memberBots = f.app.stateBody(memberSession, view, f.app.origin).bots as Array<Record<string, unknown>>;
-      expect(ownerBots.find((bot) => bot.id === a)).toHaveProperty("projects", [{ id: projectId, deviceId: d1.id, cwd: "/w/app", label: "App" }]);
-      expect(memberBots.find((bot) => bot.id === a)).not.toHaveProperty("projects");
+      for (const session of [ownerSession, memberSession]) {
+        const bots = f.app.stateBody(session, view, f.app.origin).bots as Array<Record<string, unknown>>;
+        expect(bots.find((bot) => bot.id === a)).not.toHaveProperty("projects");
+      }
     }
 
     const originalAuth = ClientIdentity.prototype.authenticate;
@@ -566,15 +482,8 @@ describe("HTTP", () => {
       return originalAuth.call(this, token);
     });
     try {
-      const denied = { status: 403, data: { error: "此账号没有管理 Agent 关联的权限" } };
-      expect(await f.http("bots/links?botId=" + encodeURIComponent(a), undefined, memberToken)).toEqual(denied);
-      expect(await f.http("bots/projects/add", { botId: a, deviceId: d1.id, cwd: "/w/other" }, memberToken)).toEqual(denied);
-      expect(await f.http("bots/projects/remove", { id: projectId }, memberToken)).toEqual(denied);
-      expect(await f.http("bots/sessions/link", { botId: a, key: d1.key("s2") }, memberToken)).toEqual(denied);
-      expect(await f.http("bots/sessions/unlink", { key: d1.key("s2") }, memberToken)).toEqual(denied);
-      const memberStateHttp = await f.http("state", undefined, memberToken);
-      expect(memberStateHttp.status).toBe(200);
-      expect((memberStateHttp.data.bots as Array<Record<string, any>>).find((bot) => bot.id === a)).not.toHaveProperty("projects");
+      expect(await f.http("bots/dispatches/cancel", { id: String(opened.dispatchId) }, memberToken)).toEqual({ status: 403, data: { error: "此账号没有管理 Agent 关联的权限" } });
+      expect(f.dispatch(String(opened.dispatchId))?.status).toBe("running");
     } finally {
       spy.mockRestore();
     }
@@ -582,77 +491,17 @@ describe("HTTP", () => {
 });
 
 describe("review fixes", () => {
-  it("reconciles dispatches on project move/remove/longer child/unlink, refuses non-owner review and isolates follow-ups (#1, #13)", async () => {
+  it("isolates untitled follow-ups from another Agent's dispatch and refuses its review (#1, #13)", async () => {
     const f = await fixture();
-    const d1 = await f.connect("机器一", [
-      wire("s1", "/w/app"), wire("s2", "/w/app/api"), wire("s3", "/w/lib"), wire("s4", "/w/other"),
-    ]);
+    const d1 = await f.connect("机器一", [wire("s3", "/w/lib")]);
     const a = f.bot("甲"), b = f.bot("乙");
     const L = f.links;
-    const [k1, k2, k3, k4] = [d1.key("s1"), d1.key("s2"), d1.key("s3"), d1.key("s4")];
+    const k3 = d1.key("s3");
     const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
     const deliver = async () => undefined;
-
-    const pa = L.addProject(a, d1.id, "/w/app");
-    // 1a. Adding a longer-prefix child project cancels the parent project Agent's active dispatch.
-    const subDispatch = await L.send(caller(a), k2, { text: "修接口", title: "子项目单" }, deliver);
-    expect(f.dispatch(String(subDispatch.dispatchId))?.status).toBe("running");
-    L.addProject(b, d1.id, "/w/app/api");
-    expect(f.dispatch(String(subDispatch.dispatchId))?.status).toBe("cancelled");
-    expect(L.ownerOf(k2)?.botId).toBe(b);
-    // New owner is not locked out.
-    const bSub = await L.send(caller(b), k2, { text: "接手", title: "乙的新单" }, deliver);
-    expect(f.dispatch(String(bSub.dispatchId))?.status).toBe("running");
-
-    // 1b. unlink on a project-only session keeps the owner's dispatch alive (#13).
-    // shareDir: true because bSub on child /w/app/api is still running in this ownership-reconciliation test.
-    const projDispatch = await L.send(caller(a), k1, { text: "改前端", title: "项目单", shareDir: true }, deliver);
-    expect(f.app.store.get("SELECT session_key FROM bot_cli_sessions WHERE session_key=?", k1)).toBeUndefined();
-    L.unlink(k1);
-    expect(f.dispatch(String(projDispatch.dispatchId))?.status).toBe("running");
-
-    // 1c. unlink on an explicitly linked session with no matching project cancels its dispatch.
-    const expDispatch = await L.send(caller(b), k4, { text: "跑脚本", title: "显式单" }, deliver);
-    expect(L.ownerOf(k4)).toEqual({ botId: b, origin: "linked" });
-    L.unlink(k4);
-    expect(f.dispatch(String(expDispatch.dispatchId))?.status).toBe("cancelled");
-
-    // 1d. Unknown session (neither in hub nor explicitly linked) is left untouched by reconcile().
-    const ghostId = "ghost-dispatch";
     const at = Date.now();
-    f.app.store.insert("bot_cli_dispatches", {
-      id: ghostId, bot_id: a, session_key: `${d1.id}:claude:ghost`, title: "幽灵单",
-      status: "running", sent_at: at, created_at: at, updated_at: at,
-    });
 
-    // 1e. Linking the session to another Agent cancels the previous project owner's dispatch.
-    L.link(b, k1, "linked");
-    expect(f.dispatch(String(projDispatch.dispatchId))?.status).toBe("cancelled");
-    expect(f.dispatch(ghostId)?.status).toBe("running");
-
-    // 1f. removeProject cancels the removed project owner's active dispatch (including needs_user).
-    L.unlink(k1);
-    expect(L.ownerOf(k1)?.botId).toBe(a);
-    const remDispatch = await L.send(caller(a), k1, { text: "继续", title: "移除前单", shareDir: true }, deliver);
-    f.app.store.run("UPDATE bot_cli_dispatches SET status='needs_user',question='问' WHERE id=?", String(remDispatch.dispatchId));
-    L.removeProject(pa);
-    expect(f.dispatch(String(remDispatch.dispatchId))?.status).toBe("cancelled");
-    expect(f.dispatch(ghostId)?.status).toBe("running");
-
-    // 1g. Non-owner calling review is rejected at entry even if a stale reviewing row exists for them.
-    L.addProject(b, d1.id, "/w/app");
-    const staleId = "stale-a-review";
-    f.app.store.insert("bot_cli_dispatches", {
-      id: staleId, bot_id: a, session_key: k1, title: "旧单",
-      status: "reviewing", sent_at: at, created_at: at, updated_at: at,
-    });
-    for (const verdict of ["accepted", "rework", "needs_user"] as const) {
-      await expect(L.review(caller(a), { key: k1, verdict, ...(verdict === "accepted" ? {} : { text: "改" }) }, deliver))
-        .rejects.toThrow("该会话由 乙 负责");
-    }
-    f.app.store.run("UPDATE bot_cli_dispatches SET status='cancelled' WHERE id=?", staleId);
-
-    // 1h. Untitled follow-up send never touches or reopens another Agent's dispatch (running/reviewing/needs_user).
+    // Untitled follow-up send never touches or reopens another Agent's dispatch (running/reviewing/needs_user).
     const otherNeedsUser = "a-needs-user-on-k3";
     f.app.store.insert("bot_cli_dispatches", {
       id: otherNeedsUser, bot_id: a, session_key: k3, title: "甲待决",
@@ -661,44 +510,35 @@ describe("review fixes", () => {
     const bFollow = await L.send(caller(b), k3, { text: "乙普通发话" }, deliver);
     expect(bFollow).toEqual({ sent: true, key: k3 });
     expect(f.dispatch(otherNeedsUser)).toMatchObject({ status: "needs_user", question: "等用户", bot_id: a });
-    // And if a has a reviewing dispatch on an unowned session, b is not blocked and cannot review it.
+    // And while a's dispatch waits for review, b is not blocked and cannot review it.
     f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing' WHERE id=?", otherNeedsUser);
     expect(await L.send(caller(b), k3, { text: "乙再发话" }, deliver)).toEqual({ sent: true, key: k3 });
-    await expect(L.review(caller(b), { key: k3, verdict: "accepted" }, deliver)).rejects.toThrow("这一单由 甲 派出，只有它能验收");
+    for (const verdict of ["accepted", "rework", "needs_user", "cancelled"] as const) {
+      await expect(L.review(caller(b), { key: k3, verdict, ...(verdict === "rework" || verdict === "needs_user" ? { text: "改" } : {}) }, deliver))
+        .rejects.toThrow("这一单由 甲 派出，只有它能验收");
+    }
+    expect(f.dispatch(otherNeedsUser)?.status).toBe("reviewing");
   }, 60_000);
 
-  it("refuses dot path segments and collapses repeated separators in projects and cli.start (#2)", async () => {
+  it("refuses dot path segments and collapses repeated separators in cli.start (#2)", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/app/api")]);
-    const a = f.bot("甲"), b = f.bot("乙");
-    const L = f.links;
-    L.addProject(a, d1.id, "/w//app///");
-    L.addProject(b, d1.id, "/w/app/api");
-    expect(L.projectsOf(a)[0].cwd).toBe("/w/app");
-
-    expect(() => L.addProject(b, d1.id, "/w//app")).toThrow("该目录已由 甲 负责");
-    expect(() => L.addProject(b, d1.id, "/w/app/../other")).toThrow("目录须为绝对路径");
-    expect(() => L.addProject(b, d1.id, "/w/app/.")).toThrow("目录须为绝对路径");
-    expect(() => L.addProject(b, d1.id, "C:\\work\\..\\other")).toThrow("目录须为绝对路径");
-    expect(() => L.checkStart(a, d1.id, "/w/app/../other")).toThrow("目录不能包含 . 或 .. 段");
-    expect(() => L.checkStart(a, d1.id, "/w/app/./api")).toThrow("目录不能包含 . 或 .. 段");
-    expect(() => L.checkStart(a, d1.id, "/w/app//api")).toThrow("该目录在 乙 负责的项目内");
+    const a = f.bot("甲");
 
     // Through cli.start broker tool: dot segments refused and // normalized before hub.start.
     f.fake.scripts.push(
       f.tool("dot-parent", { action: "cli.start", deviceId: d1.id, engine: "claude", cwd: "/w/app/../other" }),
       f.tool("dot-cur", { action: "cli.start", deviceId: d1.id, engine: "claude", cwd: "/w/app/./api" }),
-      f.tool("dup-slash-other", { action: "cli.start", deviceId: d1.id, engine: "claude", cwd: "/w/app//api" }),
-      f.tool("dup-slash-own", { action: "cli.start", deviceId: d1.id, engine: "claude", cwd: "/w//app///sub/" }),
+      f.tool("dup-slash-api", { action: "cli.start", deviceId: d1.id, engine: "claude", cwd: "/w/app//api" }),
+      f.tool("dup-slash-sub", { action: "cli.start", deviceId: d1.id, engine: "claude", cwd: "/w//app///sub/" }),
       f.say("好"),
     );
     await f.job(a, "path-rules");
     expect(f.result("dot-parent").error).toBe("目录不能包含 . 或 .. 段");
     expect(f.result("dot-cur").error).toBe("目录不能包含 . 或 .. 段");
-    expect(f.result("dup-slash-other").error).toContain("该目录在 乙 负责的项目内");
-    expect(f.result("dup-slash-own")).toMatchObject({ started: true });
-    expect(d1.ops("start")).toHaveLength(1);
-    expect(d1.ops("start")[0].args.cwd).toBe("/w/app/sub");
+    expect(f.result("dup-slash-api")).toMatchObject({ started: true });
+    expect(f.result("dup-slash-sub")).toMatchObject({ started: true });
+    expect(d1.ops("start").map((op) => op.args.cwd)).toEqual(["/w/app/api", "/w/app/sub"]);
   }, 60_000);
 
   it("handles turn recheck (3A), persisted restart detection (3C) and wake-up dedup after turn reuse (3D)", async () => {
@@ -895,46 +735,6 @@ describe("review fixes", () => {
     expect(f.app.store.all("SELECT id FROM tasks WHERE conversation_id=?", childConv)).toHaveLength(0);
   }, 90_000);
 
-  it("injects linkRole for private owner/delegated tasks and hides it from public topics (#4, #5)", async () => {
-    const f = await fixture();
-    const d1 = await f.connect("私人电脑", [wire("s1", "/Users/alice/private-repo")]);
-    const a = f.bot("甲");
-    f.links.addProject(a, d1.id, "/Users/alice/private-repo", "私密仓库");
-
-    const ownerConv = f.app.agents.mainConversation(a);
-    const ownerTask = f.app.store.accept(ownerConv, "看项目", "role-owner");
-    f.app.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", ownerTask, a, "owner", "owner-task:" + ownerTask);
-    const ownerPrompt = f.app.runtime.systemPrompt(ownerTask);
-    expect(ownerPrompt).toContain("你负责这些项目：");
-    expect(ownerPrompt).toContain("/Users/alice/private-repo");
-
-    const pub = f.app.agents.createTopic(a, { title: "飞书公开群", audience: "public" });
-    const pubTask = f.app.store.accept(pub.conversationId, "群里提问", "role-pub");
-    f.app.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", pubTask, a, "owner", "owner-task:" + pubTask);
-    const pubPrompt = f.app.runtime.promptParts(pubTask).systemPrompt;
-    expect(pubPrompt).not.toContain("你负责这些项目：");
-    expect(pubPrompt).not.toContain("/Users/alice/private-repo");
-    expect(pubPrompt).not.toContain("私密仓库");
-    expect(pubPrompt).not.toContain("私人电脑");
-
-    const delConv = f.app.store.createConversation(a, "私密委派");
-    const delTask = f.app.store.accept(delConv, "主助手委派", "role-del");
-    f.app.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", delTask, a, "delegated", "delegated:" + delTask);
-    const delPrompt = f.app.runtime.promptParts(delTask).systemPrompt;
-    expect(delPrompt).toContain("你负责这些项目：");
-    expect(delPrompt).toContain("/Users/alice/private-repo");
-    expect(delPrompt).toContain("私密仓库");
-
-    const pubDelConv = f.app.store.createConversation(a, "公开委派");
-    f.app.store.insert("agent_topic_children", { conversation_id: pubDelConv, root_conversation_id: pub.conversationId });
-    const pubDelTask = f.app.store.accept(pubDelConv, "公开群委派", "role-pub-del");
-    f.app.store.run("INSERT OR IGNORE INTO agent_task_links VALUES(?,?,?,?)", pubDelTask, a, "delegated", "delegated:" + pubDelTask);
-    const pubDelPrompt = f.app.runtime.promptParts(pubDelTask).systemPrompt;
-    expect(pubDelPrompt).not.toContain("你负责这些项目：");
-    expect(pubDelPrompt).not.toContain("/Users/alice/private-repo");
-    expect(pubDelPrompt).not.toContain("私密仓库");
-  }, 60_000);
-
   it("guards rollback with optimistic locking and cancels old needs_user on unknown titled send (#6)", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/lib"), wire("s3", "/w/third")]);
@@ -944,13 +744,13 @@ describe("review fixes", () => {
     const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
     const deliver = async () => undefined;
 
-    // 6a. rework failure does not resurrect a dispatch cancelled mid-flight (even when new owner starts another dispatch).
+    // 6a. rework failure does not resurrect a dispatch cancelled mid-flight (even when another Agent opens a new dispatch).
     const first = await L.send(caller(a), k1, { text: "一", title: "一单" }, deliver);
     const id1 = String(first.dispatchId);
     f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=? WHERE id=?", Date.now(), id1);
     let id2 = "";
     await expect(L.review(caller(a), { key: k1, verdict: "rework", text: "再改" }, async () => {
-      L.link(b, k1, "linked");
+      L.cancelDispatch({ id: id1 });
       id2 = String((await L.send(caller(b), k1, { text: "新单", title: "乙单" }, deliver)).dispatchId);
       throw new CliOpError("busy");
     })).rejects.toThrow();
@@ -962,7 +762,7 @@ describe("review fixes", () => {
     const idSecond = String(second.dispatchId);
     f.app.store.run("UPDATE bot_cli_dispatches SET status='needs_user',question='问' WHERE id=?", idSecond);
     await expect(L.send(caller(a), k2, { text: "答复" }, async () => {
-      L.unlink(k2);
+      L.cancelDispatch({ id: idSecond });
       throw new CliOpError("busy");
     })).rejects.toThrow();
     expect(f.dispatch(idSecond)?.status).toBe("cancelled");
@@ -1029,7 +829,7 @@ describe("review fixes", () => {
     await f.idle(a);
   }, 60_000);
 
-  it("cleans projects, links and dispatches when a device is revoked and validates devices in link() (#8)", async () => {
+  it("cancels only the revoked device's dispatches when a device is revoked (#8)", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/other")]);
     const d2 = await f.connect("机器二", [wire("s1", "/w/app")]);
@@ -1038,35 +838,15 @@ describe("review fixes", () => {
     const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
     const deliver = async () => undefined;
 
-    L.addProject(a, d1.id, "/w/app");
-    L.link(a, d1.key("s2"), "linked");
     const d1Disp = await L.send(caller(a), d1.key("s1"), { text: "干活", title: "d1单" }, deliver);
-
-    L.addProject(b, d2.id, "/w/app");
-    L.link(b, d2.key("s1"), "linked");
     const d2Disp = await L.send(caller(b), d2.key("s1"), { text: "干活", title: "d2单" }, deliver);
 
-    expect(() => L.link(a, "no-such-dev:claude:fake", "linked")).toThrow("设备不存在");
-
     f.app.gateway.revoke(d1.id);
-    expect(L.projectsOf(a)).toEqual([]);
-    expect(f.app.store.all("SELECT id FROM bot_projects WHERE device_id=?", d1.id)).toEqual([]);
-    expect(f.app.store.all("SELECT session_key FROM bot_cli_sessions WHERE session_key LIKE ?", d1.id + ":%")).toEqual([]);
     expect(f.dispatch(String(d1Disp.dispatchId))?.status).toBe("cancelled");
     expect(directory(f.app.store).find((entry) => entry.id === a)).not.toHaveProperty("projects");
-    // Agent a has no remaining projects, so it sees d2's session again.
-    expect(L.listFor(a, f.app.cliHub.list().sessions).map((entry) => entry.session.key)).toEqual([d2.key("s1")]);
-    // Revoked device is rejected by link().
-    expect(() => L.link(a, d1.key("s1"), "linked")).toThrow("设备不存在");
-
-    // Device 2 is completely unaffected.
-    expect(L.projectsOf(b)).toHaveLength(1);
+    // Only device 2's session is left, still carrying b's dispatch.
+    expect(L.listFor(f.app.cliHub.list().sessions).map((entry) => [entry.session.key, entry.dispatch?.by.botId])).toEqual([[d2.key("s1"), b]]);
     expect(f.dispatch(String(d2Disp.dispatchId))?.status).toBe("running");
-
-    // Even if a device is marked revoked directly in DB, projectRows() and directory() exclude it.
-    f.app.store.run("UPDATE devices SET status='revoked',revoked_at=? WHERE id=?", Date.now(), d2.id);
-    expect(L.projectsOf(b)).toEqual([]);
-    expect(directory(f.app.store).find((entry) => entry.id === b)).not.toHaveProperty("projects");
   }, 60_000);
 
   it("writes cli.review audit records only after review succeeds (#15)", async () => {
@@ -1077,13 +857,13 @@ describe("review fixes", () => {
     const disp = await f.links.send({ bot_id: a, task_id: null, conversation_id: null }, k1, { text: "做", title: "审单" }, async () => undefined);
     f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=? WHERE id=?", Date.now(), String(disp.dispatchId));
 
-    // Rejected review by non-owner writes 0 audit rows.
+    // Rejected review by another Agent writes 0 audit rows.
     f.fake.scripts.push(f.tool("b-review-fail", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("被拒"));
     await f.job(b, "review-audit-fail");
-    expect(f.result("b-review-fail").error).toContain("该会话由 甲 负责");
+    expect(f.result("b-review-fail").error).toBe("这一单由 甲 派出，只有它能验收");
     expect(f.app.store.all("SELECT id FROM audit_records WHERE action='cli.review'")).toHaveLength(0);
 
-    // Succeeded review by owner writes 1 audit row.
+    // Succeeded review by the dispatching Agent writes 1 audit row.
     f.fake.scripts.push(f.tool("a-review-ok", { action: "cli.review", key: k1, verdict: "accepted" }), f.say("通过"));
     await f.job(a, "review-audit-ok");
     expect(f.result("a-review-ok")).toMatchObject({ reviewed: true, status: "accepted" });
@@ -1297,67 +1077,6 @@ describe("scheduling fixes and directory isolation", () => {
     expect(await f.links.review(caller(a), { key: k3, verdict: "accepted" }, deliver)).toMatchObject({ status: "accepted" });
   }, 60_000);
 
-  it("blocks overlapping directory dispatches on the same device unless shareDir:true, and allows sibling/worktree/other-device sessions", async () => {
-    const f = await fixture();
-    const d1 = await f.connect("机器一", [
-      wire("s1", "/w/app", "idle", "主仓会话"),
-      wire("s2", "/w/app/", "idle", "同目录会话"),
-      wire("s3", "/w/app/api", "idle", "子目录会话"),
-      wire("s4", "/w", "idle", "父目录会话"),
-      wire("s5", "/w/apple", "idle", "无关前缀"),
-      wire("s6", "/w/.nexbot-worktrees/app/bot-fix-123456", "idle", "工作树会话"),
-    ]);
-    const d2 = await f.connect("机器二", [wire("s1", "/w/app", "idle", "另一台机器")]);
-    const a = f.bot("甲"), b = f.bot("乙");
-    const L = f.links;
-    const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
-    const deliver = async () => undefined;
-
-    const first = await L.send(caller(a), d1.key("s1"), { text: "修登录", title: "修登录" }, deliver);
-    const id1 = String(first.dispatchId);
-
-    // Same, child, and parent directories on the same device are refused with full conflict info.
-    for (const conflictKey of [d1.key("s2"), d1.key("s3"), d1.key("s4")]) {
-      let err = "";
-      try {
-        await L.send(caller(b), conflictKey, { text: "顺手改", title: "并行单" }, deliver);
-      } catch (e) {
-        err = e instanceof Error ? e.message : String(e);
-      }
-      expect(err).toContain("修登录");
-      expect(err).toContain("甲");
-      expect(err).toContain("主仓会话");
-      expect(err).toContain("cli.start");
-      expect(err).toContain("worktree:true");
-      expect(err).toContain("shareDir: true");
-    }
-
-    // Untitled send is not blocked by directory occupancy.
-    expect(await L.send(caller(b), d1.key("s3"), { text: "只读看一眼" }, deliver)).toEqual({ sent: true, key: d1.key("s3") });
-
-    // Sibling prefix, worktree outside repo, and same path on another device are allowed.
-    expect(await L.send(caller(b), d1.key("s5"), { text: "改apple", title: "前缀单" }, deliver)).toMatchObject({ sent: true });
-    expect(await L.send(caller(b), d1.key("s6"), { text: "工作树干活", title: "工作树单" }, deliver)).toMatchObject({ sent: true });
-    expect(await L.send(caller(b), d2.key("s1"), { text: "二号机", title: "跨设备单" }, deliver)).toMatchObject({ sent: true });
-
-    // shareDir: true bypasses the check (also works end-to-end through broker tool).
-    f.fake.scripts.push(
-      f.tool("share-dir-send", { action: "cli.send", key: d1.key("s2"), text: "只读核对", title: "共享目录单", shareDir: true }),
-      f.say("已派出"),
-    );
-    await f.job(b, "share-dir-job");
-    expect(f.result("share-dir-send")).toMatchObject({ sent: true, key: d1.key("s2"), dispatchId: expect.any(String) });
-    const sharedId = String(f.result("share-dir-send").dispatchId);
-    f.app.store.run("UPDATE bot_cli_dispatches SET status='accepted' WHERE id=?", sharedId);
-
-    // Reviewing dispatch still occupies the directory; accepted/needs_user releases it.
-    f.app.store.run("UPDATE bot_cli_dispatches SET status='reviewing',delivered_at=? WHERE id=?", Date.now(), id1);
-    await expect(L.send(caller(b), d1.key("s3"), { text: "再试", title: "待验收冲突" }, deliver)).rejects.toThrow("待验收");
-
-    f.app.store.run("UPDATE bot_cli_dispatches SET status='needs_user',question='问' WHERE id=?", id1);
-    expect(await L.send(caller(b), d1.key("s3"), { text: "放行", title: "释放后单" }, deliver)).toMatchObject({ sent: true });
-  }, 60_000);
-
   it("recovers finished dispatch with a NEW CliAgentHub after restart and rejects unrelated turns by prompt_hash (#1, #13)", async () => {
     const f = await fixture();
     f.app.botLinks.close();
@@ -1454,11 +1173,11 @@ describe("scheduling fixes and directory isolation", () => {
     }, 20, 40, { runningStaleMs: 1_000, reviewingStaleMs: 2_000, clock: () => clock });
     cleanups.push(() => custom.close());
 
-    // 2a. Stale running dispatch on idle session expires and unblocks overlapping directory; active running session does NOT expire.
+    // 2a. Stale running dispatch on idle session expires on the next send; active running session does NOT expire.
     const stale = await custom.send(caller(a), k1, { text: "旧单", title: "会超时" }, deliver);
     const live = await custom.send(caller(a), k3, { text: "活单", title: "运行中" }, deliver);
     clock += 1_500;
-    // Opening a dispatch in overlapping /w/app/sub expires the stale /w/app dispatch and succeeds.
+    // Opening any dispatch sweeps the stale one.
     const next = await custom.send(caller(b), k2, { text: "新单", title: "新活" }, deliver);
     expect(f.dispatch(String(stale.dispatchId))?.status).toBe("cancelled");
     expect(f.dispatch(String(live.dispatchId))?.status).toBe("running");
@@ -1493,17 +1212,7 @@ describe("scheduling fixes and directory isolation", () => {
     expect(f.dispatch(String(next.dispatchId))?.status).toBe("cancelled");
     expect(f.app.store.all("SELECT content FROM agent_messages WHERE bot_id=? AND content LIKE '%新活%'", b)).toHaveLength(1);
 
-    // 11. link / unlink / removeProject / retireDevice notify the dispatching Bot when open dispatches are cancelled.
-    notices.length = 0;
-    await custom.send(caller(a), k5, { text: "五号", title: "改负责单" }, deliver);
-    custom.link(b, k5, "linked");
-    expect(notices.some((n) => n.botId === a && n.content.includes("改负责单") && n.content.includes("乙"))).toBe(true);
-
-    notices.length = 0;
-    await custom.send(caller(b), k5, { text: "五号二", title: "解绑单" }, deliver);
-    custom.unlink(k5);
-    expect(notices.some((n) => n.botId === b && n.content.includes("解绑单") && n.content.includes("解除关联"))).toBe(true);
-
+    // 11. retireDevice notifies the dispatching Bot when its open dispatches are cancelled.
     notices.length = 0;
     await custom.send(caller(a), k5, { text: "五号三", title: "删设备单" }, deliver);
     custom.retireDevice(d1.id);
@@ -1555,7 +1264,7 @@ describe("scheduling fixes and directory isolation", () => {
     expect(f.dispatch("d-exp")).toMatchObject({ delivery_task_id: createdTasks[1], delivery_attempts: 2 });
   }, 60_000);
 
-  it("re-checks ownership and task liveness after input-guard wait in cli.send and cli.review (#3)", async () => {
+  it("re-checks the open dispatch and task liveness after input-guard wait in cli.send (#3)", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/lib")]);
     const a = f.bot("甲"), b = f.bot("乙");
@@ -1570,16 +1279,17 @@ describe("scheduling fixes and directory isolation", () => {
     });
     const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.links, guard);
 
-    // 3a. Ownership transferred to Bot B while Bot A was waiting on input guard -> refused after wait!
+    // 3a. Bot B opens a dispatch on the session while Bot A waits on the input guard -> A's dispatch is refused after the wait.
     guard.draft(k1, true);
     onSleep = () => {
-      f.links.link(b, k1, "linked");
+      onSleep = undefined;
+      void f.links.send({ bot_id: b, task_id: null, conversation_id: null }, k1, { text: "乙先来", title: "乙的单" }, async () => undefined);
       guard.draft(k1, false);
     };
     await expect(exec(
-      { id: "call-reassign", bot_id: a, tool_name: "cli.send", task_id: null, conversation_id: null },
-      { key: k1, text: "改代码", title: "被抢走的单" },
-    )).rejects.toThrow("由 乙 负责");
+      { id: "call-taken", bot_id: a, tool_name: "cli.send", task_id: null, conversation_id: null },
+      { key: k1, text: "改代码", title: "被抢先的单" },
+    )).rejects.toThrow("该会话已有进行中的派活「乙的单」");
     expect(d1.ops("send")).toHaveLength(0);
 
     // 3b. Originating task stopped while waiting on input guard -> aborted promptly without sending!

@@ -12,9 +12,6 @@ import type { CliAgentHub, CliTurnEvent, ListDelta } from "./hub.ts";
 
 export const ATTENTION_DEBOUNCE_MS = 300;
 export const ATTENTION_MAX_WAIT_MS = 1_500;
-/** Idle project-owned sessions older than 48h are omitted from the snapshot unless explicitly linked or watched. */
-export const IDLE_OWNER_WINDOW_MS = 48 * 60 * 60_000;
-export const IDLE_OWNER_MAX = 200;
 export const DRAFT_TTL_MS = 20_000;
 export const HUMAN_SEND_COOLDOWN_MS = 30_000;
 export const INPUT_GUARD_MAX_MS = 90_000;
@@ -46,7 +43,6 @@ export interface CliAttentionSnapshot {
 export interface CliAttentionOptions {
   debounceMs?: number;
   maxWaitMs?: number;
-  idleOwnerWindowMs?: number;
   clock?: () => number;
 }
 
@@ -55,7 +51,6 @@ const EMPTY_SNAPSHOT_JSON = JSON.stringify({ sessions: [], needsYou: 0, unread: 
 export class CliAttention {
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
-  private readonly idleOwnerWindowMs: number;
   private readonly clock: () => number;
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
   private readonly idleSince = new Map<string, number>();
@@ -63,7 +58,6 @@ export class CliAttention {
   private readonly offList: () => void;
   private readonly offRequests: () => void;
   private readonly offSummary: () => void;
-  private readonly offWatch: () => void;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private firstDirtyAt: number | null = null;
   private cached: CliAttentionSnapshot | null = null;
@@ -81,7 +75,6 @@ export class CliAttention {
   ) {
     this.debounceMs = options.debounceMs ?? ATTENTION_DEBOUNCE_MS;
     this.maxWaitMs = Math.max(this.debounceMs, options.maxWaitMs ?? ATTENTION_MAX_WAIT_MS);
-    this.idleOwnerWindowMs = options.idleOwnerWindowMs ?? IDLE_OWNER_WINDOW_MS;
     this.clock = options.clock ?? now;
     // Drop orphaned attention rows left by sessions that were deleted while Core was down.
     this.store.run(
@@ -93,9 +86,6 @@ export class CliAttention {
     this.offList = hub.onList((delta) => this.onList(delta));
     this.offRequests = hub.onRequests(() => this.schedule());
     this.offSummary = hub.onSummary(() => this.schedule());
-    this.offWatch = hub.onWatchChange((key) => {
-      if (this.botLinks.ownerOf(key)) this.schedule();
-    });
   }
 
   close(): void {
@@ -109,12 +99,11 @@ export class CliAttention {
     this.offList();
     this.offRequests();
     this.offSummary();
-    this.offWatch();
     this.listeners.clear();
     this.idleSince.clear();
   }
 
-  /** Called when BotLinks ownership or dispatch state changes. */
+  /** Called when BotLinks dispatch state changes. */
   notify(): void {
     this.schedule();
   }
@@ -324,7 +313,7 @@ export class CliAttention {
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
     const visible = this.hub.visibleSessions();
-    const { owners, dispatches } = this.botLinks.attentionData(visible);
+    const { dispatches } = this.botLinks.attentionData();
     const asked = new Set(
       this.store
         .all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'")
@@ -342,11 +331,9 @@ export class CliAttention {
     const updates: Array<{ key: string; phase: CliAttentionPhase; since: number }> = [];
     let needsYou = 0;
     let unread = 0;
-    let idleProjectOwners = 0;
 
     for (const session of visible) {
       const row = existingRows.get(session.key);
-      const owner = owners.get(session.key);
       const dispatch = dispatches.get(session.key);
       const turnEndedAt = typeof row?.turn_ended_at === "number" ? row.turn_ended_at : null;
       const seenAt = typeof row?.seen_at === "number" ? row.seen_at : 0;
@@ -374,16 +361,7 @@ export class CliAttention {
         phase = "idle";
       }
 
-      let showIdleOwner = false;
-      if (phase === "idle" && !dispatch && owner !== undefined) {
-        if (owner.origin !== "project" || this.hub.isWatched(session.key)) {
-          showIdleOwner = true;
-        } else if (idleProjectOwners < IDLE_OWNER_MAX && session.lastActivityAt >= at - this.idleOwnerWindowMs) {
-          showIdleOwner = true;
-          idleProjectOwners += 1;
-        }
-      }
-      const inSnapshot = phase !== "idle" || dispatch !== undefined || showIdleOwner;
+      const inSnapshot = phase !== "idle" || dispatch !== undefined;
 
       const prevPhase = typeof row?.phase === "string" ? row.phase : null;
       const prevSince = typeof row?.phase_since === "number" ? row.phase_since : null;
@@ -416,7 +394,6 @@ export class CliAttention {
         rank: PHASE_RANK[phase],
         counted,
         since,
-        ...(owner ? { owner } : {}),
         ...(dispatch ? { dispatch } : {}),
         ...(phase === "error" && turnError !== undefined ? { error: turnError } : {}),
       });

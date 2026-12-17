@@ -1,18 +1,15 @@
-// Which Agent looks after which Agent sessions, and the work an Agent hands to a session (design: Bot 与 Agent
-// 会话关联). A session belongs to the Agent it is explicitly linked to; otherwise to the Agent whose project directory
-// (device + absolute path) holds the session's cwd, the longest match winning; otherwise to nobody.
+// The work an Agent hands to an Agent session (design: docs/design/bot-agent-link.md). No Agent owns a session or a
+// directory: every Agent may drive every session, and the only rule is one open dispatch per session.
 //
 // A cli.send with a title opens a dispatch. When the session ends a turn after that send, the session's last reply
 // is recorded and the Agent that dispatched it is woken in the conversation it dispatched from, to review the result
-// with cli.review. Only the rules for Agents live here: what the user does in the Agent area is never restricted.
+// with cli.review. What the user does in the Agent area is never restricted.
 import { createHash } from "node:crypto";
 import {
   CLI_LIMITS,
-  isAbsoluteCwd,
   parseCliKey,
   type CliAttentionDispatch,
   type CliAttentionDispatchStatus,
-  type CliAttentionOwner,
   type CliItem,
   type CliSessionKey,
   type CliSessionView,
@@ -20,7 +17,6 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { isTeamPromptText, LEADING_MEMORY_CONTEXT } from "../../../shared/cli-turn-text.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
-import { IdentityError } from "../identity-provider.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { CliOpError, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
@@ -32,8 +28,6 @@ export const TURN_RECHECK_MS = 10_000;
 /** The session's last reply kept on a dispatch and shown to the reviewing Agent, in characters. */
 export const DISPATCH_RESULT_MAX = 4000;
 export const REWORK_MAX = 2;
-/** Sessions offered for linking in the profile panel. */
-export const CANDIDATES_MAX = 40;
 /** A running dispatch whose session is online but neither running nor waiting expires after this much inactivity. */
 export const DISPATCH_RUNNING_STALE_MS = 30 * 60_000;
 /** A running dispatch whose session is offline (a sleeping laptop) or gone expires only after this long. */
@@ -43,14 +37,11 @@ export const DISPATCH_REVIEWING_STALE_MS = 2 * 60 * 60_000;
 /** How long to wait before retrying a failed or cancelled review wakeup delivery. */
 export const DELIVERY_RETRY_MS = 60_000;
 export const DELIVERY_RETRY_MAX = 3;
-const PROJECT_LABEL_MAX = 80;
 const ACTIVE = "('running','reviewing','needs_user')";
 const ACTOR = "bot-links";
 /** Refusal shown to Agents when a session waits for a user permission or question. */
 export const WAITING_SESSION_ERROR = "该会话正在等待用户处理授权或提问，请先让用户在 Agent 区处理后再继续";
 
-export type LinkOrigin = "started" | "linked" | "assigned";
-export type SessionOwner = { botId: string; origin: LinkOrigin | "project"; projectId?: string };
 export type DispatchStatus = "running" | "reviewing" | "accepted" | "needs_user" | "cancelled";
 export type BotLinkChangeScope = "state" | "dispatch";
 
@@ -61,7 +52,7 @@ export interface BotLinkHooks {
   mainConversation(botId: string): string;
   /** A notice in the Agent's chat that does not wake it. */
   publish(botId: string, content: string, sourceKey: string): void;
-  /** `state` means /api/state fields (projects) changed; `dispatch` only touches session links/dispatches. */
+  /** `state` means /api/state fields changed; `dispatch` only touches dispatches. */
   changed(scope?: BotLinkChangeScope): void;
 }
 
@@ -171,15 +162,7 @@ export function dispatchWakeText(row: Row): string {
   ].join("\n");
 }
 
-type Project = { id: string; botId: string; deviceId: string; cwd: string; label: string; createdAt: number };
 type CancelledDispatch = { id: string; botId: string; title: string; sentAt: number };
-
-interface Snapshot {
-  explicit: Map<string, { botId: string; origin: LinkOrigin }>;
-  projects: Project[];
-  owner(key: string, deviceId?: string, cwd?: string): SessionOwner | null;
-  project(deviceId: string, cwd: string): Project | undefined;
-}
 
 type TranscriptMatch = { status: "matched_prompt" | "unverified" | "mismatch" | "pending"; reply: string };
 
@@ -350,29 +333,20 @@ export class BotLinks {
   // -------------------------------------------------------------------------
   // Agents
 
-  private activeBot(botId: string): Row {
-    const bot = this.store.get("SELECT id,name FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'", botId, this.store.workspace, this.store.owner);
-    if (!bot) throw new Error("目标 Agent 不存在或已停用");
-    return bot;
-  }
-
   private name(botId: string): string {
     return String(this.store.get("SELECT name FROM bots WHERE id=?", botId)?.name ?? "其他 Agent");
   }
 
-  /** An Agent is archived: it loses its projects, session links and open dispatches.
-   * Runs inside the archive transaction. */
+  /** An Agent is archived: its open dispatches end. Runs inside the archive transaction. */
   retire(botId: string) {
     const open = this.toCancelled(
       this.store.all(`SELECT id,bot_id,title,sent_at FROM bot_cli_dispatches WHERE bot_id=? AND status IN ${ACTIVE}`, botId),
     );
-    this.store.run("DELETE FROM bot_projects WHERE bot_id=?", botId);
-    this.store.run("DELETE FROM bot_cli_sessions WHERE bot_id=?", botId);
     this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE bot_id=? AND status IN ${ACTIVE}`, this.clock(), botId);
     this.notifyCancelled(open, "Agent 已归档");
   }
 
-  /** A device is revoked: its project directories, session links and open dispatches end. */
+  /** A device is revoked: the open dispatches on its sessions end. */
   retireDevice(deviceId: string) {
     const prefix = deviceId + ":";
     const len = prefix.length;
@@ -380,136 +354,12 @@ export class BotLinks {
       const open = this.toCancelled(
         this.store.all(`SELECT id,bot_id,title,sent_at FROM bot_cli_dispatches WHERE substr(session_key,1,?)=? AND status IN ${ACTIVE}`, len, prefix),
       );
-      this.store.run("DELETE FROM bot_projects WHERE workspace_id=? AND owner_user_id=? AND device_id=?", this.store.workspace, this.store.owner, deviceId);
-      this.store.run("DELETE FROM bot_cli_sessions WHERE workspace_id=? AND owner_user_id=? AND substr(session_key,1,?)=?", this.store.workspace, this.store.owner, len, prefix);
       this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE substr(session_key,1,?)=? AND status IN ${ACTIVE}`, this.clock(), len, prefix);
       return open;
     });
     this.notifyCancelled(cancelled, "设备已解绑");
     for (const key of this.seen.keys()) if (key.startsWith(prefix)) this.seen.delete(key);
-    this.hooks.changed("state");
-  }
-
-  // -------------------------------------------------------------------------
-  // Projects
-
-  private projectRows(): Project[] {
-    return this.store.all("SELECT p.* FROM bot_projects p JOIN bots b ON b.id=p.bot_id AND b.status='active' JOIN devices d ON d.id=p.device_id AND d.status!='revoked' WHERE p.workspace_id=? AND p.owner_user_id=? ORDER BY p.created_at,p.id", this.store.workspace, this.store.owner)
-      .map((row) => ({ id: String(row.id), botId: String(row.bot_id), deviceId: String(row.device_id), cwd: String(row.cwd), label: String(row.label), createdAt: Number(row.created_at) }));
-  }
-
-  projectsOf(botId: string): Project[] {
-    return this.projectRows().filter((project) => project.botId === botId);
-  }
-
-  /** Every active Agent's projects, for the state snapshot. */
-  projectsByBot(): Map<string, Project[]> {
-    const out = new Map<string, Project[]>();
-    for (const project of this.projectRows()) out.set(project.botId, [...(out.get(project.botId) ?? []), project]);
-    return out;
-  }
-
-  private validProject(deviceId: unknown, cwd: unknown) {
-    if (typeof deviceId !== "string" || !deviceId.trim() || deviceId.length > CLI_LIMITS.deviceId) throw new Error("设备无效");
-    const raw = typeof cwd === "string" ? cwd.trim() : "";
-    if (!isAbsoluteCwd(raw) || hasDotSegment(raw)) throw new Error("目录须为绝对路径");
-    if (!this.store.get("SELECT id FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='revoked'", deviceId.trim(), this.store.workspace, this.store.owner)) throw new Error("设备不存在");
-    return { deviceId: deviceId.trim(), cwd: normalizeCwd(raw) };
-  }
-
-  private sameProject(deviceId: string, cwd: string): Row | undefined {
-    const key = cwdKey(cwd);
-    return this.store.all("SELECT * FROM bot_projects WHERE workspace_id=? AND owner_user_id=? AND device_id=?", this.store.workspace, this.store.owner, deviceId)
-      .find((row) => cwdKey(String(row.cwd)) === key);
-  }
-
-  /** Cancels open dispatches whose session now belongs to someone else (or nobody). Runs inside the caller's transaction. */
-  private reconcile(): CancelledDispatch[] {
-    const rows = this.store.all(`SELECT id,bot_id,session_key,title,sent_at FROM bot_cli_dispatches WHERE status IN ${ACTIVE}`);
-    if (!rows.length) return [];
-    const snap = this.snapshot();
-    const at = this.clock();
-    const cancelled: CancelledDispatch[] = [];
-    for (const row of rows) {
-      const key = String(row.session_key);
-      const session = this.hub.session(key);
-      const explicit = snap.explicit.get(key);
-      // Without hub metadata or an explicit link, project ownership cannot be computed; leave the dispatch alone.
-      if (!session && !explicit) continue;
-      const owner = snap.owner(key, session?.deviceId, session?.cwd);
-      if (owner?.botId !== String(row.bot_id)) {
-        this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE id=?", at, row.id);
-        this.clearTimer(String(row.id));
-        cancelled.push({ id: String(row.id), botId: String(row.bot_id), title: String(row.title), sentAt: Number(row.sent_at ?? 0) });
-      }
-    }
-    return cancelled;
-  }
-
-  addProject(botId: string, deviceId: unknown, cwd: unknown, label?: unknown): string {
-    if (label !== undefined && label !== null && (typeof label !== "string" || label.length > PROJECT_LABEL_MAX)) throw new Error("项目名称无效");
-    const { projectId, cancelled } = this.store.transaction(() => {
-      this.activeBot(botId);
-      const target = this.validProject(deviceId, cwd);
-      const existing = this.sameProject(target.deviceId, target.cwd);
-      let resultId: string;
-      if (existing) {
-        if (existing.bot_id !== botId && this.store.get("SELECT id FROM bots WHERE id=? AND status='active'", existing.bot_id)) throw new Error(`该目录已由 ${this.name(String(existing.bot_id))} 负责`);
-        this.store.run("UPDATE bot_projects SET bot_id=?,label=? WHERE id=?", botId, typeof label === "string" ? label.trim() : String(existing.label), existing.id);
-        resultId = String(existing.id);
-      } else {
-        const created = id();
-        this.store.insert("bot_projects", { id: created, ...this.store.scope(), bot_id: botId, device_id: target.deviceId, cwd: target.cwd, label: typeof label === "string" ? label.trim() : "", created_at: this.clock() });
-        this.store.audit("agent.project.add", "bot", botId, { projectId: created, deviceId: target.deviceId });
-        resultId = created;
-      }
-      return { projectId: resultId, cancelled: this.reconcile() };
-    });
-    this.notifyCancelled(cancelled, "项目归属已变更");
-    this.hooks.changed("state");
-    return projectId;
-  }
-
-  removeProject(projectId: unknown) {
-    if (typeof projectId !== "string" || !projectId.trim()) throw new Error("项目不存在");
-    const cancelled = this.store.transaction(() => {
-      const removed = this.store.run("DELETE FROM bot_projects WHERE id=? AND workspace_id=? AND owner_user_id=?", projectId.trim(), this.store.workspace, this.store.owner).changes;
-      if (!removed) throw new Error("项目不存在");
-      return this.reconcile();
-    });
-    this.notifyCancelled(cancelled, "所属项目已移除");
-    this.hooks.changed("state");
-  }
-
-  // -------------------------------------------------------------------------
-  // Session ownership
-
-  private snapshot(): Snapshot {
-    const explicit = new Map(this.store.all("SELECT s.session_key,s.bot_id,s.origin FROM bot_cli_sessions s JOIN bots b ON b.id=s.bot_id AND b.status='active' WHERE s.workspace_id=? AND s.owner_user_id=?", this.store.workspace, this.store.owner)
-      .map((row) => [String(row.session_key), { botId: String(row.bot_id), origin: row.origin as LinkOrigin }]));
-    const projects = this.projectRows();
-    const project = (deviceId: string, cwd: string) => {
-      let best: Project | undefined;
-      for (const entry of projects) {
-        if (entry.deviceId !== deviceId || !cwdWithin(cwd, entry.cwd)) continue;
-        if (!best || cwdKey(entry.cwd).length > cwdKey(best.cwd).length) best = entry;
-      }
-      return best;
-    };
-    const owner = (key: string, deviceId?: string, cwd?: string): SessionOwner | null => {
-      const link = explicit.get(key);
-      if (link) return { botId: link.botId, origin: link.origin };
-      if (!deviceId || !cwd) return null;
-      const hit = project(deviceId, cwd);
-      return hit ? { botId: hit.botId, origin: "project", projectId: hit.id } : null;
-    };
-    return { explicit, projects, owner, project };
-  }
-
-  /** Explicit link first, then the longest project directory holding the session's cwd on its device, else nobody. */
-  ownerOf(key: string): SessionOwner | null {
-    const session = this.hub.session(key);
-    return this.snapshot().owner(key, session?.deviceId ?? parseCliKey(key)?.deviceId, session?.cwd);
+    this.hooks.changed("dispatch");
   }
 
   /** Whether the session currently has a running dispatch (read-only). */
@@ -520,28 +370,8 @@ export class BotLinks {
     ));
   }
 
-  /** One-shot read-only snapshot of every session's owner and latest active dispatch (running/reviewing/needs_user). */
-  attentionData(sessions: readonly CliSessionView[]): {
-    owners: Map<string, CliAttentionOwner>;
-    dispatches: Map<string, CliAttentionDispatch>;
-  } {
-    const snap = this.snapshot();
-    const names = new Map(
-      this.store
-        .all("SELECT id,name FROM bots WHERE workspace_id=? AND owner_user_id=?", this.store.workspace, this.store.owner)
-        .map((row) => [String(row.id), String(row.name)]),
-    );
-    const owners = new Map<string, CliAttentionOwner>();
-    for (const session of sessions) {
-      const owner = snap.owner(session.key, session.deviceId, session.cwd);
-      if (owner) {
-        owners.set(session.key, {
-          botId: owner.botId,
-          name: names.get(owner.botId) ?? "",
-          origin: owner.origin,
-        });
-      }
-    }
+  /** One-shot read-only snapshot of every session's latest active dispatch (running/reviewing/needs_user). */
+  attentionData(): { dispatches: Map<string, CliAttentionDispatch> } {
     const dispatches = new Map<string, CliAttentionDispatch>();
     const rows = this.store.all(
       `SELECT d.id,d.bot_id,d.session_key,d.title,d.status,d.rework_count,d.question,d.done_when_json
@@ -563,41 +393,7 @@ export class BotLinks {
         doneWhen: doneWhen(row),
       });
     }
-    return { owners, dispatches };
-  }
-
-  /** Links a session to an Agent. Moving it away from another Agent cancels that Agent's open dispatch on it. */
-  link(botId: string, key: string, origin: LinkOrigin, force = false) {
-    const parsed = parseCliKey(key);
-    if (!parsed) throw new Error("会话 key 无效");
-    const cancelled = this.store.transaction(() => {
-      this.activeBot(botId);
-      if (!this.store.get("SELECT id FROM devices WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='revoked'", parsed.deviceId, this.store.workspace, this.store.owner)) {
-        throw new Error("设备不存在");
-      }
-      const current = this.store.get("SELECT bot_id FROM bot_cli_sessions WHERE session_key=?", key);
-      if (current?.bot_id === botId && !force) return [] as CancelledDispatch[];
-      this.store.run("INSERT INTO bot_cli_sessions(session_key,workspace_id,owner_user_id,bot_id,origin,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(session_key) DO UPDATE SET bot_id=excluded.bot_id,origin=excluded.origin,created_at=excluded.created_at",
-        key, this.store.workspace, this.store.owner, botId, origin, this.clock());
-      const open = this.toCancelled(
-        this.store.all(`SELECT id,bot_id,title,sent_at FROM bot_cli_dispatches WHERE session_key=? AND bot_id!=? AND status IN ${ACTIVE}`, key, botId),
-      );
-      this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND bot_id!=? AND status IN ${ACTIVE}`, this.clock(), key, botId);
-      return open;
-    });
-    if (cancelled.length) this.notifyCancelled(cancelled, `会话已改由 ${this.name(botId)} 负责`);
-    this.hooks.changed("dispatch");
-  }
-
-  /** Removes an explicit link; open dispatches whose session no longer belongs to the dispatching Agent are cancelled. */
-  unlink(key: string) {
-    if (!parseCliKey(key)) throw new Error("会话 key 无效");
-    const cancelled = this.store.transaction(() => {
-      this.store.run("DELETE FROM bot_cli_sessions WHERE session_key=? AND workspace_id=? AND owner_user_id=?", key, this.store.workspace, this.store.owner);
-      return this.reconcile();
-    });
-    this.notifyCancelled(cancelled, "会话已解除关联");
-    this.hooks.changed("dispatch");
+    return { dispatches };
   }
 
   /** Cancels an open dispatch by id or session key (owner action). */
@@ -642,85 +438,18 @@ export class BotLinks {
     return { cancelled: true, id: cancelled.id, key: cancelled.key };
   }
 
-  private sessionFields(session: CliSessionView) {
-    return { key: session.key, deviceId: session.deviceId, engine: session.engine, title: session.title, cwd: session.cwd, state: session.state, online: session.online, lastActivityAt: session.lastActivityAt };
-  }
-
-  /** What the profile panel shows for one Agent: its projects, the sessions it is responsible for and unowned ones. */
-  view(botId: string) {
-    if (!this.store.get("SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status!='deleted'", botId, this.store.workspace, this.store.owner)) throw new IdentityError(404, "Agent 不存在");
-    const snap = this.snapshot();
-    const devices = new Map(this.store.all("SELECT id,name FROM devices WHERE workspace_id=? AND owner_user_id=?", this.store.workspace, this.store.owner).map((row) => [String(row.id), String(row.name)]));
-    const latest = new Map<string, Row>();
-    for (const row of this.store.all("SELECT * FROM bot_cli_dispatches WHERE bot_id=? ORDER BY created_at,rowid", botId)) latest.set(String(row.session_key), row);
-    const dispatch = (key: string) => {
-      const row = latest.get(key);
-      return row ? { id: String(row.id), title: String(row.title), status: row.status as DispatchStatus, reworkCount: Number(row.rework_count), question: row.question === null ? null : String(row.question) } : null;
-    };
-    const sessions: Array<Record<string, unknown>> = [], candidates: Array<Record<string, unknown>> = [], listed = new Set<string>();
-    const listing = this.hub.list();
-    for (const session of listing.sessions) {
-      const owner = snap.owner(session.key, session.deviceId, session.cwd);
-      if (owner?.botId === botId) {
-        listed.add(session.key);
-        if (session.hidden && owner.origin === "project") continue;
-        sessions.push({ ...this.sessionFields(session), origin: owner.origin, dispatch: dispatch(session.key) });
-      } else if (!owner && !session.hidden && !session.archived && candidates.length < CANDIDATES_MAX) candidates.push(this.sessionFields(session));
-    }
-    // A linked session the computer no longer lists can still be unlinked.
-    for (const [key, link] of snap.explicit) {
-      if (link.botId !== botId || listed.has(key)) continue;
-      const parsed = parseCliKey(key);
-      if (!parsed) continue;
-      sessions.push({ key, deviceId: parsed.deviceId, engine: parsed.engine, title: "", cwd: "", state: "stopped", online: false, lastActivityAt: 0, origin: link.origin, dispatch: dispatch(key), gone: true });
-    }
-    return {
-      projects: snap.projects.filter((project) => project.botId === botId).map((project) => ({ ...project, deviceName: devices.get(project.deviceId) ?? project.deviceId })),
-      sessions, candidates,
-      // The computers that run Agent sessions, for picking a project's device.
-      devices: listing.devices.filter((device) => device.cliAgents?.engines?.length).map((device) => ({ id: device.id, name: device.name, online: device.online })),
-    };
-  }
-
   // -------------------------------------------------------------------------
-  // Rules for cli.* calls by Agents
+  // cli.list
 
-  /** cli.list: everything for Agents without projects; otherwise only the Agent's own sessions. */
-  listFor(botId: string, sessions: CliSessionView[]) {
-    const snap = this.snapshot();
-    const scoped = snap.projects.some((project) => project.botId === botId);
+  /** cli.list: every session, with its open dispatch (who sent it, title, status, reworks). */
+  listFor(sessions: CliSessionView[]) {
     const names = new Map(this.store.all("SELECT id,name FROM bots WHERE status='active'").map((row) => [String(row.id), String(row.name)]));
     const open = new Map<string, Row>();
-    for (const row of this.store.all(`SELECT session_key,title,status,rework_count FROM bot_cli_dispatches WHERE status IN ${ACTIVE} ORDER BY created_at,rowid`)) open.set(String(row.session_key), row);
-    const out: Array<{ session: CliSessionView; owner?: { botId: string; name: string }; dispatch?: { title: string; status: string; reworks: number } }> = [];
-    for (const session of sessions) {
-      const owner = snap.owner(session.key, session.deviceId, session.cwd);
-      if (scoped && owner?.botId !== botId) continue;
+    for (const row of this.store.all(`SELECT bot_id,session_key,title,status,rework_count FROM bot_cli_dispatches WHERE status IN ${ACTIVE} ORDER BY created_at,rowid`)) open.set(String(row.session_key), row);
+    return sessions.map((session) => {
       const row = open.get(session.key);
-      out.push({ session, ...(owner ? { owner: { botId: owner.botId, name: names.get(owner.botId) ?? "" } } : {}), ...(row ? { dispatch: { title: String(row.title), status: String(row.status), reworks: Number(row.rework_count) } } : {}) });
-    }
-    return out;
-  }
-
-  /** cli.start: never inside another Agent's project; an Agent with projects only inside its own. */
-  checkStart(botId: string, deviceId: string, cwd: string) {
-    if (hasDotSegment(cwd)) throw new Error("目录不能包含 . 或 .. 段");
-    const target = normalizeCwd(cwd);
-    const snap = this.snapshot();
-    const hit = snap.project(deviceId, target);
-    if (hit && hit.botId !== botId) {
-      const name = this.name(hit.botId);
-      throw new Error(`该目录在 ${name} 负责的项目内，请用 agent.delegate 交给 ${name}，或请用户在 Agent 区更换负责的 Agent`);
-    }
-    if (!hit && snap.projects.some((project) => project.botId === botId)) throw new Error("该目录不在你负责的项目内");
-  }
-
-  /** cli.send and cli.interrupt: not into a session another Agent is responsible for. */
-  checkWrite(botId: string, key: string) {
-    const owner = this.ownerOf(key);
-    if (!owner || owner.botId === botId) return;
-    const name = this.name(owner.botId);
-    throw new Error(`该会话由 ${name} 负责，请用 agent.delegate 交给 ${name}，或请用户在 Agent 区更换负责的 Agent`);
+      return { session, ...(row ? { dispatch: { by: { botId: String(row.bot_id), name: names.get(String(row.bot_id)) ?? "" }, title: String(row.title), status: String(row.status), reworks: Number(row.rework_count) } } : {}) };
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -743,34 +472,6 @@ export class BotLinks {
 
   private assertNotWaiting(key: string) {
     if (this.hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
-  }
-
-  /** Refuses opening a dispatch when another session on the same device holds a running/reviewing dispatch in an overlapping directory. */
-  private checkDirOccupancy(key: string) {
-    const session = this.hub.session(key);
-    if (!session?.cwd) return;
-    const targetCwd = normalizeCwd(session.cwd);
-    const rows = this.store.all(
-      `SELECT d.bot_id,d.session_key,d.title,d.status
-       FROM bot_cli_dispatches d JOIN bots b ON b.id=d.bot_id
-       WHERE b.workspace_id=? AND b.owner_user_id=? AND d.session_key!=? AND d.status IN ('running','reviewing')
-       ORDER BY d.created_at DESC, d.rowid DESC`,
-      this.store.workspace, this.store.owner, key,
-    );
-    for (const row of rows) {
-      const otherKey = String(row.session_key);
-      const other = this.hub.session(otherKey);
-      if (!other || other.deviceId !== session.deviceId || !other.cwd) continue;
-      const otherCwd = normalizeCwd(other.cwd);
-      if (!cwdWithin(targetCwd, otherCwd) && !cwdWithin(otherCwd, targetCwd)) continue;
-      const botName = this.name(String(row.bot_id));
-      const sessionTitle = other.title.trim() || otherKey;
-      const statusLabel = row.status === "reviewing" ? "待验收" : "派活中";
-      throw new Error(
-        `目录已被占用：${botName} 在会话「${sessionTitle}」上有${statusLabel}的派活「${String(row.title)}」。` +
-        "建议用 cli.start 带 worktree:true 开隔离会话，或等该单验收后再派；确认只读或互不冲突可传 shareDir: true 跳过。",
-      );
-    }
   }
 
   private restore(row: Row, expected: { afterTurn: number; sentAt: number }) {
@@ -839,17 +540,10 @@ export class BotLinks {
       const conversationId = task?.conversation_id ?? call.conversation_id ?? null;
       const criteria = Array.isArray(args.doneWhen) ? args.doneWhen.map((item) => String(item).trim()).slice(0, DISPATCH_DONE_WHEN_MAX) : [];
       const dispatchId = id();
-      let linked = false;
       this.store.transaction(() => {
-        this.checkWrite(botId, key);
         this.assertNotWaiting(key);
         const active = this.activeDispatch(key);
         if (active) throw new Error(`该会话已有进行中的派活「${String(active.title)}」，同一会话同时只能有一单；补充说明请不带 title 发送`);
-        if (args.shareDir !== true) this.checkDirOccupancy(key);
-        if (!this.ownerOf(key)) {
-          this.store.run("INSERT INTO bot_cli_sessions(session_key,workspace_id,owner_user_id,bot_id,origin,created_at) VALUES(?,?,?,?,'linked',?) ON CONFLICT(session_key) DO NOTHING", key, this.store.workspace, this.store.owner, botId, this.clock());
-          linked = true;
-        }
         const at = this.clock();
         const base = this.turnBase(key);
         this.store.insert("bot_cli_dispatches", {
@@ -862,10 +556,7 @@ export class BotLinks {
       try { await deliver(); }
       catch (error) {
         if (definite(error)) {
-          this.store.transaction(() => {
-            this.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
-            if (linked) this.store.run("DELETE FROM bot_cli_sessions WHERE session_key=? AND bot_id=? AND origin='linked'", key, botId);
-          });
+          this.store.run("DELETE FROM bot_cli_dispatches WHERE id=?", dispatchId);
         } else {
           // A question still waiting for the user on this session is superseded by the new work (which may have gone through).
           this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND status='needs_user' AND id!=?", this.clock(), key, dispatchId);
@@ -879,7 +570,6 @@ export class BotLinks {
       return { sent: true, key, dispatchId };
     }
     const { touched, written } = this.store.transaction(() => {
-      this.checkWrite(botId, key);
       this.assertNotWaiting(key);
       const active = this.store.get("SELECT * FROM bot_cli_dispatches WHERE session_key=? AND bot_id=? AND status IN ('running','reviewing') ORDER BY created_at DESC,rowid DESC LIMIT 1", key, botId);
       if (active?.status === "reviewing") throw new Error("这一轮结果还没验收，请先用 cli.review");
@@ -911,7 +601,6 @@ export class BotLinks {
     const botId = String(call.bot_id), key = String(args.key), verdict = String(args.verdict);
     const text = String(args.text ?? "").trim();
     const prepared = this.store.transaction(() => {
-      this.checkWrite(botId, key);
       const row = this.store.get(`SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status IN ${ACTIVE} ORDER BY created_at DESC,rowid DESC LIMIT 1`, key);
       if (!row) throw new Error(verdict === "cancelled" ? "该会话没有进行中的派活" : "该会话没有待验收的派活");
       if (row.bot_id !== botId) throw new Error(`这一单由 ${this.name(String(row.bot_id))} 派出，只有它能验收`);

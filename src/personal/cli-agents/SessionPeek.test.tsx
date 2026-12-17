@@ -125,7 +125,6 @@ describe("SessionPeek component", () => {
     rank: 11,
     counted: true,
     since: 100,
-    owner: { botId: "b1", name: "阿青", origin: "assigned" },
     dispatch: {
       id: "d1",
       botId: "b1",
@@ -162,6 +161,7 @@ describe("SessionPeek component", () => {
         requests,
         now: Date.now(),
         teamCounts: { working: 2, waiting: 1 },
+        bots: [{ id: "b1", name: "阿青" }],
         onOpen,
         onPin,
         onClose,

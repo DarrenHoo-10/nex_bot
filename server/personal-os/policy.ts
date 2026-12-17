@@ -287,14 +287,9 @@ export function directory(store: CoreStore) {
   const bots = store.all("SELECT b.id,b.name,b.instructions,b.version,p.version policy_version,p.policy_json,x.expertise_json FROM bots b JOIN bot_policies p ON p.bot_id=b.id JOIN bot_public_profiles x ON x.bot_id=b.id WHERE b.status='active' AND b.workspace_id=? AND b.owner_user_id=? ORDER BY b.created_at,b.id", store.workspace, store.owner);
   // What each assistant looks after (section 7): the names of the top-level user topics it is steward of, nothing below them.
   const access = new TopicAccess(store), duties = new Map(bots.map((bot) => [String(bot.id), access.responsibilities(String(bot.id))]));
-  // The project directories an Agent looks after route coding work to it.
-  const projectRows = store.all("SELECT p.bot_id,p.device_id,p.cwd,p.label,d.name device_name FROM bot_projects p JOIN devices d ON d.id=p.device_id AND d.status!='revoked' WHERE p.workspace_id=? AND p.owner_user_id=? ORDER BY p.created_at,p.id", store.workspace, store.owner);
-  const projects = new Map<string, Array<{ device: string; cwd: string; label: string }>>();
-  for (const row of projectRows) projects.set(String(row.bot_id), [...(projects.get(String(row.bot_id)) ?? []), { device: String(row.device_name ?? row.device_id), cwd: String(row.cwd), label: String(row.label) }]);
-  const revision = hash(canonical({ bots, grants: grantVersions, duties: [...duties], projects: projectRows }));
+  const revision = hash(canonical({ bots, grants: grantVersions, duties: [...duties] }));
   return bots.map((bot) => ({ id: bot.id, bot_id: bot.id, name: bot.name, instructions: bot.instructions, description: bot.instructions, version: bot.version,
     expertise: JSON.parse(String(bot.expertise_json)), capabilities: policyTools(bot),
-    ...(projects.get(String(bot.id))?.length ? { projects: projects.get(String(bot.id))! } : {}),
     ...(duties.get(String(bot.id))?.length ? { responsibilities: duties.get(String(bot.id)) } : {}),
     availability: store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot.id) ? "busy" : "ready", profile_version: bot.version, capability_version: bot.policy_version, directory_version: revision }));
 }

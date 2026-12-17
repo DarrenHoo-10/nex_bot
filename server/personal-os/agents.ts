@@ -82,7 +82,7 @@ export class AgentModule {
   onPublished?: (botId: string, event: PublishedMessage) => void;
   /** Background jobs; set by the app once the job module exists. */
   jobs?: JobModule;
-  /** Runs inside the archive transaction: the Agent's main role, projects, session links and open dispatches end (bot-links.ts). */
+  /** Runs inside the archive transaction: the Agent's open dispatches end (bot-links.ts). */
   onArchive?: (botId: string) => void;
   constructor(readonly store: CoreStore, readonly runtime: TaskRuntime) {
     store.transaction(() => {

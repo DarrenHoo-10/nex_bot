@@ -688,7 +688,6 @@ export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
 ];
 export type CliAttentionDispatchStatus = "running" | "reviewing" | "needs_user";
 export const CLI_ATTENTION_DISPATCH_STATUSES: readonly CliAttentionDispatchStatus[] = ["running", "reviewing", "needs_user"];
-export const CLI_ATTENTION_OWNER_ORIGINS = ["started", "linked", "assigned", "project"] as const;
 export interface CliAttentionDispatch {
   id: string;
   botId: string;
@@ -697,11 +696,6 @@ export interface CliAttentionDispatch {
   reworkCount: number;
   question?: string;
   doneWhen: string[];
-}
-export interface CliAttentionOwner {
-  botId: string;
-  name: string;
-  origin: "started" | "linked" | "assigned" | "project";
 }
 export interface CliAttentionView {
   key: CliSessionKey;
@@ -712,7 +706,6 @@ export interface CliAttentionView {
   counted: boolean;
   /** Core epoch ms when the session entered this phase */
   since: number;
-  owner?: CliAttentionOwner;
   dispatch?: CliAttentionDispatch;
   /** the last turn's error text, only with phase "error" */
   error?: string;
@@ -2105,15 +2098,6 @@ export function parseCliRequestView(value: unknown): CliRequestView | null {
   return guard(() => requestView(value));
 }
 
-function attentionOwner(value: unknown): CliAttentionOwner {
-  const o = rec(value);
-  return {
-    botId: str(o.botId, 128, 1),
-    name: str(o.name, 200),
-    origin: oneOf(o.origin, CLI_ATTENTION_OWNER_ORIGINS),
-  };
-}
-
 function attentionDispatch(value: unknown): CliAttentionDispatch {
   const o = rec(value);
   return pick({
@@ -2138,7 +2122,6 @@ function attentionView(value: unknown): CliAttentionView {
     rank: int(o.rank, 0, 1000),
     counted: bool(o.counted),
     since: int(o.since, 0, COUNTER_MAX),
-    owner: present(o, "owner") ? attentionOwner(o.owner) : undefined,
     dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
     error,
   });

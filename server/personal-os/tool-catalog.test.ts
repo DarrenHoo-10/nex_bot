@@ -114,9 +114,7 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
     baseBranch: { type: "string" },
   });
   const cliSendSchema = searchTools(schemaStore, schemaBot, { query: "cli.send" }).items[0].parameters!;
-  expect(cliSendSchema.properties).toMatchObject({
-    shareDir: { type: "boolean" },
-  });
+  expect(cliSendSchema.properties).not.toHaveProperty("shareDir");
   expect(brokerParameters.properties).toMatchObject({
     title: { type: "string" }, sources: { type: "array", items: { type: "string" } }, note: { type: "string" },
     date: { anyOf: [{ type: "string" }, { type: "null" }] },

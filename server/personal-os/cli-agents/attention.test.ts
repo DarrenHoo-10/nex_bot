@@ -252,7 +252,7 @@ describe("migration 99", () => {
 });
 
 describe("shared attention ServerMessage parser", () => {
-  it("accepts valid attention snapshots and strips unknown fields", () => {
+  it("accepts valid attention snapshots and strips unknown fields (including a stale owner)", () => {
     const parsed = parseServerMessage({
       type: "attention",
       needsYou: 2,
@@ -299,7 +299,6 @@ describe("shared attention ServerMessage parser", () => {
           counted: true,
           since: 12345,
           error: "rate limit",
-          owner: { botId: "b1", name: "后端助手", origin: "project" },
           dispatch: {
             id: "d1",
             botId: "b1",
@@ -403,14 +402,12 @@ describe("CliAttention phases, priority, rank, counted and since", () => {
       wire("work", "/w/work", { state: "running" }),
       wire("rev", "/w/rev", { state: "idle" }),
       wire("done", "/w/done", { state: "idle" }),
-      wire("owned-idle", "/w/proj/sub", { state: "idle" }),
       wire("plain-idle", "/w/plain", { state: "idle" }),
       wire("hidden-s", "/w/hidden", { state: "waiting" }),
       wire("archived-s", "/w/archived", { state: "waiting", archived: true }),
     ]);
 
     f.app.cliHub.hide(d1.key("hidden-s"), true);
-    f.app.botLinks.addProject(b1, d1.id, "/w/proj", "主项目");
 
     const insertDispatch = (sessionKey: string, id: string, status: "running" | "reviewing" | "needs_user", extra: Record<string, string | number | null> = {}) => {
       f.app.store.insert("bot_cli_dispatches", {
@@ -519,20 +516,14 @@ describe("CliAttention phases, priority, rank, counted and since", () => {
       since: 12_000,
       dispatch: { id: "d-rev", status: "reviewing" },
     });
-    expect(byKey.get(d1.key("owned-idle"))).toMatchObject({
-      phase: "idle",
-      rank: 40,
-      counted: false,
-      since: 12_000,
-      owner: { botId: b1, name: "前端助手", origin: "project" },
-    });
 
     // err (1) + wait/req/secret (3) + decide (1) = 5 counted; only "done" = 1 unread
     expect(snap.needsYou).toBe(5);
     expect(snap.unread).toBe(1);
-    // Ordering by rank ascending: error (0) first, idle (40) last
+    // Ordering by rank ascending: error (0) first, reviewing (32) last; no session carries an owner
     expect(snap.sessions[0].phase).toBe("error");
-    expect(snap.sessions.at(-1)?.phase).toBe("idle");
+    expect(snap.sessions.at(-1)?.phase).toBe("reviewing");
+    expect(snap.sessions.some((s) => "owner" in s)).toBe(false);
 
     // When "err" starts running again, working overrides unseen error (session is currently running)
     clock = 13_000;
@@ -947,7 +938,7 @@ describe("Bot dispatch input guard integration", () => {
     // Keep user draft active so every Bot send times out
     await f.http("cli-agents/draft", { key, active: true });
 
-    // 1) New titled dispatch on an unowned session -> dispatch deleted + temporary link rolled back
+    // 1) New titled dispatch -> dispatch deleted, and no session link is ever written
     f.fake.scripts.push(
       f.tool("new-dispatch", { action: "cli.send", key, text: "开单", title: "新任务" }),
       f.say("稍后再试"),
@@ -959,7 +950,6 @@ describe("Bot dispatch input guard integration", () => {
     expect(d1.ops("send")).toHaveLength(0);
 
     // 2) Follow-up on an existing needs_user dispatch -> restored to needs_user with original question
-    f.app.botLinks.link(b1, key, "linked");
     f.app.store.insert("bot_cli_dispatches", {
       id: "d-needs",
       bot_id: b1,
@@ -1098,7 +1088,7 @@ describe("review fixes (#4, #5, #7, #14)", () => {
     expect(attention.snapshot().needsYou).toBe(1);
   });
 
-  it("only calls global changed() on needsYou delta, cleans removed rows, trims old idle project owners, enforces maxWait, and ignores unknown /seen (#7, #14)", async () => {
+  it("only calls global changed() on needsYou delta, cleans removed rows, leaves idle sessions out, enforces maxWait, and ignores unknown /seen (#7, #14)", async () => {
     const f = await fixture({ graceMs: 0 });
     const nowMs = 100 * 60 * 60_000;
     const oldMs = nowMs - 72 * 60 * 60_000;
@@ -1108,9 +1098,6 @@ describe("review fixes (#4, #5, #7, #14)", () => {
       wire("s-drop", "/w/other", { state: "idle", lastActivityAt: nowMs - 500 }),
     ]);
     const [kRecent, kOld, kDrop] = [d1.key("s-recent"), d1.key("s-old"), d1.key("s-drop")];
-    const b1 = f.bot("项目助手");
-    f.app.botLinks.addProject(b1, d1.id, "/w/proj");
-
     let clock = nowMs;
     let globalChanged = 0;
     const attention = new CliAttention(f.app.store, f.app.cliHub, f.app.botLinks, () => { globalChanged += 1; }, {
@@ -1120,14 +1107,12 @@ describe("review fixes (#4, #5, #7, #14)", () => {
     });
     cleanups.push(() => attention.close());
 
-    // Old (>48h) idle project-owned session is omitted from snapshot, while recent (<48h) stays included.
+    // Idle sessions without a dispatch stay out of the snapshot, recent or old, watched or not.
     const initial = attention.snapshot();
-    expect(initial.sessions.some((s) => s.key === kRecent && s.owner?.botId === b1)).toBe(true);
-    expect(initial.sessions.some((s) => s.key === kOld)).toBe(false);
-    // Watching the old session brings its owner into the snapshot for SessionOwner bar.
+    expect(initial.sessions.some((s) => s.key === kRecent || s.key === kOld)).toBe(false);
     const unwatch = f.app.cliHub.subscribe(kOld, () => {});
     attention.flush();
-    expect(attention.snapshot().sessions.some((s) => s.key === kOld && s.owner?.botId === b1)).toBe(true);
+    expect(attention.snapshot().sessions.some((s) => s.key === kOld)).toBe(false);
     unwatch();
 
     // Non-needsYou transition (done -> seen -> idle) pushes to listeners WITHOUT calling global changed().

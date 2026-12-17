@@ -12,7 +12,7 @@ import {HarnessMark} from "./tokendance/HarnessMark";
 import { useReview } from "./WorkbenchReview";
 import type { BackStep } from "../android-back";
 import type { AttentionSnapshot } from "./attention";
-import { focusMenuItem, OwnerMenuItems, type OwnerActions } from "./SessionOwner";
+import { DispatchMenuItems, focusMenuItem, type DispatchActions } from "./SessionDispatch";
 import { isLaunchKey } from "./launch-key";
 
 /** One logical-session row as the list sees it, from the review fixture or from Core. */
@@ -37,9 +37,9 @@ export interface WorkbenchActions {
   remove(session: CliSessionView, row: WorkbenchMeta | undefined): Promise<void>;
 }
 
-export interface SessionListProps extends OwnerActions {
+export interface SessionListProps extends Pick<DispatchActions, "onCancelDispatch"> {
   groups: readonly DeviceGroup[];
-  /** owner and dispatch per session, for the row menu's 负责 Bot actions */
+  /** open dispatches per session, for the row menu's 取消派活 */
   attention?: AttentionSnapshot;
   onVisibleOrder?(keys: CliSessionKey[]): void;
   /** Directory feedback belongs below the navigation and search controls. */
@@ -101,7 +101,7 @@ function readOrder():ProjectOrder{
 function writeOrder(order:ProjectOrder){try{localStorage.setItem(ORDER_KEY,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,bots,onChangeOwner,onCancelDispatch,onVisibleOrder}:SessionListProps) {
+export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,onCancelDispatch,onVisibleOrder}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -544,8 +544,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         setMenu(null);
         onPin(menu.row.key);
       }}><Pin size={14}/>在右侧打开</button>}
-      {attention && (onChangeOwner || onCancelDispatch) && !archived && !isLaunchKey(menu.row.key) && <OwnerMenuItems key={menu.row.key}
-        view={attention.byKey.get(menu.row.key)} sessionKey={menu.row.key} bots={bots} onChangeOwner={onChangeOwner} onCancelDispatch={onCancelDispatch}
+      {attention && onCancelDispatch && !archived && !isLaunchKey(menu.row.key) && <DispatchMenuItems
+        view={attention.byKey.get(menu.row.key)} sessionKey={menu.row.key} onCancelDispatch={onCancelDispatch}
         close={() => { setMenu(null); trigger.current?.focus(); }}/>}
       {(review||wbActions)&&archived?(()=>{
         const dev=deviceOf(menu.row.deviceId);

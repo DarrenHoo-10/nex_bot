@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // SessionList 进行中 section with an attention snapshot present, the row
-// menu's owner actions, and peek / pin entry points (row menu + Spacebar).
+// menu's 取消派活, and peek / pin entry points (row menu + Spacebar).
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -81,13 +81,12 @@ afterEach(async () => {
 });
 
 describe("the list with an attention snapshot", () => {
-  it("has no 进行中 section, phase filters or owner marks; keyboard order follows the tree", async () => {
-    const owner = { botId: "owner", name: "阿青", origin: "linked" } as const;
+  it("has no 进行中 section, phase filters or Bot marks; keyboard order follows the tree", async () => {
     const failed = row("a", "失败会话", { lastActivityAt: recent - 1 });
     const done = row("b", "新结果", { lastActivityAt: recent - 2 });
     const running = row("c", "运行中", { state: "running", lastActivityAt: recent - 3 });
     const waiting = row("d", "等回复", { state: "waiting", lastActivityAt: recent - 4 });
-    const attention = snapshotOf(view(failed, "error", { owner }), view(done, "done"), view(running, "working", { owner }), view(waiting, "needs_you"));
+    const attention = snapshotOf(view(failed, "error"), view(done, "done"), view(running, "working"), view(waiting, "needs_you"));
     const orders: CliSessionKey[][] = [];
     await mount([failed, done, running, waiting], { attention, onVisibleOrder: (keys) => orders.push(keys) });
     expect(container.querySelector(".na-active")).toBeNull();
@@ -98,21 +97,22 @@ describe("the list with an attention snapshot", () => {
     expect(orders.at(-1)).toEqual([failed.key, done.key, running.key, waiting.key]);
   });
 
-  it("keeps 更换负责 Bot and 取消派活 in the row menu", async () => {
-    const owner = { botId: "owner", name: "阿青", origin: "linked" } as const;
-    const s = row("a", "派活会话");
-    const attention = snapshotOf(view(s, "dispatched", { owner, dispatch: { id: "d1", botId: owner.botId, title: "核对导航", status: "running", reworkCount: 0, doneWhen: [] } }));
-    const onChangeOwner = vi.fn(), onCancelDispatch = vi.fn();
+  it("offers only 取消派活 in the row menu, and only for an open dispatch", async () => {
+    const s = row("a", "派活会话"), idle = row("b", "空闲会话");
+    const attention = snapshotOf(view(s, "dispatched", { dispatch: { id: "d1", botId: "b1", title: "核对导航", status: "running", reworkCount: 0, doneWhen: [] } }), view(idle, "idle"));
+    const onCancelDispatch = vi.fn();
     await act(async () => {
       root.render(createElement(SessionList, {
-        groups: groupSessions([device()], [s], true), selectedKey: null, attention, onSelect, onNew, reloadSessions: async () => {},
-        bots: [{ id: owner.botId, name: owner.name }, { id: "other", name: "小林" }], onChangeOwner, onCancelDispatch,
+        groups: groupSessions([device()], [s, idle], true), selectedKey: null, attention, onSelect, onNew, reloadSessions: async () => {}, onCancelDispatch,
       }));
     });
+    const items = () => [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')];
     await click(container.querySelector('[aria-label="派活会话的操作"]'));
-    const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')].map((el) => el.textContent);
-    expect(items).toContain("改由…负责");
-    expect(items.some((text) => text?.includes("取消派活"))).toBe(true);
+    expect(items().map((el) => el.textContent).filter((text) => text?.includes("负责") || text?.includes("关联"))).toEqual([]);
+    await click(items().find((el) => el.textContent?.includes("取消派活"))!);
+    expect(onCancelDispatch).toHaveBeenCalledWith(s.key, "核对导航");
+    await click(container.querySelector('[aria-label="空闲会话的操作"]'));
+    expect(items().some((el) => el.textContent?.includes("取消派活"))).toBe(false);
   });
 });
 

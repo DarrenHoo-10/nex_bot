@@ -45,8 +45,6 @@ public struct Bot: RowBacked {
     public var initials: String { String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
     /// When the Bot was created (`created_at`), nil on older Cores.
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
-    /// Folders this Bot looks after (`projects`). Only the workspace owner gets them; nil from older Cores or other accounts.
-    public var projects: [BotProject]? { row["projects"]?.arrayValue.map { $0.compactMap(\.objectValue).map(BotProject.init) } }
     /// Earliest-created Bot's id (stable default-avatar anchor independent of list order), falling back to `bots.first?.id`.
     public static func firstCreatedID(in bots: [Bot]) -> String? {
         var bestID: String?

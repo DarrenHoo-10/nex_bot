@@ -329,7 +329,7 @@ export async function createPersonalApp(options: AppOptions) {
   cliHub.onSendObserver = (actor, key) => cliInputGuard.observeSend(actor, key);
   const cliSupervisor = new CliAgentSupervisor(cliHub, store);
   cliSupervisor.triage = createTriage(assistantModelCaller(store, (botId) => runtime.tidyModel(botId)));
-  // Which Agent looks after which sessions and projects, and the work Agents hand to sessions (bot-links.ts).
+  // The work Agents hand to Agent sessions (bot-links.ts).
   let notifyAttention: (() => void) | undefined;
   const botLinks = new BotLinks(store, cliHub, {
     systemInput: (botId, conversationId, content, sourceKey, sessionId, display) => agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
@@ -564,7 +564,7 @@ export async function createPersonalApp(options: AppOptions) {
       hostDeviceId: gateway.hostDeviceId,
       memoryEngine: { ...runtime.memory.ledger.status(), service: memoryPlugin.status().status },
       memoryPlugin: memoryPlugin.status(),
-      bots: ((projects) => agents.contacts(scoped).map((bot) => ({ ...bot, ...(projects ? { projects: (projects.get(String(bot.id)) ?? []).map(({ id, deviceId, cwd, label }) => ({ id, deviceId, cwd, label })) } : {}), ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })))(session.user_id === store.owner ? botLinks.projectsByBot() : null),
+      bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
         const parsedArgs = JSON.parse(String(approval.arguments_json)) as Record<string, unknown>;
@@ -1391,10 +1391,6 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/routines/occurrence" && request.method === "GET") {
         json(response, 200, routines.occurrence(text(url.searchParams.get("id"), 256))); return;
       }
-      if (url.pathname === "/api/bots/links" && request.method === "GET") {
-        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        json(response, 200, botLinks.view(text(url.searchParams.get("botId"), 100))); return;
-      }
       if (url.pathname === "/api/jobs/detail" && request.method === "GET") {
         json(response, 200, jobs.detail(text(url.searchParams.get("id"), 100))); return;
       }
@@ -1689,22 +1685,6 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return; }
       // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
       if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
-      if (url.pathname === "/api/bots/projects/add") {
-        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        const projectId = botLinks.addProject(text(data.botId, 100), data.deviceId, data.cwd, data.label); json(response, 200, { id: projectId }); return;
-      }
-      if (url.pathname === "/api/bots/projects/remove") {
-        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        botLinks.removeProject(data.id); json(response, 200, { ok: true }); return;
-      }
-      if (url.pathname === "/api/bots/sessions/link") {
-        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        botLinks.link(text(data.botId, 100), text(data.key, 400), "linked"); json(response, 200, { ok: true }); return;
-      }
-      if (url.pathname === "/api/bots/sessions/unlink") {
-        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        botLinks.unlink(text(data.key, 400)); json(response, 200, { ok: true }); return;
-      }
       if (url.pathname === "/api/bots/dispatches/cancel") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
         const result = botLinks.cancelDispatch({ id: data.id, key: data.key });

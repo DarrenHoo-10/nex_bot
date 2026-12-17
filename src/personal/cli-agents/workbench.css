@@ -450,21 +450,18 @@
 .na-owner{flex:none;min-width:0;max-height:40%;overflow:auto;padding:6px 16px;min-height:36px;font-size:13px;color:var(--na-muted);border-bottom:1px solid var(--na-line)}
 .na-owner-bar,.na-owner-question{display:flex;align-items:center;gap:6px;min-width:0}
 .na-owner-bar{flex-wrap:wrap;min-height:23px}
-.na-owner-name,.na-owner-task,.na-owner-choice>span:last-child{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.na-owner-name,.na-owner-task{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .na-owner-name{max-width:45%;color:var(--na-ink)}
 .na-owner-task{flex:1 1 6em}
 .na-stage .cli-app .na-owner-bar>.cli-waiting-tag{margin-inline-start:0}
 .na-owner-bar>button,.na-owner-question>button{min-height:22px;padding:0;border:0;background:transparent;font:inherit;color:var(--na-accent);cursor:pointer}
 .na-owner-bar>button.na-owner-name{display:block;text-align:left;color:var(--na-ink)}
-.na-owner-bar>button.na-owner-more{margin-inline-start:auto;flex:none;width:22px;color:var(--na-muted)}
+.na-owner-bar>button.na-owner-cancel{margin-inline-start:auto;flex:none;color:var(--na-muted)}
 .na-owner-bar>button:hover,.na-owner-question>button:hover{color:var(--na-ink);background:var(--na-hover)}
 .na-owner ul{margin:6px 0 0;padding-inline-start:22px;list-style:disc;overflow-wrap:anywhere}
 .na-owner-question{margin-top:6px;color:var(--na-ink)}
 .na-owner-question span{flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap}
 .na-owner-question button{flex:none}
-.na-menu.na-owner-menu{inset:auto;margin:0;overflow:auto}
-.na-menu .na-owner-choice{min-width:0}
-.na-menu .na-owner-choice .agent-glyph{flex:none}
 /* context ring: how much of the window the last request used */
 .na-stage .cli-app .na-context .na-context-track{stroke:var(--na-line)}
 .na-stage .cli-app .na-context .na-context-fill{stroke:var(--na-accent);transition:stroke-dasharray 300ms ease}

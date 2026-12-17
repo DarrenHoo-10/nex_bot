@@ -28,10 +28,10 @@ import { TeamPanel } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
 import type { BackStep } from "../android-back";
 import type { CliAttentionView } from "./attention";
-import { SessionOwner, type OwnerActions } from "./SessionOwner";
+import { SessionDispatch, type DispatchActions } from "./SessionDispatch";
 import type { PastedTextCard } from "../paste-cards";
 
-export interface SessionPaneProps extends OwnerActions {
+export interface SessionPaneProps extends DispatchActions {
   session: CliSessionView;
   attention?: CliAttentionView;
   onOpenBot?(botId: string): void;
@@ -94,7 +94,7 @@ export interface SessionPaneProps extends OwnerActions {
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onChangeOwner, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -648,8 +648,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           <PanelRightOpen size={17}/>
         </button>}
       </header>}
-      {attention && (attention.owner || attention.dispatch) && <SessionOwner key={attention.dispatch?.id ?? session.key}
-        view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onChangeOwner={onChangeOwner} onCancelDispatch={onCancelDispatch}/>}
+      {attention?.dispatch && <SessionDispatch key={attention.dispatch.id}
+        view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onCancelDispatch={onCancelDispatch}/>}
       {!compact && workerBinding ? (
         <div className="na-worker-banner" role="region" aria-label="协作工人信息">
           <button

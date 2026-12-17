@@ -64,7 +64,6 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
           throw new Error(`doneWhen 最多 ${DISPATCH_DONE_WHEN_MAX} 条，每条是不超过 ${DISPATCH_DONE_WHEN_ITEM_MAX} 字的非空文字`);
         }
       }
-      if (args.shareDir !== undefined && typeof args.shareDir !== "boolean") throw new Error("shareDir 须为布尔值");
     }
   }
 }

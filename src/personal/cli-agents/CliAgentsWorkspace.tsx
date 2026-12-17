@@ -6,8 +6,8 @@ import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
-import { isCliKey, type CliAnswerDecision, type CliDeviceView, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { api, desktop } from "../api";
+import { type CliAnswerDecision, type CliDeviceView, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
@@ -46,8 +46,6 @@ import { PastedTextPreviewPane } from "../components/PastedTextCards";
 
 const SELECTED_KEY = "nexbot.cliSelected";
 const SIDE_WIDTH_KEY = "nexagent.sideWidth";
-/** Set by the Agent inspector right before it opens a session here. */
-const OPEN_PANE_KEY = "nexbot.cliOpenPane";
 /** The right panel and the conversation never get narrower than these while dragging. */
 const SIDE_MIN = 320, CONVERSATION_MIN = 360;
 const PIN_MIN_WIDTH = 1024, SPACE_PEEK_MIN_WIDTH = 721;
@@ -82,17 +80,6 @@ function useMinWidth(minWidth: number): boolean {
 }
 
 type Selection = CliSessionKey | "timeline" | "tasks" | null;
-function readOpenPaneKey(): CliSessionKey | null {
-  try {
-    const raw = sessionStorage.getItem(OPEN_PANE_KEY);
-    if (!raw) return null;
-    const target = JSON.parse(raw) as { key?: unknown; at?: unknown } | null;
-    if (!target || !isCliKey(target.key) || typeof target.at !== "number") return null;
-    const age = Date.now() - target.at;
-    return age >= 0 && age <= 10_000 ? target.key : null;
-  } catch { return null; }
-}
-
 function readSelected(): Selection {
   try {
     const fromQuery = new URLSearchParams(location.search).get("select") as CliSessionKey | null;
@@ -172,20 +159,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
     pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
   const attention = review ? undefined : snapshot;
-  const [ownerConfirm, setOwnerConfirm] = useState<{ key: CliSessionKey; bot?: CliBotChoice } | null>(null);
   const [dispatchCancel, setDispatchCancel] = useState<{ key: CliSessionKey; title: string } | null>(null);
-  const saveOwner = async (key: CliSessionKey, bot?: CliBotChoice) => {
-    setOwnerConfirm(null);
-    setActionError("");
-    try {
-      if (bot) await api("bots/sessions/link", { botId: bot.id, key });
-      else await api("bots/sessions/unlink", { key });
-    } catch (cause) { setActionError(cliErrorText(cause)); }
-  };
-  const changeOwner = (key: CliSessionKey, bot?: CliBotChoice) => {
-    if (attention?.byKey.get(key)?.dispatch) setOwnerConfirm({ key, bot });
-    else void saveOwner(key, bot);
-  };
   const confirmCancelDispatch = (key: CliSessionKey, title: string) => {
     setDispatchCancel({ key, title });
   };
@@ -220,9 +194,8 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
   })), [sessions, listMeta, teams.index]);
   const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
-  const [openPaneKey] = useState(readOpenPaneKey);
   const [selection, setSelectedKey] = useState<Selection>(() => {
-    const initial = openPaneKey ?? readSelected();
+    const initial = readSelected();
     return initial === "timeline" && !canViewTimeline ? null : initial;
   });
   const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: CliSessionView, value?: { title?: string; row?: WorkbenchMeta; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
@@ -269,9 +242,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     reload,
     (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
   );
-  // A session opened from an Agent's inspector lands on its pane, also when this workspace mounts for it.
-  const [mobileView, setMobileView] = useState<"list" | "pane">(openPaneKey ? "pane" : "list");
-  useEffect(() => { try { sessionStorage.removeItem(OPEN_PANE_KEY); } catch { /* storage unavailable */ } }, []);
+  const [mobileView, setMobileView] = useState<"list" | "pane">("list");
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
@@ -313,16 +284,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     window.addEventListener("keydown", switchSession);
     return () => window.removeEventListener("keydown", switchSession);
   }, [active, listMounted, select, selectedKey]);
-  // An Agent's inspector opens one of its sessions here.
-  useEffect(() => {
-    const pick = (event: Event) => {
-      const key = (event as CustomEvent<unknown>).detail;
-      try { sessionStorage.removeItem(OPEN_PANE_KEY); } catch { /* storage unavailable */ }
-      if (typeof key === "string" && key) select(key as CliSessionKey);
-    };
-    window.addEventListener("nex-cli-select", pick);
-    return () => window.removeEventListener("nex-cli-select", pick);
-  }, [select]);
 
   const canForkCliSession = useCallback((target: CliSessionView, dev: CliDeviceView | undefined) => {
     if (isLaunchKey(target.key)) return false;
@@ -588,8 +549,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
         back={listBack}
         groups={groups}
         attention={attention}
-        bots={bots}
-        onChangeOwner={changeOwner}
         onCancelDispatch={confirmCancelDispatch}
         onVisibleOrder={keys => { visibleOrder.current = keys; }}
         emptyMessage={reading ?? (!groups.length && !error ? "还没有电脑接入" : undefined)}
@@ -687,7 +646,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   attention={paneAttention}
                   bots={bots}
                   onOpenBot={onOpenBot}
-                  onChangeOwner={changeOwner}
                   onCancelDispatch={confirmCancelDispatch}
                   reportDraft={!!attention && status === "open"}
                   device={selectedDevice}
@@ -806,7 +764,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       attention={isPinned ? attention?.byKey.get(side.key) : undefined}
                       bots={isPinned ? bots : undefined}
                       onOpenBot={isPinned ? onOpenBot : undefined}
-                      onChangeOwner={isPinned ? changeOwner : undefined}
                       onCancelDispatch={isPinned ? confirmCancelDispatch : undefined}
                       title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
                       stream={stream}
@@ -860,10 +817,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
           onForked={(botId, conversationId) => { setForking(null); onOpenTopic(botId, conversationId); }}
         />
       ) : null}
-      {ownerConfirm && <ConfirmDialog open
-        title={ownerConfirm.bot ? "更换负责 Bot" : "取消关联"}
-        description={ownerConfirm.bot ? `当前派活会被取消，改由 ${ownerConfirm.bot.name} 负责？` : "当前派活会被取消，确认取消关联？"}
-        onClose={() => setOwnerConfirm(null)} onConfirm={() => saveOwner(ownerConfirm.key, ownerConfirm.bot)}/>}
       {dispatchCancel && <ConfirmDialog open
         title="取消派活"
         description={dispatchCancel.title ? `取消派活「${dispatchCancel.title}」？` : "取消当前派活？"}

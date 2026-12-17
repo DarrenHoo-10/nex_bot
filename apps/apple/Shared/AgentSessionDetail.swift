@@ -273,12 +273,8 @@ struct AgentSessionDetail: View {
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
     @State private var dismissedRequests: Set<String> = []
-    @State private var ownerPickerOpen = false
-    @State private var queuedOwnerBot: Bot?
-    @State private var confirmingReassignBot: Bot?
-    @State private var confirmingUnlink = false
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
-    @State private var ownerActionError = ""
+    @State private var actionError = ""
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
@@ -321,7 +317,7 @@ struct AgentSessionDetail: View {
                 )
             } catch {
                 pending.removeAll { $0.id == entry.id }
-                ownerActionError = CliErrorText.text(for: error, fallback: "发送失败")
+                actionError = CliErrorText.text(for: error, fallback: "发送失败")
             }
         }
     }
@@ -381,50 +377,8 @@ struct AgentSessionDetail: View {
             executionTarget = nil
             if inspectorTab == .execution { inspectorTab = .git }
             teamPanelOpen = false
-            ownerPickerOpen = false
-            queuedOwnerBot = nil
-            confirmingReassignBot = nil
-            confirmingUnlink = false
             confirmingCancelDispatch = nil
-            ownerActionError = ""
-        }
-        .sheet(isPresented: $ownerPickerOpen, onDismiss: {
-            if let bot = queuedOwnerBot {
-                queuedOwnerBot = nil
-                handleOwnerPick(bot)
-            }
-        }) {
-            let view = model.attention?.byKey[key]
-            AgentOwnerPickerSheet(
-                title: view?.owner != nil ? "改由…负责" : "设置负责 Bot",
-                bots: workspace.state?.bots ?? [],
-                currentBotId: view?.owner?.botId ?? view?.dispatch?.botId
-            ) { bot in
-                queuedOwnerBot = bot
-            }
-            .environment(workspace)
-        }
-        .alert(
-            "更换负责 Bot",
-            isPresented: Binding(get: { confirmingReassignBot != nil }, set: { if !$0 { confirmingReassignBot = nil } }),
-            presenting: confirmingReassignBot
-        ) { bot in
-            Button("取消", role: .cancel) { confirmingReassignBot = nil }
-            Button("确认") {
-                confirmingReassignBot = nil
-                performLinkOwner(bot)
-            }
-        } message: { bot in
-            Text("当前派活会被取消，改由 \(bot.name) 负责？")
-        }
-        .alert("取消关联", isPresented: $confirmingUnlink) {
-            Button("取消", role: .cancel) { confirmingUnlink = false }
-            Button("确认", role: .destructive) {
-                confirmingUnlink = false
-                performUnlinkOwner()
-            }
-        } message: {
-            Text("当前派活会被取消，确认取消关联？")
+            actionError = ""
         }
         .alert(
             "取消派活",
@@ -442,7 +396,7 @@ struct AgentSessionDetail: View {
         }
         #if os(iOS)
         .background {
-            if executionTarget == nil && !sidePaneOpen && !teamPanelOpen && !forking && !ownerPickerOpen && confirmingReassignBot == nil && !confirmingUnlink && confirmingCancelDispatch == nil {
+            if executionTarget == nil && !sidePaneOpen && !teamPanelOpen && !forking && confirmingCancelDispatch == nil {
                 Group {
                     Button("") { stepDetailSession(1) }
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
@@ -491,37 +445,11 @@ struct AgentSessionDetail: View {
         teamPanelOpen = false
     }
 
-    private func handleOwnerPick(_ bot: Bot) {
-        if let dispatch = model.attention?.byKey[key]?.dispatch, dispatch.botId != bot.id {
-            confirmingReassignBot = bot
-        } else {
-            performLinkOwner(bot)
-        }
-    }
-
-    private func performLinkOwner(_ bot: Bot) {
-        let targetKey = key
-        Task {
-            ownerActionError = ""
-            do { try await model.linkOwner(key: targetKey, botId: bot.id) }
-            catch { ownerActionError = CliErrorText.text(for: error) }
-        }
-    }
-
-    private func performUnlinkOwner() {
-        let targetKey = key
-        Task {
-            ownerActionError = ""
-            do { try await model.unlinkOwner(key: targetKey) }
-            catch { ownerActionError = CliErrorText.text(for: error) }
-        }
-    }
-
     private func performCancelDispatch(_ dispatchId: String) {
         Task {
-            ownerActionError = ""
+            actionError = ""
             do { try await model.cancelDispatch(id: dispatchId) }
-            catch { ownerActionError = CliErrorText.text(for: error) }
+            catch { actionError = CliErrorText.text(for: error) }
         }
     }
 
@@ -642,31 +570,24 @@ struct AgentSessionDetail: View {
             #if os(macOS)
             macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.flatMap(Self.launchStatus))
             #endif
-            if !CliLaunches.isLaunchKey(key), let view = model.attention?.byKey[key], view.owner != nil || view.dispatch != nil {
-                AgentSessionOwnerBar(
+            if !CliLaunches.isLaunchKey(key), let view = model.attention?.byKey[key], let dispatch = view.dispatch {
+                AgentDispatchBar(
                     view: view,
+                    dispatch: dispatch,
                     asked: pendingCards.count,
                     bots: workspace.state?.bots ?? [],
                     onOpenBot: openAssistant,
-                    onRequestChangeOwner: { ownerPickerOpen = true },
-                    onUnlink: {
-                        if view.dispatch != nil {
-                            confirmingUnlink = true
-                        } else {
-                            performUnlinkOwner()
-                        }
-                    },
-                    onCancelDispatch: view.dispatch.map { dispatch in { confirmingCancelDispatch = dispatch } }
+                    onCancelDispatch: { confirmingCancelDispatch = dispatch }
                 )
             }
-            if !ownerActionError.isEmpty {
+            if !actionError.isEmpty {
                 HStack(spacing: 8) {
-                    Text(ownerActionError)
+                    Text(actionError)
                         .font(.caption)
                         .foregroundStyle(Theme.danger)
                     Spacer(minLength: 4)
                     Button {
-                        ownerActionError = ""
+                        actionError = ""
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))

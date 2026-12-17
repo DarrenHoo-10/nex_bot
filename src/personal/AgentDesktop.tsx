@@ -34,7 +34,6 @@ import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, SettingsPage, type SettingsC
 import { ProviderSettings } from "./ProviderSettings";
 import { AvatarPicker } from "./components/AvatarPicker";
 import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialog";
-import { BotWorkLinks } from "./components/BotWorkLinks";
 import { firstCreatedBotId } from "./avatars/appearance";
 import { AgentAvatar as Avatar } from "./components/AgentAvatar";
 import type { TodoItem } from "../../shared/personal-todos";
@@ -2034,13 +2033,6 @@ export function AgentDesktop() {
     if (target === "todo" || target === "library") { setPage(target); setSidebarOpen(false); }
     else openSettings();
   };
-  /** Opens an Agent session from the inspector: a mounted workspace hears the event, a new one reads the stored key. */
-  const openCliSession = (key: string) => {
-    try { sessionStorage.setItem("nexbot.cliOpenPane", JSON.stringify({ key, at: Date.now() })); } catch { /* storage unavailable */ }
-    try { localStorage.setItem("nexbot.cliSelected", key); } catch { /* storage unavailable */ }
-    navigate("cli");
-    window.dispatchEvent(new CustomEvent("nex-cli-select", { detail: key }));
-  };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
   const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
   const agentWaiting = state.cliAgents?.waiting ?? 0;
@@ -2311,7 +2303,6 @@ export function AgentDesktop() {
       <div className="inspector-content">
         {tab === "profile" ? <>
           {panelOpen && summary && <InspectorTodos key={botId} owner={botId} today={summary.date} revise={reviseTodo} cache={todoCache} openTodo={openTodo}/>}
-          {panelOpen && <BotWorkLinks botId={botId} onChanged={reload} onOpenSession={agentSection ? openCliSession : undefined}/>}
           {openJobs.length > 0 ? <>
             <h2>后台任务</h2>
             <div className="job-list" aria-label="后台任务列表">

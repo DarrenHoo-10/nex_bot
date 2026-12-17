@@ -1,8 +1,7 @@
 // Assistant broker tools for Agent sessions: cli.list, cli.read, cli.start,
 // cli.send, cli.interrupt and cli.review. The bot is the actor, so the
 // same device checks, operation records and audit rows as the web client apply.
-// Which Agent may drive which session, and the dispatches a titled cli.send opens,
-// are decided in bot-links.ts.
+// The dispatches a titled cli.send opens are kept in bot-links.ts; every Agent may drive every session.
 import { createHash } from "node:crypto";
 import { CLI_ERROR_TEXT, type CliItem } from "../../../shared/cli-agents.ts";
 import type { Row } from "../store.ts";
@@ -117,15 +116,15 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         const { devices, sessions } = hub.list();
         const only = typeof args.deviceId === "string" ? args.deviceId : undefined;
         const visible = sessions.filter((session) => !session.hidden && (!only || session.deviceId === only));
-        // An Agent with projects sees its own sessions; each one names the Agent responsible and its open dispatch.
-        const entries = links ? links.listFor(botId, visible) : visible.map((session) => ({ session, owner: undefined, dispatch: undefined }));
+        // Every Agent sees every session, with the open dispatch on it (who sent it) if any.
+        const entries = links ? links.listFor(visible) : visible.map((session) => ({ session, dispatch: undefined }));
         return {
           devices: devices.filter((device) => !only || device.id === only).map((device) => ({ id: device.id, name: device.name, online: device.online, engines: device.cliAgents?.engines ?? [] })),
-          sessions: entries.slice(0, LIST_MAX).map(({ session, owner, dispatch }) => ({
+          sessions: entries.slice(0, LIST_MAX).map(({ session, dispatch }) => ({
             key: session.key, deviceId: session.deviceId, engine: session.engine, title: cut(session.title, 120).text, cwd: session.cwd,
             state: session.state, ...(session.waitingFor ? { waitingFor: cut(session.waitingFor, 200).text } : {}), ...(session.liveIn ? { liveIn: session.liveIn } : {}),
             online: session.online, lastActivityAt: session.lastActivityAt,
-            ...(owner ? { owner } : {}), ...(dispatch ? { dispatch: { ...dispatch, title: cut(dispatch.title, 120).text } } : {}),
+            ...(dispatch ? { dispatch: { ...dispatch, title: cut(dispatch.title, 120).text } } : {}),
           })),
           total: entries.length,
         };
@@ -139,7 +138,6 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         const deviceId = String(args.deviceId), engine = args.engine as "claude" | "codex", rawCwd = String(args.cwd);
         if (hasDotSegment(rawCwd)) throw new Error("目录不能包含 . 或 .. 段");
         const cwd = normalizeCwd(rawCwd);
-        links?.checkStart(botId, deviceId, cwd);
         if (args.worktree === true) {
           const baseBranch = typeof args.baseBranch === "string" ? args.baseBranch : undefined;
           if (baseBranch) hub.requireFeature(deviceId, "gitBranch");
@@ -147,12 +145,10 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
           const branch = typeof args.branch === "string" ? args.branch : defaultWorktreeBranch(store, call, requestId);
           store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}) });
           const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, {}, baseBranch);
-          links?.link(botId, started.key, "started");
           return { started: true, key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}), branch };
         }
         store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd });
         const started = await hub.start(actor, deviceId, engine, cwd);
-        links?.link(botId, started.key, "started");
         return { started: true, key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}) };
       }
       const key = String(args.key);
@@ -174,7 +170,6 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         if (!links) throw new Error("能力尚未配置");
         const verdict = String(args.verdict);
         if (verdict === "rework") {
-          links.checkWrite(botId, key);
           if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
           await guard?.wait(key, { shouldAbort: isTaskStopped });
           if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
@@ -185,11 +180,9 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
       }
       if (action === "cli.send") {
         const body = String(args.text);
-        links?.checkWrite(botId, key);
         if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
         await guard?.wait(key, { shouldAbort: isTaskStopped });
         if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
-        links?.checkWrite(botId, key);
         if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log
@@ -200,7 +193,6 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         await hub.send(actor, key, body);
         return { sent: true, key };
       }
-      links?.checkWrite(botId, key);
       store.audit("cli.interrupt", "cli_session", key, detail);
       await hub.interrupt(actor, key);
       return { interrupted: true, key };

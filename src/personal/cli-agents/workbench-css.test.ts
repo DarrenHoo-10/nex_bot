@@ -14,7 +14,7 @@ function rule(selector: string, source = css): string {
 }
 
 describe("workbench tree styles", () => {
-  it("reserves four characters for titles and lets project context yield to fixed-size status and owner marks", () => {
+  it("reserves four characters for titles and lets project context yield to fixed-size status and Bot marks", () => {
     const title = rule(".na-stage .cli-app .cli-row-title");
     expect(title).toContain("min-width:4em!important");
     expect(title).toContain("text-overflow:ellipsis");

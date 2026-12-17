@@ -319,9 +319,6 @@ struct AgentSessionList: View {
     @State private var actionError = ""
     /// the device whose projects the manager sheet is open for
     @State private var managingDevice: String?
-    @State private var ownerPickerSession: CliSession?
-    @State private var queuedOwnerPick: (key: CliSessionKey, bot: Bot)?
-    @State private var confirmingReassign: (key: CliSessionKey, bot: Bot)?
     @State private var confirmingCancelDispatch: (key: CliSessionKey, title: String)?
     #if os(macOS)
     private struct PeekAnchor: Hashable {
@@ -1056,7 +1053,7 @@ struct AgentSessionList: View {
         return withDirectoryDialogs(keyed)
     }
 
-    /// The rename, archive, delete, ID, owner and dispatch dialogs and the project and peek sheets of the directory.
+    /// The rename, archive, delete, ID and dispatch dialogs and the project and peek sheets of the directory.
     private func withDirectoryDialogs<Content: View>(_ content: Content) -> some View {
         content
             .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -1122,39 +1119,6 @@ struct AgentSessionList: View {
                     }
                 }
             }
-            .sheet(item: $ownerPickerSession, onDismiss: {
-                if let picked = queuedOwnerPick {
-                    queuedOwnerPick = nil
-                    handleOwnerPick(key: picked.key, bot: picked.bot)
-                }
-            }) { target in
-                let view = model.attention?.byKey[target.key]
-                let picker = AgentOwnerPickerSheet(
-                    title: view?.owner != nil ? "改由…负责" : "设置负责 Bot",
-                    bots: workspace?.state?.bots ?? [],
-                    currentBotId: view?.owner?.botId ?? view?.dispatch?.botId
-                ) { bot in
-                    queuedOwnerPick = (target.key, bot)
-                }
-                if let workspace {
-                    picker.environment(workspace)
-                } else {
-                    picker
-                }
-            }
-            .alert(
-                "更换负责 Bot",
-                isPresented: Binding(get: { confirmingReassign != nil }, set: { if !$0 { confirmingReassign = nil } }),
-                presenting: confirmingReassign
-            ) { target in
-                Button("取消", role: .cancel) { confirmingReassign = nil }
-                Button("确认") {
-                    confirmingReassign = nil
-                    performLinkOwner(key: target.key, bot: target.bot)
-                }
-            } message: { target in
-                Text("当前派活会被取消，改由 \(target.bot.name) 负责？")
-            }
             .alert(
                 "取消派活",
                 isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
@@ -1196,7 +1160,7 @@ struct AgentSessionList: View {
     private var hasModalOpen: Bool {
         let base = renaming != nil || confirmingArchive != nil || confirmingDelete != nil
             || showingID != nil || managingDevice != nil
-            || ownerPickerSession != nil || confirmingReassign != nil || confirmingCancelDispatch != nil
+            || confirmingCancelDispatch != nil
         #if os(macOS)
         return base || fallbackPeek != nil
         #else
@@ -1221,23 +1185,6 @@ struct AgentSessionList: View {
         onSelect(next)
     }
     #endif
-
-    private func handleOwnerPick(key: CliSessionKey, bot: Bot) {
-        if let dispatch = model.attention?.byKey[key]?.dispatch, dispatch.botId != bot.id {
-            confirmingReassign = (key, bot)
-        } else {
-            performLinkOwner(key: key, bot: bot)
-        }
-    }
-
-    private func performLinkOwner(key: CliSessionKey, bot: Bot) {
-        Task {
-            actionBusy = true; defer { actionBusy = false }
-            actionError = ""
-            do { try await model.linkOwner(key: key, botId: bot.id) }
-            catch { actionError = CliErrorText.text(for: error) }
-        }
-    }
 
     private func performCancelDispatch(key: CliSessionKey) {
         Task {
@@ -1523,25 +1470,13 @@ struct AgentSessionList: View {
             } label: { Label("删除会话", systemImage: "trash") }
             .disabled(manageBlocked)
         } else {
-            if model.attention != nil, !CliLaunches.isLaunchKey(session.key) {
-                let view = model.attention?.byKey[session.key]
-                let currentBotId = view?.owner?.botId ?? view?.dispatch?.botId
-                let hasChoices = !CliAttention.ownerChoices(bots: workspace?.state?.bots ?? [], excluding: currentBotId).isEmpty
-                Button {
-                    ownerPickerSession = session
+            if !CliLaunches.isLaunchKey(session.key), let dispatch = model.attention?.byKey[session.key]?.dispatch {
+                Button(role: .destructive) {
+                    confirmingCancelDispatch = (session.key, dispatch.title)
                 } label: {
-                    Label(view?.owner != nil ? "改由…负责" : "设置负责 Bot…", systemImage: "person.crop.circle")
+                    Label("取消派活", systemImage: "xmark.circle")
                 }
-                .disabled(!hasChoices || actionBusy)
-
-                if let dispatch = view?.dispatch {
-                    Button(role: .destructive) {
-                        confirmingCancelDispatch = (session.key, dispatch.title)
-                    } label: {
-                        Label("取消派活", systemImage: "xmark.circle")
-                    }
-                    .disabled(actionBusy)
-                }
+                .disabled(actionBusy)
 
                 Divider()
             }

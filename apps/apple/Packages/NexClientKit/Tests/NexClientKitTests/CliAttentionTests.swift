@@ -1,7 +1,7 @@
 import XCTest
 @testable import NexClientKit
 
-// Agent area: attention message parsing, badges, keyboard stepping, owner choices,
+// Agent area: attention message parsing, badges, keyboard stepping,
 // the draft endpoint and model lifecycle.
 final class CliAttentionTests: XCTestCase {
     private func parse(_ object: [String: Any]) throws -> CliServerMessage? {
@@ -14,7 +14,6 @@ final class CliAttentionTests: XCTestCase {
         phase: CliAttentionPhase,
         rank: Int? = nil,
         since: Int = 100,
-        owner: CliAttentionOwner? = nil,
         dispatch: CliAttentionDispatch? = nil,
         error: String? = nil
     ) -> CliAttentionView {
@@ -24,7 +23,7 @@ final class CliAttentionTests: XCTestCase {
         ]
         let r = rank ?? defaultRanks[phase] ?? 40
         let counted = phase == .error || phase == .needsYou || phase == .decide
-        return CliAttentionView(key: key, phase: phase, rank: r, counted: counted, since: since, owner: owner, dispatch: dispatch, error: error)
+        return CliAttentionView(key: key, phase: phase, rank: r, counted: counted, since: since, dispatch: dispatch, error: error)
     }
 
     // MARK: Parsing
@@ -41,6 +40,7 @@ final class CliAttentionTests: XCTestCase {
                     "rank": 0,
                     "counted": true,
                     "since": 1000,
+                    // older Cores still send `owner`; it is ignored
                     "owner": ["botId": "b1", "name": "阿青", "origin": "linked"],
                     "error": "执行超时",
                 ],
@@ -57,7 +57,6 @@ final class CliAttentionTests: XCTestCase {
                     "rank": 11,
                     "counted": true,
                     "since": 1002,
-                    "owner": ["botId": "b2", "name": "主理人", "origin": "project"],
                     "dispatch": [
                         "id": "disp-1",
                         "botId": "b2",
@@ -101,12 +100,10 @@ final class CliAttentionTests: XCTestCase {
         let err = sessions[0]
         XCTAssertEqual(err.phase, .error)
         XCTAssertEqual(err.error, "执行超时")
-        XCTAssertEqual(err.owner, CliAttentionOwner(botId: "b1", name: "阿青", origin: .linked))
         XCTAssertNil(err.dispatch)
 
         let decide = sessions[1]
         XCTAssertEqual(decide.phase, .decide)
-        XCTAssertEqual(decide.owner?.origin, .project)
         XCTAssertEqual(decide.dispatch?.id, "disp-1")
         XCTAssertEqual(decide.dispatch?.status, .needsUser)
         XCTAssertEqual(decide.dispatch?.reworkCount, 1)
@@ -115,7 +112,6 @@ final class CliAttentionTests: XCTestCase {
 
         let minimal = sessions[2]
         XCTAssertEqual(minimal.phase, .done)
-        XCTAssertNil(minimal.owner)
         XCTAssertNil(minimal.dispatch)
         XCTAssertNil(minimal.error)
 
@@ -168,7 +164,7 @@ final class CliAttentionTests: XCTestCase {
         XCTAssertNil(CliAttention.badge(for: view("k", phase: .idle)))
     }
 
-    // MARK: Keyboard stepping & owner choices
+    // MARK: Keyboard stepping
 
     func testStepSessionCyclesVisibleKeysAndWraps() {
         let keys = ["k1", "k2", "k3"]
@@ -179,14 +175,6 @@ final class CliAttentionTests: XCTestCase {
         XCTAssertEqual(CliAttention.stepSession(visibleKeys: keys, selectedKey: nil, delta: -1), "k3")
         XCTAssertEqual(CliAttention.stepSession(visibleKeys: keys, selectedKey: "missing", delta: -1), "k3")
         XCTAssertNil(CliAttention.stepSession(visibleKeys: [], selectedKey: "k1", delta: 1))
-    }
-
-    func testOwnerChoicesExcludesCurrentAndKeepsOrder() {
-        let b1 = Bot(row: ["id": "other", "name": "小林"])
-        let b2 = Bot(row: ["id": "owner", "name": "阿青"])
-        let b3 = Bot(row: ["id": "third", "name": "老周"])
-        let choices = CliAttention.ownerChoices(bots: [b1, b2, b3], excluding: "owner")
-        XCTAssertEqual(choices.map(\.id), ["other", "third"])
     }
 
     // MARK: HTTP client endpoints
