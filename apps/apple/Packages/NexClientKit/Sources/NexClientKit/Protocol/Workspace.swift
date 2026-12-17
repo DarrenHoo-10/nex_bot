@@ -167,6 +167,8 @@ public struct WorkspaceState: Codable, Sendable {
     public var todoSummary: TodoSummary?
     /// Agent mode waiting/running summary (`cliAgents`); nil on older Cores.
     public var cliAgents: CliAgentsSummary?
+    /// Present only when this Core can send iOS alerts.
+    public var apnsTopic: String?
     /// True for the Core's primary/admin workspace; false for isolated non-admin account workspaces.
     public var workspaceAdmin: Bool = false
     /// Feishu connection state (job, user auth, apps). Nil on older Cores.
@@ -225,6 +227,7 @@ public struct WorkspaceState: Codable, Sendable {
         connectorMonitors = (try? c.decodeIfPresent([ConnectorMonitor].self, forKey: .init("connectorMonitors"))) ?? []
         todoSummary = try? c.decodeIfPresent(TodoSummary.self, forKey: .init("todoSummary"))
         cliAgents = try? c.decodeIfPresent(CliAgentsSummary.self, forKey: .init("cliAgents"))
+        apnsTopic = c.lenient(.init("apnsTopic"))?.stringValue
         workspaceAdmin = c.lenient(.init("workspaceAdmin"))?.boolValue ?? false
         wecom = try c.decodeIfPresent(WecomState.self, forKey: .init("wecom"))
         feishu = object("feishu").map(FeishuState.init)

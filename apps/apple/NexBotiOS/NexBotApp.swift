@@ -3,6 +3,7 @@ import NexClientKit
 
 @main
 struct NexBotApp: App {
+    @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var appDelegate
     @State private var model = AppModel()
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
     @Environment(\.scenePhase) private var scenePhase

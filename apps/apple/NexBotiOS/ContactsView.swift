@@ -448,6 +448,12 @@ struct ContactsView: View {
             }
             .contextMenu {
                 pinButton(bot)
+                if RemoteNotifications.shared.enabled {
+                    let on = RemoteNotifications.shared.replyBotIDs.contains(bot.id)
+                    Button { RemoteNotifications.shared.toggleReply(bot.id) } label: {
+                        Label(on ? "关闭回复提醒" : "开启回复提醒", systemImage: on ? "bell.slash" : "bell")
+                    }
+                }
                 Button { nav.openAgentDetail(bot.id) } label: { Label("助手详情", systemImage: "info.circle") }
             }
         }

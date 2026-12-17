@@ -948,6 +948,22 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliAttentionSchema);
       this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=100")) this.transaction(() => {
+      const schema = `CREATE TABLE apns_devices (
+        token_hash TEXT PRIMARY KEY, token_ciphertext TEXT NOT NULL,
+        workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES user_sessions(id) ON DELETE CASCADE,
+        device_id TEXT NOT NULL, platform TEXT NOT NULL CHECK(platform='ios'),
+        environment TEXT NOT NULL CHECK(environment IN ('sandbox','production')), bundle_id TEXT NOT NULL,
+        cli_enabled INTEGER NOT NULL, reply_bot_ids TEXT NOT NULL CHECK(json_valid(reply_bot_ids)),
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_error TEXT, retry_after INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(workspace_id, owner_user_id, device_id, bundle_id, environment)
+      ) STRICT;
+      CREATE TRIGGER apns_revoke AFTER UPDATE OF revoked_at ON user_sessions WHEN NEW.revoked_at IS NOT NULL
+        BEGIN DELETE FROM apns_devices WHERE session_id=NEW.id; END;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 100, checksum: hash(schema), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }

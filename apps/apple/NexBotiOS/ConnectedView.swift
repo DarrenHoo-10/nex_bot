@@ -62,7 +62,14 @@ struct ConnectedView: View {
         sceneBoundContacts
             .onChange(of: model.credential?.token, initial: false, handleTokenChange)
             .onAppear(perform: configureLifecycle)
-            .onDisappear { if model.workspace !== workspace { agents.stop() } }
+            .onChange(of: workspace.state?.sync.bootId) { _, _ in syncPush() }
+            .onDisappear {
+                if model.workspace !== workspace {
+                    agents.stop()
+                    RemoteNotifications.shared.stop()
+                    AgentNotifier.shared.disconnect()
+                }
+            }
     }
 
     private var sceneBoundContacts: some View {
@@ -85,16 +92,19 @@ struct ConnectedView: View {
     }
 
     private func handleScenePhaseChange(_ previous: ScenePhase, _ next: ScenePhase) {
+        if next == .active { RemoteNotifications.shared.refreshAuthorization() }
         syncAgentStream(reconnect: previous == .background && next == .active)
     }
 
-    private func handleNotificationsChange(_: Bool, _: Bool) {
+    private func handleNotificationsChange(_: Bool, _ on: Bool) {
+        RemoteNotifications.shared.setCliEnabled(on)
         syncAgentStream()
     }
 
     private func handleTokenChange(_ old: String?, _ new: String?) {
         if new == nil { agents.stop(); return }
         if old != nil, old != new {
+            syncPush()
             syncAgentStream(reconnect: true, forceReplace: true)
         }
     }
@@ -117,6 +127,12 @@ struct ConnectedView: View {
             agents.invalidateCachedTranscripts(waitForScope: new == nil)
             if new != nil { syncAgentStream() }
         }
+    }
+
+    private func syncPush() {
+        guard model.workspace === workspace, workspace.state != nil, let session = model.credential?.sessionId else { return }
+        AgentNotifier.shared.ready(session: session)
+        RemoteNotifications.shared.connect(workspace, cliEnabled: agents.notificationsOn)
     }
 
     private func configureLifecycle() {
@@ -147,9 +163,14 @@ struct ConnectedView: View {
             agents.pendingNavigationKey = key
         }
         workspace.onNotify = { title, body, botID, kind in
+            let push = RemoteNotifications.shared
+            if kind == "reply" && push.enabled && !push.replyBotIDs.contains(botID) { return }
             AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
         }
-        Task { _ = await AgentNotifier.requestAuthorization() }
+        Task {
+            _ = await AgentNotifier.requestAuthorization()
+            syncPush()
+        }
         syncAgentStream()
     }
 

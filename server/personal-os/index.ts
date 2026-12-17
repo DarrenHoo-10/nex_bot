@@ -88,8 +88,11 @@ import { GroupChats } from "./groups.ts";
 import type { GroupJudge } from "./group-routing.ts";
 import {StockHistory} from "./stock-history.ts";
 import { StockFinance, stockConnectionFromEnv, type StockConnection } from "./stock-finance.ts";
+import type { ApnsProvider } from "./apns.ts";
+import { WorkspacePush } from "./push.ts";
 
 export interface AppOptions {
+  apns?: ApnsProvider;
   /** Omit to use the Core configuration. An injected provider is caller-owned; null explicitly disables dictation. */
   dictationProvider?: DictationProvider | null;
   /** Disposable test fixtures only: shorter live computer preview timers. */
@@ -154,7 +157,10 @@ export async function createPersonalApp(options: AppOptions) {
   };
   const changed = () => { sync.revision++; broadcast(); scheduleVaultWakeups?.(); };
   const vault = new Vault(store, changed);
+  const push = options.apns ? new WorkspacePush(store, options.apns, vault, async sessionId =>
+    identity ? identity.authorizeClient(sessionId) : !!clients.authenticateTokenSession(sessionId)) : undefined;
   const runtime = new TaskRuntime(store, changed);
+  if (push) runtime.onApproval = callId => push.approval(callId);
   runtime.vault = vault;
   runtime.piExtensionPaths = options.piExtensions;
   runtime.onStreamDelta = ({ botId, conversationId, ...delta }) => {
@@ -305,6 +311,7 @@ export async function createPersonalApp(options: AppOptions) {
   } else runtime.localTaskAllowed = task => wecom.authorization(task) !== false;
   agents.onPublished = (botId, publication) => {
     if (closing) return;
+    push?.published(publication.messageId);
     feishu.onPublished(botId,publication);
     wecom.scan();
     const unread = agents.contacts().reduce((count, bot) => count + Number(bot.unread_count), 0);
@@ -350,6 +357,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
   const cliSecrets = new CliSecretService(cliHub, store, vault, cliWorkbench);
+  push?.observe(cliHub, cliAttention);
   const cliTodos = new CliTodoService(cliHub, store, todos, { linuxCommand: () => linuxCommand() });
   const cliMemoryKb = new CliMemoryKbService(store, runtime.memory, cliHub);
   cliHub.setAutoContextProvider((cwd, prompt, signal) =>
@@ -606,6 +614,7 @@ export async function createPersonalApp(options: AppOptions) {
       onlineDevices: [...gateway.sockets.keys()],
       cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
+      ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
       ...(session.user_id === store.owner ? { todoSummary: todos.summary() } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
       dataDir: store.dir,
@@ -1051,6 +1060,18 @@ export async function createPersonalApp(options: AppOptions) {
         if (scope) incrementalStreams.set(response, scope);
         response.write(`id: ${event.cursor}\nevent: change\ndata: ${JSON.stringify(event)}\n\n`);
         response.once("close", () => { streams.delete(response); incrementalStreams.delete(response); }); return;
+      }
+      if (request.method === "POST" && (url.pathname === "/api/client/push/register" || url.pathname === "/api/client/push/unregister")) {
+        if (session.user_id !== store.owner || !session.client_name || !request.headers.authorization?.startsWith("Bearer ")
+          || request.headers["sec-fetch-site"] === "cross-site" || !request.headers["content-type"]?.startsWith("application/json")) {
+          throw new IdentityError(403, "仅限本人登录的客户端");
+        }
+        if (!push) { json(response, 200, { enabled: false }); return; }
+        const data = await body(request);
+        if ((await authenticate(token))?.id !== session.id) throw new IdentityError(401, "登录已失效");
+        if (url.pathname.endsWith("/unregister")) push.unregister(String(session.id));
+        else push.register(String(session.id), data);
+        json(response, 200, { enabled: true }); return;
       }
       if (url.pathname === "/api/clients" && request.method === "GET") {
         const list = clients.list();
@@ -1849,7 +1870,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { push?.close(); clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1900,9 +1921,9 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
+    closing = true; push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await closeDictation();
     await heartbeatJob;

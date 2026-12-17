@@ -130,8 +130,14 @@ public final class AppModel {
 
     /// Signs out: tells Core (best effort), deletes the credential, drops all cached content.
     public func logout() async {
+        #if os(iOS)
+        let pushClient = workspace?.state?.apnsTopic == nil ? nil : workspace?.client
+        #endif
         workspace?.clearTodoDrafts()
         workspace?.clearContent(); workspace?.stop(); workspace = nil; credential = nil
+        #if os(iOS)
+        try? await pushClient?.unregisterPush()
+        #endif
         await service.logout()
         hasSavedLogin = false
         phase = .loggedOut(error: nil)
