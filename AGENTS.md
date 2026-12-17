@@ -51,10 +51,15 @@ limits.
    interrupt it: back up data and config to `~/nexbot/backups/<release>-pre`,
    switch by pointing `run-core.py` at the new release and restarting the launchd
    job, roll back automatically on any failed check, and confirm data hashes are
-   unchanged. Reuse the newest `release/deployment-mac-air-*/` scripts in the main
-   checkout as the template. Verify over the public URL: the HTML and every
-   referenced asset match the local build byte for byte, `/health` is 200 and
-   unauthenticated API calls are 401.
+   unchanged. After a verified deploy, prune old artifacts on the Mac: remove
+   `~/nexbot/staging`, `staging-*`, `mirror-*`, and `prepare-*`, keep only the
+   active release plus the 5 newest entries in `~/nexbot/releases`, and keep
+   only the 5 newest `main-*-pre` backups in `~/nexbot/backups` (retaining
+   `manifest*` rollback snapshots and any special manual backups). Reuse the
+   newest `release/deployment-mac-air-*/` scripts in the main checkout as the
+   template. Verify over the public URL: the HTML and every referenced asset
+   match the local build byte for byte, `/health` is 200 and unauthenticated
+   API calls are 401.
 3. **Every client the change touches.** Web UI code is shared by Web, Windows
    (loaded from Core, and bundled in the installer) and Android (bundled in the
    APK). macOS and iOS are native SwiftUI in `apps/apple`: when a UI behaviour
