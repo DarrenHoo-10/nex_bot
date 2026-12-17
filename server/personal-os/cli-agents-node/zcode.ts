@@ -933,6 +933,7 @@ export class ZcodeScanner {
           title: row.title,
           state,
           liveIn: row.opened ? "desktop" : undefined,
+          ...(row.timeCreated > 0 ? { createdAt: row.timeCreated } : {}),
           lastActivityAt: row.timeUpdated,
           transcript: "",
         };

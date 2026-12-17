@@ -58,6 +58,8 @@ export interface CodexMeta {
   cliVersion?: string;
   /** `forked_from_id` of a thread made by `codex fork` or the app's fork */
   forkedFrom?: string;
+  /** epoch ms from `session_meta` timestamp */
+  createdAt?: number;
 }
 
 /** The cases that are not user conversations: subagents (including Guardian),
@@ -89,6 +91,8 @@ function parseMeta(record: Rec): CodexMeta | null {
   if (!payload || !id || !isCliNativeId(id)) return null;
   const git = asRec(payload.git);
   const forked = text(payload.forked_from_id);
+  const rawTs = text(payload.timestamp) ?? text(record.timestamp);
+  const parsedTs = rawTs ? Date.parse(rawTs) : NaN;
   return {
     id,
     forkedFrom: forked && forked !== id && isCliNativeId(forked) ? forked : undefined,
@@ -98,6 +102,7 @@ function parseMeta(record: Rec): CodexMeta | null {
     threadSource: text(payload.thread_source),
     gitBranch: text(git?.branch),
     cliVersion: text(payload.cli_version),
+    createdAt: Number.isFinite(parsedTs) && parsedTs > 0 ? Math.round(parsedTs) : undefined,
   };
 }
 
@@ -448,6 +453,7 @@ export class CodexScanner {
       title: clipUnits(title, CLI_LIMITS.title),
       state,
       lastActivityAt: Math.max(0, Math.round(tail.lastTimestamp ?? file.mtimeMs)),
+      ...(meta.createdAt !== undefined && meta.createdAt > 0 ? { createdAt: meta.createdAt } : {}),
       transcript: file.file,
     };
     if (meta.gitBranch) row.gitBranch = clipUnits(meta.gitBranch, CLI_LIMITS.gitBranch);

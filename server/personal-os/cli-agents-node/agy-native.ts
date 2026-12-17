@@ -99,7 +99,8 @@ function nativeSummaries(dir: string): { rows: AgyRecord[]; hiddenIds: Set<strin
     if (hasDepthCol) topConditions.push("COALESCE(nesting_depth, 0) = 0");
     if (hasParentsTable) topConditions.push("conversation_id NOT IN (SELECT conversation_id FROM conversation_parents)");
     const where = topConditions.length ? `WHERE ${topConditions.join(" AND ")}` : "";
-    const rows = db.prepare(`SELECT conversation_id, status, not_fully_idle, killed, title, workspace_uris, last_modified_time
+    const createdCol = columns.has("created_time") ? ", created_time" : columns.has("created_at") ? ", created_at" : "";
+    const rows = db.prepare(`SELECT conversation_id, status, not_fully_idle, killed, title, workspace_uris, last_modified_time${createdCol}
       FROM conversation_summaries ${where} ORDER BY last_modified_time DESC LIMIT ?`).all(RECENT);
     return { rows, hiddenIds };
   } catch {
@@ -175,7 +176,10 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
     if (!cwd && !desktop) return null;
     const transcript = await agyTranscript(dir, id, root);
     if (!transcript && !summary) return null;
-    const lastActivityAt = timestamp(id) || (transcript ? Math.trunc((await lstat(transcript).catch(() => null))?.mtimeMs ?? 0) : 0);
+    const transcriptInfo = transcript ? await lstat(transcript).catch(() => null) : null;
+    const lastActivityAt = timestamp(id) || Math.trunc(transcriptInfo?.mtimeMs ?? 0);
+    const createdAt = parseAgyTimestamp(summary?.created_time ?? summary?.created_at ?? fallback.CreatedAt)
+      || (transcriptInfo && transcriptInfo.birthtimeMs > 0 ? Math.trunc(transcriptInfo.birthtimeMs) : 0);
     const working = !summary?.killed && (summary?.status === "CASCADE_RUN_STATUS_RUNNING" || Boolean(summary?.not_fully_idle));
     if (!transcript && !working && !lastActivityAt) return null;
     const archived = await isAgyArchived(dir, id);
@@ -184,6 +188,7 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
       row: {
         engine: "agy", nativeId: id, cwd: cwd ?? "", configDir: dir, transcript, state: "stopped",
         title: clipUnits(agyString(summary?.title ?? fallback.Title) || path.basename(cwd ?? "") || "Antigravity", CLI_LIMITS.title),
+        ...(createdAt > 0 ? { createdAt } : {}),
         lastActivityAt,
         ...(archived && !working ? { archived: true } : {}),
       },

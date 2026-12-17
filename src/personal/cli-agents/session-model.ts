@@ -1,6 +1,6 @@
 // Pure helpers over the session rows Core sends: grouping, labels and what the
 // composer may do. No React, no network.
-import { CLI_ENGINES, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_ENGINES, compareSessionsByOrder, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView, type SortableCliSession } from "../../../shared/cli-agents";
 
 export const ENGINE_LABEL: Record<CliEngine, string> = { claude: "Claude", codex: "Codex", zcode: "ZCode", agy: "Antigravity" };
 /** The agent names the session list groups by. */
@@ -179,34 +179,23 @@ export function moveProject(saved: readonly string[], key: string, target: strin
   return rest;
 }
 
-type OrderableSession = Pick<CliSessionView, "key" | "createdAt" | "lastActivityAt">;
-
 /** Newest created session first; falls back to lastActivityAt (legacy Core / same-ms discovery) and key for stability. */
-export function byCreatedDesc(a: OrderableSession, b: OrderableSession): number {
+export function byCreatedDesc(a: Pick<SortableCliSession, "key" | "createdAt" | "lastActivityAt">, b: Pick<SortableCliSession, "key" | "createdAt" | "lastActivityAt">): number {
   const createdA = a.createdAt ?? a.lastActivityAt;
   const createdB = b.createdAt ?? b.lastActivityAt;
   return createdB - createdA || b.lastActivityAt - a.lastActivityAt || a.key.localeCompare(b.key);
 }
 
-/** Sessions in the user's order: unseen sessions go first (newest created first), known ones keep their saved order. */
-export function orderSessions<T extends OrderableSession>(rows: readonly T[], saved: readonly string[]): T[] {
-  if (!saved.length) return [...rows].sort(byCreatedDesc);
-  const at = new Map<string, number>();
-  for (let i = 0; i < saved.length; i++) if (!at.has(saved[i])) at.set(saved[i], i);
-  const fresh = rows.filter((row) => !at.has(row.key)).sort(byCreatedDesc);
-  const known = rows.filter((row) => at.has(row.key)).sort((a, b) => at.get(a.key)! - at.get(b.key)!);
-  return [...fresh, ...known];
+/** Sessions ordered by user-defined sortOrder (descending) when present, falling back to createdAt descending. */
+export function orderSessions<T extends SortableCliSession>(rows: readonly T[], overrides?: ReadonlyMap<CliSessionKey, number>): T[] {
+  const withOrder = overrides?.size
+    ? (row: T): SortableCliSession => {
+      const ov = overrides.get(row.key);
+      return ov === undefined ? row : { ...row, sortOrder: ov };
+    }
+    : (row: T): SortableCliSession => row;
+  return [...rows].sort((a, b) => compareSessionsByOrder(withOrder(a), withOrder(b)));
 }
-
-/** The saved session order after `rows` were shown: unseen sessions go in front (newest created first), known ones stay put. */
-export function rememberSessions(rows: readonly OrderableSession[], saved: readonly string[], max = 2000): string[] {
-  const known = new Set(saved);
-  const fresh = rows.filter((row) => !known.has(row.key)).sort(byCreatedDesc).map((row) => row.key);
-  return fresh.length ? [...fresh, ...saved].slice(0, max) : [...saved];
-}
-
-/** The saved session order with `key` dropped before or after `target`. */
-export const moveSession = moveProject;
 
 /** Projects whose sessions are hidden from the list per device; the device-level
  * project manager and the archive view still list and restore them. */

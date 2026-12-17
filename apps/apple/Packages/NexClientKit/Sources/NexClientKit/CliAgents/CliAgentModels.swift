@@ -102,8 +102,10 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     /// Last permission mode Core started or continued this session with, when known.
     public var permissions: CliPermissionMode?
     public var commands: [ChatSkill] = []
-    /// Epoch milliseconds when Core first recorded this session; absent on legacy Core.
+    /// Epoch milliseconds when the session was created (falls back to Core `first_seen_at` when unreported).
     public var createdAt: Int? = nil
+    /// User-defined sort score (higher = earlier); when nil, sessions sort by `createdAt` descending.
+    public var sortOrder: Double? = nil
     /// Epoch milliseconds.
     public var lastActivityAt: Int
     /// True when the native harness has archived this session.
@@ -124,19 +126,19 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
     public init(key: CliSessionKey, deviceId: String, hidden: Bool = false, archived: Bool = false, online: Bool = true, engine: CliEngine = .claude, nativeId: String,
                 configDir: String = "", cwd: String, title: String = "", gitBranch: String? = nil, state: CliSessionState = .idle,
                 waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, cliVersion: String? = nil,
-                lastActivityAt: Int = 0, createdAt: Int? = nil, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
+                lastActivityAt: Int = 0, createdAt: Int? = nil, sortOrder: Double? = nil, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
                 telemetry: CliSessionTelemetry? = nil, sendVia: String? = nil,
                 forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil) {
         self.key = key; self.deviceId = deviceId; self.hidden = hidden; self.archived = archived; self.online = online; self.engine = engine; self.nativeId = nativeId
         self.configDir = configDir; self.cwd = cwd; self.title = title; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
-        self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt
+        self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt; self.sortOrder = sortOrder
         self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.telemetry = telemetry; self.sendVia = sendVia
         self.forkOf = forkOf; self.sideOf = sideOf; self.permissions = permissions
     }
 
     enum CodingKeys: String, CodingKey {
         case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model
-        case cliVersion, createdAt, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands
+        case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, sideOf, permissions, commands
     }
 
     public init(from decoder: Decoder) throws {
@@ -160,6 +162,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Decodable {
         model = try c.decodeIfPresent(String.self, forKey: .model)
         cliVersion = try c.decodeIfPresent(String.self, forKey: .cliVersion)
         createdAt = try? c.decodeIfPresent(Int.self, forKey: .createdAt)
+        sortOrder = try? c.decodeIfPresent(Double.self, forKey: .sortOrder)
         lastActivityAt = try c.decode(Int.self, forKey: .lastActivityAt)
         writerUnknown = try c.decodeIfPresent(Bool.self, forKey: .writerUnknown) ?? false
         repoRoot = try? c.decodeIfPresent(String.self, forKey: .repoRoot)
@@ -947,5 +950,23 @@ public enum CliServerMessage: Sendable {
         case "pong": return .pong
         default: return nil
         }
+    }
+}
+
+public struct CliSessionSortUpdate: Sendable, Hashable, Encodable {
+    public let key: CliSessionKey
+    public let sortOrder: Double?
+
+    public init(key: CliSessionKey, sortOrder: Double?) {
+        self.key = key
+        self.sortOrder = sortOrder
+    }
+
+    enum CodingKeys: String, CodingKey { case key, sortOrder }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(key, forKey: .key)
+        try c.encode(sortOrder, forKey: .sortOrder)
     }
 }

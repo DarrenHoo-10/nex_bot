@@ -1105,13 +1105,17 @@ export class CliAgentHub {
         }
         const values = this.columnsOf(deviceId, wire);
         const previous = existing.get(key);
+        const reportedCreated = wire.createdAt !== undefined && wire.createdAt > 0 ? wire.createdAt : null;
+        const previousCreated = previous?.created_at == null ? null : Number(previous.created_at);
+        const nextCreated = reportedCreated ?? previousCreated;
+        const createdChanged = previous !== undefined && nextCreated !== previousCreated;
         if (!previous) {
-          this.store.insert("cli_agent_sessions", { key, ...values, hidden: 0, first_seen_at: now(), updated_at: now() });
+          this.store.insert("cli_agent_sessions", { key, ...values, created_at: nextCreated, hidden: 0, first_seen_at: now(), updated_at: now() });
           upserts.push(key);
-        } else if (SESSION_COLUMNS.some((column) => (previous[column] ?? null) !== values[column]) || unknownChanged || viaChanged || placeChanged || contextChanged || archivedChanged) {
+        } else if (SESSION_COLUMNS.some((column) => (previous[column] ?? null) !== values[column]) || createdChanged || unknownChanged || viaChanged || placeChanged || contextChanged || archivedChanged) {
           this.store.run(
-            `UPDATE cli_agent_sessions SET ${SESSION_COLUMNS.map((column) => `${column}=?`).join(",")},updated_at=? WHERE key=?`,
-            ...SESSION_COLUMNS.map((column) => values[column]), now(), key,
+            `UPDATE cli_agent_sessions SET ${SESSION_COLUMNS.map((column) => `${column}=?`).join(",")},created_at=?,updated_at=? WHERE key=?`,
+            ...SESSION_COLUMNS.map((column) => values[column]), nextCreated, now(), key,
           );
           upserts.push(key);
         } else if (telemetryChanged) {
@@ -2528,8 +2532,12 @@ export class CliAgentHub {
       hidden: row.hidden === 1,
       online: this.caps.has(deviceId),
     };
-    const createdAt = Number(row.first_seen_at);
+    const createdAt = row.created_at != null ? Number(row.created_at) : Number(row.first_seen_at);
     if (Number.isFinite(createdAt) && createdAt > 0) view.createdAt = createdAt;
+    if (row.sort_order != null) {
+      const sortOrder = Number(row.sort_order);
+      if (Number.isFinite(sortOrder)) view.sortOrder = sortOrder;
+    }
     if (row.git_branch !== null) view.gitBranch = String(row.git_branch);
     if (row.waiting_for !== null) view.waitingFor = String(row.waiting_for);
     if (row.live_in !== null) view.liveIn = row.live_in as CliSessionView["liveIn"];
@@ -2635,6 +2643,24 @@ export class CliAgentHub {
 
   session(key: string): CliSessionView | null {
     return parseCliKey(key) ? this.viewOf(key) : null;
+  }
+
+  /** Persist user-defined sort scores in one transaction and broadcast a single list delta. */
+  reorder(orders: ReadonlyArray<{ key: string; sortOrder: number | null }>): number {
+    const updated: CliSessionView[] = [];
+    const seen = new Set<string>();
+    this.store.transaction(() => {
+      for (const { key, sortOrder } of orders) {
+        if (!parseCliKey(key) || seen.has(key)) continue;
+        seen.add(key);
+        const changes = Number(this.store.run("UPDATE cli_agent_sessions SET sort_order=? WHERE key=?", sortOrder, key).changes);
+        if (!changes) continue;
+        const view = this.viewOf(key);
+        if (view) updated.push(view);
+      }
+    });
+    if (updated.length) this.emitList({ upserts: updated, removes: [] });
+    return updated.length;
   }
 
   hide(key: string, hidden: boolean): boolean {
