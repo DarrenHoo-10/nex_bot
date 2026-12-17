@@ -44,6 +44,7 @@ struct AgentQueuedMessage: Identifiable {
         return compact.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : compact
     }
 
+    @MainActor
     static func splitAttachments(_ raw: String) -> (body: String, references: String, labels: [String]) {
         let (caption, images) = AgentImageMessage.contents(of: raw)
         let files = CliFileRefs.sentFiles(in: caption)
@@ -57,6 +58,7 @@ struct AgentQueuedMessage: Identifiable {
         return (body.trimmingCharacters(in: .whitespacesAndNewlines), references, labels)
     }
 
+    @MainActor
     static func composeEdit(draft: String, original: String) -> String {
         let split = splitAttachments(original)
         if split.references.isEmpty { return draft.trimmingCharacters(in: .whitespacesAndNewlines) }
