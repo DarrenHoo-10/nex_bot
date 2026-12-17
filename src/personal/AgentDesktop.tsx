@@ -29,7 +29,7 @@ import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, CircleAler
 import { agentModeAvailable, api, desktop, jobStageLabels, modelName, openJob, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
-import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache } from "./local-content-cache";
+import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope } from "./local-content-cache";
 import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, SettingsPage, type SettingsCategory } from "./panels";
 import { ProviderSettings } from "./ProviderSettings";
 import { AvatarPicker } from "./components/AvatarPicker";
@@ -375,6 +375,7 @@ function NexBotProcessingRow({ name, phrase }: { name: string; phrase: string })
 
 export function AgentDesktop() {
   const { status: accountStatus, logout } = useAccount();
+  if (accountStatus?.sessionId && !localCacheScope()) restoreLocalCacheScope(accountStatus.sessionId);
   const [state, setState] = useState<State>();
   const [groupSelection, setGroupSelection] = useState<{ id?: string; seq?: number }>({});
   const [page, setPage] = useState(() => {
@@ -690,6 +691,8 @@ export function AgentDesktop() {
   const historySync = useRef<State["sync"] | undefined>(undefined);
   const sameHistory = (first: State["sync"] | undefined, second: State["sync"]) =>
     first?.coreId === second.coreId && first.bootId === second.bootId && first.privacyEpoch === second.privacyEpoch;
+  const sameDurableHistory = (first: State["sync"] | undefined, second: State["sync"]) =>
+    first?.coreId === second.coreId && first.privacyEpoch === second.privacyEpoch;
   const historyTarget=useRef<{botId:string;id:string} | undefined>(undefined),scrolledTarget=useRef("");
   const switchCached = transcriptState.key !== draftKey && !historyTarget.current
     ? (() => {
@@ -962,7 +965,7 @@ export function AgentDesktop() {
       const persisted = !available && !target ? await readLocalCache<HistoryWindow>(persistedScope, cacheKey) : undefined;
       if (!valid()) return;
       const cached = available ?? persisted;
-      const same = cached?.key === draftKey && sameHistory(cached.sync, next.sync) && cached.sync.cursor <= next.sync.cursor;
+      const same = cached?.key === draftKey && sameDurableHistory(cached.sync, next.sync) && cached.sync.cursor <= next.sync.cursor;
       let history = same ? cached.messages : [];
       // A reconnect can miss reply deltas even when there were no durable writes.
       const pending = pendingSend.current;
@@ -1161,14 +1164,16 @@ export function AgentDesktop() {
       const value = JSON.parse(event.data) as State["sync"] & { reset?: boolean };
       lastEvent = value;
       const generationChanged = historySync.current && !sameHistory(historySync.current, value);
-      if (generationChanged || (value.reset && (publishedSync.current?.cursor ?? 0) > value.cursor)) {
+      const durableChanged = historySync.current && !sameDurableHistory(historySync.current, value);
+      const cursorRewound = value.reset && (publishedSync.current?.cursor ?? 0) > value.cursor;
+      if (generationChanged || cursorRewound) {
         ++serial.current;
         loaded.current = undefined;
         localHistory.current.clear();
         readPositions.current.clear();
         historySync.current = undefined;
         liveOffsets.current.clear();
-        clearLocalCache();
+        if (durableChanged || cursorRewound) clearLocalCache();
         setState(undefined); setMessages([]); setStreaming([]); setPreview(undefined);
       }
       const changed = needed() || value.reset;
@@ -1968,7 +1973,7 @@ export function AgentDesktop() {
       if (historyPageRequest.current === key) historyPageRequest.current = undefined;
     }
     const current = loaded.current;
-    if (destination.current !== draftKey || !current || current.botId !== snapshot.botId || current.sync.coreId !== result.sync.coreId || current.sync.privacyEpoch !== result.sync.privacyEpoch || current.sync.bootId !== result.sync.bootId) return;
+    if (destination.current !== draftKey || !current || current.botId !== snapshot.botId || !sameDurableHistory(current.sync, result.sync) || (!cached && current.sync.bootId !== result.sync.bootId)) return;
     if (!cached) queueLocalCache(scope, key, { messages: result.messages, sync: result.sync, hasOlder: result.hasOlder });
     const olderEnd = !(result.hasOlder ?? result.messages.length >= 40);
     if (olderEnd) setOlderEnd(true);

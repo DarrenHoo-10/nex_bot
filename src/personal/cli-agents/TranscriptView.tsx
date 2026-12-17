@@ -23,7 +23,7 @@ import { useCoreReply, type CoreReply } from "./use-core-reply";
 import type { CliStream } from "./stream";
 import { isLaunchKey } from "./launch-key";
 import { localCacheScope } from "../local-content-cache";
-import { cachedTranscript, persistTranscript, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
+import { cachedTranscript, persistOlderPage, persistTranscript, readOlderPage, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
 import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, hasNewAgentItem, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
 import { parseTeamCard, teamDispatchCard, visibleTeamWorkers, type CliTeamRunView, type CliTeamWorkerView } from "./team";
@@ -747,11 +747,24 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     setLoadingOlder(true);
     setOlderError("");
     try {
-      const page = await fetchItems(sessionKey, before);
+      const scope = localCacheScope();
+      const cached = scope ? await readOlderPage(scope, sessionKey, before) : undefined;
+      if (!stillCurrent()) return;
+      const cacheValid = cached && cached.view === view && (cached.epoch === undefined || epoch === 0 || cached.epoch === epoch);
+      const page = cacheValid ? cached : await fetchItems(sessionKey, before);
       if (!stillCurrent()) return;
       if (page.view !== view || (page.epoch !== undefined && epoch > 0 && page.epoch !== epoch)) {
         setOlderError("会话记录已变化，请重试");
         return;
+      }
+      if (!cacheValid && scope) {
+        persistOlderPage(scope, sessionKey, before, {
+          items: page.items,
+          more: page.more,
+          ...(page.epoch !== undefined ? { epoch: page.epoch } : {}),
+          ...(page.view ? { view: page.view } : {}),
+          ...(page.translationVerdicts ? { translationVerdicts: page.translationVerdicts } : {}),
+        });
       }
       const shownIds = new Set(latestTranscript.current.items.map(item => item.turnId ?? item.id));
       if (page.more && page.items.every(item => shownIds.has(item.turnId ?? item.id))) {
