@@ -32,11 +32,16 @@ public enum CliStatsInsights {
         Int(floor(x + 0.5))
     }
 
+    /// One decimal like JS `toFixed(1)`, which rounds a tie up (1.25 → "1.3"); `%.1f` would round it to even.
+    private static func oneDecimal(_ x: Double) -> String {
+        String(format: "%.1f", (x * 10).rounded(.toNearestOrAwayFromZero) / 10)
+    }
+
     public static func compactTokens(_ n: Double) -> String {
         guard n.isFinite, n > 0 else { return "0" }
-        if n >= 1e9 { return String(format: "%.1fB", n / 1e9) }
-        if n >= 1e6 { return String(format: "%.1fM", n / 1e6) }
-        if n >= 1e3 { return String(format: "%.1fK", n / 1e3) }
+        if n >= 1e9 { return oneDecimal(n / 1e9) + "B" }
+        if n >= 1e6 { return oneDecimal(n / 1e6) + "M" }
+        if n >= 1e3 { return oneDecimal(n / 1e3) + "K" }
         return String(jsRound(n))
     }
 

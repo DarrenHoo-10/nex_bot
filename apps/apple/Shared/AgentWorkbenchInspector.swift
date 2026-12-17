@@ -1087,9 +1087,17 @@ private struct AgentSideChatBody: View {
                                 queueCount: model.cardState(record) == .pending ? pendingCards.count : 1,
                                 onRetry: {
                                     dismissLapsed()
+                                    let retryText = "刚才的请求过期了，我没来得及处理。请重新发起。"
+                                    // A stopped side chat has to continue first; the pane's own send does that and follows
+                                    // the continued session's key. It sends the draft, so only while the draft is empty.
+                                    if side.state == .stopped, draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        draft = retryText
+                                        onSend()
+                                        return
+                                    }
                                     Task {
                                         do {
-                                            _ = try await model.send(side.key, text: "刚才的请求过期了，我没来得及处理。请重新发起。")
+                                            _ = try await model.send(side.key, text: retryText)
                                         } catch {
                                             self.error = CliErrorText.text(for: error, fallback: "发送失败")
                                         }

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import NexClientKit
 
 /// The sidebar of the web UI: brand, search, contacts and the account card. It collapses to an avatar-only dock
@@ -12,6 +13,7 @@ struct ContactsList: View {
     @FocusState private var searchFocused: Bool
     @State private var focusSearchOnOpen = false
     @State private var searchKeyboard = ConversationSearchKeyboard()
+    @State private var searchArrows = SearchArrowKeyMonitor()
     @State private var groupTarget: NativeGroupTarget?
     @State private var pendingCreatedGroupID: String?
     @AppStorage(NexAgentSkin.storageKey) private var nexAgentSkinRaw = NexAgentSkin.atelier.rawValue
@@ -180,12 +182,17 @@ struct ContactsList: View {
                     .onSubmit {
                         if searching { _ = searchKeyboard.handle(.enter) }
                     }
-                    .onKeyPress(.downArrow) {
-                        searching && searchKeyboard.handle(.down) ? .handled : .ignored
+                    // The field editor keeps ↑↓ for itself, so a key monitor takes them while the field has focus.
+                    .onChange(of: searchFocused, initial: true) { _, focused in
+                        if focused {
+                            // Only a shown result list registers a handler, so this is a no-op while not searching.
+                            let keyboard = searchKeyboard
+                            searchArrows.install { up in keyboard.handle(up ? .up : .down) }
+                        } else {
+                            searchArrows.remove()
+                        }
                     }
-                    .onKeyPress(.upArrow) {
-                        searching && searchKeyboard.handle(.up) ? .handled : .ignored
-                    }
+                    .onDisappear { searchArrows.remove() }
                     .onKeyPress(.escape) {
                         guard !ui.contactSearch.isEmpty else { return .ignored }
                         ui.contactSearch = ""
@@ -455,5 +462,29 @@ struct DockRow: View {
         .padding(.vertical, 2)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+    }
+}
+
+/// ↑ / ↓ for the sidebar search results while the search field has focus. The field editor consumes arrow keys before
+/// `onKeyPress` sees them, so a local key monitor takes them first; any other key, or a modified arrow, passes through.
+@MainActor
+final class SearchArrowKeyMonitor {
+    private var token: Any?
+
+    func install(_ onArrow: @escaping @MainActor (_ up: Bool) -> Bool) {
+        remove()
+        token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let code = event.keyCode
+            guard code == 125 || code == 126 else { return event }
+            let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            guard flags.isEmpty else { return event }
+            let handled = MainActor.assumeIsolated { onArrow(code == 126) }
+            return handled ? nil : event
+        }
+    }
+
+    func remove() {
+        if let token { NSEvent.removeMonitor(token) }
+        token = nil
     }
 }
