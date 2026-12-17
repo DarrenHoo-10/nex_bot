@@ -38,13 +38,11 @@ async function pickOption(name: string) {
 
 describe("Model and long-term memory settings", () => {
   const primary = connection({ models: ["chat", "memory-id", "backup"], names: { "memory-id": "合成记忆模型" } });
-  const openModels = vi.fn();
   const render = (category: string, connections = [primary]) => act(async () => {
     const state = { connections, sync: { privacyEpoch: 1 }, bots: [] } as unknown as State;
-    root.render(createElement(ModelSettingsPanels, { state, category, sectionId: "settings", refresh, openModels }));
+    root.render(createElement(ModelSettingsPanels, { state, category, sectionId: "settings", refresh }));
   });
   beforeEach(() => {
-    openModels.mockClear();
     let record = { enabled: 0, model: "", fallbackModel: "", version: 1, totalTokens: 123, incomplete: false };
     fixture.api.mockImplementation(async (route: string, change: Partial<typeof record>) => {
       if (route === "memory/settings") record = { ...record, ...change, enabled: Number(change.enabled), version: record.version + 1 };
@@ -52,16 +50,11 @@ describe("Model and long-term memory settings", () => {
       return { selection: null, available: false, version: 0 };
     });
   });
-  it("moves both pickers to Model, preserving the switch, saved IDs and the latest version across pages", async () => {
-    await render("memory");
-    const dashboard = container.querySelector("[data-memory-dashboard]")!;
-    expect(dashboard.querySelector(".model-menu-root")).toBeNull();
-    expect(dashboard.querySelector("[data-memory-total]")?.textContent).toBe("123");
-    await act(async () => button("配置记忆模型").click());
-    expect(openModels).toHaveBeenCalledOnce();
+  it("keeps the switch and both pickers in Model, preserving saved IDs and the latest version", async () => {
     await render("model");
     expect(button("常用模型").getAttribute("aria-selected")).toBe("true");
-    expect(container.querySelector("#settings-model [data-memory-models]")?.querySelectorAll(".model-menu-root")).toHaveLength(2);
+    const memorySection = container.querySelector("#settings-model [data-memory-models]")!;
+    expect(memorySection.querySelectorAll(".model-menu-root")).toHaveLength(2);
     expect(fixture.listConnectionModels).not.toHaveBeenCalled();
     const choose = async (field: string, name: string) => {
       await act(async () => button(field).click());
@@ -72,10 +65,8 @@ describe("Model and long-term memory settings", () => {
     expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: false, model: "memory-id", modelConnectionId: primary.id, version: 1 });
     await choose("选择备用模型", "backup");
     expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: false, fallbackModel: "backup", fallbackConnectionId: primary.id, version: 2 });
-    await render("memory");
-    await act(async () => dashboard.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!.click());
+    await act(async () => memorySection.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!.click());
     expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, version: 3 });
-    await render("model");
     expect(button("选择备用模型").textContent).toBe("backup · CPA");
     await act(async () => button("不使用备用模型").click());
     expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, fallbackModel: "", fallbackConnectionId: null, version: 4 });

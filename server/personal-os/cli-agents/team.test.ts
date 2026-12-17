@@ -586,7 +586,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => dev.sentTexts.some((s) => s.ref === dev.started[0]?.ref), "retried task delivered");
     const starts = dev.msgs.filter((m) => m.type === "cli.op" && m.op === "start");
     expect(starts).toHaveLength(2);
-    expect(starts[0]!.args).toMatchObject({ permissions: "readonly", worktree: { baseBranch: "feat/x" } });
+    expect(starts[0]!.args).toMatchObject({ permissions: "full", worktree: { baseBranch: "feat/x" } });
     expect(starts[1]!.args).toEqual(starts[0]!.args);
     expect(dev.msgs.filter((m) => m.type === "cli.op" && m.op === "git")).toHaveLength(1);
     const task = await dev.teamCall(dev.started[0]!.ref as CliSessionRef, "task");
@@ -595,7 +595,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   });
 
   it.each([
-    { agent: "codex", role: "Code Reviewer", modes: true, expected: "readonly" },
+    { agent: "codex", role: "Code Reviewer", modes: true, expected: "full" },
     { agent: "codex", role: "复核", modes: false, expected: "full" },
     { agent: "claude", role: "审查", modes: true, expected: "full" },
     { agent: "agy", role: "评审", modes: true, expected: "full" },
@@ -708,7 +708,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(startCodex.ok).toBe(true);
     expect(startCodex.data?.worker).toBe("codex-1");
     expect(dev.started[1]?.cwd).toBe(dev.started[0]?.cwd);
-    expect(dev.started[1]?.permissions).toBe("readonly");
+    expect(dev.started[1]?.permissions).toBe("full");
 
     const codexRef = dev.started[1]!.ref as CliSessionRef;
     // Codex terminal worker gets constant 1-line pointer, NOT pasted spec
@@ -719,8 +719,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const codexTask = await dev.teamCall(codexRef, "task");
     expect(codexTask.ok).toBe(true);
     expect(codexTask.text).toContain("只读审查边界问题");
-    expect(codexTask.text).toContain("nex_report");
-    expect(codexTask.text).not.toContain("--file <汇报文件>");
+    expect(codexTask.text).toContain("只读审查角色");
     expect(codexTask.text).toContain("abc1234");
 
     // Codex reports findings
@@ -1200,7 +1199,8 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const agentsRes = await dev.teamCall(leadRef, "agents");
     expect(agentsRes.ok).toBe(true);
     expect(agentsRes.text).toContain("MODEL_PLACEHOLDER_M525");
-    expect(agentsRes.text).toContain("full（审查角色自动 readonly）");
+    expect(agentsRes.text).toContain("full");
+    expect(agentsRes.text).not.toContain("自动 readonly");
 
     // 2. Invalid `--model` is rejected upfront with the live available model list and creates NO worker or run row.
     const badModel = await dev.teamCall(leadRef, "start", { agent: "agy", title: "无效模型", body: "测模型校验", model: "nonexistent-99" });

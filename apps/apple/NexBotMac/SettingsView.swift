@@ -24,7 +24,6 @@ struct SettingsView: View {
                     pane(.account) { scroll { AccountPane(active: category == .account) { confirmingLogout = true } } }
                     if let ws = model.workspace {
                         pane(.model) { scroll { SettingsModelPane(workspace: ws, active: category == .model) } }
-                        pane(.memory) { scroll { SettingsMemoryPane(workspace: ws, active: category == .memory) } }
                         pane(.team) { scroll { AgentTeamSettingsView(workspace: ws, active: category == .team) } }
                         pane(.stats) {
                             AgentStatsView(

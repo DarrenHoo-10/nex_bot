@@ -4,8 +4,7 @@ import { userErrorText } from "../lib/http-errors";
 import { api, modelName, str, type Connection, type State } from "./api";
 import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
 import { ImageModelSettings } from "./ImageModelSettings";
-import { MemoryDashboard, useMemorySettings, type MemorySettings } from "./MemoryDashboard";
-import { LibraryPreferences } from "./LibraryPreferences";
+import { useMemorySettings, type MemorySettings } from "./MemoryDashboard";
 import { ProviderSettings } from "./ProviderSettings";
 import { RetrievalSettings } from "./RetrievalSettings";
 import { SummarySettings } from "./SummarySettings";
@@ -27,19 +26,14 @@ interface Props {
   refresh: () => Promise<void>;
 }
 
-export function ModelSettingsPanels({ state, refresh, sectionId, category, openModels }: Pick<Props, "state" | "refresh"> & {
-  sectionId: string; category: string; openModels: () => void;
+export function ModelSettingsPanels({ state, refresh, sectionId, category }: Pick<Props, "state" | "refresh"> & {
+  sectionId: string; category: string;
 }) {
   const [tab, setTab] = useState<ModelTab>(() => state.connections?.some(item => item.enabled && item.configured) ? "general" : "providers");
-  const memory = useMemorySettings(state, category === "memory" || (category === "model" && tab === "general"));
+  const memory = useMemorySettings(state, category === "model" && tab === "general");
   return <>
     <section id={`${sectionId}-model`} hidden={category !== "model"} aria-label="模型" className="preferences-panel">
       <ModelSettings state={state} refresh={refresh} active={category === "model"} tab={tab} onTab={setTab} memory={memory}/>
-    </section>
-    <section id={`${sectionId}-memory`} hidden={category !== "memory"} aria-label="长期记忆" className="preferences-panel">
-      <div className="preferences-panel-heading"><h2>长期记忆</h2></div>
-      <MemoryDashboard state={state} active={category === "memory"} memory={memory} onConfigure={() => { setTab("general"); openModels(); }}/>
-      <LibraryPreferences active={category === "memory"}/>
     </section>
   </>;
 }
@@ -158,6 +152,10 @@ function MemoryModelSettings({ state, memory }: Pick<Props, "state" | "memory">)
       <h3><Brain size={17} aria-hidden="true"/>记忆与压缩</h3>
       <span role="status">{busy ? "保存中…" : !summary && !error ? "读取中…" : !usable ? "请先连接模型" : ""}</span>
     </div>
+    <label className="preferences-toggle">
+      <span className="preferences-toggle-copy"><strong>开启长期记忆</strong></span>
+      <input type="checkbox" role="switch" name="personalMemoryEnabled" checked={!!summary?.enabled} disabled={!summary || busy} onChange={event => void save({ enabled: event.target.checked })}/>
+    </label>
     <div className="memory-model-fields">{field(false)}{field(true)}</div>
     {error && <p role="alert" className="model-error">{error}</p>}
   </section>;

@@ -1901,8 +1901,36 @@ private struct AgentTranscript: View {
         var seenAssistant = false
         var currentTurn: String?
         var userBlocks: [CliBlock] = []
+        let eligibleDispatches: [CliTeamWorkerView] = {
+            let runs = model.teamIndex.runsByLead[key] ?? []
+            guard !runs.isEmpty else { return [] }
+            var seen = Set<String>()
+            var out: [CliTeamWorkerView] = []
+            for run in runs {
+                for worker in run.visibleWorkers where worker.createdAt > 0 && seen.insert(worker.id).inserted {
+                    out.append(worker)
+                }
+            }
+            let sorted = out.sorted { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt }
+            guard t.more, let firstTs = timeline.first(where: { $0.ts > 0 })?.ts else { return sorted }
+            return sorted.filter { $0.createdAt >= firstTs }
+        }()
+        var dispatchIndex = 0
+        func flushDispatches(before untilTs: Int?) {
+            while dispatchIndex < eligibleDispatches.count {
+                let worker = eligibleDispatches[dispatchIndex]
+                if let untilTs, worker.createdAt >= untilTs { break }
+                rows.append(DisplayRow(id: "team-dispatch:" + worker.id, byline: false, ts: worker.createdAt,
+                                       block: nil, teamDispatch: worker))
+                dispatchIndex += 1
+            }
+        }
         for item in timeline {
-            if currentTurn != item.turnId { currentTurn = item.turnId; seenAssistant = false }
+            if currentTurn != item.turnId {
+                if item.ts > 0 { flushDispatches(before: item.ts) }
+                currentTurn = item.turnId
+                seenAssistant = false
+            }
             let footer = footers[item.id]
             if item.kind == .turn {
                 rows.append(DisplayRow(id: item.id, byline: false, ts: item.ts, block: nil, footer: footer))
@@ -1915,6 +1943,7 @@ private struct AgentTranscript: View {
             rows.append(DisplayRow(id: block.id, byline: byline, ts: item.ts > 0 ? item.ts : nil,
                                    block: block, footer: footer))
         }
+        flushDispatches(before: nil)
         return Presentation(rows: rows, turns: AgentTimelineBuilder.turns(from: userBlocks), target: target,
                             conclusions: conclusions, seenAssistant: seenAssistant && currentTurn == turns.last?.id, last: turns.last)
     }
@@ -2488,6 +2517,7 @@ private struct AgentTranscript: View {
         var footer: AgentTurnFooter? = nil
         var queuedMessage: AgentQueuedMessage? = nil
         var edit: AgentRevision? = nil
+        var teamDispatch: CliTeamWorkerView? = nil
     }
 
     // A guide or a new reply after a queued message starts a new stretch of output.
@@ -2761,6 +2791,12 @@ private struct AgentTranscript: View {
         if let edit = row.edit {
             AgentRevisionEditor(edit: edit, model: model, available: target == edit.target, sending: sending,
                                 cancel: { if !sending { revision = nil } }, submit: { regenerate(edit) })
+        } else if let worker = row.teamDispatch {
+            AgentTeamMessageCard(
+                card: CliTeamCard.dispatch(for: worker, leadEngine: engine),
+                liveStatus: worker.status,
+                onSelectSession: onSelectSession
+            )
         } else if let block = row.block {
             messageBlock(block, conclusions: conclusions, translatable: translatable, translate: translate, target: target, footer: row.footer)
                 .id(block.id == row.id ? "content:" + block.id : block.id)

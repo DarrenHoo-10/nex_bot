@@ -194,10 +194,19 @@ struct AgentTeamPanel: View {
 
                     if expanded {
                         if let summary = run.summary, !summary.isEmpty {
-                            Text(summary)
-                                .font(.caption)
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .fixedSize(horizontal: false, vertical: true)
+                            let brief = CliTeamBriefing.buildReportBrief(
+                                brief: nil,
+                                body: summary,
+                                findings: [],
+                                isReview: false,
+                                outcome: run.status == .cancelled ? "failed" : "succeeded"
+                            ).brief
+                            if !brief.isEmpty {
+                                Text(brief)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .lineLimit(2)
+                            }
                         }
                         VStack(spacing: 5) {
                             ForEach(entry.workers) { worker in
@@ -452,6 +461,7 @@ struct AgentTeamWorkerBanner: View {
 
 struct AgentTeamMessageCard: View {
     let card: CliTeamCard
+    var liveStatus: CliTeamWorkerStatus? = nil
     var onSelectSession: ((CliSessionKey) -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @State private var expanded = false
@@ -562,6 +572,8 @@ struct AgentTeamMessageCard: View {
             ("已阻塞", .failed)
         } else if card.outcome == "succeeded" {
             ("已完成", .reported)
+        } else if let liveStatus {
+            (liveStatus.label, workerTone(liveStatus))
         } else {
             nil
         }

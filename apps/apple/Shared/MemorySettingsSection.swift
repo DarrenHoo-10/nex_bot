@@ -47,6 +47,11 @@ struct MemorySettingsSection: View {
                     Text(saving ? "保存中…" : summary == nil && error.isEmpty ? "读取中…" : "")
                         .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
                 }
+                Toggle(isOn: Binding(get: { summary?.enabled ?? false }, set: { save(enabled: $0) })) {
+                    Text("开启长期记忆").font(.subheadline)
+                }
+                .toggleStyle(.switch).tint(Theme.brand).disabled(summary == nil || saving)
+                .accessibilityIdentifier("memory-switch")
                 #if os(macOS)
                 HStack(alignment: .top, spacing: 16) { fields }
                 #else

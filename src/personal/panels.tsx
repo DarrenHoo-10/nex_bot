@@ -2,7 +2,7 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { AccountControls, AccountDeletion, useAccount } from "./auth";
 import { AccountMethods } from "./AccountMethods";
-import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, Smartphone, Sparkles, UserRound, X } from "lucide-react";
+import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, Smartphone, UserRound, X } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
 import { api, type State } from "./api";
 import { Devices } from "./DevicesPanel";
@@ -30,11 +30,10 @@ function deviceIcon(name: string) {
   return Laptop;
 }
 
-export type SettingsCategory = "account" | "model" | "memory" | "secrets" | "connectors" | "devices" | "team" | "stats" | "about";
+export type SettingsCategory = "account" | "model" | "secrets" | "connectors" | "devices" | "team" | "stats" | "about";
 export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   account: "账号与登录设备",
   model: "模型",
-  memory: "长期记忆",
   secrets: "密钥",
   connectors: "连接器",
   devices: "设备",
@@ -47,7 +46,6 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
   const categories: Array<{ id: SettingsCategory; label: string; icon: typeof UserRound }> = [
     { id: "account", label: SETTINGS_CATEGORY_LABELS.account, icon: UserRound },
     { id: "model", label: SETTINGS_CATEGORY_LABELS.model, icon: KeyRound },
-    { id: "memory", label: SETTINGS_CATEGORY_LABELS.memory, icon: Sparkles },
     { id: "secrets", label: SETTINGS_CATEGORY_LABELS.secrets, icon: Lock },
     { id: "connectors", label: SETTINGS_CATEGORY_LABELS.connectors, icon: Plug },
     { id: "devices", label: SETTINGS_CATEGORY_LABELS.devices, icon: Cpu },
@@ -77,7 +75,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
           <ClientSessions cursor={state.sync.cursor} run={run} setDialog={setDialog} closeDialog={closeDialog}/>
           <AccountDeletion/>
         </section>
-        <ModelSettingsPanels state={state} refresh={refresh} sectionId={sectionId} category={category} openModels={() => onCategory("model")}/>
+        <ModelSettingsPanels state={state} refresh={refresh} sectionId={sectionId} category={category}/>
         <section id={`${sectionId}-secrets`} hidden={category !== "secrets"} aria-label="密钥" className="preferences-panel">
           <div className="preferences-panel-heading"><h2>密钥</h2></div>
           <SecretsSettings active={category === "secrets"} setDialog={setDialog} closeDialog={closeDialog}/>
