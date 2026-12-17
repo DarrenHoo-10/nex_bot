@@ -259,6 +259,7 @@ struct AgentNewSessionPage: View {
     @State private var calendarDays: [CliStatsCalendarDay] = []
     @State private var streakDays = 0
     #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var pushedStatsDate: String? = nil
     #endif
     @State private var deviceId = ""
@@ -293,6 +294,8 @@ struct AgentNewSessionPage: View {
     @State private var textCards: [PastedTextCard] = []
     @State private var previewingPastedCard: PastedTextCard?
     @State private var suppressPasteDetect = false
+    /// Return, the send key and a dictation send can land together; one tap starts one session.
+    @State private var lastStartAt: Date?
     @State private var chosenModel = ""
     @State private var effort = ""
     private static let savedPermissionsKey = "nexagent.new-session.permissions"
@@ -320,6 +323,7 @@ struct AgentNewSessionPage: View {
 
     @State private var modeOf: [CliEngine: CliPermissionMode] = AgentNewSessionPage.loadSavedPermissions()
     @State private var images: [CliImageUpload] = []
+    @State private var files: [CliFileUpload] = []
     @State private var imageError = ""
     #if os(iOS)
     @Environment(\.dismiss) private var dismiss
@@ -589,18 +593,6 @@ struct AgentNewSessionPage: View {
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: presenting(.model)) {
-            AgentComposerModelOptions(
-                catalog: catalog,
-                model: $chosenModel,
-                levels: effortLevels,
-                selection: selectedEffort,
-                chooseEffort: { effort = $0 },
-                loading: loadingModels,
-                error: modelError,
-                onRetry: { Task { await reloadModels() } }
-            )
         }
         .sheet(item: $previewingPastedCard) { card in
             PastedTextPreviewPane(
@@ -1375,6 +1367,28 @@ struct AgentNewSessionPage: View {
                         if previewingPastedCard?.id == card.id { previewingPastedCard = nil }
                     }
                 )
+                // attachments sit above the text, as in every other composer
+                AgentImageDrafts(images: $images)
+                if !files.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(files) { file in
+                                HStack(spacing: 5) {
+                                    Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                                    Text(file.name).font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                                    Button { files.removeAll { $0.id == file.id } } label: {
+                                        Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("移除附件")
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                            }
+                        }
+                    }
+                }
                 TextField("要做什么？", text: $message, axis: .vertical)
                     .lineLimit(3...8).textFieldStyle(.plain).font(Theme.font(15))
                     .focused($focused)
@@ -1388,6 +1402,7 @@ struct AgentNewSessionPage: View {
                         disabled: blocker != nil,
                         onTapToType: { focused = true },
                         onSend: start,
+                        onInsert: { suppressPasteDetect = true },
                         onError: { imageError = $0 }
                     )
                     #if os(macOS)
@@ -1395,10 +1410,9 @@ struct AgentNewSessionPage: View {
                         textCards.append(PastedTextCard(text: longText))
                     }
                     #endif
-                AgentImageDrafts(images: $images)
                 if !imageError.isEmpty { Text(imageError).font(.caption).foregroundStyle(Theme.danger) }
                 HStack(spacing: 8) {
-                    AgentComposerAdd(images: $images, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
+                    AgentComposerAdd(images: $images, files: $files, error: $imageError, openSkills: engine == .claude || engine == .codex || engine == .zcode ? { picker = .skills } : nil)
                     #if os(macOS)
                     // one menu for model and effort beside the add button, as on the web
                     if canChoose {
@@ -1428,26 +1442,44 @@ struct AgentNewSessionPage: View {
                         .accessibilityLabel("模型设置")
                         .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
                     }
-                    #endif
-                    Spacer(minLength: 0)
-                    #if os(iOS)
+                    #else
+                    // model beside the add button, as on Web, Windows and Android; phones show the name only
                     if canChoose {
                         Button { picker = .model } label: {
                             HStack(spacing: 4) {
                                 Text(currentModelLabel).lineLimit(1).truncationMode(.tail)
-                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                                if horizontalSizeClass == .regular && !effortLevels.isEmpty {
+                                    Text(CliLaunches.effortLabel(selectedEffort)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+                                }
+                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
                             }
-                            .font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted)
+                            .font(Theme.font(13)).foregroundStyle(Theme.nexAgentInk)
                             .padding(.horizontal, 8).frame(height: 30)
-                            .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .frame(maxWidth: 160, alignment: .trailing)
+                        .frame(maxWidth: horizontalSizeClass == .regular ? 260 : 170, alignment: .leading)
+                        // anchored to the chip like Web's menu: a popover on iPad, a sheet on iPhone
+                        .popover(isPresented: presenting(.model), arrowEdge: .bottom) {
+                            AgentComposerModelOptions(
+                                catalog: catalog,
+                                model: $chosenModel,
+                                levels: effortLevels,
+                                selection: selectedEffort,
+                                chooseEffort: { effort = $0 },
+                                loading: loadingModels,
+                                error: modelError,
+                                onRetry: { Task { await reloadModels() } }
+                            )
+                        }
                         .accessibilityLabel("模型设置")
+                        .accessibilityValue(effortLevels.isEmpty ? currentModelLabel : "\(currentModelLabel) \(CliLaunches.effortLabel(selectedEffort))")
                     }
                     #endif
+                    Spacer(minLength: 0)
                     if let client {
-                        DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start) { imageError = $0 }
+                        DictationButton(controller: dictation, client: client, draft: $message, disabled: blocker != nil, onSend: start,
+                                        onInsert: { suppressPasteDetect = true }) { imageError = $0 }
                     }
                     ComposerSendButton(
                         mode: ready && !dictating ? .ready : .disabled,
@@ -1468,6 +1500,7 @@ struct AgentNewSessionPage: View {
 
     private func start() {
         guard !dictating, ready, let dir else { return }
+        if let last = lastStartAt, Date().timeIntervalSince(last) < 1.5 { return }
         let wtBranch = creatingNewWorktree ? newBranch.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let wtName = wtBranch != nil && !customNewWorktreeName.isEmpty ? customNewWorktreeName : nil
         let targetSwitchBranch: String? = selectedNamed != nil
@@ -1477,8 +1510,15 @@ struct AgentNewSessionPage: View {
             ? (worktreeDirtySwitch ? worktreeDirtyAction : nil)
             : (wtBranch == nil && switchingInPlace ? dirtyAction : nil)
         let targetSwitchCreate = selectedNamed != nil && worktreeSwitching && worktreeCreateBranch
+        // Without `/attach` on the computer, only small text files can ride inside the message (same rule as a session).
+        if !files.isEmpty, device?.cliAgents?.features.contains("attach") != true,
+           files.contains(where: { CliLaunches.inlineText($0.data) == nil }) {
+            imageError = "这台电脑目前只能附加小型文本文件"
+            return
+        }
         let chosenPermissions = canChoosePermissions ? selectedPermissions : nil
         if let chosenPermissions { Self.savePermission(chosenPermissions, for: engine) }
+        lastStartAt = Date()
         let key = model.launch(CliLaunchRequest(deviceId: deviceId, engine: engine, cwd: launchCwd,
                                                 repoRoot: selectedNamed?.repoRoot ?? gitRoot, branch: wtBranch,
                                                 message: fullMessage, model: canChoose ? chosenModel : "", effort: canChoose ? resolvedEffort ?? "" : "", createDir: dir.create && selectedNamed == nil && !creatingNewWorktree,
@@ -1487,7 +1527,8 @@ struct AgentNewSessionPage: View {
                                                 worktreeName: wtName,
                                                 switchBranch: targetSwitchBranch,
                                                 switchDirty: targetSwitchDirty,
-                                                switchCreate: targetSwitchCreate))
+                                                switchCreate: targetSwitchCreate,
+                                                files: files.map { CliLaunchFile(name: $0.name, data: $0.data) }))
         if let chosenPermissions {
             AgentDrafts.permissions[key] = (chosenPermissions, false)
         }
@@ -1768,9 +1809,13 @@ struct AgentComposerModelOptions: View {
                     }
                 }
                 if !levels.isEmpty {
-                    ChatEffortChoices(levels: levels, selection: selection, label: CliLaunches.effortLabel,
-                                      tint: Theme.nexAgentAccent, choose: chooseEffort)
-                        .disabled(disabled)
+                    // its own group at the top of the list, like the effort block that opens Web's model menu
+                    Section {
+                        ChatEffortChoices(levels: levels, selection: selection, label: CliLaunches.effortLabel,
+                                          tint: Theme.nexAgentAccent, choose: chooseEffort)
+                            .disabled(disabled)
+                            .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 4, trailing: 14))
+                    }
                 }
                 if catalog.models.count > 8 || !trimmedQuery.isEmpty {
                     HStack(spacing: 6) {
@@ -1807,6 +1852,8 @@ struct AgentComposerModelOptions: View {
             .navigationTitle("模型").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
+        // a popover takes its ideal size; a sheet on iPhone ignores it and uses the detents
+        .frame(idealWidth: 360, idealHeight: 540)
         .presentationDetents([.medium, .large])
     }
 

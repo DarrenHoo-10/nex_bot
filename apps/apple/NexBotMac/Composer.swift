@@ -22,6 +22,8 @@ struct Composer: View {
     @Environment(UIState.self) private var ui
     @FocusState private var focused: Bool
     @State private var showSkills = false
+    /// One send at a time: between a successful post and the draft clearing, the same text must not go out again.
+    @State private var submitting = false
     @State private var menuError: String?
     @State private var revokingRule = false
     @State private var mentionIndex = 0
@@ -36,7 +38,7 @@ struct Composer: View {
     private var hasModel: Bool { workspace.state?.config != nil }
     private var canSend: Bool {
         let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !pastedCards.isEmpty)
-        return !dictating && hasBody && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil
+        return !dictating && !submitting && hasBody && hasModel && !workspace.isSavingAgentModel(botID) && bot != nil
     }
     private var tasks: [AgentTask] { workspace.state?.unfinishedTasks(botID: botID) ?? [] }
     private var showStop: Bool {
@@ -410,7 +412,9 @@ struct Composer: View {
         let quoted = conversation.replyJob == nil ? quote : nil
         let submittedCards = pastedCards
         let submittedDraft = conversation.draft
+        submitting = true
         Task {
+            defer { submitting = false }
             if quoted != nil || !submittedCards.isEmpty {
                 let body = PastedTextCard.combine(draft: submittedDraft, cards: submittedCards)
                 let text = (quoted?.prefix ?? "") + body

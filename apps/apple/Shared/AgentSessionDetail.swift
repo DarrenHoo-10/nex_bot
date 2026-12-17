@@ -38,6 +38,8 @@ private enum AgentSidePaneMode: Hashable {
     case terminal
     case inspector
     case pastedText
+    /// a file from a reply, tool row or the workspace (Web's file tab)
+    case file
 }
 
 /// A message sent from this screen that the session's records do not hold yet: it shows at once, with the dots under it.
@@ -163,6 +165,39 @@ private extension CliSession {
     }
 }
 
+#if os(iOS)
+/// The session title with Web's status chip under it. It sits in the centre, so a chip that comes and goes
+/// never moves the buttons beside it.
+private struct AgentNavigationTitle: View {
+    let title: String
+    let status: (text: String, tone: CliTone)?
+
+    var body: some View {
+        VStack(spacing: 1) {
+            Text(title)
+                .font(Theme.font(15, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if let status {
+                CliChip(text: status.text, tone: status.tone)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+private extension View {
+    /// An opaque bar like the Bot chat. Under the translucent iOS 26 bar, scrolled cards showed through as blurred,
+    /// moving shapes beside the back button that looked like toolbar controls.
+    func agentSessionNavigationBar() -> some View {
+        toolbarBackground(Theme.nexAgentCanvas, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+    }
+}
+#endif
+
 private extension CliItem {
     var userMessageText: String {
         let paths = images.filter { $0.hasPrefix("/api/cli-agents/images/") && !text.contains($0) }
@@ -262,6 +297,9 @@ struct AgentSessionDetail: View {
     // Right side pane & Team panel state
     @State private var sidePaneOpen = false
     @State private var sidePaneMode: AgentSidePaneMode = .inspector
+    /// The file shown in the side panel, and the panel it replaced (back to it on close).
+    @State private var paneFile: AgentFileTarget?
+    @State private var paneFileReturn: AgentSidePaneMode?
     /// Once opened for this session, the terminal view stays mounted (hidden when closed) so PTY survives tab/panel toggles.
     @State private var terminalMounted = false
     @State private var inspectorTab: AgentWorkbenchTab = .git
@@ -282,6 +320,14 @@ struct AgentSessionDetail: View {
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
     private var session: CliSession? { model.sessions.first { $0.key == key && !model.isDeleted($0) } ?? launch.map(CliLaunches.row) }
+
+    /// Web's header chip: a starting session's launch status, else 运行中 / 离线 / 已停止.
+    private static func headerStatus(_ session: CliSession, launch: CliLaunch?) -> (text: String, tone: CliTone)? {
+        let tone = CliSessions.tone(session)
+        if let text = launch.flatMap(launchStatus) { return (text, tone) }
+        guard tone == .running || tone == .offline || tone == .stopped else { return nil }
+        return (CliSessions.statusLabel(session), tone)
+    }
 
     private static func launchStatus(_ launch: CliLaunch) -> String? {
         switch launch.phase {
@@ -374,9 +420,11 @@ struct AgentSessionDetail: View {
             revision = nil
             terminalMounted = false
             previewingPastedCard = nil
-            if sidePaneMode == .terminal || sidePaneMode == .pastedText {
+            if sidePaneMode == .terminal || sidePaneMode == .pastedText || sidePaneMode == .file {
                 sidePaneOpen = false
             }
+            paneFile = nil
+            paneFileReturn = nil
             executionTarget = nil
             if inspectorTab == .execution { inspectorTab = .git }
             teamPanelOpen = false
@@ -448,6 +496,33 @@ struct AgentSessionDetail: View {
         teamPanelOpen = false
     }
 
+    private func openFilePane(_ target: AgentFileTarget) {
+        if !(sidePaneOpen && sidePaneMode == .file) { paneFileReturn = sidePaneOpen ? sidePaneMode : nil }
+        paneFile = target
+        sidePaneMode = .file
+        sidePaneOpen = true
+        teamPanelOpen = false
+    }
+
+    private func closeFilePane() {
+        paneFile = nil
+        if let back = paneFileReturn {
+            sidePaneMode = back
+            paneFileReturn = nil
+        } else {
+            sidePaneOpen = false
+        }
+    }
+
+    /// macOS always, iPad at regular width: Web's right-hand panel instead of sheets and full-screen pages.
+    private var usesSidePane: Bool {
+        #if os(macOS)
+        return true
+        #else
+        return horizontalSizeClass == .regular
+        #endif
+    }
+
     private func performCancelDispatch(_ dispatchId: String) {
         Task {
             actionError = ""
@@ -475,21 +550,20 @@ struct AgentSessionDetail: View {
 
     private func openPastedTextPreview(_ card: PastedTextCard) {
         previewingPastedCard = card
-        #if os(macOS)
+        guard usesSidePane else { return }
         sidePaneMode = .pastedText
         sidePaneOpen = true
         teamPanelOpen = false
-        #endif
     }
 
     private func openExecution(_ target: CliAgentsModel.ExecutionTarget) {
         guard target.key == key, model.transcript(key).epoch == target.epoch else { return }
         executionTarget = target
-        #if os(macOS)
-        openInspector(.execution)
-        #else
-        sidePaneOpen = false
-        #endif
+        if usesSidePane {
+            openInspector(.execution)
+        } else {
+            sidePaneOpen = false
+        }
     }
 
     private func refreshQuotas(force: Bool = false) async {
@@ -780,52 +854,165 @@ struct AgentSessionDetail: View {
         .animation(.easeOut(duration: 0.18), value: activeModalCard?.view.id)
         .animation(.easeOut(duration: 0.18), value: modalMinimized)
 
-        #if os(macOS)
         let sidePaneVisible: Bool = {
             guard sidePaneOpen else { return false }
             switch sidePaneMode {
             case .terminal: return attach && terminalMounted
             case .inspector: return true
             case .pastedText: return previewingPastedCard != nil
+            case .file: return paneFile != nil
             }
         }()
-        return GeometryReader { geo in
-            let wide = geo.size.width >= 900
-            let inspectorWidth: CGFloat = executionTarget == nil ? 312 : min(510, max(398, geo.size.width * 0.38))
-            let paneWidth: CGFloat = wide
-                ? (sidePaneMode == .terminal ? min(max(420, geo.size.width * 0.48), 680) : sidePaneMode == .pastedText ? min(max(340, geo.size.width * 0.36), 520) : inspectorWidth)
-                : min(geo.size.width - 40, sidePaneMode == .terminal ? 560 : sidePaneMode == .pastedText ? 360 : inspectorWidth)
-            let showWidePane = wide && sidePaneVisible
-            let showOverlay = !wide && sidePaneVisible
-            ZStack(alignment: .trailing) {
-                HStack(spacing: 0) {
-                    conversationColumn
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    if showWidePane {
-                        Rectangle().fill(Theme.nexAgentBorder).frame(width: 1)
-                        Color.clear.frame(width: paneWidth)
-                    }
-                }
-
-                if showOverlay {
-                    Color.black.opacity(0.22)
-                        .ignoresSafeArea()
-                        .onTapGesture { sidePaneOpen = false }
-                }
-
-                // Single structural slot keeps AgentTerminalPane mounted across wide/narrow resizes and open/close toggles so PTY never drops.
-                sidePaneContent(session, attach: attach, overlay: !wide)
-                    .frame(width: paneWidth, height: geo.size.height)
-                    .shadow(color: showOverlay ? .black.opacity(0.18) : .clear, radius: showOverlay ? 16 : 0, x: showOverlay ? -4 : 0)
-                    .opacity(sidePaneVisible ? 1 : 0)
-                    .allowsHitTesting(sidePaneVisible)
-                    .accessibilityHidden(!sidePaneVisible)
+        #if os(macOS)
+        return sidePaneLayout(conversationColumn, session: session, attach: attach, visible: sidePaneVisible)
+        #else
+        let regular = horizontalSizeClass == .regular
+        // iPhone swaps in a full page for execution details; iPad shows them in the side panel like the Mac.
+        let pagedExecution = executionTarget != nil && !regular
+        return Group {
+            if regular {
+                sidePaneLayout(conversationColumn, session: session, attach: attach, visible: sidePaneVisible)
+            } else {
+                phoneLayout(conversationColumn, session: session, attach: attach)
             }
         }
-        #else
-        return ZStack {
-            conversationColumn
+        .navigationTitle(pagedExecution ? "执行详情" : model.displayTitle(for: session))
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(pagedExecution)
+        .agentSessionNavigationBar()
+        .onChange(of: horizontalSizeClass) { _, size in
+            // a file panel has no iPhone form; the workspace and pasted text fall back to their sheets
+            if size != .regular && sidePaneMode == .file { sidePaneOpen = false; paneFile = nil; paneFileReturn = nil }
+        }
+        .toolbar { sessionToolbar(session, teamRuns: teamRuns, sideCount: sideCount, launch: launch, regular: regular, pagedExecution: pagedExecution) }
+        // iPhone only: iPad shows the workspace, pasted text and the team in the side panel or a popover.
+        .sheet(isPresented: Binding(get: { !regular && sidePaneOpen && sidePaneMode == .inspector }, set: { if !$0 { sidePaneOpen = false } }), onDismiss: {
+            if focusAfterInspector { focusAfterInspector = false; noteFocusRequest += 1 }
+        }) {
+            AgentWorkbenchInspector(
+                model: model,
+                session: session,
+                tab: $inspectorTab,
+                noteDraft: $noteDraft,
+                notes: $notes,
+                sideChatPrefill: $sideChatPrefill,
+                onNoteSaved: { focusAfterInspector = true },
+                onOpenTerminal: attach ? { openTerminalPane() } : nil,
+                onClose: { sidePaneOpen = false }
+            )
+        }
+        .sheet(item: Binding(get: { regular ? nil : previewingPastedCard }, set: { previewingPastedCard = $0 })) { card in
+            PastedTextPreviewPane(
+                card: card,
+                surface: .nexAgent,
+                onShowInInput: {
+                    expandPastedCardRequest = card
+                    previewingPastedCard = nil
+                },
+                onClose: { previewingPastedCard = nil }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: Binding(get: { !regular && teamPanelOpen }, set: { teamPanelOpen = $0 })) {
+            NavigationStack {
+                teamPanel(teamRuns)
+                .navigationTitle("协作")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { teamPanelOpen = false } } }
+            }
+            .presentationDetents([.medium, .large])
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    /// Kept out of `body` so the type checker sees one small builder: web order and icons, team popover on iPad.
+    @ToolbarContentBuilder
+    private func sessionToolbar(_ session: CliSession, teamRuns: [CliTeamRunView], sideCount: Int, launch: CliLaunch?,
+                                regular: Bool, pagedExecution: Bool) -> some ToolbarContent {
+        if pagedExecution {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { executionTarget = nil } label: {
+                    Label("返回对话", systemImage: "chevron.left")
+                }
+                .accessibilityLabel("返回对话")
+            }
+        } else {
+            ToolbarItem(placement: .principal) {
+                AgentNavigationTitle(title: model.displayTitle(for: session), status: Self.headerStatus(session, launch: launch))
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                let activeRun = teamRuns.first(where: { $0.status.isLive })
+                let visibleWorkers = activeRun?.visibleWorkers ?? []
+                let hasVisibleHistory = teamRuns.contains { $0.id != activeRun?.id && !$0.visibleWorkers.isEmpty }
+                // Web order and icons: 协作 · 侧聊 · 交给助手 · Git 工作区. The workspace button is always present and
+                // stays rightmost, so buttons that load later grow the group leftwards instead of pushing it around.
+                // The remote terminal lives in the workspace panel, as on Web.
+                if activeRun != nil || hasVisibleHistory {
+                    Button { teamPanelOpen.toggle() } label: {
+                        HStack(spacing: 4) {
+                            LucideIcon(glyph: .network, size: 17)
+                            if !visibleWorkers.isEmpty {
+                                Text("\(visibleWorkers.count)").font(.caption.weight(.semibold)).monospacedDigit()
+                            }
+                        }
+                        .foregroundStyle(activeRun != nil ? Theme.nexAgentAccent : Theme.nexAgentMuted)
+                    }
+                    .accessibilityLabel(activeRun != nil && !visibleWorkers.isEmpty ? "协作 \(visibleWorkers.count)" : "协作")
+                    // iPad: Web's floating team card under the button
+                    .popover(isPresented: Binding(get: { regular && teamPanelOpen }, set: { teamPanelOpen = $0 }), arrowEdge: .top) {
+                        teamPanel(teamRuns)
+                            .frame(width: 404, height: 480)
+                    }
+                }
+                if sideCount > 0 && horizontalSizeClass == .regular {
+                    Button { openInspector(.sideChats) } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bubble.left")
+                            Text("\(sideCount)").font(.caption.weight(.semibold)).monospacedDigit()
+                        }
+                        .foregroundStyle(Theme.nexAgentInk)
+                    }
+                    .accessibilityLabel("侧边会话 \(sideCount)")
+                }
+                if !workspace.bots.isEmpty {
+                    Button { forking = true } label: {
+                        LucideIcon(glyph: .share, size: 17).foregroundStyle(Theme.nexAgentInk)
+                    }
+                    .accessibilityLabel("交给助手")
+                }
+                Button {
+                    // iPad toggles the side panel like the Mac; iPhone opens the workspace sheet
+                    if regular && sidePaneOpen && sidePaneMode == .inspector { sidePaneOpen = false }
+                    else { openInspector(regular ? inspectorTab : .git) }
+                } label: {
+                    Image(systemName: "list.bullet")
+                        .foregroundStyle(regular && sidePaneOpen && sidePaneMode == .inspector ? Theme.nexAgentAccent : Theme.nexAgentInk)
+                }
+                .accessibilityLabel("Git 工作区")
+            }
+        }
+    }
+    #endif
+
+    #if os(iOS)
+    private func teamPanel(_ teamRuns: [CliTeamRunView]) -> some View {
+        AgentTeamPanel(
+            runs: teamRuns,
+            selectedKey: key,
+            onOpenSession: { next in teamPanelOpen = false; onKeyChange(next) },
+            onPause: { try await model.pauseTeam($0) },
+            onResume: { try await model.resumeTeam($0) },
+            onCancel: { try await model.cancelTeam($0) },
+            onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) }
+        )
+    }
+
+    /// iPhone: execution details as their own page and the terminal full screen, both kept over the mounted chat.
+    private func phoneLayout<Conversation: View>(_ conversation: Conversation, session: CliSession, attach: Bool) -> some View {
+        ZStack {
+            conversation
                 // Keep the chat, its scroll position, and its single live subscription mounted
                 // behind the dedicated phone page. Returning does not reopen the session.
                 .opacity(executionTarget == nil ? 1 : 0)
@@ -860,108 +1047,64 @@ struct AgentSessionDetail: View {
                 .accessibilityHidden(!(sidePaneOpen && sidePaneMode == .terminal))
             }
         }
-        .navigationTitle(executionTarget == nil ? model.displayTitle(for: session) : "执行详情")
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(executionTarget != nil)
-        .toolbar {
-            if executionTarget != nil {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { executionTarget = nil } label: {
-                        Label("返回对话", systemImage: "chevron.left")
-                    }
-                    .accessibilityLabel("返回对话")
-                }
-            } else {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    let activeRun = teamRuns.first(where: { $0.status.isLive })
-                    let visibleWorkers = activeRun?.visibleWorkers ?? []
-                    let hasVisibleHistory = teamRuns.contains { $0.id != activeRun?.id && !$0.visibleWorkers.isEmpty }
-                    if activeRun != nil || hasVisibleHistory {
-                        Button { teamPanelOpen = true } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "network")
-                                if !visibleWorkers.isEmpty { Text("\(visibleWorkers.count)").font(.caption.weight(.semibold)) }
-                            }
-                            .foregroundStyle(Theme.nexAgentAccent)
-                        }
-                        .accessibilityLabel("协作")
-                    }
-                    if attach {
-                        Button { openTerminalPane() } label: {
-                            Image(systemName: "terminal")
-                                .foregroundStyle(sidePaneOpen && sidePaneMode == .terminal ? Theme.nexAgentAccent : Theme.nexAgentInk)
-                        }
-                        .accessibilityLabel("远程终端")
-                    }
-                    Button { openInspector(.git) } label: {
-                        Image(systemName: "sidebar.right")
-                            .foregroundStyle(Theme.nexAgentInk)
-                    }
-                    .accessibilityLabel("工作区面板")
-                    if !workspace.bots.isEmpty {
-                        Menu {
-                            Button("交给助手", systemImage: "arrow.triangle.branch") { forking = true }
-                        } label: { Image(systemName: "ellipsis.circle") }
-                    }
-                }
-            }
+    }
+    #endif
+
+    /// Web's widths: the workspace about 312, the terminal about half, a file half up to 720. Under 900pt the
+    /// panel slides over the chat like Web's 721–1150px drawer.
+    private func sidePaneWidth(_ total: CGFloat, wide: Bool) -> CGFloat {
+        let inspector: CGFloat = executionTarget == nil ? 312 : min(510, max(398, total * 0.38))
+        switch sidePaneMode {
+        case .terminal: return wide ? min(max(420, total * 0.48), 680) : min(total - 40, 560)
+        case .pastedText: return wide ? min(max(340, total * 0.36), 520) : min(total - 40, 360)
+        case .file: return wide ? min(max(420, total * 0.5), 720) : min(total - 40, 680)
+        case .inspector: return wide ? inspector : min(total - 40, inspector)
         }
-        .sheet(isPresented: Binding(get: { sidePaneOpen && sidePaneMode == .inspector }, set: { if !$0 { sidePaneOpen = false } }), onDismiss: {
-            if focusAfterInspector { focusAfterInspector = false; noteFocusRequest += 1 }
-        }) {
-            AgentWorkbenchInspector(
-                model: model,
-                session: session,
-                tab: $inspectorTab,
-                noteDraft: $noteDraft,
-                notes: $notes,
-                sideChatPrefill: $sideChatPrefill,
-                onNoteSaved: { focusAfterInspector = true },
-                onOpenTerminal: attach ? { openTerminalPane() } : nil,
-                onClose: { sidePaneOpen = false }
-            )
-        }
-        .sheet(item: $previewingPastedCard) { card in
-            PastedTextPreviewPane(
-                card: card,
-                surface: .nexAgent,
-                onShowInInput: {
-                    expandPastedCardRequest = card
-                    previewingPastedCard = nil
-                },
-                onClose: { previewingPastedCard = nil }
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $teamPanelOpen) {
-            NavigationStack {
-                AgentTeamPanel(
-                    runs: teamRuns,
-                    selectedKey: key,
-                    onOpenSession: { next in teamPanelOpen = false; onKeyChange(next) },
-                    onPause: { try await model.pauseTeam($0) },
-                    onResume: { try await model.resumeTeam($0) },
-                    onCancel: { try await model.cancelTeam($0) },
-                    onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) }
-                )
-                .navigationTitle("协作")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { teamPanelOpen = false } } }
-            }
-            .presentationDetents([.medium, .large])
-        }
-        #endif
     }
 
-    #if os(macOS)
+    /// The chat with Web's right-hand panel (macOS, iPad). Files named anywhere in it open in the panel.
+    private func sidePaneLayout<Conversation: View>(_ conversation: Conversation, session: CliSession, attach: Bool, visible: Bool) -> some View {
+        GeometryReader { geo in
+            let wide = geo.size.width >= 900
+            let paneWidth = sidePaneWidth(geo.size.width, wide: wide)
+            let showWidePane = wide && visible
+            let showOverlay = !wide && visible
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 0) {
+                    conversation
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if showWidePane {
+                        Rectangle().fill(Theme.nexAgentBorder).frame(width: 1)
+                        Color.clear.frame(width: paneWidth)
+                    }
+                }
+
+                if showOverlay {
+                    Color.black.opacity(0.22)
+                        .ignoresSafeArea()
+                        .onTapGesture { sidePaneOpen = false }
+                }
+
+                // Single structural slot keeps AgentTerminalPane mounted across wide/narrow resizes and open/close toggles so PTY never drops.
+                sidePaneContent(session, attach: attach, overlay: !wide)
+                    .frame(width: paneWidth, height: geo.size.height)
+                    .shadow(color: showOverlay ? .black.opacity(0.18) : .clear, radius: showOverlay ? 16 : 0, x: showOverlay ? -4 : 0)
+                    .opacity(visible ? 1 : 0)
+                    .allowsHitTesting(visible)
+                    .accessibilityHidden(!visible)
+            }
+        }
+        .environment(\.agentFilePresenter, AgentFilePresenter { openFilePane($0) })
+    }
+
     private func sidePaneContent(_ session: CliSession, attach: Bool, overlay: Bool) -> some View {
         ZStack {
             if attach && terminalMounted {
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
                         sideTabPill("终端", icon: "terminal", active: sidePaneMode == .terminal) { sidePaneMode = .terminal }
-                        sideTabPill("工作区", icon: "sidebar.right", active: sidePaneMode == .inspector) { sidePaneMode = .inspector }
+                        sideTabPill("工作区", icon: "list.bullet", active: sidePaneMode == .inspector) { sidePaneMode = .inspector }
                         Spacer()
                         Button { sidePaneOpen = false } label: {
                             Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
@@ -999,6 +1142,12 @@ struct AgentSessionDetail: View {
                 )
             }
 
+            if sidePaneOpen && sidePaneMode == .file, let paneFile {
+                AgentFileViewer(model: model, target: paneFile, onClose: { closeFilePane() })
+                    .id(paneFile.id)
+                    .background(Theme.nexAgentCanvas)
+            }
+
             if sidePaneOpen && sidePaneMode == .pastedText, let card = previewingPastedCard {
                 PastedTextPreviewPane(
                     card: card,
@@ -1031,6 +1180,7 @@ struct AgentSessionDetail: View {
         .buttonStyle(.plain)
     }
 
+    #if os(macOS)
     /// `status` replaces the session's own state while it is being started.
     private func macHeader(_ session: CliSession, attach: Bool, teamRuns: [CliTeamRunView], sideCount: Int, status: String? = nil) -> some View {
         let tone = CliSessions.tone(session)
@@ -1073,7 +1223,7 @@ struct AgentSessionDetail: View {
                         teamPanelOpen.toggle()
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "network").font(.system(size: 12))
+                            LucideIcon(glyph: .network, size: 13)
                             Text(activeTeamRun != nil && workerCount > 0 ? "协作 \(workerCount)" : "协作")
                                 .font(Theme.font(12, weight: .medium))
                             if let dot = teamDotColor {
@@ -1103,7 +1253,7 @@ struct AgentSessionDetail: View {
                 if sideCount > 0 {
                     Button { openInspector(.sideChats) } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 11.5))
+                            Image(systemName: "bubble.left").font(.system(size: 11.5))
                             Text("\(sideCount)").font(Theme.font(11.5, weight: .medium))
                         }
                         .foregroundStyle(Theme.nexAgentMuted)
@@ -1133,8 +1283,7 @@ struct AgentSessionDetail: View {
 
                 if !workspace.bots.isEmpty {
                     Button { forking = true } label: {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 13))
+                        LucideIcon(glyph: .share, size: 14)
                             .foregroundStyle(Theme.nexAgentMuted)
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
@@ -1148,7 +1297,7 @@ struct AgentSessionDetail: View {
                     if sidePaneOpen && sidePaneMode == .inspector { sidePaneOpen = false }
                     else { openInspector(inspectorTab) }
                 } label: {
-                    Image(systemName: "sidebar.right")
+                    Image(systemName: "list.bullet")
                         .font(.system(size: 13.5))
                         .foregroundStyle(sidePaneOpen && sidePaneMode == .inspector ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                         .frame(width: 28, height: 28)
@@ -1798,7 +1947,7 @@ private struct AgentGuide {
 }
 
 /// Non-observable reference box so scrolling visibility updates do not re-evaluate `AgentTranscript.body`
-/// unless `activeTurnID` actually changes.
+/// (the active turn lives in `AgentActiveTurn`, which only the timeline rail observes).
 private final class AgentVisibleTurnsBox {
     var ids: Set<String> = []
 }
@@ -1834,7 +1983,8 @@ private struct AgentTranscript: View {
     @State private var initialScrollSettled = false
     private var shouldFollow: Bool { following && editing == nil && revision == nil && selectedMessageID == nil }
     @State private var visibleTurns = AgentVisibleTurnsBox()
-    @State private var activeTurnID: String?
+    /// Read only by the timeline rail; keeping it out of this view's state stops scrolling from rebuilding the transcript.
+    @State private var activeTurn = AgentActiveTurn()
     @State private var flashTurnID: String?
     @State private var flashTask: Task<Void, Never>?
     @State private var imageGallery: AgentImageGallerySelection?
@@ -1866,7 +2016,7 @@ private struct AgentTranscript: View {
         let duration = CliTranscript.formatWorkDuration(turn.info.durationMs)
         guard !pages.isEmpty || canOpen || (turn.conclusion != nil && duration != nil) else { return nil }
         let target = CliAgentsModel.ExecutionTarget(key: key, turnId: turn.id, epoch: epoch)
-        return AgentTurnFooter(pages: pages, duration: duration, open: canOpen ? { openExecution(target) } : nil)
+        return AgentTurnFooter(pages: pages, duration: duration, target: canOpen ? target : nil, open: canOpen ? { openExecution(target) } : nil)
     }
 
     private func presentation(_ t: CliAgentsModel.Transcript, direct: [AgentPendingSend], pendingCodexTurn: Bool) -> Presentation {
@@ -2099,7 +2249,7 @@ private struct AgentTranscript: View {
                         AgentMessageTimeline(
                             sessionKey: key,
                             turns: timelineTurns,
-                            activeTurnID: activeTurnID
+                            activeTurn: activeTurn
                         ) { turnID in
                             jumpToTurn(turnID, proxy: proxy)
                         }
@@ -2152,7 +2302,7 @@ private struct AgentTranscript: View {
         .onChange(of: pending.compactMap(\.outboxID)) { _, _ in settleSubmissions(queue?.entries ?? []) }
         .onChange(of: key) { _, _ in
             visibleTurns.ids.removeAll()
-            activeTurnID = nil
+            activeTurn.id = nil
             flashTurnID = nil
             flashTask?.cancel()
             #if os(macOS)
@@ -2489,14 +2639,14 @@ private struct AgentTranscript: View {
     }
 
     private func updateActiveTurn(from turns: [AgentTimelineTurn]) {
-        if let firstVisible = turns.first(where: { visibleTurns.ids.contains($0.id) }), activeTurnID != firstVisible.id {
-            activeTurnID = firstVisible.id
+        if let firstVisible = turns.first(where: { visibleTurns.ids.contains($0.id) }), activeTurn.id != firstVisible.id {
+            activeTurn.id = firstVisible.id
         }
     }
 
     private func jumpToTurn(_ turnID: String, proxy: ScrollViewProxy) {
         following = false
-        activeTurnID = turnID
+        activeTurn.id = turnID
         withAnimation(.easeOut(duration: 0.24)) {
             proxy.scrollTo(turnID, anchor: .top)
         }
@@ -2602,7 +2752,9 @@ private struct AgentTranscript: View {
     private func rowsWithQueue(_ rows: [DisplayRow], entries: [CliQueuedEntry], live: CliConversationTurn?) -> [DisplayRow] {
         _ = live
         let anchors = model.queueAnchors[key] ?? [:]
-        guard !anchors.isEmpty || entries.contains(where: { $0.status == "sent" || $0.status == "confirmed" }) else { return rows }
+        // Like Web, only handoffs this client watched leave the tray get a transcript bubble.
+        // Direct sends and team mail (`delivery: send`) stay `sent` on the server and must not surface as raw text.
+        guard !anchors.isEmpty else { return rows }
         let guided = Set(guides.map(\.id))
         var matchedEchoes = Set<String>()
         var replacedRows = Set<String>()
@@ -2618,13 +2770,13 @@ private struct AgentTranscript: View {
         let nativeUsers = Dictionary(grouping: users) { CliQueuedEntry.echoText($0.text) }
         for entry in candidates {
             guard !guided.contains(entry.id) else { continue }
-            let anchor = anchors[entry.id]
+            guard let anchor = anchors[entry.id] else { continue }
             let detached = !liveIDs.contains(entry.id)
-            let delivered = entry.status == "sent" || entry.status == "confirmed" || (detached && anchor != nil)
+            let delivered = entry.status == "sent" || entry.status == "confirmed" || detached
             guard delivered else { continue }
             let message = AgentQueuedMessage(entry)
             if var echo = nativeUsers[CliQueuedEntry.echoText(entry.text)]?.first(where: { item in
-                   guard !matchedEchoes.contains(item.id), anchor?.priorEchoIDs.contains(item.id) != true else { return false }
+                   guard !matchedEchoes.contains(item.id), !anchor.priorEchoIDs.contains(item.id) else { return false }
                    if item.id == entry.id { return true }
                    guard let at = entry.createdAt else { return false }
                    return item.ts >= at
@@ -2823,7 +2975,9 @@ private struct AgentTranscript: View {
         } else { startRevision = nil }
         let canTranslate = translate && !block.id.hasPrefix("after-guide:") && !guides.contains(where: { $0.tail?.id == block.id })
         let settled = translatable.contains(block.id)
+        let revisionTag: String? = startRevision != nil ? target.map { "\($0.key)|\($0.epoch)|\($0.turnID)|\($0.messageID)" } : nil
         return AgentBlockView(
+            sessionKey: key,
             block: block,
             guideStatus: guideStatus,
             loadImage: model.downloadImage,
@@ -2838,6 +2992,8 @@ private struct AgentTranscript: View {
             debounceTranslate: !settled && running,
             actions: conclusions.contains(block.id),
             selectedMessageID: $selectedMessageID,
+            isSelected: selectedMessageID == block.id,
+            revisionTag: revisionTag,
             startRevision: startRevision,
             onSelectSession: onSelectSession,
             branching: branching,
@@ -2845,6 +3001,7 @@ private struct AgentTranscript: View {
             onNote: conclusions.contains(block.id) ? onNote : nil,
             footer: footer
         )
+        .equatable()
     }
 }
 
@@ -2989,10 +3146,29 @@ private struct AgentReplyActionLabel: View {
     }
 }
 
-private struct AgentTurnFooter: View {
+private struct AgentTurnFooter: View, Equatable {
+    struct Identity: Equatable, Sendable {
+        let pages: [String]
+        let duration: String?
+        let target: CliAgentsModel.ExecutionTarget?
+        let hasOpen: Bool
+    }
+
     let pages: [String]
     let duration: String?
     let open: (() -> Void)?
+    let identity: Identity
+
+    init(pages: [String], duration: String?, target: CliAgentsModel.ExecutionTarget? = nil, open: (() -> Void)?) {
+        self.pages = pages
+        self.duration = duration
+        self.open = open
+        self.identity = Identity(pages: pages, duration: duration, target: target, hasOpen: open != nil)
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.identity == rhs.identity
+    }
 
     var body: some View {
         if !pages.isEmpty { AgentPageCards(paths: pages) }
@@ -3014,25 +3190,103 @@ private struct AgentTurnFooter: View {
 
 private enum AgentTranslateTrigger: Equatable { case auto, settled, manual }
 
-private struct AgentBlockView: View {
+private struct AgentBlockView: View, Equatable {
+    let sessionKey: CliSessionKey
     let block: CliBlock
-    var guideStatus: String? = nil
+    let guideStatus: String?
     let loadImage: (String) async throws -> Data
-    var loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil
-    var loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil
-    var translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?
-    var persistedVerdict: CliTranslationVerdict? = nil
-    var translationVersion: Int = 0
-    var autoTranslate = true
-    var debounceTranslate = false
-    var actions = true
+    let loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))?
+    let loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))?
+    let translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?
+    let persistedVerdict: CliTranslationVerdict?
+    let translationVersion: Int
+    let autoTranslate: Bool
+    let debounceTranslate: Bool
+    let actions: Bool
     @Binding var selectedMessageID: String?
-    var startRevision: (() -> Void)?
-    var onSelectSession: ((CliSessionKey) -> Void)?
-    var branching = false
-    var branch: ((String) -> Void)?
-    var onNote: ((CliItem) -> Void)?
-    var footer: AgentTurnFooter? = nil
+    let isSelected: Bool
+    let revisionTag: String?
+    let startRevision: (() -> Void)?
+    let onSelectSession: ((CliSessionKey) -> Void)?
+    let branching: Bool
+    let branch: ((String) -> Void)?
+    let onNote: ((CliItem) -> Void)?
+    let footer: AgentTurnFooter?
+    private let hasTranslate: Bool
+    private let hasOnSelectSession: Bool
+    private let hasBranch: Bool
+    private let hasOnNote: Bool
+    private let footerIdentity: AgentTurnFooter.Identity?
+
+    init(
+        sessionKey: CliSessionKey,
+        block: CliBlock,
+        guideStatus: String? = nil,
+        loadImage: @escaping (String) async throws -> Data,
+        loadOriginalImage: ((String) async throws -> (data: Data, contentType: String?))? = nil,
+        loadVideo: ((String, String) async throws -> (url: URL, contentType: String?))? = nil,
+        translate: (@MainActor (CliItem, AgentTranslateTrigger) async throws -> CliTranslationResponse)?,
+        persistedVerdict: CliTranslationVerdict? = nil,
+        translationVersion: Int = 0,
+        autoTranslate: Bool = true,
+        debounceTranslate: Bool = false,
+        actions: Bool = true,
+        selectedMessageID: Binding<String?>,
+        isSelected: Bool,
+        revisionTag: String? = nil,
+        startRevision: (() -> Void)?,
+        onSelectSession: ((CliSessionKey) -> Void)?,
+        branching: Bool = false,
+        branch: ((String) -> Void)?,
+        onNote: ((CliItem) -> Void)?,
+        footer: AgentTurnFooter? = nil
+    ) {
+        self.sessionKey = sessionKey
+        self.block = block
+        self.guideStatus = guideStatus
+        self.loadImage = loadImage
+        self.loadOriginalImage = loadOriginalImage
+        self.loadVideo = loadVideo
+        self.translate = translate
+        self.persistedVerdict = persistedVerdict
+        self.translationVersion = translationVersion
+        self.autoTranslate = autoTranslate
+        self.debounceTranslate = debounceTranslate
+        self.actions = actions
+        self._selectedMessageID = selectedMessageID
+        self.isSelected = isSelected
+        self.revisionTag = revisionTag
+        self.startRevision = startRevision
+        self.onSelectSession = onSelectSession
+        self.branching = branching
+        self.branch = branch
+        self.onNote = onNote
+        self.footer = footer
+        self.hasTranslate = translate != nil
+        self.hasOnSelectSession = onSelectSession != nil
+        self.hasBranch = branch != nil
+        self.hasOnNote = onNote != nil
+        self.footerIdentity = footer?.identity
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessionKey == rhs.sessionKey
+            && lhs.block == rhs.block
+            && lhs.guideStatus == rhs.guideStatus
+            && lhs.persistedVerdict == rhs.persistedVerdict
+            && lhs.translationVersion == rhs.translationVersion
+            && lhs.autoTranslate == rhs.autoTranslate
+            && lhs.debounceTranslate == rhs.debounceTranslate
+            && lhs.actions == rhs.actions
+            && lhs.isSelected == rhs.isSelected
+            && lhs.revisionTag == rhs.revisionTag
+            && lhs.branching == rhs.branching
+            && lhs.hasTranslate == rhs.hasTranslate
+            && lhs.hasOnSelectSession == rhs.hasOnSelectSession
+            && lhs.hasBranch == rhs.hasBranch
+            && lhs.hasOnNote == rhs.hasOnNote
+            && lhs.footerIdentity == rhs.footerIdentity
+    }
 
     var body: some View {
         switch block {
@@ -3048,7 +3302,7 @@ private struct AgentBlockView: View {
                     Spacer(minLength: 40)
                     VStack(alignment: .trailing, spacing: 2) {
                         if sent {
-                            let selected = selectedMessageID == item.id
+                            let selected = isSelected
                             let toggle = { selectedMessageID = selected ? nil : item.id }
                             // Keep preview links, media buttons and text selection inside the bubble interactive.
                             bubble
@@ -4719,6 +4973,8 @@ private struct AgentComposer: View {
     @State private var effort: String?
     @State private var chosenModel = ""
     @State private var showingSkills = false
+    /// The picked skill as a removable chip (`/name`, Codex `$name`), sent ahead of the message as on Web.
+    @State private var skill = ""
     @State private var skillQuery = ""
     @State private var slashSearch = false
     @State private var showingModels = false
@@ -4734,6 +4990,8 @@ private struct AgentComposer: View {
     @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
+    #else
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var reportedDraftKey: CliSessionKey?
     @State private var draftRenewTask: Task<Void, Never>?
@@ -4845,6 +5103,11 @@ private struct AgentComposer: View {
     private var composedText: String {
         let trimmedGoal = goal?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var parts: [String] = []
+        if !skill.isEmpty {
+            // Claude's native inbox does not expand slash skills; ask for the Skill tool instead, as Web does.
+            parts.append(session.engine == .claude && session.sendVia == "inbox"
+                ? "请调用 Skill 工具使用「\(skill.dropFirst())」技能。" : skill)
+        }
         if !trimmedGoal.isEmpty { parts.append("当前目标：" + trimmedGoal) }
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { parts.append(textCards.isEmpty ? trimmed : draft) }
@@ -4892,6 +5155,8 @@ private struct AgentComposer: View {
             !$0.isHiddenInQueue
                 && ($0.revisesMessageId == nil || $0.status == "pending" || $0.status == "failed")
                 && ["pending", "claimed", "uncertain", "failed"].contains($0.status)
+                // Same as Web `isVisibleQueueEntry`: an in-flight direct send or team mail is not a queued message.
+                && ($0.status != "claimed" || $0.delivery != "send")
                 && !guided.contains($0.id)
         }
         var items = liveEntries.map(AgentQueuedMessage.init)
@@ -5074,6 +5339,7 @@ private struct AgentComposer: View {
         }
         .onChange(of: session.key) { _, nextKey in
             showingSkills = false
+            skill = ""
             AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
             permission = AgentDrafts.permissions[nextKey]
             pendingSendRetry = nil
@@ -5137,12 +5403,14 @@ private struct AgentComposer: View {
                 initialQuery: skillQuery,
                 slash: slashSearch,
                 commands: session.commands
-            ) { skill in
-                let baseDraft = slashSearch ? "" : draft
-                let next = !skill.isCommand && session.engine == .claude && session.sendVia == "inbox"
-                    ? "请调用 Skill 工具使用「\(skill.name)」技能。\n" + baseDraft
-                    : skill.adding(to: baseDraft, engine: session.engine)
-                setDraftProgrammatically(next)
+            ) { picked in
+                if picked.isCommand {
+                    // a command is the message itself
+                    setDraftProgrammatically(picked.adding(to: slashSearch ? "" : draft, engine: session.engine))
+                } else {
+                    skill = (session.engine == .codex ? "$" : "/") + picked.name
+                    if slashSearch { setDraftProgrammatically("") }
+                }
                 skillQuery = ""
                 composerFocused = true
             }
@@ -5156,23 +5424,25 @@ private struct AgentComposer: View {
         .onDisappear {
             clearDraftPresence(sendFalse: model.attention != nil && model.connected)
         }
-        #if os(iOS)
-        .sheet(isPresented: $showingModels) {
-            AgentComposerModelOptions(
-                catalog: catalog,
-                model: $chosenModel,
-                levels: effortLevels,
-                selection: selectedEffort,
-                chooseEffort: setEffort,
-                loading: loadingModels,
-                error: modelError,
-                disabled: modelChipBlocked,
-                note: modelChipBlocked ? modelChipBlockedNote : "",
-                onRetry: { Task { await reloadModels() } }
-            )
-        }
-        #endif
     }
+
+    #if os(iOS)
+    /// Anchored to the model chip like Web's menu: a popover on iPad, a sheet on iPhone.
+    private var modelOptions: some View {
+        AgentComposerModelOptions(
+            catalog: catalog,
+            model: $chosenModel,
+            levels: effortLevels,
+            selection: selectedEffort,
+            chooseEffort: setEffort,
+            loading: loadingModels,
+            error: modelError,
+            disabled: modelChipBlocked,
+            note: modelChipBlocked ? modelChipBlockedNote : "",
+            onRetry: { Task { await reloadModels() } }
+        )
+    }
+    #endif
 
     private func syncDraftPresence(_ state: DraftPresenceState) {
         let remaining: TimeInterval = {
@@ -5224,7 +5494,63 @@ private struct AgentComposer: View {
             if let entry = model.queues[session.key]?.compactEntry {
                 AgentCompactStatus(model: model, session: session, entry: entry, error: $error).disabled(sending)
             }
-            // 0. Fork takeover bar for externally opened sessions
+            // 1. Attachments first, as on Web: pasted text cards, images and videos, files
+            if !textCards.isEmpty || !images.isEmpty || !files.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    PastedTextCardStrip(
+                        cards: textCards,
+                        surface: .nexAgent,
+                        selectedID: previewingPastedCard?.id,
+                        disabled: sending,
+                        onPreview: onPreviewPastedCard,
+                        onShowInInput: expandPastedCardToInput,
+                        onRemove: removePastedCard
+                    )
+                    AgentImageDrafts(images: $images)
+                    if !files.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(files) { file in
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
+                                        Text(file.name).font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                                        Button { files.removeAll { $0.id == file.id } } label: {
+                                            Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("移除附件")
+                                    }
+                                    .padding(.horizontal, 8).padding(.vertical, 5)
+                                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 12).padding(.top, 8)
+            }
+
+            // 2. Goal Mode inset bar
+            if let currentGoal = goal {
+                HStack(spacing: 8) {
+                    Image(systemName: "target").font(.system(size: 13)).foregroundStyle(Theme.nexAgentAccent)
+                    Text("目标").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
+                    TextField("想持续完成什么？", text: Binding(get: { currentGoal }, set: { goal = $0 }))
+                        .textFieldStyle(.plain)
+                        .font(Theme.font(12.5))
+                    Button { goal = nil } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("退出目标模式")
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .padding(.horizontal, 10).padding(.top, 8)
+            }
+
+            // 3. Fork takeover bar for externally opened sessions
             if let hint = blockedTakeoverHint {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.triangle.branch")
@@ -5253,80 +5579,48 @@ private struct AgentComposer: View {
                 .padding(.horizontal, 10).padding(.top, 8)
             }
 
-            // Goal Mode inset bar
-            if let currentGoal = goal {
-                HStack(spacing: 8) {
-                    Image(systemName: "target").font(.system(size: 13)).foregroundStyle(Theme.nexAgentAccent)
-                    Text("目标").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentAccent)
-                    TextField("想持续完成什么？", text: Binding(get: { currentGoal }, set: { goal = $0 }))
-                        .textFieldStyle(.plain)
-                        .font(Theme.font(12.5))
-                    Button { goal = nil } label: {
-                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("退出目标模式")
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(Theme.nexAgentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .padding(.horizontal, 10).padding(.top, 8)
-            }
-
-            // Draft images & files + pasted text cards + notes chip
-            if !textCards.isEmpty || !images.isEmpty || !files.isEmpty || !notes.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    PastedTextCardStrip(
-                        cards: textCards,
-                        surface: .nexAgent,
-                        selectedID: previewingPastedCard?.id,
-                        disabled: sending,
-                        onPreview: onPreviewPastedCard,
-                        onShowInInput: expandPastedCardToInput,
-                        onRemove: removePastedCard
-                    )
-                    AgentImageDrafts(images: $images)
-                    if !files.isEmpty || !notes.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(files) { file in
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Theme.nexAgentMuted)
-                                        Text(file.name).font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                                        Button { files.removeAll { $0.id == file.id } } label: {
-                                            Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                    .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .background(Theme.nexAgentInset, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
+            // 4. Skill and notes chips right above the text, as on Web
+            if !skill.isEmpty || !notes.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if !skill.isEmpty {
+                            Button { skill = "" } label: {
+                                HStack(spacing: 5) {
+                                    Text(skill).font(Theme.font(12.5, weight: .medium)).lineLimit(1)
+                                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold))
                                 }
-                                if !notes.isEmpty {
-                                    HStack(spacing: 3) {
-                                        Button {
-                                            editingNoteId = nil
-                                            notesActionError = ""
-                                            showingNotesPopover.toggle()
-                                        } label: {
-                                            Label("\(notes.count) 条注释", systemImage: "text.bubble")
-                                                .font(Theme.font(12.5, weight: .medium))
-                                        }
-                                        .popover(isPresented: $showingNotesPopover, arrowEdge: .bottom) { composerNotesPopover }
-                                        Button {
-                                            Task { await clearComposerNotes() }
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26)
-                                        }
-                                        .accessibilityLabel("清除待发送注释")
-                                        .help("清除待发送注释")
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(clearingNotes)
-                                    .padding(.leading, 10).padding(.trailing, 2)
-                                    .background(Theme.nexAgentSurface, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Theme.nexAgentBorderStrong).allowsHitTesting(false))
-                                }
+                                .foregroundStyle(Theme.nexAgentAccent)
+                                .padding(.horizontal, 10).frame(height: 28)
+                                .background(Theme.nexAgentSoft, in: Capsule())
+                                .contentShape(Capsule())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除技能 \(skill)")
+                        }
+                        if !notes.isEmpty {
+                            HStack(spacing: 3) {
+                                Button {
+                                    editingNoteId = nil
+                                    notesActionError = ""
+                                    showingNotesPopover.toggle()
+                                } label: {
+                                    Label("\(notes.count) 条注释", systemImage: "text.bubble")
+                                        .font(Theme.font(12.5, weight: .medium))
+                                }
+                                .popover(isPresented: $showingNotesPopover, arrowEdge: .bottom) { composerNotesPopover }
+                                Button {
+                                    Task { await clearComposerNotes() }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26)
+                                }
+                                .accessibilityLabel("清除待发送注释")
+                                .help("清除待发送注释")
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(clearingNotes)
+                            .padding(.leading, 10).padding(.trailing, 2)
+                            .background(Theme.nexAgentSurface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.nexAgentBorderStrong).allowsHitTesting(false))
                         }
                     }
                 }
@@ -5360,6 +5654,7 @@ private struct AgentComposer: View {
                             disabled: sending || compactInstructions != nil,
                             onTapToType: { composerFocused = true },
                             onSend: { Task { await send() } },
+                            onInsert: { suppressPasteDetect = true },
                             onError: { error = $0 }
                         )
                         #if os(macOS)
@@ -5379,17 +5674,18 @@ private struct AgentComposer: View {
                             permissions: permissionChoice
                         )
                         .disabled(compactInstructions != nil)
-                        #if os(macOS)
+                        // model beside the add button, as on Web, Windows and Android
                         modelChip
+                            #if os(iOS)
+                            .popover(isPresented: $showingModels, arrowEdge: .bottom) { modelOptions }
+                            #endif
+                        #if os(macOS)
                         if (canSetOnSend || canConfigureProtocol || (stopped && canSetOnResume)) && !effortLevels.isEmpty && catalog.models.count <= 8 {
                             effortButton
                         }
                         #endif
                         if tooLong { Text("内容太长").font(.caption).foregroundStyle(Theme.danger) }
                         Spacer(minLength: 8)
-                        #if os(iOS)
-                        modelChip
-                        #endif
                         AgentTelemetryControl(
                             usage: session.context,
                             modelName: chosenModel.isEmpty ? session.model : chosenModel,
@@ -5402,7 +5698,8 @@ private struct AgentComposer: View {
                         )
                         .id(session.key)
                         DictationButton(controller: dictation, client: client, draft: $draft, disabled: sending || compactInstructions != nil,
-                                        onSend: { Task { await send() } }) { error = $0 }
+                                        onSend: { Task { await send() } },
+                                        onInsert: { suppressPasteDetect = true }) { error = $0 }
                             .id(session.key)
                         let showStop = running && !sending && !hasPayload
                         let sendMode: ComposerSendButton.Mode = showStop
@@ -5712,14 +6009,20 @@ private struct AgentComposer: View {
         HStack(spacing: 4) {
             Text(modelTitle).font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.nexAgentInk.opacity(interactive ? 0.78 : 0.45))
                 .lineLimit(1).truncationMode(.tail)
-            #if os(macOS)
+            #if os(iOS)
+            // Web shows the effort beside the model on wide screens and only the name on phones.
+            if interactive && horizontalSizeClass == .regular && !effortLevels.isEmpty
+                && (canSetOnSend || canConfigureProtocol || (session.state == .stopped && canSetOnResume)) {
+                Text(CliLaunches.effortLabel(selectedEffort)).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).fixedSize()
+            }
+            #endif
             if interactive && (canSetOnResume || canSetOnSend) {
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
             }
-            #endif
         }
         #if os(iOS)
-        .frame(maxWidth: 110, alignment: .trailing)
+        .frame(maxWidth: horizontalSizeClass == .regular ? 240 : 130, alignment: .leading)
+        .padding(.horizontal, 4)
         .frame(height: 34)
         #else
         .padding(.horizontal, 8).frame(height: 32)
@@ -5816,7 +6119,7 @@ private struct AgentComposer: View {
                 }
                 _ = try await model.send(targetKey, text: message, preserveWhitespace: preserveWS)
                 if draft == rawDraft { setDraftProgrammatically("") }
-                images = []; files = []; textCards = []; notes = []
+                images = []; files = []; textCards = []; notes = []; skill = ""
                 previewingPastedCard = nil
                 AgentDrafts.texts[session.key] = nil
                 AgentDrafts.editedAt[session.key] = nil
@@ -5874,6 +6177,7 @@ private struct AgentComposer: View {
         }
         let keepKeyboard = composerFocused
         let rawDraft = draft
+        let submittedSkill = skill
         let submittedBody = composedText
         let submittedImages = images
         let submittedFiles = files
@@ -6006,6 +6310,7 @@ private struct AgentComposer: View {
             pendingSendRetry = nil
             // Clear only the accepted draft/attachments/cards so any new typing while sending stays intact.
             if draft == rawDraft { setDraftProgrammatically("") }
+            if skill == submittedSkill { skill = "" }
             let sentImageIds = Set(submittedImages.map(\.id))
             images.removeAll { sentImageIds.contains($0.id) }
             let sentFileIds = Set(submittedFiles.map(\.id))
