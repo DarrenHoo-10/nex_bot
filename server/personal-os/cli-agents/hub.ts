@@ -85,6 +85,8 @@ import { ConversationCache } from "./conversation-cache.ts";
 export interface CliLink {
   sendCli(deviceId: string, message: CoreCliMessage): void;
   sendCliBinary(deviceId: string, frame: Uint8Array): void;
+  /** Called after a device's full session list: retires stale records of the same computer. */
+  retireSupersededBy?(deviceId: string): unknown;
 }
 
 export interface CliHubTuning {
@@ -1165,6 +1167,7 @@ export class CliAgentHub {
       this.releaseHeldTodoCalls(deviceId, true);
       this.releaseHeldMemoryCalls(deviceId, true);
       this.releaseHeldKbCalls(deviceId, true);
+      this.link.retireSupersededBy?.(deviceId);
     }
   }
 

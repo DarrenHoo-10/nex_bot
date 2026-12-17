@@ -102,107 +102,57 @@ struct RootBottomTabBar: View {
     }
 }
 
-/// Left vertical navigation rail for iPad / regular width: Bot, Agent, and 我的.
-struct RootSideRail: View {
+/// `Bot | Agent` segmented switch for the top of the iPad regular-width sidebar (matches Web `ModeSwitch` and Mac `SidebarModeSwitch`).
+struct RootSidebarModeSwitch: View {
     let active: Navigation.RootTab
     let botUnread: Int
     let agentWaiting: Int
-    let initial: String
-    let connected: Bool
-    let onCollapse: () -> Void
     let onSelect: (Navigation.RootTab) -> Void
 
-    private var isAgentSurface: Bool { active == .agent }
-    private var railFill: Color { isAgentSurface ? Theme.nexAgentNav : Theme.canvas }
+    private let modes: [Navigation.RootTab] = [.bot, .agent]
+    private var selectedMode: Navigation.RootTab { active == .agent ? .agent : .bot }
 
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 10) {
-                Spacer(minLength: 0)
-                railButton(.bot, badge: active != .bot ? botUnread : 0) {
-                    PlushTabIcon(agent: false, size: 28, active: active == .bot)
-                }
-                railButton(.agent, badge: active != .agent ? agentWaiting : 0) {
-                    PlushTabIcon(agent: true, size: 28, active: active == .agent)
-                }
-                railButton(.me, badge: 0) {
-                    AccountAvatar(size: 24, initial: initial, agentMode: false, connected: connected)
-                        .opacity(active == .me ? 1 : 0.85)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.top, 16)
-            .padding(.bottom, 54)
-
-            Button(action: onCollapse) {
-                Image(systemName: "sidebar.leading")
-                    .font(.system(size: 15))
-                    .foregroundStyle(isAgentSurface ? Theme.nexAgentMuted : Theme.muted)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
-            }
-            .iosTonePress(.icon)
-            .accessibilityLabel("收起主导航")
-            .padding(.bottom, 12)
-        }
-        .padding(.horizontal, 6)
-        .frame(width: 68)
-        .frame(maxHeight: .infinity)
-        .background {
-            railFill.ignoresSafeArea()
-        }
-        .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(isAgentSurface ? Theme.nexAgentBorder : Theme.hairline)
-                .frame(width: 0.5)
-                .ignoresSafeArea()
+    private func badgeCount(for mode: Navigation.RootTab) -> Int {
+        switch mode {
+        case .bot: selectedMode != .bot ? botUnread : 0
+        case .agent: selectedMode != .agent ? agentWaiting : 0
+        case .me: 0
         }
     }
 
-    private func railButton<Icon: View>(
-        _ tab: Navigation.RootTab,
-        badge: Int,
-        @ViewBuilder icon: () -> Icon
-    ) -> some View {
-        let selected = active == tab
-        let activeForeground = tab == .agent ? Theme.nexAgentInk : Theme.foreground
-        let activeFill = tab == .agent ? Theme.nexAgentSurface : Theme.card
-        let mutedColor = isAgentSurface ? Theme.nexAgentMuted : Theme.muted
-        let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
-        return Button {
-            onSelect(tab)
-        } label: {
-            VStack(spacing: 4) {
-                ZStack(alignment: .bottomTrailing) {
-                    icon()
-                        .frame(width: 28, height: 28)
-                    if badge > 0 {
-                        Text(badge > 99 ? "99+" : "\(badge)")
-                            .font(Theme.font(10, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Theme.onInk)
-                            .frame(minWidth: 16, minHeight: 16)
-                            .padding(.horizontal, badge > 9 ? 4 : 3)
-                            .background(tab == .agent ? Theme.nexAgentSolid : Theme.brand, in: Capsule())
-                            .overlay(Capsule().stroke(railFill, lineWidth: 1.5))
-                            .offset(x: 8, y: 3)
-                    }
-                }
-                Text(tab.rawValue)
-                    .font(Theme.font(12, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? activeForeground : mutedColor)
+    private func badgeText(_ count: Int) -> String {
+        count > 99 ? "99+" : "\(count)"
+    }
+
+    var body: some View {
+        ToneSegmentedControl(
+            options: modes,
+            selection: selectedMode,
+            vertical: false,
+            expandItems: true,
+            onSelect: onSelect
+        ) { mode, selected in
+            let count = badgeCount(for: mode)
+            HStack(spacing: 6) {
+                BrandMark(size: 16, agent: mode == .agent)
+                Text(mode.rawValue)
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(selected ? Theme.foreground : Theme.muted)
                     .lineLimit(1)
-            }
-            .frame(width: 54, height: 54)
-            .background {
-                if selected {
-                    Color.clear.iosToneRaised(shape, fill: activeFill)
+                if count > 0 {
+                    Text(badgeText(count))
+                        .font(Theme.font(11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Theme.onInk)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .padding(.horizontal, count > 9 ? 5 : 0)
+                        .background(Theme.brand, in: Capsule())
                 }
             }
-            .contentShape(Rectangle())
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
         }
-        .iosTonePress(.row)
-        .accessibilityLabel(rootTabAccessibilityLabel(tab, badge: badge))
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityLabel("切换 Bot 或 Agent")
     }
 }
 
@@ -211,42 +161,3 @@ private func rootTabAccessibilityLabel(_ tab: Navigation.RootTab, badge: Int) ->
     return "\(tab.rawValue)，\(badge) 项待处理"
 }
 
-/// Centered left-edge handle shown when the iPad 3-tab side rail is collapsed.
-struct RootSideRailExpandHandle: View {
-    let agentSurface: Bool
-    let botUnread: Int
-    let agentWaiting: Int
-    let onExpand: () -> Void
-
-    private var hasAttention: Bool { botUnread > 0 || agentWaiting > 0 }
-
-    var body: some View {
-        let shape = UnevenRoundedRectangle(
-            topLeadingRadius: 0,
-            bottomLeadingRadius: 0,
-            bottomTrailingRadius: IOSToneRadius.md,
-            topTrailingRadius: IOSToneRadius.md,
-            style: .continuous
-        )
-        Button(action: onExpand) {
-            ZStack {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(agentSurface ? Theme.nexAgentMuted : Theme.muted)
-                if hasAttention {
-                    Circle()
-                        .fill(agentWaiting > 0 ? Theme.nexAgentSolid : Theme.brand)
-                        .frame(width: 6, height: 6)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                        .padding(.trailing, 4)
-                        .padding(.bottom, 7)
-                }
-            }
-            .frame(width: 20, height: 50)
-            .iosToneFloatingSurface(shape)
-            .contentShape(Rectangle())
-        }
-        .iosTonePress(.icon)
-        .accessibilityLabel(hasAttention ? "展开主导航，有未处理提醒" : "展开主导航")
-    }
-}

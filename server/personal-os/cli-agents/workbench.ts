@@ -443,7 +443,7 @@ export class CliAgentWorkbench {
 
   private noteRow(noteId: string): Row {
     const row = this.store.get("SELECT * FROM cli_agent_notes WHERE id=?", noteId);
-    if (!row) throw new CliOpError("not_found");
+    if (!row) throw new CliOpError("not_found", "注释不存在");
     return row;
   }
 

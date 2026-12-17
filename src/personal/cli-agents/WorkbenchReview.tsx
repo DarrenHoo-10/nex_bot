@@ -78,5 +78,8 @@ export function readNotes(key:string):Note[]{
   try{return JSON.parse(sessionStorage.getItem("nexagent.notes."+key)||"[]")}catch{return []}
 }
 export function storeNotes(key:string,notes:Note[]){
-  try{sessionStorage.setItem("nexagent.notes."+key,JSON.stringify(notes))}catch{/* session storage unavailable */}
+  try{
+    if(notes.length)sessionStorage.setItem("nexagent.notes."+key,JSON.stringify(notes));
+    else sessionStorage.removeItem("nexagent.notes."+key);
+  }catch{/* session storage unavailable */}
 }

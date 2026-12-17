@@ -15,6 +15,7 @@ enum AgentDrafts {
     static var images: [CliSessionKey: [CliImageUpload]] = [:]
     static var files: [CliSessionKey: [CliFileUpload]] = [:]
     static var textCards: [CliSessionKey: [PastedTextCard]] = [:]
+    static var notes: [CliSessionKey: [CliNote]] = [:]
     static var goals: [CliSessionKey: String] = [:]
     static var models: [CliSessionKey: String] = [:]
     static var appliedModels: [CliSessionKey: String] = [:]
@@ -29,7 +30,7 @@ enum AgentDrafts {
         func move<Value>(_ drafts: inout [CliSessionKey: Value]) {
             if let value = drafts.removeValue(forKey: launch), drafts[key] == nil { drafts[key] = value }
         }
-        move(&texts); move(&editedAt); move(&images); move(&files); move(&textCards)
+        move(&texts); move(&editedAt); move(&images); move(&files); move(&textCards); move(&notes)
         move(&goals); move(&models); move(&efforts); move(&permissions)
     }
 }
@@ -386,9 +387,12 @@ struct AgentSessionDetail: View {
         .onDisappear {
             model.closeSession(key)
         }
-        .task(id: key) {
-            guard !CliLaunches.isLaunchKey(key) else { return }
-            notes = (try? await model.notes(for: key)) ?? []
+        .onChange(of: key, initial: true) { _, nextKey in
+            AgentDrafts.adopt(from: model.launchedFrom[nextKey], to: nextKey)
+            notes = AgentDrafts.notes[nextKey] ?? []
+        }
+        .onChange(of: notes) { _, value in
+            AgentDrafts.notes[key] = value.isEmpty ? nil : value
         }
         .onChange(of: workspace.client.statsCache.generation) { _, _ in
             statsOverview = nil
@@ -4981,8 +4985,6 @@ private struct AgentComposer: View {
     @State private var showingNotesPopover = false
     @State private var editingNoteId: String?
     @State private var editingNoteBody = ""
-    @State private var notesActionError = ""
-    @State private var clearingNotes = false
     @State private var catalog = CliModelCatalog(models: [])
     @State private var loadingModels = false
     @State private var modelError = ""
@@ -5601,7 +5603,6 @@ private struct AgentComposer: View {
                             HStack(spacing: 3) {
                                 Button {
                                     editingNoteId = nil
-                                    notesActionError = ""
                                     showingNotesPopover.toggle()
                                 } label: {
                                     Label("\(notes.count) 条注释", systemImage: "text.bubble")
@@ -5609,7 +5610,7 @@ private struct AgentComposer: View {
                                 }
                                 .popover(isPresented: $showingNotesPopover, arrowEdge: .bottom) { composerNotesPopover }
                                 Button {
-                                    Task { await clearComposerNotes() }
+                                    clearComposerNotes()
                                 } label: {
                                     Image(systemName: "xmark.circle.fill").frame(width: 26, height: 26)
                                 }
@@ -5617,7 +5618,6 @@ private struct AgentComposer: View {
                                 .help("清除待发送注释")
                             }
                             .buttonStyle(.plain)
-                            .disabled(clearingNotes)
                             .padding(.leading, 10).padding(.trailing, 2)
                             .background(Theme.nexAgentSurface, in: Capsule())
                             .overlay(Capsule().strokeBorder(Theme.nexAgentBorderStrong).allowsHitTesting(false))
@@ -5628,7 +5628,7 @@ private struct AgentComposer: View {
             }
 
             // Text input + action bar (morphs inline during voice dictation)
-            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !clearingNotes && !tooLong) {
+            DictationComposerMorph(controller: dictation, accent: Theme.nexAgentAccent, canSend: !sending && !tooLong) {
                 VStack(spacing: 0) {
                     TextField(stopped ? "输入消息以继续会话…" : "发消息，或输入 / 选择命令和技能", text: $draft, axis: .vertical)
                         .lineLimit(2...6)
@@ -5637,10 +5637,10 @@ private struct AgentComposer: View {
                         .focused($composerFocused)
                         .frame(minHeight: 34, alignment: .topLeading)
                         .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
-                        .onSubmit { if canSend && !clearingNotes { Task { await send() } } }
+                        .onSubmit { if canSend { Task { await send() } } }
                         #if os(macOS)
                         .onKeyPress(.return, phases: .down) { press in
-                            guard !notes.isEmpty, press.modifiers.isEmpty, canSend, !clearingNotes,
+                            guard !notes.isEmpty, press.modifiers.isEmpty, canSend,
                                   (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
                             Task { await send() }
                             return .handled
@@ -5704,7 +5704,7 @@ private struct AgentComposer: View {
                         let showStop = running && !sending && !hasPayload
                         let sendMode: ComposerSendButton.Mode = showStop
                             ? .stop
-                            : (canSend && !clearingNotes ? .ready : .disabled)
+                            : (canSend ? .ready : .disabled)
                         ComposerSendButton(
                             mode: sendMode,
                             helpText: showStop ? "停止" : "发送 (Return)",
@@ -5732,15 +5732,8 @@ private struct AgentComposer: View {
 
     private var composerNotesPopover: some View {
         let rows = VStack(alignment: .leading, spacing: 0) {
-            Button("清除待发送注释") { Task { await clearComposerNotes() } }
-                .disabled(clearingNotes).padding(.horizontal, 16).padding(.top, 10)
-            if !notesActionError.isEmpty {
-                Text(notesActionError)
-                    .font(.caption)
-                    .foregroundStyle(Theme.danger)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-            }
+            Button("清除待发送注释") { clearComposerNotes() }
+                .padding(.horizontal, 16).padding(.top, 10)
             ForEach(Array(notes.enumerated()), id: \.element.id) { index, note in
                 if index > 0 {
                     Divider().overlay(Theme.nexAgentBorder)
@@ -5771,9 +5764,9 @@ private struct AgentComposer: View {
                                     .padding(.vertical, 5)
                                     .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.nexAgentBorderStrong))
-                                    .onSubmit { Task { await saveEditedNote(note) } }
+                                    .onSubmit { saveEditedNote(note) }
                                 Button {
-                                    Task { await saveEditedNote(note) }
+                                    saveEditedNote(note)
                                 } label: {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .bold))
@@ -5808,7 +5801,6 @@ private struct AgentComposer: View {
                             if editingNoteId == note.id {
                                 editingNoteId = nil
                             } else {
-                                notesActionError = ""
                                 editingNoteId = note.id
                                 editingNoteBody = note.body
                             }
@@ -5822,7 +5814,7 @@ private struct AgentComposer: View {
                         .help("编辑")
                         .accessibilityLabel("编辑注释 \(index + 1)")
                         Button {
-                            Task { await deletePopoverNote(note) }
+                            deletePopoverNote(note)
                         } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 13))
@@ -5848,57 +5840,27 @@ private struct AgentComposer: View {
         .presentationCompactAdaptation(.popover)
     }
 
-    private func saveEditedNote(_ note: CliNote) async {
+    private func saveEditedNote(_ note: CliNote) {
         let trimmed = editingNoteBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        notesActionError = ""
-        do {
-            let updated = try await model.updateNote(id: note.id, expectedVersion: note.version, body: trimmed)
-            if let idx = notes.firstIndex(where: { $0.id == note.id }) { notes[idx] = updated }
-            editingNoteId = nil
-            showingNotesPopover = false
-            composerFocused = true
-        } catch {
-            let wrapped = CoreError.wrap(error)
-            if wrapped.status == 409 || wrapped.code == "conflict",
-               let latest = try? await model.notes(for: session.key) {
-                notes = latest
-                notesActionError = "注释已在其他端更新，请重新编辑"
-            } else {
-                notesActionError = CliErrorText.text(for: error, fallback: "注释更新失败")
-            }
+        if let idx = notes.firstIndex(where: { $0.id == note.id }) {
+            notes[idx].body = trimmed
         }
+        editingNoteId = nil
+        showingNotesPopover = false
+        composerFocused = true
     }
 
-    private func clearComposerNotes() async {
-        guard !clearingNotes else { return }
-        clearingNotes = true
-        defer { clearingNotes = false }
-        for note in notes {
-            await deletePopoverNote(note)
-            if !notesActionError.isEmpty { showingNotesPopover = true; return }
-        }
+    private func clearComposerNotes() {
+        notes = []
         showingNotesPopover = false
         editingNoteId = nil
     }
 
-    private func deletePopoverNote(_ note: CliNote) async {
-        notesActionError = ""
-        do {
-            try await model.deleteNote(id: note.id, expectedVersion: note.version)
-            notes.removeAll { $0.id == note.id }
-            if editingNoteId == note.id { editingNoteId = nil }
-            if notes.isEmpty { showingNotesPopover = false }
-        } catch {
-            let wrapped = CoreError.wrap(error)
-            if wrapped.status == 409 || wrapped.code == "conflict",
-               let latest = try? await model.notes(for: session.key) {
-                notes = latest
-                notesActionError = "注释已在其他端更新，已刷新列表"
-            } else {
-                notesActionError = CliErrorText.text(for: error, fallback: "注释删除失败")
-            }
-        }
+    private func deletePopoverNote(_ note: CliNote) {
+        notes.removeAll { $0.id == note.id }
+        if editingNoteId == note.id { editingNoteId = nil }
+        if notes.isEmpty { showingNotesPopover = false }
     }
 
     private var modelTitle: String {
@@ -6126,9 +6088,7 @@ private struct AgentComposer: View {
                 AgentDrafts.images[session.key] = nil
                 AgentDrafts.files[session.key] = nil
                 AgentDrafts.textCards[session.key] = nil
-                for note in submittedNotes {
-                    try? await model.deleteNote(id: note.id, expectedVersion: note.version)
-                }
+                AgentDrafts.notes[session.key] = nil
             }
             onKeyChange(targetKey)
         } catch {
@@ -6138,10 +6098,12 @@ private struct AgentComposer: View {
                     AgentDrafts.images[forkedKey] = submittedImages.isEmpty ? nil : submittedImages
                     AgentDrafts.files[forkedKey] = submittedFiles.isEmpty ? nil : submittedFiles
                     AgentDrafts.textCards[forkedKey] = submittedTextCards.isEmpty ? nil : submittedTextCards
-                    setDraftProgrammatically(""); images = []; files = []; textCards = []
+                    AgentDrafts.notes[forkedKey] = submittedNotes.isEmpty ? nil : submittedNotes
+                    setDraftProgrammatically(""); images = []; files = []; textCards = []; notes = []
                     AgentDrafts.texts[session.key] = nil
                     AgentDrafts.editedAt[session.key] = nil
                     AgentDrafts.textCards[session.key] = nil
+                    AgentDrafts.notes[session.key] = nil
                 }
                 onKeyChange(forkedKey)
             } else {
@@ -6327,10 +6289,7 @@ private struct AgentComposer: View {
                 AgentDrafts.images[session.key] = nil
                 AgentDrafts.files[session.key] = nil
                 AgentDrafts.textCards[session.key] = nil
-            }
-            // Delete notes that were consumed in this send (best-effort)
-            for note in submittedNotes {
-                try? await model.deleteNote(id: note.id, expectedVersion: note.version)
+                AgentDrafts.notes[session.key] = nil
             }
             if targetKey != session.key { onKeyChange(targetKey) }
         } catch {
