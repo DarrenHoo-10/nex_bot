@@ -2886,11 +2886,6 @@
     letter-spacing: 0.015em;
     color: var(--na-muted);
   }
-  .na-stage .cli-app .na-active {
-    padding: 4px 0 10px;
-    margin-bottom: 6px;
-    border-bottom: 1px solid var(--na-line);
-  }
   .na-stage .cli-app .na-folder {
     min-height: 31px;
     margin-top: 6px;

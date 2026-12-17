@@ -5,7 +5,7 @@ import { Archive, ArchiveRestore, AlignJustify, GitFork, GripVertical, LoaderCir
 import { CompanionsMenu } from "./CompanionsMenu";
 import type { CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
-import { activeWorkingWorkers, isRunLive, isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
+import { isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
@@ -81,8 +81,8 @@ const HARNESS_SAMPLES = {
   "deepseek-harness":"DeepSeek Harness",opencode:"OpenCode",pi:"Pi",workbuddy:"WorkBuddy",
   "doubao-work":"Doubao Work",droid:"Droid",qoder:"Qoder",zcode:"Zcode"
 };
-/** A running session is listed twice (进行中 and its project); only the copy acted on turns into the name field. */
-type RowSlot = "active"|"tree";
+/** Which copy of a row is being renamed (every session is listed once, in its project). */
+type RowSlot = "tree";
 type Selection = {row:CliSessionView;x:number;y:number;slot:RowSlot};
 const actionIcons={id:Fingerprint,rename:Pencil,fork:GitFork,archive:Archive,delete:Trash2};
 interface PendingFork {
@@ -93,7 +93,7 @@ interface PendingFork {
 }
 type Action = "id"|"rename"|"fork"|"archive"|"delete";
 
-const ORDER_KEY="nexagent.projectOrder", TIME_KEY="nexagent.timeSort", ACTIVE_KEY="nexagent.activeFolded";
+const ORDER_KEY="nexagent.projectOrder", TIME_KEY="nexagent.timeSort";
 type ProjectOrder = Record<string, string[]>;
 function readOrder():ProjectOrder{
   try{const value=JSON.parse(localStorage.getItem(ORDER_KEY)||"{}");return value&&typeof value==="object"&&!Array.isArray(value)?value as ProjectOrder:{}}catch{return {}}
@@ -115,9 +115,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   const [contentHits,setContentHits]=useState<ReadonlyMap<CliSessionKey,string>>(()=>new Map());
   /** sessions by time alone: no computers, projects or branches */
   const [byTime,setByTime]=useState(readTimeSort);
-  /** the pinned 进行中 section, folded to its heading */
-  const [activeFolded,setActiveFolded]=useState(()=>{try{return localStorage.getItem(ACTIVE_KEY)==="1"}catch{return false}});
-  function toggleActive(){const next=!activeFolded;setActiveFolded(next);try{localStorage.setItem(ACTIVE_KEY,next?"1":"0")}catch{/* lasts for the page */}}
   const [order,setOrder]=useState<ProjectOrder>(readOrder);
   const [drag,setDrag]=useState<{device:string;key:string}|null>(null);
   const [drop,setDrop]=useState<{key:string;after:boolean}|null>(null);
@@ -345,7 +342,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   });
   const spacePeek = canSpacePeek ?? (typeof window === "undefined" ? true : window.innerWidth > 720);
   /** One session row, and under it the conversation line a content search matched. */
-  function row(s:CliSessionView,has:boolean,context?:string,options?:{historyStyle?:boolean;activeSection?:boolean;teamSummary?:{working:number;paused:boolean}}):ReactNode {
+  function row(s:CliSessionView,has:boolean,context?:string,options?:{historyStyle?:boolean}):ReactNode {
       visibleKeys.add(s.key);
       const asked=pending?.get(s.key)||0;
       const binding=workerBinding(s.key);
@@ -362,7 +359,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         ? (tone==="running"||tone==="waiting"||tone==="reported"||tone==="failed" ? TEAM_WORKER_STATUS_LABEL[tone==="running"?"running":tone==="waiting"?"waiting":tone==="reported"?"reported":"failed"] : baseTone==="offline"?"电脑离线":"")
         : (["waiting","running","offline"].includes(baseTone)?sessionStatusLabel(shown):"");
       const snippet=query?contentHits.get(s.key):undefined;
-      const slot:RowSlot=options?.activeSection?"active":"tree";
+      const slot:RowSlot="tree";
       const rowClass="cli-row "+(s.key===selectedKey?"is-selected":"")+(binding?" is-worker":"")+(options?.historyStyle?" is-team-history":"");
       return <>
         <div className={rowClass} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
@@ -395,12 +392,10 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             {/* the dot on the CLI's mark is the state: green breathing while it runs, amber while it waits for you */}
             <span className={"na-engine "+s.engine} data-tone={tone} title={AGENT_LABEL[s.engine]+(status?" · "+status:"")}><HarnessMark agentId={s.engine} size="sm"/></span>
             <span className="cli-row-title">{label(s)}</span>
-            {binding?.worker.role && !options?.activeSection && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
+            {binding?.worker.role && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
             {status&&tone!=="waiting"&&!(binding&&(tone==="reported"||tone==="failed"))?<span className="na-sr cli-chip" data-tone={tone}>{status}</span>:null}
             {context?<small className="na-row-context">{context}</small>:null}
-            {options?.teamSummary?.working ? <span className="cli-chip cli-waiting-tag" data-tone="team">{options.teamSummary.working} 个工人工作中</span>
-              : options?.teamSummary?.paused ? <span className="cli-chip cli-waiting-tag" data-tone="paused">协作已暂停</span>
-              : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked>1?`等你处理 ${asked}`:"等你处理"}</span>
+            {waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked>1?`等你处理 ${asked}`:"等你处理"}</span>
               : binding && tone==="failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
               : null}
           </button>}
@@ -457,7 +452,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(mine.length&&onHideProjectSessions)void onHideProjectSessions(device,mine,hidden).catch(cause=>setError(userErrorText(cause)));
   }
   const allListedSessions=groups.flatMap(({agents})=>listed(agents));
-  const sessionsByKey=new Map(allListedSessions.map(s=>[s.key,s]));
   /** new projects to remember in front, per computer, once this render is on screen */
   const remembered:ProjectOrder={};
   useEffect(()=>{
@@ -465,21 +459,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(changed.length)setOrder(current=>{const all={...current,...Object.fromEntries(changed)};writeOrder(all);return all});
   });
   const flat=byTime?allListedSessions.filter(s=>found(s,{label:"",root:""})).sort((a,b)=>b.lastActivityAt-a.lastActivityAt):[];
-  /** running or waiting sessions on every computer, pinned above the projects.
-   * Normally working collaboration workers fold into their lead row; waiting workers stay pinned. */
-  const active=byTime||archived||query?[]:allListedSessions.filter(s=>{
-    const asked=pending?.get(s.key)||0;
-    const shown=askedSession(s,asked);
-    const binding=workerBinding(s.key);
-    if(binding){
-      return asked>0 || (shown.online && shown.state==="waiting") || binding.worker.status==="waiting";
-    }
-    if(shown.online&&(shown.state==="running"||shown.state==="waiting"))return true;
-    const activeRun=teams?.activeRunByLead.get(s.key);
-    if(!activeRun || !isRunLive(activeRun.status))return false;
-    const counts=activeWorkingWorkers(activeRun,sessionsByKey,pending);
-    return counts.working>0 || activeRun.status==="paused";
-  }).sort((a,b)=>b.lastActivityAt-a.lastActivityAt);
   // one computer that is online needs no computer row: its projects are the list
   const single=groups.length===1&&groups[0].device.online;
   const menuTop = menu ? Math.max(5, Math.min(menu.y, innerHeight - (onPeek || onPin ? 320 : 265))) : 0;
@@ -501,28 +480,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       </span>
     </div>
     {searchOpen&&<label className="na-search"><Search size={15}/><input ref={searchRef} aria-label="搜索会话" value={filter} placeholder="搜索会话标题或内容" onChange={e=>setFilter(e.target.value)} onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();closeSearch()}}}/>{filter?<button type="button" className="na-search-clear" aria-label="清除搜索" onClick={()=>{setFilter("");searchRef.current?.focus()}}><X size={13}/></button>:null}</label>}
-    {active.length?<section className="na-active" aria-label="进行中">
-      <button type="button" className="na-section-head" aria-expanded={!activeFolded} onClick={toggleActive} title={activeFolded?"展开进行中":"收起进行中"}>
-        {activeFolded?<ChevronRight size={13}/>:<ChevronDown size={13}/>}<span>进行中</span>
-        {/* folded, the heading still says what is moving */}
-        {activeFolded&&active.some(s=>askedSession(s,pending?.get(s.key)||0).state==="waiting" || workerBinding(s.key)?.worker.status==="waiting")?<i className="na-dot" data-tone="waiting" aria-label="有会话等你处理"/>:null}
-        <small>{active.length}</small>
-      </button>
-      {activeFolded?null:active.map(s=>{
-        const binding=workerBinding(s.key);
-        const leadSession=binding?sessionsByKey.get(binding.run.leadKey):undefined;
-        const activeRun=teams?.activeRunByLead.get(s.key);
-        const counts=activeRun?activeWorkingWorkers(activeRun,sessionsByKey,pending):{working:0,waiting:0};
-        const teamSummary=activeRun&&isRunLive(activeRun.status)&&(counts.working>0||activeRun.status==="paused")
-          ? {working:counts.working,paused:activeRun.status==="paused"} : undefined;
-        const workerSub=binding ? `协作 · 来自 ${leadSession?label(leadSession):binding.run.title}` : undefined;
-        const ctx=binding || teamSummary ? undefined : projectOf(s,review?.checkouts?.[s.cwd]?.project).label;
-        return <div key={"active:"+s.key} className="na-node">
-          {row(s,false,ctx,{activeSection:true,teamSummary})}
-          {workerSub ? <small className="na-row-sub" title={workerSub}>{workerSub}</small> : null}
-        </div>;
-      })}
-    </section>:null}
     {emptyMessage ? <div className="cli-empty" role="status">{emptyMessage}</div> : byTime?<div className="na-flat">{flat.map(s=>{
       const binding=workerBinding(s.key);
       const ctx=binding?(binding.worker.role?`协作 · ${binding.worker.role}`:"协作"):undefined;

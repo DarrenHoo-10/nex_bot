@@ -57,17 +57,7 @@ async function mount(
 }
 
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
-const activeTitles = () => [...container.querySelectorAll(".na-active .cli-row-title")].map((el) => el.textContent);
 const treeTitles = () => [...container.querySelectorAll(".cli-device .cli-row-title")].map((el) => el.textContent);
-
-async function search(value: string) {
-  if (!container.querySelector(".na-search input")) await click(container.querySelector('[aria-label="搜索会话"]'));
-  const input = container.querySelector<HTMLInputElement>(".na-search input")!;
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -90,8 +80,8 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-describe("进行中 with an attention snapshot", () => {
-  it("lists only running and waiting sessions, newest first, with no phase filters or owner marks", async () => {
+describe("the list with an attention snapshot", () => {
+  it("has no 进行中 section, phase filters or owner marks; keyboard order follows the tree", async () => {
     const owner = { botId: "owner", name: "阿青", origin: "linked" } as const;
     const failed = row("a", "失败会话", { lastActivityAt: recent - 1 });
     const done = row("b", "新结果", { lastActivityAt: recent - 2 });
@@ -100,23 +90,12 @@ describe("进行中 with an attention snapshot", () => {
     const attention = snapshotOf(view(failed, "error", { owner }), view(done, "done"), view(running, "working", { owner }), view(waiting, "needs_you"));
     const orders: CliSessionKey[][] = [];
     await mount([failed, done, running, waiting], { attention, onVisibleOrder: (keys) => orders.push(keys) });
-    expect(container.querySelector('.na-active[aria-label="进行中"]')).toBeTruthy();
-    expect(activeTitles()).toEqual(["运行中", "等回复"]);
+    expect(container.querySelector(".na-active")).toBeNull();
+    expect(container.textContent).not.toContain("进行中");
     expect(container.querySelector(".na-attention-filters, .na-read-all, .na-owner-avatar")).toBeNull();
     expect(container.querySelector('[aria-label="有新结果"]')).toBeNull();
-    // keyboard switching walks the rows in display order: 进行中 first, then the tree
-    expect(orders.at(-1)?.slice(0, 2)).toEqual([running.key, waiting.key]);
-    expect(treeTitles()).toEqual(expect.arrayContaining(["失败会话", "新结果", "运行中", "等回复"]));
-  });
-
-  it("hides 进行中 while searching; the tree shows the hits", async () => {
-    const login = row("a", "修复登录", { state: "running" });
-    const other = row("b", "支付接口", { state: "running" });
-    await mount([login, other], { attention: snapshotOf(view(login, "working"), view(other, "working")) });
-    expect(activeTitles()).toEqual(["修复登录", "支付接口"]);
-    await search("登录");
-    expect(container.querySelector(".na-active")).toBeNull();
-    expect(treeTitles()).toEqual(["修复登录"]);
+    expect(treeTitles()).toEqual(["失败会话", "新结果", "运行中", "等回复"]);
+    expect(orders.at(-1)).toEqual([failed.key, done.key, running.key, waiting.key]);
   });
 
   it("keeps 更换负责 Bot and 取消派活 in the row menu", async () => {

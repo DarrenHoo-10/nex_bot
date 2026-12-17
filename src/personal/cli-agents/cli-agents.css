@@ -33,7 +33,6 @@
 
 /* list. Its grids keep one column as wide as the list: a long session name is cut short, never widens the page */
 .cli-app .cli-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
-.cli-app .cli-list .na-active { grid-template-columns: minmax(0, 1fr); }
 .cli-app .cli-device > header {
   display: flex; align-items: center; gap: 7px; height: auto; min-height: 0;
   padding: 4px 4px 4px 8px; border: 0; background: transparent;

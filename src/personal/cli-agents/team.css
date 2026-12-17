@@ -56,9 +56,6 @@
   white-space: nowrap;
 }
 .na-stage .cli-app .cli-row.is-worker .cli-row-title,
-.na-stage .cli-app .na-active .cli-row .cli-row-title {
-  flex: 1 1 64px;
-}
 .na-stage .cli-app .cli-row.is-team-history .cli-row-main {
   opacity: .72;
 }

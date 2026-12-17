@@ -192,8 +192,6 @@ describe("Agent attention snapshots", () => {
   const push = (...sessions: CliAttentionView[]) => act(async () => socket.push({
     type: "attention", sessions, needsYou: sessions.filter(s => s.counted).length, unread: sessions.filter(s => s.phase === "done").length,
   }));
-  const pinned = () => [...container.querySelectorAll(".na-active .cli-row-title")].map(entry => entry.textContent);
-  const head = () => container.querySelector<HTMLButtonElement>(".na-section-head")!;
   const post = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response('{"ok":true}'));
   const bodies = (path: string) => post.mock.calls.filter(([url, init]) => url === "/api/" + path && init?.method === "POST")
     .map(([, init]) => JSON.parse(String(init?.body)));
@@ -205,34 +203,25 @@ describe("Agent attention snapshots", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); });
 
-  it("keeps 进行中 for running and waiting sessions after attention arrives, without owner or phase marks on rows", async () => {
+  it("shows no 进行中 section and no owner or phase marks on rows after attention arrives", async () => {
     const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲"].map(row);
     rows[4].state = "running";
     rows[1].state = "waiting";
     await mount({ devices: [device()], sessions: rows }, undefined, { bots });
     await act(async () => socket.open());
-    expect(pinned()).toEqual(["待处理", "运行"]);
     await push(
       view(rows[0], "error", { owner }), view(rows[1], "needs_you"),
       view(rows[2], "decide", { owner, dispatch: { ...dispatch, status: "needs_user", question: "继续吗？" } }),
       view(rows[3], "done"), view(rows[4], "working"), view(rows[5], "dispatched", { dispatch, owner }),
       view(rows[6], "idle", { owner }),
     );
-    expect(container.querySelector('.na-active[aria-label="进行中"]')).toBeTruthy();
-    expect(head().title).toBe("收起进行中");
-    // newest activity first, as before attention existed
-    expect(pinned()).toEqual(["待处理", "运行"]);
-    expect(head().querySelector("small")?.textContent).toBe("2");
+    expect(container.querySelector(".na-active")).toBeNull();
+    expect(text()).not.toContain("进行中");
     expect(container.querySelector(".na-owner-avatar")).toBeNull();
     expect(container.querySelector('[aria-label="有新结果"]')).toBeNull();
     expect(container.querySelector('.cli-waiting-tag[data-tone="bot"]')).toBeNull();
     expect(button("全部已读")).toBeNull();
-    await click(head());
-    expect(head().title).toBe("展开进行中");
-    expect(head().querySelector('[data-tone="waiting"]')).toBeTruthy();
-    expect(head().querySelector("small")?.textContent).toBe("2");
   });
-
   it("does not mark results seen when a focused pane shows them", async () => {
     const s = row("结果");
     await mount({ devices: [device()], sessions: [s] }, s.key);
@@ -394,23 +383,19 @@ describe("Agent attention snapshots", () => {
     await press("ArrowDown", {}, true);
     await press("ArrowDown", { altKey: false });
     expect(selected()).toBe("乙");
+    // the project tree order, newest first, wrapping at the ends
     await press("ArrowDown");
     expect(selected()).toBe("丙");
     await press("ArrowDown");
-    expect(selected()).toBe("甲");
-    await press("ArrowDown");
     expect(selected()).toBe("丁");
     await press("ArrowDown");
-    expect(selected()).toBe("乙");
+    expect(selected()).toBe("甲");
     await press("ArrowUp");
     expect(selected()).toBe("丁");
-    await click(head());
-    await press("ArrowDown");
-    expect(selected()).toBe("甲");
-    await click(head());
+    // a folded project has no visible rows to step through
     await click(button("收起alpha"));
     await press("ArrowUp");
-    expect(selected()).toBe("丙");
+    expect(selected()).toBe("丁");
   });
 });
 
@@ -605,26 +590,6 @@ describe("session list", () => {
     expect(draft.value).toBe("保留新会话草稿");
   });
 
-  it("folds the pinned 进行中 section to its heading and remembers it", async () => {
-    await mount({ devices: [device()], sessions: [session({ nativeId: "r1", title: "在跑", state: "running" }), session({ nativeId: "w1", title: "等我", state: "waiting" })] });
-    const head = () => container.querySelector<HTMLButtonElement>(".na-active .na-section-head")!;
-    const pinned = () => [...container.querySelectorAll(".na-active .cli-row-title")].map((entry) => entry.textContent);
-    expect(pinned()).toEqual(["在跑", "等我"]);
-    await click(head());
-    expect(head().getAttribute("aria-expanded")).toBe("false");
-    expect(pinned()).toEqual([]);
-    // folded, it still counts them and says one waits
-    expect(head().textContent).toContain("2");
-    expect(head().querySelector(".na-dot[data-tone=waiting]")).toBeTruthy();
-    expect(localStorage.getItem("nexagent.activeFolded")).toBe("1");
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await mount({ devices: [device()], sessions: [session({ nativeId: "r1", title: "在跑", state: "running" })] });
-    expect(head().getAttribute("aria-expanded")).toBe("false");
-    await click(head());
-    expect(pinned()).toEqual(["在跑"]);
-  });
-
   it("groups sessions by computer and project, identifies each harness and surfaces actionable states", async () => {
     await mount({
       devices: [device({ id: "dev1", name: "办公室电脑" }), device({ id: "dev2", name: "笔记本", online: false })],
@@ -637,9 +602,8 @@ describe("session list", () => {
     const devices = [...container.querySelectorAll(".cli-device")];
     expect(devices.map((entry) => entry.querySelector("strong")?.textContent)).toEqual(["办公室电脑", "笔记本"]);
     expect([...devices[0].querySelectorAll(".na-engine")].map((entry) => entry.getAttribute("title"))).toEqual(["Codex · 运行中", "Claude Code · 等你处理"]);
-    // the two live sessions are pinned above the computers
-    expect([...container.querySelectorAll(".na-active .cli-row-title")].map((entry) => entry.textContent)).toEqual(["写测试", "修复登录"]);
-    expect([...container.querySelectorAll(".na-active .na-engine")].map((entry) => entry.getAttribute("data-tone"))).toEqual(["running", "waiting"]);
+    // live sessions stay in their projects; nothing is pinned above the computers
+    expect(container.querySelector(".na-active")).toBeNull();
     expect([...devices[0].querySelectorAll(".na-folder strong")].map((entry) => entry.textContent)).toEqual(["beta", "alpha"]);
     expect(devices[0].querySelector(".na-project > .na-branch > .na-node .cli-row-title")?.textContent).toBe("写测试");
     expect(devices[0].querySelector("[data-group]")).toBeNull();

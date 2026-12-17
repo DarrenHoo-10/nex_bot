@@ -294,7 +294,6 @@ struct AgentSessionList: View {
 
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @Environment(\.agentPinSession) private var pinSession
-    @AppStorage("nexagent.activeFolded") private var activeFolded = false
     @AppStorage("nexagent.timeSort") private var byTime = false
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
@@ -843,19 +842,15 @@ struct AgentSessionList: View {
             }
     }
 
-    /// Pinned sessions, then the sessions by time or by device and project, then the archive switch.
+    /// The sessions by time or by device and project, then the archive switch.
     @ViewBuilder
     private func directorySessions(
-        active: [CliSession],
-        sessionsByKey: [CliSessionKey: CliSession],
         pending: [CliSessionKey: Int],
         flat: [CliSession],
         renderedDevices: [RenderedDevice],
         single: Bool,
         archivedCount: Int
     ) -> some View {
-            if !active.isEmpty { pinned(active, sessionsByKey: sessionsByKey, pending: pending) }
-
             if byTime {
                 if flat.isEmpty && model.loaded {
                     Text(archivedMode ? "没有已归档的会话" : query.isEmpty ? "暂无会话" : "没有匹配的会话")
@@ -893,22 +888,6 @@ struct AgentSessionList: View {
         let groups = model.allGroups
         let pending = model.pendingCounts
         let allListed = groups.flatMap { listed($0.folders.flatMap(\.sessions)) }
-        let sessionsByKey = Dictionary(allListed.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-
-        // Pinned "进行中": fold normal working workers into their lead row; keep waiting workers pinned.
-        let active: [CliSession] = (byTime || archivedMode || !query.isEmpty) ? [] : allListed.filter { s in
-            let asked = pending[s.key] ?? 0
-            let shown = CliSessions.asked(s, pending: asked)
-            if let binding = model.teamIndex.workerBySession[s.key] {
-                return asked > 0 || (shown.online && shown.state == .waiting) || binding.worker.status == .waiting
-            }
-            if shown.online && (shown.state == .running || shown.state == .waiting) { return true }
-            if let activeRun = model.teamIndex.activeRunByLead[s.key], activeRun.status.isLive {
-                let counts = model.teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending)
-                return counts.working > 0 || activeRun.status == .paused
-            }
-            return false
-        }.sorted { $0.lastActivityAt > $1.lastActivityAt }
 
         let single = groups.count == 1 && groups.first?.device.online == true
         let flat: [CliSession] = byTime
@@ -933,9 +912,6 @@ struct AgentSessionList: View {
             func add(_ key: CliSessionKey, section: String) {
                 if seen.insert(key).inserted { anchors.append(PeekAnchor(key: key, section: section)) }
             }
-            if !active.isEmpty && !activeFolded {
-                for s in active { add(s.key, section: "active") }
-            }
             if byTime {
                 for s in flat { add(s.key, section: "flat") }
             } else {
@@ -956,9 +932,6 @@ struct AgentSessionList: View {
             var seen = Set<CliSessionKey>()
             func add(_ key: CliSessionKey) {
                 if seen.insert(key).inserted { keys.append(key) }
-            }
-            if !active.isEmpty && !activeFolded {
-                for s in active { add(s.key) }
             }
             if byTime {
                 for s in flat { add(s.key) }
@@ -988,8 +961,6 @@ struct AgentSessionList: View {
                 directoryNotices(groupsEmpty: groups.isEmpty)
 
                 directorySessions(
-                    active: active,
-                    sessionsByKey: sessionsByKey,
                     pending: pending,
                     flat: flat,
                     renderedDevices: renderedDevices,
@@ -1301,61 +1272,6 @@ struct AgentSessionList: View {
         #else
         field
         #endif
-    }
-
-    private func pinned(_ active: [CliSession], sessionsByKey: [CliSessionKey: CliSession], pending: [CliSessionKey: Int]) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Button { activeFolded.toggle() } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: activeFolded ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold))
-                    Text("进行中").font(Theme.font(11, weight: .semibold))
-                    if activeFolded, active.contains(where: { s in
-                        CliSessions.asked(s, pending: pending[s.key] ?? 0).state == .waiting
-                            || model.teamIndex.workerBySession[s.key]?.worker.status == .waiting
-                    }) {
-                        Circle().fill(Theme.approval).frame(width: 6, height: 6).accessibilityLabel("有会话等你处理")
-                    }
-                    Spacer()
-                    Text("\(active.count)").font(Theme.font(11)).monospacedDigit()
-                }
-                .foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6).padding(.vertical, 3).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(activeFolded ? "展开进行中" : "收起进行中")
-
-            if !activeFolded {
-                ForEach(active) { session in
-                    let binding = model.teamIndex.workerBySession[session.key]
-                    let leadSession = binding.flatMap { sessionsByKey[$0.run.leadKey] }
-                    let activeRun = model.teamIndex.activeRunByLead[session.key]
-                    let counts = model.teamIndex.activeWorkingWorkers(for: session.key, sessionsByKey: sessionsByKey, pending: pending)
-                    let teamSummary: (working: Int, paused: Bool)? = activeRun.flatMap { run in
-                        run.status.isLive && (counts.working > 0 || run.status == .paused) ? (counts.working, run.status == .paused) : nil
-                    }
-                    let workerSub: String? = binding.map { b in
-                        "协作 · 来自 \(leadSession.map { model.displayTitle(for: $0) } ?? b.run.title)"
-                    }
-                    let ctx = (binding != nil || teamSummary != nil) ? nil : CliSessions.projectLabel(session)
-                    VStack(alignment: .leading, spacing: 1) {
-                        row(
-                            session,
-                            asked: pending[session.key] ?? 0,
-                            context: ctx,
-                            snippet: nil,
-                            depth: 0,
-                            hasChildren: false,
-                            activeSection: true,
-                            teamSummary: teamSummary,
-                            section: "active"
-                        )
-                        if let workerSub {
-                            Text(workerSub).font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).padding(.leading, 44).padding(.bottom, 2)
-                        }
-                    }
-                }
-            }
-            Divider().overlay(Theme.nexAgentBorder).padding(.top, 4)
-        }
     }
 
     private func device(_ rendered: RenderedDevice, pending: [CliSessionKey: Int], single: Bool) -> some View {

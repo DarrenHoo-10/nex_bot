@@ -90,7 +90,7 @@ describe("directory text selection", () => {
     const first = session({ nativeId: "first", title: "第一条会话", state: "running", lastActivityAt: recent(1) });
     const next = session({ nativeId: "next", title: "下一条会话", lastActivityAt: recent(2) });
     await mount([first, next]);
-    const title = container.querySelector('.na-active [title="第一条会话"] .cli-row-title')!;
+    const title = container.querySelector('[title="第一条会话"] .cli-row-title')!;
     const otherRow = container.querySelector('[title="下一条会话"]')!;
     const selection = document.getSelection()!;
     selection.selectAllChildren(title);
