@@ -147,7 +147,7 @@ struct AgentSessionsView: View {
                         model.select(key)
                     }
                 } else if boardOpen {
-                    AgentTaskBoardView(model: model) { key in
+                    AgentTaskBoardView(model: model, storageScope: workspace.sync?.coreId) { key in
                         boardOpen = false
                         model.select(key)
                     }
@@ -213,7 +213,7 @@ struct AgentSessionsView: View {
             .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(isPresented: $boardOpen) {
-            AgentTaskBoardView(model: model) { key in
+            AgentTaskBoardView(model: model, storageScope: workspace.sync?.coreId) { key in
                 model.select(key)
                 boardOpen = false
                 DispatchQueue.main.async { pushed = key }

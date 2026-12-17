@@ -373,6 +373,20 @@ final class CliBoardTests: XCTestCase {
         }
     }
 
+    nonisolated private static func makeBoardAnswerHandler(counter: AtomicCounter, step: Int) -> (RecordedRequest) -> StubResponse {
+        { req in
+            if req.path == "/api/cli-agents" { return .json(["devices": [], "sessions": [], "requests": []]) }
+            if req.path == "/api/cli-agents/board" {
+                let at = counter.next(step: step)
+                return .json(["at": at, "dispatches": [], "runs": [], "waiting": []])
+            }
+            if req.path == "/api/cli-agents/answer" {
+                return .json(["outcome": "ok"])
+            }
+            return .json(["ok": true])
+        }
+    }
+
     // MARK: Model Debounce, Polling & Lifecycle
 
     @MainActor
@@ -536,5 +550,175 @@ final class CliBoardTests: XCTestCase {
         await model.refreshBoard()
         XCTAssertEqual(model.board?.at, 999)
         XCTAssertNil(model.boardError)
+    }
+
+    func testDecodeWaitingItemsDropsMalformedAndCapsAtMax() throws {
+        var waitingRows: [Any] = [
+            NSNull(),
+            ["id": "", "sessionKey": "d1:claude:s1", "kind": "request", "text": "x", "since": 1],
+            ["id": "bad-key", "sessionKey": "bad", "kind": "request", "text": "x", "since": 1],
+            ["id": "bad-kind", "sessionKey": "d1:claude:s1", "kind": "unknown", "text": "x", "since": 1],
+            [
+                "id": "request:r1",
+                "sessionKey": "d1:claude:s1",
+                "sessionTitle": "发布脚本",
+                "kind": "request",
+                "text": "Bash：git push",
+                "since": 2000,
+                "requestId": "r1",
+                "requestKind": "permission",
+                "tool": "Bash",
+            ],
+            [
+                "id": "request:q1",
+                "sessionKey": "d1:claude:s2",
+                "sessionTitle": "部署会话",
+                "kind": "request",
+                "text": "选择环境？",
+                "since": 1900,
+                "requestId": "q1",
+                "requestKind": "question",
+                "question": "选择环境？",
+                "options": ["灰度", "生产"],
+                "singleChoice": true,
+            ],
+            [
+                "id": "decide:d1",
+                "sessionKey": "d1:claude:s3",
+                "sessionTitle": "派活会话",
+                "kind": "decide",
+                "text": "是否保留旧路由？",
+                "since": 1800,
+                "dispatchId": "d1",
+            ],
+            [
+                "id": "error:d1:claude:s4",
+                "sessionKey": "d1:claude:s4",
+                "sessionTitle": "出错会话",
+                "kind": "error",
+                "text": "rate limit",
+                "since": 1700,
+            ],
+        ]
+        for idx in 0..<(CliBoard.maxWaiting + 5) {
+            waitingRows.append([
+                "id": "error:d1:claude:extra-\(idx)",
+                "sessionKey": "d1:claude:extra-\(idx)",
+                "kind": "error",
+                "text": "err \(idx)",
+                "since": 1000 - idx,
+            ])
+        }
+
+        let board = try decodeBoard(["at": 3000, "dispatches": [], "runs": [], "waiting": waitingRows])
+        XCTAssertEqual(board.waiting.count, CliBoard.maxWaiting)
+        XCTAssertEqual(board.waiting[0].id, "request:r1")
+        XCTAssertTrue(board.waiting[0].isPermissionRequest)
+        XCTAssertEqual(board.waiting[0].kindLabel, "待审批")
+        XCTAssertTrue(board.waiting[1].isSingleChoiceQuestion)
+        XCTAssertEqual(board.waiting[1].options, ["灰度", "生产"])
+        XCTAssertEqual(board.waiting[2].kind, .decide)
+        XCTAssertEqual(board.waiting[3].kind, .error)
+
+        let legacy = try decodeBoard(["at": 3000, "dispatches": [], "runs": []])
+        XCTAssertTrue(legacy.waiting.isEmpty)
+    }
+
+    func testWaitingSnoozeHidesOneHourReappearsOnChangeAndIsolatesByScope() {
+        let suite = "CliBoardSnooze-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = 5_000_000
+        let item = CliBoardWaitingItem(
+            id: "request:r1",
+            sessionKey: "d1:claude:s1",
+            sessionTitle: "会话1",
+            kind: .request,
+            text: "Bash：npm test",
+            since: now - 5_000,
+            requestId: "r1",
+            requestKind: .permission,
+            tool: "Bash"
+        )
+        let snoozed = CliBoardWaitingSnooze.snooze(item, in: [:], now: now)
+        CliBoardWaitingSnooze.save(snoozed, to: defaults, scope: "core-a", now: now)
+
+        let loadedA = CliBoardWaitingSnooze.load(from: defaults, scope: "core-a", now: now + 1_000)
+        XCTAssertTrue(CliBoardWaitingSnooze.isSnoozed(item, in: loadedA, now: now + 1_000))
+        XCTAssertTrue(CliBoardWaitingSnooze.visible([item], snoozed: loadedA, now: now + CliBoardWaitingSnooze.durationMs - 1).isEmpty)
+
+        // Account scope isolation
+        let loadedB = CliBoardWaitingSnooze.load(from: defaults, scope: "core-b", now: now + 1_000)
+        XCTAssertEqual(CliBoardWaitingSnooze.visible([item], snoozed: loadedB, now: now + 1_000), [item])
+
+        // Reappears when content or requestId changes
+        var changedText = item
+        changedText.text = "Bash：npm run deploy"
+        XCTAssertFalse(CliBoardWaitingSnooze.isSnoozed(changedText, in: loadedA, now: now + 1_000))
+
+        // Reappears once 1 hour elapses
+        let expiredA = CliBoardWaitingSnooze.load(from: defaults, scope: "core-a", now: now + CliBoardWaitingSnooze.durationMs)
+        XCTAssertEqual(CliBoardWaitingSnooze.visible([item], snoozed: expiredA, now: now + CliBoardWaitingSnooze.durationMs), [item])
+    }
+
+    @MainActor
+    func testModelRefreshesBoardOnRequestsPushAndAnswersBoardRequest() async throws {
+        let core = StubCore()
+        let counter = AtomicCounter(0)
+        core.handle(Self.makeBoardAnswerHandler(counter: counter, step: 1000))
+
+        let s1 = FakeSocket()
+        let supply = SocketSupply([s1])
+        let streamGate = SleepGate()
+        let boardGate = BoardSleepGate()
+        let defaults = UserDefaults(suiteName: "CliBoardRequests-\(UUID().uuidString)")!
+        let model = CliAgentsModel(
+            client: { core.client() },
+            defaults: defaults,
+            streamFactory: { _ in
+                CliAgentStream(
+                    requestProvider: { URLRequest(url: URL(string: "wss://core.test/api/cli-agents/stream")!) },
+                    makeSocket: { supply.next($0) },
+                    sleep: { try await streamGate.sleep($0) },
+                    random: { 0 }
+                )
+            }
+        )
+        model.boardDebounceDuration = .milliseconds(500)
+        model.boardPollInterval = .seconds(15)
+        model.boardSleep = { try await boardGate.sleep($0) }
+
+        model.start()
+        await eventually { model.connected }
+        model.boardVisible = true
+        await eventually { model.board?.at == 1000 }
+        XCTAssertEqual(core.recorded("/api/cli-agents/board").count, 1)
+
+        // New request push triggers debounced board refresh
+        s1.push([
+            "type": "requests",
+            "key": "d1:claude:s1",
+            "requests": [[
+                "id": "r1",
+                "key": "d1:claude:s1",
+                "kind": "permission",
+                "tool": "Bash",
+                "summary": "ls",
+                "createdAt": 100,
+                "expiresAt": Int(Date().timeIntervalSince1970 * 1000) + 60_000,
+            ]],
+        ])
+        await eventually { boardGate.activeCount(for: .milliseconds(500)) == 1 }
+        XCTAssertTrue(boardGate.release(duration: .milliseconds(500)))
+        await eventually { model.board?.at == 2000 }
+
+        // Answering directly from the board calls /api/cli-agents/answer and refreshes the board
+        try await model.answerBoardRequest(sessionKey: "d1:claude:s1", requestId: "r1", decision: .allow)
+        XCTAssertEqual(core.recorded("/api/cli-agents/answer").count, 1)
+        XCTAssertEqual(core.recorded("/api/cli-agents/board").count, 3)
+
+        boardGate.releaseAll()
+        model.stop()
     }
 }
