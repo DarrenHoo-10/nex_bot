@@ -68,6 +68,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_inbox",
   "nex_send",
   "nex_reply",
+  "nex_approve",
   "nex_read",
   "nex_stop",
   "nex_done",
@@ -245,7 +246,7 @@ import net from "node:net";
 import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
-const MUTATING = new Set(["start", "send", "reply", "stop", "done", "ask", "report", "escalate"]);
+const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "done", "ask", "report", "escalate"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const TIMEOUT_MS = 65_000;
 const SECRET_WAIT_TIMEOUT_MS = 560_000;
@@ -360,7 +361,7 @@ class StreamMasker {
 function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
-    "主会话命令: agents | models | start | status | inbox | send | reply | read | stop | done | guide",
+    "主会话命令: agents | models | start | status | inbox | send | reply | approve | read | stop | done | guide",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
@@ -438,6 +439,7 @@ function parseCliArgs(argv) {
   const positional = [];
   const flags = Object.create(null);
   const valueFlags = new Set(["file", "findings", "title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason", "limit"]);
+  const boolFlags = new Set(["deny", "escalate", "always"]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -452,6 +454,10 @@ function parseCliArgs(argv) {
     if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       const name = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
+      if (eq < 0 && boolFlags.has(name)) {
+        flags[name] = true;
+        continue;
+      }
       if (valueFlags.has(name)) {
         const value = eq > 2 ? arg.slice(eq + 1) : argv[++i];
         if (value === undefined) throw new Error(\`选项 --\${name} 缺少参数值\`);
@@ -473,6 +479,12 @@ function buildPayload(command, positional, flags) {
     if (positional[0]) args.worker = positional[0];
   } else if (command === "reply") {
     if (positional[0]) args.mailId = positional[0];
+  } else if (command === "approve") {
+    if (positional[0]) args.requestId = positional[0];
+    if (flags.deny && flags.escalate) throw new Error("--deny 与 --escalate 不能同时使用");
+    if (flags.deny) args.decision = "deny";
+    else if (flags.escalate) args.decision = "escalate";
+    if (flags.always) args.always = true;
   }
 
   for (const key of ["title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason"]) {
@@ -1237,6 +1249,19 @@ const TOOLS = [
       type: "object",
       properties: { mailId: { type: "string" }, text: { type: "string", description: "答复内容" } },
       required: ["mailId", "text"],
+    },
+  },
+  {
+    name: "nex_approve", command: "approve", description: "审批工人的权限请求（仅主会话可用）。常规操作可 allow/deny，判定为高危操作时用 escalate 转交用户审批。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        requestId: { type: "string", description: "待审批请求 ID" },
+        decision: { type: "string", enum: ["allow", "deny", "escalate"], description: "allow（默认允许）| deny（拒绝）| escalate（高危转交用户）" },
+        always: { type: "boolean", description: "允许时是否记住本会话同类操作（仅当设备支持时生效）" },
+        reason: { type: "string", description: "拒绝或转交用户的原因" },
+      },
+      required: ["requestId"],
     },
   },
   {

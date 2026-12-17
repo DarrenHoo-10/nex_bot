@@ -338,6 +338,10 @@ export class CliAgentHub {
   workbench: WorkbenchSink | null = null;
   /** Set by the team scheduler; collaboration runs ride on list subscribes. */
   teamSnapshot: (() => CliTeamRunView[]) | null = null;
+  /** Optional hook returning true when a pending request is held for lead review rather than shown to the user. */
+  requestHiddenFromUser: ((request: CliRequestView) => boolean) | null = null;
+  /** Optional hook called synchronously after a new device request is persisted, before pushing to clients. */
+  onRequestCreated: ((request: CliRequestView) => void) | null = null;
   /** Set by CliSecretService; pending secret cards ride alongside CLI requests. */
   secretRequestsProvider: ((key?: string) => CliRequestView[]) | null = null;
   /** Set by CliInputGuard; observes every send/steer op reaching the hub with its actor and session key. */
@@ -440,6 +444,8 @@ export class CliAgentHub {
     this.sendListeners.clear();
     this.watchListeners.clear();
     this.teamSnapshot = null;
+    this.requestHiddenFromUser = null;
+    this.onRequestCreated = null;
     return closing;
   }
 
@@ -1402,6 +1408,17 @@ export class CliAgentHub {
       summary_json: this.store.encrypt(JSON.stringify({ summary: message.summary })), options_json: extra,
       status: "pending", decided_by: null, decision_json: null, created_at: at, expires_at: expiresAt,
     });
+    if (this.onRequestCreated) {
+      const created: CliRequestView = {
+        id: message.id, key: asKey(key), kind: message.kind, tool: message.tool, summary: message.summary,
+        ...(message.detail !== undefined ? { detail: message.detail } : {}),
+        ...(message.options !== undefined ? { options: message.options } : {}),
+        ...(message.questions !== undefined ? { questions: message.questions } : {}),
+        ...(message.always === true && message.kind === "permission" ? { always: true } : {}),
+        createdAt: at, expiresAt,
+      };
+      try { this.onRequestCreated(created); } catch { /* ignore a broken hook */ }
+    }
     this.emitRequests(key);
     this.refreshSummary();
   }
@@ -1451,12 +1468,16 @@ export class CliAgentHub {
     };
   }
 
-  /** Pending requests, oldest first; one session's when `key` is given. */
-  requests(key?: string): CliRequestView[] {
+  /** Pending requests, oldest first; one session's when `key` is given.
+   * Requests held for lead-session review are hidden unless `includeHidden` is set. */
+  requests(key?: string, options?: { includeHidden?: boolean }): CliRequestView[] {
     const rows = key
       ? this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' AND session_key=? ORDER BY created_at,id", key)
       : this.store.all("SELECT * FROM cli_agent_requests WHERE status='pending' ORDER BY created_at,id");
-    const dbViews = rows.map((row) => this.requestView(row));
+    const hide = options?.includeHidden === true ? null : this.requestHiddenFromUser;
+    const dbViews = hide
+      ? rows.map((row) => this.requestView(row)).filter((view) => !hide(view))
+      : rows.map((row) => this.requestView(row));
     const secretViews = this.secretRequestsProvider ? this.secretRequestsProvider(key) : [];
     if (!secretViews.length) return dbViews;
     return [...dbViews, ...secretViews].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
@@ -1742,6 +1763,13 @@ export class CliAgentHub {
         SELECT 1 FROM cli_agent_conversation AS c WHERE c.session_key=raw.session_key AND c.item_id=raw.item_id)
     ) ORDER BY seq DESC,ts DESC,slot DESC LIMIT ?`, key, key, limit);
     return rows.map((row) => this.decodeCachedItem(row.body));
+  }
+
+  /** Re-broadcasts visible pending requests for a session and refreshes summary counts. */
+  publishRequests(key: string): void {
+    if (this.closed) return;
+    this.emitRequests(key);
+    this.refreshSummary();
   }
 
   private emitRequests(key: string) {
@@ -2637,9 +2665,8 @@ export class CliAgentHub {
    * not hidden. Counts only: the sidebar badge needs nothing else. */
   summary(): { waiting: number; running: number } {
     let waiting = 0, running = 0;
-    // A session with a pending permission, question, or secret card is waiting for the user whatever state the file says.
-    const asked = new Set(this.store.all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'").map((row) => String(row.session_key)));
-    for (const card of this.secretRequestsProvider?.() ?? []) asked.add(card.key);
+    // A session with a visible pending permission, question, or secret card is waiting for the user whatever state the file says.
+    const asked = new Set(this.requests().map((card) => String(card.key)));
     for (const row of this.store.all("SELECT key,device_id,state FROM cli_agent_sessions WHERE hidden=0")) {
       if (!this.caps.has(String(row.device_id)) || this.archivedKeys.has(String(row.key))) continue;
       if (row.state === "waiting" || asked.has(String(row.key))) waiting++;

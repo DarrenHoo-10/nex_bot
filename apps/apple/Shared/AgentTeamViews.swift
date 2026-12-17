@@ -452,6 +452,7 @@ struct AgentTeamWorkerBanner: View {
 
 struct AgentTeamMessageCard: View {
     let card: CliTeamCard
+    var liveStatus: CliTeamWorkerStatus? = nil
     var onSelectSession: ((CliSessionKey) -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @State private var expanded = false
@@ -562,6 +563,8 @@ struct AgentTeamMessageCard: View {
             ("已阻塞", .failed)
         } else if card.outcome == "succeeded" {
             ("已完成", .reported)
+        } else if let liveStatus {
+            (liveStatus.label, workerTone(liveStatus))
         } else {
             nil
         }

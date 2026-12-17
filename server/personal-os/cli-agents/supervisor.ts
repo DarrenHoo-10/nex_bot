@@ -431,7 +431,7 @@ export class CliAgentSupervisor {
     if (session.state === "running") return "running";
     if (session.state === "waiting") return "waiting";
     if (session.liveIn === "terminal" || session.liveIn === "desktop") return "local_session";
-    if (this.hub.requests(key).length) return "pending_request";
+    if (this.hub.requests(key, { includeHidden: true }).length) return "pending_request";
     return null;
   }
 

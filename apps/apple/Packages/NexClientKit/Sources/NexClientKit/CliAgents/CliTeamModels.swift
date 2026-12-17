@@ -946,6 +946,37 @@ public struct CliTeamCard: Sendable, Hashable {
 
     public var jumpKey: CliSessionKey? { sourceSessionKey ?? targetSessionKey }
 
+    /// Synthesizes a read-only inline dispatch card for the lead session transcript without injecting fake mail.
+    public static func dispatch(for worker: CliTeamWorkerView, leadEngine: CliEngine? = nil) -> CliTeamCard {
+        let trimmedTitle = worker.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmedTitle.isEmpty ? worker.name : trimmedTitle
+        let summary = worker.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CliTeamCard(
+            kind: .task,
+            heading: "派发给 \(worker.name)",
+            subtitle: title != worker.name ? title : nil,
+            actorEngine: leadEngine,
+            actorLabel: "主会话",
+            targetEngine: worker.engine,
+            targetLabel: worker.name,
+            targetSessionKey: worker.sessionKey,
+            sourceSessionKey: nil,
+            role: worker.role,
+            assignee: worker.name,
+            workerName: worker.name,
+            taskTitle: title,
+            goal: nil,
+            outcome: worker.status == .failed ? "failed" : nil,
+            brief: summary?.isEmpty == false ? summary : nil,
+            blocker: nil,
+            needsHelp: nil,
+            findingCounts: [],
+            body: nil,
+            files: [],
+            findings: []
+        )
+    }
+
     private static let subtitlePrefixPattern = #"^(?:跟进要求|补充说明|阻塞升级|提问|答复)\s*·\s*"#
 
     private static func trimOptional(_ raw: Any?) -> String? {
