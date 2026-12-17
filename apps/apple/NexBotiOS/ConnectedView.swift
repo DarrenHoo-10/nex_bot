@@ -164,10 +164,10 @@ struct ConnectedView: View {
     }
 
     /// Pushing a session hides the list, so only the persistent root owns the phone's stream.
+    /// Keep it running while the app is foregrounded so hot NexAgent sessions prefetch on launch.
     private func syncAgentStream(reconnect: Bool = false, forceReplace: Bool = false) {
-        let inAgentUI = nav.agentMode || nav.path.contains(.agentSessions)
-        if !agents.notificationsOn && (!inAgentUI || scenePhase == .background) {
-            agents.suspend(background: scenePhase == .background)
+        if !agents.notificationsOn && scenePhase == .background {
+            agents.suspend(background: true)
         } else if workspace.contentCacheScope != nil {
             agents.start()
             if reconnect { agents.reconnect(force: forceReplace) }

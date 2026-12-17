@@ -132,6 +132,14 @@ public final class ConversationStore {
         awaitingFreshUnread = false
     }
 
+    /// Shows cached messages immediately before the first Core sync returns without claiming an authoritative sync.
+    func hydratePreview(_ history: [AgentMessage], hasOlder: Bool?) {
+        guard messages.isEmpty, loadedSync == nil, !history.isEmpty else { return }
+        messages = history
+        isLoaded = true
+        if let hasOlder { self.hasOlder = hasOlder }
+    }
+
     func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil) {
         flushPendingDeltasNow()
         if messages != history { messages = history }

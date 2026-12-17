@@ -1,5 +1,5 @@
 ﻿import { DailyPanelToggle } from "./todo/TodoSurfaces";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { AccountControls, AccountDeletion, useAccount } from "./auth";
 import { AccountMethods } from "./AccountMethods";
 import { BarChart3, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, Smartphone, UserRound, X } from "lucide-react";
@@ -43,6 +43,10 @@ export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
 };
 export function SettingsPage({ state, run, category, onCategory, mobileDetail = true, statsFocusDate, statsFocusNonce, refresh, setDialog, closeDialog }: { state: State; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
   const sectionId = useId();
+  const pageRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (pageRef.current) pageRef.current.scrollTop = 0;
+  }, [category, mobileDetail]);
   const categories: Array<{ id: SettingsCategory; label: string; icon: typeof UserRound }> = [
     { id: "account", label: SETTINGS_CATEGORY_LABELS.account, icon: UserRound },
     { id: "model", label: SETTINGS_CATEGORY_LABELS.model, icon: KeyRound },
@@ -53,7 +57,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
     { id: "stats", label: SETTINGS_CATEGORY_LABELS.stats, icon: BarChart3 },
     { id: "about", label: SETTINGS_CATEGORY_LABELS.about, icon: Info },
   ];
-  return <div className="preferences-page" data-mobile-view={mobileDetail ? "detail" : "index"}>
+  return <div ref={pageRef} className="preferences-page" data-mobile-view={mobileDetail ? "detail" : "index"}>
     <h1 className="sr-only">设置</h1>
     <div className="preferences-layout">
       <nav className="preferences-nav" aria-label="设置分类">
@@ -65,7 +69,7 @@ export function SettingsPage({ state, run, category, onCategory, mobileDetail = 
         </button>)}
       </nav>
       <div className="preferences-content">
-        <section id={`${sectionId}-account`} hidden={category !== "account"} aria-label="账号与登录设备" className="preferences-panel">
+        <section id={`${sectionId}-account`} hidden={category !== "account"} aria-label="账号与登录设备" className="preferences-panel preferences-panel-account">
           <div className="preferences-panel-heading"><h2>账号与登录设备</h2></div>
           <AccountControls/>
           {category === "account" && <AccountMethods/>}

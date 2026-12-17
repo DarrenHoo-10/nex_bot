@@ -12,7 +12,7 @@ import type { AttentionSnapshot } from "./attention";
 const BACKGROUND_GRACE_MS = 120_000;
 
 /** One directory per authenticated workspace. Only the visible pane watches a device transcript. */
-export function useWorkbench(stream: CliStream, active: boolean) {
+export function useWorkbench(stream: CliStream, active: boolean, keepAlive = false) {
   const [devices, setDevices] = useState<CliDeviceView[]>([]);
   const [sessions, setSessions] = useState<CliSessionView[]>([]);
   const [attention, setAttention] = useState<AttentionSnapshot>();
@@ -196,8 +196,9 @@ export function useWorkbench(stream: CliStream, active: boolean) {
     };
   }, [stream, reload, setRuns]);
 
+  const online = active || keepAlive;
   useEffect(() => {
-    if (!active) {
+    if (!online) {
       const timer = setTimeout(() => stream.stop(), BACKGROUND_GRACE_MS);
       return () => clearTimeout(timer);
     }
@@ -220,7 +221,7 @@ export function useWorkbench(stream: CliStream, active: boolean) {
       window.removeEventListener("focus", wake);
       document.removeEventListener("visibilitychange", visible);
     };
-  }, [active, stream, reload]);
+  }, [online, stream, reload]);
 
   return { devices, sessions, setSessions, attention, tree, teams, requests, loaded, serverLoaded, error, setError, status, reload,
     pendingRemoval, removeFromDirectory, actionError, setActionError };
