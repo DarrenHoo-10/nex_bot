@@ -460,6 +460,23 @@
 
 /* ---------- Mobile root adaptations (<= 720px) ---------- */
 @media (max-width: 720px) {
+  .nex-app-shell {
+    flex-direction: column;
+  }
+
+  .nex-app-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    width: 100%;
+  }
+
+  .nex-app-shell > .workspace-tabs-bottom {
+    position: relative;
+    z-index: 65;
+  }
+
   .rk-workspace .contact-sidebar.is-open {
     position: fixed;
     inset: 0;
@@ -468,6 +485,10 @@
     border-radius: 0;
     box-shadow: none;
     padding: 0 12px 0;
+  }
+
+  .nex-app-body .rk-workspace .contact-sidebar.is-open {
+    position: absolute;
   }
 
   .rk-workspace .contact-sidebar.is-open .workspace-tabs-bottom {
