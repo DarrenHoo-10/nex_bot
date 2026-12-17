@@ -159,7 +159,7 @@ try {
   await second.evaluate("document.activeElement?.blur();new Promise(resolve=>setTimeout(resolve,250))");
   writeFileSync(path.resolve("release/client-executor-verification/devices-local-light.png"), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
   cases.push("local-device-settings-visible");
-  for (const [name, file] of [["账号与登录设备", "settings-account-light.png"], ["模型", "settings-model-light.png"], ["长期记忆", "settings-memory-light.png"]]) {
+  for (const [name, file] of [["账号与登录设备", "settings-account-light.png"], ["模型", "settings-model-light.png"]]) {
     await second.evaluate(`[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent===${JSON.stringify(name)}).click();true`);
     await until(() => second.evaluate(`document.querySelector('.preferences-panel:not([hidden])')?.getAttribute('aria-label')===${JSON.stringify(name)}`));
     if (await second.evaluate("/管理你的账号|管理个人身份|NexorAI 账号 · 已认证|移除不再使用|选择助手使用|通常以|密钥将加密|让助手在后续|将记忆来源|填写后端能够|模型调用与费用/.test(document.querySelector('.preferences-panel:not([hidden])').textContent)")) throw new Error("Removed settings copy remains");
@@ -167,9 +167,11 @@ try {
     writeFileSync(path.resolve("release/client-executor-verification", file), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
   }
   cases.push("minimal-settings-copy");
-  await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='长期记忆').click();true");
+  // Standalone 长期记忆 tab was removed in 390eb1743; its switch now lives under 模型 -> general.
+  if (await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].some(button=>button.textContent==='长期记忆')")) throw new Error("Standalone memory tab remains");
+  await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='模型').click();true");
+  await second.evaluate("document.querySelector('button[data-model-tab=general]')?.click();true");
   await until(() => second.evaluate("!!document.querySelector('input[name=personalMemoryEnabled]:not(:disabled)')"));
-  if (!await second.evaluate("document.querySelectorAll('[data-memory-dashboard] input[type=checkbox]').length===1&&!!document.querySelector('[data-memory-total]')&&!document.querySelector('[data-memory-plugin]')")) throw new Error("Memory settings must show only one switch and total tokens");
   mkdirSync(path.resolve("release/personal-client-mac"), { recursive: true });
   writeFileSync(path.resolve("release/personal-client-mac/shell-settings.png"), Buffer.from((await second.command("Page.captureScreenshot", { format: "png" })).data, "base64"));
   await second.evaluate("[...document.querySelectorAll('.preferences-nav button')].find(button=>button.textContent==='账号与登录设备').click();true");
