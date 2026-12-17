@@ -3,13 +3,14 @@ import { build as viteBuild } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { createRequire } from "node:module";
-import { cpSync, existsSync, mkdirSync, copyFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, copyFileSync, cpSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { htmlPreviewShell } from "../shared/html-preview-shell.mjs";
 import { prepareHerdrCore } from "./prepare-herdr-core.mjs";
 import { prepareTokenDanceCollector } from "./prepare-tokendance-collector.mjs";
 import { stagePersonalComputerRuntime } from "./build-personal-computer.mjs";
+import { buildWindowsComputerPreview, sha256File } from "./build-windows-computer-preview.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const output = path.join(root, "dist-personal/client-executor");
@@ -31,6 +32,28 @@ if (process.platform === "win32") {
   const herdrCore = path.join(root, "dist-native/herdr-core/win32-x64");
   if (!existsSync(path.join(herdrCore, "herdr-core.exe"))) throw new Error(`herdr-core is not staged at ${herdrCore}`);
   cpSync(herdrCore, path.join(output, "herdr-core"), { recursive: true });
+  // Windows WGC live computer preview helper (x64). Always wipe stale files before staging.
+  const computerNativeDir = path.join(output, "computer-native");
+  rmSync(computerNativeDir, { recursive: true, force: true });
+  if (process.env.NEXBOT_SKIP_WIN_PREVIEW_HELPER !== "1") {
+    const previewStageDir = path.join(root, "dist-native/computer-preview/win32-x64");
+    const prebuiltBinary = path.join(previewStageDir, "nex-computer-preview.exe");
+    const prebuiltSha = path.join(previewStageDir, "nex-computer-preview.sha256");
+    let staged;
+    if (process.argv.includes("--reuse-preview-helper") && existsSync(prebuiltBinary) && existsSync(prebuiltSha)) {
+      const expected = readFileSync(prebuiltSha, "utf8").trim().split(/\s+/)[0]?.toLowerCase();
+      const actual = sha256File(prebuiltBinary).toLowerCase();
+      if (!expected || expected !== actual) {
+        throw new Error(`Staged nex-computer-preview.exe SHA-256 mismatch at ${prebuiltBinary}`);
+      }
+      staged = { binaryPath: prebuiltBinary, sha256: actual, sha256Path: prebuiltSha };
+    } else {
+      staged = buildWindowsComputerPreview({ root, outDir: previewStageDir });
+    }
+    mkdirSync(computerNativeDir, { recursive: true });
+    copyFileSync(staged.binaryPath, path.join(computerNativeDir, "nex-computer-preview.exe"));
+    copyFileSync(staged.sha256Path, path.join(computerNativeDir, "nex-computer-preview.sha256"));
+  }
   // Bundled TokenDance headless collector sidecar (Windows desktop only; yields cleanly if standalone TokenDance runs).
   const tdCollector = await prepareTokenDanceCollector({ root, platform: "win32", arch: "x64" });
   const collectorDir = path.join(output, "tokendance-collector");

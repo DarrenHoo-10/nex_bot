@@ -1,9 +1,22 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
+import { lstatSync, readFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import {
+  PREVIEW_MAX_JPEG_BYTES,
+  isValidPreviewDimensions,
+  parseJpegDimensions,
+} from "../../shared/computer-preview.ts";
 import type { CapturedFrame, Driver, FrameCaptureParams, NativeResult } from "./computer.ts";
+
+const execFileAsync = promisify(execFile);
+export const NEX_COMPUTER_PROTOCOL_VERSION = 1;
+const PREVIEW_MAX_JPEG_BASE64_LEN = Math.ceil(PREVIEW_MAX_JPEG_BYTES / 3) * 4;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export type NexComputerTarget =
   | { provider: "nex-computer:embedded"; binary: string }
@@ -18,6 +31,8 @@ export interface NexComputerDriverOptions {
   shutdownGraceMs?: number;
   /** Timeout for a single frame/capture request (default 5000ms). */
   frameCaptureTimeoutMs?: number;
+  /** Called whenever `supportsPreview` changes (e.g. after ping capability probe or `method_not_found` downgrade). */
+  onCapabilityChange?: (supportsPreview: boolean) => void;
 }
 
 // Swift's stdio/socket server gives cancelled in-flight tasks up to 2.0s to release held input and restore focus:
@@ -45,8 +60,161 @@ type ClosingChild = {
   exited: Promise<void>;
 };
 
+class SocketSecurityError extends Error {
+  readonly code = "socket_security";
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+function verifySocketPath(socketPath: string) {
+  if (!socketPath || socketPath.includes("\0") || !path.isAbsolute(socketPath)) {
+    throw new SocketSecurityError("Invalid socket path");
+  }
+  if (typeof process.getuid !== "function") return;
+  const uid = process.getuid();
+  const dir = path.dirname(socketPath);
+  let dirStat;
+  try {
+    dirStat = lstatSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
+    throw new SocketSecurityError("Socket directory unavailable");
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || dirStat.uid !== uid) {
+    throw new SocketSecurityError("Socket directory type or owner mismatch");
+  }
+  const dirMode = dirStat.mode & 0o777;
+  if ((dirMode & 0o022) !== 0) {
+    throw new SocketSecurityError("Socket directory is group or world writable");
+  }
+  if (path.basename(dir) === "nex-computer" && (dirMode & 0o077) !== 0) {
+    throw new SocketSecurityError("Default socket directory must be private (0700)");
+  }
+  let sockStat;
+  try {
+    sockStat = lstatSync(socketPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
+    throw new SocketSecurityError("Socket path unavailable");
+  }
+  if (sockStat.isSymbolicLink() || !sockStat.isSocket() || sockStat.uid !== uid) {
+    throw new SocketSecurityError("Socket type or owner mismatch");
+  }
+  if ((sockStat.mode & 0o077) !== 0) {
+    throw new SocketSecurityError("Socket permissions must be private (0600)");
+  }
+}
+
+async function verifyPeerProcessUid(pid: number, expectedUid: number): Promise<boolean> {
+  if (process.platform === "linux") {
+    try {
+      const status = readFileSync(`/proc/${pid}/status`, "utf8");
+      const match = /^Uid:\s+(\d+)/m.exec(status);
+      return match !== null && Number(match[1]) === expectedUid;
+    } catch {
+      return false;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const { stdout } = await execFileAsync("/bin/ps", ["-o", "uid=", "-p", String(pid)], { timeout: 2_000 });
+      const parsed = Number(stdout.trim());
+      return Number.isSafeInteger(parsed) && parsed === expectedUid;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isAllowedBundleId(bundleId: string): boolean {
+  return bundleId === "cn.nexorai.nexbot.computer" || bundleId.startsWith("cn.nexorai.nexbot.");
+}
+
+async function verifyStandalonePeerIdentity(pingResult: unknown, appPath: string | undefined): Promise<void> {
+  if (!pingResult || typeof pingResult !== "object" || Array.isArray(pingResult)) {
+    throw new SocketSecurityError("Invalid ping response");
+  }
+  const record = pingResult as Record<string, unknown>;
+  if (record.mode !== "standalone") {
+    throw new SocketSecurityError("Unexpected peer mode");
+  }
+  if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid <= 0) {
+    throw new SocketSecurityError("Invalid peer pid");
+  }
+  if (record.bundle_id !== undefined && record.bundle_id !== null) {
+    if (typeof record.bundle_id !== "string" || !isAllowedBundleId(record.bundle_id)) {
+      throw new SocketSecurityError("Unexpected peer bundle_id");
+    }
+  } else if (process.platform === "darwin" && appPath) {
+    throw new SocketSecurityError("Missing peer bundle_id");
+  }
+  if (typeof process.getuid === "function") {
+    const ok = await verifyPeerProcessUid(record.pid, process.getuid());
+    if (!ok) throw new SocketSecurityError("Peer process owner mismatch");
+  }
+}
+
+export function hasFrameCaptureCapability(pingResult: unknown): boolean {
+  if (!pingResult || typeof pingResult !== "object" || Array.isArray(pingResult)) return false;
+  const record = pingResult as Record<string, unknown>;
+  if (record.protocol_version !== NEX_COMPUTER_PROTOCOL_VERSION) return false;
+  if (!Array.isArray(record.capabilities)) return false;
+  return record.capabilities.includes("frame/capture");
+}
+
+export function validateFrameCaptureParams(params: FrameCaptureParams): Record<string, unknown> {
+  if (
+    !Number.isSafeInteger(params.pid) || params.pid <= 0 ||
+    !Number.isSafeInteger(params.windowId) || params.windowId <= 0
+  ) {
+    throw Object.assign(new Error("captureFrame requires positive integer pid and windowId"), {
+      code: "invalid_arguments",
+    });
+  }
+  const wireParams: Record<string, unknown> = {
+    pid: params.pid,
+    window_id: params.windowId,
+  };
+  if (params.maxDimension !== undefined) {
+    if (!Number.isSafeInteger(params.maxDimension) || params.maxDimension < 1) {
+      throw Object.assign(new Error("captureFrame maxDimension must be a positive integer"), {
+        code: "invalid_arguments",
+      });
+    }
+    wireParams.max_dimension = params.maxDimension;
+  }
+  if (params.quality !== undefined) {
+    if (typeof params.quality !== "number" || !Number.isFinite(params.quality) || params.quality <= 0 || params.quality > 1) {
+      throw Object.assign(new Error("captureFrame quality must be in (0, 1]"), {
+        code: "invalid_arguments",
+      });
+    }
+    wireParams.quality = params.quality;
+  }
+  if (params.previousHash !== undefined && params.previousHash !== "") {
+    if (typeof params.previousHash !== "string" || params.previousHash.length > 256) {
+      throw Object.assign(new Error("captureFrame previousHash is invalid"), {
+        code: "invalid_arguments",
+      });
+    }
+    wireParams.previous_hash = params.previousHash;
+  }
+  if (params.generation !== undefined) {
+    if (!Number.isSafeInteger(params.generation) || params.generation < 0) {
+      throw Object.assign(new Error("captureFrame generation must be a non-negative integer"), {
+        code: "invalid_arguments",
+      });
+    }
+    wireParams.generation = params.generation;
+  }
+  return wireParams;
+}
+
 async function dial(socketPath: string, signal: AbortSignal): Promise<Socket> {
   signal.throwIfAborted();
+  verifySocketPath(socketPath);
   const socket = createConnection(socketPath);
   try {
     await once(socket, "connect", { signal });
@@ -61,7 +229,7 @@ async function standalone(socketPath: string, appPath: string | undefined, signa
   try {
     return await dial(socketPath, signal);
   } catch (error) {
-    if (!appPath || signal.aborted) throw error;
+    if (error instanceof SocketSecurityError || !appPath || signal.aborted) throw error;
   }
   // LaunchServices gives the standalone app its own macOS permission identity. `-n` because a running
   // NexComputer instance (e.g. on another socket) would otherwise just be activated and `serve` dropped;
@@ -72,7 +240,8 @@ async function standalone(socketPath: string, appPath: string | undefined, signa
   for (;;) {
     try {
       return await dial(socketPath, signal);
-    } catch {
+    } catch (error) {
+      if (error instanceof SocketSecurityError) throw error;
       await delay(100, undefined, { signal });
     }
   }
@@ -100,9 +269,9 @@ function nativeResult(value: unknown): NativeResult {
   };
 }
 
-function frameResult(value: unknown): CapturedFrame {
-  if (!value || typeof value !== "object") {
-    throw Object.assign(new Error("Invalid NexComputer frame result"), { code: "internal_error" });
+export function frameResult(value: unknown, label = "NexComputer"): CapturedFrame {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw Object.assign(new Error(`Invalid ${label} frame result`), { code: "internal_error" });
   }
   const raw = value as {
     hash?: unknown;
@@ -114,40 +283,57 @@ function frameResult(value: unknown): CapturedFrame {
     mime_type?: unknown;
     jpeg?: unknown;
   };
-  const frame = raw.frame && typeof raw.frame === "object"
+  const frame = raw.frame && typeof raw.frame === "object" && !Array.isArray(raw.frame)
     ? (raw.frame as { x?: unknown; y?: unknown; width?: unknown; height?: unknown })
     : undefined;
   if (
-    typeof raw.hash !== "string" || !raw.hash ||
+    typeof raw.hash !== "string" || raw.hash.length === 0 || raw.hash.length > 256 ||
     typeof raw.unchanged !== "boolean" ||
-    typeof raw.width !== "number" || !Number.isFinite(raw.width) || raw.width < 0 ||
-    typeof raw.height !== "number" || !Number.isFinite(raw.height) || raw.height < 0 ||
-    typeof raw.captured_at !== "number" || !Number.isFinite(raw.captured_at) ||
+    !isValidPreviewDimensions(raw.width, raw.height) ||
+    typeof raw.captured_at !== "number" || !Number.isFinite(raw.captured_at) || raw.captured_at < 0 ||
     !frame ||
     typeof frame.x !== "number" || !Number.isFinite(frame.x) ||
     typeof frame.y !== "number" || !Number.isFinite(frame.y) ||
-    typeof frame.width !== "number" || !Number.isFinite(frame.width) ||
-    typeof frame.height !== "number" || !Number.isFinite(frame.height) ||
-    (raw.mime_type !== undefined && typeof raw.mime_type !== "string") ||
+    typeof frame.width !== "number" || !Number.isFinite(frame.width) || frame.width <= 0 ||
+    typeof frame.height !== "number" || !Number.isFinite(frame.height) || frame.height <= 0 ||
+    (raw.mime_type !== undefined && raw.mime_type !== "image/jpeg") ||
     (raw.jpeg !== undefined && typeof raw.jpeg !== "string") ||
     (!raw.unchanged && (typeof raw.jpeg !== "string" || raw.jpeg.length === 0))
   ) {
-    throw Object.assign(new Error("Invalid NexComputer frame result"), { code: "internal_error" });
+    throw Object.assign(new Error(`Invalid ${label} frame result`), { code: "internal_error" });
+  }
+  if (typeof raw.jpeg === "string" && !raw.unchanged) {
+    if (
+      raw.jpeg.length > PREVIEW_MAX_JPEG_BASE64_LEN ||
+      raw.jpeg.length % 4 === 1 ||
+      (raw.jpeg.includes("=") && raw.jpeg.length % 4 !== 0) ||
+      !BASE64_PATTERN.test(raw.jpeg)
+    ) {
+      throw Object.assign(new Error(`Invalid ${label} frame JPEG encoding`), { code: "internal_error" });
+    }
+    const decoded = Buffer.from(raw.jpeg, "base64");
+    if (decoded.byteLength === 0 || decoded.byteLength > PREVIEW_MAX_JPEG_BYTES) {
+      throw Object.assign(new Error(`Invalid ${label} frame JPEG size`), { code: "internal_error" });
+    }
+    const dims = parseJpegDimensions(new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength));
+    if (!dims || dims.width !== raw.width || dims.height !== raw.height) {
+      throw Object.assign(new Error(`Invalid ${label} frame JPEG dimensions`), { code: "internal_error" });
+    }
   }
   return {
     hash: raw.hash,
     unchanged: raw.unchanged,
     width: raw.width,
-    height: raw.height,
+    height: raw.height as number,
     frame: { x: frame.x, y: frame.y, width: frame.width, height: frame.height },
     capturedAt: raw.captured_at,
     ...(typeof raw.mime_type === "string" ? { mimeType: raw.mime_type } : {}),
-    ...(typeof raw.jpeg === "string" ? { jpeg: raw.jpeg } : {}),
+    ...(typeof raw.jpeg === "string" && !raw.unchanged ? { jpeg: raw.jpeg } : {}),
   };
 }
 
 export class NexComputerDriver implements Driver {
-  readonly supportsPreview = true;
+  private previewSupported = false;
   private readonly stopped = new AbortController();
   private readonly pending = new Map<number, Pending>();
   private readonly closingChildren = new Set<ClosingChild>();
@@ -160,6 +346,7 @@ export class NexComputerDriver implements Driver {
   private readonly embeddedKillGraceMs: number;
   private readonly shutdownGraceMs: number;
   private readonly frameCaptureTimeoutMs: number;
+  private readonly onCapabilityChange?: (supportsPreview: boolean) => void;
 
   constructor(target: NexComputerTarget, options: NexComputerDriverOptions = {}) {
     this.target = target;
@@ -167,6 +354,17 @@ export class NexComputerDriver implements Driver {
     this.embeddedKillGraceMs = Math.max(0, options.embeddedKillGraceMs ?? EMBEDDED_KILL_GRACE_MS);
     this.shutdownGraceMs = Math.max(0, options.shutdownGraceMs ?? EMBEDDED_SHUTDOWN_GRACE_MS);
     this.frameCaptureTimeoutMs = Math.max(1, options.frameCaptureTimeoutMs ?? FRAME_CAPTURE_TIMEOUT_MS);
+    this.onCapabilityChange = options.onCapabilityChange;
+  }
+
+  get supportsPreview(): boolean {
+    return this.previewSupported;
+  }
+
+  private setPreviewSupported(supported: boolean) {
+    if (this.previewSupported === supported) return;
+    this.previewSupported = supported;
+    this.onCapabilityChange?.(supported);
   }
 
   private createEmbeddedChannel(child: ChildProcessByStdio<Writable, Readable, null>): Channel {
@@ -297,9 +495,13 @@ export class NexComputerDriver implements Driver {
         openedChannel = { input: socket, output: socket, close: () => socket.destroy() };
         this.attach(openedChannel);
       }
-      await this.request("ping", {}, signal);
+      const pingResult = await this.request("ping", {}, signal);
+      if (this.target.provider === "nex-computer:standalone") {
+        await verifyStandalonePeerIdentity(pingResult, this.target.appPath);
+      }
       if (!this.stopped.signal.aborted && this.channel === openedChannel) {
         openedChannel.markHandshaked?.();
+        this.setPreviewSupported(hasFrameCaptureCapability(pingResult));
       }
     } catch {
       // Never include paths, stderr or peer-provided messages in fallback logs.
@@ -390,6 +592,9 @@ export class NexComputerDriver implements Driver {
         const send = () => {
           if (signal.aborted) return;
           if (!this.channel) throw new Error("NexComputer disconnected");
+          if (method === "frame/capture" && !this.previewSupported) {
+            throw Object.assign(new Error("NexComputer does not support frame/capture"), { code: "unsupported" });
+          }
           sentChannel = this.channel;
           id = ++this.nextId;
           this.pending.set(id, { resolve, reject });
@@ -410,25 +615,24 @@ export class NexComputerDriver implements Driver {
   }
 
   async captureFrame(params: FrameCaptureParams): Promise<CapturedFrame> {
-    if (
-      !Number.isSafeInteger(params.pid) || params.pid <= 0 ||
-      !Number.isSafeInteger(params.windowId) || params.windowId <= 0
-    ) {
-      throw Object.assign(new Error("captureFrame requires positive integer pid and windowId"), {
-        code: "invalid_arguments",
-      });
+    const wireParams = validateFrameCaptureParams(params);
+    if (this.channel && !this.previewSupported) {
+      throw Object.assign(new Error("NexComputer does not support frame/capture"), { code: "unsupported" });
     }
-    const wireParams: Record<string, unknown> = {
-      pid: params.pid,
-      window_id: params.windowId,
-    };
-    if (params.maxDimension !== undefined) wireParams.max_dimension = params.maxDimension;
-    if (params.quality !== undefined) wireParams.quality = params.quality;
-    if (params.previousHash) wireParams.previous_hash = params.previousHash;
     // Always bounded: a stuck capture must not stall the preview loop, even when the caller can also cancel it.
     const timeoutSignal = AbortSignal.timeout(this.frameCaptureTimeoutMs);
     const signal = params.signal ? AbortSignal.any([params.signal, timeoutSignal]) : timeoutSignal;
-    const result = await this.request("frame/capture", wireParams, signal);
+    let result: unknown;
+    try {
+      result = await this.request("frame/capture", wireParams, signal);
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+      if (code === "method_not_found") {
+        this.setPreviewSupported(false);
+        throw Object.assign(new Error("NexComputer does not support frame/capture"), { code: "unsupported" });
+      }
+      throw error;
+    }
     return frameResult(result);
   }
 
@@ -439,6 +643,7 @@ export class NexComputerDriver implements Driver {
   /** Synchronously aborts any pending startup/requests and starts closing the active channel. */
   beginShutdown() {
     this.stopped.abort();
+    this.previewSupported = false;
     this.disconnect(new Error("NexComputer is closed"), true);
   }
 

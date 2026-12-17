@@ -5,7 +5,9 @@ import path from "node:path";
 import { WebSocket } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  PREVIEW_MAX_FRAME_EDGE,
   PREVIEW_MAX_JPEG_BYTES,
+  PREVIEW_MAX_SEQ,
   type ComputerFrameMessage,
   type ComputerPreviewPausedMessage,
 } from "../../shared/computer-preview.ts";
@@ -14,6 +16,14 @@ import type { ComputerPreviewSink, ComputerStepEvent } from "./devices.ts";
 import { canonical, hash, id, now } from "./store.ts";
 
 const OWNER = "synthetic-devices-preview-owner";
+function makeJpeg(width: number, height: number): Buffer {
+  return Buffer.from([
+    0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+  ]);
+}
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
@@ -63,9 +73,10 @@ interface FakeDevice {
 async function connectDevice(
   origin: string,
   api: (route: string, data?: unknown) => Promise<{ data: Record<string, unknown> }>,
-  opts: { name: string; computer?: boolean; computerPreview?: boolean },
+  opts: { name: string; platform?: "macos" | "windows" | "linux"; computer?: boolean; computerPreview?: boolean },
 ): Promise<FakeDevice> {
-  const pair = (await api("devices", { name: opts.name, platform: "macos" })).data as { deviceId: string; token: string };
+  const platform = opts.platform ?? "macos";
+  const pair = (await api("devices", { name: opts.name, platform })).data as { deviceId: string; token: string };
   const ws = new WebSocket(origin.replace("http:", "ws:") + "/dcp/v1/connect", {
     headers: { Authorization: "Bearer " + pair.token },
   });
@@ -83,7 +94,7 @@ async function connectDevice(
       exec: true,
       computer: opts.computer ?? true,
       ...(opts.computerPreview !== undefined ? { computerPreview: opts.computerPreview } : {}),
-      platform: "macos",
+      platform,
       identity: {
         hostname: opts.name,
         supported: ["device.info", "device.read", "device.list", "device.exec", "device.computer"],
@@ -255,9 +266,18 @@ describe("devices.ts computer preview & cancel race", () => {
     dev.send({ type: "computer.frame", streamId: "s-1", seq: 2, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 2 }, width: 10, height: 10, jpeg: oversized });
     // 5. Invalid paused reason
     dev.send({ type: "computer.preview.paused", streamId: "s-1", reason: "made_up_reason" });
+    // 6. seq exceeding u32
+    dev.send({ type: "computer.frame", streamId: "s-1", seq: PREVIEW_MAX_SEQ + 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 2 }, width: 10, height: 10 });
+    // 7. Fractional width / zero height / non-positive pid or windowId / pixel bomb / SOF mismatch
+    dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 2 }, width: 10.5, height: 10 });
+    dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 2 }, width: 10, height: 0 });
+    dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 0, windowId: 2 }, width: 10, height: 10 });
+    dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 0 }, width: 10, height: 10 });
+    dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 2 }, width: PREVIEW_MAX_FRAME_EDGE, height: PREVIEW_MAX_FRAME_EDGE });
+    dev.send({ type: "computer.frame", streamId: "s-1", seq: 1, callId: "c1", capturedAt: 1, window: { pid: 1, windowId: 2 }, width: 960, height: 540, jpeg: makeJpeg(320, 240).toString("base64") });
 
-    // Valid frame with JPEG
-    const jpegPayload = Buffer.from([0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9]);
+    // Valid frame with JPEG whose SOF0 matches 960x540
+    const jpegPayload = makeJpeg(960, 540);
     dev.send({
       type: "computer.frame",
       streamId: "s-1",
@@ -289,7 +309,7 @@ describe("devices.ts computer preview & cancel race", () => {
     });
 
     await until(() => received.length === 2 && pausedEvents.length === 1, "valid preview events");
-    expect(app.gateway.droppedPreviewMessages).toBe(5);
+    expect(app.gateway.droppedPreviewMessages).toBe(12);
     expect(dev.ws.readyState).toBe(WebSocket.OPEN);
     expect(received[0].frame.seq).toBe(3);
     expect(Buffer.from(received[0].bytes!).equals(jpegPayload)).toBe(true);
@@ -301,6 +321,13 @@ describe("devices.ts computer preview & cancel race", () => {
       callId: "c1",
       reason: "window_hidden",
     });
+  });
+
+  it("requires scope.computer in hello to enable computerPreview", async () => {
+    const { app, api } = await createApp();
+    const dev = await connectDevice(app.origin, api, { name: "NoComputerMac", computer: false, computerPreview: true });
+    expect(app.gateway.supportsComputerPreview(dev.id)).toBe(false);
+    expect(app.gateway.sendComputerPreview(dev.id, "s-no-comp", true)).toBe(false);
   });
 
   it("emits step hooks for running, done, failed, unknown, and cancel", async () => {
@@ -408,8 +435,8 @@ describe("devices.ts computer preview & cancel race", () => {
 
   it("exposes tasks[].computer_device_id in /api/state reflecting latest device.computer target", async () => {
     const { app, api } = await createApp();
-    const devA = await connectDevice(app.origin, api, { name: "MacA", computer: true, computerPreview: true });
-    const devB = await connectDevice(app.origin, api, { name: "MacB", computer: true, computerPreview: true });
+    const devA = await connectDevice(app.origin, api, { name: "MacA", platform: "macos", computer: true, computerPreview: true });
+    const devB = await connectDevice(app.origin, api, { name: "WinB", platform: "windows", computer: true, computerPreview: true });
     const ctx = seedRunningTask(app);
 
     const readTask = async (query = "") => {
@@ -439,17 +466,19 @@ describe("devices.ts computer preview & cancel race", () => {
     expect((await readTask(`?view=workspace&page=chat&bot=${ctx.botId}`))?.computer_device_id).toBe(devA.id);
     // The chat-scoped state carries no devices[], so the name rides along with the id.
     expect((await readTask(`?view=workspace&page=chat&bot=${ctx.botId}`))?.computer_device_name).toBe("MacA");
+    expect((await readTask(`?view=workspace&page=chat&bot=${ctx.botId}`))?.computer_device_platform).toBe("macos");
 
-    // Later device.computer call on devB updates computer_device_id to devB
+    // Later device.computer call on devB updates computer_device_id, name, and platform
     insertToolCall(app, ctx, {
       deviceId: devB.id,
       args: { action: "device.computer", deviceId: devB.id, operation: "click", parameters: { x: 1, y: 2 } },
       createdAt: 3000,
     });
     expect((await readTask())?.computer_device_id).toBe(devB.id);
-    expect((await readTask())?.computer_device_name).toBe("MacB");
+    expect((await readTask())?.computer_device_name).toBe("WinB");
+    expect((await readTask())?.computer_device_platform).toBe("windows");
 
-    // Rejected calls are ignored by both computer_device_id and computer_device_name
+    // Rejected calls are ignored by computer_device_id, name, and platform
     insertToolCall(app, ctx, {
       deviceId: devA.id,
       args: { action: "device.computer", deviceId: devA.id, operation: "click", parameters: { x: 3, y: 4 } },
@@ -457,9 +486,10 @@ describe("devices.ts computer preview & cancel race", () => {
       createdAt: 4000,
     });
     expect((await readTask())?.computer_device_id).toBe(devB.id);
-    expect((await readTask())?.computer_device_name).toBe("MacB");
+    expect((await readTask())?.computer_device_name).toBe("WinB");
+    expect((await readTask())?.computer_device_platform).toBe("windows");
 
-    // Non-existent target_id in latest non-rejected call yields null name rather than mixing an older device name
+    // Non-existent target_id in latest non-rejected call yields null name/platform rather than mixing an older device
     insertToolCall(app, ctx, {
       deviceId: "bogus-device-id",
       args: { action: "device.computer", deviceId: "bogus-device-id", operation: "click", parameters: { x: 5, y: 6 } },
@@ -468,8 +498,9 @@ describe("devices.ts computer preview & cancel race", () => {
     });
     expect((await readTask())?.computer_device_id).toBe("bogus-device-id");
     expect((await readTask())?.computer_device_name).toBeNull();
+    expect((await readTask())?.computer_device_platform).toBeNull();
 
-    // Task whose only device.computer call was rejected exposes null for both fields
+    // Task whose only device.computer call was rejected exposes null for all three fields
     const ctxRejected = seedRunningTask(app, "拒绝测试助手");
     insertToolCall(app, ctxRejected, {
       deviceId: devA.id,
@@ -482,5 +513,6 @@ describe("devices.ts computer preview & cancel race", () => {
     );
     expect(rejectedTask?.computer_device_id).toBeNull();
     expect(rejectedTask?.computer_device_name).toBeNull();
+    expect(rejectedTask?.computer_device_platform).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
 import { fork, spawn, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -25,10 +25,23 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
+const FAKE_JPEG_640_480_B64 = Buffer.from([
+  0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08,
+  0x01, 0xe0, // height 480
+  0x02, 0x80, // width 640
+  0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+]).toString("base64");
+const FAKE_JPEG_1_1_B64 = Buffer.from([
+  0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08,
+  0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+]).toString("base64");
+
 const fake = String.raw`#!/usr/bin/env node
 const fs = require("node:fs");
 const readline = require("node:readline");
 const net = require("node:net");
+const JPEG_640_480 = ${JSON.stringify(FAKE_JPEG_640_480_B64)};
+const JPEG_1_1 = ${JSON.stringify(FAKE_JPEG_1_1_B64)};
 function serve(input, output) {
   let held;
   output.on("error", () => {});
@@ -36,16 +49,25 @@ function serve(input, output) {
     const { id, method, params } = JSON.parse(line);
     const send = response => output.write(JSON.stringify({ id, ...response }) + "\n");
     fs.appendFileSync(process.env.NEX_TEST_LOG, JSON.stringify({ id, method, name: params.name, params }) + "\n");
-    if (method === "ping") return send({ result: { mode: process.argv[2] } });
+    if (method === "ping") return send({ result: {
+      protocol_version: 1,
+      pid: process.pid,
+      bundle_id: "cn.nexorai.nexbot.computer",
+      mode: process.argv[2] === "serve" ? "standalone" : "embedded",
+      capabilities: process.env.NEX_TEST_NO_PREVIEW === "1"
+        ? ["tools/list", "tools/call", "cancel"]
+        : ["tools/list", "tools/call", "frame/capture", "cancel"],
+    } });
     if (method === "tools/list") return send({ result: { tools: [
       { name: "list_windows", description: "windows", inputSchema: { type: "object" } },
       { name: "kill_app", inputSchema: {} }
     ] } });
     if (method === "cancel") return send({ result: { cancelled: !!held } });
     if (method === "frame/capture") {
-      if (params.window_id === 999) { held = () => send({ result: { hash: "late", unchanged: false, width: 1, height: 1, frame: { x: 0, y: 0, width: 1, height: 1 }, captured_at: 1, jpeg: "YQ==" } }); return; }
+      if (params.window_id === 999) { held = () => send({ result: { hash: "late", unchanged: false, width: 1, height: 1, frame: { x: 0, y: 0, width: 1, height: 1 }, captured_at: 1, mime_type: "image/jpeg", jpeg: JPEG_1_1 } }); return; }
       if (params.window_id === 404) return send({ error: { code: "window_not_found", message: "window gone" } });
       if (params.window_id === 403) return send({ error: { code: "permission_denied", message: "no screen recording" } });
+      if (params.window_id === 501) return send({ error: { code: "method_not_found", message: "unsupported" } });
       const hash = "hash-" + params.pid + "-" + params.window_id;
       const unchanged = params.previous_hash === hash;
       return send({ result: {
@@ -55,7 +77,7 @@ function serve(input, output) {
         height: 480,
         frame: { x: 10, y: 20, width: 640, height: 480 },
         captured_at: 1700000000000,
-        ...(unchanged ? {} : { mime_type: "image/jpeg", jpeg: "ZmFrZWpwZWc=" })
+        ...(unchanged ? {} : { mime_type: "image/jpeg", jpeg: JPEG_640_480 })
       } });
     }
     if (method !== "tools/call") throw Error("unexpected method");
@@ -75,13 +97,16 @@ function serve(input, output) {
 }
 if (process.argv[2] === "stdio") serve(process.stdin, process.stdout);
 else if (process.argv[2] === "serve") {
-  net.createServer(socket => serve(socket, socket)).listen(process.argv[3], () => process.send("ready"));
+  net.createServer(socket => serve(socket, socket)).listen(process.argv[3], () => {
+    try { fs.chmodSync(process.argv[3], 0o600); } catch {}
+    process.send("ready");
+  });
 } else process.exit(1);
 `;
 
 const cleanup: Array<() => void | Promise<void>> = [];
 beforeEach(() => {
-  for (const key of ["NEXBOT_COMPUTER_PROVIDER", "NEX_COMPUTER_APP", "OPENMAUSBOT_CUA_SDK_LIBRARY",
+  for (const key of ["NEXBOT_COMPUTER_PROVIDER", "NEX_COMPUTER_APP", "NEX_TEST_NO_PREVIEW", "OPENMAUSBOT_CUA_SDK_LIBRARY",
     "CUA_DRIVER_RS_TELEMETRY_ENABLED", "CUA_DRIVER_EMBEDDED", "CUA_DRIVER_HOST_BUNDLE_ID"]) {
     vi.stubEnv(key, undefined);
   }
@@ -104,7 +129,8 @@ function fixture(platform: NodeJS.Platform = "darwin") {
   const socketPath = path.join(root, "Library/Caches/nex-computer/nex-computer.sock");
   const log = path.join(root, "calls.jsonl");
   vi.stubEnv("NEX_TEST_LOG", log);
-  mkdirSync(path.dirname(socketPath), { recursive: true });
+  mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") chmodSync(path.dirname(socketPath), 0o700);
   function embedded(source = fake) {
     mkdirSync(path.dirname(binary), { recursive: true });
     writeFileSync(binary, source, { mode: 0o755 });
@@ -191,6 +217,7 @@ describe.skipIf(process.platform === "win32").each(["stdio", "socket"] as const)
 
   it("captures preview frames over frame/capture, respects previous_hash and propagates error codes", async () => {
     const { driver, calls } = await driverFixture(mode);
+    await driver.connect();
     expect(driver.supportsPreview).toBe(true);
     const first = await driver.captureFrame({
       pid: 812,
@@ -206,7 +233,7 @@ describe.skipIf(process.platform === "win32").each(["stdio", "socket"] as const)
       frame: { x: 10, y: 20, width: 640, height: 480 },
       capturedAt: 1700000000000,
       mimeType: "image/jpeg",
-      jpeg: "ZmFrZWpwZWc=",
+      jpeg: FAKE_JPEG_640_480_B64,
     });
 
     const second = await driver.captureFrame({
@@ -254,6 +281,35 @@ describe.skipIf(process.platform === "win32").each(["stdio", "socket"] as const)
       previous_hash: "hash-812-3616",
     });
     expect(calls().some((entry) => entry.method === "tools/call")).toBe(false);
+  });
+
+  it("downgrades supportsPreview when ping lacks frame/capture or method_not_found is returned", async () => {
+    vi.stubEnv("NEX_TEST_NO_PREVIEW", "1");
+    const f = fixture();
+    if (mode === "stdio") f.embedded();
+    else await once(f.serve(), "message", { signal: AbortSignal.timeout(5_000) });
+    const driver = new NexComputerDriver(mode === "stdio"
+      ? { provider: "nex-computer:embedded", binary: f.binary }
+      : { provider: "nex-computer:standalone", socketPath: f.socketPath });
+    cleanup.push(() => driver.shutdown());
+    await driver.connect();
+    expect(driver.supportsPreview).toBe(false);
+    await expect(driver.captureFrame({ pid: 812, windowId: 10 })).rejects.toMatchObject({ code: "unsupported" });
+
+    vi.stubEnv("NEX_TEST_NO_PREVIEW", undefined);
+    const changes: boolean[] = [];
+    const driver2 = new NexComputerDriver(
+      mode === "stdio"
+        ? { provider: "nex-computer:embedded", binary: f.binary }
+        : { provider: "nex-computer:standalone", socketPath: f.socketPath },
+      { onCapabilityChange: (supported) => { changes.push(supported); } },
+    );
+    cleanup.push(() => driver2.shutdown());
+    await driver2.connect();
+    expect(driver2.supportsPreview).toBe(true);
+    await expect(driver2.captureFrame({ pid: 812, windowId: 501 })).rejects.toMatchObject({ code: "unsupported" });
+    expect(driver2.supportsPreview).toBe(false);
+    expect(changes).toEqual([true, false]);
   });
 
   it("drops a canceled input while the shared connection is starting", async () => {
@@ -797,5 +853,27 @@ process.stdin.once("data", () => {
     expect(f.executor.supportsPreview()).toBe(false);
     expect(await f.executor.execute("tools", {}, 1000)).toMatchObject({ provider: "cua" });
     expect(warn).toHaveBeenCalledExactlyOnceWith("NexComputer connection failed, falling back to cua");
+  });
+
+  it.skipIf(process.platform === "win32")("rejects insecure standalone socket permissions and symlinks before connecting", async () => {
+    const f = fixture();
+    await once(f.serve(), "message", { signal: AbortSignal.timeout(5_000) });
+    chmodSync(f.socketPath, 0o644);
+    const d1 = new NexComputerDriver({ provider: "nex-computer:standalone", socketPath: f.socketPath });
+    cleanup.push(() => d1.shutdown());
+    await expect(d1.connect()).rejects.toThrow(/connection failed/);
+
+    chmodSync(f.socketPath, 0o600);
+    chmodSync(path.dirname(f.socketPath), 0o755);
+    const d2 = new NexComputerDriver({ provider: "nex-computer:standalone", socketPath: f.socketPath });
+    cleanup.push(() => d2.shutdown());
+    await expect(d2.connect()).rejects.toThrow(/connection failed/);
+
+    chmodSync(path.dirname(f.socketPath), 0o700);
+    const linkPath = path.join(path.dirname(f.socketPath), "link.sock");
+    symlinkSync(f.socketPath, linkPath);
+    const d3 = new NexComputerDriver({ provider: "nex-computer:standalone", socketPath: linkPath });
+    cleanup.push(() => d3.shutdown());
+    await expect(d3.connect()).rejects.toThrow(/connection failed/);
   });
 });

@@ -23,7 +23,7 @@ export const computerUseParameters = Type.Object({
   parameters: Type.Optional(
     Type.Record(Type.String(), Type.Unknown(), {
       description:
-        "操作参数对象。窗口观测示例：{ pid, window_id, query }；元素交互示例：{ pid, window_id, element_token }；像素坐标交互示例：{ pid, window_id, x, y, screenshot_id }（用截图坐标点击时带上该截图的 screenshot_id）；批量操作示例：{ pid, window_id, steps: [...], observe: {} }；桌面级操作示例：{ target: { kind: 'desktop', display_id: 'primary' } }。",
+        "操作参数对象。窗口观测：{ pid, window_id, query }；元素交互：{ pid, window_id, element_token }；像素交互：macOS NexComputer 用 { pid, window_id, x, y, screenshot_id }（附对应截图的 screenshot_id），Windows/Linux cua-driver 用 { pid, window_id, x, y }（不假设返回归一化 pointer）；批量：{ pid, window_id, steps: [...], observe: {} }；桌面：{ target: { kind: 'desktop', display_id: 'primary' } }。",
     }),
   ),
   risk: Type.Optional(Type.Union([Type.Literal("standard"), Type.Literal("dangerous")])),

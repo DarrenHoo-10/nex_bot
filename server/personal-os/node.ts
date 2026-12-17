@@ -17,8 +17,10 @@ import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared
 import {
   PREVIEW_FRAME_INTERVAL_MS,
   PREVIEW_IDLE_STOP_MS,
+  PREVIEW_MAX_ALLOWED_CALL_IDS,
   PREVIEW_MAX_BUFFERED_BYTES,
   PREVIEW_MAX_JPEG_BYTES,
+  PREVIEW_MAX_SEQ,
   PREVIEW_TICK_MS,
   type ComputerFrameMessage,
   type ComputerPreviewPausedMessage,
@@ -364,12 +366,20 @@ interface NodeConfig { origin: string; token: string; root: string; exec: boolea
 interface PreviewStream {
   readonly streamId: string;
   readonly ws: WebSocket;
+  readonly bindingId: string;
+  controlVersion: number;
+  allowedCallIds: Set<string>;
+  resyncPending: boolean;
   seq: number;
   previousHash?: string;
   lastTargetKey?: string;
+  lastTargetGeneration?: number;
   lastFrameSentAt?: number;
   lastPausedKey?: string;
   inFlight: boolean;
+  inFlightCallId?: string;
+  inFlightTargetGeneration?: number;
+  inFlightSentPreviousHash?: boolean;
   captureAbort?: AbortController;
   nextTimer?: NodeJS.Timeout;
   idleTimer?: NodeJS.Timeout;
@@ -377,12 +387,25 @@ interface PreviewStream {
 function mapPreviewErrorReason(error: unknown): ComputerPreviewPauseReason {
   const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
   switch (code) {
-    case "window_not_found": return "window_gone";
-    case "window_not_visible": return "window_hidden";
-    case "screen_locked": return "screen_locked";
-    case "permission_denied": return "permission";
-    default: return "capture_failed";
+    case "window_not_found":
+    case "window_id_not_found":
+    case "window_owner_pid_mismatch":
+    case "pid_not_running":
+      return "window_gone";
+    case "window_not_visible":
+      return "window_hidden";
+    case "screen_locked":
+      return "screen_locked";
+    case "permission_denied":
+      return "permission";
+    default:
+      return "capture_failed";
   }
+}
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) if (!b.has(item)) return false;
+  return true;
 }
 /** Opt-in Agent mode: the executor app passes it, the Core-hosted node never does. */
 export type AgentModeOptions = Partial<Omit<CliAgentBridgeOptions, "dir">>;
@@ -423,10 +446,29 @@ export class DeviceNode {
   private preview?: PreviewStream;
   private previewInFlight?: Promise<void>;
   bridge?: CliAgentBridge;
+  private clearPreviewDedup(stream: PreviewStream) {
+    stream.previousHash = undefined;
+    stream.lastTargetKey = undefined;
+    stream.lastTargetGeneration = undefined;
+    stream.lastPausedKey = undefined;
+    stream.lastFrameSentAt = undefined;
+  }
+  private onComputerPreviewTargetChanged() {
+    const stream = this.preview;
+    if (!stream) return;
+    this.clearPreviewDedup(stream);
+    stream.captureAbort?.abort();
+    if (!stream.inFlight && this.isPreviewActive(stream)) {
+      clearTimeout(stream.nextTimer);
+      stream.nextTimer = undefined;
+      this.kickPreview(stream);
+    }
+  }
   private stopPreview() {
     const stream = this.preview;
     if (!stream) return;
     this.preview = undefined;
+    this.clearPreviewDedup(stream);
     clearTimeout(stream.nextTimer);
     stream.nextTimer = undefined;
     clearTimeout(stream.idleTimer);
@@ -438,7 +480,10 @@ export class DeviceNode {
     return this.preview === stream
       && !this.stopping
       && this.socket === stream.ws
-      && stream.ws.readyState === WebSocket.OPEN;
+      && stream.ws.readyState === WebSocket.OPEN
+      && this.config?.computer === true
+      && !!this.binding
+      && `${this.binding.coreId}:${this.binding.deviceId}` === stream.bindingId;
   }
   private resetPreviewIdleTimer(stream: PreviewStream) {
     clearTimeout(stream.idleTimer);
@@ -447,13 +492,13 @@ export class DeviceNode {
     }, PREVIEW_IDLE_STOP_MS);
     stream.idleTimer.unref?.();
   }
-  private scheduleNextPreview(stream: PreviewStream) {
+  private scheduleNextPreview(stream: PreviewStream, immediate = false) {
     if (!this.isPreviewActive(stream)) return;
     clearTimeout(stream.nextTimer);
     stream.nextTimer = setTimeout(() => {
       stream.nextTimer = undefined;
       this.kickPreview(stream);
-    }, PREVIEW_FRAME_INTERVAL_MS);
+    }, immediate ? 0 : PREVIEW_FRAME_INTERVAL_MS);
     stream.nextTimer.unref?.();
   }
   private sendPreviewPaused(stream: PreviewStream, reason: ComputerPreviewPauseReason, callId?: string) {
@@ -478,48 +523,97 @@ export class DeviceNode {
     if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return;
 
     const target = this.computer.previewTarget;
+    const generation = this.computer.previewGeneration;
     if (!target) {
-      if (stream.lastTargetKey !== undefined) {
-        stream.lastTargetKey = undefined;
-        stream.lastPausedKey = undefined;
+      if (stream.lastTargetKey !== undefined || stream.resyncPending) {
+        this.clearPreviewDedup(stream);
       }
+      stream.resyncPending = false;
       this.sendPreviewPaused(stream, "no_window");
       return;
     }
+    if (!target.callId || !stream.allowedCallIds.has(target.callId)) {
+      // Never capture or upload frames for an unwatched or finished task's window.
+      this.clearPreviewDedup(stream);
+      stream.resyncPending = false;
+      return;
+    }
     if ("desktop" in target) {
-      const desktopKey = `desktop:${target.callId}`;
-      if (stream.lastTargetKey !== desktopKey) {
+      const desktopKey = `desktop:${generation}:${target.callId}`;
+      if (stream.lastTargetKey !== desktopKey || stream.resyncPending) {
         stream.lastTargetKey = desktopKey;
+        stream.lastTargetGeneration = generation;
+        stream.previousHash = undefined;
         stream.lastPausedKey = undefined;
+        stream.lastFrameSentAt = undefined;
       }
-      this.sendPreviewPaused(stream, "desktop_scope", target.callId || undefined);
+      stream.resyncPending = false;
+      this.sendPreviewPaused(stream, "desktop_scope", target.callId);
       return;
     }
 
-    const targetKey = `${target.callId}:${target.pid}:${target.windowId}`;
-    if (stream.lastTargetKey !== targetKey) {
+    const targetKey = `${generation}:${target.callId}:${target.pid}:${target.windowId}`;
+    if (stream.lastTargetKey !== targetKey || stream.resyncPending) {
       stream.lastTargetKey = targetKey;
+      stream.lastTargetGeneration = generation;
       stream.previousHash = undefined;
       stream.lastPausedKey = undefined;
+      stream.lastFrameSentAt = undefined;
     }
 
+    const prevHash = stream.resyncPending ? undefined : stream.previousHash;
+    const startControlVersion = stream.controlVersion;
     const captureAbort = new AbortController();
     stream.captureAbort = captureAbort;
+    stream.inFlightCallId = target.callId;
+    stream.inFlightTargetGeneration = generation;
+    stream.inFlightSentPreviousHash = prevHash !== undefined;
     const beforeSupportsPreview = this.computer.supportsPreview();
     let frame;
     try {
-      frame = await this.computer.capturePreviewFrame(stream.previousHash, captureAbort.signal);
+      frame = await this.computer.capturePreviewFrame(prevHash, captureAbort.signal, {
+        pid: target.pid,
+        windowId: target.windowId,
+        generation,
+      });
     } catch (error) {
       this.syncComputerPreviewCapability(beforeSupportsPreview);
-      if (!this.isPreviewActive(stream)) return;
-      this.sendPreviewPaused(stream, mapPreviewErrorReason(error), target.callId || undefined);
+      if (
+        captureAbort.signal.aborted ||
+        !this.isPreviewActive(stream) ||
+        !stream.allowedCallIds.has(target.callId) ||
+        this.computer.previewGeneration !== generation
+      ) {
+        return;
+      }
+      const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
+      if (code === "target_changed") return;
+      stream.resyncPending = false;
+      this.sendPreviewPaused(stream, mapPreviewErrorReason(error), target.callId);
       return;
     } finally {
-      if (stream.captureAbort === captureAbort) stream.captureAbort = undefined;
+      if (stream.captureAbort === captureAbort) {
+        stream.captureAbort = undefined;
+        stream.inFlightCallId = undefined;
+        stream.inFlightTargetGeneration = undefined;
+        stream.inFlightSentPreviousHash = undefined;
+      }
       this.syncComputerPreviewCapability(beforeSupportsPreview);
     }
 
-    if (!this.isPreviewActive(stream)) return;
+    if (captureAbort.signal.aborted || !this.isPreviewActive(stream)) return;
+    if (!stream.allowedCallIds.has(target.callId)) return;
+    const latest = this.computer.previewTarget;
+    if (
+      this.computer.previewGeneration !== generation ||
+      !latest ||
+      "desktop" in latest ||
+      latest.callId !== target.callId ||
+      latest.pid !== target.pid ||
+      latest.windowId !== target.windowId
+    ) {
+      return;
+    }
     if ((stream.ws.bufferedAmount ?? 0) > PREVIEW_MAX_BUFFERED_BYTES) return;
 
     const ts = now();
@@ -527,22 +621,25 @@ export class DeviceNode {
     if (hasImage) {
       if (typeof frame.jpeg !== "string" || frame.jpeg.length === 0) return;
       if (Buffer.byteLength(frame.jpeg, "base64") > PREVIEW_MAX_JPEG_BYTES) return;
-    } else if (stream.lastFrameSentAt !== undefined && ts - stream.lastFrameSentAt < PREVIEW_TICK_MS) {
-      stream.lastPausedKey = undefined;
-      return;
+    } else {
+      if (prevHash === undefined || (stream.resyncPending && stream.controlVersion !== startControlVersion)) {
+        // Resync requested a full frame; discard stale unchanged tick so next cycle captures cleanly.
+        return;
+      }
+      if (stream.lastFrameSentAt !== undefined && ts - stream.lastFrameSentAt < PREVIEW_TICK_MS) {
+        stream.lastPausedKey = undefined;
+        return;
+      }
     }
 
-    const latest = this.computer.previewTarget;
-    const latestWindow = latest && !("desktop" in latest) && latest.pid === target.pid && latest.windowId === target.windowId
-      ? latest
-      : undefined;
-    const app = latestWindow?.app ?? target.app;
-    const title = latestWindow?.title ?? target.title;
+    const app = latest.app ?? target.app;
+    const title = latest.title ?? target.title;
+    const nextSeq = stream.seq >= PREVIEW_MAX_SEQ ? 1 : stream.seq + 1;
 
     const msg: ComputerFrameMessage = {
       type: "computer.frame",
       streamId: stream.streamId,
-      seq: stream.seq + 1,
+      seq: nextSeq,
       callId: target.callId,
       capturedAt: frame.capturedAt,
       window: {
@@ -558,10 +655,13 @@ export class DeviceNode {
 
     try {
       stream.ws.send(JSON.stringify(msg));
-      stream.seq = msg.seq;
+      stream.seq = nextSeq;
       stream.previousHash = frame.hash;
       stream.lastFrameSentAt = ts;
       stream.lastPausedKey = undefined;
+      if (hasImage && stream.controlVersion === startControlVersion) {
+        stream.resyncPending = false;
+      }
     } catch { /* ignore send errors on closing socket */ }
   }
   private kickPreview(stream: PreviewStream) {
@@ -575,7 +675,7 @@ export class DeviceNode {
         await this.pollPreviewOnce(stream);
       } finally {
         stream.inFlight = false;
-        this.scheduleNextPreview(stream);
+        this.scheduleNextPreview(stream, stream.resyncPending);
       }
     })();
     const tracked = run.finally(() => {
@@ -597,14 +697,63 @@ export class DeviceNode {
       this.stopPreview();
       return;
     }
-    if (this.preview && this.preview.streamId === streamId && this.preview.ws === ws) {
+    let version: number | undefined;
+    if (event.version !== undefined) {
+      if (typeof event.version !== "number" || !Number.isSafeInteger(event.version) || event.version < 1) return;
+      version = event.version;
+    }
+    const nextAllowed = new Set<string>();
+    if (event.allowedCallIds !== undefined) {
+      if (!Array.isArray(event.allowedCallIds) || event.allowedCallIds.length > PREVIEW_MAX_ALLOWED_CALL_IDS) return;
+      for (const item of event.allowedCallIds) {
+        if (typeof item !== "string" || item.length === 0 || item.length > 128) return;
+        nextAllowed.add(item);
+      }
+    }
+    const resync = event.resync === true;
+    const bindingId = `${this.binding.coreId}:${this.binding.deviceId}`;
+
+    if (this.preview && this.preview.streamId === streamId && this.preview.ws === ws && this.preview.bindingId === bindingId) {
+      if (version !== undefined && version < this.preview.controlVersion) return;
       this.resetPreviewIdleTimer(this.preview);
+      if (version !== undefined && version > this.preview.controlVersion) {
+        this.preview.controlVersion = version;
+      }
+      const allowedChanged = !sameStringSet(this.preview.allowedCallIds, nextAllowed);
+      this.preview.allowedCallIds = nextAllowed;
+      if (resync) {
+        this.preview.resyncPending = true;
+        this.clearPreviewDedup(this.preview);
+        if (this.preview.inFlight && this.preview.inFlightSentPreviousHash) {
+          this.preview.captureAbort?.abort();
+        }
+      }
+      if (allowedChanged) {
+        if (this.preview.inFlight && this.preview.inFlightCallId && !nextAllowed.has(this.preview.inFlightCallId)) {
+          this.clearPreviewDedup(this.preview);
+          this.preview.captureAbort?.abort();
+        } else {
+          const currentTarget = this.computer.previewTarget;
+          if (!currentTarget || !currentTarget.callId || !nextAllowed.has(currentTarget.callId)) {
+            this.clearPreviewDedup(this.preview);
+          }
+        }
+      }
+      if (!this.preview.inFlight && (resync || allowedChanged)) {
+        clearTimeout(this.preview.nextTimer);
+        this.preview.nextTimer = undefined;
+        this.kickPreview(this.preview);
+      }
       return;
     }
     this.stopPreview();
     const stream: PreviewStream = {
       streamId,
       ws,
+      bindingId,
+      controlVersion: version ?? 0,
+      allowedCallIds: nextAllowed,
+      resyncPending: resync,
       seq: 0,
       inFlight: false,
     };
@@ -711,6 +860,8 @@ export class DeviceNode {
     };
   }
   constructor(readonly store: Pick<CoreStore, "dir" | "get" | "run" | "encrypt" | "decrypt">, readonly changed: () => void, enabled = true, readonly agent: AgentModeOptions | null = null) {
+    this.computer.onCapabilityChange = () => this.syncComputerPreviewCapability();
+    this.computer.onPreviewTargetChange = () => this.onComputerPreviewTargetChanged();
     const dir = path.join(store.dir, "node"); mkdirSync(dir, { recursive: true });
     this.journal = new DatabaseSync(path.join(dir, "node.db"));
     if (!this.journal.prepare("SELECT name FROM sqlite_master WHERE name='node_bindings'").get()) this.journal.exec(readFileSync(new URL("./node-schema.sql", import.meta.url), "utf8"));
@@ -748,6 +899,7 @@ export class DeviceNode {
     const cliAgents = this.agent ? (data.cliAgents === undefined ? this.config?.cliAgents !== false : data.cliAgents === true) : false;
     this.stopTelemetry();
     this.stopPreview();
+    if (!computer || this.config?.token !== token) this.computer.clearPreviewTarget();
     this.socket?.close(); clearTimeout(this.timer);
     const changedPolicy = !this.config || this.config.root !== root || this.config.token !== token || this.config.exec !== exec || (this.config.computer ?? false) !== computer || (this.agent ? this.config.cliAgents !== false : false) !== cliAgents;
     this.config = { origin: origin.origin, root, token, exec, computer, cliAgents, policyVersion: (this.config?.policyVersion ?? 0) + (changedPolicy ? 1 : 0) };
@@ -761,7 +913,14 @@ export class DeviceNode {
     // Core may send one Agent attachment (base64 of CLI_ATTACH_MAX_BYTES) in a single message
     const ws = new WebSocket(endpoint, { headers: { Authorization: `Bearer ${this.config.token}` }, maxPayload: CLI_LINK_FRAME_MAX, handshakeTimeout: 10_000 });
     this.socket = ws; this.collectorBootstrappedFor = undefined; this.lastReportedCollectorIdentity = ""; this.lastReportedComputerPreview = undefined; this.status = "连接中"; this.syncBridge(); this.changed();
-    const hello = () => { this.sendHello(ws); };
+    const hello = () => {
+      this.sendHello(ws);
+      if (this.config?.computer && !this.computer.supportsPreview() && this.socket === ws && !this.stopping) {
+        void this.computer.probePreview().then(() => {
+          if (this.socket === ws && !this.stopping) this.syncComputerPreviewCapability();
+        }).catch(() => {});
+      }
+    };
     ws.on("open", () => { if (this.socket !== ws || this.stopping) return; const cli = this.bridge; if (cli) void cli.prepare().then(hello, hello); else hello(); });
     ws.on("message", (raw, isBinary) => {
       try {
@@ -784,6 +943,11 @@ export class DeviceNode {
     if (ws !== this.socket || this.stopping) return;
     if (event.type === "bound") {
       const coreId = text(event.coreId, 100), deviceId = text(event.deviceId, 100), ownerId = text(event.ownerId, 100), bindingId = coreId + ":" + deviceId;
+      const previousBindingId = this.binding ? `${this.binding.coreId}:${this.binding.deviceId}` : undefined;
+      if (previousBindingId && previousBindingId !== bindingId) {
+        this.stopPreview();
+        this.computer.clearPreviewTarget();
+      }
       this.journal.exec("BEGIN IMMEDIATE");
       try {
         this.journal.prepare("UPDATE node_bindings SET status='revoked' WHERE id!=?").run(bindingId);
@@ -792,6 +956,7 @@ export class DeviceNode {
         this.journal.exec("COMMIT");
       } catch (e) { this.journal.exec("ROLLBACK"); throw e; }
       this.binding = { coreId, deviceId, ownerId }; this.status = "已连接"; this.changed();
+      this.syncComputerPreviewCapability();
       this.startTelemetry(ws);
       if (this.bridge && this.config) { this.bridge.setScope(this.config.origin, ownerId); this.bridge.link(this.bridgeLink(ws)); }
       if (this.collectorBootstrappedFor !== bindingId) {

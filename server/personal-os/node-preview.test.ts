@@ -85,6 +85,7 @@ function createNodeFixture(options?: {
 
   const available = options?.computerAvailable ?? true;
   const previewSupported = options?.supportsPreview ?? true;
+  (node.computer as unknown as { platform: NodeJS.Platform }).platform = "darwin";
   node.computer.available = () => available;
   node.computer.supportsPreview = () => previewSupported;
 
@@ -136,7 +137,9 @@ function createNodeFixture(options?: {
     async shutdown() {},
   });
 
+  const seenCallIds = new Set<string>();
   async function runComputerCall(callId: string, operation: string, parameters: Record<string, unknown>) {
+    seenCallIds.add(callId);
     const envelope = JSON.stringify({
       callId,
       targetId: "dev-1",
@@ -157,8 +160,22 @@ function createNodeFixture(options?: {
     });
   }
 
-  async function sendPreview(streamId: string, active: boolean) {
-    await node.message(ws as unknown as WebSocket, { type: "computer.preview", streamId, active });
+  let controlVersion = 0;
+  async function sendPreview(
+    streamId: string,
+    active: boolean,
+    opts?: { version?: number; allowedCallIds?: string[] | null; resync?: boolean },
+  ) {
+    const allowed = opts && "allowedCallIds" in opts ? opts.allowedCallIds : Array.from(seenCallIds);
+    const version = opts?.version ?? (active ? ++controlVersion : undefined);
+    await node.message(ws as unknown as WebSocket, {
+      type: "computer.preview",
+      streamId,
+      active,
+      ...(version !== undefined ? { version } : {}),
+      ...(allowed != null ? { allowedCallIds: allowed } : {}),
+      ...(opts?.resync ? { resync: true } : {}),
+    });
   }
 
   const frames = () => ws.sent.filter((m): m is ComputerFrameMessage => m.type === "computer.frame");
@@ -287,6 +304,7 @@ describe("DeviceNode computer preview streaming", () => {
     expect(f.paused()).toEqual([{ type: "computer.preview.paused", streamId: "stream-p", reason: "no_window" }]);
 
     // Desktop operation → desktop_scope, deduplicated.
+    await f.sendPreview("stream-p", true, { allowedCallIds: ["call-desk", "call-win"] });
     await f.runComputerCall("call-desk", "get_desktop_state", {});
     await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
     expect(f.paused().map((m) => [m.reason, m.callId])).toEqual([
@@ -295,10 +313,10 @@ describe("DeviceNode computer preview streaming", () => {
     ]);
 
     // Window operation with a sequence of capture error codes.
-    await f.runComputerCall("call-win", "get_window_state", { pid: 812, window_id: 100 });
     const errors: Array<Error | null> = [
       Object.assign(new Error("gone"), { code: "window_not_found" }),
       Object.assign(new Error("still gone"), { code: "window_not_found" }), // deduplicated
+      Object.assign(new Error("owner"), { code: "window_owner_pid_mismatch" }), // also window_gone → deduplicated
       Object.assign(new Error("hidden"), { code: "window_not_visible" }),
       Object.assign(new Error("locked"), { code: "screen_locked" }),
       Object.assign(new Error("denied"), { code: "permission_denied" }),
@@ -322,6 +340,7 @@ describe("DeviceNode computer preview streaming", () => {
         ...(unchanged ? {} : { mimeType: "image/jpeg", jpeg: "cmVjb3ZlcmVk" }),
       };
     });
+    await f.runComputerCall("call-win", "get_window_state", { pid: 812, window_id: 100 });
 
     await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * errors.length);
     expect(f.paused().map((m) => m.reason)).toEqual([
@@ -359,7 +378,7 @@ describe("DeviceNode computer preview streaming", () => {
       };
     });
 
-    await f.sendPreview("stream-switch", true);
+    await f.sendPreview("stream-switch", true, { allowedCallIds: ["call-1", "call-2", "call-3"] });
     await vi.advanceTimersByTimeAsync(0);
     expect(f.frames()).toHaveLength(1);
     expect(f.frames()[0]).toMatchObject({ callId: "call-1", seq: 1, jpeg: "ZnVsbC1mcmFtZQ==" });
@@ -370,9 +389,10 @@ describe("DeviceNode computer preview streaming", () => {
     expect(f.frames()).toHaveLength(1);
 
     // Same window, new callId → clears previousHash and sends a full frame.
+    const beforeCall2 = f.captureCalls.length;
     await f.runComputerCall("call-2", "click", { pid: 812, window_id: 100, x: 5, y: 5 });
-    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
-    expect(f.captureCalls.at(-1)?.previousHash).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.captureCalls[beforeCall2]?.previousHash).toBeUndefined();
     expect(f.frames()).toHaveLength(2);
     expect(f.frames()[1]).toMatchObject({
       callId: "call-2",
@@ -382,9 +402,10 @@ describe("DeviceNode computer preview streaming", () => {
     });
 
     // Different windowId → clears previousHash and sends a full frame.
+    const beforeCall3 = f.captureCalls.length;
     await f.runComputerCall("call-3", "get_window_state", { pid: 812, window_id: 200 });
-    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
-    expect(f.captureCalls.at(-1)?.previousHash).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.captureCalls[beforeCall3]?.previousHash).toBeUndefined();
     expect(f.frames()).toHaveLength(3);
     expect(f.frames()[2]).toMatchObject({
       callId: "call-3",
@@ -575,7 +596,7 @@ describe("DeviceNode computer preview streaming", () => {
     // Restart on a fresh open socket, then stop via node.close().
     const ws2 = new FakeWebSocket();
     f.node.socket = ws2 as unknown as WebSocket;
-    await f.node.message(ws2 as unknown as WebSocket, { type: "computer.preview", streamId: "stream-close-2", active: true });
+    await f.node.message(ws2 as unknown as WebSocket, { type: "computer.preview", streamId: "stream-close-2", active: true, version: 1, allowedCallIds: ["call-1"] });
     await vi.advanceTimersByTimeAsync(0);
     expect(ws2.sent.filter((m) => m.type === "computer.frame")).toHaveLength(1);
     await f.node.close();
@@ -629,7 +650,7 @@ describe("DeviceNode computer preview streaming", () => {
       throw Object.assign(new Error("locked"), { code: "screen_locked" });
     });
 
-    await f.sendPreview("stream-dedup", true);
+    await f.sendPreview("stream-dedup", true, { allowedCallIds: ["call-task-1", "call-task-2", "call-desk-1", "call-desk-2"] });
     await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
     expect(f.paused()).toEqual([
       { type: "computer.preview.paused", streamId: "stream-dedup", callId: "call-task-1", reason: "screen_locked" },
@@ -652,5 +673,84 @@ describe("DeviceNode computer preview streaming", () => {
       { type: "computer.preview.paused", streamId: "stream-dedup", callId: "call-desk-1", reason: "desktop_scope" },
       { type: "computer.preview.paused", streamId: "stream-dedup", callId: "call-desk-2", reason: "desktop_scope" },
     ]);
+  });
+
+  it("enforces versioned allowedCallIds, aborts in-flight captures on revocation or target switch, and resyncs stationary/locked state", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    const f = createNodeFixture();
+
+    await f.runComputerCall("call-B", "get_window_state", { pid: 812, window_id: 200 });
+    // Omitted allowedCallIds fails closed (never captures).
+    await f.sendPreview("stream-auth", true, { version: 1, allowedCallIds: null });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(f.captureCalls).toHaveLength(0);
+    expect(f.frames()).toHaveLength(0);
+
+    // Only call-A is watched while device's latest target is call-B -> must NOT capture call-B.
+    await f.sendPreview("stream-auth", true, { version: 2, allowedCallIds: ["call-A"] });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS * 2);
+    expect(f.captureCalls).toHaveLength(0);
+
+    // Allow call-B -> starts slow capture; revoke call-B mid-flight -> aborts and discards result.
+    let aborted = false;
+    let release!: () => void;
+    let hold = true;
+    let locked = false;
+    f.setCaptureHandler(async (params) => {
+      if (locked) throw Object.assign(new Error("locked"), { code: "screen_locked" });
+      if (hold) {
+        hold = false;
+        await new Promise<void>((resolve) => {
+          release = resolve;
+          params.signal?.addEventListener("abort", () => { aborted = true; resolve(); }, { once: true });
+        });
+      }
+      const unchanged = params.previousHash === "static-hash";
+      return {
+        hash: "static-hash",
+        unchanged,
+        width: 640,
+        height: 480,
+        frame: { x: 0, y: 0, width: 640, height: 480 },
+        capturedAt: now(),
+        ...(unchanged ? {} : { mimeType: "image/jpeg", jpeg: "c3RhdGlj" }),
+      };
+    });
+
+    await f.sendPreview("stream-auth", true, { version: 3, allowedCallIds: ["call-A", "call-B"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.captureCalls).toHaveLength(1);
+
+    // Stale version 2 is ignored while version 4 revokes call-B and aborts in-flight capture.
+    await f.sendPreview("stream-auth", true, { version: 4, allowedCallIds: ["call-A"] });
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(aborted).toBe(true);
+    expect(f.frames()).toHaveLength(0);
+
+    // Stale version 3 re-adding call-B must be ignored.
+    await f.sendPreview("stream-auth", true, { version: 3, allowedCallIds: ["call-B"] });
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
+    expect(f.frames()).toHaveLength(0);
+
+    // Re-allow call-B with version 5 -> sends full frame once; resync:true with version 6 resends full frame even though static.
+    await f.sendPreview("stream-auth", true, { version: 5, allowedCallIds: ["call-B"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.frames()).toHaveLength(1);
+    expect(f.frames()[0].jpeg).toBe("c3RhdGlj");
+
+    await f.sendPreview("stream-auth", true, { version: 6, allowedCallIds: ["call-B"], resync: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.frames()).toHaveLength(2);
+    expect(f.frames()[1].jpeg).toBe("c3RhdGlj");
+
+    // Lock screen -> paused emitted once; resync:true with version 7 re-emits screen_locked for late joiner.
+    locked = true;
+    await vi.advanceTimersByTimeAsync(PREVIEW_FRAME_INTERVAL_MS);
+    expect(f.paused().filter((p) => p.reason === "screen_locked")).toHaveLength(1);
+    await f.sendPreview("stream-auth", true, { version: 7, allowedCallIds: ["call-B"], resync: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.paused().filter((p) => p.reason === "screen_locked")).toHaveLength(2);
   });
 });

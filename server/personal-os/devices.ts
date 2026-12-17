@@ -14,7 +14,10 @@ import { isDeviceRead } from "./computer.ts";
 import { retentionKey } from "./call-retention.ts";
 import {
   PREVIEW_MAX_JPEG_BYTES,
+  PREVIEW_MAX_SEQ,
+  isValidPreviewDimensions,
   parseComputerPointer,
+  parseJpegDimensions,
   type ComputerFrameMessage,
   type ComputerPointer,
   type ComputerPreviewControl,
@@ -65,16 +68,15 @@ function parseArgsObject(raw: unknown): Record<string, unknown> {
 
 function parseComputerFrame(event: Record<string, unknown>): { frame: ComputerFrameMessage; jpegBytes?: Uint8Array } | null {
   if (typeof event.streamId !== "string" || event.streamId.length === 0 || event.streamId.length > 128) return null;
-  if (typeof event.seq !== "number" || !Number.isSafeInteger(event.seq) || event.seq < 0) return null;
+  if (typeof event.seq !== "number" || !Number.isSafeInteger(event.seq) || event.seq < 0 || event.seq > PREVIEW_MAX_SEQ) return null;
   if (typeof event.callId !== "string" || event.callId.length === 0 || event.callId.length > 128) return null;
   if (typeof event.capturedAt !== "number" || !Number.isFinite(event.capturedAt) || event.capturedAt < 0) return null;
-  if (typeof event.width !== "number" || !Number.isFinite(event.width) || event.width < 0 || event.width > 0xffff) return null;
-  if (typeof event.height !== "number" || !Number.isFinite(event.height) || event.height < 0 || event.height > 0xffff) return null;
+  if (!isValidPreviewDimensions(event.width, event.height)) return null;
   const rawWin = event.window;
   if (!rawWin || typeof rawWin !== "object" || Array.isArray(rawWin)) return null;
   const win = rawWin as Record<string, unknown>;
-  if (typeof win.pid !== "number" || !Number.isSafeInteger(win.pid) || win.pid < 0) return null;
-  if (typeof win.windowId !== "number" || !Number.isSafeInteger(win.windowId) || win.windowId < 0) return null;
+  if (typeof win.pid !== "number" || !Number.isSafeInteger(win.pid) || win.pid <= 0) return null;
+  if (typeof win.windowId !== "number" || !Number.isSafeInteger(win.windowId) || win.windowId <= 0) return null;
   if (win.app !== undefined && typeof win.app !== "string") return null;
   if (win.title !== undefined && typeof win.title !== "string") return null;
 
@@ -86,7 +88,10 @@ function parseComputerFrame(event: Record<string, unknown>): { frame: ComputerFr
     if (!BASE64_PATTERN.test(event.jpeg)) return null;
     const decoded = Buffer.from(event.jpeg, "base64");
     if (decoded.byteLength === 0 || decoded.byteLength > PREVIEW_MAX_JPEG_BYTES) return null;
-    jpegBytes = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    const bytes = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    const dims = parseJpegDimensions(bytes);
+    if (!dims || dims.width !== event.width || dims.height !== (event.height as number)) return null;
+    jpegBytes = bytes;
     jpeg = event.jpeg;
   }
 
@@ -104,7 +109,7 @@ function parseComputerFrame(event: Record<string, unknown>): { frame: ComputerFr
         ...(typeof win.title === "string" ? { title: win.title.slice(0, 500) } : {}),
       },
       width: event.width,
-      height: event.height,
+      height: event.height as number,
       ...(jpeg !== undefined ? { jpeg } : {}),
     },
     ...(jpegBytes ? { jpegBytes } : {}),
@@ -632,7 +637,7 @@ export class DeviceGateway {
           if (unresolved.length) ws.send(JSON.stringify({ type: "reconcile", calls: unresolved }));
           if (cliAgents) this.cliCaps.set(deviceId, cliAgents); else this.cliCaps.delete(deviceId);
           this.cli?.deviceOnline(deviceId, cliAgents);
-          const computerPreview = !phone && event.computerPreview === true;
+          const computerPreview = !phone && scope.computer && event.computerPreview === true;
           if (computerPreview) this.computerPreviewCaps.add(deviceId); else this.computerPreviewCaps.delete(deviceId);
           this.computerPreview?.deviceOnline(deviceId, computerPreview);
           this.changed();
@@ -927,11 +932,23 @@ export class DeviceGateway {
   supportsComputerPreview(deviceId: string): boolean {
     return this.isOnline(deviceId) && this.computerPreviewCaps.has(deviceId);
   }
-  sendComputerPreview(deviceId: string, streamId: string, active: boolean): boolean {
+  sendComputerPreview(
+    deviceId: string,
+    streamId: string,
+    active: boolean,
+    options?: { version?: number; allowedCallIds?: string[]; resync?: boolean },
+  ): boolean {
     const ws = this.sockets.get(deviceId);
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     if (active && !this.computerPreviewCaps.has(deviceId)) return false;
-    const control: ComputerPreviewControl = { type: "computer.preview", streamId, active };
+    const control: ComputerPreviewControl = {
+      type: "computer.preview",
+      streamId,
+      active,
+      ...(options?.version !== undefined ? { version: options.version } : {}),
+      ...(options?.allowedCallIds !== undefined ? { allowedCallIds: options.allowedCallIds } : {}),
+      ...(options?.resync ? { resync: true } : {}),
+    };
     ws.send(JSON.stringify(control));
     return true;
   }

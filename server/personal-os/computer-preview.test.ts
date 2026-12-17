@@ -19,6 +19,17 @@ import { startFakeIdentity } from "./testing/fake-identity.ts";
 import { createWorkspaceService } from "./workspaces.ts";
 
 const OWNER = "synthetic-preview-owner";
+function makeJpeg(width: number, height: number, tag = 0): Buffer {
+  return Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xfe, 0x00, 0x04, (tag >> 8) & 0xff, tag & 0xff, // COM marker to distinguish frames
+    0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]);
+}
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
@@ -77,16 +88,17 @@ interface FakeDevice {
   ws: WebSocket;
   msgs: Array<Record<string, unknown>>;
   send(msg: unknown): void;
-  previewControls(): Array<{ type: "computer.preview"; streamId: string; active: boolean }>;
+  previewControls(): Array<{ type: "computer.preview"; streamId: string; active: boolean; version?: number; allowedCallIds?: string[]; resync?: boolean }>;
   close(): void;
 }
 
 async function connectDevice(
   origin: string,
   api: (route: string, data?: unknown, token?: string) => Promise<{ data: Record<string, unknown> }>,
-  opts: { name: string; token?: string; computer?: boolean; computerPreview?: boolean },
+  opts: { name: string; platform?: "macos" | "windows" | "linux"; token?: string; computer?: boolean; computerPreview?: boolean },
 ): Promise<FakeDevice> {
-  const pair = (await api("devices", { name: opts.name, platform: "macos" }, opts.token)).data as { deviceId: string; token: string };
+  const platform = opts.platform ?? "macos";
+  const pair = (await api("devices", { name: opts.name, platform }, opts.token)).data as { deviceId: string; token: string };
   const ws = new WebSocket(origin.replace("http:", "ws:") + "/dcp/v1/connect", {
     headers: { Authorization: "Bearer " + pair.token },
   });
@@ -104,7 +116,7 @@ async function connectDevice(
       exec: true,
       computer: opts.computer ?? true,
       ...(opts.computerPreview !== undefined ? { computerPreview: opts.computerPreview } : {}),
-      platform: "macos",
+      platform,
       identity: {
         hostname: opts.name,
         supported: ["device.info", "device.read", "device.list", "device.exec", "device.computer"],
@@ -117,7 +129,7 @@ async function connectDevice(
     ws,
     msgs,
     send: (msg) => ws.send(JSON.stringify(msg)),
-    previewControls: () => msgs.filter((m) => m.type === "computer.preview") as Array<{ type: "computer.preview"; streamId: string; active: boolean }>,
+    previewControls: () => msgs.filter((m) => m.type === "computer.preview") as Array<{ type: "computer.preview"; streamId: string; active: boolean; version?: number; allowedCallIds?: string[]; resync?: boolean }>,
     close: () => ws.close(),
   };
 }
@@ -240,11 +252,20 @@ function seedTask(
 function addComputerCall(
   app: Awaited<ReturnType<typeof createPersonalApp>>,
   ctx: { botId: string; convId: string; taskId: string; runtimeId: string; runId: string },
-  opts: { deviceId: string; operation?: string; parameters?: Record<string, unknown>; status?: string; createdAt?: number },
+  opts: {
+    deviceId: string;
+    toolName?: string;
+    operation?: string;
+    parameters?: Record<string, unknown>;
+    status?: string;
+    createdAt?: number;
+    delivered?: boolean;
+  },
 ) {
   const callId = id();
+  const toolName = opts.toolName ?? "device.computer";
   const args: Record<string, unknown> = {
-    action: "device.computer",
+    action: toolName,
     deviceId: opts.deviceId,
     operation: opts.operation ?? "get_window_state",
     ...(opts.parameters ? { parameters: opts.parameters } : {}),
@@ -254,12 +275,13 @@ function addComputerCall(
     callId,
     botId: ctx.botId,
     taskId: ctx.taskId,
-    capability: "device.computer",
+    capability: toolName,
     targetId: opts.deviceId,
     arguments: args,
   });
   const status = opts.status ?? "executing";
   const resultJson = status === "succeeded" || status === "failed" ? JSON.stringify({ ok: status === "succeeded" }) : null;
+  const createdAt = opts.createdAt ?? now();
   app.store.insert("tool_calls", {
     id: callId,
     task_id: ctx.taskId,
@@ -270,7 +292,7 @@ function addComputerCall(
     runtime_session_id: ctx.runtimeId,
     assistant_entry_id: "entry-" + callId,
     provider_tool_call_id: "prov-" + callId,
-    tool_name: "device.computer",
+    tool_name: toolName,
     tool_version: "1",
     target_kind: "device",
     target_id: opts.deviceId,
@@ -281,8 +303,63 @@ function addComputerCall(
     authorization_snapshot_json: JSON.stringify({ policyVersion: 1, localPolicyVersion: 1 }),
     result_json: resultJson,
     result_hash: resultJson ? hash(resultJson) : null,
-    created_at: opts.createdAt ?? now(),
+    created_at: createdAt,
   });
+  const shouldDeliver = opts.delivered ?? ["executing", "succeeded", "failed", "unknown", "cancelled"].includes(status);
+  if (shouldDeliver) {
+    const localGrant = app.store.get(
+      "SELECT policy_version, scope_json FROM device_local_grants WHERE device_id=? AND local_grant_id='shared'",
+      opts.deviceId,
+    );
+    if (localGrant) {
+      const issued = Math.max(createdAt + 1, now());
+      const deadline = issued + 120_000;
+      const grantId = id();
+      const hasInflight = Boolean(
+        app.store.get("SELECT 1 FROM device_calls WHERE device_id=? AND status IN ('delivered','running','unknown')", opts.deviceId),
+      );
+      const dcStatus = status === "executing" && !hasInflight
+        ? "delivered"
+        : status === "failed"
+          ? "failed"
+          : status === "cancelled"
+            ? "cancelled"
+            : "succeeded";
+      const dcResultJson = dcStatus === "succeeded" || dcStatus === "failed" ? (resultJson ?? JSON.stringify({ ok: dcStatus === "succeeded" })) : null;
+      app.store.insert("device_grants", {
+        id: grantId,
+        ...app.store.scope(),
+        bot_id: ctx.botId,
+        device_id: opts.deviceId,
+        local_grant_id: "shared",
+        local_policy_version: Number(localGrant.policy_version),
+        scope_json: String(localGrant.scope_json),
+        status: "active",
+        created_at: issued,
+        expires_at: deadline,
+      });
+      app.store.insert("device_calls", {
+        id: callId,
+        ...app.store.scope(),
+        bot_id: ctx.botId,
+        device_id: opts.deviceId,
+        grant_id: grantId,
+        local_grant_id: "shared",
+        grant_version: 1,
+        local_policy_version: Number(localGrant.policy_version),
+        status: dcStatus,
+        delivery_count: 1,
+        lease_seq: 1,
+        lease_issued_at: issued,
+        lease_expires_at: issued + 30_000,
+        deadline_at: deadline,
+        result_json: dcResultJson,
+        result_hash: dcResultJson ? hash(dcResultJson) : null,
+        received_at: dcResultJson ? issued + 1 : null,
+        created_at: issued - 1,
+      });
+    }
+  }
   return { callId, args, row: app.store.get("SELECT * FROM tool_calls WHERE id=?", callId)! };
 }
 
@@ -391,11 +468,11 @@ describe("computer preview viewer stream", () => {
     const offlineClose = await vOffline.closed;
     expect(offlineClose.code).toBe(1000);
     expect(vOffline.msgs).toEqual([
-      { type: "state", taskId: ctxOffline.taskId, status: "ended", reason: "device_offline", deviceId: pairOffline.deviceId, deviceName: "OfflineMac" },
+      { type: "state", taskId: ctxOffline.taskId, status: "ended", reason: "device_offline", deviceId: pairOffline.deviceId, deviceName: "OfflineMac", devicePlatform: "macos" },
     ]);
 
     // 4. Online device without computerPreview -> state unsupported, stays open until task ends, never sends active:true
-    const legacyDev = await connectDevice(f.origin, f.api, { name: "CuaMac", computer: true, computerPreview: false });
+    const legacyDev = await connectDevice(f.origin, f.api, { name: "CuaWin", platform: "windows", computer: true, computerPreview: false });
     const ctxUnsup = seedTask(f.app);
     const callUnsup = addComputerCall(f.app, ctxUnsup, { deviceId: legacyDev.id, operation: "launch_app", parameters: { name: "Calculator" } });
     const vUnsup = await connectViewer(f.origin, { taskId: ctxUnsup.taskId, bearer: OWNER });
@@ -405,7 +482,8 @@ describe("computer preview viewer stream", () => {
       taskId: ctxUnsup.taskId,
       status: "unsupported",
       deviceId: legacyDev.id,
-      deviceName: "CuaMac",
+      deviceName: "CuaWin",
+      devicePlatform: "windows",
     });
     expect(vUnsup.msgs[1]).toMatchObject({
       type: "step",
@@ -482,7 +560,7 @@ describe("computer preview viewer stream", () => {
     const streamId = start.streamId;
 
     // 1. Frame with foreign task's callId or unknown callId MUST be filtered out
-    const foreignBytes = Buffer.from("foreign-frame-data");
+    const foreignBytes = makeJpeg(320, 240, 1);
     dev.send({
       type: "computer.frame",
       streamId,
@@ -510,7 +588,7 @@ describe("computer preview viewer stream", () => {
     expect(vFast.msgs.some((m) => m.type === "state" && m.status === "live")).toBe(false);
 
     // 2. Valid frame for ctx1 -> state live + binary frame decoded by decodeViewerFrame
-    const jpeg1 = Buffer.from([0xff, 0xd8, 0x11, 0x22, 0x33, 0xff, 0xd9]);
+    const jpeg1 = makeJpeg(960, 600, 10);
     dev.send({
       type: "computer.frame",
       streamId,
@@ -529,6 +607,7 @@ describe("computer preview viewer stream", () => {
       status: "live",
       deviceId: dev.id,
       deviceName: "StreamMac",
+      devicePlatform: "macos",
       app: "Safari",
       title: "NexBot",
     });
@@ -574,7 +653,7 @@ describe("computer preview viewer stream", () => {
         window: { pid: 77, windowId: 88, app: "Safari", title: "NexBot" },
         width: 960,
         height: 600,
-        jpeg: Buffer.from(`frame-${seq}`).toString("base64"),
+        jpeg: makeJpeg(960, 600, seq).toString("base64"),
       });
     }
     await until(() => vFast.bins.length === 4, "fast viewer got seq 12,13,14");
@@ -592,7 +671,7 @@ describe("computer preview viewer stream", () => {
       window: { pid: 77, windowId: 88, app: "Safari", title: "NexBot" },
       width: 960,
       height: 600,
-      jpeg: Buffer.from("frame-15").toString("base64"),
+      jpeg: makeJpeg(960, 600, 15).toString("base64"),
     });
     await until(() => vSlow.bins.length === 2, "slow viewer gets latest seq 15");
     expect(decodeViewerFrame(vSlow.bins[1])?.seq).toBe(15);
@@ -626,6 +705,7 @@ describe("computer preview viewer stream", () => {
         parameters: { x: i * 10, y: i * 20 },
         status: i === 7 ? "executing" : "succeeded",
         createdAt: 10_000 + i * 100,
+        delivered: false,
       }));
     }
     const vHist = await connectViewer(f.origin, { taskId: ctxHist.taskId, bearer: OWNER });
@@ -648,6 +728,7 @@ describe("computer preview viewer stream", () => {
       operation: "hotkey",
       parameters: { keys: ["cmd", "l"] },
       status: "executing",
+      delivered: false,
     });
     const execPromise = f.app.gateway.execute(liveCall.row, liveCall.args);
     const wire = await until(() => dev.msgs.find((m) => m.type === "call" && m.callId === liveCall.callId), "call sent");
@@ -820,7 +901,7 @@ describe("computer preview viewer stream", () => {
     // Tenant owner routes to tenant workspace and receives live frames
     const vOwn = await connectViewer(service.origin, { taskId: ctxOther.taskId, bearer: otherLogin.token });
     const ctrl = await until(() => devOther.previewControls().find((c) => c.active === true), "tenant stream start");
-    const img = Buffer.from([0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9]);
+    const img = makeJpeg(640, 480, 99);
     devOther.send({
       type: "computer.frame",
       streamId: ctrl.streamId,
@@ -879,7 +960,7 @@ describe("computer preview viewer stream", () => {
     expect(dev.previewControls().some((c) => c.active === false)).toBe(false);
 
     // Frame belonging to task B routes only to vB, never to vA.
-    const frameB = Buffer.from([0xff, 0xd8, 0x22, 0x33, 0xff, 0xd9]);
+    const frameB = makeJpeg(800, 600, 2);
     dev.send({
       type: "computer.frame",
       streamId,
@@ -923,7 +1004,7 @@ describe("computer preview viewer stream", () => {
     expect(f.app.computerPreview.activeStreams).toBe(1);
 
     // Task B keeps receiving frames on the same streamId uninterrupted.
-    const frameB2 = Buffer.from([0xff, 0xd8, 0x44, 0x55, 0xff, 0xd9]);
+    const frameB2 = makeJpeg(800, 600, 4);
     dev.send({
       type: "computer.frame",
       streamId,
@@ -976,7 +1057,7 @@ describe("computer preview viewer stream", () => {
     });
 
     // Screen unlocks and emits seq 12; vFast gets it, vSlow drops it due to backpressure.
-    const jpeg12 = Buffer.from([0xff, 0xd8, 0x12, 0x34, 0xff, 0xd9]);
+    const jpeg12 = makeJpeg(960, 600, 12);
     dev.send({
       type: "computer.frame",
       streamId,
@@ -1047,40 +1128,40 @@ describe("computer preview viewer stream", () => {
     await viewer.closed;
   });
 
-  it("unbinds viewer, stops stream, clears cache and returns to waiting when a task's sole computer call is rejected", async () => {
+  it("drops undelivered awaiting_approval frames, unbinds on rejection, and cleanly rebinds using a cursor after recheck", async () => {
     const f = await createFixture({ keepaliveMs: 60, recheckMs: 50 });
     const dev = await connectDevice(f.origin, f.api, { name: "RejectStreamMac", computer: true, computerPreview: true });
 
-    // Case 1: Single watched task whose sole awaiting_approval computer call is rejected.
+    // Case 1: Undelivered awaiting_approval call must NOT produce live frames even if device sends one.
     const ctx = seedTask(f.app, { status: "awaiting_approval" });
-    const call = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "awaiting_approval" });
+    const pendingCall = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "awaiting_approval" });
 
     const viewer = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
     const start = await until(() => dev.previewControls().find((c) => c.active === true), "stream starts on awaiting_approval");
+    expect(start.allowedCallIds).toEqual([]);
     await until(
       () => viewer.msgs.some((m) => m.type === "state" && m.status === "waiting" && m.deviceId === dev.id),
       "viewer initially bound to device",
     );
 
-    // Send a frame so the task also has cached state and lastSentSeq on the viewer.
     dev.send({
       type: "computer.frame",
       streamId: start.streamId,
       seq: 1,
-      callId: call.callId,
+      callId: pendingCall.callId,
       capturedAt: 1700000010000,
-      window: { pid: 10, windowId: 20, app: "Safari", title: "BeforeReject" },
+      window: { pid: 10, windowId: 20, app: "Safari", title: "BeforeApproval" },
       width: 800,
       height: 600,
-      jpeg: Buffer.from([0xff, 0xd8, 0x11, 0x22, 0xff, 0xd9]).toString("base64"),
+      jpeg: makeJpeg(800, 600, 1).toString("base64"),
     });
-    await until(() => viewer.bins.length === 1, "viewer received frame before rejection");
+    await wait(50);
+    expect(viewer.bins).toHaveLength(0);
 
-    // User rejects the sole computer call while the task continues running other tools.
-    f.app.store.run("UPDATE tool_calls SET status='rejected' WHERE id=?", call.callId);
+    // Reject sole pending call -> unbinds viewer to device-less waiting and stops stream.
+    f.app.store.run("UPDATE tool_calls SET status='rejected' WHERE id=?", pendingCall.callId);
     f.app.store.run("UPDATE tasks SET status='running' WHERE id=?", ctx.taskId);
 
-    // Recheck unbinds viewer, stops device stream, and returns viewer to device-less waiting state.
     await until(
       () => dev.previewControls().some((c) => c.active === false && c.streamId === start.streamId),
       "device stream stops after sole computer call is rejected",
@@ -1095,15 +1176,12 @@ describe("computer preview viewer stream", () => {
     expect(unboundStates[0]).toEqual({ type: "state", taskId: ctx.taskId, status: "waiting" });
     expect(viewer.ws.readyState).toBe(WebSocket.OPEN);
 
-    // Subsequent recheck ticks do not spam waiting messages or restart the stream.
-    await wait(130);
-    expect(viewer.msgs.filter((m) => m.type === "state" && m.status === "waiting" && m.deviceId === undefined)).toHaveLength(1);
-    expect(f.app.computerPreview.activeStreams).toBe(0);
-
-    // Case 2: Shared device with task B still running — rejecting task A's sole call unbinds task A without stopping task B's stream.
+    // Case 2: Shared device with task B running and a delivered callA2 for task A.
+    // Record cursor BEFORE adding callA2 so earlier messages never satisfy the rebind wait prematurely.
+    const rebindCursor = viewer.msgs.length;
     const ctxB = seedTask(f.app, { status: "running", botName: "助手B" });
-    const callB = addComputerCall(f.app, ctxB, { deviceId: dev.id, status: "executing" });
-    const callA2 = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "awaiting_approval" });
+    const callB = addComputerCall(f.app, ctxB, { deviceId: dev.id, status: "succeeded" });
+    const callA2 = addComputerCall(f.app, ctx, { deviceId: dev.id, status: "executing" });
 
     const viewerB = await connectViewer(f.origin, { taskId: ctxB.taskId, bearer: OWNER });
     const sharedStart = await until(
@@ -1111,9 +1189,10 @@ describe("computer preview viewer stream", () => {
       "shared stream started",
     );
     await until(
-      () => viewer.msgs.filter((m) => m.type === "state" && m.deviceId === dev.id).length >= 2,
-      "viewer re-binds to device on new call",
+      () => viewer.msgs.slice(rebindCursor).some((m) => m.type === "state" && m.status === "waiting" && m.deviceId === dev.id),
+      "viewer re-binds to device on new delivered call",
     );
+    const jpegA2 = makeJpeg(800, 600, 22);
     dev.send({
       type: "computer.frame",
       streamId: sharedStart.streamId,
@@ -1123,11 +1202,13 @@ describe("computer preview viewer stream", () => {
       window: { pid: 10, windowId: 20, app: "Safari", title: "TaskA2" },
       width: 800,
       height: 600,
-      jpeg: Buffer.from([0xff, 0xd8, 0x33, 0x44, 0xff, 0xd9]).toString("base64"),
+      jpeg: jpegA2.toString("base64"),
     });
-    await until(() => viewer.bins.length === 2, "viewer got frame for callA2");
+    await until(() => viewer.bins.length === 1, "viewer got frame for delivered callA2");
+    expect(Buffer.from(decodeViewerFrame(viewer.bins[0])!.jpeg).equals(jpegA2)).toBe(true);
+    expect(viewerB.bins).toHaveLength(0);
 
-    // Reject callA2: viewer A unbinds to waiting, task A cache is cleared, while shared stream stays active for task B.
+    // Reject callA2: viewer A unbinds to waiting and clears cache while shared stream stays active for task B.
     f.app.store.run("UPDATE tool_calls SET status='rejected' WHERE id=?", callA2.callId);
     await until(
       () => viewer.msgs.filter((m) => m.type === "state" && m.status === "waiting" && m.deviceId === undefined).length === 2,
@@ -1137,7 +1218,8 @@ describe("computer preview viewer stream", () => {
     expect(f.app.computerPreview.activeStreams).toBe(1);
     expect(dev.previewControls().some((c) => c.active === false && c.streamId === sharedStart.streamId)).toBe(false);
 
-    // Task B keeps receiving live frames on the shared stream.
+    // Task B keeps receiving live frames unaffected.
+    const jpegB = makeJpeg(800, 600, 55);
     dev.send({
       type: "computer.frame",
       streamId: sharedStart.streamId,
@@ -1147,12 +1229,102 @@ describe("computer preview viewer stream", () => {
       window: { pid: 11, windowId: 21, app: "Terminal", title: "TaskB" },
       width: 800,
       height: 600,
-      jpeg: Buffer.from([0xff, 0xd8, 0x55, 0x66, 0xff, 0xd9]).toString("base64"),
+      jpeg: jpegB.toString("base64"),
     });
     await until(() => viewerB.bins.length === 1, "viewer B keeps receiving frames");
+    expect(Buffer.from(decodeViewerFrame(viewerB.bins[0])!.jpeg).equals(jpegB)).toBe(true);
 
     viewer.close();
     viewerB.close();
     await Promise.all([viewer.closed, viewerB.closed]);
+  });
+
+  it("enforces call provenance, ignores late onStep from old devices, requests resync on late join, and closes 1013 without ended", async () => {
+    const f = await createFixture({ keepaliveMs: 500, recheckMs: 500 });
+    const devA = await connectDevice(f.origin, f.api, { name: "MacA", computer: true, computerPreview: true });
+    const devB = await connectDevice(f.origin, f.api, { name: "WinB", platform: "windows", computer: true, computerPreview: true });
+    const ctx = seedTask(f.app, { status: "running" });
+    const ctx2 = seedTask(f.app, { status: "running", botName: "助手2" });
+
+    const callA = addComputerCall(f.app, ctx, { deviceId: devA.id, status: "succeeded", createdAt: 1000 });
+    const execCall = addComputerCall(f.app, ctx, { deviceId: devB.id, toolName: "device.exec", status: "succeeded", createdAt: 1500 });
+    const callB = addComputerCall(f.app, ctx, { deviceId: devB.id, status: "succeeded", createdAt: 2000 });
+    const call2B = addComputerCall(f.app, ctx2, { deviceId: devB.id, status: "succeeded", createdAt: 2100 });
+
+    const v = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: OWNER });
+    const v2 = await connectViewer(f.origin, { taskId: ctx2.taskId, bearer: OWNER });
+    const startB = await until(() => devB.previewControls().find((c) => c.active === true), "devB stream start");
+    await until(() => v.msgs.some((m) => m.type === "state" && m.deviceId === devB.id && m.devicePlatform === "windows"), "bound to WinB");
+
+    // Wrong device callA and non-computer execCall arriving on devB MUST be dropped.
+    devB.send({ type: "computer.frame", streamId: startB.streamId, seq: 1, callId: callA.callId, capturedAt: 100, window: { pid: 1, windowId: 2 }, width: 320, height: 240, jpeg: makeJpeg(320, 240, 1).toString("base64") });
+    devB.send({ type: "computer.frame", streamId: startB.streamId, seq: 2, callId: execCall.callId, capturedAt: 101, window: { pid: 1, windowId: 2 }, width: 320, height: 240, jpeg: makeJpeg(320, 240, 2).toString("base64") });
+    await wait(40);
+    expect(v.bins).toHaveLength(0);
+
+    // Late onStep from old devA updates history without switching viewer away from devB or attaching pointer.
+    f.app.computerPreview.onStep({ taskId: ctx.taskId, deviceId: devA.id, callId: callA.callId, args: { operation: "click" }, status: "done", at: 1050, pointer: { x: 0.5, y: 0.5 } });
+    const lateStep = await until(() => v.msgs.find((m) => m.type === "step" && m.callId === callA.callId), "late step delivered");
+    expect(lateStep.type === "step" ? lateStep.pointer : "bad").toBeUndefined();
+    expect(v.msgs.some((m) => m.type === "state" && m.deviceId === devA.id)).toBe(false);
+
+    // Close v while v2 keeps watching; reopen v -> Hub sends resync:true with bumped version on same streamId.
+    const ctrlCountBeforeReopen = devB.previewControls().length;
+    v.close();
+    await v.closed;
+    await until(() => {
+      const latest = devB.previewControls().at(-1);
+      return latest?.active === true && latest.allowedCallIds?.includes(call2B.callId) && !latest.allowedCallIds.includes(callB.callId);
+    }, "allowedCallIds drops callB when v closes");
+
+    const client = await f.login("TempSession");
+    const vReopen = await connectViewer(f.origin, { taskId: ctx.taskId, bearer: client.token });
+    const resyncCtrl = await until(
+      () => devB.previewControls().slice(ctrlCountBeforeReopen).find((c) => c.active === true && c.resync === true && c.allowedCallIds?.includes(callB.callId)),
+      "resync requested on late rejoin",
+    );
+    expect(resyncCtrl.streamId).toBe(startB.streamId);
+    expect((resyncCtrl.version ?? 0) > (startB.version ?? 0)).toBe(true);
+
+    // Viewer-initiated decode-failure resync triggers resync:true to device.
+    const beforeClientResync = devB.previewControls().length;
+    vReopen.send({ type: "resync" });
+    await until(() => devB.previewControls().slice(beforeClientResync).some((c) => c.active === true && c.resync === true), "client resync forwarded");
+
+    // Temporary closeSession sends close code 1013 WITHOUT a terminal ended/session_lost message.
+    f.app.computerPreview.closeSession(client.sessionId, true);
+    const tempClose = await vReopen.closed;
+    expect(tempClose.code).toBe(1013);
+    expect(vReopen.msgs.some((m) => m.type === "state" && m.status === "ended")).toBe(false);
+
+    v2.close();
+    await v2.closed;
+  });
+
+  it("destroys pending upgrade sockets when hub.close() runs during async authorize", async () => {
+    const f = await createFixture();
+    let releaseAuth!: () => void;
+    const authStarted = new Promise<void>((resolve) => {
+      const orig = (f.app.computerPreview as unknown as { options: { authorize: (t: string) => Promise<unknown> } }).options.authorize;
+      (f.app.computerPreview as unknown as { options: { authorize: (t: string) => Promise<unknown> } }).options.authorize = async (token: string) => {
+        resolve();
+        await new Promise<void>((r) => { releaseAuth = r; });
+        return orig(token);
+      };
+    });
+    const ws = new WebSocket(viewerUrl(f.origin, "t1"), { headers: { Authorization: "Bearer " + OWNER } });
+    cleanups.push(() => ws.terminate());
+    const outcome = new Promise<string>((resolve) => {
+      ws.on("error", () => resolve("error"));
+      ws.on("close", () => resolve("close"));
+      ws.on("unexpected-response", (_req, res) => resolve(`http-${res.statusCode}`));
+      ws.on("open", () => resolve("open"));
+    });
+    await authStarted;
+    f.app.computerPreview.close();
+    releaseAuth();
+    const res = await outcome;
+    expect(res).not.toBe("open");
+    expect(f.app.computerPreview.size).toBe(0);
   });
 });

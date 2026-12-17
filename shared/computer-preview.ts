@@ -30,6 +30,13 @@ export const PREVIEW_MAX_DIMENSION = 960;
 export const PREVIEW_JPEG_QUALITY = 0.55;
 /** Frames larger than this (decoded JPEG bytes) are dropped by the device and by Core. */
 export const PREVIEW_MAX_JPEG_BYTES = 1_500_000;
+/** Hard upper bound on a single preview frame edge (pixels) and total pixel count to block decode bombs. */
+export const PREVIEW_MAX_FRAME_EDGE = 4096;
+export const PREVIEW_MAX_FRAME_PIXELS = 4_194_304;
+/** Maximum unsigned 32-bit sequence number carried in the binary viewer frame header. */
+export const PREVIEW_MAX_SEQ = 0xffff_ffff;
+/** Maximum number of allowed call IDs carried in a single `computer.preview` control message. */
+export const PREVIEW_MAX_ALLOWED_CALL_IDS = 256;
 /** The device skips a capture while its DCP socket has more than this buffered. Core does the same per viewer. */
 export const PREVIEW_MAX_BUFFERED_BYTES = 512 * 1024;
 /** Core re-checks every open viewer (session, task, device) this often. */
@@ -43,11 +50,31 @@ export const PREVIEW_POINTER_MARK_MS = 1_200;
 // Device ↔ Core (DCP JSON text messages)
 // ---------------------------------------------------------------------------------------------------------------
 
-/** Device `hello` gains `computerPreview: true` when its driver supports `frame/capture` (NexComputer, not cua). */
+/** Target computer OS reported by Core to viewers (distinct from Electron viewer host `win32`). */
+export type ComputerDevicePlatform = "windows" | "macos" | "linux";
+
+export function normalizeComputerDevicePlatform(value: unknown): ComputerDevicePlatform | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "windows" || normalized === "macos" || normalized === "linux") return normalized;
+  return undefined;
+}
+
+/** Device `hello` gains `computerPreview: true` when its driver supports `frame/capture` (NexComputer or Windows WGC helper). */
 export type ComputerPreviewHello = { computerPreview?: boolean };
 
 /** Core → device. `active: false` (or no keepalive for PREVIEW_IDLE_STOP_MS) stops the stream. */
-export type ComputerPreviewControl = { type: "computer.preview"; streamId: string; active: boolean };
+export type ComputerPreviewControl = {
+  type: "computer.preview";
+  streamId: string;
+  active: boolean;
+  /** Monotonic per-stream version for `allowedCallIds` / `resync` updates. */
+  version?: number;
+  /** Delivered `device.computer` call IDs currently watched on this device; fail-closed when empty/absent on active streams. */
+  allowedCallIds?: string[];
+  /** When true, resets hash and pause deduplication so newly joined viewers immediately receive a full frame or pause. */
+  resync?: boolean;
+};
 
 export type ComputerPreviewPauseReason =
   | "no_window" // no device.computer call has resolved a window yet
@@ -114,6 +141,7 @@ export type ViewerMessage =
       reason?: ComputerPreviewPauseReason | ViewerEndReason;
       deviceId?: string;
       deviceName?: string;
+      devicePlatform?: ComputerDevicePlatform;
       app?: string;
       title?: string;
     }
@@ -141,8 +169,8 @@ export function parseComputerPointer(value: unknown): ComputerPointer | undefine
   return fraction(x) && fraction(y) ? { x, y } : undefined;
 }
 
-/** Viewer → Core. Anything else closes the socket with code 1008. */
-export type ViewerClientMessage = { type: "ping" };
+/** Viewer → Core (strictly read-only; `resync` is rate-limited on Core to recover from decode failures). Anything else closes with 1008. */
+export type ViewerClientMessage = { type: "ping" } | { type: "resync" };
 
 /** Binary viewer frame: [u8 kind][u32 LE seq][u16 LE width][u16 LE height][f64 LE capturedAt][JPEG bytes]. */
 export const VIEWER_FRAME_KIND = 0x21;
@@ -150,13 +178,74 @@ export const VIEWER_FRAME_HEADER_BYTES = 17;
 
 export type ViewerFrame = { seq: number; width: number; height: number; capturedAt: number; jpeg: Uint8Array };
 
+/** Parses pixel dimensions from a JPEG SOF segment without decoding entropy data. Returns `null` if malformed. */
+export function parseJpegDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let i = 2;
+  while (i < bytes.byteLength) {
+    if (bytes[i] !== 0xff) return null;
+    while (i < bytes.byteLength && bytes[i] === 0xff) i++;
+    if (i >= bytes.byteLength) return null;
+    const marker = bytes[i++];
+    if (marker === 0x00 || marker === 0xd9 || marker === 0xda) return null;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (i + 2 > bytes.byteLength) return null;
+    const segLen = (bytes[i] << 8) | bytes[i + 1];
+    if (segLen < 2 || i + segLen > bytes.byteLength) return null;
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof) {
+      if (segLen < 7) return null;
+      const height = (bytes[i + 3] << 8) | bytes[i + 4];
+      const width = (bytes[i + 5] << 8) | bytes[i + 6];
+      if (width < 1 || height < 1) return null;
+      return { width, height };
+    }
+    i += segLen;
+  }
+  return null;
+}
+
+export function isValidPreviewDimensions(width: unknown, height: unknown): width is number {
+  return (
+    typeof width === "number" &&
+    typeof height === "number" &&
+    Number.isSafeInteger(width) &&
+    Number.isSafeInteger(height) &&
+    width >= 1 &&
+    height >= 1 &&
+    width <= PREVIEW_MAX_FRAME_EDGE &&
+    height <= PREVIEW_MAX_FRAME_EDGE &&
+    width * height <= PREVIEW_MAX_FRAME_PIXELS
+  );
+}
+
 export function encodeViewerFrame(frame: ViewerFrame): Uint8Array {
+  if (!Number.isSafeInteger(frame.seq) || frame.seq < 0 || frame.seq > PREVIEW_MAX_SEQ) {
+    throw new RangeError("ViewerFrame seq must be an unsigned 32-bit integer");
+  }
+  if (!isValidPreviewDimensions(frame.width, frame.height)) {
+    throw new RangeError("ViewerFrame width/height must be valid positive integers within limits");
+  }
+  if (!Number.isFinite(frame.capturedAt) || frame.capturedAt < 0) {
+    throw new RangeError("ViewerFrame capturedAt must be a finite non-negative number");
+  }
+  if (frame.jpeg.byteLength < 1 || frame.jpeg.byteLength > PREVIEW_MAX_JPEG_BYTES) {
+    throw new RangeError("ViewerFrame jpeg byteLength out of bounds");
+  }
+  const dims = parseJpegDimensions(frame.jpeg);
+  if (!dims || dims.width !== frame.width || dims.height !== frame.height) {
+    throw new RangeError("ViewerFrame jpeg dimensions do not match header");
+  }
   const out = new Uint8Array(VIEWER_FRAME_HEADER_BYTES + frame.jpeg.byteLength);
   const view = new DataView(out.buffer);
   view.setUint8(0, VIEWER_FRAME_KIND);
-  view.setUint32(1, frame.seq >>> 0, true);
-  view.setUint16(5, Math.min(0xffff, Math.max(0, Math.round(frame.width))), true);
-  view.setUint16(7, Math.min(0xffff, Math.max(0, Math.round(frame.height))), true);
+  view.setUint32(1, frame.seq, true);
+  view.setUint16(5, frame.width, true);
+  view.setUint16(7, frame.height, true);
   view.setFloat64(9, frame.capturedAt, true);
   out.set(frame.jpeg, VIEWER_FRAME_HEADER_BYTES);
   return out;
@@ -164,13 +253,17 @@ export function encodeViewerFrame(frame: ViewerFrame): Uint8Array {
 
 export function decodeViewerFrame(bytes: Uint8Array): ViewerFrame | null {
   if (bytes.byteLength <= VIEWER_FRAME_HEADER_BYTES) return null;
+  if (bytes.byteLength - VIEWER_FRAME_HEADER_BYTES > PREVIEW_MAX_JPEG_BYTES) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint8(0) !== VIEWER_FRAME_KIND) return null;
-  return {
-    seq: view.getUint32(1, true),
-    width: view.getUint16(5, true),
-    height: view.getUint16(7, true),
-    capturedAt: view.getFloat64(9, true),
-    jpeg: bytes.subarray(VIEWER_FRAME_HEADER_BYTES),
-  };
+  const seq = view.getUint32(1, true);
+  const width = view.getUint16(5, true);
+  const height = view.getUint16(7, true);
+  const capturedAt = view.getFloat64(9, true);
+  if (!isValidPreviewDimensions(width, height)) return null;
+  if (!Number.isFinite(capturedAt) || capturedAt < 0) return null;
+  const jpeg = bytes.subarray(VIEWER_FRAME_HEADER_BYTES);
+  const dims = parseJpegDimensions(jpeg);
+  if (!dims || dims.width !== width || dims.height !== height) return null;
+  return { seq, width, height, capturedAt, jpeg };
 }

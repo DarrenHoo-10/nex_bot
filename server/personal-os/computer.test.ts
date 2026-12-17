@@ -268,7 +268,7 @@ describe("computer use boundary", () => {
     expect(dispatched.name).toBe("run_steps");
     expect(dispatched.args.steps).toEqual([
       { tool: "click", args: { x: 10, y: 20, pid: winA.pid, window_id: winA.window_id, delivery_mode: "background" } },
-      { tool: "type_text", args: { text: "ok", target: { kind: "window", pid: winB.pid, window_id: winB.window_id } } },
+      { tool: "type_text", args: { text: "ok", target: { kind: "window", pid: winB.pid, window_id: winB.window_id }, pid: winB.pid, window_id: winB.window_id } },
     ]);
 
     // set_window_frame with target object populates matching top-level pid/window_id.
@@ -363,8 +363,8 @@ describe("computer use boundary", () => {
       ],
     }, 1000);
     expect(f.calls.at(-1)?.args.steps).toEqual([
-      { tool: "click", args: { x: 10, y: 20, screenshot_id: "shot-inside" } },
-      { tool: "click", args: { x: 30, y: 40, screenshot_id: "shot-outer" } },
+      { tool: "click", args: { x: 10, y: 20, screenshot_id: "shot-inside", pid: winA.pid, window_id: winA.window_id } },
+      { tool: "click", args: { x: 30, y: 40, screenshot_id: "shot-outer", pid: winA.pid, window_id: winA.window_id } },
     ]);
 
     // computer_use Pi schema accepts screenshot_id and documents it.
@@ -461,17 +461,27 @@ describe("computer use boundary", () => {
     expect(f.executor.previewTarget).toMatchObject({ pid: winA.pid, windowId: winA.window_id });
   });
 
-  it("lets cua (no observed field) refresh only an unambiguous single-window run_steps observation", async () => {
+  it("lets cua refresh observation only from verified ok/state matching pid/window_id", async () => {
     const f = fixture();
     const winA = { pid: 100111, window_id: 42 };
     const winB = { pid: 100222, window_id: 84 };
     (f.executor as unknown as { activeProvider: string }).activeProvider = "cua";
-    f.setRunStepsStructured((_args, snap) => ({ observation: { snapshot_id: snap } }));
+    f.setRunStepsStructured((args, snap) => ({
+      ok: true,
+      steps: (args.steps as Array<{ tool: string }>).map((s, index) => ({ index, tool: s.tool, ok: true })),
+      observation: { ok: true, state: { pid: winA.pid, window_id: winA.window_id, snapshot_id: snap } },
+    }));
 
     await f.executor.execute("get_window_state", winA, 1000);
     await f.executor.execute("run_steps", { ...winA, steps: [{ tool: "click", args: { x: 1, y: 2 } }], observe: {} }, 1000);
     await f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"] }, 1000);
 
+    // Multi-window batch without top-level pid/window_id observes primaryWindow (winB); missing state.pid/window_id must NOT refresh.
+    f.setRunStepsStructured((args, snap) => ({
+      ok: true,
+      steps: (args.steps as Array<{ tool: string }>).map((s, index) => ({ index, tool: s.tool, ok: true })),
+      observation: { ok: true, state: { snapshot_id: snap } },
+    }));
     await f.executor.execute("get_window_state", winA, 1000);
     await f.executor.execute("get_window_state", winB, 1000);
     await f.executor.execute("run_steps", {
@@ -485,7 +495,7 @@ describe("computer use boundary", () => {
     await expect(f.executor.execute("click", { ...winB, x: 3, y: 3 }, 1000)).rejects.toThrow("重新观察");
   });
 
-  it("normalizes uppercase element_token, rejects unregistered tokens without batch fallback, and injects pid/window_id only on native driver", async () => {
+  it("normalizes uppercase element_token, rejects unregistered tokens without batch fallback, and injects pid/window_id on both native and cua", async () => {
     const f = fixture();
     const winA = { pid: 100111, window_id: 42 };
     const winB = { pid: 100222, window_id: 84 };
@@ -544,7 +554,7 @@ describe("computer use boundary", () => {
       window_id: winB.window_id,
     });
 
-    // cua driver does NOT inject pid/window_id into run_steps step args.
+    // cua driver ALSO receives explicit pid/window_id per step so CUA 0.68.0 cannot inherit another window's context.
     const fCua = fixture();
     (fCua.executor as unknown as { activeProvider: string }).activeProvider = "cua";
     const cuaObs = await fCua.executor.execute("get_window_state", winA, 1000) as { structured?: { snapshot_id?: string } };
@@ -554,7 +564,7 @@ describe("computer use boundary", () => {
       steps: [{ tool: "click", args: { element_token: cuaToken } }],
     }, 1000);
     expect(fCua.calls.at(-1)?.args.steps).toEqual([
-      { tool: "click", args: { element_token: cuaToken } },
+      { tool: "click", args: { element_token: cuaToken, pid: winA.pid, window_id: winA.window_id } },
     ]);
   });
 
@@ -813,11 +823,12 @@ describe("computer use boundary", () => {
     const dispatched = f.calls.at(-1)!;
     expect(dispatched.args.foreground_fallback).toBe(true);
     expect(dispatched.args.steps).toEqual([
-      { tool: "click", args: { x: 10, y: 20 } },
+      { tool: "click", args: { x: 10, y: 20, pid: winA.pid, window_id: winA.window_id } },
       { wait_for: { text_present: "done" }, pid: winUnobserved.pid, window_id: winUnobserved.window_id },
-      { expect: [{ text_present: "ok" }], target: { kind: "window", ...winB } },
-      { wait_for: { exists: true, element_token: tokenB }, element_token: tokenB },
+      { expect: [{ text_present: "ok" }], target: { kind: "window", ...winB }, pid: winB.pid, window_id: winB.window_id },
+      { wait_for: { exists: true, element_token: tokenB }, element_token: tokenB, pid: winB.pid, window_id: winB.window_id },
     ]);
+    expect(dispatched.args.observe).toMatchObject({ pid: winA.pid, window_id: winA.window_id });
 
     // Check steps did NOT consume winB's write eligibility, and winUnobserved was NOT added to allowedObservedWindowKeys.
     await f.executor.execute("click", { ...winB, x: 5, y: 5 }, 1000);
@@ -826,14 +837,18 @@ describe("computer use boundary", () => {
     ).rejects.toThrow("重新观察");
   });
 
-  it("blocks cua single-window fallback when observe targets another window or observation pid/window_id mismatches", async () => {
+  it("blocks cua observation refresh on mismatched state.pid/window_id, ok:false, or partial failure, and rejects ambiguous observe", async () => {
     const f = fixture();
     const winA = { pid: 100111, window_id: 42 };
     const winB = { pid: 100222, window_id: 84 };
     (f.executor as unknown as { activeProvider: string }).activeProvider = "cua";
 
-    // Report scenario: batch/steps target winA, observe explicitly targets winB -> must NOT refresh winA or bind snapshot to winA.
-    f.setRunStepsStructured(() => ({ observation: { snapshot_id: "s00001111" } }));
+    // Batch/steps target winA, observe explicitly targets winB -> must NOT refresh winA or bind snapshot.
+    f.setRunStepsStructured(() => ({
+      ok: true,
+      steps: [{ index: 0, tool: "click", ok: true }],
+      observation: { ok: true, state: { pid: winB.pid, window_id: winB.window_id, snapshot_id: "s00001111" } },
+    }));
     await f.executor.execute("get_window_state", winA, 1000);
     await f.executor.execute("run_steps", {
       ...winA,
@@ -843,17 +858,33 @@ describe("computer use boundary", () => {
     await expect(f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"] }, 1000)).rejects.toThrow("重新观察");
     await expect(f.executor.execute("click", { element_token: "s00001111:1" }, 1000)).rejects.toThrow("重新观察");
 
-    // Partial observe target (cannot unambiguously resolve) -> must NOT refresh winA.
+    // Partial observe target (cannot unambiguously resolve) -> rejected before calling driver.
     await f.executor.execute("get_window_state", winA, 1000);
-    await f.executor.execute("run_steps", {
+    await expect(f.executor.execute("run_steps", {
       ...winA,
       steps: [{ tool: "click", args: { x: 10, y: 20 } }],
       observe: { pid: winA.pid },
+    }, 1000)).rejects.toThrow("observe");
+
+    // observe:{} with observation.state carrying mismatched pid/window_id -> must NOT refresh winA.
+    f.setRunStepsStructured(() => ({
+      ok: true,
+      steps: [{ index: 0, tool: "click", ok: true }],
+      observation: { ok: true, state: { snapshot_id: "s00002222", pid: winB.pid, window_id: winB.window_id } },
+    }));
+    await f.executor.execute("run_steps", {
+      ...winA,
+      steps: [{ tool: "click", args: { x: 10, y: 20 } }],
+      observe: {},
     }, 1000);
     await expect(f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"] }, 1000)).rejects.toThrow("重新观察");
 
-    // observe:{} with observation carrying mismatched pid/window_id -> must NOT refresh winA.
-    f.setRunStepsStructured(() => ({ observation: { snapshot_id: "s00002222", pid: winB.pid, window_id: winB.window_id } }));
+    // observation.ok === false -> must NOT refresh winA.
+    f.setRunStepsStructured(() => ({
+      ok: true,
+      steps: [{ index: 0, tool: "click", ok: true }],
+      observation: { ok: false, state: { snapshot_id: "s00002223", pid: winA.pid, window_id: winA.window_id } },
+    }));
     await f.executor.execute("get_window_state", winA, 1000);
     await f.executor.execute("run_steps", {
       ...winA,
@@ -862,8 +893,12 @@ describe("computer use boundary", () => {
     }, 1000);
     await expect(f.executor.execute("hotkey", { ...winA, keys: ["cmd", "s"] }, 1000)).rejects.toThrow("重新观察");
 
-    // observe explicitly targeting winA AND observation matching winA -> DOES refresh winA.
-    f.setRunStepsStructured(() => ({ observation: { snapshot_id: "s00003333", pid: winA.pid, window_id: winA.window_id } }));
+    // observe targeting winA AND observation.ok === true matching winA -> DOES refresh winA and binds snapshot.
+    f.setRunStepsStructured(() => ({
+      ok: true,
+      steps: [{ index: 0, tool: "click", ok: true }],
+      observation: { ok: true, state: { snapshot_id: "s00003333", pid: winA.pid, window_id: winA.window_id } },
+    }));
     await f.executor.execute("get_window_state", winA, 1000);
     await f.executor.execute("run_steps", {
       ...winA,
@@ -954,7 +989,7 @@ describe("computer use boundary", () => {
     }, 1000);
     await expect(f.executor.execute("click", { ...winA, x: 1, y: 2 }, 1000)).rejects.toThrow("重新观察");
 
-    // 4. cua fallback with empty observation (no snapshot_id, no images) must not refresh either.
+    // 4. cua empty observation (no snapshot_id, no images) must not refresh either.
     (f.executor as unknown as { activeProvider: string }).activeProvider = "cua";
     await f.executor.execute("get_window_state", winA, 1000);
     customResponse = {
@@ -963,7 +998,9 @@ describe("computer use boundary", () => {
       isError: false,
       rawJson: "{}",
       structuredJson: JSON.stringify({
-        observation: { snapshot_id: null, screenshot: null },
+        ok: true,
+        steps: [{ index: 0, tool: "click", ok: true }],
+        observation: { ok: true, state: { pid: winA.pid, window_id: winA.window_id, snapshot_id: null } },
       }),
     };
     await f.executor.execute("run_steps", {
@@ -1111,7 +1148,7 @@ describe("computer use boundary", () => {
 
 describe("computer preview target and capture", () => {
   it("tracks window targets, reuses existing app/title metadata and forwards capturePreviewFrame params", async () => {
-    const executor = new ComputerExecutor();
+    const executor = new ComputerExecutor({ platform: "darwin" });
     const capturedParams: FrameCaptureParams[] = [];
     let toolCalls = 0;
     executor.load = async () => ({
@@ -1235,7 +1272,7 @@ describe("computer preview target and capture", () => {
   });
 
   it("rejects capturePreviewFrame when the loaded driver lacks captureFrame (cua)", async () => {
-    const executor = new ComputerExecutor();
+    const executor = new ComputerExecutor({ platform: "darwin" });
     executor.load = async () => ({
       async callTool() {
         return { text: "ok", images: [], rawJson: "{}", isError: false };
@@ -1245,5 +1282,108 @@ describe("computer preview target and capture", () => {
     });
     await executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000, undefined, "call-1");
     await expect(executor.capturePreviewFrame()).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  it("sets previewTarget only after driver confirms success and revokes on self_target/failure/cancel", async () => {
+    const executor = new ComputerExecutor({ platform: "darwin" });
+    let previewSeenDuringCall: unknown;
+    let nextResult: NativeResult = { text: "ok", images: [], rawJson: "{}", isError: false, structuredJson: JSON.stringify({ snapshot_id: "s00000001" }) };
+    executor.load = async () => ({
+      supportsPreview: true,
+      async callTool() {
+        previewSeenDuringCall = executor.previewTarget;
+        return nextResult;
+      },
+      async listToolsJson() { return '{"tools":[]}'; },
+      async shutdown() {},
+    });
+
+    // Self-process read is rejected before reaching driver.
+    await expect(executor.execute("get_window_state", { pid: process.pid, window_id: 1 }, 1000, undefined, "call-self-pid")).rejects.toThrow("NexBot");
+    expect(executor.previewTarget).toBeUndefined();
+
+    // Driver rejects with self_target -> previewTarget stays undefined (never set before confirmation).
+    nextResult = { text: "self", images: [], rawJson: "{}", isError: true, errorCode: "self_target" };
+    await executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000, undefined, "call-self-driver");
+    expect(previewSeenDuringCall).toBeUndefined();
+    expect(executor.previewTarget).toBeUndefined();
+
+    // Successful read commits previewTarget only AFTER callTool returns.
+    nextResult = { text: "ok", images: [], rawJson: "{}", isError: false, structuredJson: JSON.stringify({ snapshot_id: "s00000002", pid: 100111, window_id: 42 }) };
+    const genBefore = executor.previewGeneration;
+    await executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000, undefined, "call-ok");
+    expect(previewSeenDuringCall).toBeUndefined();
+    expect(executor.previewTarget).toEqual({ callId: "call-ok", pid: 100111, windowId: 42 });
+    expect(executor.previewGeneration).toBe(genBefore + 1);
+
+    // Subsequent self_target on the same HWND revokes previewTarget and bumps generation.
+    nextResult = { text: "self", images: [], rawJson: "{}", isError: true, errorCode: "self_target" };
+    await executor.execute("get_window_state", { pid: 100111, window_id: 42 }, 1000, undefined, "call-recycled-self");
+    expect(executor.previewTarget).toBeUndefined();
+    expect(executor.previewGeneration).toBe(genBefore + 2);
+  });
+
+  it("pins A -> B -> omitted-target run_steps (including check and observe) to explicit pid/window_id for both cua and native", async () => {
+    const winA = { pid: 100111, window_id: 42 };
+    const winB = { pid: 100222, window_id: 84 };
+    for (const provider of ["cua", "nex-computer:embedded"] as const) {
+      const f = fixture();
+      (f.executor as unknown as { activeProvider: string }).activeProvider = provider;
+      await f.executor.execute("get_window_state", winA, 1000);
+      await f.executor.execute("get_window_state", winB, 1000);
+      await f.executor.execute("run_steps", {
+        ...winA,
+        steps: [
+          { tool: "click", args: { ...winA, x: 1, y: 1 } },
+          { tool: "click", args: { ...winB, x: 2, y: 2 } },
+          { tool: "type_text", args: { text: "stays-on-A" } },
+          { expect: { text_present: "done" } },
+        ],
+        observe: {},
+      }, 1000);
+      const dispatched = f.calls.at(-1)!;
+      const steps = dispatched.args.steps as Array<Record<string, unknown>>;
+      expect(steps[0]).toMatchObject({ tool: "click", args: { pid: winA.pid, window_id: winA.window_id } });
+      expect(steps[1]).toMatchObject({ tool: "click", args: { pid: winB.pid, window_id: winB.window_id } });
+      expect(steps[2]).toMatchObject({ tool: "type_text", args: { text: "stays-on-A", pid: winA.pid, window_id: winA.window_id } });
+      expect(steps[3]).toEqual({ expect: { text_present: "done" }, pid: winA.pid, window_id: winA.window_id });
+      expect(dispatched.args.observe).toMatchObject({ pid: winA.pid, window_id: winA.window_id });
+    }
+  });
+
+  it("parses CUA 0.68.0 failed_step/steps[].code for foreground escalation and refuses replay on partial failure", async () => {
+    const f = fixture();
+    const winA = { pid: 100111, window_id: 42 };
+    const winB = { pid: 100222, window_id: 84 };
+    (f.executor as unknown as { activeProvider: string }).activeProvider = "cua";
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("get_window_state", winB, 1000);
+    f.setRunStepsStructured(() => ({
+      ok: false,
+      failed_step: 1,
+      steps: [
+        { index: 0, tool: "click", ok: true },
+        { index: 1, tool: "click", ok: false, code: "background_unavailable" },
+      ],
+      observation: { ok: true, state: { pid: winA.pid, window_id: winA.window_id, snapshot_id: "s0000aaaa" } },
+    }));
+    const callsBefore = f.calls.length;
+    const outcome = await f.executor.execute("run_steps", {
+      ...winA,
+      steps: [
+        { tool: "click", args: { x: 1, y: 1 } },
+        { tool: "click", args: { ...winB, x: 2, y: 2 } },
+      ],
+      observe: {},
+    }, 1000) as { isError?: boolean };
+    expect(outcome.isError).toBe(true);
+    expect(f.calls.length).toBe(callsBefore + 1); // never replayed on partial success
+    // Observation from a failed batch must NOT refresh winA.
+    await expect(f.executor.execute("click", { ...winA, x: 1, y: 1 }, 1000)).rejects.toThrow("重新观察");
+    // Only winB (failed_step 1) gained foreground eligibility.
+    await f.executor.execute("get_window_state", winA, 1000);
+    await f.executor.execute("get_window_state", winB, 1000);
+    await expect(f.executor.execute("click", { ...winA, x: 1, y: 1, delivery_mode: "foreground" }, 1000)).rejects.toThrow("后台输入");
+    await f.executor.execute("click", { ...winB, x: 2, y: 2, delivery_mode: "foreground" }, 1000);
   });
 });
