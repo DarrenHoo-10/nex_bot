@@ -1,7 +1,6 @@
 import Foundation
 
-// Agent area phase 2: attention phases, responsible Bot / dispatch metadata, sorting,
-// section counts, status badges, seen deduplication and keyboard stepping.
+// Agent area: attention phases, responsible Bot / dispatch metadata, status badges and keyboard stepping.
 // Port of `shared/cli-agents.ts` (`CliAttention*`), `SessionList.tsx` and `SessionOwner.tsx`.
 
 /// What the Agent area shows about a session beyond its own runtime state.
@@ -184,26 +183,6 @@ public struct CliAttentionSnapshot: Sendable, Equatable {
     }
 }
 
-/// Anchor keeping the currently selected session at the index it held when selected.
-public struct CliAttentionPin: Sendable, Equatable {
-    public var key: CliSessionKey
-    public var index: Int
-    public var filter: CliAttentionFilter?
-    public var filterIndex: Int
-
-    public init(
-        key: CliSessionKey,
-        index: Int,
-        filter: CliAttentionFilter? = nil,
-        filterIndex: Int? = nil
-    ) {
-        self.key = key
-        self.index = index
-        self.filter = filter
-        self.filterIndex = filterIndex ?? index
-    }
-}
-
 /// Semantic tone for an attention status pill.
 public enum CliAttentionTone: String, Sendable, Equatable {
     case danger
@@ -218,132 +197,8 @@ public enum CliAttentionBadge: Sendable, Equatable {
     case doneDot
 }
 
-/// Indicator dot shown on the folded 「需要关注」/「进行中」 heading.
-public enum CliAttentionFoldedIndicator: Sendable, Equatable {
-    case none
-    case needsYou
-    case done
-}
-
-/// Deduplication identity for a seen mark: one per `(session key, phase since)`.
-public struct CliAttentionSeenKey: Sendable, Hashable {
-    public let key: CliSessionKey
-    public let since: Int
-
-    public init(key: CliSessionKey, since: Int) {
-        self.key = key
-        self.since = since
-    }
-}
-
-/// Tracks `(key, since)` pairs already sent to `POST /api/cli-agents/seen`.
-/// Concurrent calls for the same pair deduplicate; `rollback(_:)` re-enables retry after failure.
-public struct CliAttentionSeenTracker: Sendable, Equatable {
-    private var recorded: Set<CliAttentionSeenKey> = []
-
-    public init() {}
-
-    public mutating func begin(_ view: CliAttentionView) -> CliAttentionSeenKey? {
-        guard view.phase == .done || view.phase == .error else { return nil }
-        let token = CliAttentionSeenKey(key: view.key, since: view.since)
-        guard recorded.insert(token).inserted else { return nil }
-        return token
-    }
-
-    public mutating func rollback(_ token: CliAttentionSeenKey) {
-        recorded.remove(token)
-    }
-
-    public mutating func reset() {
-        recorded.removeAll()
-    }
-}
-
-/// Pure logic for Agent area phase 2 (sorting, selection pin, section header count, badges, keyboard cycling).
+/// Pure logic for the Agent area (badges, keyboard cycling, owner choices).
 public enum CliAttention {
-    /// Fallback rank for a live session missing from the snapshot (matches Web `left?.rank ?? 30`).
-    public static let defaultRank = 30
-
-    /// True when the snapshot puts `key` in any non-idle phase.
-    public static func needsAttention(_ key: CliSessionKey, in attention: CliAttentionSnapshot?) -> Bool {
-        guard let phase = attention?.byKey[key]?.phase else { return false }
-        return phase != .idle
-    }
-
-    /// Orders the 「需要关注」/「进行中」 section:
-    /// - Without snapshot: newest `lastActivityAt` first, pin cleared.
-    /// - With snapshot: `rank` ascending, then `since` (or `lastActivityAt`) descending;
-    ///   the selected session keeps the index it had when first selected (even after `seen` turns it idle)
-    ///   until selection changes.
-    public static func orderActive(
-        _ sessions: [CliSession],
-        attention: CliAttentionSnapshot?,
-        selectedKey: CliSessionKey?,
-        pin: CliAttentionPin?,
-        allSessions: [CliSessionKey: CliSession] = [:]
-    ) -> (sessions: [CliSession], nextPin: CliAttentionPin?) {
-        guard let attention else {
-            return (sessions.sorted { $0.lastActivityAt > $1.lastActivityAt }, nil)
-        }
-        var sorted = sessions.sorted { a, b in
-            let left = attention.byKey[a.key]
-            let right = attention.byKey[b.key]
-            let leftRank = left?.rank ?? defaultRank
-            let rightRank = right?.rank ?? defaultRank
-            if leftRank != rightRank { return leftRank < rightRank }
-            let leftSince = left?.since ?? a.lastActivityAt
-            let rightSince = right?.since ?? b.lastActivityAt
-            if leftSince != rightSince { return leftSince > rightSince }
-            return a.lastActivityAt > b.lastActivityAt
-        }
-
-        let activePin: CliAttentionPin? = (pin?.key == selectedKey) ? pin : nil
-        guard let selectedKey else {
-            return (sorted, nil)
-        }
-        if let selectedIndex = sorted.firstIndex(where: { $0.key == selectedKey }) {
-            if let anchor = activePin {
-                if anchor.index != selectedIndex {
-                    let current = sorted.remove(at: selectedIndex)
-                    sorted.insert(current, at: min(max(0, anchor.index), sorted.count))
-                }
-                return (sorted, anchor)
-            }
-            return (sorted, CliAttentionPin(key: selectedKey, index: selectedIndex))
-        }
-        if let anchor = activePin, let held = allSessions[selectedKey] {
-            sorted.insert(held, at: min(max(0, anchor.index), sorted.count))
-            return (sorted, anchor)
-        }
-        return (sorted, nil)
-    }
-
-    /// Number displayed on the 「需要关注」/「进行中」 section heading.
-    public static func sectionCount(activeCount: Int, folded: Bool, attention: CliAttentionSnapshot?) -> Int {
-        if folded, let needsYou = attention?.needsYou, needsYou > 0 {
-            return needsYou
-        }
-        return activeCount
-    }
-
-    /// Indicator dot on the folded section heading (`waiting` amber takes precedence over `done` blue).
-    public static func foldedIndicator(
-        active: [CliSession],
-        attention: CliAttentionSnapshot?,
-        legacyWaiting: (CliSession) -> Bool
-    ) -> CliAttentionFoldedIndicator {
-        if let attention {
-            if active.contains(where: { attention.byKey[$0.key]?.counted == true }) {
-                return .needsYou
-            }
-            if active.contains(where: { attention.byKey[$0.key]?.phase == .done }) {
-                return .done
-            }
-            return .none
-        }
-        return active.contains(where: legacyWaiting) ? .needsYou : .none
-    }
-
     /// Status pill or blue dot for a session's attention phase. Nil for `working` and `idle`.
     public static func badge(for view: CliAttentionView, asked: Int = 0) -> CliAttentionBadge? {
         switch view.phase {
@@ -380,11 +235,8 @@ public enum CliAttention {
         return delta > 0 ? visibleKeys.first : visibleKeys.last
     }
 
-    /// Bot candidates for setting/changing session ownership: excludes `currentBotId` and places the main Bot first.
+    /// Bot candidates for setting/changing session ownership: every Bot except `currentBotId`, in list order.
     public static func ownerChoices(bots: [Bot], excluding currentBotId: String?) -> [Bot] {
-        let filtered = bots.filter { $0.id != currentBotId }
-        let main = filtered.filter(\.isMain)
-        let rest = filtered.filter { !$0.isMain }
-        return main + rest
+        bots.filter { $0.id != currentBotId }
     }
 }

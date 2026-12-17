@@ -64,10 +64,6 @@ import type {
 
 import { httpErrorText, isTechnicalMessage, readJson, userErrorText } from "../../lib/http-errors";
 
-export function markSeen(target: { key: CliSessionKey } | { all: true }) {
-  return call<{ ok: true }>("/seen", target);
-}
-
 export function reportDraft(key: CliSessionKey, active: boolean) {
   return call<{ ok: true }>("/draft", { key, active });
 }

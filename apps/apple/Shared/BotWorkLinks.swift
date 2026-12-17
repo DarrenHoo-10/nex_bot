@@ -1,23 +1,6 @@
 import SwiftUI
 import NexClientKit
 
-/// Small brand-tinted capsule placed right after the main Bot's name in contact rows.
-struct MainBotBadge: View {
-    var body: some View {
-        Text("主")
-            .font(Theme.font(10.5, weight: .semibold))
-            .foregroundStyle(Theme.brandInk)
-            .padding(.horizontal, 6)
-            .frame(minHeight: 17)
-            .background(Theme.brandSoft, in: Capsule())
-            .fixedSize()
-            .accessibilityLabel("主 Bot")
-            #if os(macOS)
-            .help("主 Bot")
-            #endif
-    }
-}
-
 /// Shared 工作 tab section showing a Bot's bound project folders (`项目`) and linked CLI Agent sessions (`Agent 会话`).
 /// Loads from `GET /api/bots/links?botId=` and hides completely on 403 (non-owner) or 404 (older Core).
 struct BotWorkLinksSection: View {

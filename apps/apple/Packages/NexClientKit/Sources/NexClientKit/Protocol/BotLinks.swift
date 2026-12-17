@@ -254,26 +254,16 @@ public enum BotProjectFolder {
     }
 }
 
-struct BotMainBody: Encodable { let botId: String }
 struct BotProjectAddBody: Encodable { let botId: String; let deviceId: String; let cwd: String; let label: String? }
 struct BotProjectRemoveBody: Encodable { let id: String }
 struct BotSessionLinkBody: Encodable { let botId: String; let key: String }
 struct BotSessionUnlinkBody: Encodable { let key: String }
 struct BotDispatchCancelBody: Encodable { let id: String?; let key: String? }
-struct BotCreateMainBody: Encodable { let name: String; let instructions: String?; let appearance: AppearanceChoice?; let main: Bool }
 
 extension CoreClient {
     /// `GET /api/bots/links?botId=`.
     public func botLinks(botId: String) async throws -> BotLinks {
         try await get("/api/bots/links", query: [("botId", botId)])
-    }
-    /// `POST /api/bots` with `main: true`: the new Bot becomes the main Bot. Returns its id.
-    public func createMainBot(name: String, instructions: String? = nil, appearance: AppearanceChoice? = nil) async throws -> String {
-        try await post("/api/bots", body: BotCreateMainBody(name: name, instructions: instructions, appearance: appearance, main: true), as: IDResult.self).id
-    }
-    /// `POST /api/bots/main`.
-    public func setMainBot(botId: String) async throws {
-        try await post("/api/bots/main", body: BotMainBody(botId: botId))
     }
     /// `POST /api/bots/projects/add`. Returns the project id.
     public func addBotProject(botId: String, deviceId: String, cwd: String, label: String?) async throws -> String {
@@ -299,27 +289,10 @@ extension CoreClient {
 }
 
 extension WorkspaceStore {
-    /// Creates an agent designated as the main Bot (`POST /api/bots` with `main: true`) and refreshes state.
-    @discardableResult
-    public func createMainAgent(name: String, instructions: String = "", appearance: AppearanceChoice? = nil) async throws -> String {
-        let id: String
-        do { id = try await client.createMainBot(name: name, instructions: instructions, appearance: appearance) }
-        catch { throw report(error) }
-        await refresh()
-        return id
-    }
-
     /// Loads projects, sessions, candidates, and devices for one Bot (`GET /api/bots/links?botId=`).
     public func botLinks(botID: String) async throws -> BotLinks {
         do { return try await client.botLinks(botId: botID) }
         catch { throw report(error) }
-    }
-
-    /// Promotes an existing Bot to be the main Bot (`POST /api/bots/main`) and refreshes state.
-    public func setMainBot(botID: String) async throws {
-        do { try await client.setMainBot(botId: botID) }
-        catch { throw report(error) }
-        await refresh()
     }
 
     /// Binds a project folder to a Bot (`POST /api/bots/projects/add`) and refreshes state.

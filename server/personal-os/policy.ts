@@ -31,7 +31,7 @@ import { validateAskChoice, validateAskConnect } from "./task-asks.ts";
 // A single registry serves every Agent. All active assistants receive full unrestricted capabilities.
 const skillMutationActions = ["skill.create", "skill.update", "skill.delete"] as const;
 export const isSkillMutation = (action: string) => skillMutationActions.some(name => name === action);
-export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.assign", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
+export const actions = [...groupActions, "memory.search", "memory.reflect", "memory.read", "memory.write", "memory.delete", "memory.forget", "secret.list", "secret.request", "secret.reveal", "secret.rename", "secret.delete", "agent.directory", "agent.delegate", "agent.create", "agent.update", "agent.feishuDelivery", "todo.list", "todo.save", "todo.delete", "routine.list", "routine.save", "routine.toggle", "routine.run", "routine.delete", "device.inventory", "device.info", "device.list", "device.read", "device.exec", "device.computer", "skill.list", "skill.read", ...skillMutationActions, "connector.list", "connector.tools", "connector.call", "attachment.read", "sticker.save", "image.models", "image.generate", "html.render", "web.fetch", "tool.search", "cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "plan.propose", "plan.update", "ask.choice", "ask.connect"] as const;
 export const basicActions = [...actions];
 export function policyTools(_policy: Row): string[] {
   return [...new Set([...actions, ...universalActions])];
@@ -287,15 +287,13 @@ export function directory(store: CoreStore) {
   const bots = store.all("SELECT b.id,b.name,b.instructions,b.version,p.version policy_version,p.policy_json,x.expertise_json FROM bots b JOIN bot_policies p ON p.bot_id=b.id JOIN bot_public_profiles x ON x.bot_id=b.id WHERE b.status='active' AND b.workspace_id=? AND b.owner_user_id=? ORDER BY b.created_at,b.id", store.workspace, store.owner);
   // What each assistant looks after (section 7): the names of the top-level user topics it is steward of, nothing below them.
   const access = new TopicAccess(store), duties = new Map(bots.map((bot) => [String(bot.id), access.responsibilities(String(bot.id))]));
-  // The main Agent is the user's default entry; the project directories an Agent looks after route coding work to it.
-  const main = store.get("SELECT bot_id FROM agent_roles WHERE workspace_id=? AND owner_user_id=? AND role='main'", store.workspace, store.owner)?.bot_id ?? null;
+  // The project directories an Agent looks after route coding work to it.
   const projectRows = store.all("SELECT p.bot_id,p.device_id,p.cwd,p.label,d.name device_name FROM bot_projects p JOIN devices d ON d.id=p.device_id AND d.status!='revoked' WHERE p.workspace_id=? AND p.owner_user_id=? ORDER BY p.created_at,p.id", store.workspace, store.owner);
   const projects = new Map<string, Array<{ device: string; cwd: string; label: string }>>();
   for (const row of projectRows) projects.set(String(row.bot_id), [...(projects.get(String(row.bot_id)) ?? []), { device: String(row.device_name ?? row.device_id), cwd: String(row.cwd), label: String(row.label) }]);
-  const revision = hash(canonical({ bots, grants: grantVersions, duties: [...duties], main, projects: projectRows }));
+  const revision = hash(canonical({ bots, grants: grantVersions, duties: [...duties], projects: projectRows }));
   return bots.map((bot) => ({ id: bot.id, bot_id: bot.id, name: bot.name, instructions: bot.instructions, description: bot.instructions, version: bot.version,
     expertise: JSON.parse(String(bot.expertise_json)), capabilities: policyTools(bot),
-    ...(bot.id === main ? { role: "main" as const } : {}),
     ...(projects.get(String(bot.id))?.length ? { projects: projects.get(String(bot.id))! } : {}),
     ...(duties.get(String(bot.id))?.length ? { responsibilities: duties.get(String(bot.id)) } : {}),
     availability: store.get("SELECT id FROM tasks WHERE bot_id=? AND ended_at IS NULL", bot.id) ? "busy" : "ready", profile_version: bot.version, capability_version: bot.policy_version, directory_version: revision }));

@@ -11,7 +11,7 @@ struct ContactsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var showCreate = false
-    @State private var createHub: CreateHubLaunch?
+    @State private var showCreateHub = false
     @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
@@ -111,13 +111,13 @@ struct ContactsView: View {
             nav.isSplit = split
         }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
-        .sheet(item: $createHub, onDismiss: {
+        .sheet(isPresented: $showCreateHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
                 groupTarget = NativeGroupTarget(id: id)
             }
-        }) { launch in
-            CreateHubSheet(workspace: workspace, initialMode: launch.initialMode, main: launch.isMain) { id in
+        }) {
+            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
                 workspace.select(id)
                 preferences.selectedAgentID = id
                 if isSplit { nav.path = [] } else { nav.openChat(id) }
@@ -298,13 +298,13 @@ struct ContactsView: View {
         }
     }
 
-    /// 创建你的主 Bot.
+    /// 创建你的第一个 Agent.
     private var welcome: some View {
         VStack(spacing: 14) {
             Spacer()
             BrandMark(size: 56)
-            Text("创建你的主 Bot").font(.title3.weight(.semibold))
-            Button("创建主 Bot") { createHub = .mainBot }
+            Text("创建你的第一个 Agent").font(.title3.weight(.semibold))
+            Button("创建 Agent") { showCreate = true }
                 .buttonStyle(PillButtonStyle(primary: true)).padding(.top, 6)
             Spacer()
             Spacer()
@@ -326,7 +326,7 @@ struct ContactsView: View {
             .padding(.vertical, 3)
             Spacer(minLength: 4)
             if !isAgent {
-                Button { createHub = .menu } label: {
+                Button { showCreateHub = true } label: {
                     let shape = RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
                     Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.foreground)
                         .frame(width: 34, height: 34)
@@ -342,9 +342,7 @@ struct ContactsView: View {
     }
 
     private var agentWaitingCount: Int {
-        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
-        let summary = workspace.state?.cliAgents
-        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
     }
 
     private var searchField: some View {
@@ -408,7 +406,6 @@ struct ContactRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .center, spacing: 6) {
                     Text(bot.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    if bot.isMain { MainBotBadge() }
                     Spacer(minLength: 4)
                     if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                 }

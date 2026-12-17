@@ -1,4 +1,4 @@
-// Which Agent looks after which Agent sessions, and the work an Agent hands to a session (design: 主 Bot 与 Agent
+// Which Agent looks after which Agent sessions, and the work an Agent hands to a session (design: Bot 与 Agent
 // 会话关联). A session belongs to the Agent it is explicitly linked to; otherwise to the Agent whose project directory
 // (device + absolute path) holds the session's cwd, the longest match winning; otherwise to nobody.
 //
@@ -61,7 +61,7 @@ export interface BotLinkHooks {
   mainConversation(botId: string): string;
   /** A notice in the Agent's chat that does not wake it. */
   publish(botId: string, content: string, sourceKey: string): void;
-  /** `state` means /api/state fields (main Bot, projects) changed; `dispatch` only touches session links/dispatches. */
+  /** `state` means /api/state fields (projects) changed; `dispatch` only touches session links/dispatches. */
   changed(scope?: BotLinkChangeScope): void;
 }
 
@@ -360,32 +360,12 @@ export class BotLinks {
     return String(this.store.get("SELECT name FROM bots WHERE id=?", botId)?.name ?? "其他 Agent");
   }
 
-  mainBotId(): string | null {
-    const row = this.store.get("SELECT r.bot_id FROM agent_roles r JOIN bots b ON b.id=r.bot_id WHERE r.workspace_id=? AND r.owner_user_id=? AND r.role='main' AND b.status='active'", this.store.workspace, this.store.owner);
-    return row ? String(row.bot_id) : null;
-  }
-
-  /** Makes an active Agent the main Agent, replacing the previous one. */
-  setMain(botId: string) {
-    this.store.transaction(() => {
-      this.activeBot(botId);
-      this.store.run("INSERT INTO agent_roles(workspace_id,owner_user_id,role,bot_id) VALUES(?,?,'main',?) ON CONFLICT(workspace_id,owner_user_id,role) DO UPDATE SET bot_id=excluded.bot_id", this.store.workspace, this.store.owner, botId);
-      this.store.audit("agent.main.set", "bot", botId, {});
-    });
-    this.hooks.changed("state");
-  }
-
-  clearMain(botId: string) {
-    this.store.run("DELETE FROM agent_roles WHERE workspace_id=? AND owner_user_id=? AND role='main' AND bot_id=?", this.store.workspace, this.store.owner, botId);
-  }
-
-  /** An Agent is archived: it stops being main and loses its projects, session links and open dispatches.
+  /** An Agent is archived: it loses its projects, session links and open dispatches.
    * Runs inside the archive transaction. */
   retire(botId: string) {
     const open = this.toCancelled(
       this.store.all(`SELECT id,bot_id,title,sent_at FROM bot_cli_dispatches WHERE bot_id=? AND status IN ${ACTIVE}`, botId),
     );
-    this.clearMain(botId);
     this.store.run("DELETE FROM bot_projects WHERE bot_id=?", botId);
     this.store.run("DELETE FROM bot_cli_sessions WHERE bot_id=?", botId);
     this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE bot_id=? AND status IN ${ACTIVE}`, this.clock(), botId);
@@ -499,25 +479,6 @@ export class BotLinks {
     });
     this.notifyCancelled(cancelled, "所属项目已移除");
     this.hooks.changed("state");
-  }
-
-  /** cli.assign of a project: the directory goes to `botId`, created when nobody had it. */
-  private moveProject(botId: string, deviceId: unknown, cwd: unknown): { projectId: string; cancelled: CancelledDispatch[] } {
-    return this.store.transaction(() => {
-      this.activeBot(botId);
-      const target = this.validProject(deviceId, cwd);
-      const existing = this.sameProject(target.deviceId, target.cwd);
-      let resultId: string;
-      if (existing) {
-        this.store.run("UPDATE bot_projects SET bot_id=? WHERE id=?", botId, existing.id);
-        resultId = String(existing.id);
-      } else {
-        const created = id();
-        this.store.insert("bot_projects", { id: created, ...this.store.scope(), bot_id: botId, device_id: target.deviceId, cwd: target.cwd, label: "", created_at: this.clock() });
-        resultId = created;
-      }
-      return { projectId: resultId, cancelled: this.reconcile() };
-    });
   }
 
   // -------------------------------------------------------------------------
@@ -724,10 +685,10 @@ export class BotLinks {
   // -------------------------------------------------------------------------
   // Rules for cli.* calls by Agents
 
-  /** cli.list: everything for the main Agent and Agents without projects; otherwise only the Agent's own sessions. */
+  /** cli.list: everything for Agents without projects; otherwise only the Agent's own sessions. */
   listFor(botId: string, sessions: CliSessionView[]) {
     const snap = this.snapshot();
-    const scoped = this.mainBotId() !== botId && snap.projects.some((project) => project.botId === botId);
+    const scoped = snap.projects.some((project) => project.botId === botId);
     const names = new Map(this.store.all("SELECT id,name FROM bots WHERE status='active'").map((row) => [String(row.id), String(row.name)]));
     const open = new Map<string, Row>();
     for (const row of this.store.all(`SELECT session_key,title,status,rework_count FROM bot_cli_dispatches WHERE status IN ${ACTIVE} ORDER BY created_at,rowid`)) open.set(String(row.session_key), row);
@@ -749,7 +710,7 @@ export class BotLinks {
     const hit = snap.project(deviceId, target);
     if (hit && hit.botId !== botId) {
       const name = this.name(hit.botId);
-      throw new Error(`该目录在 ${name} 负责的项目内，请用 agent.delegate 交给 ${name}，或请主 Bot 用 cli.assign 转交`);
+      throw new Error(`该目录在 ${name} 负责的项目内，请用 agent.delegate 交给 ${name}，或请用户在 Agent 区更换负责的 Agent`);
     }
     if (!hit && snap.projects.some((project) => project.botId === botId)) throw new Error("该目录不在你负责的项目内");
   }
@@ -759,7 +720,7 @@ export class BotLinks {
     const owner = this.ownerOf(key);
     if (!owner || owner.botId === botId) return;
     const name = this.name(owner.botId);
-    throw new Error(`该会话由 ${name} 负责，请用 agent.delegate 交给 ${name}，或请主 Bot 用 cli.assign 转交`);
+    throw new Error(`该会话由 ${name} 负责，请用 agent.delegate 交给 ${name}，或请用户在 Agent 区更换负责的 Agent`);
   }
 
   // -------------------------------------------------------------------------
@@ -1006,27 +967,10 @@ export class BotLinks {
       this.hooks.changed("dispatch");
       return { reviewed: true, key, dispatchId: prepared.dispatchId, status: "running", reworks: Number(prepared.row.rework_count) + 1 };
     }
-    const main = this.mainBotId();
-    if (main && main !== botId) {
-      this.hooks.publish(main, `${this.name(botId)} 需要你决定（${String(prepared.row.title)}）：${prepared.question}`, `cli-dispatch-question:${prepared.dispatchId}:${String(prepared.row.sent_at)}`);
-    }
+    // The question shows in the dispatching Agent's own chat (it is not woken again by its own notice).
+    this.hooks.publish(botId, `需要你决定（${String(prepared.row.title)}）：${prepared.question}`, `cli-dispatch-question:${prepared.dispatchId}:${String(prepared.row.sent_at)}`);
     this.hooks.changed("dispatch");
     return { reviewed: true, key, dispatchId: prepared.dispatchId, status: "needs_user" };
-  }
-
-  /** cli.assign by the main Agent: a session (key) or a project (deviceId + cwd) goes to another Agent. */
-  assign(call: Row, args: Record<string, unknown>): Record<string, unknown> {
-    if (this.mainBotId() !== String(call.bot_id)) throw new Error("只有主 Bot 能用 cli.assign 转交会话或项目");
-    const target = String(args.botId).trim();
-    this.activeBot(target);
-    if (typeof args.key === "string") {
-      this.link(target, args.key, "assigned", true);
-      return { assigned: true, key: args.key, botId: target };
-    }
-    const { projectId, cancelled } = this.moveProject(target, args.deviceId, args.cwd);
-    this.notifyCancelled(cancelled, "项目归属已变更");
-    this.hooks.changed("state");
-    return { assigned: true, projectId, botId: target, deviceId: String(args.deviceId).trim(), cwd: normalizeCwd(String(args.cwd)) };
   }
 
   // -------------------------------------------------------------------------

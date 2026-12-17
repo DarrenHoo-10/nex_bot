@@ -112,7 +112,7 @@ function sampleRun(status: CliTeamRunView["status"] = "active"): CliTeamRunView 
 }
 
 describe("collaboration failed-worker hiding and concise briefings", () => {
-  it("keeps team summaries ahead of attention chips and publishes each visible order only once", async () => {
+  it("keeps team summaries on lead rows, keeps failed collaborators hidden and publishes each visible order only once", async () => {
     const lead = session({ deviceId: "d1", key: LEAD_KEY, nativeId: "lead-1", title: "主控", lastActivityAt: Date.now() });
     const worker = session({ deviceId: "d1", key: OK_KEY, engine: "agy", nativeId: "worker-ok", title: "工人",
       state: "running", lastActivityAt: Date.now() });
@@ -138,9 +138,9 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     expect(container.querySelector(".na-active .cli-waiting-tag")?.textContent).toBe("协作已暂停");
     expect(onVisibleOrder).toHaveBeenCalledTimes(1);
     await draw(true, [{ ...waiting, key: FAIL_KEY, phase: "error", rank: 0 }]);
-    expect(container.querySelector(".na-active .cli-waiting-tag")?.textContent).toBe("出错");
-    expect(container.querySelector(".cli-device")?.textContent).not.toContain("失败协作者");
-    expect(onVisibleOrder).toHaveBeenLastCalledWith([FAIL_KEY, lead.key, worker.key]);
+    expect(container.querySelector(".na-active .cli-waiting-tag")?.textContent).toBe("协作已暂停");
+    expect(container.textContent).not.toContain("失败协作者");
+    expect(onVisibleOrder).toHaveBeenCalledTimes(1);
   });
 
   it("shows failed collaborators in TeamPanel (active and history) with red status and reason while hiding unused ones", async () => {

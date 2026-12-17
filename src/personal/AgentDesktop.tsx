@@ -34,7 +34,7 @@ import { Confirm, Editor, SETTINGS_CATEGORY_LABELS, SettingsPage, type SettingsC
 import { ProviderSettings } from "./ProviderSettings";
 import { AvatarPicker } from "./components/AvatarPicker";
 import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialog";
-import { BotWorkLinks, MainAgentField } from "./components/BotWorkLinks";
+import { BotWorkLinks } from "./components/BotWorkLinks";
 import { firstCreatedBotId } from "./avatars/appearance";
 import { AgentAvatar as Avatar } from "./components/AgentAvatar";
 import type { TodoItem } from "../../shared/personal-todos";
@@ -431,8 +431,6 @@ export function AgentDesktop() {
   };
   const [botId, setBotId] = useState(localStorage.getItem("nexbot.selectedAgent") ?? "");
   const pendingCreatedBotId = useRef<string | undefined>(undefined);
-  // Startup opens the main Agent once; an explicit jump before the first state wins.
-  const mainAgentOpened = useRef(false);
   const bot = state?.bots.find((entry) => entry.id === botId);
   const connections = state?.connections ?? [];
   const defaultConnection = connections.find((item) => item.isDefault);
@@ -773,7 +771,7 @@ export function AgentDesktop() {
       if (!sidebarOpen) { setSidebarOpen(true); return; }
       void desktop?.minimize?.();
     };
-    const select = (event: Event) => { mainAgentOpened.current = true; historyTarget.current=undefined;setFocusedMessage("");loaded.current=undefined;setTopicId(undefined);setBotId(String((event as CustomEvent).detail)); setPage("agent"); setSidebarOpen(false); };
+    const select = (event: Event) => { historyTarget.current=undefined;setFocusedMessage("");loaded.current=undefined;setTopicId(undefined);setBotId(String((event as CustomEvent).detail)); setPage("agent"); setSidebarOpen(false); };
     const downloadError = () => setError("附件下载失败，请重试");
     window.addEventListener("nex-android-back", back);
     window.addEventListener("nex-android-agent", select);
@@ -923,15 +921,6 @@ export function AgentDesktop() {
     historySync.current = next.sync;
     authorizeLocalCache(next.sync, accountStatus?.sessionId);
     const persistedScope = accountStatus?.sessionId ? localCacheScope() : undefined;
-    // Decide before fetching history or marking the previously selected Agent read.
-    if (!mainAgentOpened.current) {
-      mainAgentOpened.current = true;
-      const main = next.bots.find((b) => Number(b.is_main) === 1);
-      if (main && pageRef.current === "agent" && !historyTarget.current && main.id !== current) {
-        publishedSync.current = next.sync; setState(next); setBotId(str(main.id)); releaseSend();
-        return;
-      }
-    }
     if (current && !next.bots.some(bot=>bot.id===current)) {
       const replacement=next.bots.find(bot=>bot.replaces_id===current);
       drafts.current.delete(draftKey); attachmentDrafts.current.delete(draftKey); pendingDrafts.current.delete(draftKey);
@@ -1714,7 +1703,6 @@ export function AgentDesktop() {
   const editAvatar = () => { if (bot && state) setDialog(<AvatarPicker bot={bot} firstId={firstCreatedBotId(state.bots)} onChange={async () => { await reload(); }} close={closeDialog}/>); };
   const editBot = (existing?: RecordRow) => existing ? setDialog(<Editor title="Agent 身份" onClose={closeDialog} fields={[{ name: "name", label: "名字", value: str(existing?.name), required: true }, { name: "instructions", label: "补充身份、职责与沟通方式（选填）", value: str(existing?.instructions), multiline: true, hint: "名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。" }]} onSubmit={(data) => run(async () => { await api("bots/update", { ...data, id: existing.id, version: existing.version }); closeDialog(); })}/>)
     : setDialog("create-bot");
-  const createMainAgent = () => setDialog("create-main");
   const editMemory = (existing?: RecordRow) => setDialog(<Editor title={existing ? "编辑记忆" : "添加记忆"} onClose={closeDialog} fields={[{ name: "title", label: "标题", value: str(existing?.title), required: true }, { name: "content", label: "记忆内容", value: str(existing?.content), multiline: true, required: true }, { name: "scope", label: "可见范围", value: str(existing?.scope) || "bot", choices: [{ value: "bot", label: `仅 ${bot?.name}` }, { value: "workspace", label: "与所有 Agent 共享" }] }]} onSubmit={(data) => run(async () => { await api("memory", { ...data, botId: existing?.bot_id ?? botId, documentId: existing?.id, expectedVersion: existing?.version ?? 0 }); closeDialog(); })}/>);
   const viewRoutine = (routine: RecordRow) => setDialog(<RoutineDetail routine={routine} latest={state?.occurrences.find((o) => o.routine_id === routine.id)} close={closeDialog} showResult={(id) => openOccurrence(id)} disable={async () => { await api("routines/toggle", { id: routine.id, version: routine.version, enabled: false }); await reload(); closeDialog(); }} remove={async () => { await api("routines/delete", { id: routine.id, version: routine.version }); await reload(); closeDialog(); }}/>);
   const openOccurrence = (id: string) => setDialog(<RoutineOccurrenceDetail key={id} id={id} close={closeDialog} renderContent={(value, pending) => <RichText value={value} pending={pending}/>}/>);
@@ -2055,7 +2043,7 @@ export function AgentDesktop() {
   };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
   const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
-  const agentWaiting = state.cliAgents?.needsYou ?? state.cliAgents?.waiting ?? 0;
+  const agentWaiting = state.cliAgents?.waiting ?? 0;
   const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
     ? "me"
     : showingAgentWorkspace
@@ -2079,11 +2067,11 @@ export function AgentDesktop() {
     ? <WorkspaceAccount userName={userDisplayName} connected={connected} theme={themePreference} compact={railClosed} settingsSelected={page === "settings"}
         onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
     : null;
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={!wide && !showingAgentWorkspace ? bottomTabs : null} modeSwitch={modeSwitch} accountBar={accountBar} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onCreateMain={createMainAgent} onClose={() => setSidebarOpen(false)}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={() => setDialog("create-menu")} agent={agent} onAction={assistantAction} state={state} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={!wide && !showingAgentWorkspace ? bottomTabs : null} modeSwitch={modeSwitch} accountBar={accountBar} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onPage={navigate} onCreate={() => editBot()} onClose={() => setSidebarOpen(false)}/>;
   const sidebarNode = renderSidebar();
-  const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" || dialog === "create-main" ? "bot" : dialog === "create-group" ? "group" : null;
+  const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
-    {createHubMode ? <CreateHubDialog key={String(dialog)} initialMode={createHubMode} main={dialog === "create-main"} bots={state.bots} onClose={closeDialog} onBotCreated={id => {
+    {createHubMode ? <CreateHubDialog key={createHubMode} initialMode={createHubMode} bots={state.bots} onClose={closeDialog} onBotCreated={id => {
     pendingCreatedBotId.current = id;
     closeDialog();
     select(id);
@@ -2119,7 +2107,7 @@ export function AgentDesktop() {
     sidebar={renderSidebar} sidebarList={wide} directoryFooter={bottomTabs} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
-    onOpenBot={(id) => { mainAgentOpened.current = true; navigate("agent"); select(id); }}
+    onOpenBot={(id) => { navigate("agent"); select(id); }}
     onOpenTopic={openForkedTopic} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
@@ -2171,8 +2159,8 @@ export function AgentDesktop() {
 
       {page === "agent" && !bot ? <div className="welcome">
         <BrandMark size={64}/>
-        <h1>创建你的主 Bot</h1>
-        <button className="primary" onClick={createMainAgent}><Plus size={16}/>创建主 Bot</button>
+        <h1>创建你的第一个 Agent</h1>
+        <button className="primary" onClick={() => editBot()}><Plus size={16}/>创建 Agent</button>
       </div> : page === "agent" && jobView ? <JobChat key={jobView} id={jobView} botName={str(bot?.name) || "Agent"} avatar={<Avatar bot={bot} allBots={state.bots} size={26}/>} back={() => setJobView(undefined)} renderContent={(value, pending) => <RichText value={value} pending={pending} onPreviewFile={openFilePreview}/>}/>
       : page === "agent" ? <>
         {conversation ? <div className="topic-context"><button type="button" onClick={() => openTopic()}>‹ 返回聊天</button><strong>{topic?.title}</strong><small>{topic?.sourceContext?.channel === "wecom" ? topicSource(topic) : topic?.audience === "public" ? "回复到飞书话题" + (topic.sourceContext.chatName ? " · " + topic.sourceContext.chatName : "") : "私人话题"}</small></div> : null}
@@ -2364,8 +2352,6 @@ export function AgentDesktop() {
               <BotIdentity key={str(bot.id)} bot={bot} refresh={reload}/>
             </div>
           </div>
-
-          <MainAgentField key={`main:${str(bot.id)}`} botId={str(bot.id)} isMain={Number(bot.is_main) === 1} onChanged={reload}/>
 
           <div className="ds-field-group">
             <div className="ds-field-label">用量</div>

@@ -34,51 +34,6 @@
 /* list. Its grids keep one column as wide as the list: a long session name is cut short, never widens the page */
 .cli-app .cli-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .cli-app .cli-list .na-active { grid-template-columns: minmax(0, 1fr); }
-.cli-app .na-attention-filters {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 4px;
-  min-width: 0;
-  padding: 2px 6px 6px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-}
-.cli-app .na-attention-filters::-webkit-scrollbar { display: none; }
-.cli-app .na-attention-filter {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  min-height: 24px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid var(--na-line, var(--border));
-  background: transparent;
-  color: var(--na-muted, var(--muted-foreground));
-  font-size: 12px;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.cli-app .na-attention-filter:hover {
-  background: var(--na-hover, var(--secondary));
-  color: var(--na-ink, var(--foreground));
-}
-.cli-app .na-attention-filter[aria-pressed="true"] {
-  background: var(--na-soft, var(--brand-soft));
-  border-color: color-mix(in srgb, var(--na-accent, var(--brand)) 35%, transparent);
-  color: var(--na-accent, var(--brand-ink));
-  font-weight: 550;
-}
-.cli-app .na-attention-filter small {
-  color: inherit;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  opacity: 0.85;
-}
 .cli-app .cli-device > header {
   display: flex; align-items: center; gap: 7px; height: auto; min-height: 0;
   padding: 4px 4px 4px 8px; border: 0; background: transparent;

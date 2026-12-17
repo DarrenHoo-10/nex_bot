@@ -247,28 +247,3 @@ function AgentWorkLinks({ botId, onChanged, onOpenSession }: BotWorkLinksProps) 
     ) : null}
   </>;
 }
-
-/** 设置 tab: whether this Agent is the main one, or a button to make it so. */
-export function MainAgentField({ botId, isMain, onChanged }: { botId: string; isMain: boolean; onChanged(): unknown }) {
-  const [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const promote = async () => {
-    setBusy(true); setError("");
-    try {
-      await api("bots/main", { botId });
-    } catch (cause) {
-      setError(userErrorText(cause, "设置失败"));
-      setBusy(false);
-      return;
-    }
-    await Promise.resolve().then(onChanged).catch(() => undefined);
-    setBusy(false);
-  };
-  return <div className="ds-field-group">
-    <div className="ds-field-label">主 Bot</div>
-    <div className="ds-field-card bot-link-main-field">
-      {isMain ? <span className="bot-link-muted">当前为主 Bot</span>
-        : <button type="button" className="ds-pill-btn" disabled={busy} onClick={() => void promote()}>设为主 Bot</button>}
-      {error ? <p className="bot-link-error" role="alert">{error}</p> : null}
-    </div>
-  </div>;
-}

@@ -60,8 +60,7 @@ export function OwnerMenuItems({ bots, view, sessionKey, onChangeOwner, onCancel
 }) {
   const [expanded, setExpanded] = useState(false);
   const current = view?.owner?.botId ?? view?.dispatch?.botId;
-  const mainFirst = (bot: CliBotChoice) => Number(bot.bot?.is_main) === 1 ? 0 : 1;
-  const choices = bots?.filter(bot => bot.id !== current).sort((a, b) => mainFirst(a) - mainFirst(b)) ?? [];
+  const choices = bots?.filter(bot => bot.id !== current) ?? [];
   const choose = (bot?: CliBotChoice) => {
     close();
     onChangeOwner?.(sessionKey, bot);

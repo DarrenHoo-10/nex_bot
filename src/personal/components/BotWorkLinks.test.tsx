@@ -8,7 +8,7 @@ import type { BotLinkedSession, BotLinks } from "./BotWorkLinks";
 const { apiMock } = vi.hoisted(() => ({ apiMock: vi.fn() }));
 vi.mock("../api", () => ({ api: apiMock }));
 
-import { BotWorkLinks, MainAgentField, sessionBadge } from "./BotWorkLinks";
+import { BotWorkLinks, sessionBadge } from "./BotWorkLinks";
 
 function session(key: string, patch: Partial<BotLinkedSession> = {}): BotLinkedSession {
   return { key, deviceId: "mac", engine: "claude", title: key, cwd: "/Users/me/app", state: "idle", online: true, lastActivityAt: 1, origin: "linked", dispatch: null, ...patch };
@@ -298,22 +298,5 @@ describe("BotWorkLinks", () => {
     expect(rows("projects")).toHaveLength(2);
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     expect(apiMock.mock.calls.map(([route]) => route)).toEqual(["bots/links?botId=bot-1", "bots/links?botId=bot-2", "bots/links?botId=bot-2"]);
-  });
-});
-
-describe("MainAgentField", () => {
-  it("marks the main Agent and promotes another one", async () => {
-    await act(async () => { root.render(createElement(MainAgentField, { botId: "bot-1", isMain: true, onChanged })); });
-    expect(container.querySelector(".bot-link-muted")?.textContent).toBe("当前为主 Bot");
-    expect(button("设为主 Bot")).toBeUndefined();
-
-    await act(async () => { root.render(createElement(MainAgentField, { botId: "bot-2", isMain: false, onChanged })); });
-    await click(button("设为主 Bot"));
-    expect(apiMock).toHaveBeenCalledWith("bots/main", { botId: "bot-2" });
-    expect(onChanged).toHaveBeenCalledTimes(1);
-
-    apiMock.mockRejectedValueOnce(new Error("Agent 已归档"));
-    await click(button("设为主 Bot"));
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Agent 已归档");
   });
 });

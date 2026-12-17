@@ -1687,17 +1687,8 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, result); return;
       }
       if (url.pathname === "/api/config") { if (runtime.workers.size) throw new Error("请先等待模型请求结束再修改模型"); store.saveConfig(data); cliHub.summaryConnectionChanged(); changed(); json(response, 200, { ok: true }); return; }
-      if (url.pathname === "/api/bots") {
-        if (data.main !== undefined && typeof data.main !== "boolean") throw new Error("main 须为布尔值");
-        if (data.main === true && session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId);
-        if (data.main === true) botLinks.setMain(botId);
-        changed(); json(response, 200, { id: botId }); return;
-      }
-      if (url.pathname === "/api/bots/main") {
-        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
-        botLinks.setMain(text(data.botId, 100)); json(response, 200, { ok: true }); return;
-      }
+      // 0.9.94 clients may still send `main: true`; there is no main Agent any more, so it is ignored.
+      if (url.pathname === "/api/bots") { const botId = store.createBot(text(data.name, 80), data.instructions, data.appearance); agents.ensure(botId); changed(); json(response, 200, { id: botId }); return; }
       if (url.pathname === "/api/bots/projects/add") {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有管理 Agent 关联的权限" }); return; }
         const projectId = botLinks.addProject(text(data.botId, 100), data.deviceId, data.cwd, data.label); json(response, 200, { id: projectId }); return;

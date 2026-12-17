@@ -205,11 +205,11 @@ struct NoAgentsWelcome: View {
     var body: some View {
         VStack(spacing: 14) {
             BrandMark(size: 64)
-            Text("创建你的主 Bot").font(Theme.font(22, weight: .semibold))
-            Button { AgentUI.shared.createMainBot() } label: {
+            Text("创建你的第一个 Agent").font(Theme.font(22, weight: .semibold))
+            Button { AgentUI.shared.createAgent() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                    Text("创建主 Bot").font(Theme.font(13, weight: .semibold))
+                    Text("创建 Agent").font(Theme.font(13, weight: .semibold))
                 }
                 .foregroundStyle(Theme.primaryForeground).padding(.horizontal, 18).frame(height: 38)
                 .background(Theme.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).contentShape(Rectangle())

@@ -2,7 +2,7 @@
 // module can validate a call without pulling the session machinery in.
 import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
 
-export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.assign"] as const;
+export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review"] as const;
 export type CliToolAction = (typeof CLI_TOOL_ACTIONS)[number];
 export const isCliToolAction = (action: string): action is CliToolAction => (CLI_TOOL_ACTIONS as readonly string[]).includes(action);
 
@@ -43,15 +43,6 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
     if (args.baseBranch !== undefined) {
       if (args.worktree !== true) throw new Error("baseBranch 须与 worktree: true 一起传");
       if (!isCliBranchName(args.baseBranch) || !isSafeCliArg(args.baseBranch)) throw new Error("baseBranch 基准分支名不合法");
-    }
-  } else if (action === "cli.assign") {
-    if (typeof args.botId !== "string" || !args.botId.trim() || args.botId.length > 100) throw new Error("botId 无效，请用 agent.directory 返回的 ID");
-    if (args.key !== undefined) {
-      key();
-      if (args.deviceId !== undefined || args.cwd !== undefined) throw new Error("转交会话传 key；转交项目传 deviceId 和 cwd，二者只能选一种");
-    } else {
-      device();
-      if (!isAbsoluteCwd(args.cwd)) throw new Error("转交会话须传 key；转交项目须传 deviceId 和绝对路径 cwd");
     }
   } else if (action === "cli.review") {
     key();

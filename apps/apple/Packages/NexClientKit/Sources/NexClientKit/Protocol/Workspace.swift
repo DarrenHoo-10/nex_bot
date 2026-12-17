@@ -43,13 +43,11 @@ public struct Bot: RowBacked {
     private func jsonField(_ key: String) -> JSONValue? { parseJSONText(row.string(key)) }
     /// First visible character, for avatar initials.
     public var initials: String { String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
-    /// The user's designated main Bot (`is_main`). Core lists it first.
-    public var isMain: Bool { row.bool("is_main") ?? false }
     /// When the Bot was created (`created_at`), nil on older Cores.
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     /// Folders this Bot looks after (`projects`). Only the workspace owner gets them; nil from older Cores or other accounts.
     public var projects: [BotProject]? { row["projects"]?.arrayValue.map { $0.compactMap(\.objectValue).map(BotProject.init) } }
-    /// Earliest-created Bot's id (stable default-avatar anchor unaffected by main-Bot pinning), falling back to `bots.first?.id`.
+    /// Earliest-created Bot's id (stable default-avatar anchor independent of list order), falling back to `bots.first?.id`.
     public static func firstCreatedID(in bots: [Bot]) -> String? {
         var bestID: String?
         var bestAt = Double.infinity
@@ -120,21 +118,15 @@ public struct AgentTask: RowBacked {
 public struct CliAgentsSummary: Codable, Sendable, Hashable {
     public var waiting: Int
     public var running: Int
-    /// Sessions that need the user (error, needs_you, decide). Nil from Cores without attention tracking.
-    public var needsYou: Int?
-    public init(waiting: Int = 0, running: Int = 0, needsYou: Int? = nil) {
+    public init(waiting: Int = 0, running: Int = 0) {
         self.waiting = waiting
         self.running = running
-        self.needsYou = needsYou
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
         waiting = c.lenient(.init("waiting"))?.intValue ?? 0
         running = c.lenient(.init("running"))?.intValue ?? 0
-        needsYou = c.lenient(.init("needsYou"))?.intValue
     }
-    /// The Agent tab badge: what needs the user, or the waiting count from older Cores.
-    public var badge: Int { needsYou ?? waiting }
 }
 
 /// `GET /api/state`. Unknown fields are ignored; collections are typed wrappers over open rows (`row` keeps every column).

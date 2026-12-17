@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
-// SessionList attention status filters, keeping "需要关注" during search,
-// and peek / pin entry points (row menu + Spacebar).
+// SessionList 进行中 section with an attention snapshot present, the row
+// menu's owner actions, and peek / pin entry points (row menu + Spacebar).
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -59,7 +59,6 @@ async function mount(
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
 const activeTitles = () => [...container.querySelectorAll(".na-active .cli-row-title")].map((el) => el.textContent);
 const treeTitles = () => [...container.querySelectorAll(".cli-device .cli-row-title")].map((el) => el.textContent);
-const filterButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".na-attention-filter")];
 
 async function search(value: string) {
   if (!container.querySelector(".na-search input")) await click(container.querySelector('[aria-label="搜索会话"]'));
@@ -91,193 +90,50 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-describe("attention status filters", () => {
-  it("lists only non-zero filters (merging dispatched+reviewing), collapses projects when active, and clears on re-click or Escape", async () => {
-    const err = row("e", "构建报错");
-    const wait = row("w", "等你批准");
-    const dec = row("d", "架构方案");
-    const done = row("n", "测试完成");
-    const disp = row("p", "派活中一");
-    const rev = row("r", "验收中二");
-    const work = row("k", "普通运行", { state: "running" });
-    const idle = row("i", "日常对话");
+describe("进行中 with an attention snapshot", () => {
+  it("lists only running and waiting sessions, newest first, with no phase filters or owner marks", async () => {
+    const owner = { botId: "owner", name: "阿青", origin: "linked" } as const;
+    const failed = row("a", "失败会话", { lastActivityAt: recent - 1 });
+    const done = row("b", "新结果", { lastActivityAt: recent - 2 });
+    const running = row("c", "运行中", { state: "running", lastActivityAt: recent - 3 });
+    const waiting = row("d", "等回复", { state: "waiting", lastActivityAt: recent - 4 });
+    const attention = snapshotOf(view(failed, "error", { owner }), view(done, "done"), view(running, "working", { owner }), view(waiting, "needs_you"));
+    const orders: CliSessionKey[][] = [];
+    await mount([failed, done, running, waiting], { attention, onVisibleOrder: (keys) => orders.push(keys) });
+    expect(container.querySelector('.na-active[aria-label="进行中"]')).toBeTruthy();
+    expect(activeTitles()).toEqual(["运行中", "等回复"]);
+    expect(container.querySelector(".na-attention-filters, .na-read-all, .na-owner-avatar")).toBeNull();
+    expect(container.querySelector('[aria-label="有新结果"]')).toBeNull();
+    // keyboard switching walks the rows in display order: 进行中 first, then the tree
+    expect(orders.at(-1)?.slice(0, 2)).toEqual([running.key, waiting.key]);
+    expect(treeTitles()).toEqual(expect.arrayContaining(["失败会话", "新结果", "运行中", "等回复"]));
+  });
 
-    const attention = snapshotOf(
-      view(err, "error"),
-      view(wait, "needs_you"),
-      view(dec, "decide"),
-      view(done, "done"),
-      view(disp, "dispatched"),
-      view(rev, "reviewing"),
-      view(work, "working"),
-      view(idle, "idle"),
-    );
+  it("hides 进行中 while searching; the tree shows the hits", async () => {
+    const login = row("a", "修复登录", { state: "running" });
+    const other = row("b", "支付接口", { state: "running" });
+    await mount([login, other], { attention: snapshotOf(view(login, "working"), view(other, "working")) });
+    expect(activeTitles()).toEqual(["修复登录", "支付接口"]);
+    await search("登录");
+    expect(container.querySelector(".na-active")).toBeNull();
+    expect(treeTitles()).toEqual(["修复登录"]);
+  });
 
-    await mount([err, wait, dec, done, disp, rev, work, idle], { attention });
-
-    expect(filterButtons().map((btn) => btn.textContent)).toEqual([
-      "出错1",
-      "等你处理1",
-      "待你决定1",
-      "新结果1",
-      "派活中2",
-    ]);
-    expect(treeTitles().length).toBe(8);
-
-    // Click "派活中" -> shows dispatched + reviewing only, collapses project tree.
-    const dispatchBtn = filterButtons().find((btn) => btn.dataset.filter === "dispatched")!;
-    await click(dispatchBtn);
-    expect(dispatchBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(activeTitles()).toEqual(["派活中一", "验收中二"]);
-    expect(container.querySelector(".cli-device")).toBeNull();
-
-    // Re-click cancels filter and restores project tree.
-    await click(dispatchBtn);
-    expect(dispatchBtn.getAttribute("aria-pressed")).toBe("false");
-    expect(activeTitles()).toHaveLength(7);
-    expect(container.querySelector(".cli-device")).not.toBeNull();
-
-    // Filter by "出错" then cancel via Escape.
-    const errBtn = filterButtons().find((btn) => btn.dataset.filter === "error")!;
-    await click(errBtn);
-    expect(activeTitles()).toEqual(["构建报错"]);
-    expect(container.querySelector(".cli-device")).toBeNull();
-
-    // Escape outside the list (e.g. in an external composer textarea) must NOT clear the active filter (#18).
-    const outsideInput = document.createElement("textarea");
-    document.body.appendChild(outsideInput);
-    outsideInput.focus();
+  it("keeps 更换负责 Bot and 取消派活 in the row menu", async () => {
+    const owner = { botId: "owner", name: "阿青", origin: "linked" } as const;
+    const s = row("a", "派活会话");
+    const attention = snapshotOf(view(s, "dispatched", { owner, dispatch: { id: "d1", botId: owner.botId, title: "核对导航", status: "running", reworkCount: 0, doneWhen: [] } }));
+    const onChangeOwner = vi.fn(), onCancelDispatch = vi.fn();
     await act(async () => {
-      outsideInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      root.render(createElement(SessionList, {
+        groups: groupSessions([device()], [s], true), selectedKey: null, attention, onSelect, onNew, reloadSessions: async () => {},
+        bots: [{ id: owner.botId, name: owner.name }, { id: "other", name: "小林" }], onChangeOwner, onCancelDispatch,
+      }));
     });
-    expect(activeTitles()).toEqual(["构建报错"]);
-    outsideInput.remove();
-
-    // Escape inside the list clears the filter and restores project tree.
-    const listNav = container.querySelector<HTMLElement>(".cli-list")!;
-    errBtn.focus();
-    await act(async () => {
-      listNav.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    expect(activeTitles()).toHaveLength(7);
-    expect(container.querySelector(".cli-device")).not.toBeNull();
-  });
-
-  it("keeps the selected done/error session anchored in place even after its phase flips to idle, both unfiltered and filtered (#15)", async () => {
-    const a = row("a", "结果甲");
-    const b = row("b", "结果乙");
-    const c = row("c", "报错丙");
-    let currentKey: CliSessionKey | null = null;
-    let lastVisibleOrder: CliSessionKey[] = [];
-
-    const renderWith = (attention: AttentionSnapshot, selectedKey: CliSessionKey | null) => {
-      currentKey = selectedKey;
-      return mount([a, b, c], {
-        attention,
-        selectedKey,
-        onSelect: (k) => { currentKey = k; },
-        onVisibleOrder: (keys) => { lastVisibleOrder = keys; },
-      });
-    };
-
-    const initial = snapshotOf(view(c, "error", { since: 100 }), view(a, "done", { since: 200 }), view(b, "done", { since: 150 }));
-    await renderWith(initial, null);
-    expect(activeTitles()).toEqual(["报错丙", "结果甲", "结果乙"]);
-
-    // Select "结果甲" (index 1); then simulate useSeen flipping it to idle.
-    await renderWith(initial, a.key);
-    const afterSeenA = snapshotOf(view(c, "error", { since: 100 }), view(b, "done", { since: 150 }));
-    await renderWith(afterSeenA, a.key);
-    // "结果甲" stays anchored at index 1 in 「需要关注」, so ⌥⌘↓ / Ctrl+Alt+↓ continues to "结果乙".
-    expect(activeTitles()).toEqual(["报错丙", "结果甲", "结果乙"]);
-    expect(lastVisibleOrder.slice(0, 3)).toEqual([c.key, a.key, b.key]);
-
-    // Switching selection to "结果乙" releases "结果甲" from 「需要关注」.
-    await renderWith(afterSeenA, b.key);
-    expect(activeTitles()).toEqual(["报错丙", "结果乙"]);
-
-    // Filter by "新结果" while "结果乙" is selected; even when "结果乙" becomes idle, it stays anchored until deselected.
-    const doneBtn = filterButtons().find((btn) => btn.dataset.filter === "done")!;
-    await click(doneBtn);
-    expect(activeTitles()).toEqual(["结果乙"]);
-    const allSeen = snapshotOf(view(c, "error", { since: 100 }));
-    await renderWith(allSeen, b.key);
-    expect(activeTitles()).toEqual(["结果乙"]);
-    expect(currentKey).toBe(b.key);
-  });
-
-  it("hides zero-count pills, hides the whole row when all 5 counts are zero, and hides filters when section is folded", async () => {
-    const work = row("k", "正在运行", { state: "running" });
-    const wait = row("w", "待处理");
-
-    // Only working -> all 5 filter counts are 0 -> entire filter row hidden.
-    await mount([work], { attention: snapshotOf(view(work, "working")) });
-    expect(container.querySelector(".na-attention-filters")).toBeNull();
-
-    // Add one needs_you -> only that pill renders.
-    await mount([work, wait], { attention: snapshotOf(view(work, "working"), view(wait, "needs_you")) });
-    expect(filterButtons().map((btn) => btn.textContent)).toEqual(["等你处理1"]);
-
-    // Activating filter then folding section hides filters and restores project tree.
-    await click(filterButtons()[0]!);
-    expect(container.querySelector(".cli-device")).toBeNull();
-    await click(container.querySelector(".na-section-head"));
-    expect(container.querySelector(".na-attention-filters")).toBeNull();
-    expect(container.querySelector(".cli-device")).not.toBeNull();
-  });
-
-  it("auto-clears the active filter when its count drops to zero", async () => {
-    const err = row("e", "报错会话");
-    const work = row("k", "运行会话", { state: "running" });
-    await mount([err, work], { attention: snapshotOf(view(err, "error"), view(work, "working")) });
-
-    await click(filterButtons().find((btn) => btn.dataset.filter === "error")!);
-    expect(activeTitles()).toEqual(["报错会话"]);
-    expect(container.querySelector(".cli-device")).toBeNull();
-
-    // Error resolves -> filter clears and project directory returns.
-    await mount([err, work], { attention: snapshotOf(view(err, "idle"), view(work, "working")) });
-    expect(container.querySelector(".na-attention-filters")).toBeNull();
-    expect(activeTitles()).toEqual(["运行会话"]);
-    expect(container.querySelector(".cli-device")).not.toBeNull();
-  });
-});
-
-describe("search retains 需要关注", () => {
-  it("keeps the attention section during search with only matching sessions (title and content hits)", async () => {
-    vi.useFakeTimers();
-    try {
-      const loginWait = row("a", "修复登录", { cwd: String.raw`D:\work\alpha` });
-      const payErr = row("b", "支付接口报错", { cwd: String.raw`D:\work\beta` });
-      const idleLogin = row("c", "登录埋点", { cwd: String.raw`D:\work\alpha` });
-      const attention = snapshotOf(
-        view(loginWait, "needs_you"),
-        view(payErr, "error"),
-        view(idleLogin, "idle"),
-      );
-
-      await mount([loginWait, payErr, idleLogin], { attention });
-      expect(activeTitles()).toEqual(["支付接口报错", "修复登录"]);
-
-      // Search by title: only matching attention session stays in 需要关注.
-      await search("登录");
-      expect(activeTitles()).toEqual(["修复登录"]);
-      expect(treeTitles()).toEqual(["修复登录", "登录埋点"]);
-
-      // Search matching no attention session hides 需要关注 cleanly while tree still shows hits.
-      await search("埋点");
-      expect(container.querySelector(".na-active")).toBeNull();
-      expect(treeTitles()).toEqual(["登录埋点"]);
-
-      // Content search hit matches an attention session even when title does not contain query.
-      searchSessions.mockResolvedValue([{ key: payErr.key, snippet: "…扫码回调超时…" }]);
-      await search("扫码");
-      await act(async () => { await vi.advanceTimersByTimeAsync(350); });
-      expect(activeTitles()).toEqual(["支付接口报错"]);
-      expect(container.querySelector(".na-active .na-snippet")?.textContent).toBe("…扫码回调超时…");
-    } finally {
-      vi.useRealTimers();
-    }
+    await click(container.querySelector('[aria-label="派活会话的操作"]'));
+    const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')].map((el) => el.textContent);
+    expect(items).toContain("改由…负责");
+    expect(items.some((text) => text?.includes("取消派活"))).toBe(true);
   });
 });
 

@@ -1,5 +1,5 @@
 // Migration 98: which Agent looks after which project directories and Agent sessions, and the work an Agent
-// handed to a session (bot-links.ts). The main Agent is a row in agent_roles (role='main'), not a column here.
+// handed to a session (bot-links.ts).
 export const botLinkSchema = `
 CREATE TABLE IF NOT EXISTS bot_projects (
   id TEXT PRIMARY KEY,

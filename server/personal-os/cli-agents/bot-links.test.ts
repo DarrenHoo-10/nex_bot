@@ -1,6 +1,6 @@
 // Which Agent looks after which Agent sessions (project directories, explicit links), the main Agent, the
 // cli.* rules that follow from them, and dispatches: a titled cli.send, its result coming back to the Agent,
-// cli.review and cli.assign. Everything runs in a temp directory against a fake model and simulated devices;
+// cli.review. Everything runs in a temp directory against a fake model and simulated devices;
 // no real session, assistant or model is touched.
 import { mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -187,11 +187,6 @@ describe("paths, arguments and the wake-up text", () => {
     expect(() => validateCliToolArgs("cli.review", { key, verdict: "needs_user", text: "要不要继续？" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.review", { key, verdict: "needs_user", text: "x".repeat(1001) })).toThrow();
     expect(() => validateCliToolArgs("cli.review", { key, verdict: "maybe" })).toThrow();
-    expect(() => validateCliToolArgs("cli.assign", { botId: "b", key })).not.toThrow();
-    expect(() => validateCliToolArgs("cli.assign", { botId: "b", deviceId: "dev-1", cwd: "/w" })).not.toThrow();
-    expect(() => validateCliToolArgs("cli.assign", { botId: "b", deviceId: "dev-1", cwd: "rel" })).toThrow();
-    expect(() => validateCliToolArgs("cli.assign", { botId: "b", key, deviceId: "dev-1" })).toThrow();
-    expect(() => validateCliToolArgs("cli.assign", { key })).toThrow();
   });
 
   it("writes a fixed wake-up text", () => {
@@ -245,30 +240,19 @@ describe("migration 98", () => {
   });
 });
 
-describe("the main Agent", () => {
-  it("is one Agent at a time, listed first, named in the directory and cleared on archive", async () => {
+describe("no main Agent", () => {
+  it("lists Agents by creation order, gives none a role and ignores the old main flag", async () => {
     const f = await fixture();
     const a = f.bot("甲"), b = f.bot("乙");
-    expect(f.links.mainBotId()).toBeNull();
-    expect(f.app.agents.contacts().every((contact) => contact.is_main === 0)).toBe(true);
-    f.links.setMain(b);
-    expect(f.links.mainBotId()).toBe(b);
-    expect(f.app.agents.contacts()[0]).toMatchObject({ id: b, is_main: 1 });
-    expect(f.app.agents.contacts().find((contact) => contact.id === a)?.is_main).toBe(0);
-    expect(directory(f.app.store).find((entry) => entry.id === b)).toMatchObject({ role: "main" });
-    expect(directory(f.app.store).find((entry) => entry.id === a)).not.toHaveProperty("role");
-    const before = directory(f.app.store)[0].directory_version;
-
-    f.links.setMain(a);
-    expect(f.links.mainBotId()).toBe(a);
-    expect(f.app.store.all("SELECT bot_id FROM agent_roles WHERE role='main'")).toEqual([{ bot_id: a }]);
     expect(f.app.agents.contacts().map((contact) => contact.id)).toEqual([a, b]);
-    expect(directory(f.app.store)[0].directory_version).not.toBe(before);
-
-    f.archive(a);
-    expect(f.links.mainBotId()).toBeNull();
+    expect(f.app.agents.contacts().every((contact) => !("is_main" in contact))).toBe(true);
+    expect(directory(f.app.store).every((entry) => !("role" in entry))).toBe(true);
+    // a 0.9.94 client may still create with `main: true` or call /api/bots/main
+    const created = await f.http("bots", { name: "丙", main: true });
+    expect(created.status).toBe(200);
     expect(f.app.store.get("SELECT bot_id FROM agent_roles WHERE role='main'")).toBeUndefined();
-    expect(() => f.links.setMain(a)).toThrow("目标 Agent 不存在或已停用");
+    expect((await f.http("bots/main", { botId: a })).status).not.toBe(200);
+    expect(f.app.store.get("SELECT bot_id FROM agent_roles WHERE role='main'")).toBeUndefined();
   }, 60_000);
 });
 
@@ -321,7 +305,6 @@ describe("cli.* rules for Agents", () => {
     const a = f.bot("甲"), b = f.bot("乙"), m = f.bot("总管"), n = f.bot("散人");
     f.links.addProject(a, d1.id, "/w/app");
     f.links.addProject(b, d1.id, "/w/app/api");
-    f.links.setMain(m);
     const [k1, k2, k3] = [d1.key("s1"), d1.key("s2"), d1.key("s3")];
     const start = (cwd: string) => ({ action: "cli.start", deviceId: d1.id, engine: "claude", cwd });
 
@@ -339,20 +322,20 @@ describe("cli.* rules for Agents", () => {
     await f.job(a, "rules-a");
     expect(f.result("a-list").sessions).toEqual([expect.objectContaining({ key: k1, owner: { botId: a, name: "甲" } })]);
     expect(f.result("a-list").total).toBe(1);
-    expect(f.result("a-start-b").error).toBe("该目录在 乙 负责的项目内，请用 agent.delegate 交给 乙，或请主 Bot 用 cli.assign 转交");
+    expect(f.result("a-start-b").error).toBe("该目录在 乙 负责的项目内，请用 agent.delegate 交给 乙，或请用户在 Agent 区更换负责的 Agent");
     expect(f.result("a-start-out").error).toBe("该目录不在你负责的项目内");
     const fresh = f.result("a-start").key as string;
     expect(f.result("a-start")).toEqual({ started: true, key: fresh });
     expect(f.app.store.get("SELECT bot_id,origin FROM bot_cli_sessions WHERE session_key=?", fresh)).toEqual({ bot_id: a, origin: "started" });
     expect(f.call("a-read-b")?.status).toBe("succeeded");
-    expect(f.result("a-send-b").error).toBe("该会话由 乙 负责，请用 agent.delegate 交给 乙，或请主 Bot 用 cli.assign 转交");
-    expect(f.result("a-stop-b").error).toBe("该会话由 乙 负责，请用 agent.delegate 交给 乙，或请主 Bot 用 cli.assign 转交");
+    expect(f.result("a-send-b").error).toBe("该会话由 乙 负责，请用 agent.delegate 交给 乙，或请用户在 Agent 区更换负责的 Agent");
+    expect(f.result("a-stop-b").error).toBe("该会话由 乙 负责，请用 agent.delegate 交给 乙，或请用户在 Agent 区更换负责的 Agent");
     expect(f.result("a-send-own")).toEqual({ sent: true, key: k1 });
     expect(d1.ops("start")).toHaveLength(1);
     expect(d1.ops("send").map((op) => op.args.ref)).toEqual(["claude:s1"]);
     expect(d1.ops("interrupt")).toHaveLength(0);
 
-    // the main Agent and an Agent without projects see every session, each naming who is responsible
+    // Agents without projects see every session, each naming who is responsible
     f.fake.scripts.push(f.tool("m-list", { action: "cli.list" }), f.say("好"));
     await f.job(m, "rules-m");
     const listed = f.result("m-list").sessions as Array<Record<string, any>>;
@@ -460,12 +443,11 @@ describe("dispatches", () => {
     expect(wakes()).toHaveLength(1);
   }, 90_000);
 
-  it("reworks twice at most, then hands a question to the main Agent", async () => {
+  it("reworks twice at most, then shows a question for the user in the dispatching Agent's chat", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/lib")]);
-    const a = f.bot("甲"), m = f.bot("总管");
-    f.links.setMain(m);
-    const k1 = d1.key("s1"), k2 = d1.key("s2");
+    const a = f.bot("甲");
+    const k1 = d1.key("s1");
 
     f.fake.scripts.push(f.tool("r-send", { action: "cli.send", key: k1, text: "给查询加缓存", title: "加缓存", doneWhen: ["命中率超过 90%"] }), f.say("已派"));
     await f.chat(a, "派活", "rework-1");
@@ -502,7 +484,7 @@ describe("dispatches", () => {
     expect(d1.ops("send")).toHaveLength(3);
     expect(f.fake.requests.some((request) => request.body.includes("还可返工 0 次"))).toBe(true);
     const asked = f.app.store.all("SELECT * FROM agent_messages WHERE source_key LIKE 'cli-dispatch-question:%'");
-    expect(asked).toEqual([expect.objectContaining({ bot_id: m, content: `甲 需要你决定（加缓存）：${question}` })]);
+    expect(asked).toEqual([expect.objectContaining({ bot_id: a, content: `需要你决定（加缓存）：${question}` })]);
     await f.idle(a);
 
     // the answer goes in with an untitled send and the dispatch runs again
@@ -511,70 +493,17 @@ describe("dispatches", () => {
     expect(f.result("r-answer")).toEqual({ sent: true, key: k1, dispatchId });
     expect(f.dispatch(dispatchId)).toMatchObject({ status: "running", question: null, rework_count: 2 });
 
-    // the main Agent's own question is not echoed back to it
-    f.fake.scripts.push(f.tool("m-send", { action: "cli.send", key: k2, text: "查一下日志", title: "查日志" }), f.say("已派"));
-    await f.chat(m, "派活", "main-1");
-    const own = String(f.result("m-send").dispatchId);
-    f.fake.scripts.push(f.tool("m-ask", { action: "cli.review", key: k2, verdict: "needs_user", text: "要不要清空日志？" }), f.say("交给用户"));
-    d1.replies["claude:s2"] = "日志有 3GB";
-    d1.turn("s2", 1);
-    expect(await f.settled("m-ask")).toBe("succeeded");
-    expect(f.dispatch(own)?.status).toBe("needs_user");
-    expect(f.app.store.all("SELECT id FROM agent_messages WHERE source_key LIKE ?", `cli-dispatch-question:${own}:%`)).toHaveLength(0);
   }, 120_000);
 });
 
-describe("cli.assign", () => {
-  it("lets only the main Agent move a session or a project to another Agent", async () => {
-    const f = await fixture();
-    const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/lib")]);
-    const a = f.bot("甲"), b = f.bot("乙"), m = f.bot("总管"), n = f.bot("散人");
-    f.links.setMain(m);
-    const pa = f.links.addProject(a, d1.id, "/w/app");
-    const k1 = d1.key("s1"), k2 = d1.key("s2");
-    const open = await f.links.send({ bot_id: a, task_id: null, conversation_id: null }, k1, { text: "做", title: "甲的单" }, async () => undefined);
-
-    f.fake.scripts.push(f.tool("n-assign", { action: "cli.assign", botId: b, key: k1 }), f.say("不行"));
-    await f.job(n, "assign-n");
-    expect(f.result("n-assign").error).toBe("只有主 Bot 能用 cli.assign 转交会话或项目");
-    expect(f.links.ownerOf(k1)?.botId).toBe(a);
-
-    f.fake.scripts.push(
-      f.tool("m-assign-session", { action: "cli.assign", botId: b, key: k1 }),
-      f.tool("m-assign-project", { action: "cli.assign", botId: b, deviceId: d1.id, cwd: "/w/app/" }),
-      f.tool("m-assign-new", { action: "cli.assign", botId: n, deviceId: d1.id, cwd: "/w/lib" }),
-      f.tool("m-assign-bad", { action: "cli.assign", botId: "no-such-agent", key: k2 }),
-      f.say("已转交"),
-    );
-    await f.job(m, "assign-m");
-    expect(f.result("m-assign-session")).toEqual({ assigned: true, key: k1, botId: b });
-    expect(f.links.ownerOf(k1)).toEqual({ botId: b, origin: "assigned" });
-    expect(f.dispatch(String(open.dispatchId))?.status).toBe("cancelled");
-    expect(f.result("m-assign-project")).toEqual({ assigned: true, projectId: pa, botId: b, deviceId: d1.id, cwd: "/w/app" });
-    expect(f.links.projectsOf(a)).toEqual([]);
-    expect(f.links.projectsOf(b).map((project) => project.id)).toEqual([pa]);
-    expect(f.result("m-assign-new")).toMatchObject({ assigned: true, botId: n, cwd: "/w/lib" });
-    expect(f.links.ownerOf(k2)).toMatchObject({ botId: n, origin: "project" });
-    expect(f.result("m-assign-bad").error).toBe("目标 Agent 不存在或已停用");
-    expect(f.app.store.all("SELECT id FROM audit_records WHERE action='cli.assign'")).toHaveLength(3);
-  }, 90_000);
-});
-
 describe("HTTP", () => {
-  it("reads and writes the main Agent, projects and session links", async () => {
+  it("reads and writes projects and session links", async () => {
     const f = await fixture();
     const d1 = await f.connect("机器一", [wire("s1", "/w/app"), wire("s2", "/w/other")]);
     const k1 = d1.key("s1"), k2 = d1.key("s2");
 
-    const created = await f.http("bots", { name: "总管", main: true });
-    expect(created.status).toBe(200);
-    const m = String(created.data.id);
-    expect(f.links.mainBotId()).toBe(m);
-    expect((await f.http("bots", { name: "坏", main: "yes" })).status).toBe(400);
+    const m = String((await f.http("bots", { name: "总管" })).data.id);
     const a = String((await f.http("bots", { name: "甲" })).data.id);
-    expect(f.links.mainBotId()).toBe(m);
-    expect(await f.http("bots/main", { botId: a })).toEqual({ status: 200, data: { ok: true } });
-    expect(f.links.mainBotId()).toBe(a);
 
     const added = await f.http("bots/projects/add", { botId: a, deviceId: d1.id, cwd: "/w/app/", label: "App" });
     expect(added.status).toBe(200);
@@ -593,8 +522,8 @@ describe("HTTP", () => {
 
     const state = await f.http("state");
     const bots = state.data.bots as Array<Record<string, any>>;
-    expect(bots[0]).toMatchObject({ id: a, is_main: 1, projects: [{ id: projectId, deviceId: d1.id, cwd: "/w/app", label: "App" }] });
-    expect(bots.find((bot) => bot.id === m)).toMatchObject({ is_main: 0, projects: [] });
+    expect(bots.find((bot) => bot.id === a)).toMatchObject({ projects: [{ id: projectId, deviceId: d1.id, cwd: "/w/app", label: "App" }] });
+    expect(bots.find((bot) => bot.id === m)).toMatchObject({ projects: [] });
 
     expect(await f.http("bots/sessions/unlink", { key: k2 })).toEqual({ status: 200, data: { ok: true } });
     const after = await f.http("bots/links?botId=" + encodeURIComponent(a));
@@ -639,14 +568,10 @@ describe("HTTP", () => {
     try {
       const denied = { status: 403, data: { error: "此账号没有管理 Agent 关联的权限" } };
       expect(await f.http("bots/links?botId=" + encodeURIComponent(a), undefined, memberToken)).toEqual(denied);
-      expect(await f.http("bots/main", { botId: a }, memberToken)).toEqual(denied);
       expect(await f.http("bots/projects/add", { botId: a, deviceId: d1.id, cwd: "/w/other" }, memberToken)).toEqual(denied);
       expect(await f.http("bots/projects/remove", { id: projectId }, memberToken)).toEqual(denied);
       expect(await f.http("bots/sessions/link", { botId: a, key: d1.key("s2") }, memberToken)).toEqual(denied);
       expect(await f.http("bots/sessions/unlink", { key: d1.key("s2") }, memberToken)).toEqual(denied);
-      const beforeCount = f.app.store.all("SELECT id FROM bots").length;
-      expect(await f.http("bots", { name: "篡位主助手", main: true }, memberToken)).toEqual(denied);
-      expect(f.app.store.all("SELECT id FROM bots")).toHaveLength(beforeCount);
       const memberStateHttp = await f.http("state", undefined, memberToken);
       expect(memberStateHttp.status).toBe(200);
       expect((memberStateHttp.data.bots as Array<Record<string, any>>).find((bot) => bot.id === a)).not.toHaveProperty("projects");
@@ -662,8 +587,7 @@ describe("review fixes", () => {
     const d1 = await f.connect("机器一", [
       wire("s1", "/w/app"), wire("s2", "/w/app/api"), wire("s3", "/w/lib"), wire("s4", "/w/other"),
     ]);
-    const a = f.bot("甲"), b = f.bot("乙"), m = f.bot("总管");
-    f.links.setMain(m);
+    const a = f.bot("甲"), b = f.bot("乙");
     const L = f.links;
     const [k1, k2, k3, k4] = [d1.key("s1"), d1.key("s2"), d1.key("s3"), d1.key("s4")];
     const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
@@ -701,13 +625,15 @@ describe("review fixes", () => {
       status: "running", sent_at: at, created_at: at, updated_at: at,
     });
 
-    // 1e. moveProject (cli.assign project) cancels previous project owner's dispatch.
-    L.assign(caller(m), { botId: b, deviceId: d1.id, cwd: "/w/app" });
+    // 1e. Linking the session to another Agent cancels the previous project owner's dispatch.
+    L.link(b, k1, "linked");
     expect(f.dispatch(String(projDispatch.dispatchId))?.status).toBe("cancelled");
     expect(f.dispatch(ghostId)?.status).toBe("running");
 
     // 1f. removeProject cancels the removed project owner's active dispatch (including needs_user).
-    const remDispatch = await L.send(caller(b), k1, { text: "继续", title: "移除前单", shareDir: true }, deliver);
+    L.unlink(k1);
+    expect(L.ownerOf(k1)?.botId).toBe(a);
+    const remDispatch = await L.send(caller(a), k1, { text: "继续", title: "移除前单", shareDir: true }, deliver);
     f.app.store.run("UPDATE bot_cli_dispatches SET status='needs_user',question='问' WHERE id=?", String(remDispatch.dispatchId));
     L.removeProject(pa);
     expect(f.dispatch(String(remDispatch.dispatchId))?.status).toBe("cancelled");
@@ -785,7 +711,7 @@ describe("review fixes", () => {
       wire("s3", "/w/restart", "idle"),
       wire("s4", "/w/reuse", "idle"),
     ]);
-    const a = f.bot("甲"), m = f.bot("总管");
+    const a = f.bot("甲");
     const hooks = {
       systemInput: (botId: string, conversationId: string | null, content: string, sourceKey: string, sessionId?: string, display?: string) =>
         f.app.agents.systemInput(botId, conversationId, content, sourceKey, sessionId, display),
@@ -795,7 +721,6 @@ describe("review fixes", () => {
     };
     const fast = new BotLinks(f.app.store, f.app.cliHub, hooks, 30, 80);
     cleanups.push(() => fast.close());
-    fast.setMain(m);
     const caller = (botId: string) => ({ bot_id: botId, task_id: null, conversation_id: null });
     const deliver = async () => undefined;
 
@@ -973,8 +898,7 @@ describe("review fixes", () => {
   it("injects linkRole for private owner/delegated tasks and hides it from public topics (#4, #5)", async () => {
     const f = await fixture();
     const d1 = await f.connect("私人电脑", [wire("s1", "/Users/alice/private-repo")]);
-    const a = f.bot("甲"), m = f.bot("总管");
-    f.links.setMain(m);
+    const a = f.bot("甲");
     f.links.addProject(a, d1.id, "/Users/alice/private-repo", "私密仓库");
 
     const ownerConv = f.app.agents.mainConversation(a);

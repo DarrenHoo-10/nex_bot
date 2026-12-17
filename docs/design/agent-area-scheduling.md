@@ -1,6 +1,6 @@
 # Agent 区多会话调度与任务总览
 
-状态：开发中（分支 `feat/main-bot-agent-link`，第三期）。前两期见 `main-bot-agent-link.md`、`agent-area-attention.md`。
+状态：开发中（分支 `feat/main-bot-agent-link`，第三期）。前两期见 `bot-agent-link.md`、`agent-area-attention.md`。
 
 ## 一、调度修正
 

@@ -1,6 +1,8 @@
 # Agent 区：关注排序、负责 Bot 与输入避让（第二期）
 
-第一期见 [main-bot-agent-link.md](main-bot-agent-link.md)。本期让 Agent 区按「哪件事要用户处理」组织会话，并把会话的负责 Bot 和派活状态放到 Agent 区里。Web 和 Apple 端（iOS、Mac）都已实现。
+第一期见 [bot-agent-link.md](bot-agent-link.md)。本期让 Agent 区按「哪件事要用户处理」组织会话，并把会话的负责 Bot 和派活状态放到 Agent 区里。Web 和 Apple 端（iOS、Mac）都已实现。
+
+> 2026-12-17 修订（用户决定）：「需要关注」区在界面上撤回，Agent 区顶部恢复原来的「进行中」（正在运行和等你授权的会话），去掉状态筛选、「全部已读」、新结果蓝点、行上的负责 Bot 头像与状态标签，打开会话不再上报已读，Agent 角标恢复为等你处理的会话数。保留：会话负责条、会话菜单里的「更换负责 Bot」「取消派活」、固定会话、速览、任务页、输入避让。Core 的关注计算与 `cli_session_attention` 表保留但界面不再用其阶段排序，下文第 1–3 节关于排序、筛选和已读的部分只作历史记录。
 
 ## 1. 关注阶段
 
@@ -116,7 +118,7 @@
 
 ### Apple 端（iOS、Mac）
 - 行为与 Web 相同，界面在 `Shared/AgentSessionsView.swift`、`AgentSessionDetail.swift` 和 `AgentAttentionViews.swift`，纯逻辑在 NexClientKit 的 `CliAttention.swift`。
-- 选择负责 Bot 用弹出列表，主 Bot 排在第一，不列出当前负责的 Bot。
+- 选择负责 Bot 用弹出列表，按创建顺序排列，不列出当前负责的 Bot。
 - 已读条件里的「页面可见」对应 iOS 场景处于前台，「窗口有焦点」对应 Mac 窗口为 key window。
 - 键盘：两端都是 ⌥⌘↓ / ⌥⌘↑，在新建会话页屏蔽。iOS 在列表页由列表响应，进入会话后由会话页响应。
 - Agent 角标依次取：实时推送的 `needsYou`、状态里的 `cliAgents.needsYou`、旧 Core 的等待数。

@@ -1,5 +1,5 @@
 // Assistant broker tools for Agent sessions: cli.list, cli.read, cli.start,
-// cli.send, cli.interrupt, cli.review and cli.assign. The bot is the actor, so the
+// cli.send, cli.interrupt and cli.review. The bot is the actor, so the
 // same device checks, operation records and audit rows as the web client apply.
 // Which Agent may drive which session, and the dispatches a titled cli.send opens,
 // are decided in bot-links.ts.
@@ -155,12 +155,6 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         links?.link(botId, started.key, "started");
         return { started: true, key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}) };
       }
-      if (action === "cli.assign") {
-        if (!links) throw new Error("能力尚未配置");
-        const assigned = links.assign(call, args);
-        store.audit("cli.assign", typeof args.key === "string" ? "cli_session" : "device", typeof args.key === "string" ? args.key : String(args.deviceId), { ...detail, to: String(args.botId) });
-        return assigned;
-      }
       const key = String(args.key);
       const isTaskStopped = (): boolean => {
         const taskId = typeof call.task_id === "string" && call.task_id ? call.task_id : "";
@@ -211,7 +205,7 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
       await hub.interrupt(actor, key);
       return { interrupted: true, key };
     } catch (error) {
-      return failure(error, action !== "cli.list" && action !== "cli.read" && action !== "cli.assign");
+      return failure(error, action !== "cli.list" && action !== "cli.read");
     }
   };
 }

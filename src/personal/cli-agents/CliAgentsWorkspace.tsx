@@ -12,8 +12,7 @@ import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
-import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen } from "./api";
-import type { CliAttentionView } from "./attention";
+import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions } from "./api";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -155,27 +154,6 @@ function SideDraftComposer(props: ComposerProps) {
     {preview && <div className="cli-transcript"><EchoMessage {...preview}/></div>}
     <Composer {...props} onUploadPreview={setPreview}/>
   </section>;
-}
-
-function useSeen(view: CliAttentionView | undefined) {
-  const seen = useRef(new Set<string>());
-  const key = view?.key, since = view?.since, phase = view?.phase;
-  useEffect(() => {
-    if (!key || since === undefined || (phase !== "done" && phase !== "error")) return;
-    const result = JSON.stringify([key, since]);
-    const read = () => {
-      if (document.visibilityState !== "visible" || !document.hasFocus() || seen.current.has(result)) return;
-      seen.current.add(result);
-      void markSeen({ key }).catch(() => { seen.current.delete(result); });
-    };
-    read();
-    window.addEventListener("focus", read);
-    document.addEventListener("visibilitychange", read);
-    return () => {
-      window.removeEventListener("focus", read);
-      document.removeEventListener("visibilitychange", read);
-    };
-  }, [key, since, phase]);
 }
 
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
@@ -582,8 +560,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     if (peek && (!active || showingSettings || !peekSession)) setPeek(null);
   }, [peek, active, showingSettings, peekSession]);
   const paneAttention = paneSession ? attention?.byKey.get(paneSession.key) : undefined;
-  const paneVisible = active && !showingSettings && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected));
-  useSeen(paneVisible ? paneAttention : undefined);
   useEffect(() => {
     if (!active || desktop?.platform !== "android") return;
     // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture;
@@ -615,7 +591,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
         bots={bots}
         onChangeOwner={changeOwner}
         onCancelDispatch={confirmCancelDispatch}
-        onReadAll={() => { void markSeen({ all: true }).catch(() => undefined); }}
         onVisibleOrder={keys => { visibleOrder.current = keys; }}
         emptyMessage={reading ?? (!groups.length && !error ? "还没有电脑接入" : undefined)}
         selectedKey={showingSettings || creating ? null : selectedKey}

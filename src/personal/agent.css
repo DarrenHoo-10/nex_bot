@@ -1876,7 +1876,6 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .rk-workspace .bot-link-remove { width: 26px; height: 26px; flex: 0 0 26px; }
 .rk-workspace .bot-link-empty { margin: 0 2px; font-size: 12px; color: var(--muted-foreground); }
 .rk-workspace .bot-link-error { margin: 0 2px; font-size: 12px; color: var(--destructive); overflow-wrap: anywhere; }
-.rk-workspace .bot-link-muted { font-size: 12.5px; color: var(--muted-foreground); }
 .rk-workspace .bot-link-form {
   display: grid; gap: 8px; min-width: 0; padding: 12px;
   border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--card);
@@ -1892,10 +1891,3 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .rk-workspace button.bot-link-candidate:hover:not(:disabled) { border-color: var(--border-hover); background: var(--secondary); }
 .bot-link-candidate-title { flex: 0 1 auto; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
 .bot-link-candidate-cwd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-foreground); }
-.bot-link-main-field { display: grid; justify-items: start; gap: 6px; }
-/* Contact list: the 主 mark sits right after the main Agent's name. */
-.rk-workspace .contact-item-heading strong:has(+ .bot-link-main-badge) { flex: 0 1 auto; }
-.rk-workspace .bot-link-main-badge {
-  flex: none; margin-inline-end: auto; padding: 0 6px; border-radius: 999px;
-  background: var(--brand-soft); color: var(--brand-ink); font-size: 11px; font-weight: 550; line-height: 18px;
-}

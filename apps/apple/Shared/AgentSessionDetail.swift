@@ -227,9 +227,6 @@ private extension CliItem {
 /// or the Workspace Inspector (Git / Activity / Notes / Side Chats). Aligned to Windows/Web.
 struct AgentSessionDetail: View {
     @Environment(\.scenePhase) private var scenePhase
-    #if os(macOS)
-    @Environment(\.controlActiveState) private var controlActiveState
-    #endif
     let model: CliAgentsModel
     let workspace: WorkspaceStore
     let key: CliSessionKey
@@ -276,28 +273,12 @@ struct AgentSessionDetail: View {
     @State private var teamPanelOpen = false
     @State private var minimizedRequestID: String?
     @State private var dismissedRequests: Set<String> = []
-    @State private var detailVisible = false
     @State private var ownerPickerOpen = false
     @State private var queuedOwnerBot: Bot?
     @State private var confirmingReassignBot: Bot?
     @State private var confirmingUnlink = false
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var ownerActionError = ""
-
-    private struct SeenTrigger: Equatable {
-        let key: CliSessionKey
-        let phase: CliAttentionPhase?
-        let since: Int?
-        let active: Bool
-    }
-
-    private var isWindowKey: Bool {
-        #if os(macOS)
-        controlActiveState == .key
-        #else
-        true
-        #endif
-    }
 
     /// A session being started shows as itself at once; the computer starts it in the background.
     private var launch: CliLaunch? { model.launches.first { $0.key == key } }
@@ -346,9 +327,6 @@ struct AgentSessionDetail: View {
     }
 
     var body: some View {
-        let attentionView = CliLaunches.isLaunchKey(key) ? nil : model.attention?.byKey[key]
-        let canMarkSeen = detailVisible && model.selectedKey == key && scenePhase == .active && isWindowKey && !CliLaunches.isLaunchKey(key)
-        let seenTrigger = SeenTrigger(key: key, phase: attentionView?.phase, since: attentionView?.since, active: canMarkSeen)
         Group {
             if let session {
                 content(session)
@@ -358,16 +336,10 @@ struct AgentSessionDetail: View {
             }
         }
         .onAppear {
-            detailVisible = true
             model.openSession(key)
         }
         .onDisappear {
-            detailVisible = false
             model.closeSession(key)
-        }
-        .onChange(of: seenTrigger, initial: true) { _, trigger in
-            guard trigger.active, let view = model.attention?.byKey[trigger.key] else { return }
-            model.markSeenIfNeeded(view)
         }
         .task(id: key) {
             guard !CliLaunches.isLaunchKey(key) else { return }

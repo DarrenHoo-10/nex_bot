@@ -178,7 +178,7 @@ describe("Agent attention snapshots", () => {
   const bots: CliAgentsWorkspaceProps["bots"] = [
     { id: "other", name: "小林" },
     { id: owner.botId, name: owner.name, bot: { id: owner.botId, name: owner.name } },
-    { id: "main", name: "主理人", bot: { id: "main", name: "主理人", is_main: 1 } },
+    { id: "main", name: "主理人", bot: { id: "main", name: "主理人" } },
   ];
   const dispatch: CliAttentionDispatch = {
     id: "d1", botId: owner.botId, title: "核对导航", status: "running", reworkCount: 0, doneWhen: ["能切换会话", "可用键盘"],
@@ -205,112 +205,42 @@ describe("Agent attention snapshots", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); });
 
-  it("retains 进行中 until attention arrives, then renders phases and owners in both copies", async () => {
-    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "返修", "验收", "空闲"].map(row);
+  it("keeps 进行中 for running and waiting sessions after attention arrives, without owner or phase marks on rows", async () => {
+    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲"].map(row);
     rows[4].state = "running";
+    rows[1].state = "waiting";
     await mount({ devices: [device()], sessions: rows }, undefined, { bots });
     await act(async () => socket.open());
-    expect(container.querySelector('.na-active[aria-label="进行中"]')).toBeTruthy();
-    expect(head().title).toBe("收起进行中");
-    expect(pinned()).toEqual(["运行"]);
+    expect(pinned()).toEqual(["待处理", "运行"]);
     await push(
       view(rows[0], "error", { owner }), view(rows[1], "needs_you"),
       view(rows[2], "decide", { owner, dispatch: { ...dispatch, status: "needs_user", question: "继续吗？" } }),
       view(rows[3], "done"), view(rows[4], "working"), view(rows[5], "dispatched", { dispatch, owner }),
-      view(rows[6], "dispatched", { dispatch: { ...dispatch, id: "d2", reworkCount: 1 }, owner }),
-      view(rows[7], "reviewing", { dispatch: { ...dispatch, id: "d3", status: "reviewing" }, owner }),
-      view(rows[8], "idle", { owner: { ...owner, botId: "missing", name: "兰兰" } }),
+      view(rows[6], "idle", { owner }),
     );
-    expect(container.querySelector('.na-active[aria-label="需要关注"]')).toBeTruthy();
-    expect(head().title).toBe("收起需要关注");
-    // expanded, the heading counts the rows; folded, it counts what needs the user
-    expect(head().querySelector("small")?.textContent).toBe("8");
-    expect(pinned()).not.toContain("空闲");
-    for (const scope of [".na-active", ".cli-device"]) {
-      const item = (title: string) => container.querySelector(`${scope} .cli-row-main[title="${title}"]`)!;
-      const avatar = item("故障").querySelector('[title="阿青 负责"]');
-      expect(avatar?.getAttribute("aria-label")).toBe("阿青 负责");
-      expect(avatar?.querySelector<HTMLElement>(".agent-glyph")?.style.width).toBe("16px");
-      for (const [title, tone, label] of [
-        ["故障", "failed", "出错"], ["待处理", "waiting", "等你处理"], ["决策", "waiting", "待你决定"],
-        ["执行", "bot", "派活中"], ["返修", "bot", "返工 1/2"], ["验收", "muted", "待验收"],
-      ]) expect(item(title).querySelector(`.cli-waiting-tag[data-tone="${tone}"]`)?.textContent).toBe(label);
-      expect(item("运行").querySelector(".cli-waiting-tag")).toBeNull();
-      expect(item("完成").querySelector(".cli-waiting-tag")).toBeNull();
-      expect(item("完成").querySelector('[aria-label="有新结果"]')).toBeTruthy();
-    }
-    expect(container.querySelector('.cli-device [title="兰兰 负责"]')?.textContent).toBe("兰");
-    await click(head());
-    expect(head().querySelector('[data-tone="waiting"]')).toBeTruthy();
-    expect(head().querySelector("small")?.textContent).toBe("3");
-    expect(head().title).toBe("展开需要关注");
-    await push(view(rows[3], "done"), view(rows[4], "working"));
-    expect(head().querySelector('[aria-label="有新结果"]')).toBeTruthy();
+    expect(container.querySelector('.na-active[aria-label="进行中"]')).toBeTruthy();
+    expect(head().title).toBe("收起进行中");
+    // newest activity first, as before attention existed
+    expect(pinned()).toEqual(["待处理", "运行"]);
     expect(head().querySelector("small")?.textContent).toBe("2");
-    await click(button("全部已读"));
-    expect(bodies("cli-agents/seen")).toEqual([{ all: true }]);
-    await push();
-    expect(button("全部已读")).toBeNull();
     expect(container.querySelector(".na-owner-avatar")).toBeNull();
+    expect(container.querySelector('[aria-label="有新结果"]')).toBeNull();
+    expect(container.querySelector('.cli-waiting-tag[data-tone="bot"]')).toBeNull();
+    expect(button("全部已读")).toBeNull();
+    await click(head());
+    expect(head().title).toBe("展开进行中");
+    expect(head().querySelector('[data-tone="waiting"]')).toBeTruthy();
+    expect(head().querySelector("small")?.textContent).toBe("2");
   });
 
-  it("sorts by rank and newest phase, pins the selection and retains legacy active rows", async () => {
-    const [a,b,c,d,e,archived,side] = ["甲","乙","丙","丁","戊","归档","侧聊"].map(row);
-    e.state = "running";
-    archived.archived = true;
-    await mount({ devices: [device()], sessions: [a,b,c,d,e,archived,side],
-      workbench: [{ id: "side", sessionKey: side.key, kind: "side", title: side.title, archived: false, version: 1 }] });
-    await act(async () => socket.open());
-    await push(view(c, "reviewing"), view(b, "done"), view(a, "done", { since: 200 }),
-      view(archived, "error"), view(side, "needs_you"));
-    expect(pinned()).toEqual(["甲","乙","戊","丙"]);
-    await click(container.querySelector('.na-active [title="乙"]'));
-    await push(view(b, "reviewing"), view(d, "error"), view(a, "done"), view(c, "needs_you"));
-    expect(pinned()).toEqual(["丁","乙","丙","甲","戊"]);
-    await click(container.querySelector('.na-active [title="丁"]'));
-    expect(pinned()).toEqual(["丁","丙","甲","戊","乙"]);
-    await click(container.querySelector('.na-active [title="乙"]'));
-    await push(view(b, "error"));
-    expect(pinned()).toEqual(["戊","乙"]);
-  });
-
-  it("marks each visible result once per since, only in a focused foreground pane", async () => {
+  it("does not mark results seen when a focused pane shows them", async () => {
     const s = row("结果");
-    await mount({ devices: [device()], sessions: [s] }, s.key, { sidebarList: false });
-    await act(async () => socket.open());
-    const done = view(s, "done");
-    vi.mocked(document.hasFocus).mockReturnValue(true);
-    await push(done);
-    expect(bodies("cli-agents/seen")).toEqual([]);
-    vi.mocked(document.hasFocus).mockReturnValue(false);
-    await click(container.querySelector(".na-active .cli-row-main"));
-    expect(bodies("cli-agents/seen")).toEqual([]);
-    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-    vi.mocked(document.hasFocus).mockReturnValue(true);
-    await act(async () => { window.dispatchEvent(new Event("focus")); });
-    expect(bodies("cli-agents/seen")).toEqual([]);
-    visibility.mockReturnValue("visible");
-    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
-    await push(done);
-    await act(async () => { window.dispatchEvent(new Event("focus")); });
-    await click(button("返回会话列表"));
-    await click(container.querySelector(".na-active .cli-row-main"));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }]);
-    await push(view(s, "needs_you", { since: 200 }));
-    await push(view(s, "error", { since: 300 }));
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
-  });
-
-  it("retries a failed seen on the next focus without an error banner", async () => {
-    const s = row("重试");
     await mount({ devices: [device()], sessions: [s] }, s.key);
     await act(async () => socket.open());
     vi.mocked(document.hasFocus).mockReturnValue(true);
-    post.mockRejectedValueOnce(new Error("offline"));
     await push(view(s, "done"));
-    expect(container.querySelector(".cli-banner")).toBeNull();
     await act(async () => { window.dispatchEvent(new Event("focus")); });
-    expect(bodies("cli-agents/seen")).toEqual([{ key: s.key }, { key: s.key }]);
+    expect(bodies("cli-agents/seen")).toEqual([]);
   });
 
   it("starts reporting the main draft only when the connected Core supports attention", async () => {
@@ -360,11 +290,11 @@ describe("Agent attention snapshots", () => {
     }
   });
 
-  it("keeps default avatar color stable by creation order when main Bot changes (#19)", async () => {
+  it("keeps default avatar color stable by creation order when the list order changes (#19)", async () => {
     const { defaultAppearance, firstCreatedBotId } = await import("../../../shared/personal-appearance");
-    const first = { id: "bot-first", created_at: 1000, is_main: 0 };
-    const second = { id: "bot-second", created_at: 2000, is_main: 1 };
-    // Even though second is pinned first in the list as main Bot, firstCreatedBotId still picks bot-first.
+    const first = { id: "bot-first", created_at: 1000 };
+    const second = { id: "bot-second", created_at: 2000 };
+    // Even when second is listed first, firstCreatedBotId still picks bot-first.
     const sorted = [second, first];
     const anchor = firstCreatedBotId(sorted);
     expect(anchor).toBe("bot-first");
@@ -391,7 +321,7 @@ describe("Agent attention snapshots", () => {
     expect([...bar.querySelectorAll("li")].map(item => item.textContent)).toEqual(dispatch.doneWhen);
     await click(button("会话操作", bar));
     await click(button("改由…负责", bar));
-    expect([...bar.querySelectorAll(".na-owner-choice")].map(item => item.textContent)).toEqual(["主理人", "小林"]);
+    expect([...bar.querySelectorAll(".na-owner-choice")].map(item => item.textContent)).toEqual(["小林", "主理人"]);
     await click(button("主理人", bar));
     expect(container.querySelector("dialog")?.textContent).toContain("更换负责 Bot");
     expect(container.querySelector("dialog")?.textContent).toContain("当前派活会被取消，改由 主理人 负责？");
@@ -438,7 +368,7 @@ describe("Agent attention snapshots", () => {
     expect(container.querySelector(".cli-banner")?.textContent).toContain("关联失败");
     await push(view(s, "dispatched", { owner, dispatch }));
     expect(container.querySelector("button.na-owner-name")).toBeNull();
-    await click(container.querySelector(".na-active .na-more"));
+    await click(container.querySelector(".cli-device .na-more"));
     await click(button("改由…负责", menu()));
     await click(button("小林", menu()));
     await click(button("取消", container.querySelector("dialog")!));
@@ -448,6 +378,8 @@ describe("Agent attention snapshots", () => {
   it.each(["MacIntel", "Win32"])("cycles through distinct visible rows on %s, respecting folds and IME", async platform => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
     const [a,b,c,d] = ["甲","乙","丙","丁"].map(row);
+    b.state = "waiting";
+    c.state = "running";
     await mount({ devices: [device()], sessions: [a,b,c,d] }, b.key);
     await act(async () => socket.open());
     await push(view(b, "needs_you"), view(c, "working"));

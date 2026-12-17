@@ -91,8 +91,8 @@ struct ContactsList: View {
                             if g.pinned.isEmpty && g.rest.isEmpty && !collapsed {
                                 VStack(spacing: 8) {
                                     Text("你的 Agent 会出现在这里").font(Theme.font(12)).foregroundStyle(Theme.muted)
-                                    Button { AgentUI.shared.createMainBot() } label: {
-                                        Text("创建主 Bot").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
+                                    Button { AgentUI.shared.createAgent() } label: {
+                                        Text("创建第一个 Agent").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.brandInk).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -115,13 +115,13 @@ struct ContactsList: View {
         .frame(maxHeight: .infinity)
         .modifier(AgentSheetsHost(workspace: workspace))
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
-        .sheet(item: Bindable(AgentUI.shared).createHub, onDismiss: {
+        .sheet(isPresented: Bindable(AgentUI.shared).showCreateHub, onDismiss: {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
                 groupTarget = NativeGroupTarget(id: id)
             }
-        }) { launch in
-            CreateHubSheet(workspace: workspace, initialMode: launch.initialMode, main: launch.isMain) { id in
+        }) {
+            CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
                 ui.page = .conversation
                 preferences.selectedAgentID = id
                 workspace.select(id)
@@ -238,7 +238,7 @@ struct ContactsList: View {
                 .overlay(shape.strokeBorder(searchFocused ? Theme.borderStrong : .clear, lineWidth: 0.5))
                 .overlay(shape.stroke(searchFocused ? Theme.wash : .clear, lineWidth: 3))
 
-                RailIconButton(symbol: "plus", label: "新建") { AgentUI.shared.createHub = .menu }
+                RailIconButton(symbol: "plus", label: "新建") { AgentUI.shared.showCreateHub = true }
                     .disabled(workspace.state == nil)
             }
             .padding(.bottom, WorkspaceDirectory.gap)
@@ -308,14 +308,14 @@ struct ContactsList: View {
                 }
                 .buttonStyle(TonePressStyle(.row))
                 .help(collapsed ? bot.name : "")
-                .accessibilityLabel(bot.isMain ? "\(bot.name)，主 Bot" : bot.name)
+                .accessibilityLabel(bot.name)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
     }
 
     private var dockAdd: some View {
-        RailIconButton(symbol: "plus", label: "新建", size: 36) { AgentUI.shared.createHub = .menu }
+        RailIconButton(symbol: "plus", label: "新建", size: 36) { AgentUI.shared.showCreateHub = true }
             .disabled(workspace.state == nil)
             .padding(.top, 4)
     }
@@ -550,7 +550,6 @@ struct ContactRow: View {
                         .font(Theme.font(14, weight: selected ? .semibold : .medium))
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
-                    if bot.isMain { MainBotBadge() }
                     Spacer(minLength: 4)
                     ZStack(alignment: .trailing) {
                         if let at = bot.lastMessageAt {

@@ -76,7 +76,6 @@ public enum ToolLabels {
         "cli.send": "发给 Agent 会话",
         "cli.interrupt": "中断 Agent 会话",
         "cli.review": "验收派活",
-        "cli.assign": "转交会话或项目",
         "plan.propose": "提出任务计划",
     ]
     static let phrases: [String: String] = [
@@ -137,7 +136,6 @@ public enum ToolLabels {
         "cli.send": "正在发给 Agent 会话",
         "cli.interrupt": "正在中断 Agent 会话",
         "cli.review": "正在验收派活",
-        "cli.assign": "正在转交",
     ]
     static let approvalTitles: [String: String] = [
         "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明",

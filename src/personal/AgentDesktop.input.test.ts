@@ -299,34 +299,6 @@ it("opens assistant details from its own button and switches assistants only aft
   expect(fixture.api.mock.calls.some(([route]) => route.startsWith("agents/messages?bot=other"))).toBe(true);
 });
 
-it("opens the main Agent once at startup and then keeps the user's pick", async () => {
-  state = { ...state, bots: [{ id: "main", name: "总管", instructions: "", is_main: 1 }, ...state.bots] };
-  await act(async () => { root.render(createElement(AgentDesktop, { key: "main-agent" })); });
-  expect(localStorage.getItem("nexbot.selectedAgent")).toBe("main");
-  expect(container.querySelector('.contact-item[data-agent="main"] .bot-link-main-badge')?.getAttribute("aria-label")).toBe("主 Bot");
-  expect(container.querySelector('.contact-item[data-agent="agent"] .bot-link-main-badge')).toBeNull();
-  await act(async () => { container.querySelector<HTMLButtonElement>('.contact-item[data-agent="agent"]')!.click(); });
-  await act(async () => { window.dispatchEvent(new Event("focus")); });
-  expect(localStorage.getItem("nexbot.selectedAgent")).toBe("agent");
-});
-
-it("opens the main Agent without loading or marking the previous Agent's messages read", async () => {
-  vi.spyOn(document, "hasFocus").mockReturnValue(true);
-  state = { ...state, bots: [
-    { ...state.bots[0], unread_count: 1 },
-    { id: "main", name: "总管", instructions: "", is_main: 1 },
-  ] };
-  const message = { id: "m1", seq: 9, role: "assistant", kind: "message", content: "未读消息", created_at: 100 };
-  const fallback = fixture.api.getMockImplementation()!;
-  fixture.api.mockClear().mockImplementation(async (route: string) => route.startsWith("agents/messages?")
-    ? { messages: [message], sync, streaming: [], hasMore: false } : fallback(route));
-  expect(localStorage.getItem("nexbot.selectedAgent")).toBe("agent");
-  await act(async () => { root.render(createElement(AgentDesktop, { key: "main-unread" })); });
-  expect(fixture.api.mock.calls.some(([route]) => route.startsWith("agents/messages?bot=agent&"))).toBe(false);
-  expect(fixture.api).not.toHaveBeenCalledWith("agents/read", expect.objectContaining({ botId: "agent" }));
-  expect(fixture.api).toHaveBeenCalledWith("agents/read", { botId: "main", seq: 9, conversationId: undefined });
-});
-
 it("opens an Agent session from the inspector in the Agent area", async () => {
   vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 1; addEventListener() {} removeEventListener() {} send() {} close() {} });
   vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ devices: [], sessions: [], requests: [], runs: [], workbench: [], queues: [] }), { status: 200, headers: { "Content-Type": "application/json" } }));
@@ -355,23 +327,24 @@ it("opens an Agent session from the inspector in the Agent area", async () => {
   } finally { window.removeEventListener("nex-cli-select", listen); }
 });
 
-it("guides an empty workspace to create its main Agent", async () => {
+it("guides an empty workspace to create its first Agent", async () => {
   state = { ...state, bots: [] };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "no-agents" })); });
-  expect(container.querySelector(".welcome h1")?.textContent).toBe("创建你的主 Bot");
-  expect(container.querySelector(".sidebar-empty button")?.textContent).toBe("创建主 Bot");
+  expect(container.querySelector(".welcome h1")?.textContent).toBe("创建你的第一个 Agent");
+  expect(container.querySelector(".sidebar-empty button")?.textContent).toBe("创建第一个 Agent");
   await act(async () => { container.querySelector<HTMLButtonElement>(".welcome button.primary")!.click(); });
   const dialog = container.querySelector("dialog.create-hub-dialog")!;
-  expect(dialog.getAttribute("aria-label")).toBe("创建主 Bot");
+  expect(dialog.getAttribute("aria-label")).toBe("创建助手");
   const name = dialog.querySelector<HTMLInputElement>('input[name="name"]')!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "总管");
     name.dispatchEvent(new Event("input", { bubbles: true }));
   });
   const fallback = fixture.api.getMockImplementation()!;
-  fixture.api.mockImplementation(async (route: string) => route === "bots" ? { id: "new-main" } : fallback(route));
+  fixture.api.mockImplementation(async (route: string) => route === "bots" ? { id: "new-agent" } : fallback(route));
   await act(async () => { dialog.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
-  expect(fixture.api).toHaveBeenCalledWith("bots", expect.objectContaining({ name: "总管", main: true }));
+  expect(fixture.api).toHaveBeenCalledWith("bots", expect.objectContaining({ name: "总管" }));
+  expect(fixture.api.mock.calls.find(([route]) => route === "bots")?.[1]).not.toHaveProperty("main");
 });
 
 describe("Personal composer (Web, Electron and Android WebView)", () => {

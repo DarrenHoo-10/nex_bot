@@ -1,33 +1,28 @@
 import XCTest
 @testable import NexClientKit
 
-// Main Bot and Bot ↔ Agent session links (docs/design/main-bot-agent-link.md).
+// Bot ↔ Agent session links (docs/design/main-bot-agent-link.md).
 final class BotLinksTests: XCTestCase {
     private func decode<T: Decodable>(_ type: T.Type, _ object: Any) throws -> T {
         try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: object))
     }
 
-    func testBotMainFlagProjectsAndNeedsYou() throws {
+    func testBotProjectsAndWaitingCount() throws {
         let state: [String: Any] = [
             "sync": ["coreId": "c", "bootId": "b"],
             "bots": [
-                ["id": "b1", "name": "总管", "is_main": 1, "projects": []],
-                ["id": "b2", "name": "前端", "is_main": 0, "projects": [["id": "p1", "deviceId": "d1", "cwd": "/data/proj/nexbot", "label": "NexBot"]]],
+                ["id": "b1", "name": "总管", "projects": []],
+                ["id": "b2", "name": "前端", "projects": [["id": "p1", "deviceId": "d1", "cwd": "/data/proj/nexbot", "label": "NexBot"]]],
                 ["id": "b3", "name": "旧 Core"],
             ],
-            "cliAgents": ["waiting": 1, "running": 0, "needsYou": 3],
+            "cliAgents": ["waiting": 1, "running": 0],
         ]
         let decoded = try decode(WorkspaceState.self, state)
-        XCTAssertEqual(decoded.bots.map(\.isMain), [true, false, false])
         XCTAssertEqual(decoded.bots[0].projects, [])
         XCTAssertEqual(decoded.bots[1].projects?.first?.cwd, "/data/proj/nexbot")
         XCTAssertEqual(decoded.bots[1].projects?.first?.title, "NexBot")
         XCTAssertNil(decoded.bots[2].projects, "older Cores and other accounts have no projects")
-        XCTAssertEqual(decoded.cliAgents?.needsYou, 3)
-        XCTAssertEqual(decoded.cliAgents?.badge, 3)
-        let old = try decode(CliAgentsSummary.self, ["waiting": 2, "running": 1])
-        XCTAssertNil(old.needsYou)
-        XCTAssertEqual(old.badge, 2, "older Cores fall back to waiting")
+        XCTAssertEqual(decoded.cliAgents?.waiting, 1)
     }
 
     func testLinksViewDecodesSessionsCandidatesAndGoneRows() throws {
@@ -79,10 +74,10 @@ final class BotLinksTests: XCTestCase {
         XCTAssertFalse(BotDispatch.Status.cancelled.isOpen)
     }
 
-    func testFirstCreatedBotIdIgnoresMainPromotionOrder() {
-        let newerMain = Bot(row: ["id": "b-main", "name": "总管", "is_main": .number(1), "created_at": .number(2000)])
-        let olderFirst = Bot(row: ["id": "b-old", "name": "初始", "is_main": .number(0), "created_at": .number(1000)])
-        XCTAssertEqual(Bot.firstCreatedID(in: [newerMain, olderFirst]), "b-old")
+    func testFirstCreatedBotIdIgnoresListOrder() {
+        let newer = Bot(row: ["id": "b-new", "name": "总管", "created_at": .number(2000)])
+        let olderFirst = Bot(row: ["id": "b-old", "name": "初始", "created_at": .number(1000)])
+        XCTAssertEqual(Bot.firstCreatedID(in: [newer, olderFirst]), "b-old")
         let legacyA = Bot(row: ["id": "legacy-1", "name": "一"])
         let legacyB = Bot(row: ["id": "legacy-2", "name": "二"])
         XCTAssertEqual(Bot.firstCreatedID(in: [legacyA, legacyB]), "legacy-1")
@@ -105,18 +100,13 @@ final class BotLinksTests: XCTestCase {
         core.handle { request in
             switch request.path {
             case "/api/bots/links": .json(["projects": [], "sessions": [], "candidates": [], "devices": []])
-            case "/api/bots", "/api/bots/projects/add": .json(["id": "new-1"])
+            case "/api/bots/projects/add": .json(["id": "new-1"])
             default: .json(["ok": true])
             }
         }
         let client = core.client()
         _ = try await client.botLinks(botId: "b2")
         XCTAssertEqual(core.recorded("/api/bots/links").first?.query, "botId=b2")
-        let mainID = try await client.createMainBot(name: "总管")
-        XCTAssertEqual(mainID, "new-1")
-        XCTAssertEqual(core.recorded("/api/bots").first?.json["main"] as? Bool, true)
-        try await client.setMainBot(botId: "b2")
-        XCTAssertEqual(core.recorded("/api/bots/main").first?.json["botId"] as? String, "b2")
         let projectID = try await client.addBotProject(botId: "b2", deviceId: "d1", cwd: " /data/proj/nexbot ", label: " ")
         XCTAssertEqual(projectID, "new-1")
         let add = core.recorded("/api/bots/projects/add").first?.json ?? [:]
@@ -188,13 +178,13 @@ final class BotLinksTests: XCTestCase {
     }
 
     @MainActor
-    func testWorkspaceStoreMainBotActionsAnd403Handling() async throws {
+    func testWorkspaceStoreLinkActionsAnd403Handling() async throws {
         let core = StubCore()
         core.handle { request in
             switch request.path {
             case "/api/state":
-                return .json(["sync": syncJSON(), "bots": [["id": "b1", "name": "总管", "is_main": 1]]])
-            case "/api/bots", "/api/bots/projects/add":
+                return .json(["sync": syncJSON(), "bots": [["id": "b1", "name": "总管"]]])
+            case "/api/bots/projects/add":
                 return .json(["id": "b1"])
             case "/api/bots/links":
                 return .json(["error": "此账号没有管理 Agent 关联的权限"], status: 403)
@@ -203,20 +193,12 @@ final class BotLinksTests: XCTestCase {
             }
         }
         let store = WorkspaceStore(client: core.client())
-        let createdID = try await store.createMainAgent(name: "总管", instructions: "默认入口")
-        XCTAssertEqual(createdID, "b1")
-        XCTAssertEqual(core.recorded("/api/bots").first?.json["main"] as? Bool, true)
-        XCTAssertEqual(store.bots.first?.isMain, true)
-
-        try await store.setMainBot(botID: "b1")
-        XCTAssertEqual(core.recorded("/api/bots/main").first?.json["botId"] as? String, "b1")
-
         let projectID = try await store.addBotProject(botID: "b1", deviceId: "d1", cwd: "/srv/app", label: "主站")
         XCTAssertEqual(projectID, "b1")
         try await store.removeBotProject(id: "p1")
         try await store.linkBotSession(botID: "b1", key: "d1:claude:s1")
         try await store.unlinkBotSession(key: "d1:claude:s1")
-        XCTAssertEqual(core.recorded("/api/state").count, 6)
+        XCTAssertEqual(core.recorded("/api/state").count, 4)
 
         do {
             _ = try await store.botLinks(botID: "b1")

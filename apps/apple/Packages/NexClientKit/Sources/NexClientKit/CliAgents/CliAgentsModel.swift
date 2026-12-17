@@ -76,8 +76,6 @@ public final class CliAgentsModel {
     }
     /// Deduplicated session keys currently visible in the session list, for keyboard stepping.
     @ObservationIgnored public var visibleSessionKeys: [CliSessionKey] = []
-    @ObservationIgnored private var seenTracker = CliAttentionSeenTracker()
-    @ObservationIgnored private var seenGeneration = 0
     public private(set) var deletedKeys: Set<CliSessionKey> = []
     private var pendingRemovals: [CliSessionKey: UUID] = [:]
     public var removalError: String?
@@ -398,8 +396,6 @@ public final class CliAgentsModel {
         setWorkbench([]); setTeams([])
         attention = nil
         clearBoard()
-        seenGeneration &+= 1
-        seenTracker.reset()
         visibleSessionKeys = []
         for task in launchTasks.values { task.cancel() }
         launchTasks.removeAll(); launches.removeAll(); launchedFrom.removeAll(); echoes.removeAll()
@@ -588,29 +584,6 @@ public final class CliAgentsModel {
     }
 
     // MARK: Attention & owner links
-
-    /// Sends `POST /api/cli-agents/seen { key }` once per `(key, since)` for `.done` / `.error`.
-    /// Rolls back on failure so the next focus / foreground transition retries silently.
-    @discardableResult
-    public func markSeenIfNeeded(_ view: CliAttentionView) -> Task<Void, Never>? {
-        guard authorized, !CliLaunches.isLaunchKey(view.key), let token = seenTracker.begin(view) else { return nil }
-        let gen = seenGeneration
-        let client = clientProvider()
-        return Task { [weak self] in
-            do {
-                try await client.markSeen(key: token.key)
-            } catch {
-                guard let self, self.seenGeneration == gen else { return }
-                self.seenTracker.rollback(token)
-            }
-        }
-    }
-
-    /// Marks every unread session result seen (`POST /api/cli-agents/seen { all: true }`).
-    public func markAllSeen() async {
-        guard authorized else { return }
-        try? await clientProvider().markAllSeen()
-    }
 
     /// Assigns `botId` as the responsible Bot for `key` (`POST /api/bots/sessions/link`).
     public func linkOwner(key: CliSessionKey, botId: String) async throws {
