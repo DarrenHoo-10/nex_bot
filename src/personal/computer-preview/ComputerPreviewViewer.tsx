@@ -51,9 +51,12 @@ import "./computer-preview.css";
 
 export const STOP_REQUEST_TIMEOUT_MS = 10_000;
 export const STOP_CONFIRM_TIMEOUT_MS = 8_000;
-const RESYNC_MIN_INTERVAL_MS = 2_000;
+export const RESYNC_BASE_COOLDOWN_MS = 2_000;
+export const RESYNC_MAX_COOLDOWN_MS = 8_000;
 const SESSION_CHECK_TIMEOUT_MS = 5_000;
 const TASK_STATUS_TIMEOUT_MS = 5_000;
+
+const inFlightStopRequests = new Map<string, Promise<void>>();
 
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden");
@@ -80,14 +83,46 @@ async function defaultCheckSession(): Promise<SessionCheckResult> {
   }
 }
 
-async function defaultCheckTaskStatus(taskId: string): Promise<string | undefined> {
+async function defaultCheckTaskStatus(taskId: string, signal?: AbortSignal): Promise<string | undefined> {
+  if (signal?.aborted) return undefined;
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = globalThis.setTimeout(() => controller.abort(), TASK_STATUS_TIMEOUT_MS);
   try {
-    const res = await api<State>("state?view=summary", undefined, createTimeoutSignal(TASK_STATUS_TIMEOUT_MS));
+    const res = await api<State>("state?view=summary", undefined, controller.signal);
     const task = res.tasks?.find((item) => String(item.id) === taskId);
     return task?.status !== undefined && task.status !== null ? String(task.status) : undefined;
   } catch {
     return undefined;
+  } finally {
+    globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
+}
+
+function getOrStartStopRequest(
+  taskId: string,
+  onCancelTask?: (taskId: string) => Promise<unknown>,
+): Promise<void> {
+  const existing = inFlightStopRequests.get(taskId);
+  if (existing) return existing;
+  const cancel = onCancelTask ?? ((id: string) => api("cancel", { taskId: id }));
+  let req: Promise<void>;
+  try {
+    req = Promise.resolve(cancel(taskId)) as Promise<void>;
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  inFlightStopRequests.set(taskId, req);
+  void req
+    .finally(() => {
+      if (inFlightStopRequests.get(taskId) === req) {
+        inFlightStopRequests.delete(taskId);
+      }
+    })
+    .catch(() => undefined);
+  return req;
 }
 
 function terminalEndReason(status: string | undefined): ViewerEndReason | undefined {
@@ -482,11 +517,14 @@ export function ComputerPreviewViewer({
   const decodingRef = useRef<{ url: string; img: HTMLImageElement; epoch: number; deviceId?: string } | null>(null);
   const pendingFrameRef = useRef<{ frame: ViewerFrame; epoch: number; deviceId?: string } | null>(null);
   const disposedRef = useRef(false);
-  const stopAbortRef = useRef<AbortController | null>(null);
+  const statusCheckAbortRef = useRef<AbortController | null>(null);
   const stopRequestTimerRef = useRef<number | undefined>(undefined);
   const stopConfirmTimerRef = useRef<number | undefined>(undefined);
   const stopAttemptRef = useRef(0);
   const lastResyncAtRef = useRef<number | undefined>(undefined);
+  const decodeFailureCountRef = useRef(0);
+  const resyncPendingRef = useRef(false);
+  const resyncTimerRef = useRef<number | undefined>(undefined);
   const notifiedExpiredRef = useRef(false);
 
   const clearStopTimers = useCallback(() => {
@@ -498,9 +536,20 @@ export function ComputerPreviewViewer({
       window.clearTimeout(stopConfirmTimerRef.current);
       stopConfirmTimerRef.current = undefined;
     }
-    if (stopAbortRef.current) {
-      stopAbortRef.current.abort();
-      stopAbortRef.current = null;
+    if (statusCheckAbortRef.current) {
+      statusCheckAbortRef.current.abort();
+      statusCheckAbortRef.current = null;
+    }
+  }, []);
+
+  const clearPendingResync = useCallback((resetBackoff: boolean) => {
+    if (resyncTimerRef.current !== undefined) {
+      window.clearTimeout(resyncTimerRef.current);
+      resyncTimerRef.current = undefined;
+    }
+    resyncPendingRef.current = false;
+    if (resetBackoff) {
+      decodeFailureCountRef.current = 0;
     }
   }, []);
 
@@ -545,12 +594,44 @@ export function ComputerPreviewViewer({
     clearDisplayedFrame();
     dispatchState({ type: "frame_cleared" });
     const now = Date.now();
-    if (lastResyncAtRef.current === undefined || now - lastResyncAtRef.current >= RESYNC_MIN_INTERVAL_MS) {
+    const cooldownMs = Math.min(
+      RESYNC_MAX_COOLDOWN_MS,
+      RESYNC_BASE_COOLDOWN_MS * 2 ** Math.max(0, Math.min(decodeFailureCountRef.current - 1, 2)),
+    );
+    const elapsed =
+      lastResyncAtRef.current === undefined
+        ? Number.POSITIVE_INFINITY
+        : Math.max(0, now - lastResyncAtRef.current);
+    if (elapsed >= cooldownMs) {
+      clearPendingResync(false);
       if (streamRef.current?.requestResync()) {
         lastResyncAtRef.current = now;
+        decodeFailureCountRef.current += 1;
       }
+      return;
     }
-  }, [clearDisplayedFrame, dispatchState]);
+    resyncPendingRef.current = true;
+    if (resyncTimerRef.current === undefined) {
+      const delayMs = Math.max(1, cooldownMs - elapsed);
+      resyncTimerRef.current = window.setTimeout(() => {
+        resyncTimerRef.current = undefined;
+        if (
+          disposedRef.current ||
+          !resyncPendingRef.current ||
+          !streamRef.current ||
+          stateRef.current.viewerStatus !== "live"
+        ) {
+          resyncPendingRef.current = false;
+          return;
+        }
+        resyncPendingRef.current = false;
+        if (streamRef.current.requestResync()) {
+          lastResyncAtRef.current = Date.now();
+          decodeFailureCountRef.current += 1;
+        }
+      }, delayMs);
+    }
+  }, [clearDisplayedFrame, clearPendingResync, dispatchState]);
 
   const startDecode = useCallback(
     (frame: ViewerFrame, expectedDeviceId: string | undefined, epoch: number) => {
@@ -576,6 +657,7 @@ export function ComputerPreviewViewer({
           stateRef.current.viewerStatus === "live" &&
           stateRef.current.deviceId === expectedDeviceId;
         if (canDisplay) {
+          clearPendingResync(true);
           const previous = displayedUrlRef.current;
           displayedUrlRef.current = url;
           if (previous && previous !== url) {
@@ -614,7 +696,7 @@ export function ComputerPreviewViewer({
       img.onerror = () => finish(false);
       img.src = url;
     },
-    [dispatchState, handleDecodeFailure, revokeUrl],
+    [clearPendingResync, dispatchState, handleDecodeFailure, revokeUrl],
   );
 
   const enqueueFrame = useCallback(
@@ -641,6 +723,7 @@ export function ComputerPreviewViewer({
     disposedRef.current = true;
     stopAttemptRef.current += 1;
     clearStopTimers();
+    clearPendingResync(true);
     decodeEpochRef.current += 1;
     pendingFrameRef.current = null;
     if (decodingRef.current) {
@@ -654,12 +737,13 @@ export function ComputerPreviewViewer({
     }
     ownedBlobUrlsRef.current.clear();
     staleBlobUrlsRef.current.clear();
-  }, [clearStopTimers]);
+  }, [clearPendingResync, clearStopTimers]);
 
   useEffect(() => {
     disposedRef.current = false;
     notifiedExpiredRef.current = false;
     lastResyncAtRef.current = undefined;
+    clearPendingResync(true);
     let unsubscribe: (() => void) | null = null;
     let delayTicker: number | undefined;
 
@@ -672,6 +756,7 @@ export function ComputerPreviewViewer({
 
     const stopActiveStream = (markIdle: boolean) => {
       clearDelayTicker();
+      clearPendingResync(true);
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;
@@ -707,6 +792,7 @@ export function ComputerPreviewViewer({
             if (event.phase === "closed" && event.code === CLOSE_UNAUTHORIZED) {
               stopAttemptRef.current += 1;
               clearStopTimers();
+              clearPendingResync(true);
               stopActiveStream(false);
               clearDisplayedFrame();
               setStopError("");
@@ -727,6 +813,7 @@ export function ComputerPreviewViewer({
             if (isPreviewEnded(stateRef.current)) {
               stopAttemptRef.current += 1;
               clearStopTimers();
+              clearPendingResync(true);
               clearDelayTicker();
               setStopError("");
               setDelayed(false);
@@ -768,6 +855,7 @@ export function ComputerPreviewViewer({
             if (isPreviewEnded(stateRef.current)) {
               stopAttemptRef.current += 1;
               clearStopTimers();
+              clearPendingResync(true);
               clearDelayTicker();
               setStopError("");
               setDelayed(false);
@@ -819,6 +907,7 @@ export function ComputerPreviewViewer({
       notifiedExpiredRef.current = true;
       stopAttemptRef.current += 1;
       clearStopTimers();
+      clearPendingResync(true);
       stopActiveStream(false);
       clearDisplayedFrame();
       setStopError("");
@@ -864,6 +953,7 @@ export function ComputerPreviewViewer({
     handleDecodeFailure,
     cancelInFlightDecode,
     clearDisplayedFrame,
+    clearPendingResync,
     clearStopTimers,
     cleanupResources,
     dispatchState,
@@ -893,15 +983,28 @@ export function ComputerPreviewViewer({
 
   const reconcileTerminalTask = useCallback(
     async (attempt: number): Promise<boolean> => {
-      const checkStatus = onCheckTaskStatus ?? (!onCancelTask ? defaultCheckTaskStatus : undefined);
-      if (!checkStatus) return false;
+      if (!onCheckTaskStatus && onCancelTask) return false;
+      statusCheckAbortRef.current?.abort();
+      const controller = new AbortController();
+      statusCheckAbortRef.current = controller;
       let status: string | undefined;
       try {
-        status = await checkStatus(taskId);
+        status = onCheckTaskStatus
+          ? await onCheckTaskStatus(taskId)
+          : await defaultCheckTaskStatus(taskId, controller.signal);
       } catch {
-        return false;
+        return controller.signal.aborted;
+      } finally {
+        if (statusCheckAbortRef.current === controller) {
+          statusCheckAbortRef.current = null;
+        }
       }
-      if (disposedRef.current || stopAttemptRef.current !== attempt || stateRef.current.viewerStatus === "ended") {
+      if (
+        controller.signal.aborted ||
+        disposedRef.current ||
+        stopAttemptRef.current !== attempt ||
+        stateRef.current.viewerStatus === "ended"
+      ) {
         return true;
       }
       const reason = terminalEndReason(status);
@@ -911,6 +1014,7 @@ export function ComputerPreviewViewer({
         message: { type: "state", taskId, status: "ended", reason },
         now: Date.now(),
       });
+      clearPendingResync(true);
       cancelInFlightDecode();
       setStopError("");
       setDelayed(false);
@@ -919,28 +1023,47 @@ export function ComputerPreviewViewer({
       clearStopTimers();
       return true;
     },
-    [cancelInFlightDecode, clearStopTimers, dispatchState, onCancelTask, onCheckTaskStatus, taskId],
+    [cancelInFlightDecode, clearPendingResync, clearStopTimers, dispatchState, onCancelTask, onCheckTaskStatus, taskId],
   );
 
   const handleStop = useCallback(() => {
-    if (stateRef.current.viewerStatus === "ended" || stateRef.current.isStopping) return;
+    if (disposedRef.current || stateRef.current.viewerStatus === "ended" || stateRef.current.isStopping) return;
     const attempt = ++stopAttemptRef.current;
     clearStopTimers();
     setStopError("");
     dispatchState({ type: "stopping", stopping: true, accepted: false });
 
-    const controller = new AbortController();
-    stopAbortRef.current = controller;
+    let requestTimedOut = false;
     let settled = false;
 
-    const isStale = () =>
-      disposedRef.current || stopAttemptRef.current !== attempt || stateRef.current.viewerStatus === "ended";
+    const isAttemptStale = (targetAttempt: number) =>
+      disposedRef.current || stopAttemptRef.current !== targetAttempt || stateRef.current.viewerStatus === "ended";
+
+    const clearRequestTimer = () => {
+      if (stopRequestTimerRef.current !== undefined) {
+        window.clearTimeout(stopRequestTimerRef.current);
+        stopRequestTimerRef.current = undefined;
+      }
+    };
+
+    const startConfirmTimer = (confirmAttempt: number) => {
+      const confirmTimeout = stopConfirmTimeoutMs ?? STOP_CONFIRM_TIMEOUT_MS;
+      stopConfirmTimerRef.current = window.setTimeout(() => {
+        stopConfirmTimerRef.current = undefined;
+        if (isAttemptStale(confirmAttempt)) return;
+        void reconcileTerminalTask(confirmAttempt).then((ended) => {
+          if (ended || isAttemptStale(confirmAttempt)) return;
+          dispatchState({ type: "stopping", stopping: false, accepted: false });
+          setStopError("已发送停止请求，设备尚未确认停止，可重试。");
+        });
+      }, confirmTimeout);
+    };
 
     const failStop = async (error: unknown, timedOut: boolean) => {
-      if (isStale()) return;
+      if (isAttemptStale(attempt)) return;
       if (timedOut) {
         const ended = await reconcileTerminalTask(attempt);
-        if (ended || isStale()) return;
+        if (ended || isAttemptStale(attempt)) return;
       }
       dispatchState({ type: "stopping", stopping: false, accepted: false });
       setStopError(timedOut ? "停止请求超时，请重试" : userErrorText(error, "停止失败，请重试"));
@@ -949,50 +1072,31 @@ export function ComputerPreviewViewer({
     const requestTimeout = stopRequestTimeoutMs ?? STOP_REQUEST_TIMEOUT_MS;
     stopRequestTimerRef.current = window.setTimeout(() => {
       stopRequestTimerRef.current = undefined;
-      if (settled || isStale()) return;
-      settled = true;
-      controller.abort();
-      if (stopAbortRef.current === controller) {
-        stopAbortRef.current = null;
-      }
+      if (settled || isAttemptStale(attempt)) return;
+      requestTimedOut = true;
       void failStop(undefined, true);
     }, requestTimeout);
 
-    const cancel = onCancelTask ?? ((id: string) => api("cancel", { taskId: id }, controller.signal));
-    void cancel(taskId).then(
+    // 不向取消请求传递卸载或超时 AbortSignal，并复用同 taskId 的在途请求
+    const request = getOrStartStopRequest(taskId, onCancelTask);
+    void request.then(
       () => {
-        if (settled || isStale()) return;
+        if (settled || isAttemptStale(attempt)) return;
         settled = true;
-        if (stopRequestTimerRef.current !== undefined) {
-          window.clearTimeout(stopRequestTimerRef.current);
-          stopRequestTimerRef.current = undefined;
-        }
-        if (stopAbortRef.current === controller) {
-          stopAbortRef.current = null;
+        const confirmAttempt = requestTimedOut ? ++stopAttemptRef.current : attempt;
+        if (requestTimedOut) {
+          clearStopTimers();
+          setStopError("");
+        } else {
+          clearRequestTimer();
         }
         dispatchState({ type: "stopping", stopping: true, accepted: true });
-
-        const confirmTimeout = stopConfirmTimeoutMs ?? STOP_CONFIRM_TIMEOUT_MS;
-        stopConfirmTimerRef.current = window.setTimeout(() => {
-          stopConfirmTimerRef.current = undefined;
-          if (isStale()) return;
-          void reconcileTerminalTask(attempt).then((ended) => {
-            if (ended || isStale()) return;
-            dispatchState({ type: "stopping", stopping: false, accepted: false });
-            setStopError("已发送停止请求，设备尚未确认停止，可重试。");
-          });
-        }, confirmTimeout);
+        startConfirmTimer(confirmAttempt);
       },
       (error: unknown) => {
-        if (settled || isStale()) return;
+        if (settled || requestTimedOut || isAttemptStale(attempt)) return;
         settled = true;
-        if (stopRequestTimerRef.current !== undefined) {
-          window.clearTimeout(stopRequestTimerRef.current);
-          stopRequestTimerRef.current = undefined;
-        }
-        if (stopAbortRef.current === controller) {
-          stopAbortRef.current = null;
-        }
+        clearRequestTimer();
         void failStop(error, false);
       },
     );

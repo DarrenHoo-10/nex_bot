@@ -206,7 +206,7 @@ public struct ComputerPreviewState: Sendable, Equatable {
                 }
                 return
             }
-            if code == ComputerPreviewStream.tryAgainCode {
+            if code == ComputerPreviewStream.tryAgainCode || code == ComputerPreviewStream.overflowCode {
                 if !isEnded {
                     clearFrame()
                     app = nil
@@ -414,9 +414,133 @@ public struct ComputerPreviewState: Sendable, Equatable {
     }
 }
 
+/// Deduplicates in-flight `/api/cancel` requests per task ID so disconnecting a preview viewer
+/// or hitting the UI request timeout never aborts an already-dispatched stop HTTP call.
+@MainActor
+public final class ComputerPreviewStopCoordinator {
+    public static let shared = ComputerPreviewStopCoordinator()
+
+    private struct Entry {
+        let id: UInt64
+        let task: Task<Result<Void, Error>, Never>
+    }
+
+    private var nextID: UInt64 = 0
+    private var inFlight: [String: Entry] = [:]
+
+    public init() {}
+
+    /// Returns `true` when a cancel request for `taskID` is currently in flight.
+    public func isInFlight(taskID: String) -> Bool {
+        inFlight[taskID] != nil
+    }
+
+    /// Returns the currently in-flight cancel task for `taskID`, if any.
+    public func inFlightTask(for taskID: String) -> Task<Result<Void, Error>, Never>? {
+        inFlight[taskID]?.task
+    }
+
+    /// Reuses the existing in-flight stop task for `taskID`, or launches an unattached task that
+    /// is never cancelled by viewer teardown or caller timeouts and clears itself on completion.
+    public func enqueue(
+        taskID: String,
+        operation: @escaping @MainActor @Sendable () async throws -> Void
+    ) -> Task<Result<Void, Error>, Never> {
+        if let existing = inFlight[taskID] {
+            return existing.task
+        }
+        nextID &+= 1
+        let entryID = nextID
+        let task = Task<Result<Void, Error>, Never> { @MainActor [weak self] in
+            let result: Result<Void, Error>
+            do {
+                try await operation()
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            if self?.inFlight[taskID]?.id == entryID {
+                self?.inFlight.removeValue(forKey: taskID)
+            }
+            return result
+        }
+        inFlight[taskID] = Entry(id: entryID, task: task)
+        return task
+    }
+}
+
+/// Pure leading-plus-trailing `resync` throttle with bounded exponential backoff (2 s, 4 s, 8 s cap).
+public struct ComputerPreviewResyncBackoff: Sendable, Equatable {
+    public static let baseCooldown = 2.0
+    public static let maxCooldown = 8.0
+
+    public enum Decision: Sendable, Equatable {
+        case sendNow
+        case scheduleAfter(Double)
+        case alreadyScheduled
+    }
+
+    public private(set) var decodeFailureCount = 0
+    public private(set) var lastResyncAt: Double?
+    public private(set) var resyncPending = false
+
+    public init(decodeFailureCount: Int = 0, lastResyncAt: Double? = nil, resyncPending: Bool = false) {
+        self.decodeFailureCount = max(0, decodeFailureCount)
+        self.lastResyncAt = lastResyncAt
+        self.resyncPending = resyncPending
+    }
+
+    /// Cooldown window (seconds) after `count` consecutive resyncs without a valid frame: 2 s, 4 s, 8 s cap.
+    public static func cooldown(forFailureCount count: Int) -> Double {
+        let exponent = max(0, min(count - 1, 10))
+        return min(maxCooldown, baseCooldown * pow(2.0, Double(exponent)))
+    }
+
+    /// Current cooldown window in seconds.
+    public var currentCooldown: Double {
+        Self.cooldown(forFailureCount: decodeFailureCount)
+    }
+
+    /// Records a decode failure at `now`, returning whether to send immediately or schedule a trailing resync.
+    public mutating func recordFailure(now: Double) -> Decision {
+        if let lastResyncAt {
+            let elapsed = max(0, now - lastResyncAt)
+            let cooldown = currentCooldown
+            if elapsed < cooldown {
+                if resyncPending {
+                    return .alreadyScheduled
+                }
+                resyncPending = true
+                return .scheduleAfter(cooldown - elapsed)
+            }
+        }
+        resyncPending = false
+        lastResyncAt = now
+        decodeFailureCount += 1
+        return .sendNow
+    }
+
+    /// Marks the pending trailing `resync` as fired at `now`. Returns `false` if none was pending.
+    @discardableResult
+    public mutating func consumePendingResync(now: Double) -> Bool {
+        guard resyncPending else { return false }
+        resyncPending = false
+        lastResyncAt = now
+        decodeFailureCount += 1
+        return true
+    }
+
+    /// Clears pending trailing state and consecutive failure count (e.g. on valid frame, end, 4401, or disconnect).
+    public mutating func reset() {
+        resyncPending = false
+        decodeFailureCount = 0
+    }
+}
+
 /// Thread-safe FIFO control queue paired with a single-slot latest-frame buffer.
-private final class BoundedPreviewChannel: @unchecked Sendable {
-    private static let maxControlEvents = 512
+final class BoundedPreviewChannel: @unchecked Sendable {
+    static let maxControlEvents = 512
+    static let overflowCode = ComputerPreviewStream.overflowCode
 
     private enum PopResult {
         case event(ComputerPreviewStream.Event)
@@ -424,24 +548,37 @@ private final class BoundedPreviewChannel: @unchecked Sendable {
         case empty
     }
 
+    private enum StateCategory: Hashable {
+        case live
+        case waiting
+        case unsupported
+        case paused(ComputerPreviewPauseReason?)
+        case ended
+    }
+
     private struct State {
         var controls: [ComputerPreviewStream.Event] = []
         var latestFrame: ComputerViewerFrame?
-        var waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>?
+        var waiter: (token: UInt64, continuation: CheckedContinuation<ComputerPreviewStream.Event?, Never>)?
         var finished = false
         var waiterToken: UInt64 = 0
-        var cancelledToken: UInt64 = 0
+        var cancelledTokens: Set<UInt64> = []
     }
 
     private let lock = NSLock()
     private var state = State()
+
+    var controlCount: Int { lock.withLock { state.controls.count } }
+    var hasPendingFrame: Bool { lock.withLock { state.latestFrame != nil } }
+    var hasWaiter: Bool { lock.withLock { state.waiter != nil } }
+    var cancelledTokenCount: Int { lock.withLock { state.cancelledTokens.count } }
 
     func pushFrame(_ frame: ComputerViewerFrame) {
         let waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>? = lock.withLock {
             guard !state.finished else { return nil }
             if let existing = state.waiter, state.controls.isEmpty {
                 state.waiter = nil
-                return existing
+                return existing.continuation
             }
             state.latestFrame = frame
             return nil
@@ -449,7 +586,10 @@ private final class BoundedPreviewChannel: @unchecked Sendable {
         waiter?.resume(returning: .frame(frame))
     }
 
-    func pushControl(_ event: ComputerPreviewStream.Event) {
+    /// Enqueues a control event while strictly enforcing `maxControlEvents` (512).
+    /// Returns `true` when an uncompressible flood triggered overflow compaction.
+    @discardableResult
+    func pushControl(_ event: ComputerPreviewStream.Event) -> Bool {
         let dropsFrame: Bool
         switch event {
         case .link(.closed), .link(.reconnecting), .link(.idle):
@@ -460,15 +600,17 @@ private final class BoundedPreviewChannel: @unchecked Sendable {
             dropsFrame = false
         }
 
-        let waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>? = lock.withLock {
-            guard !state.finished else { return nil }
+        let outcome: (waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>?, overflowed: Bool) = lock.withLock {
+            guard !state.finished else { return (nil, false) }
             if dropsFrame {
                 state.latestFrame = nil
             }
             if let existing = state.waiter {
                 state.waiter = nil
-                return existing
+                return (existing.continuation, false)
             }
+            var overflowed = false
+            var entryToAppend = event
             if state.controls.count >= Self.maxControlEvents {
                 if let tickIndex = state.controls.firstIndex(where: {
                     if case .message(.tick) = $0 { return true }
@@ -480,22 +622,51 @@ private final class BoundedPreviewChannel: @unchecked Sendable {
                 }) {
                     state.controls.remove(at: evictIndex)
                 } else if !Self.isProtectedControl(event) {
-                    return nil
+                    return (nil, false)
+                } else if let linkIndex = Self.oldestSupersededReplaceable(
+                    in: state.controls,
+                    incoming: event,
+                    matching: Self.isLinkControl
+                ) {
+                    state.controls.remove(at: linkIndex)
+                } else if let stateIndex = Self.oldestSupersededReplaceable(
+                    in: state.controls,
+                    incoming: event,
+                    matching: Self.isStateControl
+                ) {
+                    state.controls.remove(at: stateIndex)
+                } else if let duplicateIndex = Self.oldestDuplicateStateIndex(
+                    in: state.controls,
+                    incoming: event
+                ) {
+                    state.controls.remove(at: duplicateIndex)
+                } else {
+                    overflowed = true
+                    state.latestFrame = nil
+                    while state.controls.count >= Self.maxControlEvents {
+                        let evictIndex = Self.oldestLowestPriorityIndex(in: state.controls)
+                        state.controls.remove(at: evictIndex)
+                    }
+                    if !Self.isHighPriority(event) {
+                        entryToAppend = .link(.closed(code: Self.overflowCode))
+                    }
                 }
             }
-            state.controls.append(event)
-            return nil
+            state.controls.append(entryToAppend)
+            return (nil, overflowed)
         }
-        waiter?.resume(returning: event)
+        outcome.waiter?.resume(returning: event)
+        return outcome.overflowed
     }
 
     func finish() {
         let waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>? = lock.withLock {
             state.finished = true
             state.latestFrame = nil
+            state.cancelledTokens.removeAll()
             let existing = state.waiter
             state.waiter = nil
-            return existing
+            return existing?.continuation
         }
         waiter?.resume(returning: nil)
     }
@@ -507,6 +678,7 @@ private final class BoundedPreviewChannel: @unchecked Sendable {
         case .empty: break
         }
         let token = allocateWaiterToken()
+        defer { clearCancelledToken(token) }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<ComputerPreviewStream.Event?, Never>) in
                 switch registerWaiter(continuation, token: token) {
@@ -525,6 +697,114 @@ private final class BoundedPreviewChannel: @unchecked Sendable {
         case .link, .message(.state): true
         default: false
         }
+    }
+
+    private static func isPrivacyState(_ state: ComputerViewerStateMessage) -> Bool {
+        state.status == .paused && (state.pauseReason == .screenLocked || state.pauseReason == .permission)
+    }
+
+    private static func isHighPriority(_ event: ComputerPreviewStream.Event) -> Bool {
+        switch event {
+        case .message(.state(let stateMsg)):
+            return stateMsg.status == .ended || isPrivacyState(stateMsg)
+        case .link(.closed(let code)):
+            return code == ComputerPreviewStream.unauthorizedCode || code == ComputerPreviewStream.tryAgainCode
+        default:
+            return false
+        }
+    }
+
+    private static func isOverflowMarker(_ event: ComputerPreviewStream.Event) -> Bool {
+        if case .link(.closed(let code)) = event, code == Self.overflowCode {
+            return true
+        }
+        return false
+    }
+
+    private static func isLinkControl(_ event: ComputerPreviewStream.Event) -> Bool {
+        if case .link = event { return true }
+        return false
+    }
+
+    private static func isStateControl(_ event: ComputerPreviewStream.Event) -> Bool {
+        if case .message(.state) = event { return true }
+        return false
+    }
+
+    private static func oldestSupersededReplaceable(
+        in controls: [ComputerPreviewStream.Event],
+        incoming: ComputerPreviewStream.Event,
+        matching predicate: (ComputerPreviewStream.Event) -> Bool
+    ) -> Int? {
+        guard let oldest = controls.firstIndex(where: {
+            predicate($0) && !isHighPriority($0) && !isOverflowMarker($0)
+        }) else {
+            return nil
+        }
+        if predicate(incoming) { return oldest }
+        let nextIndex = controls.index(after: oldest)
+        guard nextIndex < controls.endIndex else { return nil }
+        return controls[nextIndex...].contains(where: predicate) ? oldest : nil
+    }
+
+    private static func stateCategory(_ event: ComputerPreviewStream.Event) -> StateCategory? {
+        guard case .message(.state(let msg)) = event else { return nil }
+        switch msg.status {
+        case .live: return .live
+        case .waiting: return .waiting
+        case .unsupported: return .unsupported
+        case .paused: return .paused(msg.pauseReason)
+        case .ended: return .ended
+        }
+    }
+
+    private static func oldestDuplicateStateIndex(
+        in controls: [ComputerPreviewStream.Event],
+        incoming: ComputerPreviewStream.Event
+    ) -> Int? {
+        var seenLater: Set<StateCategory> = []
+        if let incomingCategory = stateCategory(incoming), incomingCategory != .ended {
+            seenLater.insert(incomingCategory)
+        }
+        var duplicateIndex: Int?
+        for index in controls.indices.reversed() {
+            guard let category = stateCategory(controls[index]), category != .ended else { continue }
+            if seenLater.contains(category) {
+                duplicateIndex = index
+            } else {
+                seenLater.insert(category)
+            }
+        }
+        return duplicateIndex
+    }
+
+    private static func overflowPriorityRank(_ event: ComputerPreviewStream.Event) -> Int {
+        switch event {
+        case .message(.state(let stateMsg)):
+            if stateMsg.status == .ended { return 5 }
+            if isPrivacyState(stateMsg) { return 3 }
+            return 1
+        case .link(.closed(let code)):
+            if code == ComputerPreviewStream.unauthorizedCode { return 4 }
+            if code == ComputerPreviewStream.tryAgainCode { return 2 }
+            if code == Self.overflowCode { return 0 }
+            return 1
+        default:
+            return 1
+        }
+    }
+
+    private static func oldestLowestPriorityIndex(in controls: [ComputerPreviewStream.Event]) -> Int {
+        var bestIndex = 0
+        var bestRank = overflowPriorityRank(controls[0])
+        for index in 1..<controls.count {
+            let rank = overflowPriorityRank(controls[index])
+            if rank < bestRank {
+                bestRank = rank
+                bestIndex = index
+            }
+        }
+        return bestIndex
     }
 
     private func popImmediate() -> PopResult {
@@ -552,26 +832,38 @@ private final class BoundedPreviewChannel: @unchecked Sendable {
         token: UInt64
     ) -> PopResult {
         lock.withLock {
-            if Task.isCancelled || state.cancelledToken == token { return .finished }
+            let wasCancelled = state.cancelledTokens.remove(token) != nil
+            if wasCancelled || Task.isCancelled { return .finished }
             if !state.controls.isEmpty { return .event(state.controls.removeFirst()) }
             if let frame = state.latestFrame {
                 state.latestFrame = nil
                 return .event(.frame(frame))
             }
             if state.finished { return .finished }
-            state.waiter = continuation
+            if state.waiter != nil { return .finished }
+            state.waiter = (token: token, continuation: continuation)
             return .empty
         }
     }
 
     private func cancelWaiter(token: UInt64) {
         let waiter: CheckedContinuation<ComputerPreviewStream.Event?, Never>? = lock.withLock {
-            state.cancelledToken = token
-            guard state.waiterToken == token, let existing = state.waiter else { return nil }
-            state.waiter = nil
-            return existing
+            if let existing = state.waiter, existing.token == token {
+                state.waiter = nil
+                return existing.continuation
+            }
+            if !state.finished {
+                state.cancelledTokens.insert(token)
+            }
+            return nil
         }
         waiter?.resume(returning: nil)
+    }
+
+    private func clearCancelledToken(_ token: UInt64) {
+        lock.withLock {
+            _ = state.cancelledTokens.remove(token)
+        }
     }
 }
 
@@ -595,6 +887,7 @@ public actor ComputerPreviewStream {
     public static let silenceLimit = 35.0
     public static let unauthorizedCode = 4401
     public static let tryAgainCode = 1013
+    public static let overflowCode = 1011
 
     private static let clockOrigin = ContinuousClock.now
 
@@ -612,7 +905,7 @@ public actor ComputerPreviewStream {
     }
 
     public nonisolated let events: AsyncStream<Event>
-    private let channel: BoundedPreviewChannel
+    nonisolated let channel: BoundedPreviewChannel
     private let requestProvider: RequestProvider
     private let makeSocket: SocketFactory
     private let shouldReconnect: ActiveChecker
@@ -627,6 +920,7 @@ public actor ComputerPreviewStream {
     private var attempt = 0
     private var lastRx = 0.0
     private var endedByServer = false
+    private var overflowReconnectPending = false
 
     public init(
         requestProvider: @escaping RequestProvider,
@@ -668,6 +962,7 @@ public actor ComputerPreviewStream {
     public func start() {
         guard runTask == nil, !endedByServer else { return }
         attempt = 0
+        overflowReconnectPending = false
         generation += 1
         let mine = generation
         runTask = Task { await self.run(generation: mine) }
@@ -675,6 +970,7 @@ public actor ComputerPreviewStream {
 
     public func stop() {
         generation += 1
+        overflowReconnectPending = false
         runTask?.cancel()
         runTask = nil
         socket?.cancel()
@@ -698,7 +994,20 @@ public actor ComputerPreviewStream {
     private func setPhase(_ next: ComputerPreviewLinkPhase) {
         guard next != phase else { return }
         phase = next
-        channel.pushControl(.link(next))
+        if channel.pushControl(.link(next)) {
+            triggerOverflowReconnect()
+        }
+    }
+
+    private func triggerOverflowReconnect() {
+        guard !endedByServer,
+              runTask != nil,
+              phase != .idle,
+              phase != .closed(code: Self.unauthorizedCode),
+              let activeSocket = socket else { return }
+        overflowReconnectPending = true
+        socket = nil
+        activeSocket.cancel()
     }
 
     private func run(generation mine: Int) async {
@@ -720,17 +1029,21 @@ public actor ComputerPreviewStream {
                 everOpened = true
                 lastRx = now()
                 setPhase(.open)
-                let pinger = Task { await self.pingLoop(socket: socket, generation: mine) }
-                let silenceWatcher = Task { await self.silenceLoop(socket: socket, generation: mine) }
-                defer {
-                    pinger.cancel()
-                    silenceWatcher.cancel()
+                if !Task.isCancelled, generation == mine, !endedByServer, self.socket === socket {
+                    let pinger = Task { await self.pingLoop(socket: socket, generation: mine) }
+                    let silenceWatcher = Task { await self.silenceLoop(socket: socket, generation: mine) }
+                    defer {
+                        pinger.cancel()
+                        silenceWatcher.cancel()
+                    }
+                    await receiveLoop(socket: socket, generation: mine)
                 }
-                await receiveLoop(socket: socket, generation: mine)
             }
             let code = socket.closeCode
             socket.cancel()
             if self.socket === socket { self.socket = nil }
+            let hadOverflow = overflowReconnectPending
+            overflowReconnectPending = false
             guard !Task.isCancelled, generation == mine else { break }
             if endedByServer {
                 setPhase(.closed(code: code))
@@ -741,12 +1054,14 @@ public actor ComputerPreviewStream {
                 break
             }
             guard await shouldReconnect() else {
-                setPhase(.closed(code: code))
+                setPhase(.closed(code: hadOverflow ? Self.overflowCode : code))
                 break
             }
             guard !Task.isCancelled, generation == mine, !endedByServer else { break }
             if code == Self.tryAgainCode {
                 setPhase(.closed(code: Self.tryAgainCode))
+            } else if hadOverflow {
+                setPhase(.closed(code: Self.overflowCode))
             }
             setPhase(.reconnecting)
             let delay = Self.reconnectDelay(attempt: attempt, random: random())
@@ -762,8 +1077,8 @@ public actor ComputerPreviewStream {
             do { message = try await socket.receive() } catch { return }
             guard generation == mine else { return }
             lastRx = now()
-            attempt = 0
             if handle(message) { return }
+            attempt = 0
         }
     }
 
@@ -791,15 +1106,16 @@ public actor ComputerPreviewStream {
         }
     }
 
-    /// Returns true if the message terminated the stream (`state` with `status == .ended`).
+    /// Returns true if the message terminated the stream (`ended`) or triggered an overflow reconnect.
     private func handle(_ message: CliSocketMessage) -> Bool {
         switch message {
         case .data(let data):
             guard data.first == ComputerPreviewProtocol.frameKind else { return false }
             if let frame = ComputerViewerFrame.decode(data) {
                 channel.pushFrame(frame)
-            } else {
-                channel.pushControl(.frameInvalid)
+            } else if channel.pushControl(.frameInvalid) {
+                triggerOverflowReconnect()
+                return true
             }
             return false
         case .text(let text):
@@ -809,7 +1125,10 @@ public actor ComputerPreviewStream {
                 channel.pushControl(.message(parsed))
                 return true
             }
-            channel.pushControl(.message(parsed))
+            if channel.pushControl(.message(parsed)) {
+                triggerOverflowReconnect()
+                return true
+            }
             return false
         }
     }

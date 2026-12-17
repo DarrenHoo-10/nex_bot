@@ -9,7 +9,14 @@ import {
   encodeViewerFrame,
 } from "../../../shared/computer-preview";
 import { ComputerPreviewEntry } from "./ComputerPreviewEntry";
-import { ComputerPreviewSurface, ComputerPreviewViewer } from "./ComputerPreviewViewer";
+import {
+  ComputerPreviewSurface,
+  ComputerPreviewViewer,
+  RESYNC_BASE_COOLDOWN_MS,
+  RESYNC_MAX_COOLDOWN_MS,
+  STOP_CONFIRM_TIMEOUT_MS,
+  STOP_REQUEST_TIMEOUT_MS,
+} from "./ComputerPreviewViewer";
 import { CLOSE_TRY_AGAIN, CLOSE_UNAUTHORIZED, createComputerPreviewState } from "./state";
 import type { SocketLike } from "./stream";
 
@@ -760,6 +767,366 @@ describe("ComputerPreviewViewer", () => {
       expect(dialog.querySelector("button.cpv-action-btn.is-close")?.textContent).toBe("关闭");
       expect(ws.closed).toBe(1000);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps stop request alive across unmount, deduplicates on remount, and retries after settlement", async () => {
+    const sockets: FakeSocket[] = [];
+    const deferreds: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+    const onCancelTask = vi.fn(
+      (_taskId: string) =>
+        new Promise<void>((resolve, reject) => {
+          deferreds.push({ resolve, reject });
+        }),
+    );
+
+    const mountViewer = () => {
+      act(() => {
+        root.render(
+          createElement(ComputerPreviewViewer, {
+            taskId: "t8",
+            deviceId: "d1",
+            deviceName: "Mac",
+            onClose: vi.fn(),
+            onCancelTask,
+            createSocket: () => {
+              const socket = new FakeSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          }),
+        );
+      });
+      const ws = sockets[sockets.length - 1]!;
+      act(() => {
+        ws.open();
+        ws.receive(JSON.stringify({ type: "state", taskId: "t8", status: "live", deviceId: "d1" }));
+      });
+      return document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+    };
+
+    try {
+      const dialog1 = mountViewer();
+      act(() => {
+        dialog1.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      expect(onCancelTask).toHaveBeenCalledTimes(1);
+      expect(onCancelTask.mock.calls[0]).toEqual(["t8"]);
+
+      // 卸载不应中止已发出的停止请求，重挂同 taskId 再次点击应复用在途请求
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(container);
+
+      const dialog2 = mountViewer();
+      act(() => {
+        dialog2.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      expect(onCancelTask).toHaveBeenCalledTimes(1);
+      expect(dialog2.querySelector<HTMLButtonElement>("button.cpv-action-btn")?.disabled).toBe(true);
+      expect(dialog2.querySelector("button.cpv-action-btn")?.textContent).toContain("正在停止…");
+
+      // 在途请求失败结算后，可再次发起新请求
+      await act(async () => {
+        deferreds[0]!.reject(new Error("网络波动"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(dialog2.querySelector(".cpv-stop-error")?.textContent).toBe("网络波动");
+      expect(dialog2.querySelector<HTMLButtonElement>("button.cpv-action-btn")?.disabled).toBe(false);
+
+      act(() => {
+        dialog2.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      expect(onCancelTask).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        deferreds[1]!.resolve();
+        await Promise.resolve();
+      });
+      expect(dialog2.querySelector("button.cpv-action-btn")?.textContent).toContain("已请求停止…");
+    } finally {
+      for (const deferred of deferreds) {
+        deferred.resolve();
+      }
+    }
+  });
+
+  it("times out stop UI without aborting POST /api/cancel, aborts only status probe on unmount, and reconciles late success", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const sockets: FakeSocket[] = [];
+    const cancelSignals: Array<AbortSignal | undefined> = [];
+    const statusSignals: Array<AbortSignal | undefined> = [];
+    const cancelResolvers: Array<(res: Response) => void> = [];
+    const statusResolvers: Array<(res: Response) => void> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/cancel") {
+        expect(init?.method).toBe("POST");
+        cancelSignals.push(init?.signal ?? undefined);
+        return new Promise<Response>((resolve) => {
+          cancelResolvers.push(resolve);
+        });
+      }
+      if (url === "/api/state?view=summary") {
+        statusSignals.push(init?.signal ?? undefined);
+        return new Promise<Response>((resolve) => {
+          statusResolvers.push(resolve);
+        });
+      }
+      throw new Error(`unexpected fetch url: ${url}`);
+    });
+
+    try {
+      act(() => {
+        root.render(
+          createElement(ComputerPreviewViewer, {
+            taskId: "t9",
+            deviceId: "d1",
+            deviceName: "Mac",
+            onClose: vi.fn(),
+            createSocket: () => {
+              const socket = new FakeSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          }),
+        );
+      });
+      const dialog = document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+      const ws = sockets[0]!;
+      act(() => {
+        ws.open();
+        ws.receive(JSON.stringify({ type: "state", taskId: "t9", status: "live", deviceId: "d1" }));
+      });
+
+      act(() => {
+        dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      expect(cancelSignals).toHaveLength(1);
+      expect(cancelSignals[0]).toBeUndefined();
+
+      // 到达默认 10s 请求超时：不中止 POST /api/cancel，仅发起状态查询并在仍 running 时允许重试
+      await act(async () => {
+        vi.advanceTimersByTime(STOP_REQUEST_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(cancelSignals[0]).toBeUndefined();
+      expect(statusSignals).toHaveLength(1);
+      expect(statusSignals[0]?.aborted).toBe(false);
+
+      await act(async () => {
+        statusResolvers[0]!(
+          new Response(JSON.stringify({ tasks: [{ id: "t9", status: "running" }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(dialog.querySelector(".cpv-stop-error")?.textContent).toBe("停止请求超时，请重试");
+      expect(dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn")?.disabled).toBe(false);
+
+      // 超时后原请求延迟成功：自动进入「已请求停止…」并启动确认超时
+      await act(async () => {
+        cancelResolvers[0]!(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(dialog.querySelector(".cpv-stop-error")).toBeNull();
+      expect(dialog.querySelector("button.cpv-action-btn")?.textContent).toContain("已请求停止…");
+
+      // 确认超时发起的只读状态查询应在卸载时被中止
+      await act(async () => {
+        vi.advanceTimersByTime(STOP_CONFIRM_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(statusSignals).toHaveLength(2);
+      expect(statusSignals[1]?.aborted).toBe(false);
+
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      expect(statusSignals[1]?.aborted).toBe(true);
+      expect(cancelSignals[0]).toBeUndefined();
+    } finally {
+      for (const resolve of cancelResolvers) {
+        resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      }
+      for (const resolve of statusResolvers) {
+        resolve(new Response(JSON.stringify({ tasks: [] }), { status: 200 }));
+      }
+      fetchSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("schedules trailing resync with bounded backoff and cancels/resets on valid frame, ended, or unmount", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+
+    const countResyncs = (socket: FakeSocket) =>
+      socket.sent
+        .map((entry) => JSON.parse(entry) as { type: string })
+        .filter((entry) => entry.type === "resync").length;
+    const mkInvalid = (seq: number) =>
+      makeRawFrame(seq, 640, 420, seq * 1_000, makeJpeg(320, 240, seq)).buffer;
+    const mkValid = (seq: number) =>
+      encodeViewerFrame({ seq, width: 640, height: 420, capturedAt: seq * 1_000, jpeg: makeJpeg(640, 420, seq) }).buffer;
+    const findScheduledTimer = (expectedDelay: number) => {
+      const idx = setTimeoutSpy.mock.calls.findIndex(([, delay]) => delay === expectedDelay);
+      expect(idx).toBeGreaterThanOrEqual(0);
+      return setTimeoutSpy.mock.results[idx]?.value as number;
+    };
+
+    try {
+      const sockets: FakeSocket[] = [];
+      const mount = (taskId: string) => {
+        act(() => {
+          root.render(
+            createElement(ComputerPreviewViewer, {
+              taskId,
+              deviceId: "d1",
+              deviceName: "Mac",
+              onClose: vi.fn(),
+              createSocket: () => {
+                const socket = new FakeSocket();
+                sockets.push(socket);
+                return socket;
+              },
+            }),
+          );
+        });
+        const socket = sockets[sockets.length - 1]!;
+        act(() => {
+          socket.open();
+          socket.receive(JSON.stringify({ type: "state", taskId, status: "live", deviceId: "d1" }));
+        });
+        return socket;
+      };
+
+      const ws1 = mount("t10");
+
+      // 首次失败立即发送（leading），冷却期内多次失败仅合并为一次 2000ms trailing
+      act(() => {
+        ws1.receive(mkInvalid(1));
+        vi.advanceTimersByTime(200);
+        ws1.receive(mkInvalid(2));
+        vi.advanceTimersByTime(300);
+        ws1.receive(mkInvalid(3));
+      });
+      expect(countResyncs(ws1)).toBe(1);
+
+      act(() => {
+        vi.advanceTimersByTime(RESYNC_BASE_COOLDOWN_MS - 501);
+      });
+      expect(countResyncs(ws1)).toBe(1);
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(countResyncs(ws1)).toBe(2);
+
+      // 第二次退避到 4000ms（不会在 2000ms 提前触发）
+      act(() => {
+        ws1.receive(mkInvalid(4));
+        vi.advanceTimersByTime(RESYNC_BASE_COOLDOWN_MS);
+      });
+      expect(countResyncs(ws1)).toBe(2);
+      act(() => {
+        vi.advanceTimersByTime(RESYNC_BASE_COOLDOWN_MS - 1);
+      });
+      expect(countResyncs(ws1)).toBe(2);
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(countResyncs(ws1)).toBe(3);
+
+      // 第三次起退避上限为 8000ms
+      act(() => {
+        ws1.receive(mkInvalid(5));
+        vi.advanceTimersByTime(RESYNC_MAX_COOLDOWN_MS - 1);
+      });
+      expect(countResyncs(ws1)).toBe(3);
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(countResyncs(ws1)).toBe(4);
+
+      act(() => {
+        ws1.receive(mkInvalid(6));
+        vi.advanceTimersByTime(RESYNC_MAX_COOLDOWN_MS);
+      });
+      expect(countResyncs(ws1)).toBe(5);
+
+      // 有效帧解码成功应取消已排期的 trailing resync 并重置退避回到 2000ms
+      act(() => {
+        ws1.receive(mkInvalid(7));
+        vi.advanceTimersByTime(100);
+        ws1.receive(mkValid(8));
+        FakeImage.instances[FakeImage.instances.length - 1]!.finishLoad();
+        vi.advanceTimersByTime(RESYNC_MAX_COOLDOWN_MS);
+      });
+      expect(countResyncs(ws1)).toBe(5);
+
+      act(() => {
+        ws1.receive(mkInvalid(9));
+        ws1.receive(mkInvalid(10));
+      });
+      expect(countResyncs(ws1)).toBe(6);
+      act(() => {
+        vi.advanceTimersByTime(RESYNC_BASE_COOLDOWN_MS);
+      });
+      expect(countResyncs(ws1)).toBe(7);
+
+      // 收到 ended 取消待触发的 trailing resync
+      setTimeoutSpy.mockClear();
+      clearTimeoutSpy.mockClear();
+      act(() => {
+        ws1.receive(mkInvalid(11));
+      });
+      const endedTimer = findScheduledTimer(RESYNC_BASE_COOLDOWN_MS * 2);
+      act(() => {
+        ws1.receive(JSON.stringify({ type: "state", taskId: "t10", status: "ended", reason: "finished" }));
+        vi.advanceTimersByTime(RESYNC_MAX_COOLDOWN_MS);
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(endedTimer);
+      expect(countResyncs(ws1)).toBe(7);
+
+      // 卸载取消待触发的 trailing resync
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      const ws2 = mount("t11");
+      act(() => {
+        ws2.receive(mkInvalid(1));
+      });
+      expect(countResyncs(ws2)).toBe(1);
+      setTimeoutSpy.mockClear();
+      clearTimeoutSpy.mockClear();
+      act(() => {
+        ws2.receive(mkInvalid(2));
+      });
+      const unmountTimer = findScheduledTimer(RESYNC_BASE_COOLDOWN_MS);
+      act(() => {
+        root.unmount();
+      });
+      root = createRoot(container);
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(unmountTimer);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
       vi.useRealTimers();
     }
   });

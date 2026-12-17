@@ -69,8 +69,6 @@ final class ComputerPreviewModel {
     let forceCompactChrome: Bool
     let freezePointerMark: Bool
 
-    private struct StopTimeoutError: Error {}
-
     private static let stopRequestTimeoutSeconds = 10.0
     private static let stopConfirmTimeoutSeconds = 8.0
 
@@ -78,10 +76,14 @@ final class ComputerPreviewModel {
     @ObservationIgnored private var stream: ComputerPreviewStream?
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var stallTask: Task<Void, Never>?
-    @ObservationIgnored private var stopTask: Task<Void, Never>?
+    @ObservationIgnored private var resyncTask: Task<Void, Never>?
+    @ObservationIgnored private var stopWatchTask: Task<Void, Never>?
+    @ObservationIgnored private var stopConfirmTask: Task<Void, Never>?
+    @ObservationIgnored private var stopAttemptID: UInt64 = 0
+    @ObservationIgnored private var isDisconnected = false
     @ObservationIgnored private var decoder: LatestFrameDecoder<UIImage>?
     @ObservationIgnored private var decoderGeneration: UInt64 = 0
-    @ObservationIgnored private var lastResyncAt: Double = -.infinity
+    @ObservationIgnored private var resyncBackoff = ComputerPreviewResyncBackoff()
     @ObservationIgnored private let now: @Sendable () -> Double
 
     init(
@@ -132,6 +134,7 @@ final class ComputerPreviewModel {
 
     func connect() {
         guard !isDemo, !state.isEnded, stream == nil, let workspace else { return }
+        isDisconnected = false
         state.stopError = nil
         let taskID = state.taskId
         state.apply(linkPhase: .connecting, now: now())
@@ -177,18 +180,25 @@ final class ComputerPreviewModel {
                 self.refreshDelay()
             }
         }
+        if let pendingStop = ComputerPreviewStopCoordinator.shared.inFlightTask(for: taskID) {
+            state.isStopping = true
+            state.stopAccepted = false
+            state.stopError = nil
+            watchStopRequest(pendingStop, workspace: workspace)
+        }
         Task { await newStream.start() }
     }
 
     func disconnect(clearFrame: Bool = false) {
         guard !isDemo else { return }
+        isDisconnected = true
         eventTask?.cancel()
         eventTask = nil
         stallTask?.cancel()
         stallTask = nil
-        let hadStopTask = stopTask != nil
-        stopTask?.cancel()
-        stopTask = nil
+        cancelResync()
+        let hadStopWatch = stopWatchTask != nil || stopConfirmTask != nil
+        cancelStopWatchers()
         decoderGeneration &+= 1
         decoder?.cancel()
         decoder = nil
@@ -201,7 +211,7 @@ final class ComputerPreviewModel {
             frameImage = nil
             state.clearFrame()
         }
-        if hadStopTask, !state.isEnded {
+        if hadStopWatch, !state.isEnded {
             state.isStopping = false
             state.stopAccepted = false
         }
@@ -212,61 +222,105 @@ final class ComputerPreviewModel {
     }
 
     func requestStop() {
-        guard !isDemo, !state.isEnded, !state.isStopping, let workspace else { return }
+        guard !isDemo, !isDisconnected, !state.isEnded, !state.isStopping, let workspace else { return }
         state.isStopping = true
         state.stopAccepted = false
         state.stopError = nil
         let taskID = state.taskId
+        let stopRequest = ComputerPreviewStopCoordinator.shared.enqueue(taskID: taskID) { @MainActor in
+            try await workspace.cancelTask(taskID)
+        }
+        watchStopRequest(stopRequest, workspace: workspace)
+    }
+
+    private func cancelStopWatchers() {
+        stopAttemptID &+= 1
+        stopWatchTask?.cancel()
+        stopWatchTask = nil
+        stopConfirmTask?.cancel()
+        stopConfirmTask = nil
+    }
+
+    private func watchStopRequest(
+        _ stopRequest: Task<Result<Void, Error>, Never>,
+        workspace: WorkspaceStore
+    ) {
+        cancelStopWatchers()
+        let attemptID = stopAttemptID
         let requestTimeout = Self.stopRequestTimeoutSeconds
-        let confirmTimeout = Self.stopConfirmTimeoutSeconds
-        stopTask?.cancel()
-        stopTask = Task { @MainActor [weak self] in
+
+        stopWatchTask = Task { @MainActor [weak self] in
             defer {
-                if let self, !Task.isCancelled {
-                    self.stopTask = nil
+                if let self, self.stopAttemptID == attemptID {
+                    self.stopWatchTask = nil
                 }
             }
             do {
-                try await withThrowingTaskGroup(of: Void.self) { group in
-                    group.addTask { @MainActor in
-                        try await workspace.cancelTask(taskID)
-                    }
-                    group.addTask {
-                        try await Task.sleep(for: .seconds(requestTimeout))
-                        throw StopTimeoutError()
-                    }
-                    _ = try await group.next()
-                    group.cancelAll()
-                }
-            } catch is CancellationError {
-                return
-            } catch is StopTimeoutError {
-                guard let self, !Task.isCancelled, !self.state.isEnded else { return }
-                await self.checkAndReconcileStopStatus(workspace: workspace, accepted: false)
-                return
+                try await Task.sleep(for: .seconds(requestTimeout))
             } catch {
-                guard let self, !Task.isCancelled, !self.state.isEnded else { return }
-                self.state.isStopping = false
-                self.state.stopAccepted = false
-                self.state.stopError = (error as? CoreError)?.message ?? error.localizedDescription
                 return
             }
+            guard let self,
+                  !Task.isCancelled,
+                  !self.isDisconnected,
+                  !self.state.isEnded,
+                  self.stopAttemptID == attemptID else { return }
+            await self.checkAndReconcileStopStatus(workspace: workspace, accepted: false)
+        }
 
-            guard let self, !Task.isCancelled, !self.state.isEnded else { return }
-            self.state.stopAccepted = true
+        // Observe completion without awaiting inside a task group so timeout/disconnect never blocks or cancels the HTTP request.
+        Task { @MainActor [weak self] in
+            let result = await stopRequest.value
+            guard let self,
+                  !self.isDisconnected,
+                  !self.state.isEnded,
+                  self.stopAttemptID == attemptID else { return }
+            self.handleStopRequestResult(result, workspace: workspace)
+        }
+    }
+
+    private func handleStopRequestResult(_ result: Result<Void, Error>, workspace: WorkspaceStore) {
+        cancelStopWatchers()
+        switch result {
+        case .success:
+            state.isStopping = true
+            state.stopAccepted = true
+            state.stopError = nil
+            startStopConfirmTask(workspace: workspace)
+        case .failure(let error):
+            state.isStopping = false
+            state.stopAccepted = false
+            state.stopError = (error as? CoreError)?.message ?? error.localizedDescription
+        }
+    }
+
+    private func startStopConfirmTask(workspace: WorkspaceStore) {
+        stopConfirmTask?.cancel()
+        let confirmTimeout = Self.stopConfirmTimeoutSeconds
+        let attemptID = stopAttemptID
+        stopConfirmTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.stopAttemptID == attemptID {
+                    self.stopConfirmTask = nil
+                }
+            }
             do {
                 try await Task.sleep(for: .seconds(confirmTimeout))
             } catch {
                 return
             }
-            guard !Task.isCancelled, !self.state.isEnded else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  !self.isDisconnected,
+                  !self.state.isEnded,
+                  self.stopAttemptID == attemptID else { return }
             await self.checkAndReconcileStopStatus(workspace: workspace, accepted: true)
         }
     }
 
     private func checkAndReconcileStopStatus(workspace: WorkspaceStore, accepted: Bool) async {
         _ = await workspace.refresh()
-        guard !Task.isCancelled, !state.isEnded else { return }
+        guard !Task.isCancelled, !isDisconnected, !state.isEnded else { return }
         let taskID = state.taskId
         if let task = workspace.state?.tasks.first(where: { $0.id == taskID }),
            !task.isUnfinished || ["succeeded", "failed", "cancelled"].contains(task.status) {
@@ -306,6 +360,7 @@ final class ComputerPreviewModel {
                     self.frameImage = decoded.image
                     self.state.apply(frame: decoded.frame, now: self.now())
                     self.isDelayed = false
+                    self.cancelResync()
                 }
             },
             onDecodeFailed: { [weak self] in
@@ -323,16 +378,46 @@ final class ComputerPreviewModel {
         decoder = state.isEnded ? nil : makeDecoder(generation: decoderGeneration)
     }
 
+    private func cancelResync() {
+        resyncTask?.cancel()
+        resyncTask = nil
+        resyncBackoff.reset()
+    }
+
     private func handleDecodeFailure() {
-        guard state.viewerStatus == .live else { return }
+        guard !isDisconnected, state.viewerStatus == .live else { return }
         frameImage = nil
         state.clearFrame()
-        let at = now()
-        if at - lastResyncAt >= 2.0 {
-            lastResyncAt = at
+        switch resyncBackoff.recordFailure(now: now()) {
+        case .sendNow:
+            resyncTask?.cancel()
+            resyncTask = nil
             if let activeStream = stream {
                 Task { await activeStream.requestResync() }
             }
+        case .scheduleAfter(let remaining):
+            guard resyncTask == nil else { return }
+            resyncTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(remaining))
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                guard !self.isDisconnected,
+                      !self.state.isEnded,
+                      self.state.viewerStatus == .live,
+                      self.resyncBackoff.resyncPending else {
+                    self.resyncTask = nil
+                    self.resyncBackoff.reset()
+                    return
+                }
+                self.resyncTask = nil
+                guard self.resyncBackoff.consumePendingResync(now: self.now()) else { return }
+                await self.stream?.requestResync()
+            }
+        case .alreadyScheduled:
+            break
         }
     }
 
@@ -343,11 +428,13 @@ final class ComputerPreviewModel {
             state.apply(linkPhase: phase, now: at)
             if phase == .closed(code: ComputerPreviewStream.unauthorizedCode)
                 || (state.isEnded && state.endReason == .sessionLost) {
+                cancelResync()
                 frameImage = nil
                 state.stopError = nil
                 isDelayed = false
                 disconnect(clearFrame: true)
-            } else if phase == .closed(code: ComputerPreviewStream.tryAgainCode) {
+            } else if phase == .closed(code: ComputerPreviewStream.tryAgainCode)
+                || phase == .closed(code: ComputerPreviewStream.overflowCode) {
                 frameImage = nil
                 if !state.isEnded {
                     resetDecoder()
@@ -379,8 +466,8 @@ final class ComputerPreviewModel {
                 }
             }
             if state.isEnded {
-                stopTask?.cancel()
-                stopTask = nil
+                cancelStopWatchers()
+                cancelResync()
                 state.stopError = nil
                 isDelayed = false
                 disconnect(clearFrame: clearsFrame)

@@ -1377,6 +1377,373 @@ final class ComputerPreviewTests: XCTestCase {
         XCTAssertEqual(picked.id, "t-delegated-first")
         XCTAssertEqual(picked.origin, "delegation")
     }
+
+    // MARK: - BoundedPreviewChannel (hard cap 512, overflow, single waiter)
+
+    func testBoundedPreviewChannelCapsMixedAndStateFloodsAndPreservesPrivacyAndTerminal() async {
+        let cap = BoundedPreviewChannel.maxControlEvents
+        XCTAssertEqual(cap, 512)
+
+        // Mixed flood (> 600 events): ticks evicted first, privacy pause and ended survive.
+        let mixed = BoundedPreviewChannel()
+        for i in 0..<250 {
+            XCTAssertFalse(mixed.pushControl(.message(.tick(capturedAt: Double(i)))))
+            XCTAssertLessThanOrEqual(mixed.controlCount, cap)
+        }
+        for i in 0..<200 {
+            XCTAssertFalse(mixed.pushControl(.message(.step(ComputerViewerStep(callId: "s\(i)", text: "步骤", status: .done, at: Double(i))))))
+            XCTAssertLessThanOrEqual(mixed.controlCount, cap)
+        }
+        for i in 0..<150 {
+            XCTAssertFalse(mixed.pushControl(.message(.state(ComputerViewerStateMessage(taskId: "t1", status: .live, title: "L\(i)")))))
+            XCTAssertLessThanOrEqual(mixed.controlCount, cap)
+        }
+        let privacyState = ComputerViewerStateMessage(taskId: "t1", status: .paused, reason: ComputerPreviewPauseReason.screenLocked.rawValue)
+        let endedState = ComputerViewerStateMessage(taskId: "t1", status: .ended, reason: ComputerViewerEndReason.finished.rawValue)
+        XCTAssertFalse(mixed.pushControl(.message(.state(privacyState))))
+        XCTAssertFalse(mixed.pushControl(.message(.state(endedState))))
+        XCTAssertEqual(mixed.controlCount, cap)
+        mixed.finish()
+
+        var mixedDrained: [ComputerPreviewStream.Event] = []
+        while let event = await mixed.next() {
+            mixedDrained.append(event)
+        }
+        XCTAssertEqual(mixedDrained.count, cap)
+        let remainingTicks = mixedDrained.filter {
+            if case .message(.tick) = $0 { return true }
+            return false
+        }.count
+        let remainingSteps = mixedDrained.filter {
+            if case .message(.step) = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(remainingTicks, 160)
+        XCTAssertEqual(remainingSteps, 200)
+        XCTAssertTrue(mixedDrained.contains {
+            if case .message(.state(let s)) = $0 { return s == privacyState }
+            return false
+        })
+        XCTAssertTrue(mixedDrained.contains {
+            if case .message(.state(let s)) = $0 { return s == endedState }
+            return false
+        })
+
+        // Replaceable non-high-priority state flood (> 600): coalesces oldest states without overflow.
+        let stateFlood = BoundedPreviewChannel()
+        for i in 0..<600 {
+            XCTAssertFalse(stateFlood.pushControl(.message(.state(ComputerViewerStateMessage(taskId: "t1", status: .live, title: "\(i)")))))
+            XCTAssertLessThanOrEqual(stateFlood.controlCount, cap)
+        }
+        XCTAssertEqual(stateFlood.controlCount, cap)
+        // Non-protected events arriving while full of protected events are dropped without evicting states.
+        XCTAssertFalse(stateFlood.pushControl(.message(.tick(capturedAt: 999))))
+        XCTAssertFalse(stateFlood.pushControl(.message(.pong)))
+        XCTAssertFalse(stateFlood.pushControl(.frameInvalid))
+        XCTAssertEqual(stateFlood.controlCount, cap)
+        stateFlood.finish()
+
+        var liveTitles: [String] = []
+        while let event = await stateFlood.next() {
+            if case .message(.state(let s)) = event, let title = s.title {
+                liveTitles.append(title)
+            }
+        }
+        XCTAssertEqual(liveTitles.count, cap)
+        XCTAssertEqual(liveTitles.first, "88")
+        XCTAssertEqual(liveTitles.last, "599")
+
+        // Duplicate-category privacy-pause flood (600 alternating): coalesces duplicates, keeping latest per category.
+        let privacyFlood = BoundedPreviewChannel()
+        for i in 0..<600 {
+            let reason: ComputerPreviewPauseReason = (i % 2 == 0) ? .screenLocked : .permission
+            XCTAssertFalse(privacyFlood.pushControl(.message(.state(
+                ComputerViewerStateMessage(taskId: "t1", status: .paused, reason: reason.rawValue, title: "\(i)")
+            ))))
+            XCTAssertLessThanOrEqual(privacyFlood.controlCount, cap)
+        }
+        privacyFlood.finish()
+        var privacyTitles: [String] = []
+        while let event = await privacyFlood.next() {
+            if case .message(.state(let s)) = event, let title = s.title {
+                privacyTitles.append(title)
+            }
+        }
+        XCTAssertEqual(privacyTitles.count, cap)
+        XCTAssertTrue(privacyTitles.contains("598"))
+        XCTAssertTrue(privacyTitles.contains("599"))
+
+        // Uncompressible flood: returns true, clears latestFrame, stays <= 512, keeps ended/4401/privacy and emits 1011.
+        let uncompressible = BoundedPreviewChannel()
+        XCTAssertFalse(uncompressible.pushControl(.message(.state(endedState))))
+        XCTAssertFalse(uncompressible.pushControl(.link(.closed(code: ComputerPreviewStream.unauthorizedCode))))
+        XCTAssertFalse(uncompressible.pushControl(.message(.state(privacyState))))
+        for _ in 0..<(cap - 3) {
+            XCTAssertFalse(uncompressible.pushControl(.link(.closed(code: ComputerPreviewStream.tryAgainCode))))
+        }
+        let staged = ComputerViewerFrame(seq: 1, width: 64, height: 64, capturedAt: 1, jpeg: Self.makeMinimalJPEG(width: 64, height: 64))
+        uncompressible.pushFrame(staged)
+        XCTAssertTrue(uncompressible.hasPendingFrame)
+
+        for i in 0..<100 {
+            XCTAssertTrue(uncompressible.pushControl(.message(.state(ComputerViewerStateMessage(taskId: "t1", status: .live, title: "X\(i)")))))
+            XCTAssertEqual(uncompressible.controlCount, cap)
+            XCTAssertFalse(uncompressible.hasPendingFrame)
+        }
+        uncompressible.finish()
+
+        var overflowDrained: [ComputerPreviewStream.Event] = []
+        while let event = await uncompressible.next() {
+            overflowDrained.append(event)
+        }
+        XCTAssertEqual(overflowDrained.count, cap)
+        XCTAssertTrue(overflowDrained.contains {
+            if case .message(.state(let s)) = $0 { return s == endedState }
+            return false
+        })
+        XCTAssertTrue(overflowDrained.contains {
+            if case .link(.closed(let code)) = $0 { return code == ComputerPreviewStream.unauthorizedCode }
+            return false
+        })
+        XCTAssertTrue(overflowDrained.contains {
+            if case .message(.state(let s)) = $0 { return s == privacyState }
+            return false
+        })
+        let overflowMarkerCount = overflowDrained.filter {
+            if case .link(.closed(let code)) = $0 { return code == ComputerPreviewStream.overflowCode }
+            return false
+        }.count
+        let tryAgainCount = overflowDrained.filter {
+            if case .link(.closed(let code)) = $0 { return code == ComputerPreviewStream.tryAgainCode }
+            return false
+        }.count
+        XCTAssertEqual(overflowMarkerCount, 1)
+        XCTAssertEqual(tryAgainCount, cap - 4)
+
+        // Overflow close code clears media and awaits resync without ending the session.
+        var reducer = ComputerPreviewState(taskId: "t1", deviceId: "d1", app: "Safari", title: "Docs", linkPhase: .open, viewerStatus: .live, hasFrame: true)
+        reducer.apply(linkPhase: .closed(code: ComputerPreviewStream.overflowCode), now: 10)
+        XCTAssertFalse(reducer.isEnded)
+        XCTAssertTrue(reducer.shouldReconnect)
+        XCTAssertFalse(reducer.hasFrame)
+        XCTAssertNil(reducer.app)
+        XCTAssertNil(reducer.title)
+        XCTAssertTrue(reducer.awaitingResync)
+    }
+
+    func testBoundedPreviewChannelOverflowTriggersStreamReconnectAndClearsFrame() async {
+        let first = PreviewFakeSocket()
+        let second = PreviewFakeSocket()
+        let supply = PreviewSocketSupply([first, second])
+        let gate = PreviewSleepGate()
+        let request = URLRequest(url: URL(string: "wss://core.test/api/computer/stream?taskId=t1")!)
+        let stream = ComputerPreviewStream(
+            requestProvider: { request },
+            makeSocket: { supply.next($0) },
+            shouldReconnect: { true },
+            sleep: { try await gate.sleep($0) },
+            random: { 0 },
+            now: { 1000 }
+        )
+
+        var iterator = stream.events.makeAsyncIterator()
+        await stream.start()
+        await eventually { await stream.currentPhase() == .open }
+        _ = await iterator.next() // .connecting
+        _ = await iterator.next() // .open
+
+        let cap = BoundedPreviewChannel.maxControlEvents
+        for _ in 0..<cap {
+            XCTAssertFalse(stream.channel.pushControl(.link(.closed(code: ComputerPreviewStream.tryAgainCode))))
+        }
+        let frame = ComputerViewerFrame(seq: 1, width: 64, height: 64, capturedAt: 1, jpeg: Self.makeMinimalJPEG(width: 64, height: 64))
+        stream.channel.pushFrame(frame)
+        XCTAssertTrue(stream.channel.hasPendingFrame)
+
+        first.pushJSON(["type": "state", "taskId": "t1", "status": "live", "title": "Overflow"])
+        await eventually { await gate.reconnectWaits() == [0.5] }
+        let phase = await stream.currentPhase()
+        XCTAssertEqual(phase, .reconnecting)
+        XCTAssertFalse(stream.channel.hasPendingFrame)
+        XCTAssertEqual(stream.channel.controlCount, cap)
+
+        var drained: [ComputerPreviewStream.Event] = []
+        for _ in 0..<cap {
+            if let event = await iterator.next() {
+                drained.append(event)
+            }
+        }
+        XCTAssertEqual(drained.count, cap)
+        XCTAssertTrue(drained.contains {
+            if case .link(.closed(let code)) = $0 { return code == ComputerPreviewStream.overflowCode }
+            return false
+        })
+
+        await gate.releaseReconnect()
+        await eventually { await stream.currentPhase() == .open }
+        XCTAssertEqual(supply.count, 2)
+        await stream.finish()
+    }
+
+    func testBoundedPreviewChannelRejectsConcurrentSecondWaiterAndCancelsCleanly() async {
+        let channel = BoundedPreviewChannel()
+        let first = Task { await channel.next() }
+        await eventually { channel.hasWaiter }
+
+        // Second concurrent waiter gets nil immediately without overwriting or leaking the first waiter.
+        let second = await channel.next()
+        XCTAssertNil(second)
+        XCTAssertTrue(channel.hasWaiter)
+
+        channel.pushControl(.message(.pong))
+        let firstEvent = await first.value
+        guard case .message(.pong)? = firstEvent else {
+            return XCTFail("Expected .pong for first waiter, got \(String(describing: firstEvent))")
+        }
+        XCTAssertFalse(channel.hasWaiter)
+        XCTAssertEqual(channel.cancelledTokenCount, 0)
+
+        // Cancelling a waiting consumer resolves cleanly with nil and leaves no stale cancelled token.
+        let third = Task { await channel.next() }
+        await eventually { channel.hasWaiter }
+        third.cancel()
+        let thirdEvent = await third.value
+        XCTAssertNil(thirdEvent)
+        XCTAssertFalse(channel.hasWaiter)
+        XCTAssertEqual(channel.cancelledTokenCount, 0)
+
+        // A pre-cancelled task returns nil immediately without leaking tokens.
+        let fourth = Task { () -> ComputerPreviewStream.Event? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await channel.next()
+        }
+        let fourthEvent = await fourth.value
+        XCTAssertNil(fourthEvent)
+        XCTAssertEqual(channel.cancelledTokenCount, 0)
+
+        // Channel stays healthy for subsequent events and closes cleanly on finish().
+        channel.pushControl(.frameInvalid)
+        let fifth = await channel.next()
+        guard case .frameInvalid? = fifth else {
+            return XCTFail("Expected .frameInvalid, got \(String(describing: fifth))")
+        }
+        channel.finish()
+        let afterFinish = await channel.next()
+        XCTAssertNil(afterFinish)
+    }
+
+    // MARK: - Stop coordinator & resync backoff
+
+    @MainActor
+    func testStopCoordinatorDeduplicatesAndSurvivesCallerCancellation() async {
+        let coordinator = ComputerPreviewStopCoordinator()
+        let probe = PreviewStopProbe()
+
+        let first = coordinator.enqueue(taskID: "t1") {
+            probe.incrementInvocations()
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                probe.setContinuation(c)
+            }
+            probe.recordCancelled(Task.isCancelled)
+        }
+        XCTAssertTrue(coordinator.isInFlight(taskID: "t1"))
+
+        let second = coordinator.enqueue(taskID: "t1") {
+            probe.incrementInvocations()
+        }
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(coordinator.inFlightTask(for: "t1"), first)
+
+        await eventually { probe.hasContinuation }
+        XCTAssertEqual(probe.invocations, 1)
+
+        // Cancelling a viewer-side observer task must not cancel the underlying stop HTTP task.
+        let observer = Task { _ = await first.value }
+        observer.cancel()
+        XCTAssertFalse(first.isCancelled)
+        XCTAssertTrue(coordinator.isInFlight(taskID: "t1"))
+
+        probe.resume(.success(()))
+        if case .failure(let error) = await first.value {
+            XCTFail("Expected stop success, got \(error)")
+        }
+        _ = await observer.value
+        XCTAssertFalse(probe.sawCancellation)
+        XCTAssertFalse(coordinator.isInFlight(taskID: "t1"))
+        XCTAssertNil(coordinator.inFlightTask(for: "t1"))
+
+        // After failure, the task is removed from the registry so a retry launches again.
+        let failed = coordinator.enqueue(taskID: "t2") {
+            probe.incrementInvocations()
+            throw URLError(.cannotConnectToHost)
+        }
+        if case .success = await failed.value {
+            XCTFail("Expected stop failure")
+        }
+        XCTAssertFalse(coordinator.isInFlight(taskID: "t2"))
+
+        let retry = coordinator.enqueue(taskID: "t2") {
+            probe.incrementInvocations()
+        }
+        if case .failure(let error) = await retry.value {
+            XCTFail("Expected retry success, got \(error)")
+        }
+        XCTAssertEqual(probe.invocations, 3)
+    }
+
+    func testResyncBackoffLeadingTrailingBoundedAndReset() {
+        XCTAssertEqual(
+            [0, 1, 2, 3, 4, 100].map(ComputerPreviewResyncBackoff.cooldown(forFailureCount:)),
+            [2.0, 2.0, 4.0, 8.0, 8.0, 8.0]
+        )
+
+        var backoff = ComputerPreviewResyncBackoff()
+        XCTAssertEqual(backoff.decodeFailureCount, 0)
+        XCTAssertNil(backoff.lastResyncAt)
+        XCTAssertFalse(backoff.resyncPending)
+
+        // Leading resync sends immediately on first failure.
+        XCTAssertEqual(backoff.recordFailure(now: 100.0), .sendNow)
+        XCTAssertEqual(backoff.decodeFailureCount, 1)
+        XCTAssertEqual(backoff.lastResyncAt, 100.0)
+        XCTAssertEqual(backoff.currentCooldown, 2.0)
+
+        // Failures during cooldown schedule a single trailing resync for the remaining delay.
+        XCTAssertEqual(backoff.recordFailure(now: 100.5), .scheduleAfter(1.5))
+        XCTAssertTrue(backoff.resyncPending)
+        XCTAssertEqual(backoff.recordFailure(now: 101.0), .alreadyScheduled)
+
+        XCTAssertTrue(backoff.consumePendingResync(now: 102.0))
+        XCTAssertFalse(backoff.resyncPending)
+        XCTAssertEqual(backoff.decodeFailureCount, 2)
+        XCTAssertEqual(backoff.lastResyncAt, 102.0)
+        XCTAssertEqual(backoff.currentCooldown, 4.0)
+
+        // Backoff doubles to 4 s, then 8 s, and stays capped at 8 s.
+        XCTAssertEqual(backoff.recordFailure(now: 102.5), .scheduleAfter(3.5))
+        XCTAssertTrue(backoff.consumePendingResync(now: 106.0))
+        XCTAssertEqual(backoff.currentCooldown, 8.0)
+
+        XCTAssertEqual(backoff.recordFailure(now: 106.5), .scheduleAfter(7.5))
+        XCTAssertTrue(backoff.consumePendingResync(now: 114.0))
+        XCTAssertEqual(backoff.currentCooldown, 8.0)
+
+        XCTAssertEqual(backoff.recordFailure(now: 114.0), .scheduleAfter(8.0))
+
+        // Valid frame resets failure count and clears pending trailing resync while preserving lastResyncAt.
+        backoff.reset()
+        XCTAssertEqual(backoff.decodeFailureCount, 0)
+        XCTAssertFalse(backoff.resyncPending)
+        XCTAssertEqual(backoff.currentCooldown, 2.0)
+        XCTAssertFalse(backoff.consumePendingResync(now: 114.5))
+
+        // Within 2 s after reset waits for the remaining 2 s window; once >= 2 s elapsed, sends immediately.
+        XCTAssertEqual(backoff.recordFailure(now: 115.0), .scheduleAfter(1.0))
+        backoff.reset()
+        XCTAssertEqual(backoff.recordFailure(now: 116.0), .sendNow)
+        XCTAssertEqual(backoff.decodeFailureCount, 1)
+        XCTAssertEqual(backoff.currentCooldown, 2.0)
+    }
 }
 
 private final class PreviewFakeSocket: CliSocket, @unchecked Sendable {
@@ -1548,4 +1915,26 @@ private final class PreviewFailureCounter: @unchecked Sendable {
     @discardableResult
     func increment() -> Int { lock.withLock { count += 1; return count } }
     func value() -> Int { lock.withLock { count } }
+}
+
+private final class PreviewStopProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var cancelled = false
+
+    func incrementInvocations() { lock.withLock { count += 1 } }
+    var invocations: Int { lock.withLock { count } }
+    func setContinuation(_ c: CheckedContinuation<Void, Error>) { lock.withLock { continuation = c } }
+    var hasContinuation: Bool { lock.withLock { continuation != nil } }
+    func recordCancelled(_ value: Bool) { lock.withLock { cancelled = value } }
+    var sawCancellation: Bool { lock.withLock { cancelled } }
+    func resume(_ result: Result<Void, Error>) {
+        let c: CheckedContinuation<Void, Error>? = lock.withLock {
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        c?.resume(with: result)
+    }
 }
