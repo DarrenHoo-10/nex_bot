@@ -97,14 +97,17 @@ public enum ObserveTools {
         return .valid(geometry: existing, translated: false)
     }
 
-    /// Stores a newly captured window pixel geometry and shifts any cached zoom geometry if the window only translated.
+    /// Stores a newly captured window pixel geometry in the bounded per-screenshot cache (returning its
+    /// `screenshot_id`), updates the latest window geometry, and shifts any cached zoom geometry if the
+    /// window only translated.
+    @discardableResult
     public static func recordCapturedGeometry(
         pid: pid_t,
         windowId: CGWindowID,
         geometry: PixelGeometry,
         store: SnapshotStore = .shared,
         sizeTolerance: CGFloat = 2.0
-    ) {
+    ) -> String {
         if let previous = store.pixelGeometry(pid: pid, windowId: windowId),
            abs(previous.frame.width - geometry.frame.width) <= sizeTolerance,
            abs(previous.frame.height - geometry.frame.height) <= sizeTolerance
@@ -119,7 +122,7 @@ public enum ObserveTools {
                 store.setZoomGeometry(pid: pid, windowId: windowId, zoom)
             }
         }
-        store.setPixelGeometry(pid: pid, windowId: windowId, geometry)
+        return store.registerWindowScreenshot(pid: pid, windowId: windowId, geometry: geometry)
     }
 
     /// Matches AXWindow candidates to CGWindowList `WindowInfo`s:
@@ -287,14 +290,204 @@ public enum ObserveTools {
         return (minimized, titles)
     }
 
-    private static func screenshotJSON(_ shot: CapturedImage?) -> JSONValue {
+    private static func screenshotJSON(_ shot: CapturedImage?, screenshotId: String? = nil) -> JSONValue {
         guard let shot else { return .null }
-        return [
+        var obj: [String: JSONValue] = [
             "width": .int(shot.width),
             "height": .int(shot.height),
             "scale_x": .double(round4(shot.geometry.scaleX)),
             "scale_y": .double(round4(shot.geometry.scaleY)),
         ]
+        if let screenshotId {
+            obj["screenshot_id"] = .string(screenshotId)
+        }
+        return .object(obj)
+    }
+
+    /// Commits a completed window observation to `store` and builds the `get_window_state` result.
+    /// Guarantees that cancelled observations never publish screenshot geometry or register snapshots,
+    /// partial AX walks never produce deterministic deletion diffs, and partial walks never replace
+    /// an existing trusted (complete) snapshot.
+    static func finalizeWindowObservation(
+        windowInfo: WindowInfo,
+        resolvedTitle: String,
+        includeTree: Bool,
+        axWindowResolved: Bool,
+        params: SnapshotParams,
+        since: String?,
+        query: String?,
+        treeFormat: String,
+        captured: CapturedImage?,
+        walk: AXTreeWalkResult?,
+        initialDegradedReasons: [String],
+        store: SnapshotStore = .shared,
+        isCancelled: () -> Bool = { Task.isCancelled }
+    ) throws -> ToolResult {
+        if isCancelled() || walk?.truncationReason == "cancelled" {
+            throw ToolError("user_aborted", "get_window_state cancelled")
+        }
+
+        let pid = windowInfo.pid
+        let windowId = windowInfo.windowId
+        var degradedReasons = initialDegradedReasons
+        if let walk {
+            for reason in walk.degradedReasons where !degradedReasons.contains(reason) {
+                degradedReasons.append(reason)
+            }
+        }
+
+        let elements = walk?.elements ?? []
+        let truncated = walk?.truncated ?? false
+        let truncationReason = walk?.truncationReason
+        let isPartial = includeTree && (!axWindowResolved || (walk?.hasReadErrors == true) || truncationReason == "timeout")
+
+        var sinceResolution: SinceResolution? = nil
+        var diffResult: SnapshotDiffResult? = nil
+        var snapshotId: String? = nil
+        var snapshotPreserved = false
+
+        if includeTree {
+            if let since {
+                sinceResolution = SnapshotDiff.resolveSince(since, pid: pid, windowId: windowId, params: params, store: store)
+            }
+            if isCancelled() {
+                throw ToolError("user_aborted", "get_window_state cancelled")
+            }
+
+            let id = store.nextId()
+            let snap = WindowSnapshot(
+                id: id,
+                pid: pid,
+                windowId: windowId,
+                params: params,
+                elements: elements,
+                appName: windowInfo.appName,
+                windowTitle: resolvedTitle,
+                windowFrame: windowInfo.bounds,
+                isPartial: isPartial,
+                incompleteSubtreeSignatures: walk?.incompleteSubtreeSignatures ?? []
+            )
+            if case .diff(let base) = sinceResolution {
+                if isPartial {
+                    sinceResolution = .full(reason: "full:partial_walk")
+                    diffResult = nil
+                } else {
+                    let computed = SnapshotDiff.compute(base: base, current: snap)
+                    if SnapshotDiff.shouldFallbackToFull(computed, currentElementCount: snap.elements.count) {
+                        sinceResolution = .full(reason: "full:too_many_changes")
+                        diffResult = nil
+                    } else {
+                        diffResult = computed
+                    }
+                }
+            }
+
+            if isCancelled() {
+                throw ToolError("user_aborted", "get_window_state cancelled")
+            }
+            if store.registerSnapshot(snap) {
+                snapshotId = id
+            } else {
+                snapshotId = nil
+                snapshotPreserved = true
+            }
+        }
+
+        if isCancelled() {
+            throw ToolError("user_aborted", "get_window_state cancelled")
+        }
+
+        var screenshotId: String? = nil
+        let coordGeometry: PixelGeometry?
+        let geometryResized: Bool
+        if let captured {
+            screenshotId = recordCapturedGeometry(pid: pid, windowId: windowId, geometry: captured.geometry, store: store)
+            coordGeometry = captured.geometry
+            geometryResized = false
+        } else {
+            switch reconcileCachedGeometry(pid: pid, windowId: windowId, currentFrame: windowInfo.bounds, store: store) {
+            case .valid(let geom, _):
+                coordGeometry = geom
+                geometryResized = false
+            case .resized:
+                coordGeometry = nil
+                geometryResized = true
+            case .none:
+                coordGeometry = nil
+                geometryResized = false
+            }
+        }
+
+        let degradedReason: String? = degradedReasons.isEmpty ? nil : degradedReasons.joined(separator: ",")
+
+        let header = TreeFormatter.formatHeader(
+            appName: windowInfo.appName,
+            windowTitle: resolvedTitle,
+            pid: pid,
+            windowId: windowId,
+            snapshotId: snapshotId,
+            elementCount: elements.count,
+            truncated: truncated,
+            truncationReason: truncationReason,
+            screenshot: captured,
+            screenshotId: screenshotId,
+            coordinateGeometry: coordGeometry,
+            geometryResized: geometryResized,
+            degradedReason: degradedReason,
+            sinceStatus: sinceResolution?.statusString,
+            query: query,
+            partial: isPartial,
+            treeIncluded: includeTree
+        )
+
+        var textParts: [String] = [header]
+        if includeTree && (treeFormat == "markdown" || treeFormat == "both") {
+            if let diffResult {
+                textParts.append(TreeFormatter.formatDiff(diffResult, geometry: coordGeometry))
+            } else {
+                textParts.append(TreeFormatter.formatTree(elements, geometry: coordGeometry))
+            }
+        }
+
+        var structured: [String: JSONValue] = [
+            "snapshot_id": .from(snapshotId),
+            "pid": .int(Int(pid)),
+            "window_id": .int(Int(windowId)),
+            "app_name": .string(windowInfo.appName),
+            "window_title": .string(resolvedTitle),
+            "element_count": .int(elements.count),
+            "truncated": .bool(truncated),
+            "screenshot": screenshotJSON(captured, screenshotId: screenshotId),
+            "window_frame": .rect(windowInfo.bounds),
+        ]
+        if let screenshotId { structured["screenshot_id"] = .string(screenshotId) }
+        if isPartial { structured["partial"] = .bool(true) }
+        if snapshotPreserved { structured["snapshot_preserved"] = .bool(true) }
+        if let walk, walk.attributeReadErrorCount > 0 {
+            structured["ax_attr_read_errors"] = .int(walk.attributeReadErrorCount)
+        }
+        if let walk, walk.incompleteChildrenCount > 0 {
+            structured["ax_incomplete_children"] = .int(walk.incompleteChildrenCount)
+        }
+        if geometryResized { structured["screenshot_geometry_stale"] = .bool(true) }
+        if let truncationReason { structured["truncation_reason"] = .string(truncationReason) }
+        if let sinceStatus = sinceResolution?.statusString { structured["since_status"] = .string(sinceStatus) }
+        if let diffResult {
+            structured["since_base_id"] = .string(diffResult.baseId)
+            structured["changed"] = .bool(diffResult.hasChanges)
+            if !diffResult.reindexed.isEmpty {
+                structured["reindexed"] = .array(diffResult.reindexed.map {
+                    ["old_index": .int($0.oldIndex), "new_index": .int($0.newIndex)]
+                })
+            }
+        }
+        if let degradedReason { structured["degraded_reason"] = .string(degradedReason) }
+        if includeTree && (treeFormat == "elements" || treeFormat == "both") {
+            structured["elements"] = TreeFormatter.elementsJSON(elements, optionalSnapshotId: snapshotId, geometry: coordGeometry)
+        }
+
+        let images = captured.map { [ToolImage(mimeType: "image/jpeg", data: $0.jpeg)] } ?? []
+        return .ok(textParts.joined(separator: "\n"), structured: .object(structured), images: images)
     }
 
     // MARK: 1. list_windows
@@ -309,6 +502,9 @@ public enum ObserveTools {
         ]),
         isWrite: false
     ) { args in
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "list_windows cancelled")
+        }
         let pidInt = try args.int("pid")
         let pidFilter: pid_t?
         if let pidInt {
@@ -385,6 +581,9 @@ public enum ObserveTools {
         ]),
         isWrite: false
     ) { args in
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "get_window_state cancelled")
+        }
         let target = try TargetResolver.resolve(args, allowDesktop: false)
         guard case .window(let pid, let windowId) = target else {
             throw ToolError.invalid("get_window_state requires a window target (pid + window_id)")
@@ -465,9 +664,14 @@ public enum ObserveTools {
             degradedReasons.append("ax_window_unresolved")
         }
 
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "get_window_state cancelled")
+        }
+
         let isMinimized = axWindow?.bool(kAXMinimizedAttribute) ?? false
 
-        // Capture screenshot if requested.
+        // Capture screenshot if requested. Defer committing geometry to SnapshotStore until after the AX walk
+        // completes and cancellation has been re-checked, so a cancelled observation publishes no state.
         var captured: CapturedImage? = nil
         if includeScreenshot {
             captured = try await ScreenCapture.captureWindow(
@@ -475,34 +679,14 @@ public enum ObserveTools {
                 isMinimized: isMinimized,
                 maxDimension: maxImageDim
             )
-            if let captured {
-                recordCapturedGeometry(pid: pid, windowId: windowId, geometry: captured.geometry)
-            } else {
+            if Task.isCancelled {
+                throw ToolError("user_aborted", "get_window_state cancelled")
+            }
+            if captured == nil {
                 if ScreenCapture.isScreenLocked() {
                     throw ToolError("screen_locked", "the Mac screen is locked; unlock the display before capturing screenshots")
                 }
                 degradedReasons.append("px_capture_unavailable")
-            }
-        }
-
-        // Coordinate geometry used to format `@x,y wxh` in tree output.
-        // Keep cached pixel/zoom geometry synchronized on pure translation; refuse stale geometry on resize.
-        let coordGeometry: PixelGeometry?
-        let geometryResized: Bool
-        if let captured {
-            coordGeometry = captured.geometry
-            geometryResized = false
-        } else {
-            switch reconcileCachedGeometry(pid: pid, windowId: windowId, currentFrame: windowInfo.bounds) {
-            case .valid(let geom, _):
-                coordGeometry = geom
-                geometryResized = false
-            case .resized:
-                coordGeometry = nil
-                geometryResized = true
-            case .none:
-                coordGeometry = nil
-                geometryResized = false
             }
         }
 
@@ -512,117 +696,36 @@ public enum ObserveTools {
             return ""
         }()
 
-        // Walk AX tree if requested (creating and registering a new snapshot).
-        var snapshotId: String? = nil
-        var elements: [ElementRef] = []
-        var truncated = false
-        var truncationReason: String? = nil
-        var sinceResolution: SinceResolution? = nil
-        var diffResult: SnapshotDiffResult? = nil
-
-        if includeTree {
-            let params = SnapshotParams(query: query, maxElements: maxElements, maxDepth: maxDepth)
-            if let since {
-                sinceResolution = SnapshotDiff.resolveSince(since, pid: pid, windowId: windowId, params: params)
+        let params = SnapshotParams(query: query, maxElements: maxElements, maxDepth: maxDepth)
+        var walkResult: AXTreeWalkResult? = nil
+        if includeTree, let axWindow {
+            if Task.isCancelled {
+                throw ToolError("user_aborted", "get_window_state cancelled")
             }
-
-            if let axWindow {
-                let walk = AXTreeWalker.walkLive(
-                    window: axWindow,
-                    pid: pid,
-                    maxElements: maxElements,
-                    maxDepth: maxDepth,
-                    query: query,
-                    timeoutMs: timeoutMs,
-                    isCancelled: { Task.isCancelled }
-                )
-                elements = walk.elements
-                truncated = walk.truncated
-                truncationReason = walk.truncationReason
-            }
-
-            let id = SnapshotStore.shared.nextId()
-            let snap = WindowSnapshot(
-                id: id,
+            walkResult = AXTreeWalker.walkLive(
+                window: axWindow,
                 pid: pid,
-                windowId: windowId,
-                params: params,
-                elements: elements,
-                appName: windowInfo.appName,
-                windowTitle: resolvedTitle,
-                windowFrame: windowInfo.bounds
+                maxElements: maxElements,
+                maxDepth: maxDepth,
+                query: query,
+                timeoutMs: timeoutMs,
+                isCancelled: { Task.isCancelled }
             )
-            if case .diff(let base) = sinceResolution {
-                let computed = SnapshotDiff.compute(base: base, current: snap)
-                if SnapshotDiff.shouldFallbackToFull(computed, currentElementCount: snap.elements.count) {
-                    sinceResolution = .full(reason: "full:too_many_changes")
-                    diffResult = nil
-                } else {
-                    diffResult = computed
-                }
-            }
-            SnapshotStore.shared.register(snap)
-            snapshotId = id
         }
 
-        let degradedReason: String? = degradedReasons.isEmpty ? nil : degradedReasons.joined(separator: ",")
-
-        let header = TreeFormatter.formatHeader(
-            appName: windowInfo.appName,
-            windowTitle: resolvedTitle,
-            pid: pid,
-            windowId: windowId,
-            snapshotId: snapshotId,
-            elementCount: elements.count,
-            truncated: truncated,
-            truncationReason: truncationReason,
-            screenshot: captured,
-            coordinateGeometry: coordGeometry,
-            geometryResized: geometryResized,
-            degradedReason: degradedReason,
-            sinceStatus: sinceResolution?.statusString,
-            query: query
+        return try finalizeWindowObservation(
+            windowInfo: windowInfo,
+            resolvedTitle: resolvedTitle,
+            includeTree: includeTree,
+            axWindowResolved: axWindow != nil,
+            params: params,
+            since: since,
+            query: query,
+            treeFormat: treeFormat,
+            captured: captured,
+            walk: walkResult,
+            initialDegradedReasons: degradedReasons
         )
-
-        var textParts: [String] = [header]
-        if includeTree && (treeFormat == "markdown" || treeFormat == "both") {
-            if let diffResult {
-                textParts.append(TreeFormatter.formatDiff(diffResult, geometry: coordGeometry))
-            } else {
-                textParts.append(TreeFormatter.formatTree(elements, geometry: coordGeometry))
-            }
-        }
-
-        var structured: [String: JSONValue] = [
-            "snapshot_id": .from(snapshotId),
-            "pid": .int(Int(pid)),
-            "window_id": .int(Int(windowId)),
-            "app_name": .string(windowInfo.appName),
-            "window_title": .string(resolvedTitle),
-            "element_count": .int(elements.count),
-            "truncated": .bool(truncated),
-            "screenshot": screenshotJSON(captured),
-            "window_frame": .rect(windowInfo.bounds),
-        ]
-        if geometryResized { structured["screenshot_geometry_stale"] = .bool(true) }
-        if let truncationReason { structured["truncation_reason"] = .string(truncationReason) }
-        if let sinceStatus = sinceResolution?.statusString { structured["since_status"] = .string(sinceStatus) }
-        if let diffResult {
-            structured["since_base_id"] = .string(diffResult.baseId)
-            structured["changed"] = .bool(diffResult.hasChanges)
-            if !diffResult.reindexed.isEmpty {
-                structured["reindexed"] = .array(diffResult.reindexed.map {
-                    ["old_index": .int($0.oldIndex), "new_index": .int($0.newIndex)]
-                })
-            }
-        }
-        if let degradedReason { structured["degraded_reason"] = .string(degradedReason) }
-        if includeTree, let snapId = snapshotId, (treeFormat == "elements" || treeFormat == "both") {
-            structured["elements"] = TreeFormatter.elementsJSON(elements, snapshotId: snapId, geometry: coordGeometry)
-        }
-
-        let images = captured.map { [ToolImage(mimeType: "image/jpeg", data: $0.jpeg)] } ?? []
-        return .ok(textParts.joined(separator: "\n"), structured: .object(structured), images: images)
     }
 
     // MARK: 3. get_desktop_state
@@ -638,12 +741,18 @@ public enum ObserveTools {
         ]),
         isWrite: false
     ) { args in
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "get_desktop_state cancelled")
+        }
         let requestedDisplay = try resolveDisplayId(args)
         let maxDim = try resolveMaxDimension(args, defaultValue: ScreenCapture.defaultMaxDimension)
         let includeWindows = try args.bool("include_windows") ?? true
 
         let capture = try await ScreenCapture.captureDisplay(displayId: requestedDisplay, maxDimension: maxDim)
-        SnapshotStore.shared.setDesktopGeometry(displayId: capture.displayId, capture.image.geometry)
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "get_desktop_state cancelled")
+        }
+        let screenshotId = SnapshotStore.shared.registerDesktopScreenshot(displayId: capture.displayId, geometry: capture.image.geometry)
 
         let selfPid = ProcessInfo.processInfo.processIdentifier
         let windows: [WindowInfo]
@@ -655,7 +764,11 @@ public enum ObserveTools {
             windows = []
         }
 
-        let header = "# Desktop display_id=\(capture.displayId) bounds=\(Int(capture.bounds.minX.rounded())),\(Int(capture.bounds.minY.rounded())) \(Int(capture.bounds.width.rounded()))x\(Int(capture.bounds.height.rounded()))pt scale=\(capture.scaleFactor) screenshot=\(capture.image.width)x\(capture.image.height)px"
+        let bx = TreeFormatter.safeRoundedInt(capture.bounds.minX)
+        let by = TreeFormatter.safeRoundedInt(capture.bounds.minY)
+        let bw = TreeFormatter.safeRoundedInt(capture.bounds.width)
+        let bh = TreeFormatter.safeRoundedInt(capture.bounds.height)
+        let header = "# Desktop display_id=\(capture.displayId) bounds=\(bx),\(by) \(bw)x\(bh)pt scale=\(capture.scaleFactor) screenshot=\(capture.image.width)x\(capture.image.height)px screenshot_id=\(screenshotId)"
         var lines = [header]
         if includeWindows {
             if windows.isEmpty {
@@ -666,12 +779,14 @@ public enum ObserveTools {
         }
 
         let structured: JSONValue = [
+            "screenshot_id": .string(screenshotId),
             "display": [
                 "display_id": .int(Int(capture.displayId)),
                 "bounds": .rect(capture.bounds),
                 "scale_factor": .double(round4(capture.scaleFactor)),
             ],
             "screenshot": [
+                "screenshot_id": .string(screenshotId),
                 "width": .int(capture.image.width),
                 "height": .int(capture.image.height),
                 "scale_x": .double(round4(capture.image.geometry.scaleX)),
@@ -687,11 +802,12 @@ public enum ObserveTools {
 
     static let zoom = ToolSpec(
         name: "zoom",
-        description: "Capture a native-resolution crop around (x1,y1)-(x2,y2) in the latest window screenshot's pixel coordinates, with 20% padding on each side (capped at 1600px long edge). Registers zoom geometry for `from_zoom:true`.",
+        description: "Capture a native-resolution crop around (x1,y1)-(x2,y2) in a window screenshot's pixel coordinates, with 20% padding on each side (capped at 1600px long edge). Registers zoom geometry and returns `screenshot_id`.",
         inputSchema: Schema.object([
             "pid": Schema.int("Target process ID."),
             "window_id": Schema.int("Target window ID."),
             "target": Schema.anyObject("Alternative form: {kind:'window', pid, window_id}."),
+            "screenshot_id": Schema.string("Optional screenshot_id from get_window_state to bind x1,y1,x2,y2 to that screenshot."),
             "x1": Schema.number("Left edge in screenshot pixels."),
             "y1": Schema.number("Top edge in screenshot pixels."),
             "x2": Schema.number("Right edge in screenshot pixels."),
@@ -699,9 +815,23 @@ public enum ObserveTools {
         ]),
         isWrite: false
     ) { args in
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "zoom cancelled")
+        }
         let target = try TargetResolver.resolve(args, allowDesktop: false)
         guard case .window(let pid, let windowId) = target else {
             throw ToolError.invalid("zoom requires a window target (pid + window_id)")
+        }
+
+        let sourceScreenshotId: String?
+        if args.has("screenshot_id") {
+            let raw = try args.requireString("screenshot_id").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else {
+                throw ToolError.invalid("screenshot_id must be a non-empty string; call get_window_state with include_screenshot:true again")
+            }
+            sourceScreenshotId = raw
+        } else {
+            sourceScreenshotId = nil
         }
 
         let x1: Double
@@ -726,21 +856,49 @@ public enum ObserveTools {
 
         let windowInfo = try WindowList.require(pid: pid, windowId: windowId)
         let pixelGeom: PixelGeometry
-        switch reconcileCachedGeometry(pid: pid, windowId: windowId, currentFrame: windowInfo.bounds) {
-        case .valid(let g, _):
-            pixelGeom = g
-        case .resized:
-            throw ToolError(
-                "no_screenshot_geometry",
-                "window size changed since the last screenshot for pid \(pid) window \(windowId); call get_window_state with include_screenshot:true first"
-            )
-        case .none:
-            throw ToolError(
-                "no_screenshot_geometry",
-                "no screenshot geometry for pid \(pid) window \(windowId); call get_window_state with include_screenshot:true first"
-            )
+        if let sourceScreenshotId {
+            guard let record = SnapshotStore.shared.screenshot(id: sourceScreenshotId) else {
+                throw ToolError.invalid("screenshot_id '\(sourceScreenshotId)' is unknown or expired; call get_window_state with include_screenshot:true again")
+            }
+            guard Date().timeIntervalSince(record.createdAt) <= SnapshotStore.defaultWindowScreenshotMaxAge else {
+                throw ToolError.invalid("screenshot_id '\(sourceScreenshotId)' has expired; call get_window_state with include_screenshot:true again")
+            }
+            guard case .window(let rPid, let rWid) = record.scope else {
+                throw ToolError.invalid("screenshot_id '\(sourceScreenshotId)' is not a window screenshot; pass a screenshot_id from get_window_state")
+            }
+            guard rPid == pid && rWid == windowId else {
+                throw ToolError.invalid("screenshot_id '\(sourceScreenshotId)' belongs to pid \(rPid) window \(rWid), not pid \(pid) window \(windowId); call get_window_state again")
+            }
+            let baseFrame = record.windowFrame ?? record.geometry.frame
+            guard abs(baseFrame.width - windowInfo.bounds.width) <= 2.0,
+                  abs(baseFrame.height - windowInfo.bounds.height) <= 2.0
+            else {
+                throw ToolError(
+                    "no_screenshot_geometry",
+                    "window size changed since screenshot '\(sourceScreenshotId)' for pid \(pid) window \(windowId); call get_window_state with include_screenshot:true first"
+                )
+            }
+            pixelGeom = PixelGeometry(frame: windowInfo.bounds, imageSize: record.geometry.imageSize)
+        } else {
+            switch reconcileCachedGeometry(pid: pid, windowId: windowId, currentFrame: windowInfo.bounds) {
+            case .valid(let g, _):
+                pixelGeom = g
+            case .resized:
+                throw ToolError(
+                    "no_screenshot_geometry",
+                    "window size changed since the last screenshot for pid \(pid) window \(windowId); call get_window_state with include_screenshot:true first"
+                )
+            case .none:
+                throw ToolError(
+                    "no_screenshot_geometry",
+                    "no screenshot geometry for pid \(pid) window \(windowId); call get_window_state with include_screenshot:true first"
+                )
+            }
         }
 
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "zoom cancelled")
+        }
         let isMinimized = AXPermission.trusted ? (resolveAXWindow(pid: pid, windowId: windowId, windowInfo: windowInfo)?.bool(kAXMinimizedAttribute) ?? false) : false
         let (captured, plan) = try await ScreenCapture.captureWindowZoom(
             windowInfo,
@@ -748,16 +906,28 @@ public enum ObserveTools {
             x1: x1, y1: y1, x2: x2, y2: y2,
             isMinimized: isMinimized
         )
-        SnapshotStore.shared.setZoomGeometry(pid: pid, windowId: windowId, ZoomGeometry(geometry: captured.geometry, windowFrame: windowInfo.bounds))
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "zoom cancelled")
+        }
+        let zoomScreenshotId = SnapshotStore.shared.registerZoomScreenshot(
+            pid: pid,
+            windowId: windowId,
+            zoom: ZoomGeometry(geometry: captured.geometry, windowFrame: windowInfo.bounds)
+        )
 
         let r = plan.paddedScreenshotRect
-        let text = "zoom pid=\(pid) window_id=\(windowId) region=\(Int(r.minX.rounded())),\(Int(r.minY.rounded()))-\(Int(r.maxX.rounded())),\(Int(r.maxY.rounded()))px -> \(captured.width)x\(captured.height)px (use from_zoom:true)"
+        let rx1 = TreeFormatter.safeRoundedInt(r.minX)
+        let ry1 = TreeFormatter.safeRoundedInt(r.minY)
+        let rx2 = TreeFormatter.safeRoundedInt(r.maxX)
+        let ry2 = TreeFormatter.safeRoundedInt(r.maxY)
+        let text = "zoom pid=\(pid) window_id=\(windowId) screenshot_id=\(zoomScreenshotId) region=\(rx1),\(ry1)-\(rx2),\(ry2)px -> \(captured.width)x\(captured.height)px (use screenshot_id or from_zoom:true)"
         let structured: JSONValue = [
             "pid": .int(Int(pid)),
             "window_id": .int(Int(windowId)),
+            "screenshot_id": .string(zoomScreenshotId),
             "region_pixels": .rect(plan.paddedScreenshotRect),
             "region_global": .rect(plan.globalFrame),
-            "screenshot": screenshotJSON(captured),
+            "screenshot": screenshotJSON(captured, screenshotId: zoomScreenshotId),
         ]
         return .ok(text, structured: structured, images: [ToolImage(mimeType: "image/jpeg", data: captured.jpeg)])
     }
@@ -824,6 +994,7 @@ public enum ObserveTools {
         // Also pre-redact expected value predicates targeting snapshot-known secure fields so secrets never leak
         // even when AX reads fail or time out.
         var resolvedElements: [String: ElementRef] = [:]
+        var initialSecureTokens: Set<String> = []
         for i in parsed.indices {
             if case .element(let token, let assertion) = parsed[i].predicate {
                 let (snap, el) = try SnapshotStore.shared.resolve(token: token)
@@ -832,6 +1003,7 @@ public enum ObserveTools {
                 }
                 resolvedElements[token] = el
                 if el.isSecureField {
+                    initialSecureTokens.insert(token)
                     switch assertion {
                     case .valueEquals, .valueContains:
                         let redacted = StateVerifier.redactPredicate(raw: parsed[i].raw, token: token, assertion: assertion)
@@ -850,7 +1022,6 @@ public enum ObserveTools {
 
         let startNs = DispatchTime.now().uptimeNanoseconds
         let deadlineNs: UInt64? = (timeoutMs > 0) ? (startNs &+ UInt64(timeoutMs) * 1_000_000) : nil
-        let pollNs: UInt64 = 150_000_000
 
         let needsTextWalk = parsed.contains { item in
             switch item.predicate {
@@ -867,51 +1038,39 @@ public enum ObserveTools {
             )
         }
 
-        var evaluation: (satisfied: Bool, results: [PredicateEvaluation])
-        while true {
-            if Task.isCancelled {
-                throw ToolError("user_aborted", "verify_state cancelled")
+        let evaluation = try await StateVerifier.evaluatePolling(
+            parsed,
+            initialSecureTokens: initialSecureTokens,
+            timeoutMs: timeoutMs,
+            pollIntervalNs: 150_000_000,
+            makeSource: { activeDeadline in
+                LiveVerifyStateSource(
+                    pid: pid,
+                    windowId: windowId,
+                    windowInfo: windowInfo,
+                    resolvedElements: resolvedElements,
+                    deadlineNs: activeDeadline,
+                    maxCallTimeoutSec: 0.25,
+                    isCancelled: { Task.isCancelled },
+                    enableManualAccessibilityOnWalk: false
+                )
             }
-            let source = LiveVerifyStateSource(
-                pid: pid,
-                windowId: windowId,
-                windowInfo: windowInfo,
-                resolvedElements: resolvedElements,
-                deadlineNs: deadlineNs,
-                maxCallTimeoutSec: 0.25,
-                isCancelled: { Task.isCancelled },
-                enableManualAccessibilityOnWalk: false
-            )
-            evaluation = StateVerifier.evaluateAll(parsed, source: source) {
-                if Task.isCancelled { return true }
-                if let deadlineNs, DispatchTime.now().uptimeNanoseconds >= deadlineNs { return true }
-                return false
-            }
-            if Task.isCancelled {
-                throw ToolError("user_aborted", "verify_state cancelled")
-            }
-            if evaluation.satisfied || timeoutMs == 0 { break }
-            guard let deadlineNs else { break }
-            let now = DispatchTime.now().uptimeNanoseconds
-            if now >= deadlineNs { break }
-            let remaining = deadlineNs - now
-            do {
-                try await Task.sleep(nanoseconds: min(pollNs, remaining))
-            } catch is CancellationError {
-                throw ToolError("user_aborted", "verify_state cancelled")
-            }
-        }
+        )
 
         if Task.isCancelled {
             throw ToolError("user_aborted", "verify_state cancelled")
         }
 
         var captured: CapturedImage? = nil
+        var screenshotId: String? = nil
         if includeScreenshot {
             let isMinimized = AXPermission.trusted ? (resolveAXWindow(pid: pid, windowId: windowId, windowInfo: windowInfo)?.bool(kAXMinimizedAttribute) ?? false) : false
             captured = try await ScreenCapture.captureWindow(windowInfo, isMinimized: isMinimized)
+            if Task.isCancelled {
+                throw ToolError("user_aborted", "verify_state cancelled")
+            }
             if let captured {
-                recordCapturedGeometry(pid: pid, windowId: windowId, geometry: captured.geometry)
+                screenshotId = recordCapturedGeometry(pid: pid, windowId: windowId, geometry: captured.geometry)
             }
         }
 
@@ -921,7 +1080,10 @@ public enum ObserveTools {
             "results": .array(evaluation.results.map(\.json)),
         ]
         if includeScreenshot {
-            structured["screenshot"] = screenshotJSON(captured)
+            structured["screenshot"] = screenshotJSON(captured, screenshotId: screenshotId)
+            if let screenshotId {
+                structured["screenshot_id"] = .string(screenshotId)
+            }
         }
         let images = captured.map { [ToolImage(mimeType: "image/jpeg", data: $0.jpeg)] } ?? []
         return .ok(text, structured: .object(structured), images: images)

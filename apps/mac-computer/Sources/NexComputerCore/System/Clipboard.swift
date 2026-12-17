@@ -1,6 +1,19 @@
 import AppKit
 import Foundation
 
+/// Eager value copy of one `NSPasteboardItem`'s type->data representations, safe to write back after `clearContents()`.
+struct PasteboardItemSnapshot: Equatable {
+    var representations: [(type: String, data: Data)]
+
+    static func == (lhs: PasteboardItemSnapshot, rhs: PasteboardItemSnapshot) -> Bool {
+        guard lhs.representations.count == rhs.representations.count else { return false }
+        for (a, b) in zip(lhs.representations, rhs.representations) {
+            if a.type != b.type || a.data != b.data { return false }
+        }
+        return true
+    }
+}
+
 protocol PasteboardClient {
     @discardableResult func clearContents() -> Int
     var changeCount: Int { get }
@@ -11,10 +24,19 @@ protocol PasteboardClient {
     func canReadImage() -> Bool
     func writeFileURL(_ url: URL) -> Bool
     func readFileURLs() -> [URL]
+    func snapshotItems() -> [PasteboardItemSnapshot]
+    @discardableResult func restoreItems(_ items: [PasteboardItemSnapshot]) -> Bool
+}
+
+extension PasteboardClient {
+    func snapshotItems() -> [PasteboardItemSnapshot] { [] }
+    @discardableResult func restoreItems(_ items: [PasteboardItemSnapshot]) -> Bool { false }
 }
 
 private struct SystemPasteboardClient: PasteboardClient {
     let pb: NSPasteboard
+    /// Upper bound on total snapshot size so copying gigantic media payloads does not exhaust memory.
+    private static let maxSnapshotBytes = 32 * 1024 * 1024
 
     @discardableResult
     func clearContents() -> Int {
@@ -51,6 +73,42 @@ private struct SystemPasteboardClient: PasteboardClient {
 
     func readFileURLs() -> [URL] {
         (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    func snapshotItems() -> [PasteboardItemSnapshot] {
+        guard let items = pb.pasteboardItems, !items.isEmpty else { return [] }
+        var totalBytes = 0
+        var snapshots: [PasteboardItemSnapshot] = []
+        for item in items {
+            var reps: [(type: String, data: Data)] = []
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    if totalBytes + data.count > Self.maxSnapshotBytes {
+                        return []
+                    }
+                    totalBytes += data.count
+                    reps.append((type: type.rawValue, data: data))
+                }
+            }
+            if !reps.isEmpty {
+                snapshots.append(PasteboardItemSnapshot(representations: reps))
+            }
+        }
+        return snapshots
+    }
+
+    @discardableResult
+    func restoreItems(_ snapshots: [PasteboardItemSnapshot]) -> Bool {
+        guard !snapshots.isEmpty else { return true }
+        pb.clearContents()
+        let freshItems: [NSPasteboardItem] = snapshots.map { snap in
+            let item = NSPasteboardItem()
+            for rep in snap.representations {
+                item.setData(rep.data, forType: NSPasteboard.PasteboardType(rep.type))
+            }
+            return item
+        }
+        return pb.writeObjects(freshItems)
     }
 }
 
@@ -98,13 +156,15 @@ public enum Clipboard {
     }
 
     public static func write(text: String?, imagePath: String?, filePath: String?) async throws -> ToolResult {
-        if Task.isCancelled {
-            throw ToolError("user_aborted", "request cancelled", completion: 1)
-        }
+        let ticket = try ExecutionContext.activeWriteTicket()
+        try ExecutionContext.checkWriteTicket(ticket, afterSideEffect: false)
         let prepared = try prepareWrite(text: text, imagePath: imagePath, filePath: filePath)
-        return await MainActor.run {
+        try ExecutionContext.checkWriteTicket(ticket, afterSideEffect: false)
+        return try await MainActor.run {
             let client = SystemPasteboardClient(pb: .general)
-            return executeWrite(prepared, on: client)
+            return try executeWrite(prepared, on: client) { afterSideEffect in
+                try ExecutionContext.checkWriteTicket(ticket, afterSideEffect: afterSideEffect)
+            }
         }
     }
 
@@ -112,10 +172,33 @@ public enum Clipboard {
         text: String?,
         imagePath: String?,
         filePath: String?,
-        pasteboard: PasteboardClient
+        pasteboard: PasteboardClient,
+        checkTicket: ((Bool) throws -> Void)? = nil
     ) throws -> ToolResult {
+        let checker: (Bool) throws -> Void = checkTicket ?? { afterSideEffect in
+            if let ticket = ExecutionContext.writeTicket {
+                try ExecutionContext.checkWriteTicket(ticket, afterSideEffect: afterSideEffect)
+            } else if Task.isCancelled {
+                throw ToolError("user_aborted", "request cancelled", completion: afterSideEffect ? 2 : 1)
+            }
+        }
+        try checker(false)
         let prepared = try prepareWrite(text: text, imagePath: imagePath, filePath: filePath)
-        return executeWrite(prepared, on: pasteboard)
+        try checker(false)
+        return try executeWrite(prepared, on: pasteboard, checkTicket: checker)
+    }
+
+    /// Restores `previousItems` only if `previousItems` is non-empty and the pasteboard `changeCount` still
+    /// matches `expectedChange` (confirming no concurrent copy from the user or another app occurred).
+    @discardableResult
+    static func restoreIfUnchanged(
+        _ previousItems: [PasteboardItemSnapshot],
+        expectedChange: Int,
+        on pb: PasteboardClient
+    ) -> Bool {
+        guard !previousItems.isEmpty else { return false }
+        guard pb.changeCount == expectedChange else { return false }
+        return pb.restoreItems(previousItems)
     }
 
     private enum PreparedWrite {
@@ -147,17 +230,27 @@ public enum Clipboard {
         throw ToolError.invalid("provide exactly one of text, image_path, or file_path")
     }
 
-    /// Executes clearContents + write + readback verification on `pasteboard`.
-    /// Because `clearContents()` mutates the system clipboard, any failure after clearing reports `completion: 2`.
-    private static func executeWrite(_ prepared: PreparedWrite, on pb: PasteboardClient) -> ToolResult {
+    /// Executes snapshot + clearContents + write + readback verification on `pasteboard`.
+    /// Checks `checkTicket(false)` right before mutating the clipboard; any abort or failure after clearing
+    /// reports `completion: 2`, and a write failure attempts to restore previous items if `changeCount` is still ours.
+    private static func executeWrite(
+        _ prepared: PreparedWrite,
+        on pb: PasteboardClient,
+        checkTicket: (Bool) throws -> Void
+    ) throws -> ToolResult {
+        try checkTicket(false)
+        let previousItems = pb.snapshotItems()
+        try checkTicket(false)
+
         switch prepared {
         case .text(let text):
             let expectedChange = pb.clearContents()
             let wrote = pb.setString(text)
-            let types = pb.typeNames
             let readBack = pb.readString()
             let currentChange = pb.changeCount
             guard wrote else {
+                let restored = restoreIfUnchanged(previousItems, expectedChange: expectedChange, on: pb)
+                let types = pb.typeNames
                 return .error(
                     "internal_error",
                     "failed to write text to clipboard",
@@ -167,10 +260,13 @@ public enum Clipboard {
                         "length": .int(text.count),
                         "via": .string("pasteboard"),
                         "effect": .string("unverifiable"),
+                        "restored": .bool(restored),
                     ],
                     completion: 2
                 )
             }
+            try checkTicket(true)
+            let types = pb.typeNames
             guard currentChange == expectedChange, readBack == text else {
                 return .error(
                     "unverifiable",
@@ -199,10 +295,11 @@ public enum Clipboard {
         case .image(let imagePath, let image):
             let expectedChange = pb.clearContents()
             let wrote = pb.writeImage(image)
-            let types = pb.typeNames
             let readable = pb.canReadImage()
             let currentChange = pb.changeCount
             guard wrote else {
+                let restored = restoreIfUnchanged(previousItems, expectedChange: expectedChange, on: pb)
+                let types = pb.typeNames
                 return .error(
                     "internal_error",
                     "failed to write image to clipboard",
@@ -212,10 +309,13 @@ public enum Clipboard {
                         "path": .string(imagePath),
                         "via": .string("pasteboard"),
                         "effect": .string("unverifiable"),
+                        "restored": .bool(restored),
                     ],
                     completion: 2
                 )
             }
+            try checkTicket(true)
+            let types = pb.typeNames
             guard currentChange == expectedChange, readable, !types.isEmpty else {
                 return .error(
                     "unverifiable",
@@ -246,10 +346,11 @@ public enum Clipboard {
             let expectedResolved = url.resolvingSymlinksInPath().standardizedFileURL.path
             let expectedChange = pb.clearContents()
             let wrote = pb.writeFileURL(url)
-            let types = pb.typeNames
             let readURLs = pb.readFileURLs()
             let currentChange = pb.changeCount
             guard wrote else {
+                let restored = restoreIfUnchanged(previousItems, expectedChange: expectedChange, on: pb)
+                let types = pb.typeNames
                 return .error(
                     "internal_error",
                     "failed to write file URL to clipboard",
@@ -259,10 +360,13 @@ public enum Clipboard {
                         "path": .string(filePath),
                         "via": .string("pasteboard"),
                         "effect": .string("unverifiable"),
+                        "restored": .bool(restored),
                     ],
                     completion: 2
                 )
             }
+            try checkTicket(true)
+            let types = pb.typeNames
             let matched = readURLs.contains { readURL in
                 let pathURL = (readURL as NSURL).filePathURL ?? readURL
                 let std = pathURL.standardizedFileURL.path

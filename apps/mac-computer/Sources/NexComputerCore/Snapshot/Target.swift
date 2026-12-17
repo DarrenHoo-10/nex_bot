@@ -17,15 +17,33 @@ public enum TargetResolver {
         let target = try args.object("target")
         let kind = try target?.string("kind")
         let scope = try args.string("scope")
+        if let kind, kind != "window", kind != "desktop" {
+            throw ToolError.invalid("target.kind must be window or desktop")
+        }
+        if let scope, scope != "window", scope != "desktop" {
+            throw ToolError.invalid("scope must be window or desktop")
+        }
+        if let scope, let kind, scope != kind {
+            throw ToolError.invalid("conflicting scope '\(scope)' and target.kind '\(kind)'")
+        }
         if scope == "desktop" || kind == "desktop" {
             guard allowDesktop else {
                 throw ToolError.invalid("this tool needs one window (pid + window_id), not the desktop")
             }
             return .desktop(displayId: try displayId(target))
         }
-        if let kind, kind != "window" { throw ToolError.invalid("target.kind must be window or desktop") }
-        var pid = try target?.int("pid") ?? args.int("pid")
-        var windowId = try target?.int("window_id") ?? args.int("window_id")
+        let targetPid = try target?.int("pid")
+        let topPid = try args.int("pid")
+        if let targetPid, let topPid, targetPid != topPid {
+            throw ToolError.invalid("conflicting pid between target.pid (\(targetPid)) and pid (\(topPid))")
+        }
+        let targetWindowId = try target?.int("window_id")
+        let topWindowId = try args.int("window_id")
+        if let targetWindowId, let topWindowId, targetWindowId != topWindowId {
+            throw ToolError.invalid("conflicting window_id between target.window_id (\(targetWindowId)) and window_id (\(topWindowId))")
+        }
+        var pid = targetPid ?? topPid
+        var windowId = targetWindowId ?? topWindowId
         if let token = try args.string("element_token"), let parsed = SnapshotStore.parseToken(token),
            let snap = SnapshotStore.shared.snapshot(id: parsed.snapshotId)
         {

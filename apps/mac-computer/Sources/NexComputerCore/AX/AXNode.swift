@@ -78,7 +78,27 @@ public struct AXNode: CustomStringConvertible {
     public var help: String { string(kAXHelpAttribute) ?? "" }
     public var descriptionText: String { string(kAXDescriptionAttribute) ?? "" }
     public var placeholder: String { string(kAXPlaceholderValueAttribute) ?? "" }
-    public var value: String? { string(kAXValueAttribute) }
+    /// Strict secure-field access check: allows reading `kAXValueAttribute` only when `role` is confirmed
+    /// non-empty and non-secure, and `subrole` is either an explicit non-secure value or a benign missing
+    /// attribute (`.attributeUnsupported` / `.noValue`). All other errors return `.uncertain`.
+    public var secureValueAccess: SecureValueAccess {
+        AXSafeReader.classifySecureAccess(
+            snapshotIsSecure: false,
+            role: AXSafeReader.readRole(self),
+            subrole: AXSafeReader.readSubrole(self)
+        )
+    }
+    /// Pure helper mirroring `secureValueAccess` for deterministic offline testing.
+    public static func classifySecureValueAccess(
+        role: AXAttrResult<String>,
+        subrole: AXAttrResult<String>
+    ) -> SecureValueAccess {
+        AXSafeReader.classifySecureAccess(snapshotIsSecure: false, role: role, subrole: subrole)
+    }
+    public var value: String? {
+        guard secureValueAccess == .allowed else { return nil }
+        return string(kAXValueAttribute)
+    }
     public var enabled: Bool { bool(kAXEnabledAttribute) ?? true }
     public var focused: Bool { bool(kAXFocusedAttribute) ?? false }
     public var selected: Bool { bool(kAXSelectedAttribute) ?? false }

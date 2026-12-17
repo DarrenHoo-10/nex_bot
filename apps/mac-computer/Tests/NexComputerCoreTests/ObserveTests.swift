@@ -1160,4 +1160,757 @@ final class ObserveTests: XCTestCase {
         XCTAssertTrue(bigText.contains("25->26"), bigText)
         XCTAssertFalse(bigText.contains("more)"), bigText)
     }
+
+    // MARK: 8. PR #34 Review Fixes (#9, #10, #11, #12, #18, #23, #24)
+
+    func testScreenshotIdBindingMultiClientIsolationEvictionAndValidation() throws {
+        let store = SnapshotStore(maxScreenshotsPerScope: 3, maxScreenshotsTotal: 5)
+        let bounds = CGRect(x: 100, y: 100, width: 1000, height: 600)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Client A observes at 1000x600 (1.0 px/pt); Client B later observes same window at 500x300 (0.5 px/pt).
+        let geomA = PixelGeometry(frame: bounds, imageSize: CGSize(width: 1000, height: 600))
+        let geomB = PixelGeometry(frame: bounds, imageSize: CGSize(width: 500, height: 300))
+        let idA = store.registerWindowScreenshot(pid: 42, windowId: 100, geometry: geomA, createdAt: t0)
+        let idB = store.registerWindowScreenshot(pid: 42, windowId: 100, geometry: geomB, createdAt: t0.addingTimeInterval(1))
+        XCTAssertNotEqual(idA, idB)
+
+        // Client A passing idA maps x=400 through A's 1000px geometry -> global x=500 (NOT 900!).
+        let resolvedA = try store.resolvePixelGeometry(
+            screenshotId: idA,
+            pid: 42,
+            windowId: 100,
+            currentBounds: bounds,
+            fromZoom: false,
+            explicitFromZoom: nil,
+            now: t0.addingTimeInterval(2),
+            translate: InputTarget.translated
+        )
+        XCTAssertEqual(resolvedA.toGlobal(400, 200).x, 500, accuracy: 0.001)
+        XCTAssertEqual(resolvedA.toGlobal(400, 200).y, 300, accuracy: 0.001)
+
+        // Pure window translation (+50, -20) keeps idA valid and shifts global point accordingly.
+        let movedBounds = bounds.offsetBy(dx: 50, dy: -20)
+        let movedA = try store.resolvePixelGeometry(
+            screenshotId: idA,
+            pid: 42,
+            windowId: 100,
+            currentBounds: movedBounds,
+            fromZoom: false,
+            explicitFromZoom: nil,
+            now: t0.addingTimeInterval(2),
+            translate: InputTarget.translated
+        )
+        XCTAssertEqual(movedA.toGlobal(400, 200).x, 550, accuracy: 0.001)
+        XCTAssertEqual(movedA.toGlobal(400, 200).y, 280, accuracy: 0.001)
+
+        // Legacy call without screenshot_id uses latest geometry (idB: 500x300 -> x=400 maps to 100 + 800 = 900).
+        let legacy = try store.resolvePixelGeometry(
+            screenshotId: nil,
+            pid: 42,
+            windowId: 100,
+            currentBounds: bounds,
+            fromZoom: false,
+            now: t0.addingTimeInterval(2),
+            translate: InputTarget.translated
+        )
+        XCTAssertEqual(legacy.toGlobal(400, 200).x, 900, accuracy: 0.001)
+
+        // Zoom screenshot_id works with from_zoom omitted OR true, and rejects explicit from_zoom:false.
+        let zoomGeom = ZoomGeometry(
+            geometry: PixelGeometry(frame: CGRect(x: 200, y: 150, width: 200, height: 100), imageSize: CGSize(width: 400, height: 200)),
+            windowFrame: bounds,
+            createdAt: t0.addingTimeInterval(2)
+        )
+        let idZoom = store.registerZoomScreenshot(pid: 42, windowId: 100, zoom: zoomGeom)
+        let resolvedZoomImplicit = try store.resolvePixelGeometry(
+            screenshotId: idZoom,
+            pid: 42,
+            windowId: 100,
+            currentBounds: bounds,
+            fromZoom: false,
+            explicitFromZoom: nil,
+            now: t0.addingTimeInterval(3),
+            translate: InputTarget.translated
+        )
+        XCTAssertEqual(resolvedZoomImplicit.toGlobal(200, 100), CGPoint(x: 300, y: 200))
+        XCTAssertThrowsError(try store.resolvePixelGeometry(
+            screenshotId: idZoom,
+            pid: 42,
+            windowId: 100,
+            currentBounds: bounds,
+            fromZoom: false,
+            explicitFromZoom: false,
+            now: t0.addingTimeInterval(3),
+            translate: InputTarget.translated
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "invalid_arguments")
+        }
+        // Full window screenshot_id with explicit from_zoom:true is rejected.
+        XCTAssertThrowsError(try store.resolvePixelGeometry(
+            screenshotId: idA,
+            pid: 42,
+            windowId: 100,
+            currentBounds: bounds,
+            fromZoom: true,
+            explicitFromZoom: true,
+            now: t0.addingTimeInterval(3),
+            translate: InputTarget.translated
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "invalid_arguments")
+        }
+
+        // Unknown, wrong pid/window, and TTL-expired screenshot_id throw invalid_arguments.
+        XCTAssertThrowsError(try store.resolvePixelGeometry(
+            screenshotId: "imgdeadbeef",
+            pid: 42,
+            windowId: 100,
+            currentBounds: bounds,
+            fromZoom: false,
+            now: t0.addingTimeInterval(3),
+            translate: InputTarget.translated
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "invalid_arguments")
+        }
+        XCTAssertThrowsError(try store.resolvePixelGeometry(
+            screenshotId: idA,
+            pid: 42,
+            windowId: 999,
+            currentBounds: bounds,
+            fromZoom: false,
+            now: t0.addingTimeInterval(3),
+            translate: InputTarget.translated
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "invalid_arguments")
+        }
+        XCTAssertThrowsError(try store.resolvePixelGeometry(
+            screenshotId: idA,
+            pid: 42,
+            windowId: 100,
+            currentBounds: bounds,
+            fromZoom: false,
+            maxAge: 60,
+            now: t0.addingTimeInterval(120),
+            translate: InputTarget.translated
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "invalid_arguments")
+        }
+
+        // Per-scope bounded eviction (cap=3): 4th window screenshot on (42, 100) evicts idA.
+        let idC = store.registerWindowScreenshot(pid: 42, windowId: 100, geometry: geomA, createdAt: t0.addingTimeInterval(4))
+        let idD = store.registerWindowScreenshot(pid: 42, windowId: 100, geometry: geomB, createdAt: t0.addingTimeInterval(5))
+        XCTAssertNil(store.screenshot(id: idA))
+        XCTAssertNotNil(store.screenshot(id: idB))
+        XCTAssertNotNil(store.screenshot(id: idC))
+        XCTAssertNotNil(store.screenshot(id: idD))
+
+        // Global cap=5 eviction across other windows/desktops evicts oldest entries.
+        let idOther1 = store.registerWindowScreenshot(pid: 77, windowId: 201, geometry: geomA, createdAt: t0.addingTimeInterval(6))
+        let idDesk = store.registerDesktopScreenshot(displayId: 1, geometry: geomA, createdAt: t0.addingTimeInterval(7))
+        XCTAssertNil(store.screenshot(id: idB))
+        XCTAssertNotNil(store.screenshot(id: idOther1))
+        XCTAssertNotNil(store.screenshot(id: idDesk))
+
+        // Desktop screenshot_id resolves for matching display and rejects wrong display / window scope.
+        let deskResolved = try store.resolveDesktopPixelGeometry(
+            screenshotId: idDesk,
+            displayId: 1,
+            fallback: nil,
+            now: t0.addingTimeInterval(10)
+        )
+        XCTAssertEqual(deskResolved, geomA)
+        XCTAssertThrowsError(try store.resolveDesktopPixelGeometry(
+            screenshotId: idDesk,
+            displayId: 2,
+            fallback: nil,
+            now: t0.addingTimeInterval(10)
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "invalid_arguments")
+        }
+        XCTAssertThrowsError(try store.resolveDesktopPixelGeometry(
+            screenshotId: idOther1,
+            displayId: 1,
+            fallback: nil,
+            now: t0.addingTimeInterval(10)
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "invalid_arguments")
+        }
+    }
+
+    func testFrameCaptureDoesNotOverwriteSnapshotStoreGeometry() async throws {
+        let store = SnapshotStore.shared
+        store.reset()
+        defer { store.reset() }
+
+        let bounds = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let inputGeom = PixelGeometry(frame: bounds, imageSize: CGSize(width: 800, height: 600))
+        let inputId = store.registerWindowScreenshot(pid: 55, windowId: 555, geometry: inputGeom)
+        let desktopGeom = PixelGeometry(frame: CGRect(x: 0, y: 0, width: 1440, height: 900), imageSize: CGSize(width: 1440, height: 900))
+        let deskId = store.registerDesktopScreenshot(displayId: 1, geometry: desktopGeom)
+
+        let previewImage = CapturedImage(
+            jpeg: Data([0xFF, 0xD8, 0x01, 0x02]),
+            width: 320,
+            height: 240,
+            nativeWidth: 1600,
+            nativeHeight: 1200,
+            scaleFactor: 2.0,
+            geometry: PixelGeometry(frame: bounds, imageSize: CGSize(width: 320, height: 240))
+        )
+        let winInfo = WindowInfo(
+            pid: 55, windowId: 555, appName: "Demo", title: "Main",
+            bounds: bounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+
+        let resWin = try await FrameCapture.capture(
+            ToolArgs(["pid": 55, "window_id": 555]),
+            isScreenLocked: { false },
+            findWindow: { $0 == 555 ? winInfo : nil },
+            captureWindow: { _, _, _ in previewImage },
+            captureDisplay: { _, _, _ in (previewImage, desktopGeom.frame) }
+        )
+        XCTAssertEqual(resWin["width"]?.intValue, 320)
+        XCTAssertEqual(store.pixelGeometry(pid: 55, windowId: 555), inputGeom)
+        XCTAssertEqual(store.screenshot(id: inputId)?.geometry, inputGeom)
+
+        let resDesk = try await FrameCapture.capture(
+            ToolArgs(["display_id": 1]),
+            isScreenLocked: { false },
+            findWindow: { _ in nil },
+            captureWindow: { _, _, _ in nil },
+            captureDisplay: { _, _, _ in (previewImage, desktopGeom.frame) }
+        )
+        XCTAssertEqual(resDesk["width"]?.intValue, 320)
+        XCTAssertEqual(store.desktopGeometry()?.geometry, desktopGeom)
+        XCTAssertEqual(store.screenshot(id: deskId)?.geometry, desktopGeom)
+    }
+
+    func testTreeFormatterSafeWithHugeAndNonFiniteCoordinates() throws {
+        let hugeEl = makeElement(
+            index: 1,
+            role: "AXButton",
+            label: "Huge",
+            frame: CGRect(x: 1e30, y: -1e30, width: 1e30, height: 1e30),
+            signature: "AXWindow|W|#0/AXButton|Huge|#0"
+        )
+        let hugeRow = TreeFormatter.formatRow(hugeEl, geometry: nil)
+        XCTAssertTrue(hugeRow.contains("[1] AXButton \"Huge\""), hugeRow)
+        let hugeJSON = TreeFormatter.elementsJSON([hugeEl], snapshotId: "s00000001", geometry: nil)
+        XCTAssertNoThrow(try JSONValue.parse(hugeJSON.serialized()))
+
+        let nanEl = makeElement(
+            index: 2,
+            role: "AXButton",
+            label: "NaN",
+            frame: CGRect(x: Double.nan, y: Double.infinity, width: 100, height: 100),
+            signature: "AXWindow|W|#0/AXButton|NaN|#0"
+        )
+        let nanRow = TreeFormatter.formatRow(nanEl, geometry: nil)
+        XCTAssertFalse(nanRow.contains("@"), "non-finite frame must be omitted safely: \(nanRow)")
+        let nanJSON = TreeFormatter.elementsJSON([nanEl], snapshotId: "s00000001", geometry: nil)
+        XCTAssertNoThrow(try JSONValue.parse(nanJSON.serialized()))
+
+        let hugeWin = WindowInfo(
+            pid: 10, windowId: 20, appName: "App", title: "Big",
+            bounds: CGRect(x: 1e30, y: -1e30, width: 1e30, height: Double.infinity),
+            layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+        let line = TreeFormatter.formatWindowLine(hugeWin)
+        XCTAssertTrue(line.contains("10 20 App \"Big\""), line)
+    }
+
+    func testVerifyStateDynamicSecureFieldNeverEchoesExpectedValueOnTimeoutOrReadFailure() async throws {
+        let secret1 = "UltraSecretPassword#1"
+        let secret2 = "SecretSubstring#2"
+        let rawList: [JSONValue] = [
+            ["element_token": "s00000001:5", "value_equals": .string(secret1)],
+            ["element_token": "s00000001:5", "value_contains": .string(secret2)],
+        ]
+        var items = try rawList.enumerated().map { idx, raw -> (predicate: StatePredicate, raw: JSONValue, summary: String) in
+            let (p, s) = try StateVerifier.parsePredicate(raw, at: idx)
+            return (p, raw, s)
+        }
+        var knownSecure: Set<String> = []
+
+        // Round 1: element dynamically reports isSecure=true.
+        let secureSource = MockVerifySource(elements: [
+            "s00000001:5": LiveElementState(exists: true, isSecure: true, enabled: true, value: nil),
+        ])
+        let round1 = StateVerifier.evaluateAll(updating: &items, knownSecureTokens: &knownSecure, source: secureSource)
+        XCTAssertFalse(round1.satisfied)
+        XCTAssertTrue(knownSecure.contains("s00000001:5"))
+
+        // Round 2: timeout triggers shouldStop() BEFORE reading element.
+        let round2Timeout = StateVerifier.evaluateAll(updating: &items, knownSecureTokens: &knownSecure, source: secureSource) { true }
+        let timeoutText = StateVerifier.formatText(satisfied: round2Timeout.satisfied, results: round2Timeout.results)
+        let timeoutJSON = JSONValue.array(round2Timeout.results.map(\.json)).serialized()
+        XCTAssertFalse(timeoutText.contains(secret1), timeoutText)
+        XCTAssertFalse(timeoutText.contains(secret2), timeoutText)
+        XCTAssertFalse(timeoutJSON.contains(secret1), timeoutJSON)
+        XCTAssertFalse(timeoutJSON.contains(secret2), timeoutJSON)
+        XCTAssertTrue(timeoutText.contains("<redacted>"), timeoutText)
+
+        // Round 3: AX read fails (source returns nil) -> still redacted, never echoes expected value.
+        let failingSource = MockVerifySource(elements: [:])
+        let round3Fail = StateVerifier.evaluateAll(updating: &items, knownSecureTokens: &knownSecure, source: failingSource)
+        let failText = StateVerifier.formatText(satisfied: round3Fail.satisfied, results: round3Fail.results)
+        let failJSON = JSONValue.array(round3Fail.results.map(\.json)).serialized()
+        XCTAssertFalse(failText.contains(secret1), failText)
+        XCTAssertFalse(failText.contains(secret2), failText)
+        XCTAssertFalse(failJSON.contains(secret1), failJSON)
+        XCTAssertFalse(failJSON.contains(secret2), failJSON)
+
+        // End-to-end evaluatePolling: round 1 observes dynamic secure field, round 2 hits deadline timeout.
+        let freshItems = try rawList.enumerated().map { idx, raw -> (predicate: StatePredicate, raw: JSONValue, summary: String) in
+            let (p, s) = try StateVerifier.parsePredicate(raw, at: idx)
+            return (p, raw, s)
+        }
+        var fakeClockNs: UInt64 = 1_000_000_000
+        var tick = 0
+        let pollResult = try await StateVerifier.evaluatePolling(
+            freshItems,
+            timeoutMs: 200,
+            pollIntervalNs: 150_000_000,
+            makeSource: { _ in
+                tick += 1
+                if tick == 1 {
+                    return secureSource
+                }
+                return failingSource
+            },
+            nowNs: { fakeClockNs },
+            isCancelled: { false },
+            sleep: { ns in fakeClockNs &+= ns + 100_000_000 } // push past deadline so tick 2 hits shouldStop()
+        )
+        XCTAssertFalse(pollResult.satisfied)
+        let pollText = StateVerifier.formatText(satisfied: pollResult.satisfied, results: pollResult.results)
+        let pollJSON = JSONValue.array(pollResult.results.map(\.json)).serialized()
+        XCTAssertFalse(pollText.contains(secret1), pollText)
+        XCTAssertFalse(pollText.contains(secret2), pollText)
+        XCTAssertFalse(pollJSON.contains(secret1), pollJSON)
+        XCTAssertFalse(pollJSON.contains(secret2), pollJSON)
+        XCTAssertTrue(pollText.contains("<redacted>"), pollText)
+
+        // Uncertain secure status (subrole read error) also redacts expected value instead of echoing it.
+        let uncertainState = StateVerifier.buildLiveElementState(
+            snapshotIsSecure: false,
+            role: .value("AXTextField"),
+            subrole: .missing(.failure),
+            enabled: .value(true),
+            directFocused: .value(false),
+            appFocusedMatches: nil,
+            selected: .missing(.noValue),
+            value: nil
+        )
+        XCTAssertEqual(uncertainState?.secureUncertain, true)
+        let uncertainSource = MockVerifySource(elements: ["s00000001:5": uncertainState!])
+        let (uPred, uSummary) = try StateVerifier.parsePredicate(rawList[0], at: 0)
+        let uEval = StateVerifier.evaluate(uPred, index: 0, raw: rawList[0], summary: uSummary, source: uncertainSource)
+        XCTAssertEqual(uEval.status, .unknown)
+        XCTAssertFalse(uEval.summary.contains(secret1), uEval.summary)
+        XCTAssertFalse(uEval.json.serialized().contains(secret1))
+    }
+
+    func testCancelledObservationPublishesNoSnapshotOrScreenshotGeometry() {
+        let store = SnapshotStore()
+        let params = SnapshotParams(query: nil, maxElements: 250, maxDepth: 25)
+        let bounds = CGRect(x: 10, y: 20, width: 600, height: 400)
+        let winInfo = WindowInfo(
+            pid: 88, windowId: 888, appName: "Demo", title: "Main",
+            bounds: bounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+        let origEl = makeElement(index: 0, role: "AXWindow", label: "Main", depth: 0, parentIndex: nil, signature: "AXWindow|Main|#0")
+        let origSnap = WindowSnapshot(id: "s00000001", pid: 88, windowId: 888, params: params, elements: [origEl], appName: "Demo", windowTitle: "Main", windowFrame: bounds)
+        store.register(origSnap)
+        let origGeom = PixelGeometry(frame: bounds, imageSize: CGSize(width: 1200, height: 800))
+        store.setPixelGeometry(pid: 88, windowId: 888, origGeom)
+
+        let newShot = CapturedImage(
+            jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            width: 300, height: 200, nativeWidth: 600, nativeHeight: 400, scaleFactor: 2.0,
+            geometry: PixelGeometry(frame: bounds, imageSize: CGSize(width: 300, height: 200))
+        )
+        let cancelledWalk = AXTreeWalkResult(elements: [], totalWalkedElements: 0, truncated: true, truncationReason: "cancelled")
+
+        // Cancelled via walk.truncationReason == "cancelled": must throw user_aborted and publish nothing.
+        XCTAssertThrowsError(try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Main",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: "latest",
+            query: nil,
+            treeFormat: "markdown",
+            captured: newShot,
+            walk: cancelledWalk,
+            initialDegradedReasons: [],
+            store: store,
+            isCancelled: { false }
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "user_aborted")
+        }
+        XCTAssertEqual(store.latest(pid: 88, windowId: 888)?.id, "s00000001")
+        XCTAssertNoThrow(try store.resolve(token: "s00000001:0"))
+        XCTAssertEqual(store.pixelGeometry(pid: 88, windowId: 888), origGeom)
+
+        // Cancelled via Task.isCancelled right before commit: must also publish nothing.
+        let okWalk = AXTreeWalkResult(elements: [origEl], totalWalkedElements: 1, truncated: false, truncationReason: nil)
+        XCTAssertThrowsError(try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Main",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: newShot,
+            walk: okWalk,
+            initialDegradedReasons: [],
+            store: store,
+            isCancelled: { true }
+        )) { err in
+            XCTAssertEqual((err as? ToolError)?.code, "user_aborted")
+        }
+        XCTAssertEqual(store.latest(pid: 88, windowId: 888)?.id, "s00000001")
+        XCTAssertEqual(store.pixelGeometry(pid: 88, windowId: 888), origGeom)
+
+        // Non-cancelled observation DOES publish snapshot and screenshot_id in structured output.
+        let committed = try! ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "Main",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: newShot,
+            walk: okWalk,
+            initialDegradedReasons: [],
+            store: store,
+            isCancelled: { false }
+        )
+        let sid = committed.structured?["screenshot_id"]?.stringValue
+        XCTAssertNotNil(sid)
+        XCTAssertEqual(committed.structured?["screenshot"]?["screenshot_id"]?.stringValue, sid)
+        XCTAssertEqual(sid.flatMap { store.screenshot(id: $0)?.geometry }, newShot.geometry)
+    }
+
+    func testScreenCaptureTimeoutsCancellationConcurrencyCapAndGateRelease() async throws {
+        final class CallbackStore: @unchecked Sendable {
+            private let lock = NSLock()
+            var callbacks: [@Sendable (Result<String, Error>) -> Void] = []
+            var startedCount = 0
+            func record(_ cb: @escaping @Sendable (Result<String, Error>) -> Void) {
+                lock.lock()
+                startedCount += 1
+                callbacks.append(cb)
+                lock.unlock()
+            }
+            func popFirst() -> (@Sendable (Result<String, Error>) -> Void)? {
+                lock.lock()
+                defer { lock.unlock() }
+                return callbacks.isEmpty ? nil : callbacks.removeFirst()
+            }
+            var count: Int {
+                lock.lock(); defer { lock.unlock() }
+                return startedCount
+            }
+        }
+
+        // 1. Hung content enumeration hits content timeout without starting image capture.
+        let coord1 = CaptureCoordinator(maxConcurrentOperations: 2, maxQueuedWaiters: 2)
+        let enumCallbacks = CallbackStore()
+        let imgCallbacks = CallbackStore()
+        let t1 = Date()
+        do {
+            let _: String = try await ScreenCapture.runTwoPhaseCapture(
+                coordinator: coord1,
+                contentTimeoutSeconds: 0.10,
+                imageTimeoutSeconds: 1.0,
+                enumerateContent: { (complete: @escaping @Sendable (Result<String, Error>) -> Void) in
+                    enumCallbacks.record(complete)
+                },
+                captureImage: { (_: String, complete: @escaping @Sendable (Result<String, Error>) -> Void) in
+                    imgCallbacks.record(complete)
+                }
+            )
+            XCTFail("expected content enumeration timeout")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "timeout")
+            XCTAssertTrue(err.message.contains("content_enumeration"), err.message)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(t1), 0.8)
+        XCTAssertEqual(imgCallbacks.count, 0)
+        // Late callback after timeout releases slot safely without crashing.
+        enumCallbacks.popFirst()?(.success("late"))
+        XCTAssertEqual(coord1.activeUnderlyingCount, 0)
+
+        // 2. Fast content enumeration + hung image capture hits image timeout and releases SerialGate.
+        let gate = SerialGate()
+        let coord2 = CaptureCoordinator(maxConcurrentOperations: 2, maxQueuedWaiters: 2)
+        let hungImageCallbacks = CallbackStore()
+        try await gate.acquireOrCancel()
+        let gateTask = Task {
+            do {
+                let _: String = try await ScreenCapture.runTwoPhaseCapture(
+                    coordinator: coord2,
+                    contentTimeoutSeconds: 1.0,
+                    imageTimeoutSeconds: 0.10,
+                    enumerateContent: { (complete: @escaping @Sendable (Result<String, Error>) -> Void) in
+                        complete(.success("content"))
+                    },
+                    captureImage: { (_: String, complete: @escaping @Sendable (Result<String, Error>) -> Void) in
+                        hungImageCallbacks.record(complete)
+                    }
+                )
+                await gate.release()
+            } catch {
+                await gate.release()
+                throw error
+            }
+        }
+        do {
+            try await gateTask.value
+            XCTFail("expected frame_capture timeout")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "timeout")
+            XCTAssertTrue(err.message.contains("frame_capture"), err.message)
+        }
+        // SerialGate must be released promptly so next queued caller proceeds.
+        let gateCheckStart = Date()
+        try await gate.acquireOrCancel()
+        await gate.release()
+        XCTAssertLessThan(Date().timeIntervalSince(gateCheckStart), 0.5)
+        hungImageCallbacks.popFirst()?(.success("late_frame"))
+        XCTAssertEqual(coord2.activeUnderlyingCount, 0)
+
+        // 3. Task cancellation immediately unblocks hung capture with user_aborted.
+        let coord3 = CaptureCoordinator(maxConcurrentOperations: 2, maxQueuedWaiters: 2)
+        let cancelCallbacks = CallbackStore()
+        let cancelStart = Date()
+        let cancelTask = Task<String, Error> {
+            try await coord3.runBounded(timeoutSeconds: 5.0, phase: "frame_capture") { complete in
+                cancelCallbacks.record(complete)
+            }
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        cancelTask.cancel()
+        do {
+            _ = try await cancelTask.value
+            XCTFail("expected user_aborted")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "user_aborted")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(cancelStart), 0.8)
+        cancelCallbacks.popFirst()?(.success("after_cancel"))
+        XCTAssertEqual(coord3.activeUnderlyingCount, 0)
+
+        // 4. Concurrency cap: maxConcurrentOperations=2 blocks 3rd underlying start until a hung callback finishes.
+        let coord4 = CaptureCoordinator(maxConcurrentOperations: 2, maxQueuedWaiters: 0)
+        let capCallbacks = CallbackStore()
+        for _ in 0 ..< 2 {
+            do {
+                let _: String = try await coord4.runBounded(timeoutSeconds: 0.06, phase: "frame_capture") { complete in
+                    capCallbacks.record(complete)
+                }
+                XCTFail("expected timeout")
+            } catch let err as ToolError {
+                XCTAssertEqual(err.code, "timeout")
+            }
+        }
+        XCTAssertEqual(coord4.activeUnderlyingCount, 2)
+        XCTAssertEqual(capCallbacks.count, 2)
+
+        // 3rd call must be rejected without launching another underlying capture.
+        do {
+            let _: String = try await coord4.runBounded(timeoutSeconds: 0.1, phase: "frame_capture") { complete in
+                capCallbacks.record(complete)
+            }
+            XCTFail("expected concurrency rejection")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "timeout")
+        }
+        XCTAssertEqual(capCallbacks.count, 2, "must not start a 3rd underlying capture while 2 are hung")
+
+        // Completing one hung callback frees a slot so a subsequent capture succeeds.
+        capCallbacks.popFirst()?(.success("recovered"))
+        XCTAssertEqual(coord4.activeUnderlyingCount, 1)
+        let okVal: String = try await coord4.runBounded(timeoutSeconds: 1.0, phase: "frame_capture") { complete in
+            complete(.success("fresh_ok"))
+        }
+        XCTAssertEqual(okVal, "fresh_ok")
+        capCallbacks.popFirst()?(.success("cleanup"))
+        XCTAssertEqual(coord4.activeUnderlyingCount, 0)
+    }
+
+    func testAXSubtreeReadFailureDegradesWithoutFalseDeletionsOrOverwritingTrustedSnapshot() throws {
+        // Tree 1 (complete): Window -> [Panel("Sidebar") -> [Button("A"), Button("B")], Button("Footer")]
+        let fullTree = MockTreeNode(id: 1, role: "AXWindow", title: "App", children: [
+            MockTreeNode(id: 2, role: "AXGroup", title: "Sidebar", children: [
+                MockTreeNode(id: 3, role: "AXButton", title: "A"),
+                MockTreeNode(id: 4, role: "AXButton", title: "B"),
+            ]),
+            MockTreeNode(id: 5, role: "AXButton", title: "Footer"),
+        ])
+        let fullWalk = AXTreeWalker.walk(root: fullTree)
+        XCTAssertFalse(fullWalk.hasReadErrors)
+        XCTAssertFalse(fullWalk.isPartial)
+        XCTAssertTrue(fullWalk.degradedReasons.isEmpty)
+
+        // Tree 2 (partial): Sidebar's children enumeration fails (childrenComplete=false),
+        // Footer is genuinely removed, and a new leaf has an attribute read error.
+        let partialTree = MockTreeNode(id: 1, role: "AXWindow", title: "App", children: [
+            MockTreeNode(id: 2, role: "AXGroup", title: "Sidebar", childrenComplete: false, children: []),
+            MockTreeNode(id: 6, role: "AXStaticText", title: "Status", hadReadError: true),
+        ])
+        let partialWalk = AXTreeWalker.walk(root: partialTree)
+        XCTAssertEqual(partialWalk.incompleteChildrenCount, 1)
+        XCTAssertEqual(partialWalk.attributeReadErrorCount, 1)
+        XCTAssertTrue(partialWalk.hasReadErrors)
+        XCTAssertTrue(partialWalk.isPartial)
+        XCTAssertTrue(partialWalk.degradedReasons.contains("ax_children_incomplete"))
+        XCTAssertTrue(partialWalk.degradedReasons.contains("ax_attr_read_error"))
+        XCTAssertTrue(partialWalk.incompleteSubtreeSignatures.contains("AXWindow|App|#0/AXGroup|Sidebar|#0"))
+
+        // Direct SnapshotDiff.compute must NOT emit deterministic removals for Sidebar's children (A, B),
+        // while still reporting Footer (outside the unreadable region) as removed.
+        let params = SnapshotParams(query: nil, maxElements: 250, maxDepth: 25)
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let trustedSnap = WindowSnapshot(
+            id: "s00000001", pid: 50, windowId: 500, params: params,
+            elements: fullWalk.elements, appName: "Demo", windowTitle: "App", windowFrame: bounds
+        )
+        let partialSnap = WindowSnapshot(
+            id: "s00000002", pid: 50, windowId: 500, params: params,
+            elements: partialWalk.elements, appName: "Demo", windowTitle: "App", windowFrame: bounds,
+            isPartial: true, incompleteSubtreeSignatures: partialWalk.incompleteSubtreeSignatures
+        )
+        let diff = SnapshotDiff.compute(base: trustedSnap, current: partialSnap)
+        XCTAssertEqual(diff.removed.map(\.label), ["Footer"])
+        XCTAssertEqual(Set(diff.unverifiedRemoved.map(\.label)), Set(["A", "B"]))
+        let diffText = TreeFormatter.formatDiff(diff, geometry: nil)
+        XCTAssertFalse(diffText.contains("- [2] AXButton \"A\""), diffText)
+        XCTAssertFalse(diffText.contains("- [3] AXButton \"B\""), diffText)
+        XCTAssertTrue(diffText.contains("unreadable:"), diffText)
+
+        // finalizeWindowObservation with existing trusted snapshot:
+        // must skip diff (full:partial_walk), report degraded_reason & partial=true, and NOT replace trustedSnap.
+        let store = SnapshotStore()
+        store.register(trustedSnap)
+        let winInfo = WindowInfo(
+            pid: 50, windowId: 500, appName: "Demo", title: "App",
+            bounds: bounds, layer: 0, isOnScreen: true, zIndex: 1, alpha: 1
+        )
+        let obsResult = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "App",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: "latest",
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: partialWalk,
+            initialDegradedReasons: [],
+            store: store
+        )
+        XCTAssertFalse(obsResult.isError)
+        XCTAssertEqual(obsResult.structured?["partial"]?.boolValue, true)
+        XCTAssertEqual(obsResult.structured?["snapshot_preserved"]?.boolValue, true)
+        XCTAssertEqual(obsResult.structured?["snapshot_id"]?.isNull, true)
+        XCTAssertEqual(obsResult.structured?["since_status"]?.stringValue, "full:partial_walk")
+        let deg = obsResult.structured?["degraded_reason"]?.stringValue ?? ""
+        XCTAssertTrue(deg.contains("ax_children_incomplete"), deg)
+        XCTAssertTrue(deg.contains("ax_attr_read_error"), deg)
+        // Trusted snapshot and its tokens remain intact!
+        XCTAssertEqual(store.latest(pid: 50, windowId: 500)?.id, "s00000001")
+        XCTAssertNoThrow(try store.resolve(token: "s00000001:2"))
+
+        // When no prior trusted snapshot exists, partial snapshot is stored with isPartial=true and skipped on next `since`.
+        let emptyStore = SnapshotStore()
+        let firstPartial = try ObserveTools.finalizeWindowObservation(
+            windowInfo: winInfo,
+            resolvedTitle: "App",
+            includeTree: true,
+            axWindowResolved: true,
+            params: params,
+            since: nil,
+            query: nil,
+            treeFormat: "markdown",
+            captured: nil,
+            walk: partialWalk,
+            initialDegradedReasons: [],
+            store: emptyStore
+        )
+        XCTAssertEqual(firstPartial.structured?["partial"]?.boolValue, true)
+        XCTAssertNotNil(firstPartial.structured?["snapshot_id"]?.stringValue)
+        XCTAssertEqual(
+            SnapshotDiff.resolveSince("latest", pid: 50, windowId: 500, params: params, store: emptyStore),
+            .full(reason: "full:partial_snapshot")
+        )
+    }
+
+    func testSecureFieldSubroleErrorStrictClassification() {
+        // Explicit non-secure value and normal attributeUnsupported/noValue -> allowed.
+        XCTAssertEqual(
+            AXSafeReader.classifySecureAccess(snapshotIsSecure: false, role: .value("AXTextField"), subrole: .value("AXSearchField")),
+            .allowed
+        )
+        XCTAssertEqual(
+            AXSafeReader.classifySecureAccess(snapshotIsSecure: false, role: .value("AXTextField"), subrole: .missing(.attributeUnsupported)),
+            .allowed
+        )
+        XCTAssertEqual(
+            AXSafeReader.classifySecureAccess(snapshotIsSecure: false, role: .value("AXTextField"), subrole: .missing(.noValue)),
+            .allowed
+        )
+
+        // All other subrole errors (including .failure, .illegalArgument, .notImplemented, .actionUnsupported) -> uncertain!
+        for err in [AXError.failure, .illegalArgument, .notImplemented, .actionUnsupported, .invalidUIElementObserver] {
+            XCTAssertEqual(
+                AXSafeReader.classifySecureAccess(snapshotIsSecure: false, role: .value("AXTextField"), subrole: .missing(err)),
+                .uncertain,
+                "subrole error \(err.rawValue) must NOT allow reading AXValue"
+            )
+            XCTAssertEqual(
+                AXNode.classifySecureValueAccess(role: .value("AXTextField"), subrole: .missing(err)),
+                .uncertain,
+                "AXNode classification must match AXSafeReader for error \(err.rawValue)"
+            )
+        }
+
+        // decodeRoleOrSubrole preserves embedded AXError values and rejects unexpected non-string objects.
+        var failErr = AXError.failure
+        let failAXVal = AXValueCreate(.axError, &failErr)!
+        XCTAssertEqual(
+            AXSafeReader.classifySecureAccess(
+                snapshotIsSecure: false,
+                role: .value("AXTextField"),
+                subrole: AXSafeReader.decodeRoleOrSubrole(failAXVal)
+            ),
+            .uncertain
+        )
+        var unsupportedErr = AXError.attributeUnsupported
+        let unsupportedAXVal = AXValueCreate(.axError, &unsupportedErr)!
+        XCTAssertEqual(
+            AXSafeReader.classifySecureAccess(
+                snapshotIsSecure: false,
+                role: .value("AXTextField"),
+                subrole: AXSafeReader.decodeRoleOrSubrole(unsupportedAXVal)
+            ),
+            .allowed
+        )
+        XCTAssertEqual(
+            AXSafeReader.classifySecureAccess(
+                snapshotIsSecure: false,
+                role: .value("AXTextField"),
+                subrole: AXSafeReader.decodeRoleOrSubrole(NSArray())
+            ),
+            .uncertain
+        )
+    }
 }

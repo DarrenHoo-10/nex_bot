@@ -44,19 +44,24 @@ public struct ScreenSizeReport: Sendable {
 
 public enum DisplayAndCursor {
     static func compactNumber(_ value: Double) -> JSONValue {
-        let rounded = (value * 100).rounded() / 100
-        if rounded == rounded.rounded(), abs(rounded) < 9.0e15 {
-            return .int(Int(rounded))
+        guard value.isFinite else { return .int(0) }
+        let scaled = value * 100
+        let rounded = scaled.isFinite ? (scaled.rounded() / 100) : value.rounded()
+        guard rounded.isFinite else { return .int(0) }
+        if rounded == rounded.rounded(), abs(rounded) < 9.0e15, let exact = Int(exactly: rounded) {
+            return .int(exact)
         }
         return .double(rounded)
     }
 
     static func formatNum(_ value: Double) -> String {
-        let rounded = (value * 100).rounded() / 100
-        if rounded == rounded.rounded() {
-            return "\(Int(rounded))"
+        guard value.isFinite else { return "0" }
+        let scaled = value * 100
+        let rounded = scaled.isFinite ? (scaled.rounded() / 100) : value.rounded()
+        if rounded.isFinite, rounded == rounded.rounded(), let exact = Int(exactly: rounded) {
+            return "\(exact)"
         }
-        return String(format: "%.2f", rounded)
+        return String(format: "%.2f", value)
     }
 
     public static func screenSize() async -> ScreenSizeReport {

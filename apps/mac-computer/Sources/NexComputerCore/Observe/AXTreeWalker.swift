@@ -68,6 +68,9 @@ public enum AXSafeReader {
 
     /// Unified secure-field check combining snapshot metadata and live `role`/`subrole` reads.
     /// Never allows reading `AXValue` when secure or when role/subrole could not be confirmed.
+    /// For `subrole`, ONLY an explicit non-secure value or a normal missing attribute
+    /// (`.attributeUnsupported` / `.noValue`) permits reading `AXValue`; any other error (including generic
+    /// `.failure` / `.illegalArgument` / `.notImplemented`) returns `.uncertain`.
     public static func classifySecureAccess(
         snapshotIsSecure: Bool,
         role: AXAttrResult<String>,
@@ -83,8 +86,15 @@ public enum AXSafeReader {
         }
         // Subrole must be explicitly non-secure or cleanly unsupported/noValue.
         switch subrole {
-        case .value, .missing:
+        case .value:
             return .allowed
+        case .missing(let err):
+            switch err {
+            case .attributeUnsupported, .noValue:
+                return .allowed
+            default:
+                return .uncertain
+            }
         case .failed, .elementGone:
             return .uncertain
         }
@@ -115,6 +125,31 @@ public enum AXSafeReader {
         if let n = obj as? NSNumber { return .value(n.stringValue) }
         if let a = obj as? NSAttributedString { return .value(a.string) }
         return .missing(.noValue)  // NSNull or a non-text value: nothing to read, not a communication failure
+    }
+
+    /// Strict decoder for `kAXRoleAttribute` and `kAXSubroleAttribute` used in secure-field classification:
+    /// preserves exact `AXError` values and treats unexpected non-string types as `.failed(.illegalArgument)`
+    /// rather than benign `.missing(.noValue)`.
+    public static func decodeRoleOrSubrole(_ obj: AnyObject?) -> AXAttrResult<String> {
+        guard let obj else { return .missing(.noValue) }
+        if obj is NSNull { return .missing(.noValue) }
+        if let err = extractAXError(obj) { return classifyError(err) }
+        if let s = obj as? String { return .value(s) }
+        return .failed(.illegalArgument)
+    }
+
+    public static func readRole(_ node: AXNode) -> AXAttrResult<String> {
+        var raw: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(node.element, kAXRoleAttribute as CFString, &raw)
+        guard err == .success else { return classifyError(err) }
+        return decodeRoleOrSubrole(raw)
+    }
+
+    public static func readSubrole(_ node: AXNode) -> AXAttrResult<String> {
+        var raw: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(node.element, kAXSubroleAttribute as CFString, &raw)
+        guard err == .success else { return classifyError(err) }
+        return decodeRoleOrSubrole(raw)
     }
 
     public static func decodeBool(_ obj: AnyObject?) -> AXAttrResult<Bool> {
@@ -415,8 +450,8 @@ final class LiveAXNodeSource: TreeNodeSource {
         var hadReadError = false
 
         if err == .success, let arr = rawValues as? [AnyObject], arr.count == Self.batchAttributes.count {
-            roleRes = AXSafeReader.decodeString(arr[0])
-            subroleRes = AXSafeReader.decodeString(arr[1])
+            roleRes = AXSafeReader.decodeRoleOrSubrole(arr[0])
+            subroleRes = AXSafeReader.decodeRoleOrSubrole(arr[1])
             titleRes = AXSafeReader.decodeString(arr[2])
             descRes = AXSafeReader.decodeString(arr[3])
             placeholderRes = AXSafeReader.decodeString(arr[4])
@@ -426,6 +461,16 @@ final class LiveAXNodeSource: TreeNodeSource {
             focusedRes = AXSafeReader.decodeBool(arr[8])
             selectedRes = AXSafeReader.decodeBool(arr[9])
             frame = AXSafeReader.decodeRect(pos: arr[10], size: arr[11])
+            if let posErr = AXSafeReader.extractAXError(arr[10]),
+               AXSafeReader.classifyError(posErr) as AXAttrResult<String> != .missing(posErr)
+            {
+                hadReadError = true
+            }
+            if let sizeErr = AXSafeReader.extractAXError(arr[11]),
+               AXSafeReader.classifyError(sizeErr) as AXAttrResult<String> != .missing(sizeErr)
+            {
+                hadReadError = true
+            }
 
             let childrenRes = AXSafeReader.decodeNodes(arr[12])
             switch childrenRes {
@@ -443,6 +488,8 @@ final class LiveAXNodeSource: TreeNodeSource {
 
             if roleRes.isReadError || subroleRes.isReadError || titleRes.isReadError
                 || descRes.isReadError || placeholderRes.isReadError || helpRes.isReadError
+                || identifierRes.isReadError || enabledRes.isReadError
+                || focusedRes.isReadError || selectedRes.isReadError
             {
                 hadReadError = true
             }
@@ -456,8 +503,8 @@ final class LiveAXNodeSource: TreeNodeSource {
                 guard applyTimeout() else { return .failed(.cannotComplete) }
                 return AXSafeReader.readBool(node, attr)
             }
-            roleRes = readStr(kAXRoleAttribute)
-            subroleRes = readStr(kAXSubroleAttribute)
+            roleRes = applyTimeout() ? AXSafeReader.readRole(node) : .failed(.cannotComplete)
+            subroleRes = applyTimeout() ? AXSafeReader.readSubrole(node) : .failed(.cannotComplete)
             titleRes = readStr(kAXTitleAttribute)
             descRes = readStr(kAXDescriptionAttribute)
             placeholderRes = readStr(kAXPlaceholderValueAttribute)
@@ -466,9 +513,16 @@ final class LiveAXNodeSource: TreeNodeSource {
             enabledRes = readBoolAttr(kAXEnabledAttribute)
             focusedRes = readBoolAttr(kAXFocusedAttribute)
             selectedRes = readBoolAttr(kAXSelectedAttribute)
-            frame = applyTimeout() ? node.frame : nil
+            if applyTimeout() {
+                frame = node.frame
+            } else {
+                frame = nil
+                hadReadError = true
+            }
             if roleRes.isReadError || subroleRes.isReadError || titleRes.isReadError
                 || descRes.isReadError || placeholderRes.isReadError || helpRes.isReadError
+                || identifierRes.isReadError || enabledRes.isReadError
+                || focusedRes.isReadError || selectedRes.isReadError
             {
                 hadReadError = true
             }
@@ -581,12 +635,41 @@ public struct AXTreeWalkResult {
     public var totalWalkedElements: Int
     public var truncated: Bool
     public var truncationReason: String?
+    /// Number of visited nodes where one or more attribute reads failed.
+    public var attributeReadErrorCount: Int
+    /// Number of visited nodes whose children enumeration was incomplete.
+    public var incompleteChildrenCount: Int
+    /// Signature paths of subtrees that encountered attribute read failures or incomplete child enumeration.
+    public var incompleteSubtreeSignatures: Set<String>
+    /// Degradation reasons produced by AX read errors during the walk.
+    public var degradedReasons: [String]
 
-    public init(elements: [ElementRef], totalWalkedElements: Int, truncated: Bool, truncationReason: String?) {
+    public var hasReadErrors: Bool {
+        attributeReadErrorCount > 0 || incompleteChildrenCount > 0
+    }
+
+    public var isPartial: Bool {
+        truncated || hasReadErrors
+    }
+
+    public init(
+        elements: [ElementRef],
+        totalWalkedElements: Int,
+        truncated: Bool,
+        truncationReason: String?,
+        attributeReadErrorCount: Int = 0,
+        incompleteChildrenCount: Int = 0,
+        incompleteSubtreeSignatures: Set<String> = [],
+        degradedReasons: [String] = []
+    ) {
         self.elements = elements
         self.totalWalkedElements = totalWalkedElements
         self.truncated = truncated
         self.truncationReason = truncationReason
+        self.attributeReadErrorCount = attributeReadErrorCount
+        self.incompleteChildrenCount = incompleteChildrenCount
+        self.incompleteSubtreeSignatures = incompleteSubtreeSignatures
+        self.degradedReasons = degradedReasons
     }
 }
 
@@ -647,6 +730,9 @@ public enum AXTreeWalker {
         var visited: Set<N.Identity> = []
         var truncated = false
         var truncationReason: String?
+        var attributeReadErrorCount = 0
+        var incompleteChildrenCount = 0
+        var incompleteSubtreeSignatures: Set<String> = []
 
         func checkStop() -> Bool {
             if truncated { return true }
@@ -684,6 +770,14 @@ public enum AXTreeWalker {
 
             let seg = signatureComponent(role: attrs.role, label: attrs.label, identifier: attrs.identifier, ordinal: ordinal)
             let sig = parentSignaturePath.map { "\($0)/\(seg)" } ?? seg
+
+            if attrs.hadReadError {
+                attributeReadErrorCount += 1
+                incompleteSubtreeSignatures.insert(sig)
+                if attrs.role.isEmpty, let parentSignaturePath {
+                    incompleteSubtreeSignatures.insert(parentSignaturePath)
+                }
+            }
 
             let skip = shouldSkipContainer(attrs, isRoot: isRoot)
             let nextParentIndex: Int?
@@ -724,7 +818,12 @@ public enum AXTreeWalker {
             if rawDepth >= maxDepth { return }
             if checkStop() { return }
 
-            let children = node.readChildrenResult().children
+            let childrenResult = node.readChildrenResult()
+            if !childrenResult.complete {
+                incompleteChildrenCount += 1
+                incompleteSubtreeSignatures.insert(sig)
+            }
+            let children = childrenResult.children
             if children.isEmpty { return }
             var childSiblingCounts: [SiblingKey: Int] = [:]
             for child in children {
@@ -760,11 +859,23 @@ public enum AXTreeWalker {
             filtered = elements
         }
 
+        var degradedReasons: [String] = []
+        if attributeReadErrorCount > 0 {
+            degradedReasons.append("ax_attr_read_error")
+        }
+        if incompleteChildrenCount > 0 {
+            degradedReasons.append("ax_children_incomplete")
+        }
+
         return AXTreeWalkResult(
             elements: filtered,
             totalWalkedElements: totalWalked,
             truncated: truncated,
-            truncationReason: truncationReason
+            truncationReason: truncationReason,
+            attributeReadErrorCount: attributeReadErrorCount,
+            incompleteChildrenCount: incompleteChildrenCount,
+            incompleteSubtreeSignatures: incompleteSubtreeSignatures,
+            degradedReasons: degradedReasons
         )
     }
 

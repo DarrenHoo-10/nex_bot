@@ -103,9 +103,14 @@ public final class WindowSnapshot {
     public let windowTitle: String
     /// Window frame (global points) when the tree was read.
     public let windowFrame: CGRect
+    /// True when the AX tree walk was incomplete (read errors, timeout, or unresolved AXWindow).
+    public let isPartial: Bool
+    /// Signature paths of subtrees that had AX attribute read errors or incomplete child enumeration.
+    public let incompleteSubtreeSignatures: Set<String>
 
     public init(id: String, pid: pid_t, windowId: CGWindowID, params: SnapshotParams, elements: [ElementRef],
-                appName: String, windowTitle: String, windowFrame: CGRect, createdAt: Date = Date())
+                appName: String, windowTitle: String, windowFrame: CGRect, createdAt: Date = Date(),
+                isPartial: Bool = false, incompleteSubtreeSignatures: Set<String> = [])
     {
         self.id = id
         self.pid = pid
@@ -116,6 +121,8 @@ public final class WindowSnapshot {
         self.windowTitle = windowTitle
         self.windowFrame = windowFrame
         self.createdAt = createdAt
+        self.isPartial = isPartial
+        self.incompleteSubtreeSignatures = incompleteSubtreeSignatures
     }
 
     public func element(_ index: Int) -> ElementRef? {
@@ -141,6 +148,31 @@ public struct ZoomGeometry {
     }
 }
 
+/// Target binding for a cached screenshot geometry record.
+public enum ScreenshotScope: Equatable {
+    case window(pid: pid_t, windowId: CGWindowID)
+    case zoom(pid: pid_t, windowId: CGWindowID)
+    case desktop(displayId: CGDirectDisplayID)
+}
+
+/// Geometry metadata stored per captured screenshot or zoom, bound by `screenshot_id`.
+public struct ScreenshotRecord: Equatable {
+    public var id: String
+    public var scope: ScreenshotScope
+    public var geometry: PixelGeometry
+    /// Full window frame in global points at capture time (for window screenshots and zooms).
+    public var windowFrame: CGRect?
+    public var createdAt: Date
+
+    public init(id: String, scope: ScreenshotScope, geometry: PixelGeometry, windowFrame: CGRect?, createdAt: Date = Date()) {
+        self.id = id
+        self.scope = scope
+        self.geometry = geometry
+        self.windowFrame = windowFrame
+        self.createdAt = createdAt
+    }
+}
+
 /// Process-wide store of window snapshots, element tokens and screenshot geometries. Thread-safe.
 ///
 /// Token rules: `<snapshot_id>:<N>`, snapshot ids are `s` + 8 lowercase hex digits. A new tree snapshot of the
@@ -151,6 +183,7 @@ public final class SnapshotStore {
 
     private let lock = NSLock()
     private var counter: UInt32 = UInt32.random(in: 0x100 ... 0xFFFF) << 8
+    private var screenshotCounter: UInt32 = UInt32.random(in: 0x100 ... 0xFFFF) << 8
     private var byId: [String: WindowSnapshot] = [:]
     private var order: [String] = []
     private var latestByWindow: [String: String] = [:]
@@ -158,11 +191,35 @@ public final class SnapshotStore {
     private var zoom: [String: ZoomGeometry] = [:]
     private var desktop: (displayId: CGDirectDisplayID, geometry: PixelGeometry, at: Date)?
     private var desktopByDisplay: [CGDirectDisplayID: (geometry: PixelGeometry, at: Date)] = [:]
-    public static let capacity = 64
+    private let maxScreenshotsPerScope: Int
+    private let maxScreenshotsTotal: Int
+    private var screenshotsById: [String: ScreenshotRecord] = [:]
+    private var screenshotOrder: [String] = []
+    private var screenshotOrderByScope: [String: [String]] = [:]
 
-    public init() {}
+    public static let capacity = 64
+    public static let defaultMaxScreenshotsPerScope = 8
+    public static let defaultMaxScreenshotsTotal = 128
+    public static let defaultWindowScreenshotMaxAge: TimeInterval = 600
+    public static let defaultDesktopScreenshotMaxAge: TimeInterval = 120
+
+    public init(
+        maxScreenshotsPerScope: Int = SnapshotStore.defaultMaxScreenshotsPerScope,
+        maxScreenshotsTotal: Int = SnapshotStore.defaultMaxScreenshotsTotal
+    ) {
+        self.maxScreenshotsPerScope = max(1, maxScreenshotsPerScope)
+        self.maxScreenshotsTotal = max(1, maxScreenshotsTotal)
+    }
 
     static func key(_ pid: pid_t, _ windowId: CGWindowID) -> String { "\(pid):\(windowId)" }
+
+    private static func scopeKey(_ scope: ScreenshotScope) -> String {
+        switch scope {
+        case .window(let pid, let wid): return "w:\(pid):\(wid)"
+        case .zoom(let pid, let wid): return "z:\(pid):\(wid)"
+        case .desktop(let did): return "d:\(did)"
+        }
+    }
 
     public func nextId() -> String {
         lock.lock(); defer { lock.unlock() }
@@ -170,16 +227,33 @@ public final class SnapshotStore {
         return String(format: "s%08x", counter)
     }
 
-    /// Stores a snapshot and makes it the current one for its window.
+    /// Stores a snapshot and makes it the current one for its window unless it is partial and would overwrite
+    /// an existing trusted (complete) snapshot.
     public func register(_ snap: WindowSnapshot) {
+        _ = registerSnapshot(snap)
+    }
+
+    /// Stores a snapshot and returns `true` if it became the current snapshot for its window.
+    /// Partial snapshots never replace an existing trusted (non-partial) snapshot.
+    @discardableResult
+    public func registerSnapshot(_ snap: WindowSnapshot) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        let k = Self.key(snap.pid, snap.windowId)
+        if snap.isPartial,
+           let existingId = latestByWindow[k],
+           let existing = byId[existingId],
+           !existing.isPartial
+        {
+            return false
+        }
         byId[snap.id] = snap
         order.append(snap.id)
-        latestByWindow[Self.key(snap.pid, snap.windowId)] = snap.id
+        latestByWindow[k] = snap.id
         while order.count > Self.capacity {
             let old = order.removeFirst()
             byId.removeValue(forKey: old)
         }
+        return true
     }
 
     public func snapshot(id: String) -> WindowSnapshot? {
@@ -227,7 +301,195 @@ public final class SnapshotStore {
         return (snap, el)
     }
 
-    // MARK: geometries
+    // MARK: geometries & per-screenshot binding
+
+    private func storeScreenshotLocked(
+        scope: ScreenshotScope,
+        geometry: PixelGeometry,
+        windowFrame: CGRect?,
+        createdAt: Date
+    ) -> String {
+        screenshotCounter &+= 1
+        let id = String(format: "img%08x", screenshotCounter)
+        let record = ScreenshotRecord(
+            id: id,
+            scope: scope,
+            geometry: geometry,
+            windowFrame: windowFrame,
+            createdAt: createdAt
+        )
+        let sKey = Self.scopeKey(scope)
+        screenshotsById[id] = record
+        screenshotOrder.append(id)
+        screenshotOrderByScope[sKey, default: []].append(id)
+
+        while let list = screenshotOrderByScope[sKey], list.count > maxScreenshotsPerScope {
+            let evicted = screenshotOrderByScope[sKey]!.removeFirst()
+            screenshotsById.removeValue(forKey: evicted)
+            if let idx = screenshotOrder.firstIndex(of: evicted) {
+                screenshotOrder.remove(at: idx)
+            }
+        }
+        while screenshotOrder.count > maxScreenshotsTotal {
+            let evicted = screenshotOrder.removeFirst()
+            if let old = screenshotsById.removeValue(forKey: evicted) {
+                let oldKey = Self.scopeKey(old.scope)
+                if let idx = screenshotOrderByScope[oldKey]?.firstIndex(of: evicted) {
+                    screenshotOrderByScope[oldKey]?.remove(at: idx)
+                    if screenshotOrderByScope[oldKey]?.isEmpty == true {
+                        screenshotOrderByScope.removeValue(forKey: oldKey)
+                    }
+                }
+            }
+        }
+        return id
+    }
+
+    /// Registers a window screenshot geometry in the bounded cache and updates the latest window geometry.
+    @discardableResult
+    public func registerWindowScreenshot(
+        pid: pid_t,
+        windowId: CGWindowID,
+        geometry: PixelGeometry,
+        createdAt: Date = Date()
+    ) -> String {
+        lock.lock(); defer { lock.unlock() }
+        pixel[Self.key(pid, windowId)] = geometry
+        return storeScreenshotLocked(
+            scope: .window(pid: pid, windowId: windowId),
+            geometry: geometry,
+            windowFrame: geometry.frame,
+            createdAt: createdAt
+        )
+    }
+
+    /// Registers a zoom screenshot geometry in the bounded cache and updates the latest zoom geometry.
+    @discardableResult
+    public func registerZoomScreenshot(
+        pid: pid_t,
+        windowId: CGWindowID,
+        zoom z: ZoomGeometry
+    ) -> String {
+        lock.lock(); defer { lock.unlock() }
+        zoom[Self.key(pid, windowId)] = z
+        return storeScreenshotLocked(
+            scope: .zoom(pid: pid, windowId: windowId),
+            geometry: z.geometry,
+            windowFrame: z.windowFrame,
+            createdAt: z.createdAt
+        )
+    }
+
+    /// Registers a desktop screenshot geometry in the bounded cache and updates the latest display geometry.
+    @discardableResult
+    public func registerDesktopScreenshot(
+        displayId: CGDirectDisplayID,
+        geometry: PixelGeometry,
+        createdAt: Date = Date()
+    ) -> String {
+        lock.lock(); defer { lock.unlock() }
+        desktop = (displayId, geometry, createdAt)
+        desktopByDisplay[displayId] = (geometry, createdAt)
+        return storeScreenshotLocked(
+            scope: .desktop(displayId: displayId),
+            geometry: geometry,
+            windowFrame: nil,
+            createdAt: createdAt
+        )
+    }
+
+    /// Looks up a cached screenshot geometry by `screenshot_id`.
+    public func screenshot(id: String) -> ScreenshotRecord? {
+        let normalized = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        return screenshotsById[normalized]
+    }
+
+    /// Resolves window/zoom pixel geometry for input. When `screenshotId` is provided, binds strictly to that
+    /// cached screenshot (throwing `invalid_arguments` if unknown, expired, mismatched, or conflicting with an
+    /// explicit `from_zoom`); when omitted, falls back to the latest cached window/zoom geometry.
+    public func resolvePixelGeometry(
+        screenshotId: String?,
+        pid: pid_t,
+        windowId: CGWindowID,
+        currentBounds: CGRect,
+        fromZoom: Bool,
+        explicitFromZoom: Bool? = nil,
+        maxAge: TimeInterval = SnapshotStore.defaultWindowScreenshotMaxAge,
+        now: Date = Date(),
+        translate: (PixelGeometry, CGRect?, CGRect) throws -> PixelGeometry
+    ) throws -> PixelGeometry {
+        if let rawId = screenshotId {
+            guard let record = screenshot(id: rawId) else {
+                throw ToolError.invalid("screenshot_id '\(rawId)' is unknown or expired; call get_window_state or zoom again")
+            }
+            guard now.timeIntervalSince(record.createdAt) <= maxAge else {
+                throw ToolError.invalid("screenshot_id '\(rawId)' has expired; call get_window_state or zoom again")
+            }
+            switch record.scope {
+            case .window(let rPid, let rWid):
+                guard rPid == pid && rWid == windowId else {
+                    throw ToolError.invalid("screenshot_id '\(rawId)' belongs to pid \(rPid) window \(rWid), not pid \(pid) window \(windowId); call get_window_state again")
+                }
+                if explicitFromZoom == true {
+                    throw ToolError.invalid("screenshot_id '\(rawId)' is a window screenshot, not a zoom screenshot; omit from_zoom or call zoom again")
+                }
+                return try translate(record.geometry, record.windowFrame ?? record.geometry.frame, currentBounds)
+            case .zoom(let rPid, let rWid):
+                guard rPid == pid && rWid == windowId else {
+                    throw ToolError.invalid("screenshot_id '\(rawId)' belongs to pid \(rPid) window \(rWid), not pid \(pid) window \(windowId); call zoom again")
+                }
+                if explicitFromZoom == false {
+                    throw ToolError.invalid("screenshot_id '\(rawId)' is a zoom screenshot; pass from_zoom:true or omit from_zoom")
+                }
+                return try translate(record.geometry, record.windowFrame, currentBounds)
+            case .desktop:
+                throw ToolError.invalid("screenshot_id '\(rawId)' is a desktop screenshot, not pid \(pid) window \(windowId); call get_window_state again")
+            }
+        }
+
+        if fromZoom {
+            guard let z = zoomGeometry(pid: pid, windowId: windowId) else {
+                throw ToolError("no_screenshot_geometry", "Call zoom first")
+            }
+            return try translate(z.geometry, z.windowFrame, currentBounds)
+        }
+        guard let g = pixelGeometry(pid: pid, windowId: windowId) else {
+            throw ToolError("no_screenshot_geometry", "Call get_window_state with a screenshot first")
+        }
+        return try translate(g, g.frame, currentBounds)
+    }
+
+    /// Resolves desktop pixel geometry for input. When `screenshotId` is provided, validates it is a fresh
+    /// desktop screenshot matching any requested `displayId`; when omitted, uses `fallback`.
+    public func resolveDesktopPixelGeometry(
+        screenshotId: String?,
+        displayId: CGDirectDisplayID?,
+        fallback: PixelGeometry?,
+        maxAge: TimeInterval = SnapshotStore.defaultDesktopScreenshotMaxAge,
+        now: Date = Date()
+    ) throws -> PixelGeometry {
+        if let rawId = screenshotId {
+            guard let record = screenshot(id: rawId) else {
+                throw ToolError.invalid("screenshot_id '\(rawId)' is unknown or expired; call get_desktop_state again")
+            }
+            guard now.timeIntervalSince(record.createdAt) <= maxAge else {
+                throw ToolError.invalid("screenshot_id '\(rawId)' has expired; call get_desktop_state again")
+            }
+            guard case .desktop(let rDisplayId) = record.scope else {
+                throw ToolError.invalid("screenshot_id '\(rawId)' is not a desktop screenshot; call get_desktop_state again")
+            }
+            if let displayId, rDisplayId != displayId {
+                throw ToolError.invalid("screenshot_id '\(rawId)' belongs to display \(rDisplayId), not display \(displayId); call get_desktop_state again")
+            }
+            return record.geometry
+        }
+        guard let fallback else {
+            throw ToolError("no_screenshot_geometry", "Call get_desktop_state first")
+        }
+        return fallback
+    }
 
     public func setPixelGeometry(pid: pid_t, windowId: CGWindowID, _ g: PixelGeometry) {
         lock.lock(); defer { lock.unlock() }
@@ -291,5 +553,6 @@ public final class SnapshotStore {
     public func reset() {
         lock.lock(); defer { lock.unlock() }
         byId = [:]; order = []; latestByWindow = [:]; pixel = [:]; zoom = [:]; desktop = nil; desktopByDisplay = [:]
+        screenshotsById = [:]; screenshotOrder = []; screenshotOrderByScope = [:]
     }
 }

@@ -28,8 +28,28 @@ public struct SnapshotDiffResult {
     public var added: [ElementRef]
     public var changed: [ElementRef]
     public var removed: [ElementRef]
+    /// Elements absent from `current` whose ancestor subtree had an AX read error; NOT reported as deterministic removals.
+    public var unverifiedRemoved: [ElementRef]
     public var reindexed: [(oldIndex: Int, newIndex: Int)]
     public var focusedElement: ElementRef?
+
+    public init(
+        baseId: String,
+        added: [ElementRef],
+        changed: [ElementRef],
+        removed: [ElementRef],
+        unverifiedRemoved: [ElementRef] = [],
+        reindexed: [(oldIndex: Int, newIndex: Int)],
+        focusedElement: ElementRef?
+    ) {
+        self.baseId = baseId
+        self.added = added
+        self.changed = changed
+        self.removed = removed
+        self.unverifiedRemoved = unverifiedRemoved
+        self.reindexed = reindexed
+        self.focusedElement = focusedElement
+    }
 
     public var hasChanges: Bool {
         !added.isEmpty || !changed.isEmpty || !removed.isEmpty || !reindexed.isEmpty
@@ -74,6 +94,9 @@ public enum SnapshotDiff {
         }
         guard base.params == params else {
             return .full(reason: "full:params_changed")
+        }
+        guard !base.isPartial else {
+            return .full(reason: "full:partial_snapshot")
         }
         return .diff(base: base)
     }
@@ -131,9 +154,24 @@ public enum SnapshotDiff {
             }
         }
 
+        let unreadablePrefixes = current.incompleteSubtreeSignatures
+        func isUnderUnreadableSubtree(_ sig: String) -> Bool {
+            for prefix in unreadablePrefixes {
+                if sig == prefix || sig.hasPrefix(prefix + "/") {
+                    return true
+                }
+            }
+            return false
+        }
+
         var removed: [ElementRef] = []
+        var unverifiedRemoved: [ElementRef] = []
         for old in base.elements where newBySig[old.signature] == nil {
-            removed.append(old)
+            if isUnderUnreadableSubtree(old.signature) {
+                unverifiedRemoved.append(old)
+            } else {
+                removed.append(old)
+            }
         }
 
         // Prefer the deepest focused element (e.g. a focused text field rather than the window container).
@@ -144,6 +182,7 @@ public enum SnapshotDiff {
             added: added,
             changed: changed,
             removed: removed,
+            unverifiedRemoved: unverifiedRemoved,
             reindexed: reindexed,
             focusedElement: focused
         )
@@ -182,6 +221,17 @@ public enum TreeFormatter {
         return String(clean.prefix(keep)) + "…"
     }
 
+    /// Safely rounds a `CGFloat` to `Int` without trapping on NaN, infinity, or out-of-range magnitudes.
+    public static func safeRoundedInt(_ v: CGFloat) -> Int {
+        let d = Double(v)
+        guard d.isFinite else { return 0 }
+        let rounded = d.rounded()
+        if let exact = Int(exactly: rounded) {
+            return exact
+        }
+        return rounded > 0 ? Int.max : Int.min
+    }
+
     /// Formats the body of an element row: `[N] AXRole "Label" id=... value=... focused selected disabled @x,y wxh`.
     public static func formatElementBody(
         _ el: ElementRef,
@@ -216,13 +266,18 @@ public enum TreeFormatter {
         if el.selected { parts.append("selected") }
         if !el.enabled { parts.append("disabled") }
 
-        if includeFrame, let f = el.frame, f.width > 0, f.height > 0 {
+        if includeFrame, let f = el.frame,
+           f.minX.isFinite, f.minY.isFinite, f.width.isFinite, f.height.isFinite,
+           f.width > 0, f.height > 0
+        {
             let r = geometry.map { $0.toPixel(f) } ?? f
-            let x = Int(r.minX.rounded())
-            let y = Int(r.minY.rounded())
-            let w = Int(r.width.rounded())
-            let h = Int(r.height.rounded())
-            parts.append("@\(x),\(y) \(w)x\(h)")
+            if r.minX.isFinite, r.minY.isFinite, r.width.isFinite, r.height.isFinite {
+                let x = safeRoundedInt(r.minX)
+                let y = safeRoundedInt(r.minY)
+                let w = safeRoundedInt(r.width)
+                let h = safeRoundedInt(r.height)
+                parts.append("@\(x),\(y) \(w)x\(h)")
+            }
         }
 
         return parts.joined(separator: " ")
@@ -246,11 +301,14 @@ public enum TreeFormatter {
         truncated: Bool,
         truncationReason: String?,
         screenshot: CapturedImage?,
+        screenshotId: String? = nil,
         coordinateGeometry: PixelGeometry?,
         geometryResized: Bool = false,
         degradedReason: String?,
         sinceStatus: String?,
-        query: String?
+        query: String?,
+        partial: Bool = false,
+        treeIncluded: Bool = true
     ) -> String {
         let titlePart = windowTitle.isEmpty ? "(untitled)" : sanitizeInline(windowTitle)
         let line1 = "# \(sanitizeInline(appName)) — \(titlePart)  pid=\(pid) window_id=\(windowId)"
@@ -264,13 +322,29 @@ public enum TreeFormatter {
             } else {
                 meta.append("truncated=\(truncated)")
             }
+            if partial {
+                meta.append("partial=true")
+            }
+        } else if treeIncluded && partial {
+            meta.append("snapshot=preserved")
+            meta.append("elements=\(elementCount)")
+            if truncated, let reason = truncationReason {
+                meta.append("truncated=true(\(reason))")
+            } else {
+                meta.append("truncated=\(truncated)")
+            }
+            meta.append("partial=true")
         } else {
             meta.append("tree=skipped")
         }
 
         if let shot = screenshot {
             let scaleStr = String(format: "%.2f", shot.geometry.scaleX)
-            meta.append("screenshot=\(shot.width)x\(shot.height)px (\(scaleStr) px/pt)")
+            var shotMeta = "screenshot=\(shot.width)x\(shot.height)px (\(scaleStr) px/pt)"
+            if let screenshotId {
+                shotMeta += " screenshot_id=\(screenshotId)"
+            }
+            meta.append(shotMeta)
         } else if let geom = coordinateGeometry {
             let scaleStr = String(format: "%.2f", geom.scaleX)
             meta.append("screenshot=none coords=pixels (\(scaleStr) px/pt)")
@@ -295,7 +369,7 @@ public enum TreeFormatter {
 
     /// Formats a `since` diff body.
     public static func formatDiff(_ diff: SnapshotDiffResult, geometry: PixelGeometry?) -> String {
-        if !diff.hasChanges {
+        if !diff.hasChanges && diff.unverifiedRemoved.isEmpty {
             if let focused = diff.focusedElement {
                 return "no change since \(diff.baseId); focused: \(formatElementBody(focused, geometry: geometry))"
             }
@@ -315,6 +389,9 @@ public enum TreeFormatter {
             let mapping = diff.reindexed.map { "\($0.oldIndex)->\($0.newIndex)" }.joined(separator: ", ")
             lines.append("reindexed: \(mapping)")
         }
+        if !diff.unverifiedRemoved.isEmpty {
+            lines.append("unreadable: \(diff.unverifiedRemoved.count) element(s) under unreadable subtrees omitted from removals")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -324,10 +401,19 @@ public enum TreeFormatter {
         snapshotId: String,
         geometry: PixelGeometry?
     ) -> JSONValue {
+        elementsJSON(elements, optionalSnapshotId: snapshotId, geometry: geometry)
+    }
+
+    /// Builds `structured.elements` when a partial read was not registered as a new snapshot (`optionalSnapshotId == nil`).
+    public static func elementsJSON(
+        _ elements: [ElementRef],
+        optionalSnapshotId snapshotId: String?,
+        geometry: PixelGeometry?
+    ) -> JSONValue {
         .array(elements.map { el in
             var obj: [String: JSONValue] = [
                 "element_index": .int(el.index),
-                "element_token": .string("\(snapshotId):\(el.index)"),
+                "element_token": snapshotId.map { .string("\($0):\(el.index)") } ?? .null,
                 "role": .string(el.role),
                 "label": .string(el.label),
                 "value": el.isSecureField ? .string("<redacted>") : .from(el.value),
@@ -348,10 +434,10 @@ public enum TreeFormatter {
 
     /// Formats one line of `list_windows` or `get_desktop_state`.
     public static func formatWindowLine(_ w: WindowInfo, isMinimized: Bool? = nil) -> String {
-        let x = Int(w.bounds.minX.rounded())
-        let y = Int(w.bounds.minY.rounded())
-        let width = Int(w.bounds.width.rounded())
-        let height = Int(w.bounds.height.rounded())
+        let x = safeRoundedInt(w.bounds.minX)
+        let y = safeRoundedInt(w.bounds.minY)
+        let width = safeRoundedInt(w.bounds.width)
+        let height = safeRoundedInt(w.bounds.height)
         var status = w.isOnScreen ? "on-screen" : "off-screen"
         if isMinimized == true && !w.isOnScreen {
             status += " minimized"

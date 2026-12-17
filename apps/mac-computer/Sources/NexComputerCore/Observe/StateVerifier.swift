@@ -59,17 +59,21 @@ public struct PredicateEvaluation: Equatable {
 public struct LiveElementState: Equatable {
     public var exists: Bool
     public var isSecure: Bool
+    /// True when live role/subrole could not be confirmed non-secure (e.g. subrole read error); expected values
+    /// must not be echoed in evaluation results.
+    public var secureUncertain: Bool
     public var enabled: Bool?
     public var focused: Bool?
     public var selected: Bool?
     /// `nil` if the attribute could not be read (unsupported/error); `""` for empty string / noValue.
     public var value: String?
 
-    public init(exists: Bool, isSecure: Bool = false, enabled: Bool? = nil, focused: Bool? = nil,
+    public init(exists: Bool, isSecure: Bool = false, secureUncertain: Bool = false, enabled: Bool? = nil, focused: Bool? = nil,
                 selected: Bool? = nil, value: String? = nil)
     {
         self.exists = exists
         self.isSecure = isSecure
+        self.secureUncertain = secureUncertain
         self.enabled = enabled
         self.focused = focused
         self.selected = selected
@@ -223,7 +227,7 @@ final class LiveVerifyStateSource: VerifyStateSource {
         let node = ref.node
         guard applyTimeout(to: node.element) else { return nil }
 
-        let roleRes = AXSafeReader.readString(node, kAXRoleAttribute)
+        let roleRes = AXSafeReader.readRole(node)
         switch roleRes {
         case .elementGone:
             return LiveElementState(exists: false, isSecure: ref.isSecureField)
@@ -237,7 +241,7 @@ final class LiveVerifyStateSource: VerifyStateSource {
         let subroleRes: AXAttrResult<String>
         if needsValue {
             guard applyTimeout(to: node.element) else { return nil }
-            subroleRes = AXSafeReader.readString(node, kAXSubroleAttribute)
+            subroleRes = AXSafeReader.readSubrole(node)
         } else {
             subroleRes = .missing(.noValue)
         }
@@ -566,6 +570,7 @@ public enum StateVerifier {
         return LiveElementState(
             exists: true,
             isSecure: isSecure,
+            secureUncertain: secureAccess == .uncertain,
             enabled: enabledVal,
             focused: focusedVal,
             selected: selectedVal,
@@ -738,6 +743,13 @@ public enum StateVerifier {
                         status: .unknown, actual: .string("<redacted>")
                     )
                 }
+                if state.secureUncertain {
+                    let redacted = redactPredicate(raw: raw, token: token, assertion: assertion)
+                    return PredicateEvaluation(
+                        index: index, predicateJSON: redacted.raw, summary: redacted.summary,
+                        status: .unknown, actual: nil
+                    )
+                }
                 guard state.exists, let actual = state.value else {
                     return PredicateEvaluation(
                         index: index, predicateJSON: raw, summary: summary,
@@ -754,6 +766,13 @@ public enum StateVerifier {
                     return PredicateEvaluation(
                         index: index, predicateJSON: redacted.raw, summary: redacted.summary,
                         status: .unknown, actual: .string("<redacted>")
+                    )
+                }
+                if state.secureUncertain {
+                    let redacted = redactPredicate(raw: raw, token: token, assertion: assertion)
+                    return PredicateEvaluation(
+                        index: index, predicateJSON: redacted.raw, summary: redacted.summary,
+                        status: .unknown, actual: nil
                     )
                 }
                 guard state.exists, let actual = state.value else {
@@ -832,23 +851,248 @@ public enum StateVerifier {
         }
     }
 
-    /// Evaluates a list of parsed predicates in one pass, stopping early with `.unknown` when `shouldStop()` triggers.
+    /// Permanently redacts all value-based predicates targeting `token` in `items` so later rounds,
+    /// timeouts, and read-failure branches never echo the sensitive expected value.
+    public static func redactToken(
+        _ token: String,
+        in items: inout [(predicate: StatePredicate, raw: JSONValue, summary: String)]
+    ) {
+        for i in items.indices {
+            if case .element(let itemToken, let assertion) = items[i].predicate, itemToken == token {
+                switch assertion {
+                case .valueEquals, .valueContains:
+                    let redacted = redactPredicate(raw: items[i].raw, token: itemToken, assertion: assertion)
+                    items[i].raw = redacted.raw
+                    items[i].summary = redacted.summary
+                case .exists, .enabled, .focused, .selected:
+                    break
+                }
+            }
+        }
+    }
+
+    /// Evaluates a list of parsed predicates in one pass, persisting secure-field redaction into `items`
+    /// and `knownSecureTokens` whenever any predicate observes a secure field.
     public static func evaluateAll(
-        _ items: [(predicate: StatePredicate, raw: JSONValue, summary: String)],
+        updating items: inout [(predicate: StatePredicate, raw: JSONValue, summary: String)],
+        knownSecureTokens: inout Set<String>,
         source: VerifyStateSource,
         shouldStop: () -> Bool = { false }
     ) -> (satisfied: Bool, results: [PredicateEvaluation]) {
+        for token in knownSecureTokens {
+            redactToken(token, in: &items)
+        }
         var results: [PredicateEvaluation] = []
         results.reserveCapacity(items.count)
-        for (idx, item) in items.enumerated() {
+        for idx in items.indices {
+            let item = items[idx]
             if shouldStop() {
                 results.append(PredicateEvaluation(index: idx, predicateJSON: item.raw, summary: item.summary, status: .unknown))
+                continue
+            }
+            if case .element(let token, let assertion) = item.predicate {
+                if knownSecureTokens.contains(token) {
+                    switch assertion {
+                    case .valueEquals, .valueContains:
+                        let redacted = redactPredicate(raw: item.raw, token: token, assertion: assertion)
+                        items[idx].raw = redacted.raw
+                        items[idx].summary = redacted.summary
+                        results.append(PredicateEvaluation(
+                            index: idx,
+                            predicateJSON: redacted.raw,
+                            summary: redacted.summary,
+                            status: .unknown,
+                            actual: .string("<redacted>")
+                        ))
+                        continue
+                    case .exists, .enabled, .focused, .selected:
+                        break
+                    }
+                }
+                guard let state = source.readElement(token: token, for: assertion) else {
+                    results.append(PredicateEvaluation(index: idx, predicateJSON: item.raw, summary: item.summary, status: .unknown))
+                    continue
+                }
+                if state.isSecure {
+                    knownSecureTokens.insert(token)
+                    redactToken(token, in: &items)
+                }
+                let updatedItem = items[idx]
+                let eval = evaluateElement(
+                    token: token,
+                    assertion: assertion,
+                    state: state,
+                    index: idx,
+                    raw: updatedItem.raw,
+                    summary: updatedItem.summary
+                )
+                results.append(eval)
             } else {
                 results.append(evaluate(item.predicate, index: idx, raw: item.raw, summary: item.summary, source: source))
             }
         }
         let allSatisfied = !results.isEmpty && results.allSatisfy { $0.status == .satisfied }
         return (allSatisfied, results)
+    }
+
+    private static func evaluateElement(
+        token: String,
+        assertion: ElementAssertion,
+        state: LiveElementState,
+        index: Int,
+        raw: JSONValue,
+        summary: String
+    ) -> PredicateEvaluation {
+        switch assertion {
+        case .exists(let expected):
+            let ok = (state.exists == expected)
+            return PredicateEvaluation(
+                index: index, predicateJSON: raw, summary: summary,
+                status: ok ? .satisfied : .unsatisfied, actual: .bool(state.exists)
+            )
+        case .enabled(let expected):
+            guard state.exists, let actual = state.enabled else {
+                return PredicateEvaluation(
+                    index: index, predicateJSON: raw, summary: summary,
+                    status: .unknown, actual: state.exists ? nil : .string("element_gone")
+                )
+            }
+            return PredicateEvaluation(
+                index: index, predicateJSON: raw, summary: summary,
+                status: (actual == expected) ? .satisfied : .unsatisfied, actual: .bool(actual)
+            )
+        case .focused(let expected):
+            guard state.exists, let actual = state.focused else {
+                return PredicateEvaluation(
+                    index: index, predicateJSON: raw, summary: summary,
+                    status: .unknown, actual: state.exists ? nil : .string("element_gone")
+                )
+            }
+            return PredicateEvaluation(
+                index: index, predicateJSON: raw, summary: summary,
+                status: (actual == expected) ? .satisfied : .unsatisfied, actual: .bool(actual)
+            )
+        case .selected(let expected):
+            guard state.exists, let actual = state.selected else {
+                return PredicateEvaluation(
+                    index: index, predicateJSON: raw, summary: summary,
+                    status: .unknown, actual: state.exists ? nil : .string("element_gone")
+                )
+            }
+            return PredicateEvaluation(
+                index: index, predicateJSON: raw, summary: summary,
+                status: (actual == expected) ? .satisfied : .unsatisfied, actual: .bool(actual)
+            )
+        case .valueEquals(let expected):
+            if state.isSecure {
+                let redacted = redactPredicate(raw: raw, token: token, assertion: assertion)
+                return PredicateEvaluation(
+                    index: index, predicateJSON: redacted.raw, summary: redacted.summary,
+                    status: .unknown, actual: .string("<redacted>")
+                )
+            }
+            if state.secureUncertain {
+                let redacted = redactPredicate(raw: raw, token: token, assertion: assertion)
+                return PredicateEvaluation(
+                    index: index, predicateJSON: redacted.raw, summary: redacted.summary,
+                    status: .unknown, actual: nil
+                )
+            }
+            guard state.exists, let actual = state.value else {
+                return PredicateEvaluation(
+                    index: index, predicateJSON: raw, summary: summary,
+                    status: .unknown, actual: state.exists ? nil : .string("element_gone")
+                )
+            }
+            return PredicateEvaluation(
+                index: index, predicateJSON: raw, summary: summary,
+                status: (actual == expected) ? .satisfied : .unsatisfied, actual: .string(actual)
+            )
+        case .valueContains(let needle):
+            if state.isSecure {
+                let redacted = redactPredicate(raw: raw, token: token, assertion: assertion)
+                return PredicateEvaluation(
+                    index: index, predicateJSON: redacted.raw, summary: redacted.summary,
+                    status: .unknown, actual: .string("<redacted>")
+                )
+            }
+            if state.secureUncertain {
+                let redacted = redactPredicate(raw: raw, token: token, assertion: assertion)
+                return PredicateEvaluation(
+                    index: index, predicateJSON: redacted.raw, summary: redacted.summary,
+                    status: .unknown, actual: nil
+                )
+            }
+            guard state.exists, let actual = state.value else {
+                return PredicateEvaluation(
+                    index: index, predicateJSON: raw, summary: summary,
+                    status: .unknown, actual: state.exists ? nil : .string("element_gone")
+                )
+            }
+            return PredicateEvaluation(
+                index: index, predicateJSON: raw, summary: summary,
+                status: actual.contains(needle) ? .satisfied : .unsatisfied, actual: .string(actual)
+            )
+        }
+    }
+
+    /// Evaluates a list of parsed predicates in one pass, stopping early with `.unknown` when `shouldStop()` triggers.
+    public static func evaluateAll(
+        _ items: [(predicate: StatePredicate, raw: JSONValue, summary: String)],
+        source: VerifyStateSource,
+        shouldStop: () -> Bool = { false }
+    ) -> (satisfied: Bool, results: [PredicateEvaluation]) {
+        var mutable = items
+        var secureTokens: Set<String> = []
+        return evaluateAll(updating: &mutable, knownSecureTokens: &secureTokens, source: source, shouldStop: shouldStop)
+    }
+
+    /// Multi-round evaluation loop shared by `verify_state` and offline tests; ensures any dynamically
+    /// discovered secure field stays permanently redacted across subsequent rounds, read failures, and timeouts.
+    public static func evaluatePolling(
+        _ items: [(predicate: StatePredicate, raw: JSONValue, summary: String)],
+        initialSecureTokens: Set<String> = [],
+        timeoutMs: Int,
+        pollIntervalNs: UInt64 = 150_000_000,
+        makeSource: (UInt64?) -> VerifyStateSource,
+        nowNs: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        isCancelled: () -> Bool = { Task.isCancelled },
+        sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) async throws -> (satisfied: Bool, results: [PredicateEvaluation]) {
+        var mutable = items
+        var secureTokens = initialSecureTokens
+        for token in secureTokens {
+            redactToken(token, in: &mutable)
+        }
+        let start = nowNs()
+        let deadlineNs: UInt64? = (timeoutMs > 0) ? (start &+ UInt64(timeoutMs) * 1_000_000) : nil
+
+        var evaluation: (satisfied: Bool, results: [PredicateEvaluation])
+        while true {
+            if isCancelled() {
+                throw ToolError("user_aborted", "verify_state cancelled")
+            }
+            let source = makeSource(deadlineNs)
+            evaluation = evaluateAll(updating: &mutable, knownSecureTokens: &secureTokens, source: source) {
+                if isCancelled() { return true }
+                if let deadlineNs, nowNs() >= deadlineNs { return true }
+                return false
+            }
+            if isCancelled() {
+                throw ToolError("user_aborted", "verify_state cancelled")
+            }
+            if evaluation.satisfied || timeoutMs == 0 { break }
+            guard let deadlineNs else { break }
+            let now = nowNs()
+            if now >= deadlineNs { break }
+            let remaining = deadlineNs - now
+            do {
+                try await sleep(min(pollIntervalNs, remaining))
+            } catch is CancellationError {
+                throw ToolError("user_aborted", "verify_state cancelled")
+            }
+        }
+        return evaluation
     }
 
     /// Formats the compact text output for `verify_state`.

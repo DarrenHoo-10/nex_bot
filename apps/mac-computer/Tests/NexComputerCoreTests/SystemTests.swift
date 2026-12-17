@@ -8,11 +8,15 @@ private final class MockPasteboardClient: PasteboardClient {
     var nextSetStringResult = true
     var nextWriteImageResult = true
     var nextWriteFileResult = true
+    var nextRestoreResult = true
     var storedString: String?
     var storedTypes: [String] = []
     var readableImage = false
     var storedFileURLs: [URL] = []
     var bumpChangeCountAfterWrite = false
+    var initialSnapshotItems: [PasteboardItemSnapshot] = []
+    var restoreCallCount = 0
+    var restoredItems: [PasteboardItemSnapshot] = []
 
     func clearContents() -> Int {
         clearCount += 1
@@ -65,6 +69,23 @@ private final class MockPasteboardClient: PasteboardClient {
     }
 
     func readFileURLs() -> [URL] { storedFileURLs }
+
+    func snapshotItems() -> [PasteboardItemSnapshot] {
+        initialSnapshotItems
+    }
+
+    func restoreItems(_ items: [PasteboardItemSnapshot]) -> Bool {
+        restoreCallCount += 1
+        if nextRestoreResult {
+            restoredItems = items
+            currentChangeCount += 1
+            storedTypes = items.flatMap { $0.representations.map(\.type) }
+            if let strRep = items.first?.representations.first(where: { $0.type == NSPasteboard.PasteboardType.string.rawValue }) {
+                storedString = String(data: strRep.data, encoding: .utf8)
+            }
+        }
+        return nextRestoreResult
+    }
 }
 
 final class SystemTests: XCTestCase {
@@ -581,5 +602,369 @@ final class SystemTests: XCTestCase {
             canonicalize: { $0 }
         )
         XCTAssertEqual(fallbackByBundle?.pid, 1001)
+    }
+
+    // MARK: PR #34 Review Fixes (#2, #5, #10, #25)
+
+    func testSetWindowFrameUsesTargetResolverAndRejectsConflicts() async {
+        // Conflicting target vs top-level pid/window_id -> invalid_arguments.
+        let conflictPid = await ToolRegistry.invoke("set_window_frame", ToolArgs([
+            "pid": 200, "window_id": 10,
+            "target": ["kind": "window", "pid": 100, "window_id": 10],
+            "x": 0, "y": 0, "width": 500, "height": 400,
+        ]))
+        XCTAssertTrue(conflictPid.isError)
+        XCTAssertEqual(conflictPid.errorCode, "invalid_arguments")
+
+        let conflictWid = await ToolRegistry.invoke("set_window_frame", ToolArgs([
+            "pid": 100, "window_id": 20,
+            "target": ["kind": "window", "pid": 100, "window_id": 10],
+            "x": 0, "y": 0, "width": 500, "height": 400,
+        ]))
+        XCTAssertTrue(conflictWid.isError)
+        XCTAssertEqual(conflictWid.errorCode, "invalid_arguments")
+
+        // Desktop target is rejected by TargetResolver(allowDesktop: false).
+        let desktop = await ToolRegistry.invoke("set_window_frame", ToolArgs([
+            "target": ["kind": "desktop"],
+            "x": 0, "y": 0, "width": 500, "height": 400,
+        ]))
+        XCTAssertTrue(desktop.isError)
+        XCTAssertEqual(desktop.errorCode, "invalid_arguments")
+
+        // Target-only window pointing at self PID is resolved via TargetResolver -> self_target (proves target object is used!).
+        let selfPid = Int(ProcessInfo.processInfo.processIdentifier)
+        let targetOnlySelf = await ToolRegistry.invoke("set_window_frame", ToolArgs([
+            "target": ["kind": "window", "pid": .int(selfPid), "window_id": 10],
+            "x": 0, "y": 0, "width": 500, "height": 400,
+        ]))
+        XCTAssertTrue(targetOnlySelf.isError)
+        XCTAssertEqual(targetOnlySelf.errorCode, "self_target")
+
+        // bring_to_front also rejects conflicting target vs top-level fields.
+        let btfConflict = await ToolRegistry.invoke("bring_to_front", ToolArgs([
+            "pid": 200,
+            "target": ["kind": "window", "pid": 100],
+        ]))
+        XCTAssertTrue(btfConflict.isError)
+        XCTAssertEqual(btfConflict.errorCode, "invalid_arguments")
+    }
+
+    func testSetWindowFrameRejectsExtremeCoordinatesAndDimensions() async {
+        let invalidCases: [[String: JSONValue]] = [
+            ["pid": 123, "window_id": 456, "x": 1e30, "y": 0, "width": 500, "height": 400],
+            ["pid": 123, "window_id": 456, "x": -1e30, "y": 0, "width": 500, "height": 400],
+            ["pid": 123, "window_id": 456, "x": 0, "y": 200_000, "width": 500, "height": 400],
+            ["pid": 123, "window_id": 456, "x": 0, "y": 0, "width": 1e30, "height": 400],
+            ["pid": 123, "window_id": 456, "x": 0, "y": 0, "width": 500, "height": 1e30],
+            ["pid": 123, "window_id": 456, "x": 0, "y": 0, "width": 0, "height": 400],
+            ["pid": 123, "window_id": 456, "x": 0, "y": 0, "width": 500, "height": -10],
+        ]
+        for args in invalidCases {
+            let res = await ToolRegistry.invoke("set_window_frame", ToolArgs(args))
+            XCTAssertTrue(res.isError, "expected invalid_arguments for \(args)")
+            XCTAssertEqual(res.errorCode, "invalid_arguments", "args=\(args)")
+            XCTAssertEqual(res.completion, 1)
+        }
+
+        // Direct applyAndVerifyWindowFrame also guards against huge coordinates without crashing.
+        do {
+            _ = try await WindowControl.applyAndVerifyWindowFrame(
+                pid: 123,
+                windowId: 456,
+                targetFrame: CGRect(x: 1e30, y: 0, width: 500, height: 400),
+                setPosition: { _ in true },
+                setSize: { _ in true },
+                readFrame: { CGRect(x: 0, y: 0, width: 500, height: 400) }
+            )
+            XCTFail("expected invalid_arguments for x=1e30")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "invalid_arguments")
+            XCTAssertEqual(err.completion, 1)
+        } catch {
+            XCTFail("unexpected error \(error)")
+        }
+    }
+
+    func testEmergencyStopTicketGuardsClipboardLaunchBringToFrontAndSetWindowFrame() async throws {
+        // 1. Stale InputGuard.Ticket in TaskLocal immediately blocks system write tools before any side effect.
+        let staleTicket = InputGuard.Ticket(generation: 999_999)
+        await ExecutionContext.$writeTicket.withValue(staleTicket) {
+            do {
+                _ = try await Clipboard.write(text: "blocked", imagePath: nil, filePath: nil)
+                XCTFail("expected user_aborted on stale ticket")
+            } catch let err as ToolError {
+                XCTAssertEqual(err.code, "user_aborted")
+                XCTAssertEqual(err.completion, 1)
+            } catch {
+                XCTFail("unexpected error: \(error)")
+            }
+
+            do {
+                _ = try await AppLauncherTool.launch(bundleId: "com.apple.calculator", name: nil, path: nil, urls: nil, createsNewInstance: false)
+                XCTFail("expected user_aborted on stale ticket")
+            } catch let err as ToolError {
+                XCTAssertEqual(err.code, "user_aborted")
+                XCTAssertEqual(err.completion, 1)
+            } catch {
+                XCTFail("unexpected error: \(error)")
+            }
+
+            do {
+                _ = try await WindowControl.bringToFront(pid: 999_999, windowId: nil)
+                XCTFail("expected user_aborted on stale ticket")
+            } catch let err as ToolError {
+                XCTAssertEqual(err.code, "user_aborted")
+                XCTAssertEqual(err.completion, 1)
+            } catch {
+                XCTFail("unexpected error: \(error)")
+            }
+
+            do {
+                _ = try await WindowControl.setWindowFrame(pid: 999_999, windowId: 1, targetFrame: CGRect(x: 0, y: 0, width: 400, height: 300))
+                XCTFail("expected user_aborted on stale ticket")
+            } catch let err as ToolError {
+                XCTAssertEqual(err.code, "user_aborted")
+                XCTAssertEqual(err.completion, 1)
+            } catch {
+                XCTFail("unexpected error: \(error)")
+            }
+        }
+
+        // 2. Clipboard: abort before clearContents -> clearCount==0, completion=1; abort after write -> completion=2.
+        let pbPre = MockPasteboardClient()
+        var clipChecks = 0
+        XCTAssertThrowsError(try Clipboard.writeForTesting(text: "abc", imagePath: nil, filePath: nil, pasteboard: pbPre) { after in
+            clipChecks += 1
+            if clipChecks >= 3 { throw ToolError("user_aborted", "stopped before clear", completion: after ? 2 : 1) }
+        }) { err in
+            let te = err as? ToolError
+            XCTAssertEqual(te?.code, "user_aborted")
+            XCTAssertEqual(te?.completion, 1)
+        }
+        XCTAssertEqual(pbPre.clearCount, 0)
+
+        let pbPost = MockPasteboardClient()
+        XCTAssertThrowsError(try Clipboard.writeForTesting(text: "abc", imagePath: nil, filePath: nil, pasteboard: pbPost) { after in
+            if after { throw ToolError("user_aborted", "stopped after write", completion: 2) }
+        }) { err in
+            let te = err as? ToolError
+            XCTAssertEqual(te?.code, "user_aborted")
+            XCTAssertEqual(te?.completion, 2)
+        }
+        XCTAssertEqual(pbPost.clearCount, 1)
+
+        // 3. launch_app: abort before openApplication -> openApplication never called, completion=1.
+        var openCalled = false
+        var shouldAbortLaunch = false
+        let resolvedApp = AppLauncherTool.ResolvedApp(url: URL(fileURLWithPath: "/Applications/Fake.app"), bundleId: "com.example.fake", name: "Fake", explicitPath: false)
+        do {
+            _ = try await AppLauncherTool.runLaunch(
+                bundleId: "com.example.fake", name: nil, path: nil, urls: nil, createsNewInstance: false,
+                resolveApp: { _, _, _ in
+                    shouldAbortLaunch = true
+                    return resolvedApp
+                },
+                findRunningApp: { _, _, _ in nil },
+                hasOtherCopyRunning: { _, _ in false },
+                currentFrontmostPid: { 10 },
+                openApp: { _, _, _, checkBeforeOpen in
+                    try checkBeforeOpen()
+                    openCalled = true
+                    return AppLauncherTool.LaunchedProcessInfo(pid: 20, bundleId: "com.example.fake", name: "Fake", isTerminated: { false })
+                },
+                windowsForPid: { _ in [] },
+                restorePriorFront: { _, _ in true },
+                checkTicket: { after, msg, structured in
+                    if shouldAbortLaunch {
+                        throw ToolError("user_aborted", msg ?? "stopped", structured: structured, completion: after ? 2 : 1)
+                    }
+                }
+            )
+            XCTFail("expected user_aborted before openApp")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "user_aborted")
+            XCTAssertEqual(err.completion, 1)
+            XCTAssertFalse(openCalled)
+        }
+
+        // 4. launch_app: abort WHILE WAITING FOR WINDOW -> restores prior focus, NEVER returns ok, returns user_aborted + completion=2.
+        var restoreCalls = 0
+        var waitIterations = 0
+        var abortDuringWait = false
+        do {
+            _ = try await AppLauncherTool.runLaunch(
+                bundleId: "com.example.fake", name: nil, path: nil, urls: nil, createsNewInstance: false,
+                resolveApp: { _, _, _ in resolvedApp },
+                findRunningApp: { _, _, _ in nil },
+                hasOtherCopyRunning: { _, _ in false },
+                currentFrontmostPid: { 10 },
+                openApp: { _, _, _, checkBeforeOpen in
+                    try checkBeforeOpen()
+                    return AppLauncherTool.LaunchedProcessInfo(pid: 20, bundleId: "com.example.fake", name: "Fake", isTerminated: { false })
+                },
+                windowsForPid: { _ in [] },
+                restorePriorFront: { prior, launched in
+                    XCTAssertEqual(prior, 10)
+                    XCTAssertEqual(launched, 20)
+                    restoreCalls += 1
+                    return true
+                },
+                windowWaitTimeoutSec: 2.0,
+                pollIntervalNs: 5_000_000,
+                settleDelayNs: 0,
+                sleep: { _ in
+                    waitIterations += 1
+                    abortDuringWait = true
+                },
+                checkTicket: { after, msg, structured in
+                    if abortDuringWait {
+                        throw ToolError("user_aborted", msg ?? "stopped", structured: structured, completion: after ? 2 : 1)
+                    }
+                }
+            )
+            XCTFail("expected user_aborted while waiting for window")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "user_aborted")
+            XCTAssertEqual(err.completion, 2)
+            XCTAssertGreaterThanOrEqual(waitIterations, 1)
+            XCTAssertGreaterThanOrEqual(restoreCalls, 1)
+        }
+
+        // 5. bring_to_front: abort after unhide before activate -> activate NOT called, completion=2.
+        var btfUnhid = false
+        var btfActivated = false
+        var btfAbort = false
+        do {
+            _ = try await WindowControl.runBringToFront(
+                pid: 42, appName: "Demo", windowId: nil, axTrusted: true,
+                unhideIfHidden: { check in
+                    try check()
+                    btfUnhid = true
+                    btfAbort = true
+                    return true
+                },
+                unminimizeAndRaiseInitial: { _ in false },
+                activateApp: { check in
+                    try check()
+                    btfActivated = true
+                },
+                setAXFrontmost: { _ in },
+                isFrontmost: { false },
+                raiseAndVerifyWindow: { _, _, _ in true },
+                checkTicket: { after, msg in
+                    if btfAbort { throw ToolError("user_aborted", msg ?? "stopped", completion: after ? 2 : 1) }
+                }
+            )
+            XCTFail("expected user_aborted after unhide")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "user_aborted")
+            XCTAssertEqual(err.completion, 2)
+            XCTAssertTrue(btfUnhid)
+            XCTAssertFalse(btfActivated)
+        }
+
+        // 6. set_window_frame: abort after setPosition succeeds, before setSize -> setSize NOT called, completion=2.
+        var posCalls = 0
+        var sizeCalls = 0
+        var frameAbort = false
+        do {
+            _ = try await WindowControl.applyAndVerifyWindowFrame(
+                pid: 42,
+                windowId: 7,
+                targetFrame: CGRect(x: 100, y: 100, width: 500, height: 400),
+                retryDelayNs: 0,
+                pollTimeout: 0.05,
+                pollIntervalNs: 0,
+                setPosition: { _ in
+                    posCalls += 1
+                    frameAbort = true
+                    return true
+                },
+                setSize: { _ in
+                    sizeCalls += 1
+                    return true
+                },
+                readFrame: { nil },
+                checkTicket: { after, msg, structured in
+                    if frameAbort {
+                        throw ToolError("user_aborted", msg ?? "stopped", structured: structured, completion: after ? 2 : 1)
+                    }
+                }
+            )
+            XCTFail("expected user_aborted between setPosition and setSize")
+        } catch let err as ToolError {
+            XCTAssertEqual(err.code, "user_aborted")
+            XCTAssertEqual(err.completion, 2)
+            XCTAssertEqual(posCalls, 1)
+            XCTAssertEqual(sizeCalls, 0)
+        }
+    }
+
+    func testClipboardRestoresPreviousItemsOnFailureOnlyWhenChangeCountUnchanged() throws {
+        let originalItem = PasteboardItemSnapshot(representations: [
+            (type: NSPasteboard.PasteboardType.string.rawValue, data: Data("original-user-clip".utf8)),
+            (type: "public.rtf", data: Data("rtf-bytes".utf8)),
+        ])
+
+        // 1. Write fails and changeCount is still ours -> restores original items.
+        let pbRestore = MockPasteboardClient()
+        pbRestore.initialSnapshotItems = [originalItem]
+        pbRestore.nextSetStringResult = false
+        let rRestored = try Clipboard.writeForTesting(text: "new-text", imagePath: nil, filePath: nil, pasteboard: pbRestore)
+        XCTAssertTrue(rRestored.isError)
+        XCTAssertEqual(rRestored.errorCode, "internal_error")
+        XCTAssertEqual(rRestored.completion, 2)
+        XCTAssertEqual(rRestored.structured?["restored"]?.boolValue, true)
+        XCTAssertEqual(pbRestore.restoreCallCount, 1)
+        XCTAssertEqual(pbRestore.restoredItems, [originalItem])
+        XCTAssertEqual(pbRestore.storedString, "original-user-clip")
+
+        // 2. Write fails AND another process concurrently copied (changeCount bumped) -> must NOT restore!
+        let pbConcurrent = MockPasteboardClient()
+        pbConcurrent.initialSnapshotItems = [originalItem]
+        pbConcurrent.nextSetStringResult = false
+        pbConcurrent.bumpChangeCountAfterWrite = true
+        let rConcurrent = try Clipboard.writeForTesting(text: "new-text", imagePath: nil, filePath: nil, pasteboard: pbConcurrent)
+        XCTAssertTrue(rConcurrent.isError)
+        XCTAssertEqual(rConcurrent.errorCode, "internal_error")
+        XCTAssertEqual(rConcurrent.completion, 2)
+        XCTAssertEqual(rConcurrent.structured?["restored"]?.boolValue, false)
+        XCTAssertEqual(pbConcurrent.restoreCallCount, 0)
+
+        // 3. Clipboard was empty before write -> failure does not call restoreItems.
+        let pbEmpty = MockPasteboardClient()
+        pbEmpty.initialSnapshotItems = []
+        pbEmpty.nextSetStringResult = false
+        let rEmpty = try Clipboard.writeForTesting(text: "new-text", imagePath: nil, filePath: nil, pasteboard: pbEmpty)
+        XCTAssertTrue(rEmpty.isError)
+        XCTAssertEqual(rEmpty.structured?["restored"]?.boolValue, false)
+        XCTAssertEqual(pbEmpty.restoreCallCount, 0)
+
+        // 4. Image and file write failures also restore when changeCount unchanged.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("nc-clip-restore-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let imgURL = tmpDir.appendingPathComponent("dot.png")
+        let bmp = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        )!
+        try XCTUnwrap(bmp.representation(using: .png, properties: [:])).write(to: imgURL)
+
+        let pbImg = MockPasteboardClient()
+        pbImg.initialSnapshotItems = [originalItem]
+        pbImg.nextWriteImageResult = false
+        let rImg = try Clipboard.writeForTesting(text: nil, imagePath: imgURL.path, filePath: nil, pasteboard: pbImg)
+        XCTAssertEqual(rImg.structured?["restored"]?.boolValue, true)
+        XCTAssertEqual(pbImg.restoreCallCount, 1)
+
+        let pbFile = MockPasteboardClient()
+        pbFile.initialSnapshotItems = [originalItem]
+        pbFile.nextWriteFileResult = false
+        let rFile = try Clipboard.writeForTesting(text: nil, imagePath: nil, filePath: imgURL.path, pasteboard: pbFile)
+        XCTAssertEqual(rFile.structured?["restored"]?.boolValue, true)
+        XCTAssertEqual(pbFile.restoreCallCount, 1)
     }
 }

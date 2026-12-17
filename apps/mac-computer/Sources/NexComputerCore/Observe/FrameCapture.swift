@@ -13,8 +13,46 @@ import Foundation
 public enum FrameCapture {
     public static let defaultMaxDimension = 960
     public static let defaultQuality = 0.55
+    public static let previewContentTimeoutSeconds: Double = 2.0
+    public static let previewImageTimeoutSeconds: Double = 2.5
 
     public static func capture(_ args: ToolArgs) async throws -> JSONValue {
+        try await capture(
+            args,
+            isScreenLocked: { ScreenCapture.isScreenLocked() },
+            findWindow: { WindowList.find(windowId: $0) },
+            captureWindow: { window, maxDimension, quality in
+                try await ScreenCapture.captureWindow(
+                    window,
+                    maxDimension: maxDimension,
+                    quality: quality,
+                    contentTimeoutSeconds: previewContentTimeoutSeconds,
+                    imageTimeoutSeconds: previewImageTimeoutSeconds
+                )
+            },
+            captureDisplay: { display, maxDimension, quality in
+                let shot = try await ScreenCapture.captureDisplay(
+                    displayId: display,
+                    maxDimension: maxDimension,
+                    quality: quality,
+                    contentTimeoutSeconds: previewContentTimeoutSeconds,
+                    imageTimeoutSeconds: previewImageTimeoutSeconds
+                )
+                return (shot.image, shot.bounds)
+            }
+        )
+    }
+
+    static func capture(
+        _ args: ToolArgs,
+        isScreenLocked: () -> Bool,
+        findWindow: (CGWindowID) -> WindowInfo?,
+        captureWindow: (WindowInfo, Int, Double) async throws -> CapturedImage?,
+        captureDisplay: (CGDirectDisplayID?, Int, Double) async throws -> (image: CapturedImage, bounds: CGRect)
+    ) async throws -> JSONValue {
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "frame capture cancelled")
+        }
         let maxDimension = min(1600, max(320, try args.int("max_dimension") ?? defaultMaxDimension))
         let quality = min(0.9, max(0.3, try args.double("quality") ?? defaultQuality))
         let previous = try args.string("previous_hash")
@@ -24,16 +62,16 @@ public enum FrameCapture {
             guard let raw = try args.int("window_id"), let windowId = CGWindowID(exactly: raw) else {
                 throw ToolError.invalid("window_id must be a window number")
             }
-            if ScreenCapture.isScreenLocked() {
+            if isScreenLocked() {
                 throw ToolError("screen_locked", "the Mac screen is locked")
             }
-            guard let window = WindowList.find(windowId: windowId) else {
+            guard let window = findWindow(windowId) else {
                 throw ToolError("window_not_found", "window \(windowId) no longer exists")
             }
             if let pid = try args.int("pid"), pid != Int(window.pid) {
                 throw ToolError.invalid("window \(windowId) does not belong to pid \(pid)")
             }
-            guard let captured = try await ScreenCapture.captureWindow(window, maxDimension: maxDimension, quality: quality) else {
+            guard let captured = try await captureWindow(window, maxDimension, quality) else {
                 throw ToolError("window_not_visible", "window \(windowId) cannot be captured now (minimized or on another Space)")
             }
             image = captured
@@ -44,21 +82,29 @@ public enum FrameCapture {
                 guard let id = CGDirectDisplayID(exactly: raw) else { throw ToolError.invalid("display_id is out of range") }
                 display = id
             }
-            if ScreenCapture.isScreenLocked() {
+            if isScreenLocked() {
                 throw ToolError("screen_locked", "the Mac screen is locked")
             }
-            let shot = try await ScreenCapture.captureDisplay(displayId: display, maxDimension: maxDimension, quality: quality)
+            let shot = try await captureDisplay(display, maxDimension, quality)
             image = shot.image
             frame = shot.bounds
         }
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "frame capture cancelled")
+        }
+        // Preview frames must never overwrite SnapshotStore input geometries.
         let hash = SHA256.hash(data: image.jpeg).prefix(12).map { String(format: "%02x", $0) }.joined()
+        func finiteNum(_ v: CGFloat) -> JSONValue {
+            let d = Double(v)
+            return d.isFinite ? .double(d) : .int(0)
+        }
         var out: [String: JSONValue] = [
             "hash": .string(hash),
             "unchanged": .bool(hash == previous),
             "width": .int(image.width),
             "height": .int(image.height),
-            "frame": ["x": .double(frame.minX), "y": .double(frame.minY),
-                      "width": .double(frame.width), "height": .double(frame.height)],
+            "frame": ["x": finiteNum(frame.minX), "y": finiteNum(frame.minY),
+                      "width": finiteNum(frame.width), "height": finiteNum(frame.height)],
             "captured_at": .int(Int(Date().timeIntervalSince1970 * 1000)),
         ]
         if hash != previous {

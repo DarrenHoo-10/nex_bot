@@ -116,21 +116,43 @@ public enum SystemTools {
         inputSchema: Schema.object([
             "pid": Schema.int("Process ID of the application to bring to front."),
             "window_id": Schema.int("Optional CGWindowID to unminimize, raise, and verify as focused/front."),
-        ], required: ["pid"]),
+            "target": Schema.anyObject("Alternative form: {kind:'window', pid, window_id}."),
+        ]),
         isWrite: true
     ) { args in
         let target = try args.object("target")
-        let pidVal = try target?.int("pid") ?? args.requireInt("pid")
-        let widVal = try target?.int("window_id") ?? args.int("window_id")
-        guard pidVal > 0 else { throw ToolError.invalid("`pid` must be positive") }
+        if let kind = try target?.string("kind"), kind != "window" {
+            throw ToolError.invalid("target.kind must be window for bring_to_front")
+        }
+        if let scope = try args.string("scope"), scope != "window" {
+            throw ToolError.invalid("scope must be window for bring_to_front")
+        }
+        let targetPid = try target?.int("pid")
+        let topPid = try args.int("pid")
+        if let targetPid, let topPid, targetPid != topPid {
+            throw ToolError.invalid("conflicting pid between target.pid (\(targetPid)) and pid (\(topPid))")
+        }
+        let targetWid = try target?.int("window_id")
+        let topWid = try args.int("window_id")
+        if let targetWid, let topWid, targetWid != topWid {
+            throw ToolError.invalid("conflicting window_id between target.window_id (\(targetWid)) and window_id (\(topWid))")
+        }
+        guard let pidVal = targetPid ?? topPid else {
+            throw ToolError.invalid("`pid` is required")
+        }
+        guard pidVal > 0, let pid32 = pid_t(exactly: pidVal) else {
+            throw ToolError.invalid("`pid` must be positive")
+        }
         let wid: CGWindowID?
-        if let widVal {
-            guard widVal > 0 else { throw ToolError.invalid("`window_id` must be positive") }
-            wid = CGWindowID(widVal)
+        if let widVal = targetWid ?? topWid {
+            guard widVal > 0, let wid32 = CGWindowID(exactly: widVal) else {
+                throw ToolError.invalid("`window_id` must be positive")
+            }
+            wid = wid32
         } else {
             wid = nil
         }
-        return try await WindowControl.bringToFront(pid: pid_t(pidVal), windowId: wid)
+        return try await WindowControl.bringToFront(pid: pid32, windowId: wid)
     }
 
     static let setWindowFrame = ToolSpec(
@@ -139,23 +161,25 @@ public enum SystemTools {
         inputSchema: Schema.object([
             "pid": Schema.int("Process ID owning the window."),
             "window_id": Schema.int("CGWindowID from list_windows."),
+            "target": Schema.anyObject("Alternative form: {kind:'window', pid, window_id}."),
             "x": Schema.number("New left edge in Quartz global points."),
             "y": Schema.number("New top edge in Quartz global points."),
             "width": Schema.number("New width in points (>= 1)."),
             "height": Schema.number("New height in points (>= 1)."),
-        ], required: ["pid", "window_id", "x", "y", "width", "height"]),
+        ], required: ["x", "y", "width", "height"]),
         isWrite: true
     ) { args in
-        let pidVal = try args.requireInt("pid")
-        let widVal = try args.requireInt("window_id")
-        guard pidVal > 0 else { throw ToolError.invalid("`pid` must be positive") }
-        guard widVal > 0 else { throw ToolError.invalid("`window_id` must be positive") }
+        let resolved = try TargetResolver.resolve(args, allowDesktop: false)
+        guard case .window(let pid, let wid) = resolved else {
+            throw ToolError.invalid("set_window_frame requires a window target (pid + window_id)")
+        }
         let x = try args.requireDouble("x")
         let y = try args.requireDouble("y")
         let width = try args.requireDouble("width")
         let height = try args.requireDouble("height")
         let rect = CGRect(x: x, y: y, width: width, height: height)
-        return try await WindowControl.setWindowFrame(pid: pid_t(pidVal), windowId: CGWindowID(widVal), targetFrame: rect)
+        try WindowControl.validateTargetFrame(rect)
+        return try await WindowControl.setWindowFrame(pid: pid, windowId: wid, targetFrame: rect)
     }
 
     static let clipboardRead = ToolSpec(

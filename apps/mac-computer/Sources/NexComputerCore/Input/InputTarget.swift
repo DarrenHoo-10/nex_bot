@@ -228,7 +228,11 @@ struct InputTarget {
 
     static func translated(_ image: PixelGeometry, captured: CGRect?, current: CGRect) throws -> PixelGeometry {
         guard let captured, !captured.isEmpty, !captured.isInfinite, current.size == captured.size,
-              current.minX.isFinite, current.minY.isFinite, !image.frame.isEmpty, captured.contains(image.frame),
+              captured.minX.isFinite, captured.minY.isFinite, captured.width.isFinite, captured.height.isFinite,
+              current.minX.isFinite, current.minY.isFinite, current.width.isFinite, current.height.isFinite,
+              !image.frame.isEmpty, image.frame.minX.isFinite, image.frame.minY.isFinite,
+              image.frame.width.isFinite, image.frame.height.isFinite, captured.contains(image.frame),
+              image.imageSize.width.isFinite, image.imageSize.height.isFinite,
               image.imageSize.width > 0, image.imageSize.height > 0 else {
             throw ToolError("stale_snapshot", "Call get_window_state with a new screenshot and repeat zoom if needed")
         }
@@ -239,23 +243,35 @@ struct InputTarget {
     func pixel(_ args: ToolArgs, prefix: String = "") throws -> CGPoint {
         let x = try args.requireDouble(prefix + "x")
         let y = try args.requireDouble(prefix + "y")
-        let geometry: PixelGeometry?
-        if let window {
-            let store = SnapshotStore.shared
-            if fromZoom {
-                geometry = try store.zoomGeometry(pid: window.pid, windowId: window.windowId).map {
-                    try Self.translated($0.geometry, captured: $0.windowFrame, current: window.bounds)
-                }
-            } else {
-                geometry = try store.pixelGeometry(pid: window.pid, windowId: window.windowId).map {
-                    try Self.translated($0, captured: $0.frame, current: window.bounds)
-                }
+        let screenshotId: String?
+        if args.has("screenshot_id") {
+            let raw = try args.requireString("screenshot_id").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else {
+                throw ToolError.invalid("screenshot_id must be a non-empty string; re-observe and pass a valid screenshot_id")
             }
+            screenshotId = raw
         } else {
-            geometry = desktop
+            screenshotId = nil
         }
-        guard let geometry else {
-            throw ToolError("no_screenshot_geometry", fromZoom ? "Call zoom first" : "Call get_window_state with a screenshot first")
+        let geometry: PixelGeometry
+        if let window {
+            let explicitFromZoom = try args.bool("from_zoom")
+            geometry = try SnapshotStore.shared.resolvePixelGeometry(
+                screenshotId: screenshotId,
+                pid: window.pid,
+                windowId: window.windowId,
+                currentBounds: window.bounds,
+                fromZoom: fromZoom,
+                explicitFromZoom: explicitFromZoom,
+                translate: Self.translated
+            )
+        } else {
+            let requestedDisplay = try TargetResolver.displayId(try args.object("target"))
+            geometry = try SnapshotStore.shared.resolveDesktopPixelGeometry(
+                screenshotId: screenshotId,
+                displayId: requestedDisplay,
+                fallback: desktop
+            )
         }
         let point = geometry.toGlobal(x, y)
         guard geometry.containsPixel(x, y), geometry.frame.contains(point) else {

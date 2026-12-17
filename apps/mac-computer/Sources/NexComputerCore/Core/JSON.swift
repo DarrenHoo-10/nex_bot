@@ -22,7 +22,7 @@ public enum JSONValue: Equatable, Sendable {
     public var intValue: Int? {
         switch self {
         case .int(let i): return i
-        case .double(let d) where d.rounded() == d && abs(d) < 9.0e15: return Int(d)
+        case .double(let d) where d.isFinite && d.rounded() == d && abs(d) < 9.0e15: return Int(exactly: d)
         default: return nil
         }
     }
@@ -111,10 +111,18 @@ public extension JSONValue {
     static func from(_ b: Bool?) -> JSONValue { b.map { .bool($0) } ?? .null }
 
     /// `{x, y, width, height}` in the given rect, rounded to 0.5 to keep output compact.
+    /// Non-finite and out-of-`Int`-range values are handled safely without trapping.
     static func rect(_ r: CGRect) -> JSONValue {
         func q(_ v: CGFloat) -> JSONValue {
-            let d = (Double(v) * 2).rounded() / 2
-            return d == d.rounded() ? .int(Int(d)) : .double(d)
+            let raw = Double(v)
+            guard raw.isFinite else { return .int(0) }
+            let scaled = raw * 2
+            let d = scaled.isFinite ? (scaled.rounded() / 2) : raw.rounded()
+            guard d.isFinite else { return .int(0) }
+            if d == d.rounded(), let exact = Int(exactly: d) {
+                return .int(exact)
+            }
+            return .double(d)
         }
         return ["x": q(r.minX), "y": q(r.minY), "width": q(r.width), "height": q(r.height)]
     }

@@ -48,10 +48,364 @@ public struct ZoomCropPlan: Equatable {
     }
 }
 
+/// Coordinates hard timeouts, task cancellation, and an underlying concurrency cap for ScreenCaptureKit
+/// operations so hung XPC calls cannot stall callers, hold `SerialGate`, or accumulate unboundedly.
+public final class CaptureCoordinator: @unchecked Sendable {
+    public static let shared = CaptureCoordinator(maxConcurrentOperations: 2, maxQueuedWaiters: 4)
+
+    public let maxConcurrentOperations: Int
+    public let maxQueuedWaiters: Int
+
+    private let lock = NSLock()
+    private var inFlightCount = 0
+    private var nextWaiterId: UInt64 = 0
+    private var waiters: [SlotWaiter] = []
+
+    public init(maxConcurrentOperations: Int = 2, maxQueuedWaiters: Int = 4) {
+        self.maxConcurrentOperations = max(1, maxConcurrentOperations)
+        self.maxQueuedWaiters = max(0, maxQueuedWaiters)
+    }
+
+    /// Current number of underlying callbacks still pending completion.
+    public var activeUnderlyingCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return inFlightCount
+    }
+
+    private final class OnceResume<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Never>?
+        private var pendingValue: T?
+        private var finished = false
+        private var cancelHooks: [@Sendable () -> Void] = []
+
+        func installOrComplete(_ cont: CheckedContinuation<T, Never>) -> Bool {
+            lock.lock()
+            if finished, let value = pendingValue {
+                pendingValue = nil
+                lock.unlock()
+                cont.resume(returning: value)
+                return true
+            }
+            continuation = cont
+            lock.unlock()
+            return false
+        }
+
+        func addCancelHook(_ hook: @escaping @Sendable () -> Void) {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                hook()
+                return
+            }
+            cancelHooks.append(hook)
+            lock.unlock()
+        }
+
+        @discardableResult
+        func finish(with value: T) -> Bool {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return false
+            }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            let hooks = cancelHooks
+            cancelHooks.removeAll()
+            if cont == nil {
+                pendingValue = value
+            }
+            lock.unlock()
+
+            for hook in hooks { hook() }
+            cont?.resume(returning: value)
+            return true
+        }
+    }
+
+    private enum SlotOutcome: Sendable {
+        case acquired
+        case timedOut
+        case cancelled
+    }
+
+    private final class SlotWaiter: @unchecked Sendable {
+        let id: UInt64
+        let once = OnceResume<SlotOutcome>()
+        init(id: UInt64) { self.id = id }
+    }
+
+    private final class SlotToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var released = false
+        private let onRelease: @Sendable () -> Void
+
+        init(onRelease: @escaping @Sendable () -> Void) {
+            self.onRelease = onRelease
+        }
+
+        func releaseOnce() {
+            lock.lock()
+            guard !released else {
+                lock.unlock()
+                return
+            }
+            released = true
+            lock.unlock()
+            onRelease()
+        }
+    }
+
+    private func releaseSlot() {
+        while true {
+            lock.lock()
+            if waiters.isEmpty {
+                inFlightCount = max(0, inFlightCount - 1)
+                lock.unlock()
+                return
+            }
+            let next = waiters.removeFirst()
+            lock.unlock()
+            if next.once.finish(with: .acquired) {
+                return
+            }
+        }
+    }
+
+    private func removeWaiter(id: UInt64) {
+        lock.lock()
+        waiters.removeAll { $0.id == id }
+        lock.unlock()
+    }
+
+    private func acquireSlot(deadlineNs: UInt64, phase: String) async throws -> SlotToken {
+        if Task.isCancelled {
+            throw ToolError("user_aborted", "ScreenCaptureKit \(phase) cancelled")
+        }
+
+        var immediate = false
+        var saturated = false
+        var waiter: SlotWaiter?
+
+        lock.lock()
+        if inFlightCount < maxConcurrentOperations {
+            inFlightCount += 1
+            immediate = true
+        } else if waiters.count >= maxQueuedWaiters {
+            saturated = true
+        } else {
+            nextWaiterId &+= 1
+            let w = SlotWaiter(id: nextWaiterId)
+            waiters.append(w)
+            waiter = w
+        }
+        lock.unlock()
+
+        if immediate {
+            return SlotToken { [weak self] in self?.releaseSlot() }
+        }
+        if saturated {
+            throw ToolError("timeout", "ScreenCaptureKit \(phase) rejected: capture concurrency limit reached")
+        }
+
+        let w = waiter!
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if nowNs >= deadlineNs {
+            if w.once.finish(with: .timedOut) {
+                removeWaiter(id: w.id)
+            } else {
+                releaseSlot()
+            }
+            throw ToolError("timeout", "ScreenCaptureKit \(phase) timed out waiting for capture slot")
+        }
+        let waitNs = deadlineNs - nowNs
+
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<SlotOutcome, Never>) in
+                if w.once.installOrComplete(cont) { return }
+                let timerTask = Task.detached { [weak self] in
+                    do {
+                        try await Task.sleep(nanoseconds: waitNs)
+                        if w.once.finish(with: .timedOut) {
+                            self?.removeWaiter(id: w.id)
+                        }
+                    } catch {
+                        // Cancelled when acquired or parent task cancelled.
+                    }
+                }
+                w.once.addCancelHook { timerTask.cancel() }
+                if Task.isCancelled {
+                    if w.once.finish(with: .cancelled) {
+                        self.removeWaiter(id: w.id)
+                    }
+                }
+            }
+        } onCancel: {
+            if w.once.finish(with: .cancelled) {
+                self.removeWaiter(id: w.id)
+            }
+        }
+
+        switch outcome {
+        case .acquired:
+            let token = SlotToken { [weak self] in self?.releaseSlot() }
+            if Task.isCancelled {
+                token.releaseOnce()
+                throw ToolError("user_aborted", "ScreenCaptureKit \(phase) cancelled")
+            }
+            return token
+        case .cancelled:
+            throw ToolError("user_aborted", "ScreenCaptureKit \(phase) cancelled")
+        case .timedOut:
+            throw ToolError("timeout", "ScreenCaptureKit \(phase) timed out waiting for capture slot")
+        }
+    }
+
+    /// Runs a callback-based ScreenCaptureKit operation under both a hard timeout and the underlying
+    /// concurrency limit. Returns immediately on timeout or task cancellation without waiting for a hung
+    /// callback; the concurrency slot stays held until the underlying callback actually completes.
+    public func runBounded<T: Sendable>(
+        timeoutSeconds: Double,
+        phase: String,
+        start: @escaping @Sendable (@escaping @Sendable (Result<T, Error>) -> Void) -> Void
+    ) async throws -> T {
+        let clampedSeconds = max(timeoutSeconds, 0.05)
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(clampedSeconds * 1_000_000_000)
+
+        let slot = try await acquireSlot(deadlineNs: deadlineNs, phase: phase)
+
+        if Task.isCancelled {
+            slot.releaseOnce()
+            throw ToolError("user_aborted", "ScreenCaptureKit \(phase) cancelled")
+        }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if nowNs >= deadlineNs {
+            slot.releaseOnce()
+            throw ToolError("timeout", "ScreenCaptureKit \(phase) timed out")
+        }
+        let remainingNs = max(UInt64(10_000_000), deadlineNs - nowNs)
+
+        let once = OnceResume<Result<T, Error>>()
+        let timeoutErr = ToolError("timeout", "ScreenCaptureKit \(phase) timed out after \(String(format: "%.1f", clampedSeconds))s")
+        let cancelErr = ToolError("user_aborted", "ScreenCaptureKit \(phase) cancelled")
+
+        let result: Result<T, Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Result<T, Error>, Never>) in
+                if once.installOrComplete(cont) {
+                    slot.releaseOnce()
+                    return
+                }
+                let timerTask = Task.detached {
+                    do {
+                        try await Task.sleep(nanoseconds: remainingNs)
+                        once.finish(with: .failure(timeoutErr))
+                    } catch {
+                        // Cancelled when operation completed or parent task cancelled.
+                    }
+                }
+                once.addCancelHook { timerTask.cancel() }
+                if Task.isCancelled {
+                    slot.releaseOnce()
+                    once.finish(with: .failure(cancelErr))
+                    return
+                }
+                start { outcome in
+                    slot.releaseOnce()
+                    once.finish(with: outcome)
+                }
+            }
+        } onCancel: {
+            once.finish(with: .failure(cancelErr))
+        }
+
+        return try result.get()
+    }
+}
+
 public enum ScreenCapture {
     public static let defaultMaxDimension = 1280
     public static let zoomMaxDimension = 1600
     public static let jpegQuality: Double = 0.8
+    public static let defaultContentTimeoutSeconds: Double = 3.0
+    public static let defaultImageTimeoutSeconds: Double = 4.0
+
+    private struct UncheckedBox<T>: @unchecked Sendable {
+        let value: T
+    }
+
+    /// Testable two-phase capture pipeline exercising separate hard timeouts and shared concurrency limits
+    /// for content enumeration and image capture.
+    static func runTwoPhaseCapture<Content: Sendable, Image: Sendable>(
+        coordinator: CaptureCoordinator = .shared,
+        contentTimeoutSeconds: Double = defaultContentTimeoutSeconds,
+        imageTimeoutSeconds: Double = defaultImageTimeoutSeconds,
+        enumerateContent: @escaping @Sendable (@escaping @Sendable (Result<Content, Error>) -> Void) -> Void,
+        captureImage: @escaping @Sendable (Content, @escaping @Sendable (Result<Image, Error>) -> Void) -> Void
+    ) async throws -> Image {
+        let content: Content = try await coordinator.runBounded(
+            timeoutSeconds: contentTimeoutSeconds,
+            phase: "content_enumeration",
+            start: enumerateContent
+        )
+        return try await coordinator.runBounded(
+            timeoutSeconds: imageTimeoutSeconds,
+            phase: "frame_capture"
+        ) { complete in
+            captureImage(content, complete)
+        }
+    }
+
+    private static func enumerateShareableContent(
+        coordinator: CaptureCoordinator,
+        timeoutSeconds: Double
+    ) async throws -> SCShareableContent {
+        let box: UncheckedBox<SCShareableContent> = try await coordinator.runBounded(
+            timeoutSeconds: timeoutSeconds,
+            phase: "content_enumeration"
+        ) { complete in
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
+                if let error {
+                    complete(.failure(error))
+                } else if let content {
+                    complete(.success(UncheckedBox(value: content)))
+                } else {
+                    complete(.failure(ToolError("internal_error", "ScreenCaptureKit returned no content")))
+                }
+            }
+        }
+        return box.value
+    }
+
+    private static func captureSCImage(
+        filter: SCContentFilter,
+        configuration: SCStreamConfiguration,
+        coordinator: CaptureCoordinator,
+        timeoutSeconds: Double
+    ) async throws -> CGImage {
+        let filterBox = UncheckedBox(value: filter)
+        let configBox = UncheckedBox(value: configuration)
+        let box: UncheckedBox<CGImage> = try await coordinator.runBounded(
+            timeoutSeconds: timeoutSeconds,
+            phase: "frame_capture"
+        ) { complete in
+            SCScreenshotManager.captureImage(
+                contentFilter: filterBox.value,
+                configuration: configBox.value
+            ) { image, error in
+                if let error {
+                    complete(.failure(error))
+                } else if let image {
+                    complete(.success(UncheckedBox(value: image)))
+                } else {
+                    complete(.failure(ToolError("internal_error", "ScreenCaptureKit returned no image")))
+                }
+            }
+        }
+        return box.value
+    }
 
     // MARK: permissions & screen lock
 
@@ -240,7 +594,10 @@ public enum ScreenCapture {
         _ windowInfo: WindowInfo,
         isMinimized: Bool = false,
         maxDimension: Int = defaultMaxDimension,
-        quality: Double = jpegQuality
+        quality: Double = jpegQuality,
+        contentTimeoutSeconds: Double = defaultContentTimeoutSeconds,
+        imageTimeoutSeconds: Double = defaultImageTimeoutSeconds,
+        coordinator: CaptureCoordinator = .shared
     ) async throws -> CapturedImage? {
         guard hasScreenRecordingPermission else {
             throw ToolError(
@@ -252,7 +609,12 @@ public enum ScreenCapture {
 
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            content = try await enumerateShareableContent(
+                coordinator: coordinator,
+                timeoutSeconds: contentTimeoutSeconds
+            )
+        } catch let err as ToolError {
+            throw err
         } catch {
             if isPermissionError(error) {
                 throw ToolError(
@@ -270,8 +632,8 @@ public enum ScreenCapture {
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
         let displayId = displayForRect(windowInfo.bounds)
         let scale = max(Double(filter.pointPixelScale), displayScale(for: displayId))
-        let nativeW = max(1, Int((Double(windowInfo.bounds.width) * scale).rounded()))
-        let nativeH = max(1, Int((Double(windowInfo.bounds.height) * scale).rounded()))
+        let nativeW = max(1, TreeFormatter.safeRoundedInt(CGFloat(Double(windowInfo.bounds.width) * scale)))
+        let nativeH = max(1, TreeFormatter.safeRoundedInt(CGFloat(Double(windowInfo.bounds.height) * scale)))
 
         let cfg = SCStreamConfiguration()
         cfg.width = nativeW
@@ -282,7 +644,14 @@ public enum ScreenCapture {
 
         let rawImage: CGImage
         do {
-            rawImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            rawImage = try await captureSCImage(
+                filter: filter,
+                configuration: cfg,
+                coordinator: coordinator,
+                timeoutSeconds: imageTimeoutSeconds
+            )
+        } catch let err as ToolError {
+            throw err
         } catch {
             if isPermissionError(error) {
                 throw ToolError(
@@ -317,7 +686,10 @@ public enum ScreenCapture {
         _ windowInfo: WindowInfo,
         pixelGeometry: PixelGeometry,
         x1: Double, y1: Double, x2: Double, y2: Double,
-        isMinimized: Bool = false
+        isMinimized: Bool = false,
+        contentTimeoutSeconds: Double = defaultContentTimeoutSeconds,
+        imageTimeoutSeconds: Double = defaultImageTimeoutSeconds,
+        coordinator: CaptureCoordinator = .shared
     ) async throws -> (image: CapturedImage, plan: ZoomCropPlan) {
         guard hasScreenRecordingPermission else {
             throw ToolError(
@@ -331,7 +703,12 @@ public enum ScreenCapture {
 
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            content = try await enumerateShareableContent(
+                coordinator: coordinator,
+                timeoutSeconds: contentTimeoutSeconds
+            )
+        } catch let err as ToolError {
+            throw err
         } catch {
             if isPermissionError(error) {
                 throw ToolError(
@@ -349,8 +726,8 @@ public enum ScreenCapture {
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
         let displayId = displayForRect(windowInfo.bounds)
         let scale = max(Double(filter.pointPixelScale), displayScale(for: displayId))
-        let nativeW = max(1, Int((Double(windowInfo.bounds.width) * scale).rounded()))
-        let nativeH = max(1, Int((Double(windowInfo.bounds.height) * scale).rounded()))
+        let nativeW = max(1, TreeFormatter.safeRoundedInt(CGFloat(Double(windowInfo.bounds.width) * scale)))
+        let nativeH = max(1, TreeFormatter.safeRoundedInt(CGFloat(Double(windowInfo.bounds.height) * scale)))
 
         let cfg = SCStreamConfiguration()
         cfg.width = nativeW
@@ -361,7 +738,14 @@ public enum ScreenCapture {
 
         let rawImage: CGImage
         do {
-            rawImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            rawImage = try await captureSCImage(
+                filter: filter,
+                configuration: cfg,
+                coordinator: coordinator,
+                timeoutSeconds: imageTimeoutSeconds
+            )
+        } catch let err as ToolError {
+            throw err
         } catch {
             if isPermissionError(error) {
                 throw ToolError(
@@ -407,7 +791,10 @@ public enum ScreenCapture {
     public static func captureDisplay(
         displayId requestedId: CGDirectDisplayID?,
         maxDimension: Int = defaultMaxDimension,
-        quality: Double = jpegQuality
+        quality: Double = jpegQuality,
+        contentTimeoutSeconds: Double = defaultContentTimeoutSeconds,
+        imageTimeoutSeconds: Double = defaultImageTimeoutSeconds,
+        coordinator: CaptureCoordinator = .shared
     ) async throws -> (displayId: CGDirectDisplayID, bounds: CGRect, scaleFactor: Double, image: CapturedImage) {
         guard hasScreenRecordingPermission else {
             throw ToolError(
@@ -418,7 +805,12 @@ public enum ScreenCapture {
 
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            content = try await enumerateShareableContent(
+                coordinator: coordinator,
+                timeoutSeconds: contentTimeoutSeconds
+            )
+        } catch let err as ToolError {
+            throw err
         } catch {
             if isPermissionError(error) {
                 throw ToolError(
@@ -447,8 +839,8 @@ public enum ScreenCapture {
         let bounds = displayBounds(for: displayId)
         let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
         let scale = max(Double(filter.pointPixelScale), displayScale(for: displayId))
-        let nativeW = max(1, Int((Double(bounds.width) * scale).rounded()))
-        let nativeH = max(1, Int((Double(bounds.height) * scale).rounded()))
+        let nativeW = max(1, TreeFormatter.safeRoundedInt(CGFloat(Double(bounds.width) * scale)))
+        let nativeH = max(1, TreeFormatter.safeRoundedInt(CGFloat(Double(bounds.height) * scale)))
 
         let cfg = SCStreamConfiguration()
         cfg.width = nativeW
@@ -458,7 +850,14 @@ public enum ScreenCapture {
 
         let rawImage: CGImage
         do {
-            rawImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            rawImage = try await captureSCImage(
+                filter: filter,
+                configuration: cfg,
+                coordinator: coordinator,
+                timeoutSeconds: imageTimeoutSeconds
+            )
+        } catch let err as ToolError {
+            throw err
         } catch {
             if isPermissionError(error) {
                 throw ToolError(

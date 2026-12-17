@@ -319,6 +319,13 @@ public enum AppCatalog {
 }
 
 public enum AppLauncherTool {
+    struct LaunchedProcessInfo {
+        let pid: pid_t
+        let bundleId: String?
+        let name: String
+        let isTerminated: () -> Bool
+    }
+
     public static func launch(
         bundleId: String?,
         name: String?,
@@ -326,11 +333,107 @@ public enum AppLauncherTool {
         urls: [String]?,
         createsNewInstance: Bool
     ) async throws -> ToolResult {
-        if Task.isCancelled {
-            throw ToolError("user_aborted", "request cancelled", completion: 1)
-        }
-        let validatedURLs = try AppCatalog.validateLaunchURLs(urls ?? [])
-        let resolved = try await resolveApplication(bundleId: bundleId, name: name, path: path)
+        let ticket = try ExecutionContext.activeWriteTicket()
+        return try await runLaunch(
+            bundleId: bundleId,
+            name: name,
+            path: path,
+            urls: urls,
+            createsNewInstance: createsNewInstance,
+            resolveApp: { try await resolveApplication(bundleId: $0, name: $1, path: $2) },
+            findRunningApp: { bid, url, explicit in
+                guard let app = await findRunning(bundleId: bid, appURL: url, explicitPath: explicit) else { return nil }
+                return LaunchedProcessInfo(
+                    pid: app.processIdentifier,
+                    bundleId: app.bundleIdentifier,
+                    name: app.localizedName ?? url.deletingPathExtension().lastPathComponent,
+                    isTerminated: { app.isTerminated }
+                )
+            },
+            hasOtherCopyRunning: { bid, url in
+                await hasRunningWithSameBundleIdAtDifferentPath(bundleId: bid, appURL: url)
+            },
+            currentFrontmostPid: {
+                await MainActor.run { Apps.frontmost?.processIdentifier }
+            },
+            openApp: { url, validatedURLs, createsNew, checkBeforeOpen in
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = false
+                config.hides = false
+                config.createsNewApplicationInstance = createsNew
+                try await MainActor.run { try checkBeforeOpen() }
+                let launchedApp: NSRunningApplication
+                do {
+                    if validatedURLs.isEmpty {
+                        launchedApp = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+                    } else {
+                        launchedApp = try await NSWorkspace.shared.open(validatedURLs, withApplicationAt: url, configuration: config)
+                    }
+                } catch let err as ToolError {
+                    throw err
+                } catch {
+                    throw ToolError("internal_error", "failed to launch \(url.deletingPathExtension().lastPathComponent): \(error.localizedDescription)")
+                }
+                return LaunchedProcessInfo(
+                    pid: launchedApp.processIdentifier,
+                    bundleId: launchedApp.bundleIdentifier,
+                    name: launchedApp.localizedName ?? url.deletingPathExtension().lastPathComponent,
+                    isTerminated: { launchedApp.isTerminated }
+                )
+            },
+            windowsForPid: { appWindows(pid: $0) },
+            restorePriorFront: { prior, launchedPid in
+                let stolen = await MainActor.run { () -> Bool in
+                    guard Apps.frontmost?.processIdentifier == launchedPid else { return false }
+                    if let priorApp = Apps.running(pid: prior), !priorApp.isTerminated {
+                        priorApp.activate()
+                    }
+                    return true
+                }
+                guard stolen else { return nil }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                return await MainActor.run { Apps.frontmost?.processIdentifier != launchedPid }
+            },
+            windowWaitTimeoutSec: 8.0,
+            pollIntervalNs: 100_000_000,
+            settleDelayNs: 150_000_000,
+            sleep: { try await Task.sleep(nanoseconds: $0) },
+            checkTicket: { afterSideEffect, message, structured in
+                try ExecutionContext.checkWriteTicket(
+                    ticket,
+                    afterSideEffect: afterSideEffect,
+                    message: message,
+                    structured: structured
+                )
+            }
+        )
+    }
+
+    static func runLaunch(
+        bundleId: String?,
+        name: String?,
+        path: String?,
+        urls: [String]?,
+        createsNewInstance: Bool,
+        validateURLs: ([String]) throws -> [URL] = { try AppCatalog.validateLaunchURLs($0) },
+        resolveApp: (String?, String?, String?) async throws -> ResolvedApp,
+        findRunningApp: (String?, URL, Bool) async -> LaunchedProcessInfo?,
+        hasOtherCopyRunning: (String, URL) async -> Bool,
+        currentFrontmostPid: () async -> pid_t?,
+        openApp: (URL, [URL], Bool, @escaping () throws -> Void) async throws -> LaunchedProcessInfo,
+        windowsForPid: (pid_t) -> [WindowInfo],
+        restorePriorFront: (pid_t, pid_t) async -> Bool?,
+        windowWaitTimeoutSec: TimeInterval = 8.0,
+        pollIntervalNs: UInt64 = 100_000_000,
+        settleDelayNs: UInt64 = 150_000_000,
+        sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        checkTicket: @escaping (Bool, String?, JSONValue?) throws -> Void
+    ) async throws -> ToolResult {
+        try checkTicket(false, nil, nil)
+        let validatedURLs = try validateURLs(urls ?? [])
+        try checkTicket(false, nil, nil)
+        let resolved = try await resolveApp(bundleId, name, path)
+        try checkTicket(false, nil, nil)
 
         if let bid = resolved.bundleId, bid == NexComputer.bundleIdentifier {
             throw ToolError("self_target", "nex-computer does not launch or operate itself")
@@ -338,14 +441,16 @@ public enum AppLauncherTool {
 
         // If already running and neither new instance nor URLs were requested, return its windows directly.
         if !createsNewInstance && validatedURLs.isEmpty,
-           let running = await findRunning(bundleId: resolved.bundleId, appURL: resolved.url, explicitPath: resolved.explicitPath)
+           let running = await findRunningApp(resolved.bundleId, resolved.url, resolved.explicitPath)
         {
-            try Apps.assertNotSelf(running.processIdentifier)
-            let windows = appWindows(pid: running.processIdentifier)
+            try checkTicket(false, nil, nil)
+            try Apps.assertNotSelf(running.pid)
+            let windows = windowsForPid(running.pid)
+            try checkTicket(false, nil, nil)
             return formatLaunchResult(
-                pid: running.processIdentifier,
-                bundleId: running.bundleIdentifier ?? resolved.bundleId,
-                name: running.localizedName ?? resolved.name,
+                pid: running.pid,
+                bundleId: running.bundleId ?? resolved.bundleId,
+                name: running.name,
                 windows: windows,
                 alreadyRunning: true,
                 selfActivationSuppressed: nil
@@ -356,85 +461,116 @@ public enum AppLauncherTool {
         // a different path, force a new instance so LaunchServices launches the requested bundle copy.
         let forceNewForExplicitPath: Bool
         if resolved.explicitPath && !createsNewInstance, let bid = resolved.bundleId, !bid.isEmpty {
-            let matchingPathRunning = await findRunning(bundleId: resolved.bundleId, appURL: resolved.url, explicitPath: true) != nil
-            let otherCopyRunning = await hasRunningWithSameBundleIdAtDifferentPath(bundleId: bid, appURL: resolved.url)
+            let matchingPathRunning = await findRunningApp(resolved.bundleId, resolved.url, true) != nil
+            let otherCopyRunning = await hasOtherCopyRunning(bid, resolved.url)
             forceNewForExplicitPath = !matchingPathRunning && otherCopyRunning
         } else {
             forceNewForExplicitPath = false
         }
+        try checkTicket(false, nil, nil)
 
-        let priorFrontPid: pid_t? = await MainActor.run {
-            Apps.frontmost?.processIdentifier
-        }
+        let priorFrontPid = await currentFrontmostPid()
+        try checkTicket(false, nil, nil)
 
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.hides = false
-        config.createsNewApplicationInstance = createsNewInstance || forceNewForExplicitPath
+        let launchedApp = try await openApp(
+            resolved.url,
+            validatedURLs,
+            createsNewInstance || forceNewForExplicitPath,
+            { try checkTicket(false, nil, nil) }
+        )
 
-        let launchedApp: NSRunningApplication
-        do {
-            if validatedURLs.isEmpty {
-                launchedApp = try await NSWorkspace.shared.openApplication(at: resolved.url, configuration: config)
-            } else {
-                launchedApp = try await NSWorkspace.shared.open(validatedURLs, withApplicationAt: resolved.url, configuration: config)
-            }
-        } catch {
-            throw ToolError("internal_error", "failed to launch \(resolved.name): \(error.localizedDescription)")
-        }
-
-        let pid = launchedApp.processIdentifier
+        let pid = launchedApp.pid
         try Apps.assertNotSelf(pid)
 
         var suppressed: Bool? = nil
         func checkAndRestorePriorFront() async {
             guard let prior = priorFrontPid, prior != pid else { return }
-            let stolen = await MainActor.run { () -> Bool in
-                guard Apps.frontmost?.processIdentifier == pid else { return false }
-                if let priorApp = Apps.running(pid: prior), !priorApp.isTerminated {
-                    priorApp.activate()
-                }
-                return true
-            }
-            if stolen {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                let restored = await MainActor.run { Apps.frontmost?.processIdentifier != pid }
+            if let restored = await restorePriorFront(prior, pid) {
                 suppressed = restored
             }
         }
 
-        // Wait up to 8 seconds for the first window to appear.
-        let deadline = Date().addingTimeInterval(8.0)
-        var windows = appWindows(pid: pid)
-        while windows.isEmpty && Date() < deadline {
-            if Task.isCancelled { break }
+        func abortAfterLaunch(_ message: String) async throws -> Never {
             await checkAndRestorePriorFront()
-            if launchedApp.isTerminated { break }
-            do {
-                try await Task.sleep(nanoseconds: 100_000_000)
-            } catch {
-                break
+            var structured: [String: JSONValue] = [
+                "pid": .int(Int(pid)),
+                "bundle_id": .from(launchedApp.bundleId ?? resolved.bundleId),
+                "name": .string(launchedApp.name),
+                "already_running": .bool(false),
+            ]
+            if let suppressed {
+                structured["self_activation_suppressed"] = .bool(suppressed)
             }
-            windows = appWindows(pid: pid)
+            throw ToolError("user_aborted", message, structured: .object(structured), completion: 2)
         }
-        // Brief settle check in case the app self-activates right as its first window appears.
-        if !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 150_000_000)
+
+        do {
+            try checkTicket(true, nil, nil)
+        } catch {
+            try await abortAfterLaunch("launch cancelled after starting \(resolved.name)")
+        }
+
+        // Wait up to `windowWaitTimeoutSec` for the first window to appear.
+        let deadline = Date().addingTimeInterval(windowWaitTimeoutSec)
+        var windows = windowsForPid(pid)
+        while windows.isEmpty && Date() < deadline {
+            do {
+                try checkTicket(true, nil, nil)
+            } catch {
+                try await abortAfterLaunch("launch cancelled while waiting for \(resolved.name) window")
+            }
             await checkAndRestorePriorFront()
-            windows = appWindows(pid: pid)
+            if launchedApp.isTerminated() { break }
+            do {
+                try await sleep(pollIntervalNs)
+            } catch {
+                try await abortAfterLaunch("launch cancelled while waiting for \(resolved.name) window")
+            }
+            do {
+                try checkTicket(true, nil, nil)
+            } catch {
+                try await abortAfterLaunch("launch cancelled while waiting for \(resolved.name) window")
+            }
+            windows = windowsForPid(pid)
+        }
+
+        // Brief settle check in case the app self-activates right as its first window appears.
+        do {
+            try checkTicket(true, nil, nil)
+        } catch {
+            try await abortAfterLaunch("launch cancelled while waiting for \(resolved.name) window")
+        }
+        if settleDelayNs > 0 {
+            do {
+                try await sleep(settleDelayNs)
+            } catch {
+                try await abortAfterLaunch("launch cancelled while waiting for \(resolved.name) window")
+            }
+        }
+        do {
+            try checkTicket(true, nil, nil)
+        } catch {
+            try await abortAfterLaunch("launch cancelled while waiting for \(resolved.name) window")
+        }
+        await checkAndRestorePriorFront()
+        windows = windowsForPid(pid)
+        do {
+            try checkTicket(true, nil, nil)
+        } catch {
+            try await abortAfterLaunch("launch cancelled after starting \(resolved.name)")
         }
 
         return formatLaunchResult(
             pid: pid,
-            bundleId: launchedApp.bundleIdentifier ?? resolved.bundleId,
-            name: launchedApp.localizedName ?? resolved.name,
+            bundleId: launchedApp.bundleId ?? resolved.bundleId,
+            name: launchedApp.name,
             windows: windows,
             alreadyRunning: false,
             selfActivationSuppressed: suppressed
         )
     }
 
-    private struct ResolvedApp {
+    struct ResolvedApp {
         let url: URL
         let bundleId: String?
         let name: String
