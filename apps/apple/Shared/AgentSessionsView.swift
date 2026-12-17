@@ -296,6 +296,7 @@ struct AgentSessionList: View {
     @Environment(\.agentPinSession) private var pinSession
     @AppStorage("nexagent.timeSort") private var byTime = false
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
+    @AppStorage("nexagent.sessionOrder") private var sessionOrderJSON = "{}"
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
 
     @State private var searchOpen = false
@@ -307,6 +308,8 @@ struct AgentSessionList: View {
     @State private var teamHistoryOpen: Set<CliSessionKey> = []
     @State private var draggingProject: String?
     @State private var dropTarget: (id: String, after: Bool)?
+    @State private var draggingSession: CliSessionKey?
+    @State private var sessionDropTarget: (key: CliSessionKey, after: Bool)?
     @State private var archivedMode = false
     @State private var renaming: (session: CliSession, id: String?, version: Int?)?
     @State private var renameText = ""
@@ -377,6 +380,42 @@ struct AgentSessionList: View {
         let current = CliSessions.rememberProjects(nonScratch, saved: map[deviceId] ?? [])
         map[deviceId] = CliSessions.moveProject(current, moving: moving, target: target, after: after)
         saveOrder(map)
+    }
+
+    private var sessionOrder: [String: [String]] {
+        guard let data = sessionOrderJSON.data(using: .utf8),
+              let map = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
+        return map
+    }
+
+    private func saveSessionOrder(_ next: [String: [String]]) {
+        guard let data = try? JSONEncoder().encode(next), let json = String(data: data, encoding: .utf8) else { return }
+        sessionOrderJSON = json
+    }
+
+    private func rememberVisibleSessions(_ groups: [CliDeviceGroup]) {
+        guard !archivedMode else { return }
+        var map = sessionOrder
+        var changed = false
+        for group in groups {
+            let current = map[group.device.id] ?? []
+            let persistable = listed(group.folders.flatMap(\.sessions)).filter { !CliLaunches.isLaunchKey($0.key) }
+            let remembered = CliSessions.rememberSessions(persistable, saved: current)
+            if remembered != current {
+                map[group.device.id] = remembered
+                changed = true
+            }
+        }
+        if changed { saveSessionOrder(map) }
+    }
+
+    private func moveSession(deviceId: String, allSessions: [CliSession], moving: String, target: String, after: Bool) {
+        guard moving != target else { return }
+        var map = sessionOrder
+        let persistable = allSessions.filter { !CliLaunches.isLaunchKey($0.key) }
+        let current = CliSessions.rememberSessions(persistable, saved: map[deviceId] ?? [])
+        map[deviceId] = CliSessions.moveSession(current, moving: moving, target: target, after: after)
+        saveSessionOrder(map)
     }
 
     /// Hides or shows every session of one project in one batch; the archive view and the manager still list them.
@@ -453,14 +492,14 @@ struct AgentSessionList: View {
     }
 
     private enum TreeEntry: Identifiable {
-        case session(CliSession, depth: Int, hasChildren: Bool, historyStyle: Bool)
+        case session(CliSession, depth: Int, hasChildren: Bool, historyStyle: Bool, parent: CliSessionKey?)
         case pendingFork(parentKey: CliSessionKey, title: String, depth: Int)
         case teamHistoryToggle(leadKey: CliSessionKey, count: Int, expanded: Bool, depth: Int)
         case teamHistoryHeader(runId: String, title: String, status: String, depth: Int)
 
         var id: String {
             switch self {
-            case .session(let s, _, _, _): "s:\(s.key)"
+            case .session(let s, _, _, _, _): "s:\(s.key)"
             case .pendingFork(let p, _, _): "fork:\(p)"
             case .teamHistoryToggle(let l, _, _, _): "th-toggle:\(l)"
             case .teamHistoryHeader(let r, _, _, _): "th-head:\(r)"
@@ -534,7 +573,8 @@ struct AgentSessionList: View {
         folderNodeId: String,
         folderLabel: String,
         root: String,
-        pending: [CliSessionKey: Int]
+        pending: [CliSessionKey: Int],
+        savedSessions: [String]
     ) -> (rows: [TreeEntry], totalVisible: Int, olderCount: Int) {
         let allKeys = Set(allEntries.map(\.key))
         var fullParentOf: [CliSessionKey: CliSessionKey] = [:]
@@ -630,7 +670,7 @@ struct AgentSessionList: View {
                     primary.append(s)
                 }
             }
-            primary.sort { $0.lastActivityAt > $1.lastActivityAt }
+            primary = CliSessions.orderSessions(primary, saved: savedSessions)
 
             for s in primary where !reachable.contains(s.key) {
                 reachable.insert(s.key)
@@ -639,7 +679,7 @@ struct AgentSessionList: View {
                 let hasKids = !kids.isEmpty || creatingChild
                 let binding = model.teamIndex.workerBySession[s.key]
                 let historyStyle = parent != nil && binding != nil && binding?.isActiveRun == false
-                out.append(.session(s, depth: depth, hasChildren: hasKids, historyStyle: historyStyle))
+                out.append(.session(s, depth: depth, hasChildren: hasKids, historyStyle: historyStyle, parent: parent))
                 if hasKids {
                     if depth < 24 && !isClosed("branch:\(s.key)") {
                         if let pf = pendingFork, pf.parentKey == s.key {
@@ -670,7 +710,7 @@ struct AgentSessionList: View {
                         out.append(.teamHistoryHeader(runId: bucket.run.id, title: bucket.run.title, status: bucket.run.status.label, depth: depth))
                         for item in bucket.items.sorted(by: { $0.lastActivityAt > $1.lastActivityAt }) where !reachable.contains(item.key) {
                             reachable.insert(item.key)
-                            out.append(.session(item, depth: depth, hasChildren: false, historyStyle: true))
+                            out.append(.session(item, depth: depth, hasChildren: false, historyStyle: true, parent: parent))
                         }
                     }
                 } else {
@@ -894,9 +934,10 @@ struct AgentSessionList: View {
             : []
         let renderedDevices: [RenderedDevice] = byTime ? [] : groups.map { group in
             let deviceNodeId = "dev:\(group.device.id)"
+            let savedSessions = sessionOrder[group.device.id] ?? []
             let folders = projectFoldersForDevice(group).compactMap { folder -> RenderedFolder? in
                 let folderNodeId = "proj:\(group.device.id):\(folder.id)"
-                let tree = buildFolderTree(allEntries: folder.sessions, folderNodeId: folderNodeId, folderLabel: folder.label, root: folder.cwd, pending: pending)
+                let tree = buildFolderTree(allEntries: folder.sessions, folderNodeId: folderNodeId, folderLabel: folder.label, root: folder.cwd, pending: pending, savedSessions: savedSessions)
                 guard !tree.rows.isEmpty else { return nil }
                 return RenderedFolder(folder: folder, nodeId: folderNodeId, rows: tree.rows, olderCount: tree.olderCount)
             }
@@ -915,7 +956,7 @@ struct AgentSessionList: View {
                 for dev in renderedDevices where single || !isClosed(dev.nodeId) {
                     for f in dev.folders where !isClosed(f.nodeId) {
                         for entry in f.rows {
-                            if case .session(let s, _, _, _) = entry { add(s.key, section: "folder:\(f.nodeId)") }
+                            if case .session(let s, _, _, _, _) = entry { add(s.key, section: "folder:\(f.nodeId)") }
                         }
                     }
                 }
@@ -936,7 +977,7 @@ struct AgentSessionList: View {
                 for dev in renderedDevices where single || !isClosed(dev.nodeId) {
                     for f in dev.folders where !isClosed(f.nodeId) {
                         for entry in f.rows {
-                            if case .session(let s, _, _, _) = entry { add(s.key) }
+                            if case .session(let s, _, _, _, _) = entry { add(s.key) }
                         }
                     }
                 }
@@ -946,6 +987,14 @@ struct AgentSessionList: View {
         #endif
         let archivedCount = model.displaySessions.filter { !model.isDeleted($0) && !model.isSideSession($0) && !isFailedWorker($0) && model.isArchived($0) }.count
         let projectSignature = groups.map { "\($0.device.id):\($0.folders.map(\.id).joined(separator: ","))" }
+        let sessionSignature = groups.map { group -> String in
+            let keys = listed(group.folders.flatMap(\.sessions))
+                .filter { !CliLaunches.isLaunchKey($0.key) }
+                .map(\.key)
+                .sorted()
+                .joined(separator: ",")
+            return "\(group.device.id):\(keys)"
+        }
 
         // Separate statements and the dialogs in their own function keep each piece small enough to type-check.
         let scroll = ScrollView {
@@ -974,6 +1023,9 @@ struct AgentSessionList: View {
         let observed = scroll
         .onChange(of: projectSignature, initial: true) { _, _ in
             rememberVisibleProjects(groups)
+        }
+        .onChange(of: sessionSignature, initial: true) { _, _ in
+            rememberVisibleSessions(groups)
         }
         .onChange(of: visibleOrder, initial: true) { _, next in
             if model.visibleSessionKeys != next { model.visibleSessionKeys = next }
@@ -1224,6 +1276,7 @@ struct AgentSessionList: View {
     private func device(_ rendered: RenderedDevice, pending: [CliSessionKey: Int], single: Bool) -> some View {
         let group = rendered.group
         let deviceNodeId = rendered.nodeId
+        let allDeviceSessions = listed(group.folders.flatMap(\.sessions))
         return VStack(alignment: .leading, spacing: 4) {
             if !single {
                 HStack(spacing: 6) {
@@ -1266,8 +1319,8 @@ struct AgentSessionList: View {
                         if !isClosed(folderNodeId) {
                             ForEach(renderedFolder.rows) { entry in
                                 switch entry {
-                                case .session(let s, let depth, let hasChildren, let historyStyle):
-                                    row(s, asked: pending[s.key] ?? 0, context: nil, snippet: contentHits[s.key], depth: depth, hasChildren: hasChildren, historyStyle: historyStyle, section: "folder:\(folderNodeId)")
+                                case .session(let s, let depth, let hasChildren, let historyStyle, let parent):
+                                    sessionTreeRow(s, deviceId: group.device.id, allDeviceSessions: allDeviceSessions, folderNodeId: folderNodeId, parent: parent, asked: pending[s.key] ?? 0, depth: depth, hasChildren: hasChildren, historyStyle: historyStyle)
                                 case .pendingFork(_, let title, let depth):
                                     HStack(spacing: 7) {
                                         Color.clear.frame(width: 16, height: 14)
@@ -1405,17 +1458,78 @@ struct AgentSessionList: View {
                 .dropDestination(for: String.self) { items, location in
                     dropTarget = nil
                     draggingProject = nil
-                    guard let payload = items.first else { return false }
+                    guard let payload = items.first, !payload.hasPrefix("cli-session\n") else { return false }
                     let parts = payload.split(separator: "\n", maxSplits: 1).map(String.init)
                     guard parts.count == 2, parts[0] == group.device.id else { return false }
                     moveProject(deviceId: group.device.id, folders: group.folders, moving: parts[1], target: folder.id, after: location.y > 16)
                     return true
                 } isTargeted: { targeted in
-                    if targeted { dropTarget = (folderNodeId, true) }
+                    if targeted && draggingSession == nil { dropTarget = (folderNodeId, true) }
                     else if dropTarget?.id == folderNodeId { dropTarget = nil }
                 }
         } else {
             header
+        }
+    }
+
+    @ViewBuilder
+    private func sessionTreeRow(
+        _ session: CliSession,
+        deviceId: String,
+        allDeviceSessions: [CliSession],
+        folderNodeId: String,
+        parent: CliSessionKey?,
+        asked: Int,
+        depth: Int,
+        hasChildren: Bool,
+        historyStyle: Bool
+    ) -> some View {
+        let rowView = row(session, asked: asked, context: nil, snippet: contentHits[session.key], depth: depth, hasChildren: hasChildren, historyStyle: historyStyle, section: "folder:\(folderNodeId)")
+        let movable = query.isEmpty && !archivedMode && !historyStyle && !CliLaunches.isLaunchKey(session.key)
+        if movable {
+            let payload = "cli-session\n\(deviceId)\n\(folderNodeId)\n\(parent ?? "")\n\(session.key)"
+            let dropHere = sessionDropTarget?.key == session.key
+            VStack(alignment: .leading, spacing: 0) {
+                if dropHere && sessionDropTarget?.after == false {
+                    Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
+                }
+                rowView
+                    .opacity(draggingSession == session.key ? 0.45 : 1)
+                    .draggable(payload) {
+                        Text(model.displayTitle(for: session))
+                            .font(Theme.font(12, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
+                            .onAppear { draggingSession = session.key }
+                            .onDisappear { if draggingSession == session.key { draggingSession = nil } }
+                    }
+                    .dropDestination(for: String.self) { items, location in
+                        sessionDropTarget = nil
+                        draggingSession = nil
+                        guard let raw = items.first, raw.hasPrefix("cli-session\n") else { return false }
+                        let parts = raw.split(separator: "\n", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+                        guard parts.count == 5,
+                              parts[1] == deviceId,
+                              parts[2] == folderNodeId,
+                              parts[3] == (parent ?? ""),
+                              parts[4] != session.key else { return false }
+                        moveSession(deviceId: deviceId, allSessions: allDeviceSessions, moving: parts[4], target: session.key, after: location.y > 16)
+                        return true
+                    } isTargeted: { targeted in
+                        if targeted && draggingProject == nil && draggingSession != nil && draggingSession != session.key {
+                            sessionDropTarget = (session.key, true)
+                        } else if sessionDropTarget?.key == session.key {
+                            sessionDropTarget = nil
+                        }
+                    }
+                if dropHere && sessionDropTarget?.after == true {
+                    Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
+                }
+            }
+        } else {
+            rowView
         }
     }
 

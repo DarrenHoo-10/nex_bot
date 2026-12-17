@@ -298,6 +298,6 @@ public enum CliLaunches {
         if case .failed = launch.phase { failed = true }
         return CliSession(key: launch.key, deviceId: launch.request.deviceId, engine: launch.request.engine, nativeId: String(launch.key.split(separator: ":").last ?? ""),
                           cwd: launch.request.cwd, title: first.isEmpty ? "新会话" : String(first.prefix(80)), gitBranch: launch.request.branch ?? launch.request.switchBranch,
-                          state: failed ? .stopped : .running, lastActivityAt: launch.createdAt, repoRoot: launch.request.repoRoot, permissions: launch.request.permissions)
+                          state: failed ? .stopped : .running, lastActivityAt: launch.createdAt, createdAt: launch.createdAt, repoRoot: launch.request.repoRoot, permissions: launch.request.permissions)
     }
 }

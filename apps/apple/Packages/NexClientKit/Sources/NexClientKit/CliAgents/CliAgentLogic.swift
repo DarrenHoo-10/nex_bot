@@ -249,6 +249,44 @@ public enum CliSessions {
         return next
     }
 
+    /// Compares two sessions newest-created first, falling back to `lastActivityAt` and `key` for deterministic ordering.
+    public static func createdDescending(_ a: CliSession, _ b: CliSession) -> Bool {
+        let ca = a.createdAt ?? a.lastActivityAt
+        let cb = b.createdAt ?? b.lastActivityAt
+        if ca != cb { return ca > cb }
+        if a.lastActivityAt != b.lastActivityAt { return a.lastActivityAt > b.lastActivityAt }
+        return a.key < b.key
+    }
+
+    /// Places newly seen sessions in front of previously saved ones (newest created first) while keeping saved order.
+    public static func rememberSessions(_ sessions: [CliSession], saved: [String], max: Int = 2000) -> [String] {
+        let savedSet = Set(saved)
+        let fresh = sessions.filter { !savedSet.contains($0.key) }.sorted(by: createdDescending).map(\.key)
+        guard !fresh.isEmpty else { return saved }
+        return Array((fresh + saved).prefix(max))
+    }
+
+    /// Orders sessions by a saved key list; unseen sessions appear first (newest created first).
+    public static func orderSessions(_ sessions: [CliSession], saved: [String]) -> [CliSession] {
+        guard !saved.isEmpty else { return sessions.sorted(by: createdDescending) }
+        var rank: [String: Int] = [:]
+        for (i, key) in saved.enumerated() where rank[key] == nil { rank[key] = i }
+        return sessions.sorted { a, b in
+            let ra = rank[a.key], rb = rank[b.key]
+            switch (ra, rb) {
+            case let (l?, r?): return l < r
+            case (nil, _?): return true
+            case (_?, nil): return false
+            case (nil, nil): return createdDescending(a, b)
+            }
+        }
+    }
+
+    /// Moves `moving` before or after `target` in an ordered list of session keys.
+    public static func moveSession(_ order: [String], moving: String, target: String, after: Bool) -> [String] {
+        moveProject(order, moving: moving, target: target, after: after)
+    }
+
     /// Running or waiting sessions on every computer, newest first: what the list pins above the projects.
     public static func active(_ sessions: [CliSession], pending: [CliSessionKey: Int] = [:]) -> [CliSession] {
         sessions.filter { s in
