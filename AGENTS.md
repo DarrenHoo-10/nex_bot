@@ -10,7 +10,7 @@ except for the commit, push, and release rules below.
 ## Commits, pushes, and release checks
 
 - 提交和推送代码时只做静态检查，运行 pre-push 的 lint、类型检查和多语言校验。
-  严禁在此阶段构建、打包或手动运行测试。推送后由 CI 自动运行核心链路测试。
+  严禁在此阶段构建、打包或手动运行测试。
 - 构建、打包和手动测试只在用户明确要求的发布准备阶段执行，该阶段无需另行审批。
   此规则也适用于在 Mac 上直接执行或通过 SSH 执行的命令。严禁在日常开发或提交推送时自行发起 Mac 构建或测试。
 
@@ -34,11 +34,8 @@ limits.
    pushed commit. If GitHub is unreachable, use the machine's proxy on git/`gh`
    commands only (`git -c http.proxy=…`, `HTTPS_PROXY=… gh`). Never change global
    config.
-   Use the static-only pre-push hook (lint, typecheck, locale catalogs). CI runs
-   the core-path tests in `server/personal-os`, `src/personal`, and `shared` after
-   the push. Check that run afterwards and fix what it finds. The release does
-   not wait for CI. Perform artifact checks during release preparation as
-   described below.
+   Use the static-only pre-push hook (lint, typecheck, locale catalogs). Perform
+   artifact checks during release preparation as described below.
 2. **Core and web UI → Mac Air** (`ssh mac-air`; root `~/nexbot`). Since
    2026-11-14 production Core runs there; Tokyo's Core is retired, so never
    deploy to it. The launchd job `gui/<uid>/cn.nexorai.nexbot-core` runs
