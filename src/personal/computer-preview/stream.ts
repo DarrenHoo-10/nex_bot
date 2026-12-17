@@ -2,7 +2,9 @@ import {
   COMPUTER_STREAM_PATH,
   PREVIEW_MAX_JPEG_BYTES,
   VIEWER_FRAME_HEADER_BYTES,
+  VIEWER_FRAME_KIND,
   decodeViewerFrame,
+  normalizeComputerDevicePlatform,
   parseComputerPointer,
   type ComputerPreviewPauseReason,
   type ViewerClientMessage,
@@ -11,7 +13,12 @@ import {
   type ViewerMessage,
   type ViewerStatus,
 } from "../../../shared/computer-preview";
-import { CLOSE_UNAUTHORIZED, type ComputerPreviewLinkPhase, type ComputerPreviewStepStatus } from "./state";
+import {
+  CLOSE_TRY_AGAIN,
+  CLOSE_UNAUTHORIZED,
+  type ComputerPreviewLinkPhase,
+  type ComputerPreviewStepStatus,
+} from "./state";
 
 export const PING_INTERVAL_MS = 15_000;
 export const SILENCE_TIMEOUT_MS = 35_000;
@@ -21,6 +28,7 @@ export const RECONNECT_JITTER = 0.15;
 
 const OPEN = 1;
 const PING_PAYLOAD = JSON.stringify({ type: "ping" } satisfies ViewerClientMessage);
+const RESYNC_PAYLOAD = JSON.stringify({ type: "resync" } satisfies ViewerClientMessage);
 const VIEWER_STATUSES = new Set<ViewerStatus>(["waiting", "live", "paused", "unsupported", "ended"]);
 const STEP_STATUSES = new Set<ComputerPreviewStepStatus>(["running", "done", "failed", "unknown"]);
 
@@ -45,7 +53,10 @@ export interface StreamTimers {
 export type ComputerPreviewStreamEvent =
   | { type: "link"; phase: ComputerPreviewLinkPhase; code?: number }
   | { type: "message"; message: ViewerMessage }
-  | { type: "frame"; frame: ViewerFrame };
+  | { type: "frame"; frame: ViewerFrame }
+  | { type: "frame_invalid" };
+
+export type SessionCheckResult = "ok" | "unauthorized" | "error";
 
 export interface ComputerPreviewStreamOptions {
   taskId: string;
@@ -54,6 +65,7 @@ export interface ComputerPreviewStreamOptions {
   timers?: StreamTimers;
   shouldReconnect?: () => boolean;
   random?: () => number;
+  checkSession?: () => Promise<SessionCheckResult>;
 }
 
 const defaultTimers: StreamTimers = {
@@ -113,6 +125,8 @@ export function parseViewerMessage(raw: unknown): ViewerMessage | null {
       }
       if (typeof record.deviceId === "string") message.deviceId = record.deviceId;
       if (typeof record.deviceName === "string") message.deviceName = record.deviceName;
+      const devicePlatform = normalizeComputerDevicePlatform(record.devicePlatform);
+      if (devicePlatform) message.devicePlatform = devicePlatform;
       if (typeof record.app === "string") message.app = record.app;
       if (typeof record.title === "string") message.title = record.title;
       return message;
@@ -154,6 +168,8 @@ export class ComputerPreviewStream {
   private listeners = new Set<(event: ComputerPreviewStreamEvent) => void>();
   private running = false;
   private endedByServer = false;
+  private opened = false;
+  private dropGeneration = 0;
   private attempt = 0;
   private currentPhase: ComputerPreviewLinkPhase = "idle";
   private reconnectTimer: unknown = undefined;
@@ -166,6 +182,7 @@ export class ComputerPreviewStream {
   private readonly timers: StreamTimers;
   private readonly shouldReconnect: () => boolean;
   private readonly random: () => number;
+  private readonly checkSession: (() => Promise<SessionCheckResult>) | undefined;
 
   constructor(options: ComputerPreviewStreamOptions) {
     this.taskId = options.taskId;
@@ -174,6 +191,7 @@ export class ComputerPreviewStream {
     this.timers = options.timers ?? defaultTimers;
     this.shouldReconnect = options.shouldReconnect ?? (() => true);
     this.random = options.random ?? Math.random;
+    this.checkSession = options.checkSession;
   }
 
   get phase(): ComputerPreviewLinkPhase {
@@ -194,16 +212,28 @@ export class ComputerPreviewStream {
   start(): void {
     if (this.running || this.endedByServer) return;
     this.running = true;
+    this.dropGeneration += 1;
     this.attempt = 0;
     this.connect("connecting");
   }
 
   stop(): void {
     this.running = false;
+    this.dropGeneration += 1;
     this.clearAllTimers();
     this.closeActiveSocket(1000);
     if (this.currentPhase !== "closed") {
       this.setPhase("closed", 1000);
+    }
+  }
+
+  requestResync(): boolean {
+    if (!this.running || this.endedByServer || this.socket?.readyState !== OPEN) return false;
+    try {
+      this.socket.send(RESYNC_PAYLOAD);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -220,6 +250,8 @@ export class ComputerPreviewStream {
   }
 
   private connect(phase: ComputerPreviewLinkPhase): void {
+    this.opened = false;
+    this.dropGeneration += 1;
     this.setPhase(phase);
     let socket: SocketLike;
     try {
@@ -233,6 +265,7 @@ export class ComputerPreviewStream {
 
     socket.onopen = () => {
       if (this.socket !== socket) return;
+      this.opened = true;
       this.setPhase("open");
       this.startKeepalive(socket);
     };
@@ -270,6 +303,7 @@ export class ComputerPreviewStream {
       if (message.type === "state" && message.status === "ended") {
         this.endedByServer = true;
         this.running = false;
+        this.dropGeneration += 1;
         this.emit({ type: "message", message });
         this.clearAllTimers();
         this.closeActiveSocket(1000);
@@ -286,11 +320,17 @@ export class ComputerPreviewStream {
         : ArrayBuffer.isView(data)
           ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
           : null;
-    if (!bytes) return;
+    if (!bytes || bytes.byteLength === 0 || bytes[0] !== VIEWER_FRAME_KIND) return;
     const jpegBytes = bytes.byteLength - VIEWER_FRAME_HEADER_BYTES;
-    if (jpegBytes <= 0 || jpegBytes > PREVIEW_MAX_JPEG_BYTES) return;
+    if (jpegBytes <= 0 || jpegBytes > PREVIEW_MAX_JPEG_BYTES) {
+      this.emit({ type: "frame_invalid" });
+      return;
+    }
     const frame = decodeViewerFrame(bytes);
-    if (!frame || !Number.isFinite(frame.capturedAt) || frame.jpeg.byteLength > PREVIEW_MAX_JPEG_BYTES) return;
+    if (!frame || !Number.isFinite(frame.capturedAt) || frame.jpeg.byteLength > PREVIEW_MAX_JPEG_BYTES) {
+      this.emit({ type: "frame_invalid" });
+      return;
+    }
     this.emit({ type: "frame", frame });
   }
 
@@ -302,11 +342,50 @@ export class ComputerPreviewStream {
       this.setPhase("closed", code);
       return;
     }
+    if (code === CLOSE_TRY_AGAIN) {
+      this.scheduleReconnect(CLOSE_TRY_AGAIN);
+      return;
+    }
+    if (!this.opened && code === 1006 && this.checkSession) {
+      const check = this.checkSession;
+      const generation = ++this.dropGeneration;
+      this.setPhase("reconnecting");
+      let pending: Promise<SessionCheckResult>;
+      try {
+        pending = check();
+      } catch {
+        this.scheduleReconnect();
+        return;
+      }
+      void pending.then(
+        (result) => {
+          if (!this.running || this.endedByServer || this.dropGeneration !== generation) return;
+          if (result === "unauthorized" || !this.shouldReconnect()) {
+            this.running = false;
+            this.clearAllTimers();
+            this.setPhase("closed", result === "unauthorized" ? CLOSE_UNAUTHORIZED : code);
+            return;
+          }
+          this.scheduleReconnect();
+        },
+        () => {
+          if (!this.running || this.endedByServer || this.dropGeneration !== generation) return;
+          if (!this.shouldReconnect()) {
+            this.running = false;
+            this.clearAllTimers();
+            this.setPhase("closed", code);
+            return;
+          }
+          this.scheduleReconnect();
+        },
+      );
+      return;
+    }
     this.scheduleReconnect();
   }
 
-  private scheduleReconnect(): void {
-    this.setPhase("reconnecting");
+  private scheduleReconnect(code?: number): void {
+    this.setPhase("reconnecting", code);
     this.clearReconnectTimer();
     const delay = reconnectDelay(this.attempt++, this.random());
     this.reconnectTimer = this.timers.setTimeout(() => {

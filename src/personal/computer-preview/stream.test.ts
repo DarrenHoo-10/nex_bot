@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { COMPUTER_STREAM_PATH, PREVIEW_MAX_JPEG_BYTES, encodeViewerFrame } from "../../../shared/computer-preview";
-import { CLOSE_UNAUTHORIZED } from "./state";
+import {
+  COMPUTER_STREAM_PATH,
+  PREVIEW_MAX_JPEG_BYTES,
+  VIEWER_FRAME_HEADER_BYTES,
+  VIEWER_FRAME_KIND,
+  encodeViewerFrame,
+} from "../../../shared/computer-preview";
+import { CLOSE_TRY_AGAIN, CLOSE_UNAUTHORIZED } from "./state";
 import {
   ComputerPreviewStream,
   PING_INTERVAL_MS,
@@ -12,9 +18,44 @@ import {
   parseViewerMessage,
   reconnectDelay,
   type ComputerPreviewStreamEvent,
+  type SessionCheckResult,
   type SocketLike,
   type StreamTimers,
 } from "./stream";
+
+function makeJpeg(width: number, height: number, tag = 0, totalBytes?: number): Uint8Array {
+  const header = [
+    0xff, 0xd8,
+    0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x01, 0x01, 0x11, 0x00,
+    0xff, 0xfe, 0x00, 0x03, tag & 0xff,
+    0xff, 0xd9,
+  ];
+  const size = totalBytes ?? header.length;
+  const out = new Uint8Array(size);
+  out.set(header);
+  if (size > header.length) {
+    out[header.length - 2] = 0;
+    out[header.length - 1] = 0;
+    out[size - 2] = 0xff;
+    out[size - 1] = 0xd9;
+  }
+  return out;
+}
+
+function makeRawFrame(seq: number, width: number, height: number, capturedAt: number, jpeg: Uint8Array): Uint8Array {
+  const out = new Uint8Array(VIEWER_FRAME_HEADER_BYTES + jpeg.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint8(0, VIEWER_FRAME_KIND);
+  view.setUint32(1, seq, true);
+  view.setUint16(5, width, true);
+  view.setUint16(7, height, true);
+  view.setFloat64(9, capturedAt, true);
+  out.set(jpeg, VIEWER_FRAME_HEADER_BYTES);
+  return out;
+}
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -55,7 +96,14 @@ let stream: ComputerPreviewStream;
 let events: ComputerPreviewStreamEvent[];
 
 function make(
-  options: { taskId?: string; url?: string; random?: number; shouldReconnect?: () => boolean; timers?: StreamTimers } = {},
+  options: {
+    taskId?: string;
+    url?: string;
+    random?: number;
+    shouldReconnect?: () => boolean;
+    timers?: StreamTimers;
+    checkSession?: () => Promise<SessionCheckResult>;
+  } = {},
 ) {
   stream = new ComputerPreviewStream({
     taskId: options.taskId ?? "task-1",
@@ -69,6 +117,7 @@ function make(
     random: () => options.random ?? 0,
     shouldReconnect: options.shouldReconnect,
     timers: options.timers,
+    checkSession: options.checkSession,
   });
   events = [];
   stream.on((event) => events.push(event));
@@ -220,13 +269,52 @@ describe("reconnect backoff and terminal stop conditions", () => {
     vi.advanceTimersByTime(60_000);
     expect(sockets).toHaveLength(1);
   });
+
+  it("emits reconnecting with code 1013 on temporary reauth drop and reconnects", () => {
+    stream.start();
+    last().open();
+    last().drop(CLOSE_TRY_AGAIN);
+    expect(events.at(-1)).toEqual({ type: "link", phase: "reconnecting", code: CLOSE_TRY_AGAIN });
+    expect(stream.phase).toBe("reconnecting");
+    expect(stream.ended).toBe(false);
+
+    vi.advanceTimersByTime(RECONNECT_MIN_MS);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it("checks session on handshake 1006, stops on unauthorized, and reconnects otherwise", async () => {
+    const checkUnauthorized = vi.fn<() => Promise<SessionCheckResult>>().mockResolvedValue("unauthorized");
+    make({ checkSession: checkUnauthorized });
+    stream.start();
+    last().drop(1006);
+    expect(checkUnauthorized).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(events.at(-1)).toEqual({ type: "link", phase: "closed", code: CLOSE_UNAUTHORIZED });
+    expect(stream.phase).toBe("closed");
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(1);
+
+    const checkOk = vi.fn<() => Promise<SessionCheckResult>>().mockResolvedValue("ok");
+    make({ checkSession: checkOk });
+    sockets = [];
+    stream.start();
+    last().drop(1006);
+    await Promise.resolve();
+    vi.advanceTimersByTime(RECONNECT_MIN_MS);
+    expect(sockets).toHaveLength(2);
+
+    // 握手已成功后发生 1006 不再调用 checkSession
+    last().open();
+    last().drop(1006);
+    expect(checkOk).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("binary frame decoding and message filtering", () => {
   it("decodes valid binary viewer frames and ignores invalid payloads", () => {
     stream.start();
     last().open();
-    const jpeg = new Uint8Array([0xff, 0xd8, 0x11, 0x22, 0xff, 0xd9]);
+    const jpeg = makeJpeg(640, 420, 1);
     const encoded = encodeViewerFrame({
       seq: 7,
       width: 640,
@@ -235,9 +323,11 @@ describe("binary frame decoding and message filtering", () => {
       jpeg,
     });
 
-    // 无效 kind 字节与过短数据被忽略
+    // 无效 kind 字节被静默忽略，过短的 0x21 帧触发 frame_invalid
     last().receive(new Uint8Array([0x99, 1, 2, 3, 4]).buffer);
-    last().receive(new Uint8Array(17).fill(0x21).buffer);
+    expect(events.filter((event) => event.type === "frame_invalid")).toHaveLength(0);
+    last().receive(new Uint8Array(17).fill(VIEWER_FRAME_KIND).buffer);
+    expect(events.filter((event) => event.type === "frame_invalid")).toHaveLength(1);
     // 合法 ArrayBuffer 帧正常解码
     last().receive(encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength));
     // 合法 Uint8Array 视图也正常解码
@@ -253,7 +343,7 @@ describe("binary frame decoding and message filtering", () => {
     expect([...frames[0]!.frame.jpeg]).toEqual([...jpeg]);
   });
 
-  it("enforces PREVIEW_MAX_JPEG_BYTES (1.5 MB) and drops oversized or non-finite frames", () => {
+  it("enforces PREVIEW_MAX_JPEG_BYTES (1.5 MB) and flags oversized, non-finite, or mismatched frames as invalid", () => {
     stream.start();
     last().open();
 
@@ -263,27 +353,18 @@ describe("binary frame decoding and message filtering", () => {
       width: 960,
       height: 600,
       capturedAt: 1_797_392_565_500,
-      jpeg: new Uint8Array(PREVIEW_MAX_JPEG_BYTES),
+      jpeg: makeJpeg(960, 600, 0, PREVIEW_MAX_JPEG_BYTES),
     });
-    // 超出 1 字节的帧必须被直接丢弃
-    const oversizedFrame = encodeViewerFrame({
-      seq: 11,
-      width: 960,
-      height: 600,
-      capturedAt: 1_797_392_565_600,
-      jpeg: new Uint8Array(PREVIEW_MAX_JPEG_BYTES + 1),
-    });
-    // 非有限时间戳的帧必须被丢弃
-    const nanTsFrame = encodeViewerFrame({
-      seq: 12,
-      width: 640,
-      height: 420,
-      capturedAt: Number.NaN,
-      jpeg: new Uint8Array([0xff, 0xd8]),
-    });
+    // 超出 1 字节的帧必须被直接丢弃并上报 frame_invalid
+    const oversizedFrame = makeRawFrame(11, 960, 600, 1_797_392_565_600, new Uint8Array(PREVIEW_MAX_JPEG_BYTES + 1));
+    // 非有限时间戳的帧必须被丢弃并上报 frame_invalid
+    const nanTsFrame = makeRawFrame(12, 640, 420, Number.NaN, makeJpeg(640, 420, 2));
+    // SOF 尺寸与头部不一致的帧必须被丢弃并上报 frame_invalid
+    const mismatchFrame = makeRawFrame(13, 640, 420, 1_797_392_565_700, makeJpeg(320, 240, 3));
 
     last().receive(oversizedFrame);
     last().receive(nanTsFrame);
+    last().receive(mismatchFrame);
     last().receive(exactFrame);
 
     const frames = events.filter(
@@ -292,6 +373,29 @@ describe("binary frame decoding and message filtering", () => {
     expect(frames).toHaveLength(1);
     expect(frames[0]!.frame.seq).toBe(10);
     expect(frames[0]!.frame.jpeg.byteLength).toBe(PREVIEW_MAX_JPEG_BYTES);
+    expect(events.filter((event) => event.type === "frame_invalid")).toHaveLength(3);
+  });
+
+  it("parses normalized devicePlatform and sends resync only while open", () => {
+    expect(parseViewerMessage({ type: "state", taskId: "t1", status: "live", devicePlatform: "Windows" })).toEqual({
+      type: "state",
+      taskId: "t1",
+      status: "live",
+      devicePlatform: "windows",
+    });
+    expect(parseViewerMessage({ type: "state", taskId: "t1", status: "live", devicePlatform: "plan9" })).toEqual({
+      type: "state",
+      taskId: "t1",
+      status: "live",
+    });
+
+    stream.start();
+    expect(stream.requestResync()).toBe(false);
+    last().open();
+    expect(stream.requestResync()).toBe(true);
+    expect(last().json()).toEqual([{ type: "resync" }]);
+    stream.stop();
+    expect(stream.requestResync()).toBe(false);
   });
 
   it("ignores unknown or malformed JSON messages and normalizes step fields", () => {

@@ -3,11 +3,13 @@ import "./computer-preview.css";
 
 export interface ComputerPreviewEntryProps {
   deviceName?: string | null;
+  subtitle?: string | null;
   onOpen: () => void;
 }
 
-export function ComputerPreviewEntry({ deviceName, onOpen }: ComputerPreviewEntryProps) {
+export function ComputerPreviewEntry({ deviceName, subtitle, onOpen }: ComputerPreviewEntryProps) {
   const resolvedName = deviceName?.trim() || "电脑";
+  const resolvedSubtitle = subtitle?.trim() || "点按查看实时画面";
   return (
     <button
       type="button"
@@ -21,7 +23,7 @@ export function ComputerPreviewEntry({ deviceName, onOpen }: ComputerPreviewEntr
       </span>
       <span className="cpv-entry-copy">
         <span className="cpv-entry-title">正在操作 {resolvedName}</span>
-        <span className="cpv-entry-subtitle">点按查看实时画面</span>
+        <span className="cpv-entry-subtitle">{resolvedSubtitle}</span>
       </span>
       <span className="cpv-entry-cta" aria-hidden="true">
         <span>查看</span>

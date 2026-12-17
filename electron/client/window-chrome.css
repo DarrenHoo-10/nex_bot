@@ -130,3 +130,18 @@ body:not(:has(.workspace-stage))::before {
   -webkit-app-region: drag;
 }
 body:not(:has(.workspace-stage)) .login-screen { padding-top: 80px; }
+
+/* Keep the portaled computer preview overlay clear of the Windows caption buttons. */
+.cpv-overlay,
+.cpv-overlay :is(button, a, input, select, textarea, .cpv-status-pill, .cpv-heading, .cpv-bottombar, .cpv-stage) {
+  -webkit-app-region: no-drag;
+}
+.cpv-overlay .cpv-topbar {
+  min-height: var(--window-bar-height);
+  padding-top: max(6px, env(safe-area-inset-top, 0px));
+  padding-bottom: 6px;
+  padding-right: calc(var(--window-caption-width) + var(--window-caption-gap));
+}
+.cpv-overlay .cpv-drag-region {
+  -webkit-app-region: drag;
+}

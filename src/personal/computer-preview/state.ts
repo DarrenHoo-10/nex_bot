@@ -1,6 +1,8 @@
 import {
   PREVIEW_POINTER_MARK_MS,
+  normalizeComputerDevicePlatform,
   parseComputerPointer,
+  type ComputerDevicePlatform,
   type ComputerPointer,
   type ComputerPreviewPauseReason,
   type ViewerEndReason,
@@ -12,6 +14,8 @@ import {
 export const MAX_VISIBLE_STEPS = 3;
 export const STALL_THRESHOLD_MS = 6_000;
 export const CLOSE_UNAUTHORIZED = 4401;
+export const CLOSE_TRY_AGAIN = 1013;
+const MAX_TASK_SUMMARY_LENGTH = 48;
 
 export type ComputerPreviewLinkPhase = "idle" | "connecting" | "open" | "reconnecting" | "closed";
 export type ComputerPreviewStepStatus = "running" | "done" | "failed" | "unknown";
@@ -35,6 +39,7 @@ export interface ComputerPreviewState {
   taskId: string;
   deviceId?: string;
   deviceName?: string;
+  devicePlatform?: ComputerDevicePlatform;
   app?: string;
   title?: string;
   linkPhase: ComputerPreviewLinkPhase;
@@ -49,6 +54,7 @@ export interface ComputerPreviewState {
   lastActivityAt?: number;
   lastCapturedAt?: number;
   isStopping: boolean;
+  stopAccepted?: boolean;
   pointerMark?: PointerMark;
   awaitingResync?: boolean;
 }
@@ -63,8 +69,9 @@ export type ComputerPreviewAction =
       checkDevice?: boolean;
       now: number;
     }
+  | { type: "frame_cleared" }
   | { type: "activity"; now: number }
-  | { type: "stopping"; stopping: boolean }
+  | { type: "stopping"; stopping: boolean; accepted?: boolean }
   | { type: "clear_pointer_mark"; callId?: string };
 
 export function createComputerPreviewState(
@@ -74,6 +81,7 @@ export function createComputerPreviewState(
     taskId: init.taskId,
     deviceId: init.deviceId,
     deviceName: init.deviceName,
+    devicePlatform: init.devicePlatform,
     app: init.app,
     title: init.title,
     linkPhase: init.linkPhase ?? "connecting",
@@ -88,6 +96,7 @@ export function createComputerPreviewState(
     lastActivityAt: init.lastActivityAt,
     lastCapturedAt: init.lastCapturedAt,
     isStopping: init.isStopping ?? false,
+    stopAccepted: init.stopAccepted ?? false,
     pointerMark: init.pointerMark,
     awaitingResync: init.awaitingResync ?? false,
   };
@@ -106,6 +115,41 @@ function upsertStep(steps: readonly ComputerPreviewStep[], next: ComputerPreview
   return copy.length > MAX_VISIBLE_STEPS ? copy.slice(0, MAX_VISIBLE_STEPS) : copy;
 }
 
+export function isPrivacyRedactedState(state: Pick<ComputerPreviewState, "viewerStatus" | "reason">): boolean {
+  return (
+    (state.viewerStatus === "ended" && state.reason === "session_lost") ||
+    (state.viewerStatus === "paused" && (state.reason === "screen_locked" || state.reason === "permission"))
+  );
+}
+
+function scrubSessionState(
+  state: ComputerPreviewState,
+  linkUpdate?: { linkPhase: ComputerPreviewLinkPhase; closeCode?: number },
+): ComputerPreviewState {
+  return {
+    ...state,
+    ...(linkUpdate ? { linkPhase: linkUpdate.linkPhase, closeCode: linkUpdate.closeCode } : {}),
+    viewerStatus: "ended",
+    reason: "session_lost",
+    deviceId: undefined,
+    deviceName: undefined,
+    devicePlatform: undefined,
+    app: undefined,
+    title: undefined,
+    steps: [],
+    hasFrame: false,
+    lastFrameSeq: undefined,
+    frameWidth: undefined,
+    frameHeight: undefined,
+    lastActivityAt: undefined,
+    lastCapturedAt: undefined,
+    isStopping: false,
+    stopAccepted: false,
+    pointerMark: undefined,
+    awaitingResync: false,
+  };
+}
+
 export function reduceComputerPreviewState(
   state: ComputerPreviewState,
   action: ComputerPreviewAction,
@@ -116,16 +160,26 @@ export function reduceComputerPreviewState(
         return state;
       }
       const closeCode = action.phase === "closed" ? action.code : undefined;
-      if (action.phase === "closed" && action.code === CLOSE_UNAUTHORIZED && state.viewerStatus !== "ended") {
+      if (
+        action.phase === "closed" &&
+        action.code === CLOSE_UNAUTHORIZED &&
+        (state.viewerStatus !== "ended" || state.reason === "session_lost")
+      ) {
+        return scrubSessionState(state, { linkPhase: "closed", closeCode });
+      }
+      if (action.phase === "reconnecting" && action.code === CLOSE_TRY_AGAIN) {
         return {
           ...state,
-          linkPhase: "closed",
-          closeCode,
-          viewerStatus: "ended",
-          reason: "session_lost",
-          isStopping: false,
+          linkPhase: "reconnecting",
+          closeCode: undefined,
+          hasFrame: false,
+          app: undefined,
+          title: undefined,
+          lastFrameSeq: undefined,
+          frameWidth: undefined,
+          frameHeight: undefined,
           pointerMark: undefined,
-          awaitingResync: false,
+          awaitingResync: true,
         };
       }
       const awaitingResync =
@@ -151,15 +205,32 @@ export function reduceComputerPreviewState(
       const msg = action.message;
       switch (msg.type) {
         case "state": {
+          if (msg.status === "ended" && msg.reason === "session_lost") {
+            return scrubSessionState(state);
+          }
           const previousStatus = state.viewerStatus;
           const wasAwaitingResync = Boolean(state.awaitingResync);
           const incomingDeviceId = msg.deviceId && msg.deviceId.length > 0 ? msg.deviceId : undefined;
           const incomingDeviceName = msg.deviceName && msg.deviceName.length > 0 ? msg.deviceName : undefined;
+          const incomingDevicePlatform = normalizeComputerDevicePlatform(msg.devicePlatform);
+          const unboundWaiting = msg.status === "waiting" && !incomingDeviceId;
           const deviceChanged = Boolean(incomingDeviceId && state.deviceId && incomingDeviceId !== state.deviceId);
-          const shouldResetMedia = deviceChanged || msg.status === "waiting" || msg.status === "unsupported";
+          const privacyPaused =
+            msg.status === "paused" && (msg.reason === "screen_locked" || msg.reason === "permission");
+          const shouldResetMedia =
+            unboundWaiting || deviceChanged || msg.status === "waiting" || msg.status === "unsupported" || privacyPaused;
 
-          const deviceId = incomingDeviceId ?? state.deviceId;
-          const deviceName = deviceChanged ? incomingDeviceName : (incomingDeviceName ?? state.deviceName);
+          const deviceId = unboundWaiting ? undefined : (incomingDeviceId ?? state.deviceId);
+          const deviceName = unboundWaiting
+            ? undefined
+            : deviceChanged
+              ? incomingDeviceName
+              : (incomingDeviceName ?? state.deviceName);
+          const devicePlatform = unboundWaiting
+            ? undefined
+            : deviceChanged
+              ? incomingDevicePlatform
+              : (incomingDevicePlatform ?? state.devicePlatform);
           const app =
             msg.status === "live"
               ? msg.app
@@ -185,6 +256,7 @@ export function reduceComputerPreviewState(
                 ? undefined
                 : state.lastActivityAt;
           const isStopping = msg.status === "ended" ? false : state.isStopping;
+          const stopAccepted = msg.status === "ended" ? false : Boolean(state.stopAccepted);
           const pointerMark = deviceChanged || msg.status !== "live" ? undefined : state.pointerMark;
           return {
             ...state,
@@ -192,6 +264,7 @@ export function reduceComputerPreviewState(
             reason: msg.reason,
             deviceId,
             deviceName,
+            devicePlatform,
             app,
             title,
             hasFrame: shouldResetMedia ? false : state.hasFrame,
@@ -200,6 +273,7 @@ export function reduceComputerPreviewState(
             frameHeight: shouldResetMedia ? undefined : state.frameHeight,
             lastActivityAt,
             isStopping,
+            stopAccepted,
             pointerMark,
             awaitingResync: false,
           };
@@ -263,6 +337,26 @@ export function reduceComputerPreviewState(
       };
     }
 
+    case "frame_cleared": {
+      if (
+        !state.hasFrame &&
+        state.lastFrameSeq === undefined &&
+        state.frameWidth === undefined &&
+        state.frameHeight === undefined &&
+        state.pointerMark === undefined
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        hasFrame: false,
+        lastFrameSeq: undefined,
+        frameWidth: undefined,
+        frameHeight: undefined,
+        pointerMark: undefined,
+      };
+    }
+
     case "activity": {
       if (state.viewerStatus !== "live") return state;
       return {
@@ -273,8 +367,9 @@ export function reduceComputerPreviewState(
 
     case "stopping": {
       if (state.viewerStatus === "ended" && action.stopping) return state;
-      if (state.isStopping === action.stopping) return state;
-      return { ...state, isStopping: action.stopping };
+      const nextAccepted = action.stopping ? Boolean(action.accepted ?? state.stopAccepted) : false;
+      if (state.isStopping === action.stopping && Boolean(state.stopAccepted) === nextAccepted) return state;
+      return { ...state, isStopping: action.stopping, stopAccepted: nextAccepted };
     }
 
     case "clear_pointer_mark": {
@@ -394,7 +489,7 @@ export interface PlaceholderSpec {
 }
 
 export function placeholderSpec(
-  state: Pick<ComputerPreviewState, "linkPhase" | "viewerStatus" | "reason">,
+  state: Pick<ComputerPreviewState, "linkPhase" | "viewerStatus" | "reason" | "devicePlatform">,
   hasFrameImage: boolean,
 ): PlaceholderSpec | null {
   if (
@@ -425,7 +520,19 @@ export function placeholderSpec(
     case "paused":
       switch (state.reason) {
         case "screen_locked":
-          return { spinning: false, icon: "lock", title: "Mac 已锁屏", detail: "解锁后画面会自动恢复。" };
+          return {
+            spinning: false,
+            icon: "lock",
+            title:
+              state.devicePlatform === "macos"
+                ? "Mac 已锁屏"
+                : state.devicePlatform === "windows"
+                  ? "Windows 已锁屏"
+                  : state.devicePlatform === "linux"
+                    ? "Linux 已锁屏"
+                    : "设备已锁屏",
+            detail: "解锁后画面会自动恢复。",
+          };
         case "window_hidden":
           return { spinning: false, icon: "eye-off", title: "窗口不可见", detail: "窗口被最小化或在其他桌面。" };
         case "window_gone":
@@ -438,12 +545,33 @@ export function placeholderSpec(
             detail: "为保护隐私，只显示 bot 正在操作的那个窗口。",
           };
         case "permission":
-          return {
-            spinning: false,
-            icon: "warning",
-            title: "Mac 未开启录屏权限",
-            detail: "在 Mac 的系统设置中给 NexBot 开启「录屏与系统录音」。",
-          };
+          return state.devicePlatform === "macos"
+            ? {
+                spinning: false,
+                icon: "warning",
+                title: "Mac 未开启录屏权限",
+                detail: "在 Mac 的系统设置中给 NexBot 开启「录屏与系统录音」。",
+              }
+            : state.devicePlatform === "windows"
+              ? {
+                  spinning: false,
+                  icon: "warning",
+                  title: "Windows 无法获取画面权限",
+                  detail: "请确认应用权限与当前桌面会话。",
+                }
+              : state.devicePlatform === "linux"
+                ? {
+                    spinning: false,
+                    icon: "warning",
+                    title: "Linux 未开启录屏权限",
+                    detail: "请在系统设置中授予画面权限。",
+                  }
+                : {
+                    spinning: false,
+                    icon: "warning",
+                    title: "设备未开启录屏权限",
+                    detail: "请在设备系统设置中授予画面权限。",
+                  };
         case "capture_failed":
           return { spinning: false, icon: "warning", title: "暂时无法获取画面", detail: "稍后会自动重试。" };
         case "no_window":
@@ -456,12 +584,26 @@ export function placeholderSpec(
           };
       }
     case "unsupported":
-      return {
-        spinning: false,
-        icon: "monitor-off",
-        title: "这台设备暂不支持实时画面",
-        detail: "请把 Mac 上的 NexBot 更新到最新版本。",
-      };
+      return state.devicePlatform === "macos"
+        ? {
+            spinning: false,
+            icon: "monitor-off",
+            title: "这台设备暂不支持实时画面",
+            detail: "请把 Mac 上的 NexBot 更新到最新版本。",
+          }
+        : state.devicePlatform === "windows"
+          ? {
+              spinning: false,
+              icon: "monitor-off",
+              title: "此设备暂不支持实时画面",
+              detail: "请把 Windows 上的 NexBot 更新到最新版本。",
+            }
+          : {
+              spinning: false,
+              icon: "monitor-off",
+              title: "此设备暂不支持实时画面",
+              detail: "仍可查看操作步骤。",
+            };
     case "ended":
       switch (state.reason) {
         case "cancelled":
@@ -487,6 +629,8 @@ export interface ActiveComputerTaskTarget {
   taskId: string;
   deviceId: string;
   deviceName: string;
+  devicePlatform?: ComputerDevicePlatform;
+  taskSummary?: string;
 }
 
 function parseTaskCreatedAt(value: string | number | null | undefined): number | undefined {
@@ -530,14 +674,23 @@ export function findActiveComputerTask(
   }
   if (!best) return undefined;
   const fromTask = typeof best.task.computer_device_name === "string" ? best.task.computer_device_name.trim() : "";
+  const hasTaskPlatform =
+    typeof best.task.computer_device_platform === "string" && best.task.computer_device_platform.trim().length > 0;
   const matchedDevice =
-    !fromTask && devices
+    (!fromTask || !hasTaskPlatform) && devices
       ? devices.find((device) => String(device.id ?? "") === best.deviceId)
       : undefined;
   const fromDevice = matchedDevice && typeof matchedDevice.name === "string" ? matchedDevice.name.trim() : "";
+  const devicePlatform = normalizeComputerDevicePlatform(
+    hasTaskPlatform ? best.task.computer_device_platform : matchedDevice?.platform,
+  );
+  const rawObjective = typeof best.task.objective === "string" ? best.task.objective.trim() : "";
+  const taskSummary = rawObjective ? Array.from(rawObjective).slice(0, MAX_TASK_SUMMARY_LENGTH).join("") : undefined;
   return {
     taskId: String(best.task.id ?? ""),
     deviceId: best.deviceId,
     deviceName: fromTask || fromDevice || "电脑",
+    ...(devicePlatform ? { devicePlatform } : {}),
+    ...(taskSummary ? { taskSummary } : {}),
   };
 }

@@ -122,6 +122,7 @@
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   user-select: none;
+  -webkit-app-region: no-drag;
 }
 
 .cpv-stage {
@@ -245,6 +246,10 @@
   justify-content: center;
 }
 
+.cpv-dim-scrim.is-opaque {
+  background: #000000;
+}
+
 .cpv-placeholder-stage {
   position: absolute;
   inset: 0;
@@ -331,8 +336,10 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: calc(8px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) 0 calc(16px + env(safe-area-inset-left, 0px));
+  min-height: max(48px, var(--window-bar-height, 0px));
+  padding: calc(8px + env(safe-area-inset-top, 0px)) calc(max(16px, var(--window-caption-gap, 0px)) + var(--window-caption-width, 0px) + env(safe-area-inset-right, 0px)) 0 calc(16px + env(safe-area-inset-left, 0px));
   box-sizing: border-box;
+  -webkit-app-region: no-drag;
 }
 
 .cpv-close-btn {
@@ -349,6 +356,7 @@
   justify-content: center;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+  -webkit-app-region: no-drag;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
@@ -363,12 +371,19 @@
 }
 
 .cpv-heading {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.cpv-drag-region {
+  flex: 1 0 16px;
+  min-width: 16px;
+  align-self: stretch;
+  -webkit-app-region: drag;
 }
 
 .cpv-device-name {
@@ -404,6 +419,7 @@
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
+  -webkit-app-region: no-drag;
 }
 
 .cpv-status-dot {
@@ -539,6 +555,7 @@
   line-height: 1;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+  -webkit-app-region: no-drag;
   transition: background-color 140ms ease, opacity 140ms ease;
 }
 
@@ -606,8 +623,8 @@
     left: auto;
     right: auto;
     flex: none;
-    height: 64px;
-    padding: 0 24px;
+    height: max(64px, var(--window-bar-height, 0px));
+    padding: 0 calc(24px + var(--window-caption-width, 0px)) 0 24px;
   }
 
   .cpv-stage {

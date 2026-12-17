@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { PREVIEW_POINTER_MARK_MS } from "../../../shared/computer-preview";
 import {
+  CLOSE_TRY_AGAIN,
   CLOSE_UNAUTHORIZED,
   STALL_THRESHOLD_MS,
   activePointerMark,
@@ -8,6 +9,7 @@ import {
   findActiveComputerTask,
   isPreviewDelayed,
   isPreviewEnded,
+  isPrivacyRedactedState,
   placeholderSpec,
   reduceComputerPreviewState,
   shouldDimPreviewFrame,
@@ -362,6 +364,180 @@ describe("ended and unauthorized handling", () => {
     const ignored = reduceComputerPreviewState(state, { type: "link", phase: "reconnecting", now: 5_500 });
     expect(ignored.linkPhase).toBe("open");
   });
+
+  it("scrubs session state on session_lost and 4401 while keeping finished metadata", () => {
+    const rich = createComputerPreviewState({
+      taskId: "t1",
+      deviceId: "d1",
+      deviceName: "Work Mac",
+      devicePlatform: "macos",
+      app: "Safari",
+      title: "Secret",
+      linkPhase: "open",
+      viewerStatus: "live",
+      steps: [{ callId: "c1", text: "点击登录", status: "done", at: 100 }],
+      hasFrame: true,
+      lastFrameSeq: 9,
+      frameWidth: 800,
+      frameHeight: 500,
+      lastActivityAt: 1_000,
+      lastCapturedAt: 900,
+      isStopping: true,
+      stopAccepted: true,
+      pointerMark: { x: 0.5, y: 0.5, callId: "c1", receivedAt: 1_000 },
+    });
+
+    const fromState = reduceComputerPreviewState(rich, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "ended", reason: "session_lost" },
+      now: 2_000,
+    });
+    const fromClose = reduceComputerPreviewState(rich, {
+      type: "link",
+      phase: "closed",
+      code: CLOSE_UNAUTHORIZED,
+      now: 2_000,
+    });
+    for (const scrubbed of [fromState, fromClose]) {
+      expect(scrubbed.viewerStatus).toBe("ended");
+      expect(scrubbed.reason).toBe("session_lost");
+      expect(isPrivacyRedactedState(scrubbed)).toBe(true);
+      expect(scrubbed.deviceId).toBeUndefined();
+      expect(scrubbed.deviceName).toBeUndefined();
+      expect(scrubbed.devicePlatform).toBeUndefined();
+      expect(scrubbed.app).toBeUndefined();
+      expect(scrubbed.title).toBeUndefined();
+      expect(scrubbed.steps).toEqual([]);
+      expect(scrubbed.hasFrame).toBe(false);
+      expect(scrubbed.lastFrameSeq).toBeUndefined();
+      expect(scrubbed.frameWidth).toBeUndefined();
+      expect(scrubbed.frameHeight).toBeUndefined();
+      expect(scrubbed.lastActivityAt).toBeUndefined();
+      expect(scrubbed.lastCapturedAt).toBeUndefined();
+      expect(scrubbed.isStopping).toBe(false);
+      expect(scrubbed.stopAccepted).toBe(false);
+      expect(scrubbed.pointerMark).toBeUndefined();
+      expect(scrubbed.awaitingResync).toBe(false);
+    }
+    expect(fromClose.closeCode).toBe(CLOSE_UNAUTHORIZED);
+
+    const finished = reduceComputerPreviewState(rich, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "ended", reason: "finished" },
+      now: 2_000,
+    });
+    expect(finished.hasFrame).toBe(true);
+    expect(finished.deviceName).toBe("Work Mac");
+    expect(finished.steps).toHaveLength(1);
+    expect(finished.isStopping).toBe(false);
+    expect(finished.stopAccepted).toBe(false);
+    expect(isPrivacyRedactedState(finished)).toBe(false);
+
+    // 正常结束后再收到 4401 不覆盖原有 finished 原因
+    const closedAfterFinished = reduceComputerPreviewState(finished, {
+      type: "link",
+      phase: "closed",
+      code: CLOSE_UNAUTHORIZED,
+      now: 2_500,
+    });
+    expect(closedAfterFinished.reason).toBe("finished");
+  });
+
+  it("clears media on privacy pause and 1013 reconnecting, preserves window_hidden, and tracks stopAccepted", () => {
+    let state = createComputerPreviewState({
+      taskId: "t1",
+      deviceId: "d1",
+      deviceName: "Work PC",
+      devicePlatform: "windows",
+      app: "Edge",
+      title: "Docs",
+      linkPhase: "open",
+      viewerStatus: "live",
+      hasFrame: true,
+      lastFrameSeq: 5,
+      frameWidth: 640,
+      frameHeight: 420,
+      lastActivityAt: 1_000,
+      pointerMark: { x: 0.2, y: 0.3, callId: "c1", receivedAt: 1_000 },
+    });
+
+    for (const reason of ["screen_locked", "permission"] as const) {
+      const paused = reduceComputerPreviewState(state, {
+        type: "message",
+        message: { type: "state", taskId: "t1", status: "paused", reason },
+        now: 1_500,
+      });
+      expect(isPrivacyRedactedState(paused)).toBe(true);
+      expect(paused.hasFrame).toBe(false);
+      expect(paused.app).toBeUndefined();
+      expect(paused.title).toBeUndefined();
+      expect(paused.pointerMark).toBeUndefined();
+      expect(paused.devicePlatform).toBe("windows");
+    }
+
+    const hidden = reduceComputerPreviewState(state, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "paused", reason: "window_hidden" },
+      now: 1_500,
+    });
+    expect(isPrivacyRedactedState(hidden)).toBe(false);
+    expect(hidden.hasFrame).toBe(true);
+    expect(hidden.app).toBe("Edge");
+    expect(hidden.title).toBe("Docs");
+
+    const tryAgain = reduceComputerPreviewState(state, {
+      type: "link",
+      phase: "reconnecting",
+      code: CLOSE_TRY_AGAIN,
+      now: 1_600,
+    });
+    expect(tryAgain.linkPhase).toBe("reconnecting");
+    expect(tryAgain.viewerStatus).toBe("live");
+    expect(tryAgain.hasFrame).toBe(false);
+    expect(tryAgain.app).toBeUndefined();
+    expect(tryAgain.title).toBeUndefined();
+    expect(tryAgain.lastFrameSeq).toBeUndefined();
+    expect(tryAgain.frameWidth).toBeUndefined();
+    expect(tryAgain.frameHeight).toBeUndefined();
+    expect(tryAgain.pointerMark).toBeUndefined();
+    expect(tryAgain.awaitingResync).toBe(true);
+
+    // 未绑定设备的 waiting 清空 deviceId/deviceName/devicePlatform 与媒体
+    const unbound = reduceComputerPreviewState(state, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "waiting" },
+      now: 1_700,
+    });
+    expect(unbound.deviceId).toBeUndefined();
+    expect(unbound.deviceName).toBeUndefined();
+    expect(unbound.devicePlatform).toBeUndefined();
+    expect(unbound.app).toBeUndefined();
+    expect(unbound.title).toBeUndefined();
+    expect(unbound.hasFrame).toBe(false);
+    expect(unbound.lastActivityAt).toBeUndefined();
+
+    // 切换设备且未上报平台时不沿用旧平台
+    const switched = reduceComputerPreviewState(state, {
+      type: "message",
+      message: { type: "state", taskId: "t1", status: "live", deviceId: "d2" },
+      now: 1_800,
+    });
+    expect(switched.devicePlatform).toBeUndefined();
+
+    const cleared = reduceComputerPreviewState(state, { type: "frame_cleared" });
+    expect(cleared.hasFrame).toBe(false);
+    expect(cleared.lastFrameSeq).toBeUndefined();
+    expect(cleared.pointerMark).toBeUndefined();
+
+    state = reduceComputerPreviewState(state, { type: "stopping", stopping: true, accepted: false });
+    expect(state.isStopping).toBe(true);
+    expect(state.stopAccepted).toBe(false);
+    state = reduceComputerPreviewState(state, { type: "stopping", stopping: true, accepted: true });
+    expect(state.stopAccepted).toBe(true);
+    state = reduceComputerPreviewState(state, { type: "stopping", stopping: false, accepted: false });
+    expect(state.isStopping).toBe(false);
+    expect(state.stopAccepted).toBe(false);
+  });
 });
 
 describe("status pills and placeholder copy", () => {
@@ -412,13 +588,13 @@ describe("status pills and placeholder copy", () => {
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "waiting" }, false)?.title).toBe("等待 bot 选中窗口");
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "live" }, false)?.title).toBe("等待 bot 选中窗口");
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "live" }, true)).toBeNull();
-    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "screen_locked" }, false)?.title).toBe("Mac 已锁屏");
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "screen_locked" }, false)?.title).toBe("设备已锁屏");
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "window_hidden" }, false)?.title).toBe("窗口不可见");
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "window_gone" }, false)?.title).toBe("窗口已关闭");
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "desktop_scope" }, false)?.title).toBe("桌面级操作不显示画面");
-    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "permission" }, false)?.title).toBe("Mac 未开启录屏权限");
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "permission" }, false)?.title).toBe("设备未开启录屏权限");
     expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "capture_failed" }, false)?.title).toBe("暂时无法获取画面");
-    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "unsupported" }, false)?.title).toBe("这台设备暂不支持实时画面");
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "unsupported" }, false)?.title).toBe("此设备暂不支持实时画面");
     expect(placeholderSpec({ linkPhase: "closed", viewerStatus: "ended", reason: "cancelled" }, false)?.title).toBe("已停止");
     expect(placeholderSpec({ linkPhase: "closed", viewerStatus: "ended", reason: "failed" }, false)?.title).toBe("任务出错已结束");
     expect(placeholderSpec({ linkPhase: "closed", viewerStatus: "ended", reason: "device_offline" }, false)?.title).toBe("设备已离线");
@@ -431,6 +607,53 @@ describe("status pills and placeholder copy", () => {
     expect(shouldDimPreviewFrame({ viewerStatus: "unsupported" })).toBe(true);
     expect(shouldDimPreviewFrame({ viewerStatus: "live" })).toBe(false);
     expect(shouldDimPreviewFrame({ viewerStatus: "waiting" })).toBe(false);
+  });
+
+  it("adapts lock, permission, and unsupported placeholder copy by devicePlatform", () => {
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "screen_locked", devicePlatform: "macos" }, false)).toMatchObject({
+      title: "Mac 已锁屏",
+      detail: "解锁后画面会自动恢复。",
+    });
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "screen_locked", devicePlatform: "windows" }, false)?.title).toBe("Windows 已锁屏");
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "screen_locked", devicePlatform: "linux" }, false)?.title).toBe("Linux 已锁屏");
+
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "permission", devicePlatform: "macos" }, false)).toMatchObject({
+      title: "Mac 未开启录屏权限",
+      detail: "在 Mac 的系统设置中给 NexBot 开启「录屏与系统录音」。",
+    });
+    const winPerm = placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "permission", devicePlatform: "windows" }, false);
+    expect(winPerm).toMatchObject({
+      title: "Windows 无法获取画面权限",
+      detail: "请确认应用权限与当前桌面会话。",
+    });
+    expect(winPerm?.detail).not.toContain("录屏与系统录音");
+    const linuxPerm = placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "permission", devicePlatform: "linux" }, false);
+    expect(linuxPerm).toMatchObject({
+      title: "Linux 未开启录屏权限",
+      detail: "请在系统设置中授予画面权限。",
+    });
+    const unknownPerm = placeholderSpec({ linkPhase: "open", viewerStatus: "paused", reason: "permission" }, false);
+    expect(unknownPerm).toMatchObject({
+      title: "设备未开启录屏权限",
+      detail: "请在设备系统设置中授予画面权限。",
+    });
+
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "unsupported", devicePlatform: "macos" }, false)).toMatchObject({
+      title: "这台设备暂不支持实时画面",
+      detail: "请把 Mac 上的 NexBot 更新到最新版本。",
+    });
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "unsupported", devicePlatform: "windows" }, false)).toMatchObject({
+      title: "此设备暂不支持实时画面",
+      detail: "请把 Windows 上的 NexBot 更新到最新版本。",
+    });
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "unsupported", devicePlatform: "linux" }, false)).toMatchObject({
+      title: "此设备暂不支持实时画面",
+      detail: "仍可查看操作步骤。",
+    });
+    expect(placeholderSpec({ linkPhase: "open", viewerStatus: "unsupported" }, false)).toMatchObject({
+      title: "此设备暂不支持实时画面",
+      detail: "仍可查看操作步骤。",
+    });
   });
 });
 
@@ -496,5 +719,48 @@ describe("findActiveComputerTask", () => {
         "b1",
       ),
     ).toEqual({ taskId: "t-job", deviceId: "d1", deviceName: "Mac mini" });
+  });
+
+  it("populates devicePlatform from task or device and trims taskSummary to 48 chars", () => {
+    const longObjective = `  ${"a".repeat(60)}  `;
+    expect(
+      findActiveComputerTask(
+        [
+          {
+            id: "t-win",
+            status: "running",
+            computer_device_id: "d1",
+            computer_device_name: "Office PC",
+            objective: longObjective,
+            created_at: 1000,
+            ended_at: null,
+          },
+        ],
+        [{ id: "d1", name: "Office PC", platform: "Windows" }],
+      ),
+    ).toEqual({
+      taskId: "t-win",
+      deviceId: "d1",
+      deviceName: "Office PC",
+      devicePlatform: "windows",
+      taskSummary: "a".repeat(48),
+    });
+
+    expect(
+      findActiveComputerTask(
+        [
+          {
+            id: "t-mac",
+            status: "running",
+            computer_device_id: "d1",
+            computer_device_name: "Mac mini",
+            computer_device_platform: "macos",
+            created_at: 1000,
+            ended_at: null,
+          },
+        ],
+        [{ id: "d1", name: "Wrong", platform: "linux" }],
+      )?.devicePlatform,
+    ).toBe("macos");
   });
 });

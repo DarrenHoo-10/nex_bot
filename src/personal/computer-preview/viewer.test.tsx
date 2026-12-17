@@ -2,11 +2,40 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PREVIEW_MAX_JPEG_BYTES, encodeViewerFrame } from "../../../shared/computer-preview";
+import {
+  PREVIEW_MAX_JPEG_BYTES,
+  VIEWER_FRAME_HEADER_BYTES,
+  VIEWER_FRAME_KIND,
+  encodeViewerFrame,
+} from "../../../shared/computer-preview";
 import { ComputerPreviewEntry } from "./ComputerPreviewEntry";
-import { ComputerPreviewViewer } from "./ComputerPreviewViewer";
-import { CLOSE_UNAUTHORIZED } from "./state";
+import { ComputerPreviewSurface, ComputerPreviewViewer } from "./ComputerPreviewViewer";
+import { CLOSE_TRY_AGAIN, CLOSE_UNAUTHORIZED, createComputerPreviewState } from "./state";
 import type { SocketLike } from "./stream";
+
+function makeJpeg(width: number, height: number, tag = 0): Uint8Array {
+  return new Uint8Array([
+    0xff, 0xd8,
+    0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x01, 0x01, 0x11, 0x00,
+    0xff, 0xfe, 0x00, 0x03, tag & 0xff,
+    0xff, 0xd9,
+  ]);
+}
+
+function makeRawFrame(seq: number, width: number, height: number, capturedAt: number, jpeg: Uint8Array): Uint8Array {
+  const out = new Uint8Array(VIEWER_FRAME_HEADER_BYTES + jpeg.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint8(0, VIEWER_FRAME_KIND);
+  view.setUint32(1, seq, true);
+  view.setUint16(5, width, true);
+  view.setUint16(7, height, true);
+  view.setFloat64(9, capturedAt, true);
+  out.set(jpeg, VIEWER_FRAME_HEADER_BYTES);
+  return out;
+}
 
 class FakeSocket implements SocketLike {
   binaryType = "blob";
@@ -53,6 +82,9 @@ class FakeImage {
   }
   finishLoad() {
     this.onload?.();
+  }
+  finishError() {
+    this.onerror?.();
   }
 }
 
@@ -124,9 +156,10 @@ describe("ComputerPreviewEntry", () => {
     expect(onOpen).toHaveBeenCalledTimes(1);
 
     act(() => {
-      root.render(createElement(ComputerPreviewEntry, { deviceName: "", onOpen }));
+      root.render(createElement(ComputerPreviewEntry, { deviceName: "", subtitle: "  打开 PR #34  ", onOpen }));
     });
     expect(container.querySelector("button.cpv-entry")?.getAttribute("aria-label")).toBe("正在操作 电脑，查看实时画面");
+    expect(container.querySelector(".cpv-entry-subtitle")?.textContent).toBe("打开 PR #34");
   });
 });
 
@@ -175,7 +208,7 @@ describe("ComputerPreviewViewer", () => {
 
     // 连发三帧：第 1 帧解码中时，第 2 帧被第 3 帧顶掉丢弃，只解码第 1 帧与第 3 帧
     const mkFrame = (seq: number) =>
-      encodeViewerFrame({ seq, width: 640, height: 420, capturedAt: seq * 1000, jpeg: new Uint8Array([0xff, 0xd8, seq]) });
+      encodeViewerFrame({ seq, width: 640, height: 420, capturedAt: seq * 1000, jpeg: makeJpeg(640, 420, seq) });
 
     act(() => {
       ws.receive(mkFrame(1).buffer);
@@ -258,7 +291,7 @@ describe("ComputerPreviewViewer", () => {
     const dialog = document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
     const ws = sockets[0]!;
     const mkFrame = (seq: number) =>
-      encodeViewerFrame({ seq, width: 640, height: 420, capturedAt: seq * 1000, jpeg: new Uint8Array([0xff, 0xd8, seq]) });
+      encodeViewerFrame({ seq, width: 640, height: 420, capturedAt: seq * 1000, jpeg: makeJpeg(640, 420, seq) });
 
     act(() => {
       ws.open();
@@ -425,13 +458,7 @@ describe("ComputerPreviewViewer", () => {
       act(() => {
         ws2.open();
         ws2.receive(JSON.stringify({ type: "state", taskId: "t4", status: "live", deviceId: "mac-a" }));
-        const oversized = encodeViewerFrame({
-          seq: 1,
-          width: 960,
-          height: 600,
-          capturedAt: 1_000,
-          jpeg: new Uint8Array(PREVIEW_MAX_JPEG_BYTES + 1),
-        });
+        const oversized = makeRawFrame(1, 960, 600, 1_000, new Uint8Array(PREVIEW_MAX_JPEG_BYTES + 1));
         ws2.receive(oversized.buffer);
       });
       expect(createdBlobs).toEqual([]);
@@ -449,6 +476,289 @@ describe("ComputerPreviewViewer", () => {
       });
       expect(dialog.querySelector(".cpv-stop-error")).toBeNull();
       expect(dialog.querySelector("button.cpv-action-btn.is-close")?.textContent).toBe("关闭");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("scrubs frame and metadata on 4401 and nex-session-expired, and masks privacy pauses with platform copy", () => {
+    const sockets: FakeSocket[] = [];
+    const onExpired = vi.fn();
+    window.addEventListener("nex-session-expired", onExpired);
+    try {
+      act(() => {
+        root.render(
+          createElement(ComputerPreviewViewer, {
+            taskId: "t5",
+            deviceId: "win-1",
+            deviceName: "Office PC",
+            devicePlatform: "windows",
+            onClose: vi.fn(),
+            createSocket: () => {
+              const socket = new FakeSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          }),
+        );
+      });
+      const dialog = document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+      expect(dialog.querySelector(".cpv-topbar > .cpv-drag-region")).not.toBeNull();
+      const ws = sockets[0]!;
+      const frame = (seq: number) =>
+        encodeViewerFrame({ seq, width: 640, height: 420, capturedAt: seq * 1000, jpeg: makeJpeg(640, 420, seq) });
+
+      act(() => {
+        ws.open();
+        ws.receive(
+          JSON.stringify({
+            type: "state",
+            taskId: "t5",
+            status: "live",
+            deviceId: "win-1",
+            deviceName: "Office PC",
+            devicePlatform: "windows",
+            app: "Edge",
+            title: "Bank",
+          }),
+        );
+        ws.receive(JSON.stringify({ type: "step", callId: "s1", text: "输入信息", status: "done", at: 100 }));
+        ws.receive(frame(1).buffer);
+        FakeImage.instances[0]!.finishLoad();
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).not.toBeNull();
+
+      // screen_locked 清除画面并展示不透明黑色遮罩与 Windows 文案
+      act(() => {
+        ws.receive(JSON.stringify({ type: "state", taskId: "t5", status: "paused", reason: "screen_locked" }));
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).toBeNull();
+      expect(dialog.querySelector(".cpv-dim-scrim.is-opaque")).not.toBeNull();
+      expect(dialog.querySelector(".cpv-placeholder-title")?.textContent).toBe("Windows 已锁屏");
+      expect(dialog.querySelector(".cpv-window-subtitle")).toBeNull();
+      expect(revokedBlobs).toContain("blob:cpv-1");
+
+      // permission 同样不透明遮罩且不显示 macOS 权限路径
+      act(() => {
+        ws.receive(JSON.stringify({ type: "state", taskId: "t5", status: "paused", reason: "permission" }));
+      });
+      expect(dialog.querySelector(".cpv-placeholder-title")?.textContent).toBe("Windows 无法获取画面权限");
+      expect(dialog.querySelector(".cpv-placeholder-detail")?.textContent).not.toContain("录屏与系统录音");
+
+      // 恢复 live 后收到 4401：彻底清空画面、步骤、设备名并派发一次 nex-session-expired
+      act(() => {
+        ws.receive(JSON.stringify({ type: "state", taskId: "t5", status: "live", deviceId: "win-1", deviceName: "Office PC", app: "Edge" }));
+        ws.receive(frame(2).buffer);
+        FakeImage.instances[1]!.finishLoad();
+        ws.drop(CLOSE_UNAUTHORIZED);
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).toBeNull();
+      expect(dialog.querySelector(".cpv-dim-scrim.is-opaque")).not.toBeNull();
+      expect(dialog.querySelector(".cpv-steps")).toBeNull();
+      expect(dialog.querySelector(".cpv-device-name")?.textContent).toBe("电脑");
+      expect(dialog.querySelector(".cpv-placeholder-title")?.textContent).toBe("登录已失效");
+      expect(revokedBlobs).toContain("blob:cpv-2");
+      expect(onExpired).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("nex-session-expired", onExpired);
+    }
+
+    // Surface 在 privacyMask 下即使传入 frameUrl 也不渲染 <img>
+    act(() => {
+      root.render(
+        createElement(ComputerPreviewSurface, {
+          state: createComputerPreviewState({ taskId: "t5", linkPhase: "open", viewerStatus: "live", hasFrame: true }),
+          frameUrl: "blob:secret",
+          delayed: false,
+          privacyMask: true,
+          onStop: vi.fn(),
+          onClose: vi.fn(),
+        }),
+      );
+    });
+    const surface = document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+    expect(surface.querySelector("img.cpv-frame-img")).toBeNull();
+    expect(surface.querySelector(".cpv-dim-scrim.is-opaque")).not.toBeNull();
+  });
+
+  it("clears frame on 1013 and visibilitychange, starts idle when mounted hidden, and reconnects", () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeSocket[] = [];
+      setDocumentVisibility(true);
+      act(() => {
+        root.render(
+          createElement(ComputerPreviewViewer, {
+            taskId: "t6",
+            deviceId: "mac-1",
+            deviceName: "Mac",
+            onClose: vi.fn(),
+            createSocket: () => {
+              const socket = new FakeSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          }),
+        );
+      });
+      const dialog = document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+      expect(sockets).toHaveLength(0);
+      expect(dialog.querySelector(".cpv-dim-scrim.is-opaque")).not.toBeNull();
+
+      act(() => {
+        setDocumentVisibility(false);
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(sockets).toHaveLength(1);
+      const frame = (seq: number) =>
+        encodeViewerFrame({ seq, width: 640, height: 420, capturedAt: seq * 1000, jpeg: makeJpeg(640, 420, seq) });
+
+      act(() => {
+        sockets[0]!.open();
+        sockets[0]!.receive(JSON.stringify({ type: "state", taskId: "t6", status: "live", deviceId: "mac-1" }));
+        sockets[0]!.receive(frame(1).buffer);
+        FakeImage.instances[0]!.finishLoad();
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).not.toBeNull();
+
+      // 1013 临时断开：清画面但不结束，退避后重连
+      act(() => {
+        sockets[0]!.drop(CLOSE_TRY_AGAIN);
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).toBeNull();
+      expect(revokedBlobs).toContain("blob:cpv-1");
+      expect(dialog.querySelector(".cpv-status-pill")?.textContent).toBe("重连中");
+      expect(dialog.querySelector("button.cpv-action-btn.is-stop")).not.toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(600);
+        sockets[1]!.open();
+        sockets[1]!.receive(JSON.stringify({ type: "state", taskId: "t6", status: "live", deviceId: "mac-1" }));
+        sockets[1]!.receive(frame(2).buffer);
+        FakeImage.instances[1]!.finishLoad();
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).not.toBeNull();
+
+      // visibilitychange hidden 清除画面并断开
+      act(() => {
+        setDocumentVisibility(true);
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).toBeNull();
+      expect(revokedBlobs).toContain("blob:cpv-2");
+      expect(sockets[1]!.closed).toBe(1000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles stop request timeout, confirm timeout with task check, and rate-limited resync on decode failure", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    try {
+      const sockets: FakeSocket[] = [];
+      let resolveCancel: (() => void) | undefined;
+      const onCancelTask = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveCancel = resolve;
+          }),
+      );
+      const onCheckTaskStatus = vi.fn<(id: string) => Promise<string | undefined>>().mockResolvedValue("running");
+
+      act(() => {
+        root.render(
+          createElement(ComputerPreviewViewer, {
+            taskId: "t7",
+            deviceId: "d1",
+            deviceName: "Mac",
+            onClose: vi.fn(),
+            onCancelTask,
+            onCheckTaskStatus,
+            stopRequestTimeoutMs: 1_000,
+            stopConfirmTimeoutMs: 1_500,
+            createSocket: () => {
+              const socket = new FakeSocket();
+              sockets.push(socket);
+              return socket;
+            },
+          }),
+        );
+      });
+      const dialog = document.body.querySelector<HTMLElement>('.cpv-overlay[role="dialog"]')!;
+      const ws = sockets[0]!;
+      const frame = (seq: number) =>
+        encodeViewerFrame({ seq, width: 640, height: 420, capturedAt: seq * 1000, jpeg: makeJpeg(640, 420, seq) });
+
+      act(() => {
+        ws.open();
+        ws.receive(JSON.stringify({ type: "state", taskId: "t7", status: "live", deviceId: "d1" }));
+        ws.receive(frame(1).buffer);
+        FakeImage.instances[0]!.finishLoad();
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).not.toBeNull();
+
+      // 解码失败清空旧帧并发送 resync，2 秒内再次 frame_invalid 不重复发送
+      act(() => {
+        ws.receive(frame(2).buffer);
+        FakeImage.instances[1]!.finishError();
+        ws.receive(makeRawFrame(3, 640, 420, 3_000, makeJpeg(320, 240, 3)).buffer);
+      });
+      expect(dialog.querySelector("img.cpv-frame-img")).toBeNull();
+      expect(revokedBlobs).toContain("blob:cpv-1");
+      expect(ws.sent.map((entry) => JSON.parse(entry))).toEqual([{ type: "resync" }]);
+
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+        ws.receive(makeRawFrame(4, 640, 420, 4_000, makeJpeg(320, 240, 4)).buffer);
+      });
+      expect(ws.sent.map((entry) => JSON.parse(entry))).toEqual([{ type: "resync" }, { type: "resync" }]);
+
+      // 首次停止请求超时 -> 查询任务状态仍 running -> 恢复重试
+      act(() => {
+        dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(1_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(onCheckTaskStatus).toHaveBeenCalledTimes(1);
+      expect(dialog.querySelector(".cpv-stop-error")?.textContent).toBe("停止请求超时，请重试");
+      expect(dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn")?.disabled).toBe(false);
+
+      // 第二次停止请求被接受但未收到 ended -> 显示「已请求停止…」，确认超时后再次查询仍 running -> 可重试
+      act(() => {
+        dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      await act(async () => {
+        resolveCancel?.();
+        await Promise.resolve();
+      });
+      expect(dialog.querySelector("button.cpv-action-btn")?.textContent).toContain("已请求停止…");
+      await act(async () => {
+        vi.advanceTimersByTime(1_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(onCheckTaskStatus).toHaveBeenCalledTimes(2);
+      expect(dialog.querySelector(".cpv-stop-error")?.textContent).toBe("已发送停止请求，设备尚未确认停止，可重试。");
+      expect(dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn")?.disabled).toBe(false);
+
+      // 第三次停止确认超时时任务已 cancelled -> 自动切到 ended 并关闭连接
+      onCheckTaskStatus.mockResolvedValueOnce("cancelled");
+      act(() => {
+        dialog.querySelector<HTMLButtonElement>("button.cpv-action-btn.is-stop")?.click();
+      });
+      await act(async () => {
+        resolveCancel?.();
+        await Promise.resolve();
+        vi.advanceTimersByTime(1_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(dialog.querySelector("button.cpv-action-btn.is-close")?.textContent).toBe("关闭");
+      expect(ws.closed).toBe(1000);
     } finally {
       vi.useRealTimers();
     }

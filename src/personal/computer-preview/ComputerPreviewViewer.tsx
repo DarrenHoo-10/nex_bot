@@ -18,13 +18,23 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { PREVIEW_MAX_JPEG_BYTES, PREVIEW_POINTER_MARK_MS, type ViewerFrame } from "../../../shared/computer-preview";
-import { api } from "../api";
 import {
+  PREVIEW_MAX_JPEG_BYTES,
+  PREVIEW_POINTER_MARK_MS,
+  type ComputerDevicePlatform,
+  type ViewerEndReason,
+  type ViewerFrame,
+} from "../../../shared/computer-preview";
+import { safeFetch, userErrorText } from "../../lib/http-errors";
+import { api, type State } from "../api";
+import {
+  CLOSE_TRY_AGAIN,
+  CLOSE_UNAUTHORIZED,
   activePointerMark,
   createComputerPreviewState,
   isPreviewDelayed,
   isPreviewEnded,
+  isPrivacyRedactedState,
   placeholderSpec,
   reduceComputerPreviewState,
   shouldDimPreviewFrame,
@@ -36,8 +46,62 @@ import {
   type PlaceholderIconKind,
   type PointerMark,
 } from "./state";
-import { ComputerPreviewStream, type SocketLike } from "./stream";
+import { ComputerPreviewStream, type SessionCheckResult, type SocketLike } from "./stream";
 import "./computer-preview.css";
+
+export const STOP_REQUEST_TIMEOUT_MS = 10_000;
+export const STOP_CONFIRM_TIMEOUT_MS = 8_000;
+const RESYNC_MIN_INTERVAL_MS = 2_000;
+const SESSION_CHECK_TIMEOUT_MS = 5_000;
+const TASK_STATUS_TIMEOUT_MS = 5_000;
+
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden");
+}
+
+function createTimeoutSignal(ms: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(ms);
+  }
+  return undefined;
+}
+
+async function defaultCheckSession(): Promise<SessionCheckResult> {
+  try {
+    const res = await safeFetch("/api/state?view=summary", {
+      method: "GET",
+      signal: createTimeoutSignal(SESSION_CHECK_TIMEOUT_MS),
+    });
+    if (res.status === 401 || res.status === 403) return "unauthorized";
+    if (res.ok) return "ok";
+    return "error";
+  } catch {
+    return "error";
+  }
+}
+
+async function defaultCheckTaskStatus(taskId: string): Promise<string | undefined> {
+  try {
+    const res = await api<State>("state?view=summary", undefined, createTimeoutSignal(TASK_STATUS_TIMEOUT_MS));
+    const task = res.tasks?.find((item) => String(item.id) === taskId);
+    return task?.status !== undefined && task.status !== null ? String(task.status) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function terminalEndReason(status: string | undefined): ViewerEndReason | undefined {
+  switch (status) {
+    case "succeeded":
+      return "finished";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    default:
+      return undefined;
+  }
+}
 
 function StepIcon({ status, size }: { status: ComputerPreviewStepStatus; size: number }) {
   switch (status) {
@@ -133,8 +197,10 @@ export interface ComputerPreviewSurfaceProps {
   delayed: boolean;
   pointerMark?: PointerMark;
   freezePointer?: boolean;
+  privacyMask?: boolean;
   stopError?: string;
   onFrameLoad?: () => void;
+  onFrameError?: () => void;
   onStop: () => void;
   onClose: () => void;
 }
@@ -147,8 +213,10 @@ export function ComputerPreviewSurface({
   delayed,
   pointerMark,
   freezePointer = false,
+  privacyMask = false,
   stopError,
   onFrameLoad,
+  onFrameError,
   onStop,
   onClose,
 }: ComputerPreviewSurfaceProps) {
@@ -185,7 +253,9 @@ export function ComputerPreviewSurface({
     };
   }, []);
 
-  const hasImage = Boolean(frameUrl);
+  const privacyState = isPrivacyRedactedState(state);
+  const redacted = privacyMask || privacyState;
+  const hasImage = !redacted && Boolean(frameUrl);
   const ended = isPreviewEnded(state);
   const dimFrame = hasImage && shouldDimPreviewFrame(state);
   const pill = statusPillSpec(state, delayed);
@@ -223,6 +293,8 @@ export function ComputerPreviewSurface({
           {subtitle ? <span className="cpv-window-subtitle">{subtitle}</span> : null}
         </div>
 
+        <div className="cpv-drag-region" aria-hidden="true" />
+
         <div className="cpv-status-pill" role="status" aria-live="polite">
           {pill.spinning ? (
             <Loader2 size={12} className="cpv-spin" aria-hidden="true" />
@@ -243,6 +315,7 @@ export function ComputerPreviewSurface({
                 alt={`${displayDevice} 实时画面`}
                 draggable={false}
                 onLoad={onFrameLoad}
+                onError={onFrameError}
               />
               {pointerMark && !dimFrame ? (
                 <div
@@ -259,7 +332,17 @@ export function ComputerPreviewSurface({
           </div>
         ) : null}
 
-        {dimFrame ? (
+        {redacted ? (
+          <div className="cpv-dim-scrim is-opaque">
+            {privacyState && placeholder ? (
+              <div className="cpv-placeholder">
+                <PlaceholderIcon kind={placeholder.icon} spinning={placeholder.spinning} />
+                <p className="cpv-placeholder-title">{placeholder.title}</p>
+                {placeholder.detail ? <p className="cpv-placeholder-detail">{placeholder.detail}</p> : null}
+              </div>
+            ) : null}
+          </div>
+        ) : dimFrame ? (
           <div className="cpv-dim-scrim">
             {placeholder ? (
               <div className="cpv-placeholder">
@@ -323,13 +406,13 @@ export function ComputerPreviewSurface({
               type="button"
               className={`cpv-action-btn is-stop${state.isStopping ? " is-stopping" : ""}`}
               disabled={state.isStopping}
-              aria-label={state.isStopping ? "正在停止" : "停止"}
+              aria-label={state.isStopping ? (state.stopAccepted ? "已请求停止" : "正在停止") : "停止"}
               onClick={onStop}
             >
               {state.isStopping ? (
                 <>
                   <Loader2 size={16} className="cpv-spin" aria-hidden="true" />
-                  <span>正在停止…</span>
+                  <span>{state.stopAccepted ? "已请求停止…" : "正在停止…"}</span>
                 </>
               ) : (
                 <>
@@ -351,8 +434,13 @@ export interface ComputerPreviewViewerProps {
   taskId: string;
   deviceId?: string;
   deviceName?: string;
+  devicePlatform?: ComputerDevicePlatform;
   onClose: () => void;
   onCancelTask?: (taskId: string) => Promise<unknown>;
+  onCheckTaskStatus?: (taskId: string) => Promise<string | undefined>;
+  onCheckSession?: () => Promise<SessionCheckResult>;
+  stopRequestTimeoutMs?: number;
+  stopConfirmTimeoutMs?: number;
   createSocket?: (url: string) => SocketLike;
 }
 
@@ -360,14 +448,20 @@ export function ComputerPreviewViewer({
   taskId,
   deviceId,
   deviceName,
+  devicePlatform,
   onClose,
   onCancelTask,
+  onCheckTaskStatus,
+  onCheckSession,
+  stopRequestTimeoutMs,
+  stopConfirmTimeoutMs,
   createSocket,
 }: ComputerPreviewViewerProps) {
+  const [isHidden, setIsHidden] = useState(() => isDocumentHidden());
   const [state, dispatch] = useReducer(
     reduceComputerPreviewState,
-    { taskId, deviceId, deviceName },
-    (init) => createComputerPreviewState(init),
+    { taskId, deviceId, deviceName, devicePlatform },
+    (init) => createComputerPreviewState({ ...init, linkPhase: isDocumentHidden() ? "idle" : "connecting" }),
   );
   const [frameUrl, setFrameUrl] = useState<string | undefined>(undefined);
   const [delayed, setDelayed] = useState(false);
@@ -380,6 +474,7 @@ export function ComputerPreviewViewer({
   }, []);
 
   // 仅保留最新帧的离线解码控制与 blob URL 生命周期管理
+  const streamRef = useRef<ComputerPreviewStream | null>(null);
   const ownedBlobUrlsRef = useRef(new Set<string>());
   const staleBlobUrlsRef = useRef(new Set<string>());
   const displayedUrlRef = useRef<string | undefined>(undefined);
@@ -387,6 +482,27 @@ export function ComputerPreviewViewer({
   const decodingRef = useRef<{ url: string; img: HTMLImageElement; epoch: number; deviceId?: string } | null>(null);
   const pendingFrameRef = useRef<{ frame: ViewerFrame; epoch: number; deviceId?: string } | null>(null);
   const disposedRef = useRef(false);
+  const stopAbortRef = useRef<AbortController | null>(null);
+  const stopRequestTimerRef = useRef<number | undefined>(undefined);
+  const stopConfirmTimerRef = useRef<number | undefined>(undefined);
+  const stopAttemptRef = useRef(0);
+  const lastResyncAtRef = useRef<number | undefined>(undefined);
+  const notifiedExpiredRef = useRef(false);
+
+  const clearStopTimers = useCallback(() => {
+    if (stopRequestTimerRef.current !== undefined) {
+      window.clearTimeout(stopRequestTimerRef.current);
+      stopRequestTimerRef.current = undefined;
+    }
+    if (stopConfirmTimerRef.current !== undefined) {
+      window.clearTimeout(stopConfirmTimerRef.current);
+      stopConfirmTimerRef.current = undefined;
+    }
+    if (stopAbortRef.current) {
+      stopAbortRef.current.abort();
+      stopAbortRef.current = null;
+    }
+  }, []);
 
   const revokeUrl = useCallback((url: string) => {
     if (!ownedBlobUrlsRef.current.delete(url)) return;
@@ -423,6 +539,18 @@ export function ComputerPreviewViewer({
     staleBlobUrlsRef.current.clear();
     setFrameUrl(undefined);
   }, [cancelInFlightDecode]);
+
+  const handleDecodeFailure = useCallback(() => {
+    if (disposedRef.current || stateRef.current.viewerStatus !== "live") return;
+    clearDisplayedFrame();
+    dispatchState({ type: "frame_cleared" });
+    const now = Date.now();
+    if (lastResyncAtRef.current === undefined || now - lastResyncAtRef.current >= RESYNC_MIN_INTERVAL_MS) {
+      if (streamRef.current?.requestResync()) {
+        lastResyncAtRef.current = now;
+      }
+    }
+  }, [clearDisplayedFrame, dispatchState]);
 
   const startDecode = useCallback(
     (frame: ViewerFrame, expectedDeviceId: string | undefined, epoch: number) => {
@@ -464,6 +592,9 @@ export function ComputerPreviewViewer({
           setDelayed(false);
         } else {
           revokeUrl(url);
+          if (!ok && stateRef.current.viewerStatus === "live" && stateRef.current.deviceId === expectedDeviceId) {
+            handleDecodeFailure();
+          }
         }
         const next = pendingFrameRef.current;
         if (next) {
@@ -483,7 +614,7 @@ export function ComputerPreviewViewer({
       img.onerror = () => finish(false);
       img.src = url;
     },
-    [dispatchState, revokeUrl],
+    [dispatchState, handleDecodeFailure, revokeUrl],
   );
 
   const enqueueFrame = useCallback(
@@ -508,6 +639,8 @@ export function ComputerPreviewViewer({
 
   const cleanupResources = useCallback(() => {
     disposedRef.current = true;
+    stopAttemptRef.current += 1;
+    clearStopTimers();
     decodeEpochRef.current += 1;
     pendingFrameRef.current = null;
     if (decodingRef.current) {
@@ -521,23 +654,24 @@ export function ComputerPreviewViewer({
     }
     ownedBlobUrlsRef.current.clear();
     staleBlobUrlsRef.current.clear();
-  }, []);
-
-  const streamRef = useRef<ComputerPreviewStream | null>(null);
+  }, [clearStopTimers]);
 
   useEffect(() => {
     disposedRef.current = false;
+    notifiedExpiredRef.current = false;
+    lastResyncAtRef.current = undefined;
     let unsubscribe: (() => void) | null = null;
     let delayTicker: number | undefined;
 
-    const isPageHidden = () =>
-      typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden");
-
-    const stopActiveStream = (markIdle: boolean) => {
+    const clearDelayTicker = () => {
       if (delayTicker !== undefined) {
         window.clearInterval(delayTicker);
         delayTicker = undefined;
       }
+    };
+
+    const stopActiveStream = (markIdle: boolean) => {
+      clearDelayTicker();
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;
@@ -554,11 +688,14 @@ export function ComputerPreviewViewer({
       }
     };
 
+    const checkSession = onCheckSession ?? (!createSocket ? defaultCheckSession : undefined);
+
     const startActiveStream = () => {
       if (disposedRef.current || streamRef.current || isPreviewEnded(stateRef.current)) return;
       const stream = new ComputerPreviewStream({
         taskId,
         createSocket,
+        checkSession,
       });
       streamRef.current = stream;
 
@@ -567,7 +704,30 @@ export function ComputerPreviewViewer({
         switch (event.type) {
           case "link":
             dispatchState({ type: "link", phase: event.phase, code: event.code, now: at });
+            if (event.phase === "closed" && event.code === CLOSE_UNAUTHORIZED) {
+              stopAttemptRef.current += 1;
+              clearStopTimers();
+              stopActiveStream(false);
+              clearDisplayedFrame();
+              setStopError("");
+              setDelayed(false);
+              if (!notifiedExpiredRef.current) {
+                notifiedExpiredRef.current = true;
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(new Event("nex-session-expired"));
+                }
+              }
+              break;
+            }
+            if (event.phase === "reconnecting" && event.code === CLOSE_TRY_AGAIN) {
+              clearDisplayedFrame();
+              setDelayed(false);
+              break;
+            }
             if (isPreviewEnded(stateRef.current)) {
+              stopAttemptRef.current += 1;
+              clearStopTimers();
+              clearDelayTicker();
               setStopError("");
               setDelayed(false);
               cancelInFlightDecode();
@@ -584,10 +744,16 @@ export function ComputerPreviewViewer({
               const deviceChanged = Boolean(
                 incomingDeviceId && stateRef.current.deviceId && incomingDeviceId !== stateRef.current.deviceId,
               );
+              const privacyPaused =
+                event.message.status === "paused" &&
+                (event.message.reason === "screen_locked" || event.message.reason === "permission");
+              const sessionLost = event.message.status === "ended" && event.message.reason === "session_lost";
               clearsFrame =
                 deviceChanged ||
                 event.message.status === "waiting" ||
-                event.message.status === "unsupported";
+                event.message.status === "unsupported" ||
+                privacyPaused ||
+                sessionLost;
               cancelsDecode =
                 clearsFrame ||
                 event.message.status === "paused" ||
@@ -600,6 +766,9 @@ export function ComputerPreviewViewer({
               cancelInFlightDecode();
             }
             if (isPreviewEnded(stateRef.current)) {
+              stopAttemptRef.current += 1;
+              clearStopTimers();
+              clearDelayTicker();
               setStopError("");
               setDelayed(false);
             } else if (event.message.type === "tick") {
@@ -609,6 +778,9 @@ export function ComputerPreviewViewer({
           }
           case "frame":
             enqueueFrame(event.frame);
+            break;
+          case "frame_invalid":
+            handleDecodeFailure();
             break;
         }
       });
@@ -620,19 +792,56 @@ export function ComputerPreviewViewer({
       }, 1_000);
     };
 
+    const hideViewer = () => {
+      if (disposedRef.current) return;
+      setIsHidden(true);
+      clearDisplayedFrame();
+      dispatchState({ type: "frame_cleared" });
+      stopActiveStream(true);
+    };
+
     const onVisibilityChange = () => {
       if (disposedRef.current) return;
-      if (isPageHidden()) {
-        stopActiveStream(true);
+      if (isDocumentHidden()) {
+        hideViewer();
       } else {
+        setIsHidden(false);
         startActiveStream();
       }
+    };
+
+    const onPageHide = () => {
+      hideViewer();
+    };
+
+    const onSessionExpired = () => {
+      if (disposedRef.current) return;
+      notifiedExpiredRef.current = true;
+      stopAttemptRef.current += 1;
+      clearStopTimers();
+      stopActiveStream(false);
+      clearDisplayedFrame();
+      setStopError("");
+      setDelayed(false);
+      dispatchState({ type: "link", phase: "closed", code: CLOSE_UNAUTHORIZED, now: Date.now() });
     };
 
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibilityChange);
     }
-    if (!isPageHidden()) {
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", onPageHide);
+      window.addEventListener("nex-session-expired", onSessionExpired);
+    }
+    if (isDocumentHidden()) {
+      setIsHidden(true);
+      clearDisplayedFrame();
+      dispatchState({ type: "frame_cleared" });
+      if (!isPreviewEnded(stateRef.current) && stateRef.current.linkPhase !== "idle") {
+        dispatchState({ type: "link", phase: "idle", now: Date.now() });
+      }
+    } else {
+      setIsHidden(false);
       startActiveStream();
     }
 
@@ -640,10 +849,25 @@ export function ComputerPreviewViewer({
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", onPageHide);
+        window.removeEventListener("nex-session-expired", onSessionExpired);
+      }
       stopActiveStream(false);
       cleanupResources();
     };
-  }, [taskId, createSocket, enqueueFrame, cancelInFlightDecode, clearDisplayedFrame, cleanupResources, dispatchState]);
+  }, [
+    taskId,
+    createSocket,
+    onCheckSession,
+    enqueueFrame,
+    handleDecodeFailure,
+    cancelInFlightDecode,
+    clearDisplayedFrame,
+    clearStopTimers,
+    cleanupResources,
+    dispatchState,
+  ]);
 
   // 点击标记按契约时长 PREVIEW_POINTER_MARK_MS 到期自动清除
   const pointerCallId = state.pointerMark?.callId;
@@ -667,18 +891,120 @@ export function ComputerPreviewViewer({
     onClose();
   }, [cleanupResources, onClose]);
 
+  const reconcileTerminalTask = useCallback(
+    async (attempt: number): Promise<boolean> => {
+      const checkStatus = onCheckTaskStatus ?? (!onCancelTask ? defaultCheckTaskStatus : undefined);
+      if (!checkStatus) return false;
+      let status: string | undefined;
+      try {
+        status = await checkStatus(taskId);
+      } catch {
+        return false;
+      }
+      if (disposedRef.current || stopAttemptRef.current !== attempt || stateRef.current.viewerStatus === "ended") {
+        return true;
+      }
+      const reason = terminalEndReason(status);
+      if (!reason) return false;
+      dispatchState({
+        type: "message",
+        message: { type: "state", taskId, status: "ended", reason },
+        now: Date.now(),
+      });
+      cancelInFlightDecode();
+      setStopError("");
+      setDelayed(false);
+      streamRef.current?.stop();
+      stopAttemptRef.current += 1;
+      clearStopTimers();
+      return true;
+    },
+    [cancelInFlightDecode, clearStopTimers, dispatchState, onCancelTask, onCheckTaskStatus, taskId],
+  );
+
   const handleStop = useCallback(() => {
     if (stateRef.current.viewerStatus === "ended" || stateRef.current.isStopping) return;
+    const attempt = ++stopAttemptRef.current;
+    clearStopTimers();
     setStopError("");
-    dispatchState({ type: "stopping", stopping: true });
-    const cancel = onCancelTask ?? ((id: string) => api("cancel", { taskId: id }));
-    void cancel(taskId).catch((error: unknown) => {
-      if (disposedRef.current || stateRef.current.viewerStatus === "ended") return;
-      dispatchState({ type: "stopping", stopping: false });
-      const message = error instanceof Error && error.message.trim() ? error.message : "停止失败，请重试";
-      setStopError(message);
-    });
-  }, [dispatchState, onCancelTask, taskId]);
+    dispatchState({ type: "stopping", stopping: true, accepted: false });
+
+    const controller = new AbortController();
+    stopAbortRef.current = controller;
+    let settled = false;
+
+    const isStale = () =>
+      disposedRef.current || stopAttemptRef.current !== attempt || stateRef.current.viewerStatus === "ended";
+
+    const failStop = async (error: unknown, timedOut: boolean) => {
+      if (isStale()) return;
+      if (timedOut) {
+        const ended = await reconcileTerminalTask(attempt);
+        if (ended || isStale()) return;
+      }
+      dispatchState({ type: "stopping", stopping: false, accepted: false });
+      setStopError(timedOut ? "停止请求超时，请重试" : userErrorText(error, "停止失败，请重试"));
+    };
+
+    const requestTimeout = stopRequestTimeoutMs ?? STOP_REQUEST_TIMEOUT_MS;
+    stopRequestTimerRef.current = window.setTimeout(() => {
+      stopRequestTimerRef.current = undefined;
+      if (settled || isStale()) return;
+      settled = true;
+      controller.abort();
+      if (stopAbortRef.current === controller) {
+        stopAbortRef.current = null;
+      }
+      void failStop(undefined, true);
+    }, requestTimeout);
+
+    const cancel = onCancelTask ?? ((id: string) => api("cancel", { taskId: id }, controller.signal));
+    void cancel(taskId).then(
+      () => {
+        if (settled || isStale()) return;
+        settled = true;
+        if (stopRequestTimerRef.current !== undefined) {
+          window.clearTimeout(stopRequestTimerRef.current);
+          stopRequestTimerRef.current = undefined;
+        }
+        if (stopAbortRef.current === controller) {
+          stopAbortRef.current = null;
+        }
+        dispatchState({ type: "stopping", stopping: true, accepted: true });
+
+        const confirmTimeout = stopConfirmTimeoutMs ?? STOP_CONFIRM_TIMEOUT_MS;
+        stopConfirmTimerRef.current = window.setTimeout(() => {
+          stopConfirmTimerRef.current = undefined;
+          if (isStale()) return;
+          void reconcileTerminalTask(attempt).then((ended) => {
+            if (ended || isStale()) return;
+            dispatchState({ type: "stopping", stopping: false, accepted: false });
+            setStopError("已发送停止请求，设备尚未确认停止，可重试。");
+          });
+        }, confirmTimeout);
+      },
+      (error: unknown) => {
+        if (settled || isStale()) return;
+        settled = true;
+        if (stopRequestTimerRef.current !== undefined) {
+          window.clearTimeout(stopRequestTimerRef.current);
+          stopRequestTimerRef.current = undefined;
+        }
+        if (stopAbortRef.current === controller) {
+          stopAbortRef.current = null;
+        }
+        void failStop(error, false);
+      },
+    );
+  }, [
+    clearStopTimers,
+    dispatchState,
+    onCancelTask,
+    reconcileTerminalTask,
+    stopConfirmTimeoutMs,
+    stopRequestTimeoutMs,
+    taskId,
+  ]);
 
   const visiblePointer = activePointerMark(state, Date.now());
 
@@ -688,8 +1014,10 @@ export function ComputerPreviewViewer({
       frameUrl={frameUrl}
       delayed={delayed}
       pointerMark={visiblePointer}
+      privacyMask={isHidden}
       stopError={stopError}
       onFrameLoad={handleFrameLoad}
+      onFrameError={handleDecodeFailure}
       onStop={handleStop}
       onClose={handleClose}
     />
