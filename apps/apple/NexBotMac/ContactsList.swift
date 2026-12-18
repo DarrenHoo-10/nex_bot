@@ -15,6 +15,7 @@ struct ContactsList: View {
     @Environment(ContactPreferences.self) private var preferences
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @FocusState private var searchFocused: Bool
+    @State private var botSearchOpen = false
     @State private var focusSearchOnOpen = false
     @State private var searchKeyboard = ConversationSearchKeyboard()
     @State private var searchArrows = SearchArrowKeyMonitor()
@@ -51,25 +52,19 @@ struct ContactsList: View {
                     .transition(.opacity)
                 }
             } else {
-                searchRow
-                VStack(spacing: collapsed ? 2 : 2) {
-                    WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: collapsed,
-                                        summary: workspace.state?.todoSummary) { ui.page = .todos }
-                    WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: collapsed) {
-                        ui.page = .library
+                if collapsed {
+                    searchRow
+                    VStack(spacing: 2) {
+                        WorkspaceRailButton(title: "待办", symbol: "checklist", active: ui.page == .todos, collapsed: true,
+                                            summary: workspace.state?.todoSummary) { ui.page = .todos }
+                        WorkspaceRailButton(title: "知识库", symbol: "books.vertical", active: ui.page == .library, collapsed: true) {
+                            ui.page = .library
+                        }
                     }
-                }
-                .disabled(workspace.state == nil)
-                if !collapsed {
-                    HStack {
-                        Text("Bot")
-                        Spacer()
-                        Text("\(workspace.bots.count)").monospacedDigit()
-                    }
-                    .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, WorkspaceDirectory.labelInset)
-                    .frame(minHeight: WorkspaceDirectory.labelHeight)
-                    .padding(.top, WorkspaceDirectory.gap)
+                    .disabled(workspace.state == nil)
+                } else {
+                    macBotToolbar
+                        .disabled(workspace.state == nil)
                 }
 
                 if workspace.state == nil {
@@ -134,6 +129,7 @@ struct ContactsList: View {
             focusSearchOnOpen = false
             try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled, !ui.agentsVisible else { return }
+            botSearchOpen = true
             searchFocused = true
         }
         #if DEBUG
@@ -159,15 +155,28 @@ struct ContactsList: View {
             .padding(.top, 10)
             .padding(.bottom, 10)
         } else {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                RailIconButton(symbol: "sidebar.leading", label: "收起左栏") { ui.railOpen = false }
+                    .accessibilityIdentifier("rail-toggle")
                 SidebarModeSwitch(
                     active: ui.rootTab,
                     botUnread: botUnread,
                     agentWaiting: agentWaiting,
                     compact: false
-                ) { ui.selectTab($0) }
-                RailIconButton(symbol: "sidebar.leading", label: "收起左栏") { ui.railOpen = false }
-                    .accessibilityIdentifier("rail-toggle")
+                ) { next in
+                    if next != ui.rootTab { botSearchOpen = false; ui.contactSearch = "" }
+                    ui.selectTab(next)
+                }
+                RailIconButton(symbol: "plus", label: ui.agentsVisible ? "新建会话" : "新建") {
+                    if ui.agentsVisible {
+                        ui.agentTimeline = false
+                        ui.agentBoard = false
+                        ui.agentComposing = AgentNewTarget(deviceId: agents.selected?.deviceId ?? agents.devices.first(where: \.online)?.id ?? agents.devices.first?.id, cwd: agents.selected.flatMap { CliSessions.projectRoot($0) })
+                    } else {
+                        AgentUI.shared.showCreateHub = true
+                    }
+                }
+                .disabled(ui.agentsVisible && agents.devices.isEmpty)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .workspaceHeaderRow(leading: 0, trailing: 0)
@@ -175,6 +184,90 @@ struct ContactsList: View {
     }
 
     // MARK: Search & create
+
+    @ViewBuilder private var macBotToolbar: some View {
+        HStack(spacing: 5) {
+            if botSearchOpen || searching {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                    TextField("搜索会话记录", text: Bindable(ui).contactSearch)
+                        .textFieldStyle(.plain)
+                        .focusEffectDisabled()
+                        .font(Theme.font(12.5))
+                        .accessibilityLabel("搜索会话记录")
+                        .focused($searchFocused)
+                        .onSubmit { if searching { _ = searchKeyboard.handle(.enter) } }
+                        .onChange(of: searchFocused, initial: true) { _, focused in
+                            if focused {
+                                let keyboard = searchKeyboard
+                                searchArrows.install { up in keyboard.handle(up ? .up : .down) }
+                            } else {
+                                searchArrows.remove()
+                            }
+                        }
+                        .onDisappear { searchArrows.remove() }
+                        .onExitCommand { botSearchOpen = false; ui.contactSearch = ""; searchFocused = false }
+                        .onChange(of: query) { if query.count > ConversationSearch.maxLength { ui.contactSearch = String(query.prefix(ConversationSearch.maxLength)) } }
+                    if !query.isEmpty {
+                        Button { ui.contactSearch = ""; searchFocused = true } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 11.5)).foregroundStyle(Theme.muted).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                    }
+                }
+                .padding(.horizontal, 9).frame(height: 28)
+                .background(Theme.nexAgentSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
+
+                Button("取消") {
+                    botSearchOpen = false
+                    ui.contactSearch = ""
+                    searchFocused = false
+                }
+                .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.muted)
+                .buttonStyle(.plain)
+            } else {
+                macBotPill(title: "待办", symbol: "checklist", count: workspace.state?.todoSummary?.total ?? 0, attention: workspace.state?.todoSummary?.attention == true, active: ui.page == .todos) {
+                    ui.page = .todos
+                }
+                macBotPill(title: "知识库", symbol: "books.vertical", count: 0, attention: false, active: ui.page == .library) {
+                    ui.page = .library
+                }
+                Spacer(minLength: 4)
+                Button {
+                    botSearchOpen = true
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundStyle(Theme.muted)
+                        .frame(width: 28, height: 28).contentShape(Circle())
+                }
+                .buttonStyle(TonePressStyle(.icon)).help("搜索会话记录").accessibilityLabel("搜索会话记录")
+            }
+        }
+        .frame(minHeight: 36)
+        .padding(.vertical, 2)
+    }
+
+    private func macBotPill(title: String, symbol: String, count: Int, attention: Bool, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 11.5)).foregroundStyle(Theme.muted)
+                Text(title).font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                if count > 0 {
+                    Text(count > 99 ? "99+" : "\(count)")
+                        .font(Theme.font(10.5, weight: .semibold)).monospacedDigit()
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .foregroundStyle(attention ? Theme.approval : Theme.muted)
+                        .background((attention ? Theme.approval.opacity(0.16) : Theme.foreground.opacity(0.08)), in: Capsule())
+                }
+                Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.muted)
+            }
+            .padding(.horizontal, 9).frame(height: 28)
+            .background(active ? Theme.foreground.opacity(0.11) : Theme.foreground.opacity(0.06), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
 
     @ViewBuilder private var searchRow: some View {
         if collapsed {
@@ -265,6 +358,7 @@ struct ContactsList: View {
                     initial: initial,
                     connected: connected,
                     appearanceRaw: $appearanceRaw,
+                    agents: agents,
                     openSettings: { ui.openSettings() },
                     logout: {
                         ui.accountMenuOpen = false

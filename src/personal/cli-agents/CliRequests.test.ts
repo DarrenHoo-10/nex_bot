@@ -104,6 +104,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
   localStorage.clear();
+  localStorage.setItem("nexagent.timeSort", "0");
   for (const mock of Object.values(fixture)) mock.mockReset();
   fixture.fetchItems.mockResolvedValue({ items: [], more: false });
   fixture.answerRequest.mockResolvedValue({ outcome: "answered" });

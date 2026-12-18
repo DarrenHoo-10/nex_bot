@@ -7,6 +7,8 @@ struct AccountMenu: View {
     let initial: String
     let connected: Bool
     @Binding var appearanceRaw: String
+    let agents: CliAgentsModel
+    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     let openSettings: () -> Void
     let logout: () -> Void
 
@@ -63,6 +65,34 @@ struct AccountMenu: View {
             .padding(.leading, 10)
             .padding(.trailing, 4)
             .frame(minHeight: 42)
+
+            Toggle(isOn: Binding(
+                get: { agents.notificationsOn },
+                set: { next in
+                    Task {
+                        if !next { agents.setNotifications(false) }
+                        else { agents.setNotifications(await AgentNotifier.requestAuthorization()) }
+                    }
+                }
+            )) {
+                HStack(spacing: 10) {
+                    Image(systemName: "bell").font(.system(size: 14)).foregroundStyle(Theme.muted).frame(width: 18)
+                    Text("会话通知").font(Theme.font(13.5)).foregroundStyle(Theme.foreground)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .padding(.horizontal, 10).frame(minHeight: 34)
+
+            Toggle(isOn: $companionsEnabled) {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles").font(.system(size: 14)).foregroundStyle(Theme.muted).frame(width: 18)
+                    Text("Claude 玩宠").font(Theme.font(13.5)).foregroundStyle(Theme.foreground)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .padding(.horizontal, 10).frame(minHeight: 34)
 
             Hairline().padding(.vertical, 4).padding(.horizontal, 6)
 

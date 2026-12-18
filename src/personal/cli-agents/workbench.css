@@ -496,15 +496,27 @@
 .na-context-detail[data-level="full"] .na-context-bar span{background:#c2410c}
 .na-context-detail small{color:var(--na-muted);font-size:11.5px;font-variant-numeric:tabular-nums}
 
-/* Plan A: compact desktop device scope trigger & popover */
-.na-stage .cli-app .na-device-trigger{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:150px;min-height:26px;padding:2px 7px;border:0;border-radius:7px;background:color-mix(in srgb,var(--na-ink) 5%,transparent);color:var(--na-ink);font-size:12px;font-weight:580;cursor:pointer}
-.na-stage .cli-app .na-device-trigger:is(:hover,[aria-expanded="true"]){background:var(--na-hover)}
-.na-stage .cli-app .na-device-trigger>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.na-stage .cli-app .na-device-trigger>svg{flex:none;color:var(--na-muted)}
-.na-device-dot{display:inline-block;width:6px;height:6px;border-radius:50%;flex:none;background:var(--na-muted);opacity:.55}
+/* Unified desktop/mobile Plan A session list controls */
+.na-stage .cli-app .cli-list .na-nav-tools{min-height:36px;padding:2px 0 4px;gap:5px;flex-wrap:nowrap}
+.na-stage .cli-app .cli-list .na-nav-icons{gap:3px;align-items:center}
+.na-stage .cli-app .cli-list .na-tasks-entry{display:inline-flex;align-items:center;gap:5px;width:auto;min-height:28px;padding:0 9px;border:0;border-radius:999px;background:color-mix(in srgb,var(--na-ink) 6.5%,transparent);color:var(--na-ink);font-size:12px;font-weight:580;white-space:nowrap;flex:none;cursor:pointer}
+.na-stage .cli-app .cli-list .na-tasks-entry:hover{background:var(--na-hover)}
+.na-stage .cli-app .cli-list .na-mode-seg{display:inline-flex;align-items:center;padding:2px;border-radius:8px;background:color-mix(in srgb,var(--na-ink) 6%,transparent);border:1px solid var(--na-line);flex:none}
+.na-stage .cli-app .cli-list .na-mode-seg button{min-height:22px;padding:2px 7px;border:0;border-radius:6px;background:transparent;color:var(--na-muted);font-size:11px;font-weight:550;line-height:1.2;white-space:nowrap;cursor:pointer}
+.na-stage .cli-app .cli-list .na-mode-seg button[aria-pressed="true"]{background:var(--na-paper);color:var(--na-ink);box-shadow:0 1px 2px rgba(20,18,14,.1)}
+.na-stage .cli-app .cli-list .na-device-pills{display:flex;align-items:center;gap:5px;padding:1px 0 5px;overflow-x:auto;scrollbar-width:none;cursor:grab;user-select:none}
+.na-stage .cli-app .cli-list .na-device-pills.is-dragging,.na-stage .cli-app .cli-list .na-device-pills.is-dragging button{cursor:grabbing}
+.na-stage .cli-app .cli-list .na-device-pills::-webkit-scrollbar{display:none}
+.na-stage .cli-app .cli-list .na-device-pills button{display:inline-flex;align-items:center;gap:4px;flex:none;min-height:24px;padding:0 8px;border:0;border-radius:999px;background:color-mix(in srgb,var(--na-ink) 6%,transparent);color:var(--na-muted);font-size:11px;font-weight:550;white-space:nowrap;cursor:pointer}
+.na-stage .cli-app .cli-list .na-device-pills button:hover{background:var(--na-hover);color:var(--na-ink)}
+.na-stage .cli-app .cli-list .na-device-pills button small{font-size:10px;font-variant-numeric:tabular-nums;opacity:.72}
+.na-stage .cli-app .cli-list .na-device-pills button[aria-pressed="true"]{background:var(--na-ink);color:var(--na-paper)}
+.na-device-dot{display:inline-block;width:5.5px;height:5.5px;border-radius:50%;flex:none;background:var(--na-muted);opacity:.55}
 .na-device-dot[data-online="1"]{background:#259560;opacity:1}
-.na-device-menu{width:200px}
-.na-device-menu button{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.na-device-menu button[aria-checked="true"]{background:var(--na-soft,color-mix(in srgb,var(--na-ink,currentColor) 8%,transparent));font-weight:600}
-.na-device-menu button small{padding:0;font-size:11px;font-variant-numeric:tabular-nums;color:inherit;opacity:.7}
-.na-device-menu-name{display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.na-stage .cli-app .cli-list .na-folder strong{flex:0 1 auto}
+.na-stage .cli-app .cli-list .na-folder .na-folder-new{margin-inline-start:auto}
+.na-stage .cli-app .cli-list .na-folder:not(:has(.na-folder-new)) .na-project-more{margin-inline-start:auto}
+.na-stage .cli-app .cli-list .na-folder-dev{font-size:11px;color:var(--na-muted);opacity:.78;white-space:nowrap;flex:none}
+.na-stage .cli-app .cli-list .na-folder-count{font-size:10.5px;font-variant-numeric:tabular-nums;color:var(--na-muted);background:color-mix(in srgb,var(--na-ink) 6%,transparent);padding:1px 6px;border-radius:999px;flex:none}
+.na-stage .cli-app .cli-list .na-manage-projects-link{display:flex;align-items:center;justify-content:center;gap:4px;width:100%;min-height:30px;margin-top:4px;border:0;border-radius:8px;background:transparent;color:var(--na-muted);font-size:11.5px;cursor:pointer}
+.na-stage .cli-app .cli-list .na-manage-projects-link:hover{background:var(--na-hover);color:var(--na-ink)}

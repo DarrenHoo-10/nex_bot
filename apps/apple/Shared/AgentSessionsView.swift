@@ -484,12 +484,9 @@ struct AgentSessionList: View {
     #if os(iOS)
     @AppStorage("nexagent.mobileTimeSort") private var byTime = true
     #else
-    @AppStorage("nexagent.timeSort") private var byTime = false
+    @AppStorage("nexagent.timeSort") private var byTime = true
     #endif
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
-    #if os(macOS)
-    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
-    #endif
 
     @State private var searchOpen = false
     @State private var filter = ""
@@ -994,88 +991,75 @@ struct AgentSessionList: View {
         }
         .padding(.vertical, 2)
         #else
-        HStack(spacing: 4) {
-            if !single && !archivedMode && !deviceOptions.isEmpty {
-                let activeName = activeDeviceID.flatMap { id in deviceOptions.first(where: { $0.id == id })?.device.name } ?? "全部设备"
-                Menu {
-                    Button { selectedDeviceID = nil } label: {
-                        if activeDeviceID == nil { Label("全部设备 (\(totalCount))", systemImage: "checkmark") }
-                        else { Text("全部设备 (\(totalCount))") }
-                    }
-                    Divider()
-                    ForEach(deviceOptions) { option in
-                        let title = "\(option.device.name)\(option.device.online ? "" : " · 离线") (\(option.count))"
-                        Button { selectedDeviceID = option.id } label: {
-                            if activeDeviceID == option.id { Label(title, systemImage: "checkmark") }
-                            else { Text(title) }
+        HStack(spacing: 5) {
+            if searchOpen {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
+                    searchFieldInput
+                    if !filter.isEmpty {
+                        Button { filter = ""; searchFocused = true } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(activeName).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                    }
-                    .font(Theme.font(11.5, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Theme.nexAgentInk.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("按设备筛选")
+                .padding(.horizontal, 9).frame(height: 28)
+                .background(Theme.nexAgentSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
+
+                Button("取消") {
+                    searchOpen = false
+                    filter = ""
+                    searchFocused = false
+                }
+                .font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.nexAgentMuted)
+                .buttonStyle(.plain)
             } else {
-                Text(archivedMode ? "已归档" : byTime ? "按时间" : "会话目录")
-                    .font(Theme.font(11.5, weight: .semibold))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .foregroundStyle(Theme.nexAgentMuted)
-            }
-            Spacer(minLength: 0)
-            Menu {
-                Button {
-                    companionsEnabled.toggle()
-                } label: {
-                    if companionsEnabled {
-                        Label("Claude 玩宠", systemImage: "checkmark")
-                    } else {
-                        Text("Claude 玩宠")
+                if !archivedMode, let onBoard {
+                    let waiting = model.attention?.needsYou ?? model.waitingCount
+                    let open = waiting == 0 ? model.openTaskCount : 0
+                    Button(action: onBoard) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checklist").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
+                            Text("任务").font(Theme.font(12, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                            if waiting > 0 || open > 0 {
+                                Text("\(waiting > 0 ? waiting : open)")
+                                    .font(Theme.font(10.5, weight: .semibold)).monospacedDigit()
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .foregroundStyle(waiting > 0 ? Theme.approval : Theme.nexAgentMuted)
+                                    .background((waiting > 0 ? Theme.approval.opacity(0.16) : Theme.nexAgentInk.opacity(0.08)), in: Capsule())
+                            }
+                            Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                        }
+                        .padding(.horizontal, 9).frame(height: 28)
+                        .background(boardSelected ? Theme.nexAgentSelected : Theme.nexAgentInk.opacity(0.06), in: Capsule())
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(archivedMode ? "已归档" : byTime ? "最近" : "目录")
+                        .font(Theme.font(11.5, weight: .semibold))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .padding(.leading, 4)
                 }
-            } label: {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 13))
-                    .foregroundStyle(companionsEnabled ? Theme.nexAgentInk : Theme.nexAgentMuted)
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
-            }
-            #if os(macOS)
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            #endif
-            .help("Claude 玩宠")
-            .accessibilityLabel("Claude 玩宠")
-            toolbarIcon("clock", label: byTime ? "恢复项目目录" : "按时间排序", active: byTime) {
-                byTime.toggle()
-            }
-            if (single || activeDeviceID != nil), !archivedMode, let deviceId = deviceID {
-                toolbarIcon("line.3.horizontal", label: "管理项目", active: false) {
-                    managingDevice = deviceId
+                Spacer(minLength: 4)
+                if !archivedMode {
+                    HStack(spacing: 1) {
+                        macModeChip("最近", active: byTime) { byTime = true }
+                        macModeChip("目录", active: !byTime) { byTime = false }
+                    }
+                    .padding(2)
+                    .background(Theme.nexAgentInk.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
                 }
-            }
-            toolbarIcon(model.notificationsOn ? "bell.fill" : "bell.slash", label: model.notificationsOn ? "关闭通知" : "开启通知", active: model.notificationsOn) {
-                Task {
-                    if model.notificationsOn { model.setNotifications(false) }
-                    else { model.setNotifications(await AgentNotifier.requestAuthorization()) }
+                toolbarIcon("magnifyingglass", label: "搜索会话", active: false) {
+                    searchOpen = true
+                    searchFocused = true
                 }
-            }
-            toolbarIcon("magnifyingglass", label: "搜索会话", active: searchOpen) {
-                if searchOpen { searchOpen = false; filter = "" }
-                else { searchOpen = true; searchFocused = true }
             }
         }
-        .padding(.leading, WorkspaceDirectory.labelInset)
-        .frame(minHeight: WorkspaceDirectory.labelHeight)
+        .frame(minHeight: 36)
         #endif
     }
 
@@ -1214,6 +1198,52 @@ struct AgentSessionList: View {
         }
         .chatPress(.row)
     }
+    #else
+    private func macModeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(Theme.font(11, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? Theme.nexAgentInk : Theme.nexAgentMuted)
+                .padding(.horizontal, 7).frame(height: 22)
+                .background(active ? Theme.nexAgentSurface : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func macDeviceScopeBar(options: [DeviceScopeOption], activeID: String?, total: Int) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                macDevicePill(name: "全部", count: total, online: nil, active: activeID == nil) { selectedDeviceID = nil }
+                ForEach(options) { option in
+                    macDevicePill(name: option.device.name, count: option.count, online: option.device.online, active: activeID == option.id) {
+                        selectedDeviceID = option.id
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func macDevicePill(name: String, count: Int, online: Bool?, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let online {
+                    Circle().fill(online ? Theme.success : Theme.offline).frame(width: 5.5, height: 5.5)
+                }
+                Text(name).lineLimit(1)
+                Text("\(count)").font(Theme.font(10)).monospacedDigit().opacity(0.72)
+            }
+            .font(Theme.font(11, weight: active ? .semibold : .medium))
+            .foregroundStyle(active ? Theme.onInk : Theme.nexAgentMuted)
+            .padding(.horizontal, 8).frame(height: 24)
+            .background(active ? Theme.nexAgentInk : Theme.nexAgentInk.opacity(0.06), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
     #endif
 
     // The directory body is split into these pieces: as one expression it is too large for the type checker.
@@ -1236,17 +1266,6 @@ struct AgentSessionList: View {
             }
         }
         #else
-            if !archivedMode {
-                Button(action: onCreate) {
-                    Label("新建会话", systemImage: "plus").font(Theme.font(13, weight: .medium))
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, minHeight: WorkspaceDirectory.actionHeight, alignment: .center)
-                        .raisedSurface(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous), fill: Theme.nexAgentSurface)
-                        .contentShape(RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
-                }
-                .buttonStyle(TonePressStyle(.button)).foregroundStyle(Theme.nexAgentInk)
-                .disabled(model.devices.isEmpty)
-            }
             if let onTimeline {
                 let waiting = model.sessions.filter { $0.online && !$0.hidden && $0.state == .waiting }.count
                 Button(action: onTimeline) {
@@ -1266,49 +1285,12 @@ struct AgentSessionList: View {
                 }
                 .buttonStyle(.plain)
             }
-            if let onBoard {
-                let openTasks = model.openTaskCount
-                Button(action: onBoard) {
-                    HStack {
-                        Label("任务", systemImage: "checklist")
-                        Spacer()
-                        if openTasks > 0 {
-                            Text("\(openTasks)").font(.caption2.weight(.semibold)).monospacedDigit()
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .foregroundStyle(Theme.nexAgentAccent).background(Theme.nexAgentSoft, in: Capsule())
-                                .accessibilityLabel("\(openTasks) 项进行中")
-                        }
-                    }
-                    .padding(.horizontal, 12).frame(minHeight: WorkspaceDirectory.navigationHeight)
-                    .background(boardSelected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
         #endif
     }
 
     /// The search field and the error, loading and empty notices under the directory header.
     @ViewBuilder
     private func directoryNotices(groupsEmpty: Bool) -> some View {
-            #if os(macOS)
-            if searchOpen {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
-                    searchFieldInput
-                    if !filter.isEmpty {
-                        Button { filter = ""; searchFocused = true } label: {
-                            Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.nexAgentMuted)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除搜索")
-                    }
-                }
-                .padding(.horizontal, 9).frame(height: 32)
-                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
-            }
-            #endif
 
             if !searchError.isEmpty {
                 Text(searchError).font(.caption2).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6)
@@ -1429,20 +1411,23 @@ struct AgentSessionList: View {
                 }
             } else if !collapsesDirectory {
                 ForEach(renderedDevices) { rendered in device(rendered, sessions: sessionsByKey, pending: pending, single: single, activeDeviceID: activeDeviceID) }
-                #if os(iOS)
                 if query.isEmpty && !archivedMode, let targetID = single ? renderedDevices.first?.id : activeDeviceID {
                     Button { managingDevice = targetID } label: {
                         HStack(spacing: 4) {
                             Text("管理项目")
                             Image(systemName: "chevron.right").font(.caption2.bold())
                         }
+                        #if os(iOS)
                         .font(.footnote).foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity, minHeight: 40)
+                        #else
+                        .font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentMuted)
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                        #endif
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
-                #endif
                 if archivedMode && archivedCount == 0 {
                     Text("没有已归档的会话")
                         .font(.caption).foregroundStyle(Theme.nexAgentMuted)
@@ -1650,11 +1635,7 @@ struct AgentSessionList: View {
         let order = (byTime || collapsesDirectory) ? [:] : projectOrder
         let renderedDevices: [RenderedDevice] = (byTime || collapsesDirectory) ? [] : scopedGroups.map { group in
             let deviceNodeId = "dev:\(group.device.id)"
-            #if os(iOS)
             let hideDevice = true
-            #else
-            let hideDevice = single || activeDeviceID != nil
-            #endif
             // Searching overrides collapse in isClosed. Hidden device headers stay expanded.
             if !hideDevice && isClosed(deviceNodeId) {
                 return RenderedDevice(group: group, nodeId: deviceNodeId, folders: [])
@@ -1767,6 +1748,9 @@ struct AgentSessionList: View {
                 }
                 #else
                 directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount)
+                if !single && !list.deviceOptions.isEmpty && !archivedMode && model.loaded {
+                    macDeviceScopeBar(options: list.deviceOptions, activeID: list.activeDeviceID, total: list.totalListedCount)
+                }
                 #endif
 
                 directoryNotices(groupsEmpty: groups.isEmpty)
@@ -2280,11 +2264,7 @@ struct AgentSessionList: View {
     private func device(_ rendered: RenderedDevice, sessions: [CliSessionKey: CliSession], pending: [CliSessionKey: Int], single: Bool, activeDeviceID: String? = nil) -> some View {
         let group = rendered.group
         let deviceNodeId = rendered.nodeId
-        #if os(iOS)
         let hideHeader = true
-        #else
-        let hideHeader = single || activeDeviceID != nil
-        #endif
         return directoryStack(spacing: 4) {
             if !hideHeader {
                 #if os(iOS)
@@ -2491,6 +2471,10 @@ struct AgentSessionList: View {
             }
             .buttonStyle(.plain)
             Text(folder.label).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+            if showDevice {
+                Text("· \(group.device.name)\(group.device.online ? "" : " (离线)")")
+                    .font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).opacity(0.8).lineLimit(1)
+            }
             Spacer()
             #endif
             if !archivedMode && !folder.scratch && !folder.cwd.isEmpty {

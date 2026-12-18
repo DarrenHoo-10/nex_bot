@@ -2,8 +2,7 @@ import { usePhoneWidth } from "./use-phone-width";
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, CheckCheck, AlignJustify, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Clock3, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
-import { CompanionsMenu } from "./CompanionsMenu";
+import { AlignJustify, Archive, ArchiveRestore, CheckCheck, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, Fingerprint, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, ListChecks } from "lucide-react";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
@@ -124,7 +123,7 @@ function readOrderMap(key:string):OrderMap{
 function writeOrderMap(key:string,order:OrderMap){try{localStorage.setItem(key,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(key:string, fallback:boolean){try{const v=localStorage.getItem(key);return v===null?fallback:v==="1"}catch{return fallback}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,active=true,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListProps) {
+export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,reloadSessions,back,active=true,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListProps) {
   const review=useReview();
   const narrow = usePhoneWidth();
   const wbActions = review ? undefined : onWorkbenchAction;
@@ -140,12 +139,14 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   const [searchOpen,setSearchOpen]=useState(false);
   /** sessions whose conversation matches the search, with the matching line */
   const [contentHits,setContentHits]=useState<ReadonlyMap<CliSessionKey,string>>(()=>new Map());
-  /** Recent activity. Phones default to recent; desktop defaults to directory. */
-  const [desktopByTime,setDesktopByTime]=useState(()=>readTimeSort(TIME_KEY,false));
+  /** Recent activity. Both desktop and mobile default to recent. */
+  const [desktopByTime,setDesktopByTime]=useState(()=>readTimeSort(TIME_KEY,true));
   const [mobileByTime,setMobileByTime]=useState(()=>readTimeSort(MOBILE_TIME_KEY,true));
   const byTime=narrow?mobileByTime:desktopByTime;
   const [deviceFilter,setDeviceFilter]=useState<string|null>(null);
-  const [deviceMenu,setDeviceMenu]=useState<{x:number;y:number}|null>(null);
+  const deviceStripRef=useRef<HTMLDivElement>(null);
+  const stripDragRef=useRef<{startX:number;startLeft:number;moved:boolean}|null>(null);
+  const suppressStripClickRef=useRef(0);
   const [order,setOrder]=useState<OrderMap>(()=>readOrderMap(ORDER_KEY));
   /** Optimistic user-drag sortOrder overrides until Core broadcasts the updated list delta. */
   const [pendingOrders,setPendingOrders]=useState<ReadonlyMap<CliSessionKey,number>>(()=>new Map());
@@ -172,16 +173,15 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   function dismissDialog(){setDialog(null);trigger.current?.focus()}
   useEffect(()=>{if(active&&menu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[active,menu]);
   useEffect(()=>{if(active&&projectMenu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[active,projectMenu]);
-  useEffect(()=>{if(active&&deviceMenu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[active,deviceMenu]);
-  useEffect(()=>{if(!active){setMenu(null);setProjectMenu(null);setDeviceMenu(null)}},[active]);
-  useEffect(()=>{setMenu(null);setProjectMenu(null);setDeviceMenu(null)},[selectedKey]);
+  useEffect(()=>{if(!active){setMenu(null);setProjectMenu(null)}},[active]);
+  useEffect(()=>{setMenu(null);setProjectMenu(null)},[selectedKey]);
   useEffect(()=>{
-    if(!menu&&!projectMenu&&!deviceMenu&&!dialog)return;
-    const outside=(e:PointerEvent)=>{if(!menuRef.current?.contains(e.target as Node) && !trigger.current?.contains(e.target as Node)){setMenu(null);setProjectMenu(null);setDeviceMenu(null)}};
-    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape"){setMenu(null);setProjectMenu(null);setDeviceMenu(null);if(dialog)dismissDialog()}};
+    if(!menu&&!projectMenu&&!dialog)return;
+    const outside=(e:PointerEvent)=>{if(!menuRef.current?.contains(e.target as Node) && !trigger.current?.contains(e.target as Node)){setMenu(null);setProjectMenu(null)}};
+    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape"){setMenu(null);setProjectMenu(null);if(dialog)dismissDialog()}};
     document.addEventListener("pointerdown",outside,true);document.addEventListener("keydown",escape);
     return ()=>{document.removeEventListener("pointerdown",outside,true);document.removeEventListener("keydown",escape)};
-  },[menu,projectMenu,deviceMenu,dialog]);
+  },[menu,projectMenu,dialog]);
   useEffect(() => {
     const list = listRef.current;
     if (!list) return;
@@ -233,7 +233,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(narrow){setMobileByTime(next);try{localStorage.setItem(MOBILE_TIME_KEY,next?"1":"0")}catch{/* lasts for the page */}}
     else{setDesktopByTime(next);try{localStorage.setItem(TIME_KEY,next?"1":"0")}catch{/* lasts for the page */}}
   }
-  function toggleTime(){setByTimeMode(!byTime)}
   function closeSearch(){setSearchOpen(false);setFilter("");setStatusFilter(null)}
   useEffect(()=>{
     if(!back)return;
@@ -492,7 +491,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
                 e.preventDefault();
               }
             }}
-            aria-current={selectedKey===s.key?"true":undefined} onClick={()=>{setMenu(null);setProjectMenu(null);setDeviceMenu(null);onSelect(s.key)}}>
+            aria-current={selectedKey===s.key?"true":undefined} onClick={()=>{setMenu(null);setProjectMenu(null);onSelect(s.key)}}>
             {!narrow && engineMark}
             {(() => {
               const phoneRoot = narrow && !child && depth === 0;
@@ -620,7 +619,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   const totalListedCount=groups.reduce((sum,{agents})=>sum+listed(agents).length,0);
   const allListedSessions=scopedGroups.flatMap(({agents})=>listed(agents));
   const showDeviceBar=!single&&groups.length>0&&!emptyMessage&&!archived;
-  const activeDeviceName=activeDeviceId?deviceOf(activeDeviceId)?.name:undefined;
   const manageDeviceId=single?groups[0].device.id:(activeDeviceId??null);
   const listedByKey = new Map(narrow && teams?.activeRunByLead.size ? allListedSessions.map(s => [s.key, s] as const) : []);
   const filterPills = searchOpen && !archived && attention ? ATTENTION_FILTERS
@@ -679,45 +677,83 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     return pinnedRoots>0?{pinned,rest,pinnedRoots,restRoots}:null;
   })();
   const menuTop = menu ? Math.max(5, Math.min(menu.y, innerHeight - (onPeek || onPin ? 320 : 265))) : 0;
+  const updateDeviceStripMask=()=>{
+    const strip=deviceStripRef.current;
+    if(!strip)return;
+    const max=strip.scrollWidth-strip.clientWidth;
+    if(max<=1){strip.style.maskImage="";strip.style.webkitMaskImage="";return}
+    const left=strip.scrollLeft>2, right=strip.scrollLeft<max-2;
+    const mask=left&&right
+      ?"linear-gradient(90deg,transparent 0,#000 14px,#000 calc(100% - 14px),transparent 100%)"
+      :left?"linear-gradient(90deg,transparent 0,#000 14px,#000 100%)"
+      :"linear-gradient(90deg,#000 0,#000 calc(100% - 14px),transparent 100%)";
+    strip.style.maskImage=mask;strip.style.webkitMaskImage=mask;
+  };
+  useEffect(()=>{if(showDeviceBar)updateDeviceStripMask()},[showDeviceBar,groups.length]);
   const taskEntry = tasks && <button type="button" className="na-tasks-entry" aria-pressed={tasks.selected} onClick={tasks.open}>
-      <ListChecks size={narrow ? 17 : 15} aria-hidden/><span>任务</span>
+      <ListChecks size={narrow ? 17 : 14} aria-hidden/><span>任务</span>
       {narrow && attention && attention.needsYou > 0
         ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou} 待处理</small>
-        : tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项进行中"}>{narrow ? `${tasks.count} 项进行中` : tasks.count}</small>}
-      {narrow && <ChevronRight size={16} aria-hidden/>}
+        : attention && attention.needsYou > 0
+          ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou}</small>
+          : tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项进行中"}>{narrow ? `${tasks.count} 项进行中` : tasks.count}</small>}
+      <ChevronRight size={narrow ? 16 : 13} aria-hidden/>
     </button>;
   return <nav ref={listRef} className="cli-list" aria-label="Agent 会话">
     {!archived&&onCreate?<button type="button" className="na-new-session" onClick={onCreate}><Plus size={15}/><span>新建会话</span></button>:null}
     {timeline && <button type="button" className="na-timeline-entry" aria-pressed={timeline.selected} onClick={timeline.open}>
       <ChartGantt size={15} aria-hidden/><span>时间线</span>{timeline.waiting > 0 && <small className="timeline-count" aria-label={timeline.waiting+" 个等你处理"}>{timeline.waiting}</small>}
     </button>}
-    {(!narrow || archived) && taskEntry}
-    {narrow && searchOpen ? (
+    {archived && taskEntry}
+    {searchOpen ? (
       <div className="phone-dir-toolbar na-nav-tools is-searching">
         <label className="phone-inline-search">
-          <Search size={15}/>
+          <Search size={14}/>
           <input ref={searchRef} aria-label="搜索会话" value={searchText} placeholder="搜索会话标题或内容" onChange={e=>setFilter(e.target.value)} onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();closeSearch()}}}/>
-          {searchText?<button type="button" className="phone-inline-search-clear" aria-label="清除搜索" onClick={()=>{setFilter("");searchRef.current?.focus()}}><X size={13}/></button>:null}
+          {searchText?<button type="button" className="phone-inline-search-clear" aria-label="清除搜索" onClick={()=>{setFilter("");searchRef.current?.focus()}}><X size={12}/></button>:null}
         </label>
         <button type="button" className="phone-inline-search-cancel" onClick={closeSearch}>取消</button>
       </div>
     ) : (
-      <div className="na-nav-tools">{narrow && !archived && taskEntry ? taskEntry : !narrow && showDeviceBar ? <button type="button" className="na-device-trigger" aria-haspopup="menu" aria-expanded={!!deviceMenu} onClick={e=>{if(!active)return;if(deviceMenu){setDeviceMenu(null);return}trigger.current=e.currentTarget;const b=e.currentTarget.getBoundingClientRect();setDeviceMenu({x:b.left,y:b.bottom+4})}}><span>{activeDeviceName??"全部设备"}</span><ChevronDown size={13}/></button> : <strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>}
+      <div className="na-nav-tools">{!archived && taskEntry ? taskEntry : <strong>{archived?"已归档":byTime?"最近":"目录"}</strong>}
         <span className="na-nav-icons">
           {!archived && attention && attention.unread > 0 && onReadAll ?
-            <button type="button" className="icon-button na-nav-icon na-read-all" aria-label="全部已读" title="全部已读" onClick={onReadAll}><CheckCheck size={16}/></button> : null}
-          {!narrow && onCompanionsChange?<CompanionsMenu companionsEnabled={companionsEnabled} onCompanionsChange={onCompanionsChange}/>:null}
-          {/* desktop single/scoped device: no device header, so the manager lives in the toolbar */}
-          {!narrow && manageDeviceId?<button type="button" className="icon-button na-nav-icon" aria-label="管理项目" title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(manageDeviceId)}><AlignJustify size={16}/></button>:null}
-          {narrow && !archived ? <div className="na-mode-seg" role="group" aria-label="列表视图">
+            <button type="button" className="icon-button na-nav-icon na-read-all" aria-label="全部已读" title="全部已读" onClick={onReadAll}><CheckCheck size={15}/></button> : null}
+          {!archived ? <div className="na-mode-seg" role="group" aria-label="列表视图">
             <button type="button" aria-pressed={byTime} onClick={()=>setByTimeMode(true)}>最近</button>
             <button type="button" aria-pressed={!byTime} onClick={()=>setByTimeMode(false)}>目录</button>
-          </div> : <button type="button" className="icon-button na-nav-icon" aria-pressed={byTime} aria-label="按时间排序" title={byTime?"恢复项目目录":"按时间排序"} onClick={toggleTime}><Clock3 size={16}/></button>}
-          <button type="button" className="icon-button na-nav-icon" aria-pressed={searchOpen} aria-label="搜索会话" title="搜索会话" onClick={()=>{if(searchOpen)closeSearch();else{setSearchOpen(true);setTimeout(()=>searchRef.current?.focus())}}}><Search size={narrow ? 19 : 16}/></button>
+          </div> : null}
+          <button type="button" className="icon-button na-nav-icon" aria-pressed={searchOpen} aria-label="搜索会话" title="搜索会话" onClick={()=>{setSearchOpen(true);setTimeout(()=>searchRef.current?.focus())}}><Search size={narrow ? 19 : 16}/></button>
         </span>
       </div>
     )}
-    {narrow && showDeviceBar && <div className="na-device-pills" role="group" aria-label="按设备筛选">
+    {showDeviceBar && <div ref={deviceStripRef} className="na-device-pills" role="group" aria-label="按设备筛选"
+      onScroll={updateDeviceStripMask}
+      onWheel={e=>{
+        const strip=e.currentTarget;
+        if(strip.scrollWidth<=strip.clientWidth)return;
+        if(Math.abs(e.deltaY)>Math.abs(e.deltaX)){e.preventDefault();strip.scrollLeft+=e.deltaY;updateDeviceStripMask()}
+      }}
+      onPointerDown={e=>{
+        if(e.pointerType==="mouse"&&e.button!==0)return;
+        stripDragRef.current={startX:e.clientX,startLeft:e.currentTarget.scrollLeft,moved:false};
+      }}
+      onPointerMove={e=>{
+        const drag=stripDragRef.current;
+        if(!drag)return;
+        const dx=e.clientX-drag.startX;
+        if(!drag.moved&&Math.abs(dx)>4){drag.moved=true;e.currentTarget.classList.add("is-dragging");try{e.currentTarget.setPointerCapture?.(e.pointerId)}catch{/* unsupported */}}
+        if(drag.moved){e.currentTarget.scrollLeft=drag.startLeft-dx;updateDeviceStripMask()}
+      }}
+      onPointerUp={e=>{
+        const drag=stripDragRef.current;stripDragRef.current=null;
+        if(drag?.moved){e.currentTarget.classList.remove("is-dragging");suppressStripClickRef.current=Date.now()+120;try{e.currentTarget.releasePointerCapture?.(e.pointerId)}catch{/* unsupported */}}
+      }}
+      onPointerCancel={e=>{
+        const drag=stripDragRef.current;stripDragRef.current=null;
+        if(drag?.moved)e.currentTarget.classList.remove("is-dragging");
+      }}
+      onClickCapture={e=>{if(Date.now()<suppressStripClickRef.current){e.preventDefault();e.stopPropagation()}}}>
       <button type="button" aria-pressed={activeDeviceId===null} onClick={()=>setDeviceFilter(null)}><span>全部</span><small>{totalListedCount}</small></button>
       {groups.map(({device,agents})=>{
         const count=listed(agents).length;
@@ -728,7 +764,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         </button>;
       })}
     </div>}
-    {!narrow && searchOpen&&<label className="na-search"><Search size={15}/><input ref={searchRef} aria-label="搜索会话" value={searchText} placeholder="搜索会话标题或内容" onChange={e=>setFilter(e.target.value)} onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();closeSearch()}}}/>{searchText?<button type="button" className="na-search-clear" aria-label="清除搜索" onClick={()=>{setFilter("");searchRef.current?.focus()}}><X size={13}/></button>:null}</label>}
     {filterPills.length > 0 && <div className="na-attention-filters" role="group" aria-label="按状态筛选"
       onKeyDown={event => { if (event.key === "Escape") { setStatusFilter(null); searchRef.current?.focus(); } }}>
       {filterPills.map(item => <button key={item.id} type="button" data-filter={item.id} aria-pressed={activeFilter?.id === item.id}
@@ -763,7 +798,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         remembered[device.id]=rememberProjects(grouped,saved);
       }
       const projects=orderProjects(grouped,saved);
-      const hideDeviceHeader=single||narrow||!!activeDeviceId;
+      const hideDeviceHeader=single||showDeviceBar||!!activeDeviceId;
       return <section className="cli-device" key={device.id} data-single={hideDeviceHeader||undefined}>{hideDeviceHeader?null:<header>{twist(device.id,device.name)}<Monitor size={15}/><strong>{device.name}</strong><small className={device.online?"na-online":undefined}>{device.online?"在线":"离线"}</small><button className="icon-button" aria-label={"管理 "+device.name+" 的项目"} title="管理项目" aria-haspopup="dialog" onClick={()=>setManaging(device.id)}><AlignJustify size={15}/></button></header>}
       {!projects.length&&!archived&&!filter&&(hideDeviceHeader||!closed.has(device.id))?<p className="cli-empty">这台电脑上还没有会话{device.online?<button type="button" className="text-button cli-empty-action" onClick={()=>onNew(device.id)}>新建会话</button>:null}</p>:null}
       {(hideDeviceHeader||filter||!closed.has(device.id))&&projects.map(project=>{
@@ -790,15 +825,15 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             onDragStart={movable?e=>{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",project.label);setDrag({device:device.id,key:project.key})}:undefined}
             onDragEnd={()=>{setDrag(null);setDrop(null)}}>
             {twist(id,project.label)}<strong title={project.roots.length>1?project.roots.join("\n"):project.root||project.label}>{project.label}</strong>
-            {narrow&&!single&&!activeDeviceId?<small className="na-folder-dev">· {device.name}{device.online?"":" (离线)"}</small>:null}
-            {narrow&&closed.has(id)&&!filter?<small className="na-folder-count">{visible.length}</small>:null}
+            {!single&&!activeDeviceId?<small className="na-folder-dev">· {device.name}{device.online?"":" (离线)"}</small>:null}
+            {closed.has(id)&&!filter?<small className="na-folder-count">{visible.length}</small>:null}
             {!project.scratch&&project.root?<button type="button" className="icon-button na-folder-new" aria-label={"在 "+project.label+" 中新建会话"} title="新建会话" onClick={()=>onNew(device.id,project.root)}><Plus size={14}/></button>:null}
             <button type="button" className="icon-button na-project-more" aria-label={project.label+" 的项目操作"} title="项目操作" aria-haspopup="menu" aria-expanded={projectMenu?.device===device.id&&projectMenu.key===project.key} onClick={e=>{e.stopPropagation();if(!active)return;const b=e.currentTarget.getBoundingClientRect();setProjectMenu({device:device.id,key:project.key,label:project.label,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button></div>{filter||!closed.has(id)?<div className="na-branch">{sessions(shown,parents,null,0,new Set(),{deviceId:device.id,projectKey:project.key})}
           {olderCount>0?<button type="button" className="na-older" aria-expanded={open} onClick={()=>toggleEarlier(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}<span>更早 {olderCount}</span></button>:null}
         </div>:null}</div>
       })}</section>
     })}
-    {narrow && !byTime && !filter && !archived && !emptyMessage && manageDeviceId ? (
+    {!byTime && !filter && !archived && !emptyMessage && manageDeviceId ? (
       <button type="button" className="na-manage-projects-link" onClick={()=>setManaging(manageDeviceId)}>
         <span>管理项目</span><ChevronRight size={14} aria-hidden/>
       </button>
@@ -847,15 +882,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         const Icon=actionIcons[action];
         return <button key={action} role="menuitem" className={action==="delete"?"na-danger":""} disabled={!!limit||unavailable||(action==="fork" && !!forking)} title={unavailable?hint:undefined} onClick={()=>choose(menu.row,action,menu.slot)}><Icon size={14}/>{limit?"已达两级分支上限":actions[action]}</button>
       })}
-    </div>,document.body)}
-    {active&&deviceMenu&&createPortal(<div className="na-menu na-device-menu" ref={menuRef} role="menu" aria-label="选择设备" onKeyDown={focusMenuItem}
-      onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))setDeviceMenu(null)}}
-      style={{left:Math.max(5,Math.min(deviceMenu.x,innerWidth-198)),top:Math.max(5,Math.min(deviceMenu.y,innerHeight-200))}}>
-      <button type="button" role="menuitemradio" aria-checked={activeDeviceId===null} onClick={()=>{setDeviceFilter(null);setDeviceMenu(null)}}><span>全部设备</span><small>{totalListedCount}</small></button>
-      {groups.map(({device,agents})=><button key={device.id} type="button" role="menuitemradio" aria-checked={activeDeviceId===device.id} onClick={()=>{setDeviceFilter(device.id);setDeviceMenu(null)}}>
-        <span className="na-device-menu-name"><i className="na-device-dot" data-online={device.online?"1":"0"} aria-hidden/>{device.name}</span>
-        <small>{listed(agents).length}</small>
-      </button>)}
     </div>,document.body)}
     {active&&projectMenu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="项目操作" onKeyDown={e=>{
       if(!["ArrowDown","ArrowUp","Home","End"].includes(e.key))return;

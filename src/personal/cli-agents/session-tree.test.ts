@@ -73,6 +73,7 @@ beforeEach(() => {
   searchSessions.mockReset();
   searchSessions.mockResolvedValue([]);
   localStorage.clear();
+  localStorage.setItem("nexagent.timeSort", "0");
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -494,21 +495,24 @@ describe("time view", () => {
     expect(titles(project("main"))).toEqual(["主任务", "实现", "联调"]);
   });
 
-  it("lists every session by time alone, without computers, projects or branches", async () => {
+  it("defaults to recent on desktop when unset and switches between recent and directory", async () => {
+    localStorage.removeItem("nexagent.timeSort");
     await mount([
       session({ nativeId: "a", title: "甲", cwd: String.raw`D:\work\alpha`, lastActivityAt: recent(5) }),
       forked("a", { nativeId: "f", title: "甲的分支", cwd: String.raw`D:\work\alpha`, lastActivityAt: recent(1) }),
       session({ nativeId: "b", title: "乙", cwd: String.raw`D:\work\beta`, lastActivityAt: recent(3) }),
     ]);
-    const clock = container.querySelector<HTMLButtonElement>('[aria-label="按时间排序"]')!;
-    await click(clock);
-    expect(clock.getAttribute("aria-pressed")).toBe("true");
+    const modeButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".na-mode-seg button")];
+    expect(modeButtons().map((b) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([["最近", "true"], ["目录", "false"]]);
     expect(folders()).toEqual([]);
     expect(container.querySelector(".cli-device")).toBeNull();
     expect(titles()).toEqual(["甲的分支", "乙", "甲"]);
-    expect(localStorage.getItem("nexagent.timeSort")).toBe("1");
-    await click(clock);
+    await click(modeButtons()[1]);
+    expect(localStorage.getItem("nexagent.timeSort")).toBe("0");
     expect(folders()).toEqual(["alpha", "beta"]);
+    await click(modeButtons()[0]);
+    expect(localStorage.getItem("nexagent.timeSort")).toBe("1");
+    expect(titles()).toEqual(["甲的分支", "乙", "甲"]);
   });
 });
 

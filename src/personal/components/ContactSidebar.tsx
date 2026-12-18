@@ -3,7 +3,6 @@ import { GroupContacts } from "../groups";
 import { AssistantActions } from "./AssistantActions";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BookOpen, ChevronRight, ListTodo, PanelLeftClose, PanelLeftOpen, Plus, Search, X } from "lucide-react";
-import { usePhoneWidth } from "../cli-agents/use-phone-width";
 import { BrandMark } from "./BrandMark";
 import { companionState } from "../avatars/appearance";
 import { AgentAvatar as Avatar } from "./AgentAvatar";
@@ -38,16 +37,21 @@ function time(value: string | number | null | undefined) {
 }
 export function ContactSidebar(props: Props) {
   const { state, selectedId, page, pinned, search, collapsed } = props;
-  const narrow = usePhoneWidth();
-  const phoneToolbar = narrow && !collapsed && !props.modeSwitch;
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const unifiedToolbar = !collapsed;
+  const [searchOpen, setSearchOpen] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null), focusSearch = useRef(false);
   const searchKeys = useRef<SearchKeys>(null), [activeResult, setActiveResult] = useState<string>();
   const aside = useRef<HTMLElement>(null), lens = useRef<HTMLSpanElement>(null);
   useHoverLens(aside, lens, ".contact-item, .cli-row, .conversation-search-result");
-  useEffect(() => { if (!collapsed && focusSearch.current) { focusSearch.current = false; searchInput.current?.focus(); } }, [collapsed]);
-  useEffect(() => { if (phoneToolbar && mobileSearchOpen) searchInput.current?.focus(); }, [phoneToolbar, mobileSearchOpen]);
-  const closeMobileSearch = () => { setMobileSearchOpen(false); props.onSearch(""); };
+  useEffect(() => {
+    if (!collapsed && focusSearch.current) {
+      focusSearch.current = false;
+      setSearchOpen(true);
+      setTimeout(() => searchInput.current?.focus());
+    }
+  }, [collapsed]);
+  useEffect(() => { if (unifiedToolbar && searchOpen) searchInput.current?.focus(); }, [unifiedToolbar, searchOpen]);
+  const closeSearch = () => { setSearchOpen(false); props.onSearch(""); };
   const contacts = state.bots;
   const summary = state.todoSummary;
   const agentMode = modes && (page === "cli" || Boolean(props.agent));
@@ -58,62 +62,53 @@ export function ContactSidebar(props: Props) {
     <aside ref={aside} className={`contact-sidebar glass ${props.open ? "is-open" : ""}`} data-collapsed={collapsed || undefined} aria-label="联系人与导航" aria-hidden={collapsed || undefined} inert={collapsed}>
       <span ref={lens} className="hover-lens" aria-hidden="true"/>
       {props.modeSwitch ? <div className="workspace-brand side-switch">
-        {props.modeSwitch(false)}
         <button type="button" className="icon-button rail-toggle" aria-label={collapsed ? "展开左栏" : "收起左栏"} title={collapsed ? "展开左栏" : "收起左栏"} aria-expanded={!collapsed} onClick={props.onToggle}>{collapsed ? <PanelLeftOpen size={17}/> : <PanelLeftClose size={17}/>}</button>
+        {props.modeSwitch(false)}
+        {!collapsed ? <button type="button" className="icon-button sidebar-create" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={18}/></button> : null}
       </div> : <div className="workspace-brand">{collapsed ? null : <>{agentMode ? <div className="workspace-brand-title"><BrandMark size={26} agent/><strong>NexAgent</strong></div> : desktop ? <div className="workspace-brand-title"><BrandMark size={26}/><strong>NexBot</strong></div> : <a className="workspace-home-link" href="#home" aria-label="NexBot 首页" title="返回首页"><BrandMark size={26}/><strong>NexBot</strong></a>}<button className="icon-button sidebar-dismiss" aria-label="收起联系人列表" onClick={props.onClose}><PanelLeftClose size={17}/></button>{/* NexAgent's list has its own 新建会话 button */}{agentMode && props.agent?.list ? null : <button className="icon-button" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={19}/></button>}</>}<button type="button" className="icon-button rail-toggle" aria-label={collapsed ? "展开左栏" : "收起左栏"} title={collapsed ? "展开左栏" : "收起左栏"} aria-expanded={!collapsed} onClick={props.onToggle}>{collapsed ? <PanelLeftOpen size={17}/> : <PanelLeftClose size={17}/>}</button></div>}
       {agentMode ? <>
       {collapsed ? null : <div className="contact-groups agent-session-groups">{props.agent?.list}</div>}
       </> : <>
-      {phoneToolbar ? (
+      {unifiedToolbar ? (
         <div className="phone-dir-toolbar">
-          {mobileSearchOpen || Boolean(search) ? <>
+          {searchOpen || Boolean(search) ? <>
             <label className="phone-inline-search">
-              <Search size={15}/>
+              <Search size={14}/>
               <input ref={searchInput} aria-label="搜索会话记录" placeholder="搜索会话记录" maxLength={200} value={search} onChange={(event) => props.onSearch(event.target.value)}
                 role="combobox" aria-autocomplete="list" aria-expanded={Boolean(search.trim())} aria-controls={search.trim() ? SEARCH_LIST_ID : undefined} aria-activedescendant={search.trim() ? activeResult : undefined}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                  if (event.key === "Escape") { event.preventDefault(); closeMobileSearch(); return; }
+                  if (event.key === "Escape") { event.preventDefault(); closeSearch(); return; }
                   if (searchKeys.current?.(event.key)) event.preventDefault();
                 }}/>
-              {search && <button type="button" className="phone-inline-search-clear" aria-label="清空搜索" onClick={() => { props.onSearch(""); searchInput.current?.focus(); }}><X size={13}/></button>}
+              {search && <button type="button" className="phone-inline-search-clear" aria-label="清空搜索" onClick={() => { props.onSearch(""); searchInput.current?.focus(); }}><X size={12}/></button>}
             </label>
-            <button type="button" className="phone-inline-search-cancel" onClick={closeMobileSearch}>取消</button>
+            <button type="button" className="phone-inline-search-cancel" onClick={closeSearch}>取消</button>
           </> : <>
             <button type="button" className={`phone-dir-pill ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
-              <ListTodo size={16}/><span>待办</span>
+              <ListTodo size={15}/><span>待办</span>
               {summary && summary.total > 0 && <span className={summary.attention ? "contact-unread todo-count" : "todo-count"}>{summary.total > 99 ? "99+" : summary.total}</span>}
-              <ChevronRight size={14} className="phone-dir-chev" aria-hidden="true"/>
+              <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>
             </button>
             <button type="button" className="phone-dir-pill" aria-label="知识库" onClick={() => props.onPage("library")}>
-              <BookOpen size={16}/><span>知识库</span>
-              <ChevronRight size={14} className="phone-dir-chev" aria-hidden="true"/>
+              <BookOpen size={15}/><span>知识库</span>
+              <ChevronRight size={13} className="phone-dir-chev" aria-hidden="true"/>
             </button>
             <span className="phone-dir-spacer"/>
-            <button type="button" className="phone-dir-search-btn" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => setMobileSearchOpen(true)}><Search size={19}/></button>
+            <button type="button" className="phone-dir-search-btn" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => setSearchOpen(true)}><Search size={17}/></button>
           </>}
         </div>
       ) : <>
-      {collapsed ? <button type="button" className="sidebar-search dock-search" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => { focusSearch.current = true; props.onToggle(); }}><Search size={16}/></button>
-        : <div className="sidebar-search-row"><label className="sidebar-search"><Search size={15}/><input ref={searchInput} aria-label="搜索会话记录" placeholder="搜索会话记录" maxLength={200} value={search} onChange={(event) => props.onSearch(event.target.value)}
-            role="combobox" aria-autocomplete="list" aria-expanded={Boolean(search.trim())} aria-controls={search.trim() ? SEARCH_LIST_ID : undefined} aria-activedescendant={search.trim() ? activeResult : undefined}
-            onKeyDown={(event) => {
-              // An IME's Enter picks a candidate; it is not ours.
-              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-              if (event.key === "Escape" && search) { event.preventDefault(); props.onSearch(""); return; }
-              if (searchKeys.current?.(event.key)) event.preventDefault();
-            }}/>{search && <button className="icon-button" aria-label="清空搜索" onClick={() => props.onSearch("")}><X size={13}/></button>}</label>
-          {/* With the brand row gone, 新建 sits beside the search field */}
-          {props.modeSwitch ? <button type="button" className="icon-button sidebar-create" aria-label={create.label} title={create.label} onClick={create.run}><Plus size={18}/></button> : null}</div>}
+      <button type="button" className="sidebar-search dock-search" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => { focusSearch.current = true; props.onToggle(); }}><Search size={16}/></button>
       <div className="directory-links">
         <button type="button" className={`contact-item todo-entry ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
-          <ListTodo size={19}/>{!collapsed && <strong>待办</strong>}
-          {summary && summary.total > 0 && (!collapsed || summary.attention) && <span className={summary.attention ? "contact-unread todo-count" : "todo-count"}>{summary.total > 99 ? "99+" : summary.total}</span>}
+          <ListTodo size={19}/>
+          {summary && summary.total > 0 && summary.attention && <span className="contact-unread todo-count">{summary.total > 99 ? "99+" : summary.total}</span>}
         </button>
-        <button type="button" className="contact-item todo-entry library-entry" aria-label="知识库" title={collapsed ? "知识库" : undefined} onClick={() => props.onPage("library")}><BookOpen size={19}/>{!collapsed && <strong>知识库</strong>}</button>
+        <button type="button" className="contact-item todo-entry library-entry" aria-label="知识库" title="知识库" onClick={() => props.onPage("library")}><BookOpen size={19}/></button>
       </div>
       </>}
-      {collapsed ? null : <div className="contact-list-label"><span>Bot</span><span>{state.bots.length}</span></div>}<div className="contact-groups">
+      <div className="contact-groups">
         {props.onGroup && <GroupContacts key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} state={state} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={collapsed} open={props.onGroup}/>}
         {!collapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId,state.sync.bootId,state.sync.privacyEpoch])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{collapsed ? null : <div className={`sidebar-section-title ${group.title === "我的 Agent" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {
           // Working: the main chat has an unfinished task, or a background job is running or queued.

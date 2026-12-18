@@ -62,6 +62,7 @@ const treeTitles = () => [...container.querySelectorAll(".cli-device .cli-row-ti
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.clear();
+  localStorage.setItem("nexagent.timeSort", "0");
   onSelect.mockReset();
   onNew.mockReset();
   onPeek.mockReset();

@@ -150,6 +150,7 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
   HTMLElement.prototype.showPopover ??= function () {}; HTMLElement.prototype.hidePopover ??= function () {};
   localStorage.clear();
+  localStorage.setItem("nexagent.timeSort", "0");
   sessionStorage.clear();
   fixture.fetchModels.mockReset();
   fixture.fetchModels.mockResolvedValue({ models: [] });
@@ -793,7 +794,7 @@ describe("session list", () => {
       ],
     });
     const devices = [...container.querySelectorAll(".cli-device")];
-    expect(devices.map((entry) => entry.querySelector("strong")?.textContent)).toEqual(["办公室电脑", "笔记本"]);
+    expect([...container.querySelectorAll(".na-device-pills button span")].map((entry) => entry.textContent)).toEqual(["全部", "办公室电脑", "笔记本"]);
     expect([...devices[0].querySelectorAll(".na-engine")].map((entry) => entry.getAttribute("title"))).toEqual(["Codex · 运行中", "Claude Code · 等你处理"]);
     // live sessions stay in their projects; nothing is pinned above the computers
     expect(container.querySelector(".na-active")).toBeNull();

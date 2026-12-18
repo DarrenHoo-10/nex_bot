@@ -462,6 +462,127 @@
   background: color-mix(in srgb, var(--destructive, #dc2626) 10%, transparent);
 }
 
+/* ---------- Unified directory toolbar (shared by desktop & mobile, Bot & Agent) ---------- */
+.phone-dir-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 2px 0 4px;
+}
+.phone-dir-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 6.5%, transparent);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 580;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 120ms ease;
+}
+.phone-dir-pill:hover,
+.phone-dir-pill.is-selected {
+  background: color-mix(in srgb, var(--foreground) 11%, transparent);
+}
+.phone-dir-pill .phone-dir-chev {
+  color: var(--muted-foreground);
+  margin-inline-start: -2px;
+  flex: none;
+}
+.phone-dir-pill .todo-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  line-height: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 9%, transparent);
+  color: var(--foreground);
+}
+.phone-dir-spacer { flex: 1; min-width: 4px; }
+.phone-dir-search-btn {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted-foreground);
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  flex: none;
+  cursor: pointer;
+}
+.phone-dir-search-btn:hover {
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  color: var(--foreground);
+}
+.phone-inline-search {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px 0 9px;
+  border-radius: 999px;
+  background: var(--card, var(--na-paper));
+  border: 1px solid var(--border, var(--na-line));
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted-foreground);
+}
+.phone-inline-search input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 12px;
+  padding: 0;
+}
+.phone-inline-search input::placeholder { color: var(--muted-foreground); }
+.phone-inline-search-clear {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--foreground) 12%, transparent);
+  color: var(--foreground);
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  flex: none;
+  cursor: pointer;
+}
+.phone-inline-search-cancel {
+  flex: none;
+  min-height: 28px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.phone-inline-search-cancel:hover { color: var(--foreground); }
+.contact-sidebar .side-switch { gap: 4px; }
+.contact-sidebar .side-switch .mode-switch { flex: 1; min-width: 0; }
+.contact-sidebar .na-new-session { display: none; }
+
 /* ---------- Mobile root adaptations (<= 720px) ---------- */
 @media (max-width: 720px) {
   .nex-app-shell {
@@ -625,113 +746,13 @@
     display: none;
   }
 
-  /* Unified mobile toolbar (Bot & Agent share the exact same rhythm) */
-  .phone-dir-toolbar {
-    flex: 0 0 auto;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 44px;
-    padding: 4px 0 6px;
-  }
-  .phone-dir-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 36px;
-    padding: 6px 12px;
-    border: 0;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--foreground) 6.5%, transparent);
-    color: var(--foreground);
-    font-size: 13.5px;
-    font-weight: 600;
-    line-height: 1.2;
-    white-space: nowrap;
-    cursor: pointer;
-    flex: none;
-  }
-  .phone-dir-pill .phone-dir-chev {
-    color: var(--muted-foreground);
-    margin-inline-start: -2px;
-    flex: none;
-  }
-  .phone-dir-pill .todo-count {
-    font-size: 11.5px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--foreground) 9%, transparent);
-    color: var(--foreground);
-  }
-  .phone-dir-spacer { flex: 1; min-width: 4px; }
-  .phone-dir-search-btn {
-    width: 38px;
-    height: 38px;
-    border: 0;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--foreground);
-    display: inline-grid;
-    place-items: center;
-    padding: 0;
-    flex: none;
-    cursor: pointer;
-  }
-  .phone-dir-search-btn:hover {
-    background: color-mix(in srgb, var(--foreground) 7%, transparent);
-  }
-  .phone-inline-search {
-    flex: 1;
-    min-width: 0;
-    height: 38px;
-    padding: 0 10px 0 12px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--foreground) 6.5%, transparent);
-    border: 1px solid var(--border, var(--na-line));
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--muted-foreground);
-  }
-  .phone-inline-search input {
-    flex: 1;
-    min-width: 0;
-    width: 100%;
-    border: 0;
-    outline: 0;
-    background: transparent;
-    box-shadow: none;
-    color: var(--foreground);
-    font: inherit;
-    font-size: 14px;
-    padding: 0;
-  }
-  .phone-inline-search input::placeholder { color: var(--muted-foreground); }
-  .phone-inline-search-clear {
-    width: 24px;
-    height: 24px;
-    border: 0;
-    border-radius: 50%;
-    background: color-mix(in srgb, var(--foreground) 12%, transparent);
-    color: var(--foreground);
-    display: inline-grid;
-    place-items: center;
-    padding: 0;
-    flex: none;
-    cursor: pointer;
-  }
-  .phone-inline-search-cancel {
-    flex: none;
-    min-height: 36px;
-    padding: 0 6px;
-    border: 0;
-    background: transparent;
-    color: var(--muted-foreground);
-    font-size: 14px;
-    font-weight: 560;
-    white-space: nowrap;
-    cursor: pointer;
-  }
+  /* Touch-sized overrides for unified toolbar on mobile */
+  .phone-dir-toolbar { gap: 6px; min-height: 44px; padding: 4px 0 6px; }
+  .phone-dir-pill { gap: 6px; min-height: 36px; padding: 6px 12px; font-size: 13.5px; font-weight: 600; }
+  .phone-dir-pill .todo-count { font-size: 11.5px; padding: 1px 6px; }
+  .phone-dir-search-btn { width: 38px; height: 38px; color: var(--foreground); }
+  .phone-inline-search { height: 38px; padding: 0 10px 0 12px; gap: 8px; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); }
+  .phone-inline-search input { font-size: 14px; }
+  .phone-inline-search-clear { width: 24px; height: 24px; }
+  .phone-inline-search-cancel { min-height: 36px; padding: 0 6px; font-size: 14px; }
 }
