@@ -1,85 +1,170 @@
 import SwiftUI
 import NexClientKit
 
-private enum ModelSettingsTab: String, CaseIterable {
-    case general = "常用模型"
-    case providers = "供应商"
-    case retrieval = "记忆检索"
+private enum ModelSettingsRoute {
+    case root
+    case providers
+    case memory
+    case images
+
+    var title: String {
+        switch self {
+        case .root: "模型"
+        case .providers: "供应商设置"
+        case .memory: "记忆与压缩"
+        case .images: "生图模型"
+        }
+    }
 }
 
 struct ModelSettingsSections<Providers: View>: View {
     let workspace: WorkspaceStore
     var active = true
     @ViewBuilder let providers: (Bool) -> Providers
-    @State private var selection: ModelSettingsTab?
+    @State private var route: ModelSettingsRoute = .root
     @State private var defaultOpen = false
     @State private var savingDefault = false
     @State private var defaultError = ""
 
     private var connections: [ModelConnection] { workspace.state?.connections ?? [] }
+    private var usable: [ModelConnection] { connections.filter(\.usable) }
+    private var imageProviders: [ModelConnection] { usable.filter { $0.provider == "openai" } }
+    private var imageTotal: Int { imageProviders.reduce(0) { $0 + ($1.imageModels?.models.count ?? 0) } }
     private var providerScope: String {
         "\(workspace.state?.config?.providerID ?? "")|\(workspace.state?.config?.endpoint ?? "")"
     }
-    private var initial: ModelSettingsTab { connections.contains(where: \.usable) ? .general : .providers }
-    private var tab: ModelSettingsTab { selection ?? initial }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Picker("模型设置", selection: Binding(get: { tab }, set: { selection = $0 })) {
-                ForEach(ModelSettingsTab.allCases, id: \.self) { item in Text(item.rawValue).tag(item) }
+            if route != .root {
+                HStack(spacing: 6) {
+                    Button { route = .root } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left").font(.caption.weight(.semibold))
+                            Text("模型").font(.subheadline)
+                        }
+                        .foregroundStyle(Theme.muted)
+                    }
+                    .buttonStyle(.plain)
+                    Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(Theme.muted.opacity(0.6))
+                    Text(route.title).font(.headline).foregroundStyle(Theme.foreground)
+                    Spacer(minLength: 0)
+                }
             }
-            .pickerStyle(.segmented).labelsHidden()
             VStack(alignment: .leading, spacing: 0) {
-                if tab == .general { general }
-                // Keep provider and retrieval drafts alive when switching sections.
-                providers(active && tab == .providers).modelPaneVisible(tab == .providers)
-                #if os(macOS)
-                MBCard { RetrievalSection(workspace: workspace, active: active && tab == .retrieval) }
-                    .modelPaneVisible(tab == .retrieval)
-                #else
-                RetrievalSection(workspace: workspace, active: active && tab == .retrieval)
-                    .modelPaneVisible(tab == .retrieval)
-                #endif
+                if route == .root { root }
+                // Keep provider drafts alive when navigating back and forth.
+                providers(active && route == .providers).modelPaneVisible(route == .providers)
+                if route == .memory { memoryPage }
+                if route == .images { imagesPage }
             }
         }
-        .onChange(of: active, initial: true) { _, shown in
-            if shown { selection = initial }
+        .onChange(of: active) { _, shown in
+            if !shown { route = .root }
         }
     }
 
-    private var general: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            defaultModel
-            #if os(macOS)
-            MBCard(padding: 18) { GlobalDispatchDefaultsSection(workspace: workspace, active: active) }
-            MBCard(padding: 18) { MemorySettingsSection(workspace: workspace, active: active) }
-            MBCard(padding: 18) {
-                VStack(alignment: .leading, spacing: 16) {
-                    TranslationModelSection(workspace: workspace, active: active)
-                    Divider()
-                    ImageModelSection(workspace: workspace, active: active).id(providerScope)
-                }
+    private var root: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            groupSection("基础") {
+                entryRow(
+                    icon: "server.rack",
+                    title: "供应商设置",
+                    value: connections.isEmpty ? "去添加" : "\(usable.count) 个已启用",
+                    accent: connections.isEmpty
+                ) { route = .providers }
+                Divider().padding(.leading, 52)
+                defaultModelRow
+                Divider().padding(.leading, 52)
+                GlobalDispatchDefaultsSection(workspace: workspace, active: active && route == .root)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
             }
+            if !defaultError.isEmpty { Text(defaultError).font(.caption).foregroundStyle(Theme.danger) }
+            groupSection("记忆与扩展") {
+                entryRow(
+                    icon: "brain",
+                    title: "记忆与压缩",
+                    value: usable.isEmpty ? "未配置" : ""
+                ) { route = .memory }
+                Divider().padding(.leading, 52)
+                entryRow(
+                    icon: "photo",
+                    title: "生图模型",
+                    value: imageProviders.isEmpty
+                        ? (connections.isEmpty ? "未启用" : "无可用供应商")
+                        : (imageTotal > 0 ? "已选 \(imageTotal) 个" : "未启用"),
+                    disabled: imageProviders.isEmpty
+                ) { route = .images }
+            }
+        }
+    }
+
+    private var memoryPage: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            #if os(macOS)
+            MBCard(padding: 18) { MemorySettingsSection(workspace: workspace, active: active && route == .memory) }
+            MBCard { RetrievalSection(workspace: workspace, active: active && route == .memory) }
             #else
-            GlobalDispatchDefaultsSection(workspace: workspace, active: active).padding(14).cardStyle()
-            MemorySettingsSection(workspace: workspace, active: active).padding(14).cardStyle()
-            TranslationModelSection(workspace: workspace, active: active)
+            MemorySettingsSection(workspace: workspace, active: active && route == .memory).padding(14).cardStyle()
+            RetrievalSection(workspace: workspace, active: active && route == .memory)
+            #endif
+        }
+    }
+
+    private var imagesPage: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            #if os(macOS)
+            MBCard(padding: 18) { ImageModelSection(workspace: workspace, active: active && route == .images).id(providerScope) }
+            #else
             ImageModelSection(workspace: workspace).id(providerScope)
             #endif
         }
     }
 
-    private var defaultModel: some View {
-        let selected = connections.first(where: \.isDefault)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("默认供应商与模型", systemImage: "cpu").font(.subheadline.weight(.semibold))
-                Spacer(minLength: 6)
-                Button(connections.isEmpty ? "添加供应商" : "管理供应商") { selection = .providers }
-                    .buttonStyle(.plain).foregroundStyle(Theme.brand).font(.caption.weight(.medium))
+    private func groupSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.caption.weight(.medium)).foregroundStyle(Theme.muted).padding(.horizontal, 4)
+            VStack(spacing: 0) { content() }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
+        }
+    }
+
+    private func entryRow(icon: String, title: String, value: String, accent: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.foreground)
+                Spacer(minLength: 8)
+                if !value.isEmpty {
+                    Text(value).font(.caption).foregroundStyle(accent ? Theme.brand : Theme.muted).lineLimit(1)
+                }
+                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted.opacity(0.6))
             }
-            SettingsModelField(workspace: workspace, label: "选择默认供应商与模型", providers: connections.filter(\.usable),
-                               selectedID: selected?.id, value: selected?.defaultModel ?? "", disabled: savingDefault,
+            .padding(.horizontal, 14).frame(minHeight: 50).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(disabled).opacity(disabled ? 0.5 : 1)
+    }
+
+    private var defaultModelRow: some View {
+        let selected = connections.first(where: \.isDefault)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text("默认模型").font(.subheadline.weight(.medium)).foregroundStyle(Theme.foreground)
+                Spacer(minLength: 0)
+            }
+            SettingsModelField(workspace: workspace, label: "选择默认供应商与模型", providers: usable,
+                               selectedID: selected?.id, value: selected?.defaultModel ?? "", disabled: savingDefault || usable.isEmpty,
                                isOpen: $defaultOpen) { provider, model in
                 guard !savingDefault, !model.isEmpty else { return }
                 savingDefault = true
@@ -93,11 +178,9 @@ struct ModelSettingsSections<Providers: View>: View {
                     }
                 }
             }
-            if !defaultError.isEmpty { Text(defaultError).font(.caption).foregroundStyle(Theme.danger) }
+            .padding(.leading, 40)
         }
-        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
+        .padding(.horizontal, 14).padding(.vertical, 10)
     }
 }
 

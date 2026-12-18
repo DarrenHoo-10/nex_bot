@@ -1,5 +1,5 @@
-import { useId, useRef, useState, type KeyboardEvent } from "react";
-import { Brain, ChevronRight, Cpu, RotateCcw, Search, Server, SlidersHorizontal, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Brain, ChevronLeft, ChevronRight, Cpu, Image, Server } from "lucide-react";
 import { userErrorText } from "../lib/http-errors";
 import { api, modelName, str, type Connection, type State } from "./api";
 import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
@@ -8,112 +8,194 @@ import { GlobalDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { useMemorySettings, type MemorySettings } from "./MemoryDashboard";
 import { ProviderSettings } from "./ProviderSettings";
 import { RetrievalSettings } from "./RetrievalSettings";
-import { TranslationSettings } from "./TranslationSettings";
+import { Fold } from "./ui/fold";
 
-const sections = [
-  { id: "general", title: "常用模型", icon: SlidersHorizontal },
-  { id: "providers", title: "供应商", icon: Server },
-  { id: "retrieval", title: "记忆检索", icon: Search },
-] as const;
-type ModelTab = typeof sections[number]["id"];
+type ModelRoute = "root" | "providers" | "memory" | "images";
+
+const ROUTE_TITLES: Record<Exclude<ModelRoute, "root">, string> = {
+  providers: "供应商设置",
+  memory: "记忆与压缩",
+  images: "生图模型",
+};
 
 interface Props {
   state: State;
   memory: MemorySettings;
   active: boolean;
-  tab: ModelTab;
-  onTab: (tab: ModelTab) => void;
+  route: ModelRoute;
+  onRoute: (route: ModelRoute) => void;
   refresh: () => Promise<void>;
 }
 
 export function ModelSettingsPanels({ state, refresh, sectionId, category }: Pick<Props, "state" | "refresh"> & {
   sectionId: string; category: string;
 }) {
-  const [tab, setTab] = useState<ModelTab>(() => state.connections?.some(item => item.enabled && item.configured) ? "general" : "providers");
-  const memory = useMemorySettings(state, category === "model" && tab === "general");
+  const [route, setRoute] = useState<ModelRoute>("root");
+  const active = category === "model";
+  useEffect(() => { if (!active) setRoute("root"); }, [active]);
+  const memory = useMemorySettings(state, active && (route === "root" || route === "memory"));
   return <>
-    <section id={`${sectionId}-model`} hidden={category !== "model"} aria-label="模型" className="preferences-panel">
-      <ModelSettings state={state} refresh={refresh} active={category === "model"} tab={tab} onTab={setTab} memory={memory}/>
+    <section id={`${sectionId}-model`} hidden={!active} aria-label="模型" className="preferences-panel">
+      <ModelSettings state={state} refresh={refresh} active={active} route={route} onRoute={setRoute} memory={memory}/>
     </section>
   </>;
-}
-
-function ModelSettings({ state, memory, active, tab, onTab, refresh }: Props) {
-  const id = useId();
-  const nav = useRef<HTMLDivElement>(null);
-  const connections = state.connections ?? [];
-  const changeWithKey = (event: KeyboardEvent, index: number) => {
-    const last = sections.length - 1;
-    const next = { ArrowLeft: index === 0 ? last : index - 1, ArrowRight: index === last ? 0 : index + 1, Home: 0, End: last }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    onTab(sections[next].id);
-    nav.current?.querySelectorAll("button")[next]?.focus();
-  };
-  const panel = (name: ModelTab) => ({
-    role: "tabpanel", id: `${id}-panel-${name}`, "aria-labelledby": `${id}-tab-${name}`, hidden: tab !== name,
-  });
-  return <div className="model-settings" data-model-settings>
-    <div className="preferences-panel-heading"><h2>模型</h2></div>
-    <div className="model-settings-tabs" role="tablist" aria-label="模型设置" ref={nav}>
-      {sections.map(({ id: name, title, icon: Icon }, index) =>
-        <button type="button" role="tab" key={name} id={`${id}-tab-${name}`} data-model-tab={name}
-          aria-selected={name === tab} aria-controls={`${id}-panel-${name}`} tabIndex={name === tab ? 0 : -1}
-          onClick={() => onTab(name)} onKeyDown={event => changeWithKey(event, index)}>
-          <Icon size={16} aria-hidden="true"/>{title}
-        </button>)}
-    </div>
-    <div {...panel("general")}>
-      <DefaultModelSettings state={state} refresh={refresh} onManage={() => onTab("providers")}/>
-      <GlobalDispatchDefaults active={active && tab === "general"}/>
-      <MemoryModelSettings state={state} memory={memory}/>
-      {active && tab === "general" && <div className="model-service-grid">
-        <TranslationSettings connections={connections}/>
-      </div>}
-      <ImageModelSettings state={state} refresh={refresh} active={active && tab === "general"}/>
-    </div>
-    {/* Keep unsaved provider credentials and retrieval drafts in their original forms. */}
-    <div {...panel("providers")}>
-      <ProviderSettings state={state} refresh={refresh} active={active && tab === "providers"}/>
-    </div>
-    <div {...panel("retrieval")}>
-      <RetrievalSettings active={active && tab === "retrieval"}/>
-    </div>
-  </div>;
 }
 
 function canSelect(provider: Connection) {
   return provider.enabled && provider.configured;
 }
 
-function DefaultModelSettings({ state, refresh, onManage }: Pick<Props, "state" | "refresh"> & { onManage: () => void }) {
+function isModelUnavailable(connections: Connection[], connectionId: string, model: string): boolean {
+  if (!model) return false;
+  const provider = connections.find(item => item.id === connectionId);
+  return !provider || !canSelect(provider) || provider.models?.includes(model) === false;
+}
+
+function ModelSettings({ state, memory, active, route, onRoute, refresh }: Props) {
   const connections = state.connections ?? [];
-  const provider = connections.find(item => item.isDefault);
-  const model = provider?.defaultModel || str(state.config?.default_model);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const select = async ({ connectionId, model }: ModelChoice) => {
+  const usable = connections.filter(canSelect);
+  const defaultProvider = connections.find(item => item.isDefault);
+  const defaultModelId = defaultProvider?.defaultModel || str(state.config?.default_model);
+  const imageProviders = usable.filter(item => item.provider === "openai");
+  const imageTotal = imageProviders.reduce((count, item) => count + (item.imageModels?.models.length ?? 0), 0);
+
+  const [savingDefault, setSavingDefault] = useState(false);
+  const [defaultError, setDefaultError] = useState("");
+  const selectDefault = async ({ connectionId, model }: ModelChoice) => {
     const target = connections.find(item => item.id === connectionId);
-    if (!target || saving) return;
-    setSaving(true); setError("");
+    if (!target || savingDefault) return;
+    setSavingDefault(true); setDefaultError("");
     try {
       await api("connections/default", { id: target.id, model, version: target.version });
       await refresh();
     } catch (failure) {
-      setError(userErrorText(failure, "保存失败"));
-    } finally { setSaving(false); }
+      setDefaultError(userErrorText(failure, "保存失败"));
+    } finally { setSavingDefault(false); }
   };
-  return <section className="model-default" aria-label="默认供应商与模型">
-    <div className="preferences-section-heading">
-      <h3><Cpu size={17} aria-hidden="true"/>默认供应商与模型</h3>
-      <button type="button" onClick={onManage}>{connections.length ? "管理供应商" : "添加供应商"}<ChevronRight size={16}/></button>
+
+  const memPrimaryId = memory.summary?.modelConnectionId ?? defaultProvider?.id ?? "";
+  const memFallbackId = memory.summary?.fallbackConnectionId ?? defaultProvider?.id ?? "";
+  const memPrimaryBad = !!memory.summary?.model && isModelUnavailable(connections, memPrimaryId, memory.summary.model);
+  const memFallbackBad = !!memory.summary?.fallbackModel && isModelUnavailable(connections, memFallbackId, memory.summary.fallbackModel);
+  const memStatus = !usable.length
+    ? { text: "未配置", cls: "is-empty" }
+    : !memory.summary
+      ? { text: memory.error ? "未加载" : "读取中…", cls: "is-empty" }
+      : !memory.summary.enabled
+        ? { text: "已关闭", cls: "is-empty" }
+        : memPrimaryBad || memFallbackBad
+          ? { text: "模型不可用", cls: "is-error" }
+          : { text: "已开启", cls: "" };
+
+  const defaultDisplay = defaultModelId
+    ? [modelName(defaultProvider, defaultModelId), defaultProvider?.name].filter(Boolean).join(" · ")
+    : "未设置";
+  const imageStatus = !imageProviders.length
+    ? { text: connections.length ? "无可用供应商" : "未启用", cls: "is-empty" }
+    : imageTotal > 0
+      ? { text: `已选 ${imageTotal} 个`, cls: "" }
+      : { text: "未启用", cls: "is-empty" };
+
+  return <div className="model-settings" data-model-settings data-route={route}>
+    {route === "root" ? (
+      <div className="preferences-panel-heading"><h2>模型</h2></div>
+    ) : (
+      <div className="ms-subhead">
+        <button type="button" className="ms-back" onClick={() => onRoute("root")} aria-label="返回模型">
+          <ChevronLeft size={16} aria-hidden="true"/><span>模型</span>
+        </button>
+        <ChevronRight size={14} className="ms-crumb-sep" aria-hidden="true"/>
+        <h2>{ROUTE_TITLES[route]}</h2>
+      </div>
+    )}
+
+    {route === "root" && <div className="ms-root">
+      <div className="ms-group">
+        <div className="ms-group-head"><span className="ms-group-label">基础</span></div>
+        <div className="ms-card">
+          <button type="button" className="ms-row has-icon" data-model-entry="providers" onClick={() => onRoute("providers")}>
+            <span className="ms-row-left">
+              <span className="ms-row-ico" aria-hidden="true"><Server size={15}/></span>
+              <span className="ms-row-title">供应商设置</span>
+            </span>
+            <span className="ms-row-right">
+              <span className={`ms-row-val${!connections.length ? " is-accent" : !usable.length ? " is-empty" : ""}`}>
+                {!connections.length ? "去添加" : `${usable.length} 个已启用`}
+              </span>
+              <ChevronRight size={15} className="ms-row-chev" aria-hidden="true"/>
+            </span>
+          </button>
+
+          <ModelMenu
+            connections={connections}
+            selectionOnly
+            disabled={savingDefault || !usable.length}
+            choice={{ connectionId: defaultProvider?.id ?? "", model: defaultModelId, reasoning: null }}
+            label="选择默认供应商与模型"
+            displayValue={defaultDisplay}
+            triggerClassName="ms-row has-icon"
+            triggerContent={<>
+              <span className="ms-row-left">
+                <span className="ms-row-ico" aria-hidden="true"><Cpu size={15}/></span>
+                <span className="ms-row-title">默认模型</span>
+              </span>
+              <span className="ms-row-right">
+                <span className={`ms-row-val${!defaultModelId ? " is-empty" : ""}`}>
+                  {defaultModelId ? <><strong>{modelName(defaultProvider, defaultModelId)}</strong>{defaultProvider?.name ? ` · ${defaultProvider.name}` : ""}</> : "未设置"}
+                </span>
+                <ChevronRight size={15} className="ms-row-chev" aria-hidden="true"/>
+              </span>
+            </>}
+            onChange={choice => void selectDefault(choice)}
+          />
+
+          <GlobalDispatchDefaults active={active && route === "root"} variant="row"/>
+        </div>
+        {defaultError && <p role="alert" className="model-error">{defaultError}</p>}
+      </div>
+
+      <div className="ms-group">
+        <div className="ms-group-head"><span className="ms-group-label">记忆与扩展</span></div>
+        <div className="ms-card">
+          <button type="button" className="ms-row has-icon" data-model-entry="memory" onClick={() => onRoute("memory")}>
+            <span className="ms-row-left">
+              <span className="ms-row-ico" aria-hidden="true"><Brain size={15}/></span>
+              <span className="ms-row-title">记忆与压缩</span>
+            </span>
+            <span className="ms-row-right">
+              <span className={`ms-row-val ${memStatus.cls}`}>{memStatus.text}</span>
+              <ChevronRight size={15} className="ms-row-chev" aria-hidden="true"/>
+            </span>
+          </button>
+
+          <button type="button" className="ms-row has-icon" data-model-entry="images" disabled={!imageProviders.length} onClick={() => onRoute("images")}>
+            <span className="ms-row-left">
+              <span className="ms-row-ico" aria-hidden="true"><Image size={15}/></span>
+              <span className="ms-row-title">生图模型</span>
+            </span>
+            <span className="ms-row-right">
+              <span className={`ms-row-val ${imageStatus.cls}`}>{imageStatus.text}</span>
+              <ChevronRight size={15} className="ms-row-chev" aria-hidden="true"/>
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>}
+
+    {/* Keep unsaved provider credentials draft intact when navigating back and forth. */}
+    <div hidden={route !== "providers"}>
+      <ProviderSettings state={state} refresh={refresh} active={active && route === "providers"}/>
     </div>
-    <ModelMenu connections={connections} selectionOnly disabled={saving || !connections.some(canSelect)}
-      choice={{ connectionId: provider?.id ?? "", model, reasoning: null }} label="选择默认供应商与模型"
-      displayValue={model ? [modelName(provider, model), provider?.name].filter(Boolean).join(" · ") : "选择默认模型"}
-      onChange={choice => void select(choice)}/>
-    {error && <p role="alert" className="model-error">{error}</p>}
-  </section>;
+
+    {route === "memory" && <div className="ms-subpage">
+      <MemoryModelSettings state={state} memory={memory}/>
+      <RetrievalSettings active={active && route === "memory"} compact/>
+    </div>}
+
+    {route === "images" && <div className="ms-subpage">
+      <ImageModelSettings state={state} refresh={refresh} active={active && route === "images"}/>
+    </div>}
+  </div>;
 }
 
 function MemoryModelSettings({ state, memory }: Pick<Props, "state" | "memory">) {
@@ -128,35 +210,56 @@ function MemoryModelSettings({ state, memory }: Pick<Props, "state" | "memory">)
     const model = (backup ? summary?.fallbackModel : summary?.model) ?? "";
     const id = (backup ? summary?.fallbackConnectionId : summary?.modelConnectionId) ?? defaultProvider?.id ?? "";
     const provider = connections.find(item => item.id === id);
-    const unavailable = !!model && (!provider || !canSelect(provider) || provider.models?.includes(model) === false);
-    const empty = backup ? "不使用" : "默认模型 · " + (modelName(defaultProvider, defaultModel) || "未配置");
-    const reset = backup ? "不使用备用模型" : "恢复默认记忆模型";
-    const change = (model: string, connectionId: string | null) => void save(backup
-      ? { fallbackModel: model, fallbackConnectionId: connectionId } : { model, modelConnectionId: connectionId });
-    return <div className="field">
-      <span>{title}</span>
-      <div className="model-service-actions">
-        <ModelMenu connections={connections} selectionOnly allowCustom disabled={!summary || busy || !usable}
-          choice={{ connectionId: id, model, reasoning: null }} label={"选择" + title}
-          displayValue={model ? [modelName(provider, model), provider?.name ?? "供应商已删除"].join(" · ") : empty}
-          onChange={choice => change(choice.model, choice.connectionId)}/>
-        {model && <button type="button" className="model-clear" title={reset} aria-label={reset} disabled={busy}
-          onClick={() => change("", null)}>{backup ? <X size={16}/> : <RotateCcw size={16}/>}</button>}
-      </div>
-      {unavailable && <small className="model-error" role="alert">所选模型不可用，请重新选择</small>}
-    </div>;
+    const unavailable = !!model && isModelUnavailable(connections, id, model);
+    const empty = backup ? "不使用" : "默认 · " + (modelName(defaultProvider, defaultModel) || "未配置");
+    const resetLabel = backup ? "不使用备用模型" : "恢复默认记忆模型";
+    const change = (nextModel: string, connectionId: string | null) => void save(backup
+      ? { fallbackModel: nextModel, fallbackConnectionId: connectionId } : { model: nextModel, modelConnectionId: connectionId });
+    const display = model ? [modelName(provider, model), provider?.name ?? "供应商已删除"].join(" · ") : empty;
+    return <ModelMenu
+      connections={connections}
+      selectionOnly
+      allowCustom
+      disabled={!summary || busy || !usable}
+      choice={{ connectionId: id, model, reasoning: null }}
+      label={"选择" + title}
+      displayValue={display}
+      clearAction={model ? { label: backup ? "不使用" : "恢复默认", ariaLabel: resetLabel, onClear: () => change("", null) } : undefined}
+      triggerClassName="ms-row"
+      triggerContent={<>
+        <span className="ms-row-left">
+          <span className="ms-row-title-wrap">
+            <span className="ms-row-title">{title}</span>
+            {unavailable ? <span className="ms-row-sub is-error" role="alert">所选模型不可用，请重新选择</span> : null}
+          </span>
+        </span>
+        <span className="ms-row-right">
+          <span className={`ms-row-val${unavailable ? " is-error" : !model && backup ? " is-empty" : ""}`}>
+            {unavailable ? "不可用" : model ? <><strong>{modelName(provider, model)}</strong>{provider?.name ? ` · ${provider.name}` : " · 供应商已删除"}</> : empty}
+          </span>
+          <ChevronRight size={15} className="ms-row-chev" aria-hidden="true"/>
+        </span>
+      </>}
+      onChange={choice => change(choice.model, choice.connectionId)}
+    />;
   }
 
-  return <section className="preferences-section memory-models" aria-label="记忆与压缩" data-memory-models>
-    <div className="preferences-section-heading">
-      <h3><Brain size={17} aria-hidden="true"/>记忆与压缩</h3>
-      <span role="status">{busy ? "保存中…" : !summary && !error ? "读取中…" : !usable ? "请先连接模型" : ""}</span>
+  const statusText = busy ? "保存中…" : !summary && !error ? "读取中…" : !usable ? "请先连接模型" : "";
+  return <div className="ms-group" aria-label="记忆与压缩" data-memory-models>
+    <div className="ms-group-head">
+      <span className="ms-group-label">长期记忆</span>
+      {statusText ? <span className="ms-group-status" role="status">{statusText}</span> : null}
     </div>
-    <label className="preferences-toggle">
-      <span className="preferences-toggle-copy"><strong>开启长期记忆</strong></span>
-      <input type="checkbox" role="switch" name="personalMemoryEnabled" checked={!!summary?.enabled} disabled={!summary || busy} onChange={event => void save({ enabled: event.target.checked })}/>
-    </label>
-    <div className="memory-model-fields">{field(false)}{field(true)}</div>
+    <div className="ms-card">
+      <label className="ms-row ms-row-toggle preferences-toggle">
+        <span className="ms-row-left"><span className="ms-row-title">开启长期记忆</span></span>
+        <input type="checkbox" role="switch" name="personalMemoryEnabled" checked={!!summary?.enabled} disabled={!summary || busy} onChange={event => void save({ enabled: event.target.checked })}/>
+      </label>
+      <Fold open={!!summary?.enabled} className="ms-row-fold">
+        {field(false)}
+        {field(true)}
+      </Fold>
+    </div>
     {error && <p role="alert" className="model-error">{error}</p>}
-  </section>;
+  </div>;
 }

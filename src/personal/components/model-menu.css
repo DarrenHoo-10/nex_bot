@@ -15,6 +15,8 @@
 .model-menu-row { display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; min-height: 36px; padding: 7px 10px; border: 0; border-radius: 9px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .model-menu-row:hover:not(:disabled), .model-menu-row:focus-visible { background: var(--wash, rgba(110, 128, 152, .1)); }
 .model-menu-row[aria-selected="true"] { font-weight: 600; }
+.model-menu-clear { display: flex; align-items: center; justify-content: flex-start; width: 100%; min-height: 36px; padding: 7px 10px; margin-bottom: 4px; border: 1px dashed var(--border, #dfe6ee); border-radius: 9px; background: transparent; color: var(--muted-foreground, #647287); font-size: 12.5px; text-align: left; cursor: pointer; }
+.model-menu-clear:hover:not(:disabled), .model-menu-clear:focus-visible { background: var(--wash, rgba(110, 128, 152, .1)); color: var(--foreground, #202b3c); }
 .model-menu-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-menu-tag { flex: none; padding: 1px 6px; border-radius: 6px; background: var(--wash, rgba(110, 128, 152, .1)); color: var(--muted-foreground, #647287); font-size: 10.5px; font-weight: 500; }
 .model-menu-check { flex: none; margin-left: auto; color: var(--identity-accent, var(--primary, #4d6bfe)); }

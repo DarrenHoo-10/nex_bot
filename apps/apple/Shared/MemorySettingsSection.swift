@@ -52,11 +52,13 @@ struct MemorySettingsSection: View {
                 }
                 .toggleStyle(.switch).tint(Theme.brand).disabled(summary == nil || saving)
                 .accessibilityIdentifier("memory-switch")
-                #if os(macOS)
-                HStack(alignment: .top, spacing: 16) { fields }
-                #else
-                fields
-                #endif
+                if summary?.enabled == true {
+                    #if os(macOS)
+                    HStack(alignment: .top, spacing: 16) { fields }
+                    #else
+                    fields
+                    #endif
+                }
             }
             if !error.isEmpty { Text(error).font(.caption).foregroundStyle(Theme.danger).textSelection(.enabled) }
         }

@@ -50,41 +50,50 @@ describe("Model and long-term memory settings", () => {
       return { selection: null, available: false, version: 0 };
     });
   });
-  it("keeps the switch and both pickers in Model, preserving saved IDs and the latest version", async () => {
+  it("lists 供应商设置 before 默认模型, omits 翻译模型, and opens sub-pages for memory settings", async () => {
     await render("model");
-    expect(button("常用模型").getAttribute("aria-selected")).toBe("true");
+    const entries = [...container.querySelectorAll<HTMLButtonElement>(".ms-root .ms-row")].map(el => el.querySelector(".ms-row-title")?.textContent);
+    expect(entries).toEqual(["供应商设置", "默认模型", "Bot 派发 NexAgent", "记忆与压缩", "生图模型"]);
+    expect(container.textContent).not.toContain("翻译");
+    expect(container.querySelector(".model-settings-tabs")).toBeNull();
+    expect(fixture.listConnectionModels).not.toHaveBeenCalled();
+
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-model-entry="memory"]')!.click());
     const memorySection = container.querySelector("#settings-model [data-memory-models]")!;
     expect(memorySection.querySelectorAll(".model-menu-root")).toHaveLength(2);
-    expect(fixture.listConnectionModels).not.toHaveBeenCalled();
+    await act(async () => memorySection.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!.click());
+    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, version: 1 });
     const choose = async (field: string, name: string) => {
       await act(async () => button(field).click());
       await pickOption(name);
     };
     await choose("选择记忆模型", "合成记忆模型");
-    expect(button("选择记忆模型").textContent).toBe("合成记忆模型 · CPA");
-    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: false, model: "memory-id", modelConnectionId: primary.id, version: 1 });
+    expect(button("选择记忆模型").textContent).toContain("合成记忆模型 · CPA");
+    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, model: "memory-id", modelConnectionId: primary.id, version: 2 });
     await choose("选择备用模型", "backup");
-    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: false, fallbackModel: "backup", fallbackConnectionId: primary.id, version: 2 });
-    await act(async () => memorySection.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!.click());
-    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, version: 3 });
-    expect(button("选择备用模型").textContent).toBe("backup · CPA");
+    expect(button("选择备用模型").textContent).toContain("backup · CPA");
+    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, fallbackModel: "backup", fallbackConnectionId: primary.id, version: 3 });
+    await act(async () => button("选择备用模型").click());
     await act(async () => button("不使用备用模型").click());
     expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, fallbackModel: "", fallbackConnectionId: null, version: 4 });
   });
   it("saves independent provider IDs even for identical model names, and clears the primary binding", async () => {
     await render("model", [primary, { ...second, models: ["backup"] }]);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-model-entry="memory"]')!.click());
+    await act(async () => container.querySelector<HTMLInputElement>("[name=personalMemoryEnabled]")!.click());
     await act(async () => button("选择记忆模型").click());
     await act(async () => button("切换供应商，当前：CPA").click());
     await pickOption("智谱");
     await pickOption("backup");
-    expect(button("选择记忆模型").textContent).toBe("backup · 智谱");
-    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: false, model: "backup", modelConnectionId: second.id, version: 1 });
+    expect(button("选择记忆模型").textContent).toContain("backup · 智谱");
+    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, model: "backup", modelConnectionId: second.id, version: 2 });
     await act(async () => button("选择备用模型").click());
     await pickOption("backup");
-    expect(button("选择备用模型").textContent).toBe("backup · CPA");
+    expect(button("选择备用模型").textContent).toContain("backup · CPA");
+    await act(async () => button("选择记忆模型").click());
     await act(async () => button("恢复默认记忆模型").click());
-    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: false, model: "", modelConnectionId: null, version: 3 });
-    expect(button("选择备用模型").textContent).toBe("backup · CPA");
+    expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, model: "", modelConnectionId: null, version: 4 });
+    expect(button("选择备用模型").textContent).toContain("backup · CPA");
   });
 
   it("chooses the default provider and model together when that provider has no default yet", async () => {
@@ -96,16 +105,17 @@ describe("Model and long-term memory settings", () => {
     expect(fixture.api).toHaveBeenCalledWith("connections/default", { id: second.id, model: "glm-5.3", version: second.version });
   });
 
-  it("opens setup first for a new workspace and retains a provider draft while navigating by keyboard", async () => {
+  it("prompts to add a provider on an empty workspace and retains a provider draft when returning to root", async () => {
     await render("model", []);
-    const providers = button("供应商");
-    expect(providers.getAttribute("aria-selected")).toBe("true");
+    const providersEntry = container.querySelector<HTMLButtonElement>('[data-model-entry="providers"]')!;
+    expect(providersEntry.textContent).toContain("去添加");
+    expect(button("选择默认供应商与模型").disabled).toBe(true);
+    await act(async () => providersEntry.click());
     const name = container.querySelector<HTMLInputElement>(".provider-form input")!;
     await type(name, "未保存");
-    await act(async () => { providers.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })); });
-    expect(button("常用模型").getAttribute("aria-selected")).toBe("true");
-    expect(button("选择记忆模型").disabled).toBe(true);
-    await act(async () => providers.click());
+    await act(async () => button("返回模型").click());
+    expect(container.querySelector(".ms-root")).not.toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-model-entry="providers"]')!.click());
     expect(container.querySelector<HTMLInputElement>(".provider-form input")!.value).toBe("未保存");
   });
 });

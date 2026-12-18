@@ -8,6 +8,7 @@ struct SettingsModelPane: View {
     /// The 模型 category is showing (a provider's model list loads on first show).
     var active = true
     @State private var selected = ""
+    @State private var autoPickID: String?
 
     private var connections: [ModelConnection] { workspace.state?.connections ?? [] }
     private var connection: ModelConnection? { connections.first { $0.id == selected } }
@@ -21,10 +22,10 @@ struct SettingsModelPane: View {
                     Hairline(vertical: true)
                     VStack(alignment: .leading, spacing: 0) {
                         if let connection {
-                            ProviderForm(workspace: workspace, connection: connection, onCreated: { _ in }).id("form-\(connection.id)")
-                            if connection.configured { ProviderModels(workspace: workspace, connection: connection, active: visible).id("models-\(connection.id)") }
+                            ProviderForm(workspace: workspace, connection: connection, onCreated: { selected = $0; autoPickID = $0 }).id("form-\(connection.id)")
+                            if connection.configured { ProviderModels(workspace: workspace, connection: connection, active: visible, autoPickDefault: autoPickID == connection.id, onAutoPicked: { autoPickID = nil }).id("models-\(connection.id)") }
                         } else {
-                            ProviderForm(workspace: workspace, connection: nil, onCreated: { selected = $0 }).id("form-new")
+                            ProviderForm(workspace: workspace, connection: nil, onCreated: { selected = $0; autoPickID = $0 }).id("form-new")
                         }
                     }
                     .padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -509,7 +510,7 @@ private struct ProviderForm: View {
                 withAnimation(.easeOut(duration: 0.2)) {
                     editing = false
                 }
-                if connection == nil { onCreated(id) }
+                if connection == nil || connection?.configured != true { onCreated(id) }
             } catch {
                 let text = mbFallbackMessage(error)
                 if let field = CredentialShapes.providerErrorField(text) {
@@ -535,6 +536,8 @@ private struct ProviderModels: View {
     let workspace: WorkspaceStore
     let connection: ModelConnection
     var active = true
+    var autoPickDefault = false
+    var onAutoPicked: () -> Void = {}
     @State private var fetched: [String] = []
     @State private var fetchedNames: [String: String] = [:]
     @State private var loading = false
@@ -659,6 +662,9 @@ private struct ProviderModels: View {
         let id = custom.trimmingCharacters(in: .whitespaces)
         guard !id.isEmpty, id.count <= 200 else { return }
         if !enabled.contains(id) { autosave?.set(Array(Set(selection ?? all).union([id])).sorted()) }
+        if connection.defaultModel.isEmpty && connection.enabled {
+            Task { try? await workspace.updateConnection(connection, defaultModel: id) }
+        }
         custom = ""
     }
 
@@ -669,6 +675,15 @@ private struct ProviderModels: View {
         do {
             let result = try await workspace.listModels(connectionID: connection.id)
             fetched = result.models; fetchedNames = result.names; notice = result.hasMore ? "服务仍有未返回的模型，可手动添加。" : ""
+            if autoPickDefault {
+                onAutoPicked()
+                if connection.defaultModel.isEmpty && connection.enabled {
+                    let allowed = connection.models.map(Set.init)
+                    if let first = result.models.first(where: { !$0.isEmpty && (allowed?.contains($0) ?? true) }) ?? result.models.first(where: { !$0.isEmpty }) {
+                        try? await workspace.updateConnection(connection, defaultModel: first)
+                    }
+                }
+            }
         } catch { self.error = mbFallbackMessage(error) }
     }
 }
