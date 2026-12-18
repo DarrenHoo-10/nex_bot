@@ -21,6 +21,7 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
 import android.webkit.ValueCallback
@@ -41,30 +42,39 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.compose.foundation.background
 import com.nexorai.nexbot.R
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nexorai.nexbot.CrashLog
 import com.nexorai.nexbot.NexBotApp
 import com.nexorai.nexbot.core.CliStreamRelay
 import com.nexorai.nexbot.core.LiveFrame
@@ -102,7 +112,28 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         MessageDigest.getInstance("SHA-256").digest("${connection.origin}\n${connection.account}".toByteArray())
             .take(16).joinToString("") { "%02x".format(it) }
     }
-    val workspace = remember(namespace) { AndroidWorkspace(context, repository, "https://$namespace.nexbot.invalid", connection.origin) }
+    var webGeneration by remember(namespace) { mutableStateOf(0) }
+    var lastRecoveryAt by remember(namespace) { mutableStateOf(-2_000L) }
+    var renderFailed by remember(namespace) { mutableStateOf(false) }
+    val workspace = remember(namespace, webGeneration) {
+        AndroidWorkspace(
+            context = context,
+            repository = repository,
+            origin = "https://$namespace.nexbot.invalid",
+            coreOrigin = connection.origin,
+            onRenderGone = { didCrash, priority ->
+                CrashLog.record(context.applicationContext, "webview-render-gone", "didCrash=$didCrash priority=$priority")
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastRecoveryAt < 2_000L) {
+                    renderFailed = true
+                } else {
+                    lastRecoveryAt = now
+                    renderFailed = false
+                    webGeneration += 1
+                }
+            },
+        )
+    }
     val phoneAccess = remember(context) { (context.applicationContext as NexBotApp).phoneAccess }
     val phonePicker by phoneAccess.picker.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -117,7 +148,7 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     workspace.pickFiles = { picker.launch(arrayOf("*/*")) }
     workspace.chooseSave = { saver.launch(it) }
     BackHandler {
-        if (!workspace.exitFullscreen()) {
+        if (!renderFailed && !workspace.exitFullscreen()) {
             workspace.web.evaluateJavascript("window.dispatchEvent(new Event('nex-android-back'))", null)
         }
     }
@@ -149,10 +180,29 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     // Use imeAnimationTarget instead of per-frame animated ime insets: resizing a Chromium WebView
     // on every frame of the keyboard slide animation causes severe layout lag and visual jitter.
     val steadyInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime).union(WindowInsets.imeAnimationTarget)
-    AndroidView(
-        factory = { workspace.web },
-        modifier = Modifier.fillMaxSize().background(workspace.canvasColor).windowInsetsPadding(steadyInsets),
-    )
+    if (renderFailed) {
+        NexTheme(darkTheme = workspace.darkTheme) {
+            Column(
+                modifier = Modifier.fillMaxSize().background(workspace.canvasColor).windowInsetsPadding(steadyInsets).padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("页面已停止响应", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                NexButton("重新加载", onClick = {
+                    lastRecoveryAt = SystemClock.elapsedRealtime()
+                    renderFailed = false
+                    webGeneration += 1
+                })
+            }
+        }
+    } else {
+        key(workspace) {
+            AndroidView(
+                factory = { workspace.web },
+                modifier = Modifier.fillMaxSize().background(workspace.canvasColor).windowInsetsPadding(steadyInsets),
+            )
+        }
+    }
     val activePicker = phonePicker
     if (activePicker != null) {
         val activity = context as? ComponentActivity
@@ -179,8 +229,14 @@ internal fun WebSettings.lockWorkspaceZoom() {
 
 /** Only bundled assets are loaded in this WebView. Remote pages open in the browser. */
 @SuppressLint("SetJavaScriptEnabled")
-internal class AndroidWorkspace(private val context: Context, private val repository: Repository, private val origin: String, coreOrigin: String) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+internal class AndroidWorkspace(
+    private val context: Context,
+    private val repository: Repository,
+    private val origin: String,
+    coreOrigin: String,
+    private val onRenderGone: (didCrash: Boolean, priority: Int) -> Unit = { _, _ -> },
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(context, "workspace"))
     private val transport = repository.workspaceTransport()
     private val imageDir = File(context.cacheDir, "cli-images/${Uri.parse(origin).host}")
     private val subscriptions = mutableMapOf<String, String>()
@@ -427,6 +483,11 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                 view.postWebMessage(WebMessage("nex-workspace-port", arrayOf(channel[1])), Uri.parse(origin))
                 loaded = true
                 pendingBot?.let { selectBot(it) }
+            }
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                if (closed) return true
+                onRenderGone(detail?.didCrash() ?: false, detail?.rendererPriorityAtExit() ?: -1)
+                return true
             }
         }
         loadUrl("$origin/index.html")
@@ -877,7 +938,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         subscriptions.keys.toList().forEach(::startStream)
         web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null)
     }
-    fun close() { closed = true; clearPendingFrames(); microphonePromptInFlight = false; microphoneActionIds.clear(); discardMicrophoneRequest(); setContentProtection(false); (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, systemDark()) }; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; clearPendingFrames(); microphonePromptInFlight = false; microphoneActionIds.clear(); discardMicrophoneRequest(); setContentProtection(false); (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, systemDark()) }; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; runCatching { (web.parent as? ViewGroup)?.removeView(web) }; runCatching { web.resumeTimers() }; runCatching { web.stopLoading() }; runCatching { web.destroy() } }
 }
 
 private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()

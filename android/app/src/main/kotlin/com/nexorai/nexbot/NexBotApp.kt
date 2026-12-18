@@ -19,12 +19,13 @@ class NexBotApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLog.install(this)
         NotificationNotifier.createChannel(this)
         repository = Repository(
             store = PrefsConnectionStore(this, KeystoreSecretBox()),
             notifier = NotificationNotifier(this),
             onSessionEnd = { phoneAccess.revoke() },
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(this, "repository")),
             deviceName = {
                 val model = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
                 "$model · Android"
