@@ -2,7 +2,8 @@ import { messagePreviewText } from "../../../shared/public-errors";
 import { GroupContacts } from "../groups";
 import { AssistantActions } from "./AssistantActions";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { BookOpen, ListTodo, PanelLeftClose, PanelLeftOpen, Plus, Search, X } from "lucide-react";
+import { BookOpen, ChevronRight, ListTodo, PanelLeftClose, PanelLeftOpen, Plus, Search, X } from "lucide-react";
+import { usePhoneWidth } from "../cli-agents/use-phone-width";
 import { BrandMark } from "./BrandMark";
 import { companionState } from "../avatars/appearance";
 import { AgentAvatar as Avatar } from "./AgentAvatar";
@@ -37,11 +38,16 @@ function time(value: string | number | null | undefined) {
 }
 export function ContactSidebar(props: Props) {
   const { state, selectedId, page, pinned, search, collapsed } = props;
+  const narrow = usePhoneWidth();
+  const phoneToolbar = narrow && !collapsed && !props.modeSwitch;
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null), focusSearch = useRef(false);
   const searchKeys = useRef<SearchKeys>(null), [activeResult, setActiveResult] = useState<string>();
   const aside = useRef<HTMLElement>(null), lens = useRef<HTMLSpanElement>(null);
   useHoverLens(aside, lens, ".contact-item, .cli-row, .conversation-search-result");
   useEffect(() => { if (!collapsed && focusSearch.current) { focusSearch.current = false; searchInput.current?.focus(); } }, [collapsed]);
+  useEffect(() => { if (phoneToolbar && mobileSearchOpen) searchInput.current?.focus(); }, [phoneToolbar, mobileSearchOpen]);
+  const closeMobileSearch = () => { setMobileSearchOpen(false); props.onSearch(""); };
   const contacts = state.bots;
   const summary = state.todoSummary;
   const agentMode = modes && (page === "cli" || Boolean(props.agent));
@@ -58,6 +64,36 @@ export function ContactSidebar(props: Props) {
       {agentMode ? <>
       {collapsed ? null : <div className="contact-groups agent-session-groups">{props.agent?.list}</div>}
       </> : <>
+      {phoneToolbar ? (
+        <div className="phone-dir-toolbar">
+          {mobileSearchOpen || Boolean(search) ? <>
+            <label className="phone-inline-search">
+              <Search size={15}/>
+              <input ref={searchInput} aria-label="搜索会话记录" placeholder="搜索会话记录" maxLength={200} value={search} onChange={(event) => props.onSearch(event.target.value)}
+                role="combobox" aria-autocomplete="list" aria-expanded={Boolean(search.trim())} aria-controls={search.trim() ? SEARCH_LIST_ID : undefined} aria-activedescendant={search.trim() ? activeResult : undefined}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  if (event.key === "Escape") { event.preventDefault(); closeMobileSearch(); return; }
+                  if (searchKeys.current?.(event.key)) event.preventDefault();
+                }}/>
+              {search && <button type="button" className="phone-inline-search-clear" aria-label="清空搜索" onClick={() => { props.onSearch(""); searchInput.current?.focus(); }}><X size={13}/></button>}
+            </label>
+            <button type="button" className="phone-inline-search-cancel" onClick={closeMobileSearch}>取消</button>
+          </> : <>
+            <button type="button" className={`phone-dir-pill ${page === "todo" ? "is-selected" : ""}`} aria-label={summary?.total ? `待办，${summary.total} 项` : "待办"} aria-current={page === "todo" ? "page" : undefined} onClick={() => props.onPage("todo")}>
+              <ListTodo size={16}/><span>待办</span>
+              {summary && summary.total > 0 && <span className={summary.attention ? "contact-unread todo-count" : "todo-count"}>{summary.total > 99 ? "99+" : summary.total}</span>}
+              <ChevronRight size={14} className="phone-dir-chev" aria-hidden="true"/>
+            </button>
+            <button type="button" className="phone-dir-pill" aria-label="知识库" onClick={() => props.onPage("library")}>
+              <BookOpen size={16}/><span>知识库</span>
+              <ChevronRight size={14} className="phone-dir-chev" aria-hidden="true"/>
+            </button>
+            <span className="phone-dir-spacer"/>
+            <button type="button" className="phone-dir-search-btn" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => setMobileSearchOpen(true)}><Search size={19}/></button>
+          </>}
+        </div>
+      ) : <>
       {collapsed ? <button type="button" className="sidebar-search dock-search" aria-label="搜索会话记录" title="搜索会话记录" onClick={() => { focusSearch.current = true; props.onToggle(); }}><Search size={16}/></button>
         : <div className="sidebar-search-row"><label className="sidebar-search"><Search size={15}/><input ref={searchInput} aria-label="搜索会话记录" placeholder="搜索会话记录" maxLength={200} value={search} onChange={(event) => props.onSearch(event.target.value)}
             role="combobox" aria-autocomplete="list" aria-expanded={Boolean(search.trim())} aria-controls={search.trim() ? SEARCH_LIST_ID : undefined} aria-activedescendant={search.trim() ? activeResult : undefined}
@@ -76,6 +112,7 @@ export function ContactSidebar(props: Props) {
         </button>
         <button type="button" className="contact-item todo-entry library-entry" aria-label="知识库" title={collapsed ? "知识库" : undefined} onClick={() => props.onPage("library")}><BookOpen size={19}/>{!collapsed && <strong>知识库</strong>}</button>
       </div>
+      </>}
       {collapsed ? null : <div className="contact-list-label"><span>Bot</span><span>{state.bots.length}</span></div>}<div className="contact-groups">
         {props.onGroup && <GroupContacts key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} state={state} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={collapsed} open={props.onGroup}/>}
         {!collapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId,state.sync.bootId,state.sync.privacyEpoch])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{collapsed ? null : <div className={`sidebar-section-title ${group.title === "我的 Agent" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {

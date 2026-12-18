@@ -1,7 +1,7 @@
 // "Agent 会话": the coding-agent sessions of the user's computers, with a live
 // terminal and a conversation view. Full page like the todo workspace; the
 // sidebar and overlay come from AgentDesktop.
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare, Plus, X, FileText, CodeXml } from "lucide-react";
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
@@ -145,6 +145,8 @@ export interface CliAgentsWorkspaceProps {
   /** Optional session target to open immediately when navigating from another pane (e.g. a Bot chat notice). */
   openSession?: { key: CliSessionKey; nonce: number } | null;
   stream?: CliStream;
+  /** Optional handle letting the outer mobile top bar trigger 新建会话. */
+  createRef?: MutableRefObject<(() => void) | null>;
 }
 
 function SideDraftComposer(props: ComposerProps) {
@@ -158,7 +160,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
-function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -512,6 +514,11 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
   };
+  useEffect(() => {
+    if (!createRef) return;
+    createRef.current = active ? openComposer : null;
+    return () => { if (createRef.current === openComposer) createRef.current = null; };
+  });
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const sessionDisplayTitle = useCallback((key: CliSessionKey) => {

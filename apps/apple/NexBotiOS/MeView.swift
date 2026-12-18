@@ -5,8 +5,10 @@ import NexClientKit
 struct MeView: View {
     let model: AppModel
     let workspace: WorkspaceStore
+    let agents: CliAgentsModel
     @Environment(Navigation.self) private var nav
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+    @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     @State private var confirmLogout = false
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .system }
@@ -97,6 +99,32 @@ struct MeView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 12)
+            Divider().overlay(Theme.hairline).padding(.leading, 58)
+            Toggle(isOn: Binding(
+                get: { agents.notificationsOn },
+                set: { next in
+                    Task {
+                        if !next { agents.setNotifications(false) }
+                        else { agents.setNotifications(await AgentNotifier.requestAuthorization()) }
+                    }
+                }
+            )) {
+                HStack(spacing: 12) {
+                    rowIcon("bell", danger: false)
+                    Text("会话通知").font(.body).foregroundStyle(Theme.foreground)
+                }
+            }
+            .tint(Theme.nexAgentAccent)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            Divider().overlay(Theme.hairline).padding(.leading, 58)
+            Toggle(isOn: $companionsEnabled) {
+                HStack(spacing: 12) {
+                    rowIcon("sparkles", danger: false)
+                    Text("Claude 玩宠").font(.body).foregroundStyle(Theme.foreground)
+                }
+            }
+            .tint(Theme.nexAgentAccent)
+            .padding(.horizontal, 12).padding(.vertical, 8)
             Divider().overlay(Theme.hairline).padding(.horizontal, 12).padding(.vertical, 4)
             row(
                 icon: "rectangle.portrait.and.arrow.right",

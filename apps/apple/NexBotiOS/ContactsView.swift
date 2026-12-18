@@ -10,6 +10,8 @@ struct ContactsView: View {
     @Environment(ContactPreferences.self) private var preferences
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var query = ""
+    @State private var searchOpen = false
+    @FocusState private var searchFocused: Bool
     @State private var showCreate = false
     @State private var showCreateHub = false
     @State private var pendingCreatedBotID: String?
@@ -61,7 +63,7 @@ struct ContactsView: View {
                 // Use separate stacks so switching tabs does not lay out a long
                 // chat again. Drop hidden Agent views to release PTYs and observers.
                 TabView(selection: Binding(get: { nav.rootTab }, set: { tab in
-                    if tab != nav.rootTab { nav.selectTab(tab) }
+                    if tab != nav.rootTab { searchOpen = false; query = ""; nav.selectTab(tab) }
                 })) {
                     phoneStack(.bot).tag(Navigation.RootTab.bot)
                     ForEach([Navigation.RootTab.agent, .me], id: \.self) { tab in
@@ -315,7 +317,7 @@ struct ContactsView: View {
     @ViewBuilder private func sidebarColumn(for tab: Navigation.RootTab) -> some View {
         switch tab {
         case .me:
-            MeView(model: model, workspace: workspace)
+            MeView(model: model, workspace: workspace, agents: agents)
         case .agent:
             VStack(spacing: 0) {
                 AgentSessionsView(model: agents, workspace: workspace, openModelSettings: { nav.openSettings(.model) }) { id in
@@ -326,31 +328,9 @@ struct ContactsView: View {
             }
         case .bot:
             VStack(spacing: 0) {
-                searchField
-                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, WorkspaceDirectory.gap)
+                phoneBotToolbar
+                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.vertical, 2)
                     .disabled(workspace.state == nil)
-                if !searching {
-                    HStack(spacing: 10) {
-                        Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
-                            HStack(spacing: 6) {
-                                Label("待办", systemImage: "checklist")
-                                if let summary = workspace.state?.todoSummary, summary.total > 0 {
-                                    TodoCountBadge(count: summary.total, attention: summary.attention)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 15))
-                        }
-                        Button { nav.push(.library) } label: {
-                            Label("知识库", systemImage: "books.vertical")
-                                .frame(maxWidth: .infinity, minHeight: 46)
-                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 15))
-                        }
-                    }
-                    .iosTonePress(.row).font(Theme.font(14, weight: .medium)).foregroundStyle(Theme.foreground)
-                    .padding(.horizontal, WorkspaceDirectory.inset).padding(.bottom, 12)
-                    .disabled(workspace.state == nil)
-                }
                 content
             }
         }
@@ -607,6 +587,87 @@ struct ContactsView: View {
         // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
         let summary = workspace.state?.cliAgents
         return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+    }
+
+    private var phoneBotToolbar: some View {
+        Group {
+            if searchOpen || searching {
+                HStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(Theme.muted)
+                        TextField("搜索会话记录", text: $query)
+                            .font(.body).submitLabel(.search)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .focused($searchFocused)
+                            .accessibilityLabel("搜索会话记录")
+                            .onChange(of: query) { if query.count > ConversationSearch.maxLength { query = String(query.prefix(ConversationSearch.maxLength)) } }
+                        if !query.isEmpty {
+                            Button { query = ""; searchFocused = true } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
+                            }
+                            .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                        }
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: 38)
+                    .background(Theme.secondary, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
+
+                    Button("取消") {
+                        searchOpen = false
+                        query = ""
+                        searchFocused = false
+                    }
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Theme.muted)
+                    .frame(minHeight: 38).contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Button { nav.selectedTodo = nil; nav.push(.todos) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checklist").accessibilityHidden(true)
+                            Text("待办").fixedSize(horizontal: true, vertical: false)
+                            if let summary = workspace.state?.todoSummary, summary.total > 0 {
+                                TodoCountBadge(count: summary.total, attention: summary.attention)
+                            }
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                                .foregroundStyle(Theme.muted).accessibilityHidden(true)
+                        }
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Theme.secondary, in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .iosTonePress(.row)
+
+                    Button { nav.push(.library) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "books.vertical").accessibilityHidden(true)
+                            Text("知识库").fixedSize(horizontal: true, vertical: false)
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                                .foregroundStyle(Theme.muted).accessibilityHidden(true)
+                        }
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Theme.secondary, in: Capsule())
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .iosTonePress(.row)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        searchOpen = true
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "magnifyingglass").frame(width: 40, height: 40).contentShape(Circle())
+                    }
+                    .foregroundStyle(Theme.foreground)
+                    .iosTonePress(.icon)
+                    .accessibilityLabel("搜索会话记录")
+                }
+            }
+        }
     }
 
     private var searchField: some View {

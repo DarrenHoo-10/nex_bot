@@ -2165,6 +2165,7 @@ export function AgentDesktop() {
     transcriptScroll.capturePrependAnchor();
     setMessages((shown) => withPendingOptimistic(merged, shown));
   };
+  const agentCreateRef = useRef<(() => void) | null>(null);
   if (!state) return <div className="boot"><BrandMark size={44}/><h1>NexBot</h1><p>{error || "正在连接你的 Agent…"}</p>{desktop?.mode === "client" ? <button onClick={() => void desktop?.disconnect?.()}>返回连接页</button> : null}</div>;
   const botUsage = state.usage?.find((u) => u.bot_id === botId);
   const exportTranscript = async () => {
@@ -2295,7 +2296,7 @@ export function AgentDesktop() {
 
   const cliWorkspace = (mobileNavigation: MobileNavigation) => (showingAgentWorkspace || visitedCliScope === workspaceScope) && <CliAgentsWorkspace
     key={workspaceScope} active={showingAgentWorkspace} prefetch dark={dark} collapsed={railClosed} canViewTimeline={false}
-    accountScope={state.sync.coreId}
+    accountScope={state.sync.coreId} createRef={agentCreateRef}
     sidebar={renderSidebar} sidebarList={wide} mobileNavigation={mobileNavigation} onSwitchMode={() => navigate("agent")}
     onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
@@ -2607,7 +2608,9 @@ export function AgentDesktop() {
     <StatsCacheContext.Provider value={statsCache}>
       <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"}>
         <WorkspaceBody scope={workspaceScope} showingAgent={showingAgentWorkspace} renderAgent={cliWorkspace} main={main}
-          tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, connected, onSelect: selectTab }}/>
+          tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, connected, onSelect: selectTab,
+            onCreate: activeTab === "agent" ? () => agentCreateRef.current?.() : activeTab === "bot" ? () => setDialog("create-menu") : undefined,
+            createLabel: activeTab === "agent" ? "新建会话" : "新建" }}/>
       </div>
     </StatsCacheContext.Provider>
   );
@@ -2628,11 +2631,11 @@ function WorkspaceBody({ scope, showingAgent, renderAgent, main, tabs }: {
   const view = paneScope === scope ? "pane" : "list";
   const select = useCallback((next: MobileNavigation[0]) => setPaneScope(next === "pane" ? scope : undefined), [scope]);
   return <>
+    {tabs && <WorkspaceTabs {...tabs} hidden={tabs.hidden || (showingAgent && view === "pane")}/>}
     <div className="nex-app-body">
       <Suspense fallback={showingAgent ? <div className="boot" role="status">正在加载 NexAgent…</div> : null}>{renderAgent([view, select])}</Suspense>
       <Suspense fallback={null}>{main}</Suspense>
     </div>
-    {tabs && <WorkspaceTabs {...tabs} hidden={tabs.hidden || (showingAgent && view === "pane")}/>}
   </>;
 }
 

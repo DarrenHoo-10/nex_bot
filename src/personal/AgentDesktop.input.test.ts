@@ -238,13 +238,13 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
       return {};
     });
     await act(async () => { root.render(createElement(AgentDesktop, { key: "mobile-settings" })); });
-    expect(container.querySelector(".workspace-tabs-bottom")).toBeTruthy();
-    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-bottom [data-tab="me"]')!.click(); });
+    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
+    await act(async () => { container.querySelector<HTMLButtonElement>('.workspace-tabs-top [data-tab="me"]')!.click(); });
     expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-bottom")).toBeTruthy();
+    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
     const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
-    expect(container.querySelector<HTMLElement>(".workspace-tabs-bottom")?.hidden).toBe(true);
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
     expect(container.querySelector('button[aria-label="返回设置"]')).toBeNull();
@@ -262,7 +262,7 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
 
     await act(async () => { container.querySelector<HTMLButtonElement>(".settings-exit-button")!.click(); });
     expect(container.querySelector('[data-page="me"]')).toBeTruthy();
-    expect(container.querySelector(".workspace-tabs-bottom")).toBeTruthy();
+    expect(container.querySelector(".workspace-tabs-top")).toBeTruthy();
   } finally {
     window.matchMedia = originalMatchMedia;
   }
@@ -364,7 +364,7 @@ it("keeps the new assistant visible through a stale directory read and a delayed
     const welcome = container.querySelector(".ds-welcome");
     expect(welcome?.querySelector("h1")?.textContent).toBe(created.name);
     expect(container.querySelector(".history-loading")).toBeNull();
-    expect(container.querySelector<HTMLElement>(".workspace-tabs-bottom")?.hidden).toBe(true);
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-top")?.hidden).toBe(true);
     await act(async () => { releaseFeed(); });
     expect(container.querySelector(".ds-welcome")).toBe(welcome);
     expect(welcome?.querySelector("p")?.textContent).toBe(created.instructions);
@@ -1404,7 +1404,7 @@ it("keeps one mobile tab bar in sync with the directory on header and Android ba
   try {
     await import("./cli-agents/CliAgentsWorkspace");
     const commits: [string, boolean][] = [];
-    const tabs = () => container.querySelector<HTMLElement>(".workspace-tabs-bottom")!;
+    const tabs = () => container.querySelector<HTMLElement>(".workspace-tabs-top")!;
     const onRender = () => {
       const view = container.querySelector(".cli-app")?.getAttribute("data-mobile");
       if (view) commits.push([view, tabs().hidden]);
@@ -1414,7 +1414,7 @@ it("keeps one mobile tab bar in sync with the directory on header and Android ba
     const icon = bar.querySelector("img");
     expect(icon).toBeTruthy();
     const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
-    await press('.workspace-tabs-bottom [data-tab="agent"]');
+    await press('.workspace-tabs-top [data-tab="agent"]');
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     const directory = container.querySelector<HTMLElement>(".cli-side")!;
     for (const back of ["header", "android"]) {
