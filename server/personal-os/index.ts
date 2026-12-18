@@ -66,8 +66,6 @@ import { IdentityError } from "./identity-provider.ts";
 import { ClientSync } from "./sync.ts";
 import { directory } from "./policy.ts";
 import { taskPlans } from "./task-plans.ts";
-import { HindsightClient } from "./hindsight.ts";
-import { ExternalMemoryPlugin } from "./memory-plugin.ts";
 import { ConnectorModule } from "./connectors.ts";
 import { FeishuModule, feishuScanPrefix, feishuScanToken, type FeishuModuleOptions } from "./feishu/module.ts";
 import { sdkRegisterApp, wsTransportFactory } from "./feishu/transport.ts";
@@ -100,7 +98,7 @@ export interface AppOptions {
   dictationProvider?: DictationProvider | null;
   /** Disposable test fixtures only: shorter live computer preview timers. */
   computerPreview?: { keepaliveMs?: number; recheckMs?: number; pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; deviceResyncMinIntervalMs?: number };
-  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; hindsight?: { endpoint: string; token: string }; memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
+  groupJudge?: GroupJudge; /** Explicit extra Pi extension paths (files or directories) loaded into NexBot workers. */ piExtensions?: string[]; /** Disposable test fixtures only: shorter Agent mode timers and buffers. */ cliAgents?: Partial<CliHubTuning> & { pingMs?: number; pongTimeoutMs?: number; reauthMs?: number; attentionDebounceMs?: number; inputGuard?: CliInputGuardOptions }; tokendance?: TokenDanceConfig; stock?: StockConnection; /** Server-wide defaults for memory retrieval models (from the environment); a user's own settings win. */ retrieval?: RetrievalDefaults; gmail?: GmailConfiguration; github?: GithubConfiguration; attachmentObjects?: AttachmentObjects; releaseMirror?: Pick<OssReleaseMirror, "manifest" | "signedUrl">; modelCatalog?: ModelCatalogConfig; clientDownloads?: ClientDownloadsOptions; accountWorkspaces?: boolean; /** Account workspaces this endpoint may open; unset means no limit. */ maxWorkspaces?: number; /** Shared with the user center (NEX_CORE_USER_SERVICE_SECRET); enables phone login. */ userServiceSecret?: Buffer; isAdmin?: boolean; sharedFeishuAppId?: string; publicCoreId?: string; serviceOrigin?: string; listen?: false; hostDevice?: false; dir: string; key: Buffer; token: string; port?: number; strictPort?: boolean; host?: string; publicOrigin?: string; /** Set only when a trusted local reverse proxy overwrites X-Forwarded-For with the real client address. */ trustProxy?: boolean; uiDir?: string; /** Retained for callers that explicitly disabled the former plugin. */ memoryRuntime?: false; /** Only direct disposable test fixtures may opt out. Production service CLI never disables identity. */ identity?: false | { fixtureOrigin: string }; /** Only disposable test fixtures may inject a fake Feishu registration or transport. */ feishu?: FeishuModuleOptions; wecom?: WecomOptions }
 
 
 export async function createPersonalApp(options: AppOptions) {
@@ -205,10 +203,8 @@ export async function createPersonalApp(options: AppOptions) {
     };
   }
   if (identity) {
-    runtime.memory.ledger.authorizeWork = () => identity.authorizeTask({ authorized_session_id: store.session }, finance.hasBinding());
     runtime.memory.personal.authorize = () => identity.authorizeTask({ authorized_session_id: store.session }, finance.hasBinding());
   }
-  const memoryPlugin = new ExternalMemoryPlugin(store, runtime.memory.ledger, changed);
 
   const agents = new AgentModule(store, runtime);
   const messageActions = new MessageActions(store,agents);
@@ -554,7 +550,7 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.phoneAllowed = runtime.phoneAllowed;
   runtime.deviceExecutor = (call, args) => gateway.execute(call, args);
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
-  runtime.onCancel = (taskId) => { computerPreview.onTaskCancelled(taskId); gateway.cancelTask(taskId); jobs.releaseLeases(taskId); connectors.cancelTask(taskId); finance.cancelTask(taskId); feishu?.cancelTask(taskId); runtime.memory.ledger.client?.cancelTask(taskId); };
+  runtime.onCancel = (taskId) => { computerPreview.onTaskCancelled(taskId); gateway.cancelTask(taskId); jobs.releaseLeases(taskId); connectors.cancelTask(taskId); finance.cancelTask(taskId); feishu?.cancelTask(taskId); };
   runtime.deviceDirectory = () => gateway.inventory();
   /** Install commands an assistant or a NexAgent session runs over SSH; the server reaches Core at its public address. */
   const linuxCommand = () => { const pairing = gateway.createPairingCode(); return { command: linuxInstallCommand(options.publicOrigin ?? origin, pairing.code), expiresAt: pairing.expiresAt }; };
@@ -594,8 +590,10 @@ export async function createPersonalApp(options: AppOptions) {
       wecom: wecom.state(),
       sync: sync.snapshot(),
       hostDeviceId: gateway.hostDeviceId,
-      memoryEngine: { ...runtime.memory.ledger.status(), service: memoryPlugin.status().status },
-      memoryPlugin: memoryPlugin.status(),
+      // Mac and iOS builds up to 0.9.81 show the memory workbench (find, synthesize, forget) only while this is present,
+      // and their footnote reads its status. Memory is Core's own since the external engine was removed; this keeps those
+      // builds as they were. Newer clients ignore it.
+      memoryEngine: { provider: "native", status: "not_installed", revision: "native" },
       bots: agents.contacts(scoped).map((bot) => ({ ...bot, ...(bot.id === stockBotId ? {chat_mode: "topics"} : {}), ...store.botModelSelection(String(bot.id)), approval_setting: store.get("SELECT mode FROM agent_approval_settings WHERE bot_id=?", bot.id)?.mode ?? "full", approval_setting_version: store.get("SELECT version FROM agent_approval_settings WHERE bot_id=?", bot.id)?.version ?? 0, ...agents.policyView(String(bot.id)), ...store.get("SELECT expertise_json FROM bot_public_profiles WHERE bot_id=?", bot.id) })),
       approvalRules: approvalRules(store),
       approvals: (taskStatus ? base.approvals : []).map((approval) => {
@@ -1534,13 +1532,6 @@ export async function createPersonalApp(options: AppOptions) {
         const source = data.attachmentId !== undefined ? await loadPreviewAttachment(data.botId, data.attachmentId, data.path !== undefined, false) : undefined;
         json(response, 200, changeFileAnnotation(store, node.config?.root, data, url.pathname.endsWith("/delete"), source)); return;
       }
-      if (url.pathname === "/api/plugins/memory" || url.pathname === "/api/plugins/memory/test") {
-        if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有配置记忆插件的权限" }); return; }
-        json(response, 200, url.pathname.endsWith("/test") ? await memoryPlugin.test(data) : await memoryPlugin.save(data, async () => {
-          const current = await authenticate(token);
-          if (!current || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效，请重新登录");
-        })); return;
-      }
 
       if (url.pathname.startsWith("/api/groups/") && request.method === "POST") {
         if (session.user_id !== store.owner || finance.hasSession(String(session.id))) throw new IdentityError(403, "群聊不属于此账号");
@@ -1792,7 +1783,6 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/memory/reflect") { const result = await runtime.memory.reflect(text(data.botId, 100), text(data.query, 1000)); json(response, 200, result); return; }
       if (url.pathname === "/api/memory/recall") { json(response, 200, await runtime.memory.recall(text(data.botId, 100), text(data.query, 200))); return; }
       if (url.pathname === "/api/memory/expand") { json(response, 200, runtime.memory.expand(text(data.botId, 100), text(data.ref, 100))); return; }
-      if (url.pathname === "/api/memory/publish") { json(response, 200, runtime.memory.publish(text(data.botId, 100), text(data.ref, 100), text(data.sourceHash, 100), text(data.intent, 200))); changed(); return; }
       if (url.pathname === "/api/memory/forget-preview") { json(response, 200, runtime.memory.privacy.preview(text(data.botId, 100), data)); return; }
       if (url.pathname === "/api/memory/forget") { json(response, 200, runtime.memory.forget(text(data.botId, 100), data, text(data.revision, 100))); changed(); return; }
       if (url.pathname === "/api/devices") {
@@ -1883,7 +1873,7 @@ export async function createPersonalApp(options: AppOptions) {
   try { if (options.listen !== false) await listen(options.port ?? 0); }
   catch (error) {
     if (!options.strictPort && (error as NodeJS.ErrnoException).code === "EADDRINUSE" && options.host !== "0.0.0.0") await listen(0);
-    else { push?.close(); clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
+    else { push?.close(); clearInterval(heartbeat); await identity?.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await runtime.close(); await node.close(); computerPreview.close(); cliStream.close(); await closeDictation(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close(); gateway.close(); store.close(); throw error; }
   }
   const address = server.address();
   if (options.listen === false && options.serviceOrigin) origin = options.serviceOrigin;
@@ -1901,9 +1891,6 @@ export async function createPersonalApp(options: AppOptions) {
     store.run("INSERT INTO secrets VALUES('host-node-pair',?) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext", store.encrypt(JSON.stringify(pair)));
     node.configure({ origin, token: pair.token, root: node.config?.root || os.homedir(), exec: true, computer: node.computer.available() });
   }
-  if (options.hindsight) runtime.memory.ledger.client = new HindsightClient(options.hindsight.endpoint, options.hindsight.token);
-  if (!options.hindsight) memoryPlugin.start();
-  runtime.memory.ledger.start();
   runtime.memory.personal.start();
   jobs.recover();
   groups.recover();
@@ -1934,16 +1921,15 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, memoryPlugin, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
     closing = true; push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await closeDictation();
     await heartbeatJob;
     routines.close();
-    await finance.close(); await stockHistory.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close(); await memoryPlugin.close();
+    await finance.close(); await stockHistory.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close();
     await runtime.memory.personal.close();
-    await runtime.memory.ledger.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode and computer preview streams end their own.
     computerPreview.close(); cliStream.close(); cliMemoryKb.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close();
     gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
