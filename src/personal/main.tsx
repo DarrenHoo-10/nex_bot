@@ -11,9 +11,11 @@ import "@fontsource-variable/inter";
 import "@luzixu/mi-sans";
 import "./theme.css";
 import { installMenuGlide } from "./ui/glide";
+import { installKeepKeyboard } from "./ui/keep-keyboard";
 import { installThemeSync } from "./theme-sync";
 async function boot() {
  installMenuGlide();
+ installKeepKeyboard();
  const render = (content: ReactNode) => createRoot(document.getElementById("root")!).render(
    <ErrorBoundary><TooltipLayer/>{content}</ErrorBoundary>
  );
