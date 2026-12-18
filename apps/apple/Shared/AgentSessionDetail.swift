@@ -857,14 +857,30 @@ struct AgentSessionDetail: View {
                 .overlay(alignment: .bottom) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
             }
             if let workerBinding {
-                AgentTeamWorkerBanner(
-                    binding: workerBinding,
-                    leadTitle: leadTitle,
-                    session: session,
-                    pendingCount: model.pendingCounts[key] ?? 0,
-                    onOpenLead: { onKeyChange($0) }
-                )
+                HStack(spacing: 0) {
+                    AgentTeamWorkerBanner(
+                        binding: workerBinding,
+                        leadTitle: leadTitle,
+                        session: session,
+                        pendingCount: model.pendingCounts[key] ?? 0,
+                        onOpenLead: onKeyChange
+                    )
+                    #if os(iOS)
+                    if !usesSidePane {
+                        AgentTeamSwitcher(model: model, run: workerBinding.run, selectedKey: key, onSelect: onKeyChange)
+                    }
+                    #endif
+                }
+                #if os(iOS)
+                .padding(.trailing, 6)
+                .background(Theme.nexAgentInset)
+                #endif
             }
+            #if os(iOS)
+            if !usesSidePane, workerBinding == nil, let run = model.teamIndex.activeRunByLead[key] {
+                AgentTeamSwitcher(model: model, run: run, selectedKey: key, onSelect: onKeyChange)
+            }
+            #endif
             AgentTranscript(
                 model: model,
                 session: session,
@@ -3044,7 +3060,6 @@ private struct AgentTranscript: View {
         }
     }
 
-    @ViewBuilder
     private func transcriptScrollBase(
         t: CliAgentsModel.Transcript,
         display: Presentation,
@@ -3061,35 +3076,44 @@ private struct AgentTranscript: View {
         findMatchedScrollIDs: Set<String>,
         proxy: ScrollViewProxy
     ) -> some View {
-        ScrollView {
-            transcriptStack(
-                t: t,
-                display: display,
-                displayList: displayList,
-                echo: echo,
-                sent: sent,
-                queue: queue,
-                progress: progress,
-                progressBefore: progressBefore,
-                translatable: translatable,
-                revisable: revisable,
-                timelineTurns: timelineTurns,
-                activeFindScrollID: activeFindScrollID,
-                findMatchedScrollIDs: findMatchedScrollIDs,
-                proxy: proxy
-            )
+        let stack = transcriptStack(
+            t: t,
+            display: display,
+            displayList: displayList,
+            echo: echo,
+            sent: sent,
+            queue: queue,
+            progress: progress,
+            progressBefore: progressBefore,
+            translatable: translatable,
+            revisable: revisable,
+            timelineTurns: timelineTurns,
+            activeFindScrollID: activeFindScrollID,
+            findMatchedScrollIDs: findMatchedScrollIDs,
+            proxy: proxy
+        )
+        return Group {
+            #if os(iOS)
+            // During a push, a short transcript can receive both the initial bottom
+            // offset and bottom alignment. Give it one viewport to align within.
+            GeometryReader { viewport in
+                ScrollView {
+                    stack.frame(minHeight: viewport.size.height, alignment: .bottom)
+                }
+                .transcriptScroll(follow, proxy: proxy, paused: followPaused)
+                .scrollDismissesKeyboard(.interactively)
+            }
+            #else
+            ScrollView { stack }
+                .transcriptScroll(follow, proxy: proxy, paused: followPaused)
+                .onTapGesture { selectedMessageID = nil }
+                .onKeyPress(.escape) {
+                    guard selectedMessageID != nil else { return .ignored }
+                    selectedMessageID = nil
+                    return .handled
+                }
+            #endif
         }
-        .transcriptScroll(follow, proxy: proxy, paused: followPaused)
-        #if os(iOS)
-        .scrollDismissesKeyboard(.interactively)
-        #else
-        .onTapGesture { selectedMessageID = nil }
-        .onKeyPress(.escape) {
-            guard selectedMessageID != nil else { return .ignored }
-            selectedMessageID = nil
-            return .handled
-        }
-        #endif
         .onAppear { if !followPaused && !follow.reading { follow.latest(proxy) } }
         .task(id: "\(t.epoch)|\(t.loaded)|\(!displayList.isEmpty || echo != nil || !sent.isEmpty)") {
             await settleInitialScroll(proxy: proxy, loaded: t.loaded, hasContent: !displayList.isEmpty || echo != nil || !sent.isEmpty)

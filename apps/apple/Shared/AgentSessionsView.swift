@@ -240,17 +240,53 @@ struct AgentSessionsView: View {
     }
     #else
     private func sessionPage(_ key: CliSessionKey, selection: Binding<CliSessionKey?>) -> some View {
-        VStack(spacing: 0) {
-            pauseBanner
-            AgentSessionDetail(model: model, workspace: workspace, key: key, autoFocusComposer: autoFocusKey == key, openAssistant: openAssistant) { next in
-                guard selection.wrappedValue == key else { return }
-                model.select(next)
-                selection.wrappedValue = next
+        SessionPath(model: model, root: key, selection: selection) { current, change in
+            VStack(spacing: 0) {
+                pauseBanner
+                AgentSessionDetail(model: model, workspace: workspace, key: current, autoFocusComposer: autoFocusKey == current,
+                                   openAssistant: openAssistant, onKeyChange: change)
+                    .id(model.launchedFrom[current] ?? current)
             }
-            .id(model.launchedFrom[key] ?? key)
+            .background { WorkspaceSurface(kind: .nexAgent) }
+            .toolbar(.visible, for: .navigationBar)
         }
-        .background { WorkspaceSurface(kind: .nexAgent) }
-        .toolbar(.visible, for: .navigationBar)
+    }
+
+    /// Only a visit from a lead adds a level. Switching peers replaces that level,
+    /// so Back always goes to the entry point (lead, directory or task board).
+    private struct SessionPath<Page: View>: View {
+        let model: CliAgentsModel
+        let root: CliSessionKey
+        @Binding var selection: CliSessionKey?
+        let page: (CliSessionKey, @escaping (CliSessionKey) -> Void) -> Page
+        @State private var child: CliSessionKey?
+
+        private func change(from current: CliSessionKey, to next: CliSessionKey) {
+            guard selection == root, current == (child ?? root), current != next else { return }
+            model.select(next)
+            if next == root || model.teamIndex.workerBySession[next]?.run.leadKey == root {
+                child = next == root ? nil : next
+            } else {
+                child = nil
+                selection = next
+            }
+        }
+
+        var body: some View {
+            page(root) { change(from: root, to: $0) }
+                .navigationDestination(isPresented: Binding(
+                    get: { child != nil },
+                    set: { showing in
+                        guard !showing, let previous = child else { return }
+                        child = nil
+                        if selection == root, model.selectedKey == previous { model.select(root) }
+                    }
+                )) {
+                    if let child {
+                        page(child) { change(from: child, to: $0) }
+                    }
+                }
+        }
     }
 
     private func showBoardSession(_ key: CliSessionKey) {
@@ -657,6 +693,15 @@ struct AgentSessionList: View {
         var id: String { group.device.id }
     }
 
+    /// A delegation belongs to its run's lead even if a restored workbench
+    /// still points at a previous checkout. Ordinary forks keep their lineage.
+    private func directoryParent(_ session: CliSession) -> CliSessionKey? {
+        #if os(iOS)
+        if let lead = model.teamIndex.workerBySession[session.key]?.run.leadKey, !lead.isEmpty { return lead }
+        #endif
+        return model.parentKey(of: session)
+    }
+
     /// Re-groups a device's sessions so team workers always sit in their lead's project folder.
     private func projectFoldersForDevice(_ group: CliDeviceGroup, order: [String]) -> [CliFolderGroup] {
         let all = listed(group.folders.flatMap(\.sessions))
@@ -664,10 +709,10 @@ struct AgentSessionList: View {
         var folders: [String: CliFolderGroup] = [:]
         var folderOrder: [String] = []
         for s in all.sorted(by: { $0.lastActivityAt > $1.lastActivityAt }) {
-            // A worker can itself delegate in a different checkout.
+            // A worker may run in a different checkout from its lead.
             var anchor = s
             var seen = Set<CliSessionKey>()
-            while model.isTeamWorker(anchor), let key = model.parentKey(of: anchor),
+            while model.isTeamWorker(anchor), let key = directoryParent(anchor),
                   let parent = byKey[key], seen.insert(anchor.key).inserted {
                 anchor = parent
             }
@@ -714,7 +759,7 @@ struct AgentSessionList: View {
         let allKeys = Set(allEntries.map(\.key))
         var fullParentOf: [CliSessionKey: CliSessionKey] = [:]
         for s in allEntries {
-            if let p = model.parentKey(of: s), p != s.key, allKeys.contains(p) {
+            if let p = directoryParent(s), p != s.key, allKeys.contains(p) {
                 fullParentOf[s.key] = p
             }
         }
@@ -793,14 +838,19 @@ struct AgentSessionList: View {
             }
         }
 
+        func historicalWorker(_ session: CliSession) -> CliTeamWorkerBinding? {
+            guard childrenOf[session.key] == nil, pendingFork?.parentKey != session.key,
+                  let binding = model.teamIndex.workerBySession[session.key], !binding.inPrimaryGroup,
+                  query.isEmpty, !archivedMode, session.key != selected,
+                  !workerLiveNow(session, binding: binding, pending: pending) else { return nil }
+            return binding
+        }
+
         func visit(_ list: [CliSession], parent: CliSessionKey?, depth: Int, guides: [Int] = []) {
             var primary: [CliSession] = []
             var historical: [(session: CliSession, binding: CliTeamWorkerBinding)] = []
             for s in list {
-                let binding = model.teamIndex.workerBySession[s.key]
-                if parent != nil, childrenOf[s.key] == nil, pendingFork?.parentKey != s.key,
-                   let binding, !binding.inPrimaryGroup, query.isEmpty, !archivedMode,
-                   s.key != selected, !workerLiveNow(s, binding: binding, pending: pending) {
+                if parent != nil, let binding = historicalWorker(s) {
                     historical.append((s, binding))
                 } else {
                     primary.append(s)
@@ -818,7 +868,13 @@ struct AgentSessionList: View {
                 let level = min(depth, 4)
                 let extend = depth > 0 && s.key != primary.last?.key && !guides.contains(level)
                 let rails = extend ? guides + [level] : guides
-                out.append(.session(s, depth: depth, childCount: kids.count + (creatingChild ? 1 : 0),
+                var count = kids.count + (creatingChild ? 1 : 0)
+                #if os(iOS)
+                // History has its own disclosure and count below the current peers.
+                let current = count - kids.lazy.filter { historicalWorker($0) != nil }.count
+                if current > 0 { count = current }
+                #endif
+                out.append(.session(s, depth: depth, childCount: count,
                                     guides: rails,
                                     historyStyle: historyStyle, parent: parent))
                 if hasKids {
@@ -1242,7 +1298,7 @@ struct AgentSessionList: View {
                     #endif
                 }
             } else if !collapsesDirectory {
-                ForEach(renderedDevices) { rendered in device(rendered, pending: pending, single: single) }
+                ForEach(renderedDevices) { rendered in device(rendered, sessions: sessionsByKey, pending: pending, single: single) }
                 if archivedMode && archivedCount == 0 {
                     Text("没有已归档的会话")
                         .font(.caption).foregroundStyle(Theme.nexAgentMuted)
@@ -1398,7 +1454,7 @@ struct AgentSessionList: View {
             query: query,
             matchesQuery: { session in
                 let anchor: CliSession
-                if model.isTeamWorker(session), let leadKey = model.parentKey(of: session), let lead = sessionsByKey[leadKey] {
+                if model.isTeamWorker(session), let leadKey = directoryParent(session), let lead = sessionsByKey[leadKey] {
                     anchor = lead
                 } else {
                     anchor = session
@@ -1477,7 +1533,7 @@ struct AgentSessionList: View {
         let ranked = byTime ? flat : activeFolded ? [] : displayedActive
         let outline = ranked.isEmpty ? [] : CliSessionOutline.rows(
             ranked: ranked.map(\.key), eligible: Set(sessionsByKey.keys),
-            parent: { key in sessionsByKey[key].flatMap { model.parentKey(of: $0) } },
+            parent: { key in sessionsByKey[key].flatMap { directoryParent($0) } },
             closed: { key in effectiveFilter == nil && isClosed("branch:\(key)") }
         )
         let visibleOrder: [CliSessionKey] = {
@@ -1929,8 +1985,8 @@ struct AgentSessionList: View {
                     let leadSession = binding.flatMap { sessionsByKey[$0.run.leadKey] }
                     let activeRun = model.teamIndex.activeRunByLead[session.key]
                     let counts = model.teamIndex.activeWorkingWorkers(for: session.key, sessionsByKey: sessionsByKey, pending: pending)
-                    let teamSummary: (working: Int, paused: Bool)? = activeRun.flatMap { run in
-                        run.status.isLive && (counts.working > 0 || run.status == .paused) ? (counts.working, run.status == .paused) : nil
+                    let teamSummary: TeamActivity? = activeRun.flatMap { run in
+                        run.status.isLive && (counts.working > 0 || run.status == .paused) ? (counts.working, counts.waiting, run.status == .paused) : nil
                     }
                     let workerSub: String? = binding.map { b in
                         "协作 · 来自 \(leadSession.map { model.displayTitle(for: $0) } ?? b.run.title)"
@@ -2036,7 +2092,21 @@ struct AgentSessionList: View {
         #endif
     }
 
-    private func device(_ rendered: RenderedDevice, pending: [CliSessionKey: Int], single: Bool) -> some View {
+    private typealias TeamActivity = (working: Int, waiting: Int, paused: Bool)
+
+    private func teamActivity(
+        _ key: CliSessionKey, sessions: [CliSessionKey: CliSession], pending: [CliSessionKey: Int]
+    ) -> TeamActivity? {
+        #if os(iOS)
+        guard let run = model.teamIndex.activeRunByLead[key], run.status.isLive else { return nil }
+        let counts = model.teamIndex.activeWorkingWorkers(for: key, sessionsByKey: sessions, pending: pending)
+        return (counts.working, counts.waiting, run.status == .paused)
+        #else
+        return nil
+        #endif
+    }
+
+    private func device(_ rendered: RenderedDevice, sessions: [CliSessionKey: CliSession], pending: [CliSessionKey: Int], single: Bool) -> some View {
         let group = rendered.group
         let deviceNodeId = rendered.nodeId
         return directoryStack(spacing: 4) {
@@ -2117,7 +2187,7 @@ struct AgentSessionList: View {
                             ForEach(renderedFolder.rows) { entry in
                                 switch entry {
                                 case .session(let s, let depth, let childCount, let guides, let historyStyle, let parent):
-                                    sessionTreeRow(s, deviceId: group.device.id, rows: renderedFolder.rows, folderNodeId: folderNodeId, parent: parent, asked: pending[s.key] ?? 0, depth: depth, childCount: childCount, guides: guides, historyStyle: historyStyle)
+                                    sessionTreeRow(s, team: teamActivity(s.key, sessions: sessions, pending: pending), deviceId: group.device.id, rows: renderedFolder.rows, folderNodeId: folderNodeId, parent: parent, asked: pending[s.key] ?? 0, depth: depth, childCount: childCount, guides: guides, historyStyle: historyStyle)
                                 case .pendingFork(_, let title, let depth):
                                     HStack(spacing: 7) {
                                         Color.clear.frame(width: 16, height: 14)
@@ -2307,6 +2377,7 @@ struct AgentSessionList: View {
     @ViewBuilder
     private func sessionTreeRow(
         _ session: CliSession,
+        team: TeamActivity?,
         deviceId: String,
         rows: [TreeEntry],
         folderNodeId: String,
@@ -2317,7 +2388,7 @@ struct AgentSessionList: View {
         guides: [Int],
         historyStyle: Bool
     ) -> some View {
-        let rowView = row(session, asked: asked, context: nil, snippet: contentHits[session.key], depth: depth, hasChildren: childCount > 0, childCount: childCount, guides: guides, historyStyle: historyStyle, section: "folder:\(folderNodeId)")
+        let rowView = row(session, asked: asked, context: nil, snippet: contentHits[session.key], depth: depth, hasChildren: childCount > 0, childCount: childCount, guides: guides, historyStyle: historyStyle, teamSummary: team, section: "folder:\(folderNodeId)")
         let movable = query.isEmpty && !archivedMode && !historyStyle && !CliLaunches.isLaunchKey(session.key)
         if movable {
             let payload = "cli-session\n\(deviceId)\n\(folderNodeId)\n\(parent ?? "")\n\(session.key)"
@@ -2497,11 +2568,7 @@ struct AgentSessionList: View {
         ForEach(outline) { node in
             if let session = sessions[node.id] {
                 let binding = model.teamIndex.workerBySession[node.id]
-                let summary: (working: Int, paused: Bool)? = model.teamIndex.activeRunByLead[node.id].flatMap { run in
-                    guard run.status.isLive else { return nil }
-                    let counts = model.teamIndex.activeWorkingWorkers(for: node.id, sessionsByKey: sessions, pending: pending)
-                    return (counts.working, run.status == .paused)
-                }
+                let summary = teamActivity(node.id, sessions: sessions, pending: pending)
                 let context = node.depth == 0 && binding == nil ? CliSessions.projectLabel(session) : nil
                 row(session, asked: pending[node.id] ?? 0, context: context, snippet: contentHits[node.id],
                     depth: node.depth, hasChildren: node.childCount > 0, childCount: node.childCount,
@@ -2558,7 +2625,7 @@ struct AgentSessionList: View {
 
     private func phoneStatus(
         badge: CliAttentionBadge?, tone: CliTone, worker: CliTeamWorkerStatus?, waitingLabel: String,
-        team: (working: Int, paused: Bool)?
+        team: TeamActivity?
     ) -> PhoneStatus {
         switch badge {
         case .tag(let text, let emphasis):
@@ -2575,9 +2642,17 @@ struct AgentSessionList: View {
         if tone == .waiting { return PhoneStatus(text: waitingLabel, color: Theme.nexAgentWarn) }
         if worker == .failed { return PhoneStatus(text: "失败", color: Theme.danger) }
         if worker == .reported && tone == .idle { return PhoneStatus(text: "已汇报", color: Theme.success) }
-        if let team, team.working > 0 { return PhoneStatus(text: "\(team.working) 个 Agent 协作中", color: Theme.ink) }
-        if team?.paused == true { return PhoneStatus(text: "协作已暂停", color: Theme.nexAgentWarn) }
-        if tone == .running || (tone == .idle && worker?.isWorking == true) { return PhoneStatus(text: "运行中", color: Theme.ink) }
+        if let team {
+            if team.waiting > 0 {
+                let activity = team.paused ? " · 已暂停" : (team.working > 0 ? " · \(team.working) 工作中" : "")
+                return PhoneStatus(text: "\(team.waiting) 待处理" + activity, color: Theme.nexAgentWarn)
+            }
+            if team.paused { return PhoneStatus(text: "协作已暂停", color: Theme.nexAgentWarn) }
+            if team.working > 0 { return PhoneStatus(text: "\(team.working) 个 Agent 协作中", color: Theme.ink) }
+        }
+        if tone == .running || (tone == .idle && worker?.isWorking == true) {
+            return PhoneStatus(text: worker == nil ? "运行中" : "工作中", color: Theme.ink)
+        }
         return PhoneStatus(text: tone == .offline ? "电脑离线" : tone == .stopped ? "已停止" : "空闲",
                            color: Theme.muted, marked: false)
     }
@@ -2602,6 +2677,7 @@ struct AgentSessionList: View {
         let session: CliSession
         let title: String
         let status: PhoneStatus
+        let workerName: String?
         let tone: CliTone
         let metadata: String
         let snippet: String?
@@ -2731,7 +2807,8 @@ struct AgentSessionList: View {
             .frame(maxWidth: .infinity, minHeight: child ? 48 : 64, alignment: .leading)
             .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel((child ? "第\(depth + 1)级，" : "") + "\(title)，\(agentName(session.engine))，\(status.text)")
+            .accessibilityLabel((workerName != nil ? "委派，" : child ? "第\(depth + 1)级，" : "")
+                                + "\(title)，\(workerName ?? agentName(session.engine))，\(status.text)")
             .accessibilityValue([metadata, time, line ?? ""].filter { !$0.isEmpty }.joined(separator: "，"))
             .privacySensitive()
             .onAppear(perform: readSnapshot)
@@ -2753,7 +2830,7 @@ struct AgentSessionList: View {
         historyStyle: Bool = false,
         activeSection: Bool = false,
         forceOpen: Bool = false,
-        teamSummary: (working: Int, paused: Bool)? = nil,
+        teamSummary: TeamActivity? = nil,
         section: String = "list"
     ) -> some View {
         let bots = workspace?.state?.bots ?? []
@@ -2776,10 +2853,13 @@ struct AgentSessionList: View {
         let isSelected = selected == session.key
         let status = phoneStatus(badge: badge, tone: effectiveTone, worker: workerState,
                                  waitingLabel: waitingLabel, team: teamSummary)
+        let workerName = binding?.worker.name
         let role = model.isTeamWorker(session) ? (binding?.worker.role ?? "协作") : nil
         let autoOpen = !query.isEmpty || forceOpen
         let folded = !autoOpen && isClosed(branchNodeId)
-        let metadata = [phoneAccount(session), role, context].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let historyLabel = historyStyle && role != "历史" ? "历史" : nil
+        let metadata = [historyLabel, workerName, role, phoneAccount(session), context]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let highlight = depth > 0 && waiting
         let lines = PhoneBranchLines(depth: depth, guides: guides, gap: byTime ? WorkspaceDirectory.gap : 2,
                                      highlight: highlight, compact: typeSize.isAccessibilitySize)
@@ -2787,7 +2867,7 @@ struct AgentSessionList: View {
         let styled = HStack(spacing: 6) {
             Button { onSelect(session.key) } label: {
                 PhoneSessionLabel(
-                    model: model, session: session, title: title, status: status, tone: effectiveTone,
+                    model: model, session: session, title: title, status: status, workerName: workerName, tone: effectiveTone,
                     metadata: metadata, snippet: query.isEmpty ? nil : snippet, asked: asked,
                     history: historyStyle, depth: depth, selected: isSelected
                 )

@@ -452,6 +452,164 @@ private struct WorkerRowContextMenu: ViewModifier {
     }
 }
 
+#if os(iOS)
+/// A single run has one lead and a flat roster. Keep the server's order
+/// stable while status updates arrive, including for agents of the same engine.
+struct AgentTeamSwitcher: View {
+    let model: CliAgentsModel
+    let run: CliTeamRunView
+    let selectedKey: CliSessionKey
+    let onSelect: (CliSessionKey) -> Void
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var showing = false
+    @State private var destination: CliSessionKey?
+
+    private struct Peer: Identifiable {
+        let worker: CliTeamWorkerView
+        let key: CliSessionKey?
+        let status: CliTeamWorkerStatus
+        var id: String { worker.id }
+    }
+
+    private var roster: [Peer] {
+        let visible = run.visibleWorkers
+        guard visible.count > 1 else { return [] }
+        let keys = Set(visible.compactMap(\.sessionKey))
+        let sessions = model.sessions.reduce(into: [CliSessionKey: CliSession]()) { result, session in
+            if keys.contains(session.key) { result[session.key] = session }
+        }
+        let pending = model.pendingCounts
+        return visible.compactMap { worker in
+            let session = worker.sessionKey.flatMap { sessions[$0] }
+            if let session, model.isDeleted(session) || model.isArchived(session) { return nil }
+            let waiting = worker.sessionKey.map { (pending[$0] ?? 0) > 0 } == true
+            var status = worker.status
+            if waiting || (session?.online == true && session?.state == .waiting) {
+                status = .waiting
+            } else if status != .waiting && session?.online == true && session?.state == .running {
+                status = .running
+            }
+            return Peer(worker: worker, key: session?.key, status: status)
+        }
+    }
+
+    private func summary(_ peers: [Peer]) -> String {
+        let waiting = peers.filter { $0.status == .waiting }.count
+        let working = peers.filter { $0.status.isWorking }.count
+        let done = peers.filter { $0.status == .reported }.count
+        return [
+            waiting > 0 ? "\(waiting) 待处理" : nil,
+            run.status == .paused ? "已暂停" : working > 0 ? "\(working) 工作中" : nil,
+            done > 0 ? "\(done) 已汇报" : nil
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let peers = roster
+        let lead = selectedKey == run.leadKey
+        if peers.count > 1 {
+            Button { showing = true } label: {
+                if lead {
+                    HStack(spacing: 12) {
+                        HStack(spacing: -6) {
+                            ForEach(peers.prefix(3)) { peer in
+                                AgentEngineIcon(engine: peer.worker.engine, tone: .idle, size: 24, showStatusDot: false)
+                                    .background(Circle().fill(Theme.nexAgentInset).padding(-2))
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(peers.count) 个 Agent").font(.subheadline.weight(.semibold))
+                            Text(summary(peers)).font(.caption)
+                                .foregroundStyle(peers.contains { $0.status == .waiting } ? Theme.nexAgentWarn : Theme.muted)
+                        }
+                        .multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.down").font(.footnote.weight(.medium)).foregroundStyle(Theme.muted)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 7)
+                    .frame(minHeight: 44).background(Theme.nexAgentInset)
+                    .contentShape(Rectangle())
+                } else {
+                    HStack(spacing: 3) {
+                        Image(systemName: "person.2").font(.body)
+                        Image(systemName: "chevron.down").font(.caption2.bold())
+                    }
+                    .frame(minWidth: 48, minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+            }
+            .foregroundStyle(Theme.ink)
+            .chatPress(.row)
+            .accessibilityLabel(lead ? "查看协作，\(peers.count) 个 Agent" : "切换协作 Agent")
+            .accessibilityValue(summary(peers))
+            .sheet(isPresented: $showing, onDismiss: {
+                defer { destination = nil }
+                if let destination, peers.contains(where: { $0.key == destination }) { onSelect(destination) }
+            }) {
+                NavigationStack {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(peers) { peer in
+                                row(peer)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                    .background(Theme.nexAgentCanvas)
+                    .navigationTitle("协作 Agent")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭", systemImage: "xmark") { showing = false }
+                                .accessibilityLabel("关闭协作列表")
+                        }
+                    }
+                }
+                .presentationDetents(typeSize >= .xxLarge || peers.count > 4 ? [.large] : [.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+    }
+
+    private func row(_ peer: Peer) -> some View {
+        let worker = peer.worker
+        let selected = peer.key == selectedKey
+        let info = [worker.name, worker.role].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                                          : AnyLayout(HStackLayout(spacing: 8))
+        return Button {
+            destination = peer.key
+            showing = false
+        } label: {
+            HStack(spacing: 12) {
+                AgentEngineIcon(engine: worker.engine, tone: cliTone(for: peer.status), size: 30, showStatusDot: false)
+                layout {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(worker.title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.ink)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        Text(info).font(.footnote).foregroundStyle(Theme.muted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    teamStatusPill(peer.status.label, tone: workerTone(peer.status)).fixedSize()
+                }
+                Image(systemName: selected ? "checkmark" : "chevron.right")
+                    .font(.caption.weight(.semibold)).foregroundStyle(selected ? Theme.ink : Theme.muted)
+                    .frame(width: 14).opacity(peer.key == nil ? 0 : 1)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(12).frame(minHeight: 56)
+            .background(selected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 14))
+            .contentShape(Rectangle())
+        }
+        .chatPress(.row)
+        .accessibilityLabel("\(selected ? "当前" : "切换到")，\(worker.title)，\(worker.name)，\(peer.status.label)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(peer.key == nil || selected)
+    }
+}
+#endif
+
 // MARK: - Worker Back-to-Lead Banner
 
 struct AgentTeamWorkerBanner: View {
@@ -483,9 +641,9 @@ struct AgentTeamWorkerBanner: View {
     private var phoneBanner: some View {
         let title = leadTitle.isEmpty ? binding.run.title : leadTitle
         let permission = CliPermissions.label(engine: binding.worker.engine, mode: binding.worker.permissions)
-        let detail = [binding.worker.role, permission, binding.worker.name].compactMap { $0 }
+        let detail = [binding.worker.name, binding.worker.role, permission].compactMap { $0 }
             .filter { !$0.isEmpty }.joined(separator: " · ")
-        let layout = typeSize.isAccessibilitySize
+        let layout = typeSize >= .xxLarge
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
             : AnyLayout(HStackLayout(spacing: 10))
         return Button { onOpenLead(binding.run.leadKey) } label: {
@@ -510,7 +668,7 @@ struct AgentTeamWorkerBanner: View {
             .contentShape(Rectangle())
         }
         .chatPress(.row)
-        .accessibilityLabel("打开上级会话，\(title)")
+        .accessibilityLabel("打开主会话，\(title)")
         .accessibilityValue("\(detail)，\(statusLabel)")
     }
     #endif
