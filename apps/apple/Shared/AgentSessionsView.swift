@@ -336,7 +336,7 @@ struct AgentSessionList: View {
     @State private var actionError = ""
     /// the device whose projects the manager sheet is open for
     @State private var managingDevice: String?
-    @State private var confirmingCancelDispatch: (key: CliSessionKey, title: String)?
+    @State private var confirmingCancelDispatch: CliAttentionDispatch?
     #if os(macOS)
     private struct PeekAnchor: Hashable {
         let key: CliSessionKey
@@ -1150,7 +1150,7 @@ struct AgentSessionList: View {
                 Button("取消", role: .cancel) { confirmingCancelDispatch = nil }
                 Button("确认", role: .destructive) {
                     confirmingCancelDispatch = nil
-                    performCancelDispatch(key: target.key)
+                    performCancelDispatch(id: target.id)
                 }
             } message: { target in
                 let title = target.title.isEmpty ? "当前派活" : target.title
@@ -1209,11 +1209,11 @@ struct AgentSessionList: View {
     }
     #endif
 
-    private func performCancelDispatch(key: CliSessionKey) {
+    private func performCancelDispatch(id: String) {
         Task {
             actionBusy = true; defer { actionBusy = false }
             actionError = ""
-            do { try await model.cancelDispatch(key: key) }
+            do { try await model.cancelDispatch(id: id) }
             catch { actionError = CliErrorText.text(for: error) }
         }
     }
@@ -1561,7 +1561,7 @@ struct AgentSessionList: View {
         } else {
             if !CliLaunches.isLaunchKey(session.key), let dispatch = model.attention?.byKey[session.key]?.dispatch {
                 Button(role: .destructive) {
-                    confirmingCancelDispatch = (session.key, dispatch.title)
+                    confirmingCancelDispatch = dispatch
                 } label: {
                     Label("取消派活", systemImage: "xmark.circle")
                 }

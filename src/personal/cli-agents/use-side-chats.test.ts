@@ -338,4 +338,110 @@ describe("pinned sessions", () => {
     expect(latest.pinned).toEqual([]);
     expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-a"))!)).toEqual([promoted.key, s3.key]);
   });
+
+  it("keeps a rekeyed pinned session across unrelated sessions refreshes before the new key appears", async () => {
+    const promoted = session({ nativeId: "s2-promoted-pending", title: "二号续接" });
+    await mount(emptyHost(), [parent, s2, s3], { options: { storageScope: "acct-a", sessionsLoaded: true } });
+    await act(async () => { latest.pin(s2.key); });
+    await act(async () => { latest.pin(s3.key); });
+
+    // Rekey s2 before promoted appears in sessions, then trigger unrelated refreshes (including a transient omission).
+    await act(async () => { latest.rekeyPinned(s2.key, promoted.key); });
+    await mount(emptyHost(), [parent, s2, s3, s4], { options: { storageScope: "acct-a", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([promoted.key, s3.key]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-a"))!)).toEqual([promoted.key, s3.key]);
+    expect(latest.tabs.map((tab) => tab.pinned)).toEqual([s3.key]);
+
+    // Incremental refreshes only hide absent keys in the display layer without wiping persisted pins.
+    await mount(emptyHost(), [parent, s4], { options: { storageScope: "acct-a", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([promoted.key, s3.key]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-a"))!)).toEqual([promoted.key, s3.key]);
+    expect(latest.tabs).toEqual([]);
+
+    // Once the promoted session arrives in sessions, its pinned tab reappears.
+    await mount(emptyHost(), [parent, promoted, s3], { options: { storageScope: "acct-a", sessionsLoaded: true } });
+    expect(latest.tabs.map((tab) => tab.pinned)).toEqual([promoted.key, s3.key]);
+  });
+
+  it("evicts a pin that is no longer listed before a live one when pinning at capacity", async () => {
+    await mount(emptyHost(), [parent, s2, s3, s4, s5], { options: { storageScope: "acct-a", sessionsLoaded: true } });
+    await act(async () => { latest.pin(s2.key); });
+    await act(async () => { latest.pin(s3.key); });
+    await act(async () => { latest.pin(s4.key); });
+    // s2 drops out of the list after the first load; persisted pins keep it until a new pin needs the slot.
+    await mount(emptyHost(), [parent, s3, s4, s5], { options: { storageScope: "acct-a", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([s2.key, s3.key, s4.key]);
+    await act(async () => { latest.pin(s5.key); });
+    expect(latest.pinned).toEqual([s3.key, s4.key, s5.key]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-a"))!)).toEqual([s3.key, s4.key, s5.key]);
+  });
+
+  it("preserves account A legacy pins when account B logs in first, and recovers them when A logs in", async () => {
+    const a1 = session({ nativeId: "acct-a-1", title: "A1" });
+    const a2 = session({ nativeId: "acct-a-2", title: "A2" });
+    const b1 = session({ nativeId: "acct-b-1", title: "B1" });
+    localStorage.setItem(PINNED_SESSIONS_KEY, JSON.stringify([a1.key, a2.key]));
+
+    // Account B loads before account A: neither unloaded nor loaded state touches A's legacy pins.
+    await mount(emptyHost(), [], { parent: null, options: { storageScope: "acct-b", sessionsLoaded: false } });
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([a1.key, a2.key]);
+    await mount(emptyHost(), [b1], { parent: b1.key, options: { storageScope: "acct-b", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([]);
+    expect(localStorage.getItem(pinnedStorageKey("acct-b"))).toBeNull();
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([a1.key, a2.key]);
+
+    // Switching to account A recovers both legacy pins and removes the now-empty legacy key.
+    await mount(emptyHost(), [a1, a2], { parent: a1.key, options: { storageScope: "acct-a", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([a1.key, a2.key]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-a"))!)).toEqual([a1.key, a2.key]);
+    expect(localStorage.getItem(PINNED_SESSIONS_KEY)).toBeNull();
+  });
+
+  it("splits mixed legacy pins per account and merges into existing scoped pins without overwriting", async () => {
+    const a1 = session({ nativeId: "mix-a-1", title: "MA1" });
+    const a2 = session({ nativeId: "mix-a-2", title: "MA2" });
+    const a3 = session({ nativeId: "mix-a-3", title: "MA3" });
+    const b1 = session({ nativeId: "mix-b-1", title: "MB1" });
+    localStorage.setItem(PINNED_SESSIONS_KEY, JSON.stringify([a1.key, b1.key, a2.key]));
+    localStorage.setItem(pinnedStorageKey("acct-a"), JSON.stringify([a3.key]));
+
+    // Account B claims only b1, leaving a1/a2 in the legacy key.
+    await mount(emptyHost(), [b1], { parent: null, options: { storageScope: "acct-b", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([b1.key]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-b"))!)).toEqual([b1.key]);
+    expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([a1.key, a2.key]);
+
+    // Account A claims a1/a2, merges with existing scoped a3 instead of overwriting, and deletes the empty legacy key.
+    await mount(emptyHost(), [a1, a2, a3], { parent: null, options: { storageScope: "acct-a", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([a1.key, a2.key, a3.key]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-a"))!)).toEqual([a1.key, a2.key, a3.key]);
+    expect(localStorage.getItem(PINNED_SESSIONS_KEY)).toBeNull();
+  });
+
+  it("does not wipe acct-b persisted pins when switching storageScope while sessions still belong to acct-a", async () => {
+    const a1 = session({ nativeId: "scope-a-1", title: "A会话" });
+    const b1 = session({ nativeId: "scope-b-1", title: "B会话1" });
+    const b2 = session({ nativeId: "scope-b-2", title: "B会话2" });
+    localStorage.setItem(pinnedStorageKey("acct-a"), JSON.stringify([a1.key]));
+    localStorage.setItem(pinnedStorageKey("acct-b"), JSON.stringify([b1.key, "dev1:claude:b-gone"]));
+
+    await mount(emptyHost(), [a1], { parent: a1.key, options: { storageScope: "acct-a", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([a1.key]);
+
+    // Switch storageScope to acct-b while sessions still contain acct-a's list and sessionsLoaded is still true.
+    await mount(emptyHost(), [a1], { parent: a1.key, options: { storageScope: "acct-b", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([b1.key, "dev1:claude:b-gone"]);
+    expect(latest.tabs).toEqual([]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-b"))!)).toEqual([b1.key, "dev1:claude:b-gone"]);
+
+    // Another render still holding acct-a's session keys also does not wipe acct-b.
+    await mount(emptyHost(), [a1], { parent: null, options: { storageScope: "acct-b", sessionsLoaded: true } });
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-b"))!)).toEqual([b1.key, "dev1:claude:b-gone"]);
+
+    // Once acct-b's sessions actually arrive, initial prune drops only missing b-gone and keeps b1.
+    await mount(emptyHost(), [b1, b2], { parent: b2.key, options: { storageScope: "acct-b", sessionsLoaded: true } });
+    expect(latest.pinned).toEqual([b1.key]);
+    expect(latest.tabs.map((tab) => tab.pinned)).toEqual([b1.key]);
+    expect(JSON.parse(localStorage.getItem(pinnedStorageKey("acct-b"))!)).toEqual([b1.key]);
+  });
 });

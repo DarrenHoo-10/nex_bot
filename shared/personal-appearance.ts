@@ -44,10 +44,11 @@ export function firstCreatedBotId(bots?: readonly { id?: unknown; created_at?: u
     const raw = bot?.created_at;
     const at = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
     if (!Number.isFinite(at)) continue;
-    if (!sawTimestamp || at < bestAt) {
+    const botId = String(bot.id ?? "");
+    if (!sawTimestamp || at < bestAt || (at === bestAt && botId < bestId)) {
       sawTimestamp = true;
       bestAt = at;
-      bestId = String(bot.id ?? "");
+      bestId = botId;
     }
   }
   return bestId;

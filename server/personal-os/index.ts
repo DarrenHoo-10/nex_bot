@@ -12,7 +12,7 @@ import { CoreStore, text, optionalText, id, type Row } from "./store.ts";
 import { changeFileAnnotation, filePreview, previewAttachment, sharedFileBytes, sharedFileMedia } from "./file-preview.ts";
 import { fileKind, fileMime } from "../../shared/cli-files.ts";
 import { catalogSettings, fetchModelCatalog } from "../../shared/model-catalog.mjs";
-import { TaskRuntime } from "./runtime.ts";
+import { TASK_CANCEL_AUTH_LOST_SUMMARY, TASK_CANCEL_USER_SUMMARY, TaskRuntime } from "./runtime.ts";
 import { DeviceGateway, normalizeMachineId } from "./devices.ts";
 import { CliAgentHub, CliOpError, type CliHubTuning } from "./cli-agents/hub.ts";
 import { CliAgentWorkbench } from "./cli-agents/workbench.ts";
@@ -194,9 +194,9 @@ export async function createPersonalApp(options: AppOptions) {
       cliStream.closeSession(sessionId, temporary);
       computerPreview.closeSession(sessionId, temporary);
       if (!temporary) { gateway.closePhoneSession(sessionId); dictation.closeSession(sessionId); cliRoutes.files.closeSession(sessionId); }
-      for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), "登录失效或无法验证，任务已停止");
+      for (const task of store.all("SELECT id FROM tasks WHERE authorized_session_id=? AND ended_at IS NULL", sessionId)) runtime.cancel(String(task.id), TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
       if (!store.get("SELECT id FROM user_sessions WHERE protocol='native-v1' AND revoked_at IS NULL AND expires_at>?", Date.now())) {
-        for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
+        for (const worker of runtime.workers.values()) if (!wecom?.channelAuthorize({ id: worker.taskId }) && store.get("SELECT authorized_session_id FROM tasks WHERE id=?", worker.taskId)?.authorized_session_id === store.session) runtime.cancel(worker.taskId, TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
       }
       changed();
     };
@@ -653,7 +653,7 @@ export async function createPersonalApp(options: AppOptions) {
       for (const worker of runtime.workers.values()) {
         if (closing) return;
         const task = store.get("SELECT * FROM tasks WHERE id=?", worker.taskId);
-        if (task && !await runtime.authorizeTask!(task).catch(() => false)) runtime.cancel(worker.taskId, "登录失效或无法验证，任务已停止");
+        if (task && !await runtime.authorizeTask!(task).catch(() => false)) runtime.cancel(worker.taskId, TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
       }
     })().catch(() => {}).finally(() => { checkingSessions = false; });
   }, 15_000); heartbeat.unref();
@@ -1742,7 +1742,7 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/bots/archive") { agents.archive(data); wecom.pauseReceiver(String(data.id)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/conversations") { const conversationId = store.createConversation(text(data.botId, 100)); changed(); json(response, 200, { id: conversationId }); return; }
       if (url.pathname === "/api/input") { const taskId = runtime.input(text(data.conversationId, 100), text(data.text), typeof data.clientId === "string" ? data.clientId : id(), String(session.id)); json(response, 202, { taskId }); return; }
-      if (url.pathname === "/api/cancel") { runtime.cancel(text(data.taskId, 100)); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/cancel") { runtime.cancel(text(data.taskId, 100), TASK_CANCEL_USER_SUMMARY, "user"); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/resume") { runtime.resume(text(data.taskId, 100)); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/approvals") {
         if (typeof data.allow !== "boolean" || (data.remember !== undefined && typeof data.remember !== "boolean")) throw new Error("审批选项无效");

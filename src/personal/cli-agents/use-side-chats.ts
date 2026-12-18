@@ -61,23 +61,21 @@ const pinTabId=(key:CliSessionKey)=>"pin:"+key;
 export const quotedText=(quote:string,text:string)=>"引用「"+quote+"」\n\n"+text;
 const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 
-function readPinned(storageKey:string):CliSessionKey[] {
+function parsePinnedList(raw:string|null):CliSessionKey[] {
+  if(!raw)return [];
+  const parsed:unknown=JSON.parse(raw);
+  if(!Array.isArray(parsed))return [];
+  const seen=new Set<CliSessionKey>();
+  const keys:CliSessionKey[]=[];
+  for(const entry of parsed) {
+    if(isCliKey(entry) && !seen.has(entry)){seen.add(entry);keys.push(entry);}
+  }
+  return keys;
+}
+
+function readStoredPinned(storageKey:string):CliSessionKey[] {
   try {
-    let raw=localStorage.getItem(storageKey);
-    // Pins saved before they were kept per account move to the first account that reads them.
-    if(!raw && storageKey!==PINNED_SESSIONS_KEY){
-      const legacy=localStorage.getItem(PINNED_SESSIONS_KEY);
-      if(legacy){localStorage.setItem(storageKey,legacy);localStorage.removeItem(PINNED_SESSIONS_KEY);raw=legacy;}
-    }
-    if(!raw)return [];
-    const parsed:unknown=JSON.parse(raw);
-    if(!Array.isArray(parsed))return [];
-    const seen=new Set<CliSessionKey>();
-    const keys:CliSessionKey[]=[];
-    for(const entry of parsed) {
-      if(isCliKey(entry) && !seen.has(entry)){seen.add(entry);keys.push(entry);}
-    }
-    return keys.slice(-MAX_PINNED_TABS);
+    return parsePinnedList(localStorage.getItem(storageKey)).slice(-MAX_PINNED_TABS);
   } catch { return []; }
 }
 
@@ -86,6 +84,21 @@ function writePinned(storageKey:string,keys:readonly CliSessionKey[]):void {
     if(keys.length)localStorage.setItem(storageKey,JSON.stringify(keys));
     else localStorage.removeItem(storageKey);
   } catch { /* storage unavailable */ }
+}
+
+/** Claims only legacy global pins that exist in the current account's loaded sessions. */
+function claimLegacyPinned(storageKey:string,present:ReadonlySet<CliSessionKey>):CliSessionKey[] {
+  if(storageKey===PINNED_SESSIONS_KEY)return [];
+  try {
+    const raw=localStorage.getItem(PINNED_SESSIONS_KEY);
+    if(!raw)return [];
+    const legacy=parsePinnedList(raw);
+    const claimed=legacy.filter(key=>present.has(key));
+    if(!claimed.length)return [];
+    const remaining=legacy.filter(key=>!present.has(key));
+    writePinned(PINNED_SESSIONS_KEY,remaining);
+    return claimed;
+  } catch { return []; }
 }
 
 export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[],host?:SideChatHost,options?:SideChatOptions) {
@@ -100,21 +113,45 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const [closed,setClosed]=useState<string[]>([]);
   const [terminals,setTerminals]=useState<CliSessionKey[]>([]);
   // per-account pinned sessions, kept across main-session switches and persisted in localStorage
-  const [pinned,setPinned]=useState<CliSessionKey[]>(()=>{
-    const saved=readPinned(storageKey);
-    if(!sessionsLoaded)return saved;
-    const present=new Set(sessions.map(s=>s.key));
-    const valid=saved.filter(key=>present.has(key));
-    if(valid.length!==saved.length)writePinned(storageKey,valid);
-    return valid;
-  });
-  const loadedScopeRef=useRef(storageKey);
-  useEffect(()=>{
-    if(loadedScopeRef.current===storageKey)return;
-    loadedScopeRef.current=storageKey;
-    setPinned(readPinned(storageKey));
-    setActive(current=>current?.startsWith("pin:") ? null : current);
-  },[storageKey]);
+  const sessionKeys=sessions.map(s=>s.key);
+  const sessionKeysId=JSON.stringify(sessionKeys);
+  const [pinned,setPinned]=useState<CliSessionKey[]>(()=>readStoredPinned(storageKey));
+  const [scopeState,setScopeState]=useState<{
+    key:string;
+    ready:boolean;
+    sawUnloaded:boolean;
+    switchKeys:string|null;
+    lastKeys:readonly CliSessionKey[];
+  }>(()=>({
+    key:storageKey,
+    ready:true,
+    sawUnloaded:!sessionsLoaded,
+    switchKeys:null,
+    lastKeys:sessionKeys,
+  }));
+  if(scopeState.key!==storageKey) {
+    const prevKeys=new Set(scopeState.lastKeys);
+    const alreadyFresh=sessionsLoaded && sessionKeys.length>0 && sessionKeys.every(k=>!prevKeys.has(k));
+    setScopeState({
+      key:storageKey,
+      ready:alreadyFresh,
+      sawUnloaded:!sessionsLoaded,
+      switchKeys:alreadyFresh ? null : sessionKeysId,
+      lastKeys:sessionKeys,
+    });
+    setPinned(readStoredPinned(storageKey));
+    if(active?.startsWith("pin:"))setActive(null);
+  } else if(!scopeState.ready) {
+    if(!sessionsLoaded && !scopeState.sawUnloaded) {
+      setScopeState({...scopeState,sawUnloaded:true});
+    } else if(sessionsLoaded && (scopeState.sawUnloaded || sessionKeysId!==scopeState.switchKeys)) {
+      setScopeState({...scopeState,ready:true,switchKeys:null,lastKeys:sessionKeys});
+    }
+  } else if(scopeState.lastKeys.length!==sessionKeys.length || scopeState.lastKeys.some((k,i)=>k!==sessionKeys[i])) {
+    setScopeState({...scopeState,lastKeys:sessionKeys});
+  }
+  const prunedScopesRef=useRef(new Set<string>());
+  const rekeyedKeysRef=useRef(new Map<string,Set<CliSessionKey>>());
   // sessions promoted to a new key (e.g. stopped side chat resumed) stay visible until Core lists the new key
   const [promoted,setPromoted]=useState<Array<{key:CliSessionKey;parent:CliSessionKey;title:string;session:CliSessionView}>>([]);
   // file viewer tabs, kept per main session like side chats
@@ -134,14 +171,21 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   const byKeyRef=useRef(byKey);
   byKeyRef.current=byKey;
   useEffect(()=>{
-    if(!sessionsLoaded || loadedScopeRef.current!==storageKey)return;
+    if(!sessionsLoaded || !scopeState.ready || scopeState.key!==storageKey)return;
+    if(prunedScopesRef.current.has(storageKey))return;
+    prunedScopesRef.current.add(storageKey);
+    const present=new Set(byKeyRef.current.keys());
+    const protectedKeys=rekeyedKeysRef.current.get(storageKey);
+    const claimed=claimLegacyPinned(storageKey,present);
     setPinned(current=>{
-      const next=current.filter(key=>byKeyRef.current.has(key));
-      if(next.length===current.length)return current;
-      writePinned(storageKeyRef.current,next);
+      const kept=current.filter(key=>present.has(key) || protectedKeys?.has(key));
+      const extras=claimed.filter(key=>!kept.includes(key));
+      const next=[...extras,...kept].slice(-MAX_PINNED_TABS);
+      if(next.length===current.length && next.every((key,index)=>key===current[index]))return current;
+      writePinned(storageKey,next);
       return next;
     });
-  },[sessionsLoaded,sessions,storageKey]);
+  },[sessionsLoaded,scopeState.ready,scopeState.key,storageKey]);
   // a side chat NexAgent started (a workbench row), or one the desktop app recorded (a /btw question, Core's `sideOf`)
   const nativeSide=(key:CliSessionKey):CliSessionKey|undefined=>{const s=byKey.get(key);return s?.sideOf?`${s.deviceId}:${s.engine}:${s.sideOf}` as CliSessionKey:undefined};
   const sideOf=(key:CliSessionKey)=>review ? (review.records[key]?.kind==="side" && !review.records[key].deleted ? review.records[key].parent : undefined)
@@ -185,7 +229,10 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     if(!pinnedEnabledRef.current || !byKeyRef.current.has(key))return;
     setPinned(current=>{
       if(current.includes(key))return current;
-      const next=[...current.slice(-(MAX_PINNED_TABS-1)),key];
+      // At capacity, drop pins that are no longer listed before evicting a live one (pruning only runs on first load).
+      const protectedKeys=rekeyedKeysRef.current.get(storageKeyRef.current);
+      const base=current.length<MAX_PINNED_TABS ? current : current.filter(entry=>byKeyRef.current.has(entry) || protectedKeys?.has(entry));
+      const next=[...base.slice(-(MAX_PINNED_TABS-1)),key];
       writePinned(storageKeyRef.current,next);
       return next;
     });
@@ -193,10 +240,15 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
   },[]);
   const rekeyPinned=useCallback((previous:CliSessionKey,nextKey:CliSessionKey)=>{
     if(previous===nextKey)return;
+    const scope=storageKeyRef.current;
+    let protectedKeys=rekeyedKeysRef.current.get(scope);
+    if(!protectedKeys){protectedKeys=new Set();rekeyedKeysRef.current.set(scope,protectedKeys);}
+    protectedKeys.delete(previous);
+    protectedKeys.add(nextKey);
     setPinned(current=>{
       if(!current.includes(previous))return current;
       const next=current.map(entry=>entry===previous?nextKey:entry).filter((entry,index,list)=>list.indexOf(entry)===index);
-      writePinned(storageKeyRef.current,next);
+      writePinned(scope,next);
       return next;
     });
     setActive(current=>current===pinTabId(previous)?pinTabId(nextKey):current);
@@ -261,6 +313,7 @@ export function useSideChats(parent:CliSessionKey|null,sessions:CliSessionView[]
     }
     const pinnedKey=id.startsWith("pin:") ? id.slice(4) as CliSessionKey : undefined;
     if(pinnedKey && pinned.includes(pinnedKey)) {
+      rekeyedKeysRef.current.get(storageKeyRef.current)?.delete(pinnedKey);
       setPinned(current=>{
         const next=current.filter(key=>key!==pinnedKey);
         writePinned(storageKeyRef.current,next);

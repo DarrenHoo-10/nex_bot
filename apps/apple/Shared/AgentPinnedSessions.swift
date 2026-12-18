@@ -70,7 +70,7 @@ final class AgentPinnedSessionsStore {
         self.defaults = defaults
         let normalized = Self.normalizedScope(scope)
         self.scope = normalized
-        let restored = CliPinnedSessions.load(from: defaults, scope: normalized)
+        let restored = normalized.map { CliPinnedSessions.load(from: defaults, scope: $0) } ?? []
         self.pinned = restored
         self.activeKey = restored.last
     }
@@ -80,12 +80,13 @@ final class AgentPinnedSessionsStore {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// Switches persistence to another account scope without modifying the previous scope's saved pins.
+    /// Switches persistence to another account scope without modifying the previous scope's saved pins
+    /// or touching legacy global storage before the account's session list is confirmed.
     func setScope(_ nextScope: String?) {
         let normalized = Self.normalizedScope(nextScope)
         guard normalized != scope else { return }
         scope = normalized
-        let restored = CliPinnedSessions.load(from: defaults, scope: normalized)
+        let restored = normalized.map { CliPinnedSessions.load(from: defaults, scope: $0) } ?? []
         pinned = restored
         activeKey = restored.last
     }
@@ -95,6 +96,7 @@ final class AgentPinnedSessionsStore {
     }
 
     func pin(_ key: CliSessionKey) {
+        guard let scope else { return }
         let next = CliPinnedSessions.pin(key, in: pinned)
         if next != pinned {
             pinned = next
@@ -106,6 +108,7 @@ final class AgentPinnedSessionsStore {
     }
 
     func unpin(_ key: CliSessionKey) {
+        guard let scope else { return }
         let next = CliPinnedSessions.unpin(key, from: pinned)
         guard next != pinned else { return }
         pinned = next
@@ -117,6 +120,7 @@ final class AgentPinnedSessionsStore {
 
     /// Replaces `oldKey` with `newKey` in place when a pinned session's key changes (continue / launch promotion).
     func rekey(from oldKey: CliSessionKey, to newKey: CliSessionKey) {
+        guard let scope else { return }
         let next = CliPinnedSessions.rekey(pinned, from: oldKey, to: newKey)
         if next != pinned {
             pinned = next
@@ -129,12 +133,30 @@ final class AgentPinnedSessionsStore {
 
     /// Drops keys that no longer exist once the session list has loaded.
     func prune(existing: Set<CliSessionKey>) {
+        guard let scope else { return }
         let next = CliPinnedSessions.prune(pinned, existing: existing)
         if next != pinned {
             pinned = next
             CliPinnedSessions.save(next, to: defaults, scope: scope)
         }
         if let active = activeKey, !next.contains(active) {
+            activeKey = next.last
+        }
+    }
+
+    /// Reconciles persisted pins against the authoritative session list: prunes missing/archived/deleted
+    /// sessions and claims matching legacy global pins into this account scope without destroying other accounts' pins.
+    func reconcile(existing: Set<CliSessionKey>) {
+        guard let scope else { return }
+        let next = CliPinnedSessions.reconcile(pinned, in: defaults, scope: scope, existing: existing)
+        if next != pinned {
+            pinned = next
+        }
+        if let active = activeKey {
+            if !next.contains(active) {
+                activeKey = next.last
+            }
+        } else {
             activeKey = next.last
         }
     }

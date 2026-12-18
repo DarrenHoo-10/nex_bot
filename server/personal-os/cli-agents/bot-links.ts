@@ -18,6 +18,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { isTeamPromptText, LEADING_MEMORY_CONTEXT } from "../../../shared/cli-turn-text.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
+import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
 import { isHumanSendActor } from "./attention.ts";
 import { CliOpError, gitChanges, type CliAgentHub, type CliTurnEvent, type ListDelta } from "./hub.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX } from "./tool-args.ts";
@@ -38,6 +39,8 @@ export const DISPATCH_REVIEWING_STALE_MS = 2 * 60 * 60_000;
 /** How long to wait before retrying a failed or cancelled review wakeup delivery. */
 export const DELIVERY_RETRY_MS = 60_000;
 export const DELIVERY_RETRY_MAX = 3;
+/** Maximum transcript pages fetched backwards via `before` when locating the matching dispatch prompt. */
+export const TRANSCRIPT_VERIFY_MAX_PAGES = 5;
 const ACTIVE = "('running','reviewing','needs_user')";
 const ACTOR = "bot-links";
 /** Refusal shown to Agents when a session waits for a user permission or question. */
@@ -613,9 +616,34 @@ export class BotLinks {
   async review(call: Row, args: Record<string, unknown>, deliver: (text: string) => Promise<unknown>): Promise<Record<string, unknown>> {
     const botId = String(call.bot_id), key = String(args.key), verdict = String(args.verdict);
     const text = String(args.text ?? "").trim();
+    const taskId = typeof call.task_id === "string" && call.task_id.trim() ? call.task_id.trim() : null;
     const prepared = this.store.transaction(() => {
-      const row = this.store.get(`SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status IN ${ACTIVE} ORDER BY created_at DESC,rowid DESC LIMIT 1`, key);
-      if (!row) throw new Error(verdict === "cancelled" ? "该会话没有进行中的派活" : "该会话没有待验收的派活");
+      let row: Row | undefined;
+      if (taskId) {
+        const bound = this.store.get(
+          "SELECT * FROM bot_cli_dispatches WHERE session_key=? AND delivery_task_id=? ORDER BY updated_at DESC,rowid DESC LIMIT 1",
+          key, taskId,
+        );
+        if (bound) {
+          if (bound.status === "cancelled") throw new Error("当前验收对应的派活已取消，无法操作");
+          if (bound.status === "accepted") throw new Error("当前验收对应的派活已验收，无法重复操作");
+          row = bound;
+        }
+      }
+      if (!row) {
+        const candidate = this.store.get(`SELECT * FROM bot_cli_dispatches WHERE session_key=? AND status IN ${ACTIVE} ORDER BY created_at DESC,rowid DESC LIMIT 1`, key);
+        if (!candidate) throw new Error(verdict === "cancelled" ? "该会话没有进行中的派活" : "该会话没有待验收的派活");
+        if (taskId) {
+          // A task may settle a dispatch it opened itself (same conversation); a newer one from elsewhere is not its own.
+          const task = this.store.get("SELECT created_at,conversation_id FROM tasks WHERE id=?", taskId);
+          const sameConversation = task?.conversation_id != null && candidate.conversation_id != null
+            && String(candidate.conversation_id) === String(task.conversation_id);
+          if (task && Number(candidate.created_at) > Number(task.created_at) && !sameConversation) {
+            throw new Error("当前任务不能操作之后新建的派活");
+          }
+        }
+        row = candidate;
+      }
       if (row.bot_id !== botId) throw new Error(`这一单由 ${this.name(String(row.bot_id))} 派出，只有它能验收`);
       const dispatchId = String(row.id), at = this.clock();
       if (verdict === "cancelled") {
@@ -932,6 +960,58 @@ export class BotLinks {
     this.timers.set(dispatchId, handle);
   }
 
+  private markPendingRecovery(dispatchId: string) {
+    this.needsTranscriptRecovery.add(dispatchId);
+    this.probedActivity.delete(dispatchId);
+  }
+
+  private async readTranscriptForDispatch(
+    key: string,
+    expectedHash: string | null,
+    sentAt: number,
+    fromTranscriptOnly: boolean,
+    endedAt?: number,
+  ): Promise<TranscriptMatch | null> {
+    let combined: CliItem[] = [];
+    const seenIds = new Set<string>();
+    const usedCursors = new Set<string>();
+    let before: string | undefined;
+
+    for (let pageIndex = 0; pageIndex < TRANSCRIPT_VERIFY_MAX_PAGES; pageIndex += 1) {
+      const page = await this.hub.items(ACTOR, key, before);
+      if (this.closed) return null;
+      // When the device is offline, hub.items() falls back to cached pages; never treat cache fallback as verified.
+      if (expectedHash && !this.hub.session(key)?.online) return null;
+      const older = page.items.filter((item) => {
+        if (seenIds.has(item.id)) return false;
+        seenIds.add(item.id);
+        return true;
+      });
+      if (older.length) combined = [...older, ...combined];
+      const teamRun = this.latestEndedTeamRun(key, sentAt);
+      const inspected = inspectTranscript(combined, expectedHash, Boolean(teamRun), fromTranscriptOnly, endedAt);
+      if (inspected.status === "matched_prompt" || inspected.status === "mismatch") {
+        return inspected;
+      }
+      if (!expectedHash || !page.more || page.items.length === 0) {
+        return inspected;
+      }
+      // Once a real (non-team) user message has been reached, no older page can change this turn's prompt match.
+      if (combined.some((item) => item.kind === "user" && !isTeamPromptText(item.text))) {
+        return inspected;
+      }
+      const nextBefore = page.items[0]?.id;
+      if (!nextBefore || usedCursors.has(nextBefore)) {
+        return inspected;
+      }
+      usedCursors.add(nextBefore);
+      before = nextBefore;
+    }
+
+    const teamRun = this.latestEndedTeamRun(key, sentAt);
+    return inspectTranscript(combined, expectedHash, Boolean(teamRun), fromTranscriptOnly, endedAt);
+  }
+
   private async collect(dispatchId: string, event: CliTurnEvent, expected: { afterTurn: number; sentAt: number }) {
     if (this.closed) return;
     const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE id=? AND status='running'", dispatchId);
@@ -946,16 +1026,33 @@ export class BotLinks {
     let reply = cached.reply;
     let verified = cached.status === "matched_prompt" && Boolean(cached.reply);
     if (!verified) {
+      if (expectedHash && !this.hub.session(event.key)?.online) {
+        this.markPendingRecovery(dispatchId);
+        return;
+      }
       try {
-        const freshItems = (await this.hub.items(ACTOR, event.key)).items;
-        const freshTeamRun = this.latestEndedTeamRun(event.key, expected.sentAt);
-        const fresh = inspectTranscript(freshItems, expectedHash, Boolean(freshTeamRun), false, event.endedAt);
+        const fresh = await this.readTranscriptForDispatch(event.key, expectedHash, expected.sentAt, false, event.endedAt);
+        if (!fresh) {
+          if (expectedHash) this.markPendingRecovery(dispatchId);
+          return;
+        }
+        if (fresh.status === "mismatch" || fresh.status === "pending") {
+          if (expectedHash && fresh.status === "pending") this.markPendingRecovery(dispatchId);
+          return;
+        }
+        if (expectedHash && fresh.status !== "matched_prompt") {
+          this.markPendingRecovery(dispatchId);
+          return;
+        }
         elapsedMs = fresh.elapsedMs;
-        if (fresh.status === "mismatch" || fresh.status === "pending") return;
         reply = fresh.reply;
         verified = true;
       } catch {
-        // The computer is unreachable: refuse if the cache already proves this turn belongs to a different prompt.
+        if (expectedHash) {
+          this.markPendingRecovery(dispatchId);
+          return;
+        }
+        // Legacy dispatches without prompt_hash: refuse if the cache already proves mismatch.
         if (cached.status === "mismatch") return;
         verified = true;
       }
@@ -983,17 +1080,16 @@ export class BotLinks {
     const session = this.hub.session(key);
     if (!session?.online || session.state === "running" || session.state === "waiting") return;
     const expectedHash = typeof row.prompt_hash === "string" && row.prompt_hash ? row.prompt_hash : null;
-    const page = await this.hub.items(ACTOR, key);
-    if (this.closed || this.hasActiveTeamRun(key)) return;
+    const checked = await this.readTranscriptForDispatch(key, expectedHash, expected.sentAt, true);
+    if (!checked || this.closed || this.hasActiveTeamRun(key)) return;
     const latestSession = this.hub.session(key);
     if (!latestSession?.online || latestSession.state === "running" || latestSession.state === "waiting") return;
-    const teamRun = this.latestEndedTeamRun(key, expected.sentAt);
-    const checked = inspectTranscript(page.items, expectedHash, Boolean(teamRun), true);
     if (checked.status !== "matched_prompt") return;
     const facts = await this.collectFacts(key, checked.elapsedMs);
     if (this.closed || this.hasActiveTeamRun(key)) return;
     const current = this.hub.session(key);
     if (!current?.online || current.state === "running" || current.state === "waiting") return;
+    const teamRun = this.latestEndedTeamRun(key, expected.sentAt);
     const resultText = this.formatCollectedResult(checked.reply, teamRun);
     const changed = this.store.run(
       `UPDATE bot_cli_dispatches SET status='reviewing',result_turn=NULL,result_reason='end',result_error=NULL,result_text=?,delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,updated_at=?
@@ -1027,11 +1123,28 @@ export class BotLinks {
     this.drain();
   }
 
-  /** Delivers results that wait for their conversation to become idle, retrying cancelled/failed wakeups. */
+  private isRetryableDeliveryTask(taskId: string, task: Row): boolean {
+    if (task.status === "failed") return true;
+    if (task.status !== "cancelled") return false;
+    const audit = this.store.get(
+      "SELECT details_json FROM audit_records WHERE workspace_id=? AND entity_type='task' AND entity_id=? AND action='task.cancel' ORDER BY created_at DESC,rowid DESC LIMIT 1",
+      this.store.workspace, taskId,
+    );
+    if (audit) {
+      try {
+        const parsed = JSON.parse(String(audit.details_json)) as { kind?: unknown };
+        if (typeof parsed.kind === "string") return parsed.kind === "auth_lost";
+      } catch { /* fall through to summary check */ }
+    }
+    return String(task.result_summary ?? "") === TASK_CANCEL_AUTH_LOST_SUMMARY;
+  }
+
+  /** Delivers results that wait for their conversation to become idle, retrying recoverable auth/transient failures. */
   drain() {
     if (this.closed) return;
     const at = this.clock();
-    // Re-queue reviewing dispatches whose wakeup task ended in cancellation or failure (e.g. temporary auth loss).
+    // Re-queue reviewing dispatches whose wakeup task ended in a recoverable auth loss or transient failure,
+    // never when the user explicitly stopped the review task.
     const retryable = this.store.all(
       `SELECT d.id,d.delivered_at,d.delivery_task_id,d.delivery_attempts
        FROM bot_cli_dispatches d
@@ -1040,12 +1153,13 @@ export class BotLinks {
     );
     for (const row of retryable) {
       if (at - Number(row.delivered_at) < this.deliveryRetryMs) continue;
-      const task = this.store.get("SELECT status,ended_at FROM tasks WHERE id=?", row.delivery_task_id);
+      const deliveryTaskId = String(row.delivery_task_id);
+      const task = this.store.get("SELECT status,ended_at,result_summary FROM tasks WHERE id=?", deliveryTaskId);
       if (!task || task.ended_at === null) continue;
-      if (task.status === "cancelled" || task.status === "failed") {
+      if (this.isRetryableDeliveryTask(deliveryTaskId, task)) {
         this.store.run(
           "UPDATE bot_cli_dispatches SET delivered_at=NULL,delivery_task_id=NULL,updated_at=? WHERE id=? AND status='reviewing' AND delivery_task_id=?",
-          at, row.id, row.delivery_task_id,
+          at, row.id, deliveryTaskId,
         );
       }
     }

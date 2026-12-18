@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { defaultAppearance, parseAppearance } from "../../../shared/personal-appearance.ts";
+import { defaultAppearance, firstCreatedBotId, parseAppearance } from "../../../shared/personal-appearance.ts";
 import { chatAttachmentReference } from "../../../shared/chat-attachments.ts";
 import { hasSecretInObjectKeys, hasSecretMatch, maskDeep, maskText, type MaskEntry } from "../../../shared/secrets.ts";
 import { attachmentLimit, ChatFiles } from "../chat-files.ts";
@@ -593,7 +593,7 @@ export class FeishuModule {
     const bot = this.store.get("SELECT b.name, a.appearance_json FROM bots b LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.id=? AND b.status='active'", botId);
     if (!bot) return undefined;
     const appearance = bot.appearance_json ? parseAppearance(JSON.parse(String(bot.appearance_json))) :
-      defaultAppearance(botId, String(this.agents.contacts()[0]?.id ?? ""));
+      defaultAppearance(botId, firstCreatedBotId(this.agents.contacts()));
     if (appearance.kind === "custom") {
       const custom = this.store.customAvatar(appearance.id);
       return {

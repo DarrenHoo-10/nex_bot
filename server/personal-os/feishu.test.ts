@@ -7,6 +7,7 @@ import { createPersonalApp } from "./index.ts";
 import { hash, id } from "./store.ts";
 import { startFakeFeishu, messageEvent, cardActionEvent } from "./testing/fake-feishu.ts";
 import { reportBody } from "./feishu/module.ts";
+import { defaultAppearance, plushIds } from "../../shared/personal-appearance.ts";
 import { startFakeModel } from "../runtime/pi/p0/fake-model.ts";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -778,4 +779,50 @@ describe("feishu connector in disposable Core", () => {
     }));
     await until(() => f.app.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_human_on_old'")?.state === "ignored");
   }, 60_000);
+
+  it("keeps the earliest-created Bot as the default blue avatar when contacts are reordered", async () => {
+    const f = await fixture(true);
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
+    for (const color of plushIds) {
+      writeFileSync(path.join(f.app.store.dir, "feishu-avatars", `plush-${color}.png`), png);
+    }
+
+    const firstBotId = String(f.bot.id);
+    const firstCreatedAt = Number(f.app.store.get("SELECT created_at FROM bots WHERE id=?", firstBotId)!.created_at);
+    // A non-blue second Bot makes an accidental contacts()[0] anchor observable.
+    let newerBotId = "";
+    let newerColor = "blue";
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const candidate = f.app.store.createBot(`较新助手-${attempt}`);
+      f.app.agents.ensure(candidate);
+      f.app.store.run("UPDATE bots SET created_at=? WHERE id=?", firstCreatedAt + 10_000 + attempt, candidate);
+      const appearance = defaultAppearance(candidate, firstBotId);
+      if (appearance.kind === "plush" && appearance.id !== "blue") {
+        newerBotId = candidate;
+        newerColor = appearance.id;
+        break;
+      }
+    }
+    expect(newerBotId).toBeTruthy();
+    expect(newerColor).not.toBe("blue");
+
+    const contacts = f.app.agents.contacts.bind(f.app.agents);
+    const reordered = vi.spyOn(f.app.agents, "contacts").mockImplementation(compact => contacts(compact).reverse());
+    cleanup.push(async () => { reordered.mockRestore(); });
+    expect(f.app.agents.contacts()[0]?.id).toBe(newerBotId);
+
+    // Registration preset for the earliest-created Bot must still use plush-blue.png.
+    expect((await f.api("feishu/register/start", { botId: firstBotId })).status).toBe(200);
+    await until(() => f.fake.registrationRequests.length >= 1 && f.app.store.get("SELECT connection FROM personal_feishu_apps")?.connection === "connected");
+    expect(f.fake.registrationRequests[0]).toMatchObject({
+      appPreset: { name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/plush-blue.png" },
+    });
+
+    // The newer Bot keeps its own hash color even at the top of the list.
+    expect((await f.api("feishu/register/start", { botId: newerBotId })).status).toBe(200);
+    await until(() => f.fake.registrationRequests.length >= 2);
+    expect(f.fake.registrationRequests[1]).toMatchObject({
+      appPreset: { avatar: `https://nexbot.example.test/feishu-avatars/plush-${newerColor}.png` },
+    });
+  }, 30_000);
 });

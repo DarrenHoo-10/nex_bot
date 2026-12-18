@@ -101,9 +101,22 @@ public enum CliPinnedSessions {
         return visible.last
     }
 
+    private static func readRaw(from defaults: UserDefaults, forKey key: String) -> [CliSessionKey] {
+        if let array = defaults.stringArray(forKey: key) {
+            return array
+        }
+        if let json = defaults.string(forKey: key),
+           let data = json.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([CliSessionKey].self, from: data) {
+            return decoded
+        }
+        return []
+    }
+
     /// Reads persisted pinned session keys from `defaults` (`nexbot.cliPinned` or `nexbot.cliPinned:<scope>`).
     /// Accepts either a plist `[String]` or a JSON-encoded `[String]`.
     /// When `existing` is supplied, drops sessions that no longer exist.
+    /// Does not migrate legacy global pins; call `migrateLegacy` or `reconcile` after the account and session list are confirmed.
     public static func load(
         from defaults: UserDefaults = .standard,
         scope: String? = nil,
@@ -111,26 +124,78 @@ public enum CliPinnedSessions {
         limit: Int = maxCount
     ) -> [CliSessionKey] {
         let key = storageKey(scope: scope)
-        let legacy = storageKey(scope: nil)
-        // Pins saved before they were kept per account move to the first account that reads them.
-        if key != legacy, defaults.object(forKey: key) == nil, let old = defaults.object(forKey: legacy) {
-            defaults.set(old, forKey: key)
-            defaults.removeObject(forKey: legacy)
-        }
-        let raw: [CliSessionKey]
-        if let array = defaults.stringArray(forKey: key) {
-            raw = array
-        } else if let json = defaults.string(forKey: key),
-                  let data = json.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode([CliSessionKey].self, from: data) {
-            raw = decoded
-        } else {
-            raw = []
-        }
+        let raw = readRaw(from: defaults, forKey: key)
         if let existing {
             return prune(raw, existing: existing, limit: limit)
         }
         return normalize(raw, limit: limit)
+    }
+
+    /// Claims legacy global pins (`nexbot.cliPinned`) that exist in `existing` into the account-scoped key
+    /// (`nexbot.cliPinned:<scope>`). Unmatched keys stay in legacy storage for other accounts, and the legacy key
+    /// is removed only when no valid keys remain. Existing scoped pins are merged without being overwritten.
+    @discardableResult
+    public static func migrateLegacy(
+        in defaults: UserDefaults = .standard,
+        scope: String?,
+        existing: Set<CliSessionKey>,
+        limit: Int = maxCount
+    ) -> [CliSessionKey] {
+        guard limit > 0 else { return [] }
+        let scopedKey = storageKey(scope: scope)
+        let legacyKey = storageKey(scope: nil)
+        let currentScoped = load(from: defaults, scope: scope, limit: limit)
+        guard scopedKey != legacyKey else { return currentScoped }
+        guard defaults.object(forKey: legacyKey) != nil else { return currentScoped }
+
+        let rawLegacy = readRaw(from: defaults, forKey: legacyKey)
+        let cleanedLegacy = normalize(rawLegacy, limit: max(rawLegacy.count, 1))
+        guard !cleanedLegacy.isEmpty else {
+            defaults.removeObject(forKey: legacyKey)
+            return currentScoped
+        }
+
+        let claimed = cleanedLegacy.filter { existing.contains($0) }
+        guard !claimed.isEmpty else {
+            return currentScoped
+        }
+
+        let remaining = cleanedLegacy.filter { !existing.contains($0) }
+        let newFromLegacy = claimed.filter { !currentScoped.contains($0) }
+        let merged = normalize(newFromLegacy + currentScoped, limit: limit)
+        save(merged, to: defaults, scope: scope, limit: limit)
+
+        if remaining.isEmpty {
+            defaults.removeObject(forKey: legacyKey)
+        } else {
+            defaults.set(remaining, forKey: legacyKey)
+        }
+        return merged
+    }
+
+    /// Reconciles `current` pins against the authoritative `existing` session set for `scope`:
+    /// prunes keys no longer in `existing`, then claims any matching legacy global pins without
+    /// overwriting existing scoped pins or deleting unmatched legacy keys belonging to other accounts.
+    @discardableResult
+    public static func reconcile(
+        _ current: [CliSessionKey],
+        in defaults: UserDefaults = .standard,
+        scope: String?,
+        existing: Set<CliSessionKey>,
+        limit: Int = maxCount
+    ) -> [CliSessionKey] {
+        let scopedKey = storageKey(scope: scope)
+        let legacyKey = storageKey(scope: nil)
+        let pruned = prune(current, existing: existing, limit: limit)
+        guard scopedKey != legacyKey else { return pruned }
+        let stored = load(from: defaults, scope: scope, limit: limit)
+        if pruned != current || pruned != stored {
+            save(pruned, to: defaults, scope: scope, limit: limit)
+        }
+        if defaults.object(forKey: legacyKey) != nil {
+            return migrateLegacy(in: defaults, scope: scope, existing: existing, limit: limit)
+        }
+        return pruned
     }
 
     /// Persists normalized pinned session keys to `defaults` (`nexbot.cliPinned` or `nexbot.cliPinned:<scope>`).

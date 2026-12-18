@@ -45,13 +45,18 @@ public struct Bot: RowBacked {
     public var initials: String { String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
     /// When the Bot was created (`created_at`), nil on older Cores.
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
-    /// Earliest-created Bot's id (stable default-avatar anchor independent of list order), falling back to `bots.first?.id`.
+    /// Earliest-created Bot's id, breaking ties by id and falling back to the first Bot on older Cores.
     public static func firstCreatedID(in bots: [Bot]) -> String? {
         var bestID: String?
         var bestAt = Double.infinity
         for bot in bots {
             guard let at = bot.row.double("created_at"), at.isFinite else { continue }
-            if bestID == nil || at < bestAt {
+            if let currentBest = bestID {
+                if at < bestAt || (at == bestAt && bot.id < currentBest) {
+                    bestAt = at
+                    bestID = bot.id
+                }
+            } else {
                 bestAt = at
                 bestID = bot.id
             }

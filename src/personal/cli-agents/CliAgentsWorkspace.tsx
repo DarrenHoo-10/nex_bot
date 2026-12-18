@@ -902,6 +902,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                       bots={isPinned ? bots : undefined}
                       onOpenBot={isPinned ? onOpenBot : undefined}
                       onCancelDispatch={isPinned ? confirmCancelDispatch : undefined}
+                      reportDraft={isPinned && !!attention && status === "open"}
                       title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
                       stream={stream}
                       compact

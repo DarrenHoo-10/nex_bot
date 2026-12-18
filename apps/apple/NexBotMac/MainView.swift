@@ -35,12 +35,12 @@ struct MainView: View {
         max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
     }
 
-    private var existingAgentSessionKeys: Set<CliSessionKey> {
-        Set(
-            agents.displaySessions
-                .filter { !agents.isDeleted($0) && !agents.isSideSession($0) && !CliLaunches.isLaunchKey($0.key) }
-                .map(\.key)
-        )
+    private var visibleAgentSessionKeys: Set<CliSessionKey> {
+        agents.visiblePinnableSessionKeys
+    }
+
+    private var authoritativeAgentSessionKeys: Set<CliSessionKey> {
+        agents.authoritativePinnableSessionKeys
     }
 
     private var pinnedScope: String? {
@@ -54,8 +54,13 @@ struct MainView: View {
     }
 
     private var visiblePinnedSessions: [CliSessionKey] {
-        guard ui.page == .agents, agents.loaded, let scope = pinnedScope, pinnedSessions.scope == scope else { return [] }
-        return pinnedSessions.visible(excluding: mainAgentSessionKey, existing: existingAgentSessionKeys)
+        guard ui.page == .agents, agents.loaded, agents.isScopeAuthorized, let scope = pinnedScope, pinnedSessions.scope == scope else { return [] }
+        return pinnedSessions.visible(excluding: mainAgentSessionKey, existing: visibleAgentSessionKeys)
+    }
+
+    private func reconcilePinnedSessionsIfReady() {
+        guard agents.loaded, agents.isScopeAuthorized, let scope = pinnedScope, pinnedSessions.scope == scope else { return }
+        pinnedSessions.reconcile(existing: authoritativeAgentSessionKeys)
     }
 
     private var agentMultiActions: AgentSessionMultiActions {
@@ -255,7 +260,7 @@ struct MainView: View {
                     workspace: workspace,
                     store: pinnedSessions,
                     mainSessionKey: mainAgentSessionKey,
-                    existingKeys: existingAgentSessionKeys,
+                    existingKeys: visibleAgentSessionKeys,
                     openAssistant: { id in ui.page = .conversation; workspace.select(id) },
                     openInMain: { key in
                         ui.page = .agents
@@ -289,19 +294,14 @@ struct MainView: View {
         .animation(motion, value: ui.rootTab)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
         .onChange(of: pinnedScope, initial: true) { _, scope in
-            guard let scope else { return }
             pinnedSessions.setScope(scope)
-            if agents.loaded { pinnedSessions.prune(existing: existingAgentSessionKeys) }
+            reconcilePinnedSessionsIfReady()
         }
-        .onChange(of: agents.loaded, initial: true) { _, loaded in
-            if loaded, let scope = pinnedScope, pinnedSessions.scope == scope {
-                pinnedSessions.prune(existing: existingAgentSessionKeys)
-            }
+        .onChange(of: agents.loaded, initial: true) { _, _ in
+            reconcilePinnedSessionsIfReady()
         }
-        .onChange(of: existingAgentSessionKeys) { _, keys in
-            if agents.loaded, let scope = pinnedScope, pinnedSessions.scope == scope {
-                pinnedSessions.prune(existing: keys)
-            }
+        .onChange(of: authoritativeAgentSessionKeys) { _, _ in
+            reconcilePinnedSessionsIfReady()
         }
         .sheet(item: $externalPeek) { target in
             AgentSessionPeekSheet(

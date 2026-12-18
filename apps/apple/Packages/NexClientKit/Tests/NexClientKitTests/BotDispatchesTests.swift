@@ -23,4 +23,57 @@ final class BotDispatchesTests: XCTestCase {
         try await client.cancelBotDispatch(key: "d1:claude:s1")
         XCTAssertEqual(core.recorded("/api/bots/dispatches/cancel").last?.json["key"] as? String, "d1:claude:s1")
     }
+
+    func testFirstCreatedBotIdBreaksEqualTimestampTiesByLexicographicalId() {
+        let botA = Bot(row: ["id": "bot-a", "name": "甲", "created_at": .number(1000)])
+        let botB = Bot(row: ["id": "bot-b", "name": "乙", "created_at": .number(1000)])
+        let botC = Bot(row: ["id": "bot-0", "name": "丙", "created_at": .number(2000)])
+
+        // Equal created_at: order-independent tie-breaker picks the lexicographically smaller id.
+        XCTAssertEqual(Bot.firstCreatedID(in: [botA, botB]), "bot-a")
+        XCTAssertEqual(Bot.firstCreatedID(in: [botB, botA]), "bot-a")
+        // Later created_at does not beat an earlier created_at even if its id sorts earlier.
+        XCTAssertEqual(Bot.firstCreatedID(in: [botC, botB, botA]), "bot-a")
+        XCTAssertEqual(Bot.firstCreatedID(in: [botB, botC, botA]), "bot-a")
+        XCTAssertEqual(Bot.firstCreatedID(in: [botA, botC, botB]), "bot-a")
+    }
+
+    @MainActor
+    func testCancelDispatchByCapturedIdKeepsOldIdAfterNewDispatchStartsOnSameSession() async throws {
+        let core = StubCore()
+        core.handle { _ in .json(["ok": true]) }
+        let suite = "BotDispatchesTests-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            return XCTFail("failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = CliAgentsModel(client: { core.client() }, defaults: defaults)
+        let sessionKey = "d1:claude:s1"
+        let oldDispatch = CliAttentionDispatch(id: "disp-old", botId: "b1", title: "旧派活", status: .running)
+        let newDispatch = CliAttentionDispatch(id: "disp-new", botId: "b1", title: "新派活", status: .running)
+
+        // Initial attention snapshot shows disp-old; user opens the cancel confirmation and captures disp-old.
+        model.handle(.message(.attention(
+            sessions: [CliAttentionView(key: sessionKey, phase: .dispatched, rank: 31, counted: false, since: 100, dispatch: oldDispatch)],
+            needsYou: 0,
+            unread: 0
+        )))
+        let captured = try XCTUnwrap(model.attention?.byKey[sessionKey]?.dispatch)
+        XCTAssertEqual(captured.id, "disp-old")
+
+        // Before the user confirms, disp-old finishes and disp-new starts on the same session.
+        model.handle(.message(.attention(
+            sessions: [CliAttentionView(key: sessionKey, phase: .dispatched, rank: 31, counted: false, since: 200, dispatch: newDispatch)],
+            needsYou: 0,
+            unread: 0
+        )))
+        XCTAssertEqual(model.attention?.byKey[sessionKey]?.dispatch?.id, "disp-new")
+
+        // Confirming cancels by the captured dispatch id without sending session key, leaving disp-new untouched.
+        try await model.cancelDispatch(id: captured.id)
+        let recorded = try XCTUnwrap(core.recorded("/api/bots/dispatches/cancel").first)
+        XCTAssertEqual(recorded.json["id"] as? String, "disp-old")
+        XCTAssertNil(recorded.json["key"], "cancel by id must not include session key")
+    }
 }
