@@ -209,7 +209,9 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  min-width: 0;
 }
 .na-stats-filter-fields {
   display: flex;
@@ -546,8 +548,18 @@
   font-size: 13px;
   color: var(--na-muted);
 }
+.na-stats-tabbar {
+  order: 3;
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 0 0;
+  border-top: 1px solid var(--na-line);
+  min-width: 0;
+}
 .na-stats .na-stats-refresh {
-  order: 2;
   flex: none;
   width: 30px;
   height: 30px;
@@ -563,13 +575,11 @@
 }
 
 .na-stats-tabs {
-  order: 3;
-  flex: 1 0 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 5px 0 0;
-  border-top: 1px solid var(--na-line);
 }
 .na-stats .na-stats-tabs button {
   position: relative;
@@ -1960,14 +1970,17 @@
   }
   .na-stats.is-embedded .na-stats-head { padding: 0 0 8px; }
   .na-stats-title-row { grid-column: 1 / -1; }
-  .na-stats-tabs {
+  .na-stats-tabbar {
     order: 1;
+    grid-column: 1 / -1;
+    padding: 0;
+    border-top: 0;
+  }
+  .na-stats-tabs {
     display: grid;
     grid-template-columns: repeat(4, minmax(max-content, 1fr));
     gap: 0;
     min-width: 0;
-    padding: 0;
-    border: 0;
     overflow-x: auto;
   }
   .na-stats .na-stats-tabs button { justify-content: center; min-height: 44px; padding: 4px 6px; }
