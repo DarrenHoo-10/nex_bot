@@ -279,6 +279,7 @@ export class TaskRuntime {
   agentExecutor?: (call: Row, args: Record<string, unknown>) => unknown;
   onResult?: (task: Row, role: string, content: string, source: string) => void;
   onSettled?: (taskId: string) => void;
+  onApproval?: (callId: string) => void;
   onIdle?: () => void;
   onDelegation?: (link: Row, completed: boolean) => void;
   prepareConversation?: (conversationId:string)=>void;
@@ -1427,6 +1428,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         this.store.run("UPDATE tasks SET status='awaiting_approval',version=version+1 WHERE id=?", task.id);
       } else if (coveredByPlan) this.store.audit("approval.plan_covered", "tool_call", callId, { plan: coveredByPlan, action });
     });
+    if (ask) this.onApproval?.(callId);
     this.changed(); return this.store.get("SELECT * FROM tool_calls WHERE id=?", callId)!;
   }
   private isRecoverableTool(call: Row): boolean {
