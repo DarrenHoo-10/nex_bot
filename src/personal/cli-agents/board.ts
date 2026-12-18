@@ -1,19 +1,30 @@
 // Task overview ("任务") strict parser and pure view helpers for `GET /api/cli-agents/board`.
 // Pure TypeScript with no React or DOM APIs so view logic stays unit-testable.
-import { isCliKey, type CliSessionKey } from "../../../shared/cli-agents";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { CLI_REQUEST_KINDS, isCliKey, type CliRequestKind, type CliSessionKey } from "../../../shared/cli-agents";
 import {
   BOARD_MAX_DISPATCHES,
   BOARD_MAX_RUNS,
+  BOARD_MAX_WAITING,
   BOARD_NOTE_MAX,
+  BOARD_WAITING_TEXT_MAX,
   type CliBoard,
   type CliBoardDispatch,
   type CliBoardDispatchStatus,
   type CliBoardRun,
   type CliBoardTask,
   type CliBoardTaskStatus,
+  type CliBoardWaitingItem,
+  type CliBoardWaitingKind,
 } from "../../../shared/cli-board";
 import { parseDispatchChecks } from "../../../shared/cli-dispatch";
 import { CLI_TEAM_RUN_STATUSES, isRunLive, type CliTeamRunStatus } from "../../../shared/cli-team";
+
+export const BOARD_WAITING_KINDS: readonly CliBoardWaitingKind[] = ["request", "decide", "error"];
+export const BOARD_WAITING_SNOOZE_KEY = "nexbot.cliBoardSnooze";
+export const BOARD_SNOOZE_MS = 60 * 60 * 1000;
+const BOARD_SNOOZE_MAX = 200;
 
 export const BOARD_DISPATCH_STATUSES: readonly CliBoardDispatchStatus[] = [
   "running",
@@ -90,6 +101,61 @@ function isTaskStatus(value: unknown): value is CliBoardTaskStatus {
 
 function isRunStatus(value: unknown): value is CliTeamRunStatus {
   return typeof value === "string" && (CLI_TEAM_RUN_STATUSES as readonly string[]).includes(value);
+}
+
+function isWaitingKind(value: unknown): value is CliBoardWaitingKind {
+  return typeof value === "string" && (BOARD_WAITING_KINDS as readonly string[]).includes(value);
+}
+
+function isRequestKind(value: unknown): value is CliRequestKind {
+  return typeof value === "string" && (CLI_REQUEST_KINDS as readonly string[]).includes(value);
+}
+
+export function waitingKindLabel(item: Pick<CliBoardWaitingItem, "kind" | "requestKind">): string {
+  if (item.kind === "decide") return "待你决定";
+  if (item.kind === "error") return "出错";
+  switch (item.requestKind) {
+    case "permission": return "待审批";
+    case "question": return "提问";
+    case "secret-fill":
+    case "secret-reveal": return "密钥";
+    default: return "等你处理";
+  }
+}
+
+/** Parses one waiting-on-user row; drops malformed rows individually. */
+export function parseBoardWaitingItem(value: unknown): CliBoardWaitingItem | null {
+  const row = asRecord(value);
+  if (!row) return null;
+  const id = nonEmptyString(row.id);
+  const rawText = nonEmptyString(row.text);
+  const since = nonNegativeNumber(row.since);
+  if (!id || !rawText || since === null || !isCliKey(row.sessionKey) || !isWaitingKind(row.kind)) return null;
+  const sessionTitle = typeof row.sessionTitle === "string" ? row.sessionTitle.trim() : "";
+  const requestId = nonEmptyString(row.requestId);
+  const requestKind = isRequestKind(row.requestKind) ? row.requestKind : undefined;
+  const tool = nonEmptyString(row.tool);
+  const question = typeof row.question === "string" && row.question.trim().length > 0 ? row.question : undefined;
+  const options = Array.isArray(row.options)
+    ? row.options.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    : [];
+  const singleChoice = row.singleChoice === true && requestKind === "question" && Boolean(question) && options.length > 0;
+  const dispatchId = nonEmptyString(row.dispatchId);
+  return {
+    id,
+    sessionKey: row.sessionKey,
+    sessionTitle,
+    kind: row.kind,
+    text: rawText.slice(0, BOARD_WAITING_TEXT_MAX),
+    since,
+    ...(requestId ? { requestId } : {}),
+    ...(requestKind ? { requestKind } : {}),
+    ...(tool ? { tool } : {}),
+    ...(question ? { question } : {}),
+    ...(options.length > 0 ? { options } : {}),
+    ...(singleChoice ? { singleChoice: true } : {}),
+    ...(dispatchId ? { dispatchId } : {}),
+  };
 }
 
 /** Parses one dispatch row; drops malformed rows rather than rejecting the whole board. */
@@ -218,8 +284,11 @@ export function parseBoard(value: unknown): CliBoard {
   const runs = Array.isArray(root.runs)
     ? root.runs.map(parseBoardRun).filter((entry): entry is CliBoardRun => entry !== null).slice(0, BOARD_MAX_RUNS)
     : [];
+  const waiting = Array.isArray(root.waiting)
+    ? root.waiting.map(parseBoardWaitingItem).filter((entry): entry is CliBoardWaitingItem => entry !== null).slice(0, BOARD_MAX_WAITING)
+    : undefined;
   const at = nonNegativeNumber(root.at) ?? 0;
-  return { dispatches, runs, at };
+  return { dispatches, runs, ...(waiting !== undefined ? { waiting } : {}), at };
 }
 
 export function isDispatchOpen(status: CliBoardDispatchStatus): boolean {
@@ -334,4 +403,117 @@ export function formatRelativeTime(ts: number, now: number): string {
   const hrs = Math.floor(mins / 60);
   if (hrs < 24) return `${hrs} 小时前`;
   return `${Math.floor(hrs / 24)} 天前`;
+}
+
+// ---------------------------------------------------------------------------
+// Waiting item 1-hour snooze ("稍后"), isolated per account scope (`nexbot.cliBoardSnooze:<coreId>`)
+
+export interface WaitingSnoozeEntry {
+  until: number;
+  sig: string;
+}
+
+export type WaitingSnoozeMap = Readonly<Record<string, WaitingSnoozeEntry>>;
+
+export function waitingSnoozeStorageKey(scope?: string): string {
+  const clean = scope?.trim();
+  return clean ? `${BOARD_WAITING_SNOOZE_KEY}:${clean}` : BOARD_WAITING_SNOOZE_KEY;
+}
+
+/** Content fingerprint so a snoozed item reappears immediately if its request, text, options or `since` changes. */
+export function waitingItemSignature(item: CliBoardWaitingItem): string {
+  const content = JSON.stringify([
+    item.id,
+    item.sessionKey,
+    item.kind,
+    item.requestId ?? "",
+    item.requestKind ?? "",
+    item.tool ?? "",
+    item.dispatchId ?? "",
+    item.question ?? "",
+    item.options ?? [],
+    item.singleChoice === true,
+    item.text,
+    item.since,
+  ]);
+  return bytesToHex(sha256(new TextEncoder().encode(content)));
+}
+
+export function pruneWaitingSnoozes(map: WaitingSnoozeMap, now: number): Record<string, WaitingSnoozeEntry> {
+  const active: Array<[string, WaitingSnoozeEntry]> = [];
+  for (const [id, entry] of Object.entries(map)) {
+    if (!id || !entry || typeof entry.until !== "number" || !Number.isFinite(entry.until) || typeof entry.sig !== "string" || !/^[a-f0-9]{64}$/.test(entry.sig)) continue;
+    if (entry.until <= now) continue;
+    active.push([id, { until: entry.until, sig: entry.sig }]);
+  }
+  if (active.length > BOARD_SNOOZE_MAX) {
+    active.sort((a, b) => b[1].until - a[1].until);
+    active.length = BOARD_SNOOZE_MAX;
+  }
+  return Object.fromEntries(active);
+}
+
+export function readWaitingSnoozes(
+  storageKey: string,
+  now = Date.now(),
+  storage: Pick<Storage, "getItem" | "setItem" | "removeItem"> | undefined = typeof localStorage !== "undefined" ? localStorage : undefined,
+): Record<string, WaitingSnoozeEntry> {
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    const record = asRecord(parsed);
+    if (!record) return {};
+    const cleaned = pruneWaitingSnoozes(record as WaitingSnoozeMap, now);
+    const rawCount = Object.keys(record).length;
+    const cleanCount = Object.keys(cleaned).length;
+    if (cleanCount !== rawCount) {
+      if (cleanCount > 0) storage.setItem(storageKey, JSON.stringify(cleaned));
+      else storage.removeItem(storageKey);
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+export function writeWaitingSnoozes(
+  storageKey: string,
+  map: WaitingSnoozeMap,
+  now = Date.now(),
+  storage: Pick<Storage, "setItem" | "removeItem"> | undefined = typeof localStorage !== "undefined" ? localStorage : undefined,
+): void {
+  if (!storage) return;
+  try {
+    const cleaned = pruneWaitingSnoozes(map, now);
+    if (Object.keys(cleaned).length > 0) storage.setItem(storageKey, JSON.stringify(cleaned));
+    else storage.removeItem(storageKey);
+  } catch { /* storage unavailable */ }
+}
+
+export function isWaitingSnoozed(item: CliBoardWaitingItem, snoozes: WaitingSnoozeMap, now: number): boolean {
+  const entry = snoozes[item.id];
+  if (!entry || entry.until <= now) return false;
+  return entry.sig === waitingItemSignature(item);
+}
+
+export function snoozeWaitingItem(
+  map: WaitingSnoozeMap,
+  item: CliBoardWaitingItem,
+  now: number,
+  durationMs = BOARD_SNOOZE_MS,
+): Record<string, WaitingSnoozeEntry> {
+  const cleaned = pruneWaitingSnoozes(map, now);
+  cleaned[item.id] = { until: now + durationMs, sig: waitingItemSignature(item) };
+  return pruneWaitingSnoozes(cleaned, now);
+}
+
+export function visibleWaitingItems(
+  items: readonly CliBoardWaitingItem[] | undefined,
+  snoozes: WaitingSnoozeMap,
+  now: number,
+): CliBoardWaitingItem[] {
+  if (!items?.length) return [];
+  return items.filter((item) => !isWaitingSnoozed(item, snoozes, now));
 }

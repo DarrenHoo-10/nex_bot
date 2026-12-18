@@ -15,18 +15,19 @@ import {
   PanelRight,
   X,
 } from "lucide-react";
-import type { CliSessionKey, CliSessionView, ServerMessage } from "../../../shared/cli-agents";
+import type { CliAnswerDecision, CliSessionKey, CliSessionView, ServerMessage } from "../../../shared/cli-agents";
 import type {
   CliBoard,
   CliBoardDispatch,
   CliBoardRun,
   CliBoardTask,
   CliBoardTaskStatus,
+  CliBoardWaitingItem,
 } from "../../../shared/cli-board";
 import { dispatchCheckLine } from "../../../shared/cli-dispatch";
 import { ConfirmDialog } from "../ui/Dialog";
 import { buildTeamReportBrief } from "./team";
-import { acceptDispatch, cancelDispatch, cliErrorText, fetchBoard } from "./api";
+import { acceptDispatch, answerRequest, cancelDispatch, CliApiError, cliErrorText, fetchBoard } from "./api";
 import {
   BOARD_DISPATCH_STATUS_LABEL,
   BOARD_RUN_STATUS_LABEL,
@@ -36,7 +37,14 @@ import {
   formatWaitingDependencies,
   isBoardRunOpen,
   isDispatchOpen,
+  readWaitingSnoozes,
+  snoozeWaitingItem,
   splitBoard,
+  visibleWaitingItems,
+  waitingKindLabel,
+  waitingSnoozeStorageKey,
+  writeWaitingSnoozes,
+  type WaitingSnoozeMap,
 } from "./board";
 import { sessionTitle } from "./session-model";
 import type { CliStream } from "./stream";
@@ -46,29 +54,52 @@ const STREAM_DEBOUNCE_MS = 500;
 const STREAM_THROTTLE_MS = 1_500;
 const REFRESH_INTERVAL_MS = 15_000;
 
-function boardDispatchSignature(board: CliBoard): string {
+function boardAttentionSignature(board: CliBoard): string {
   const parts: string[] = [];
   for (const d of board.dispatches) {
     if (!isDispatchOpen(d.status)) continue;
-    parts.push(`${d.sessionKey}:${d.id}:${d.status}:${d.reworkCount}:${d.question ?? ""}`);
+    parts.push(`d:${d.sessionKey}:${d.id}:${d.status}:${d.reworkCount}:${d.question ?? ""}`);
+  }
+  const waitingNeedsYou = new Set<CliSessionKey>();
+  for (const w of board.waiting ?? []) {
+    if (w.kind === "request") {
+      if (!waitingNeedsYou.has(w.sessionKey)) {
+        waitingNeedsYou.add(w.sessionKey);
+        parts.push(`w:${w.sessionKey}:needs_you`);
+      }
+    } else if (w.kind === "error") {
+      parts.push(`w:${w.sessionKey}:error:${w.since}`);
+    }
   }
   parts.sort();
   return parts.join("|");
 }
 
-function attentionDispatchSignature(message: ServerMessage): string | null {
+function attentionSignature(message: ServerMessage): string | null {
   if (message.type !== "attention") return null;
   const parts: string[] = [];
   for (const view of message.sessions) {
-    if (!view.dispatch) continue;
-    const d = view.dispatch;
-    parts.push(`${view.key}:${d.id}:${d.status}:${d.reworkCount}:${d.question ?? ""}`);
+    if (view.dispatch) {
+      const d = view.dispatch;
+      parts.push(`d:${view.key}:${d.id}:${d.status}:${d.reworkCount}:${d.question ?? ""}`);
+    }
+    if (view.phase === "needs_you") {
+      parts.push(`w:${view.key}:needs_you`);
+    } else if (view.phase === "error") {
+      parts.push(`w:${view.key}:error:${view.since}`);
+    }
   }
   parts.sort();
   return parts.join("|");
 }
 
+function waitingAnswerErrorText(cause: unknown): string {
+  if (cause instanceof CliApiError && cause.code === "not_found") return "请求已处理或已过期";
+  return cliErrorText(cause);
+}
+
 export interface TaskBoardProps {
+  permissionDetail?(key: CliSessionKey, id: string): string | undefined;
   stream: CliStream;
   sessions: CliSessionView[];
   titleOf(key: CliSessionKey): string;
@@ -80,6 +111,10 @@ export interface TaskBoardProps {
   paused?: boolean;
   pauseBusy?: boolean;
   onTogglePause?(paused: boolean): void | Promise<void>;
+  /** Account/workspace scope for per-account snooze storage (`nexbot.cliBoardSnooze:<coreId>`). */
+  storageScope?: string;
+  /** Shared request-answer callback (syncs workspace request store when provided). */
+  onAnswerRequest?(key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>): Promise<unknown>;
 }
 
 type BoardTab = "active" | "ended";
@@ -152,6 +187,159 @@ function SessionActionButtons({
         </button>
       ) : null}
     </span>
+  );
+}
+
+function WaitingRow({
+  item,
+  detail,
+  sessionName,
+  relativeTime,
+  expanded,
+  busyAction,
+  errorText,
+  onToggleExpand,
+  onSelect,
+  onPeek,
+  onPin,
+  onAnswer,
+  onSnooze,
+}: {
+  item: CliBoardWaitingItem;
+  detail?: string;
+  sessionName: string;
+  relativeTime: string;
+  expanded: boolean;
+  busyAction?: string;
+  errorText?: string;
+  onToggleExpand(id: string): void;
+  onSelect(key: CliSessionKey): void;
+  onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
+  onPin?(key: CliSessionKey): void;
+  onAnswer(item: CliBoardWaitingItem, decision: CliAnswerDecision, answers?: Record<string, string>, busyKey?: string): void;
+  onSnooze(item: CliBoardWaitingItem): void;
+}) {
+  const kindLabel = waitingKindLabel(item);
+  const busy = Boolean(busyAction);
+  const isPermission = item.kind === "request" && item.requestKind === "permission" && Boolean(item.requestId);
+  const isSingleChoice = item.kind === "request"
+    && item.requestKind === "question"
+    && Boolean(item.requestId)
+    && item.singleChoice === true
+    && Boolean(item.question)
+    && Boolean(item.options?.length);
+  const isSecret = item.kind === "request" && (item.requestKind === "secret-fill" || item.requestKind === "secret-reveal");
+  const dotStatus = item.kind === "error" ? "error" : "needs_user";
+
+  return (
+    <div className="tb-dispatch-item tb-waiting-item" data-kind={item.kind} data-expanded={expanded ? "1" : undefined}>
+      <div className="tb-dispatch-row tb-waiting-row">
+        <button
+          type="button"
+          className="tb-row-main"
+          onClick={() => onSelect(item.sessionKey)}
+        >
+          <span
+            className="tb-dot"
+            data-status={dotStatus}
+            role="img"
+            aria-label={kindLabel}
+            title={kindLabel}
+          />
+          <span className="tb-dispatch-body">
+            <span className="tb-waiting-head">
+              <span className="tb-dispatch-title" title={sessionName}>{sessionName}</span>
+              <span className="tb-run-status tb-waiting-tag" data-kind={item.kind}>{kindLabel}</span>
+              {relativeTime ? <span className="tb-meta-time">{relativeTime}</span> : null}
+            </span>
+            <span className="tb-waiting-text" data-expanded={expanded ? "1" : undefined} title={item.text}>
+              {item.text}
+            </span>
+          </span>
+        </button>
+        <div className="tb-row-actions">
+          <SessionActionButtons sessionKey={item.sessionKey} onPeek={onPeek} onPin={onPin} />
+          <button
+            type="button"
+            className="tb-expand-btn"
+            aria-expanded={expanded}
+            aria-label={expanded ? "收起内容" : "展开内容"}
+            title={expanded ? "收起内容" : "展开内容"}
+            onClick={() => onToggleExpand(item.id)}
+          >
+            <ChevronRight size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+      {expanded && isPermission && detail && <pre className="tb-approval-detail">{detail}</pre>}
+      <div className="tb-waiting-actions">
+        {isPermission && detail && !expanded ? (
+          <button type="button" className="tb-waiting-btn" onClick={() => onToggleExpand(item.id)}>查看详情</button>
+        ) : isPermission && detail ? (
+          <>
+            <button
+              type="button"
+              className="tb-waiting-btn"
+              data-tone="primary"
+              disabled={busy}
+              onClick={() => onAnswer(item, "allow", undefined, "allow")}
+            >
+              {busyAction === "allow" ? "允许中…" : "允许"}
+            </button>
+            <button
+              type="button"
+              className="tb-waiting-btn"
+              data-tone="danger"
+              disabled={busy}
+              onClick={() => onAnswer(item, "deny", undefined, "deny")}
+            >
+              {busyAction === "deny" ? "拒绝中…" : "拒绝"}
+            </button>
+          </>
+        ) : isSingleChoice ? (
+          item.options!.map((option) => (
+            <button
+              key={option}
+              type="button"
+              className="tb-waiting-btn"
+              disabled={busy}
+              title={option}
+              onClick={() => onAnswer(item, "allow", { [item.question!]: option }, option)}
+            >
+              {busyAction === option ? "提交中…" : option}
+            </button>
+          ))
+        ) : item.kind === "error" ? (
+          <button
+            type="button"
+            className="tb-waiting-btn"
+            onClick={() => onSelect(item.sessionKey)}
+          >
+            打开
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="tb-waiting-btn"
+            onClick={() => onSelect(item.sessionKey)}
+          >
+            {isSecret || isPermission ? "去处理" : "去回复"}
+          </button>
+        )}
+        <button
+          type="button"
+          className="tb-waiting-btn"
+          data-tone="muted"
+          disabled={busy}
+          onClick={() => onSnooze(item)}
+        >
+          稍后
+        </button>
+      </div>
+      {errorText ? (
+        <div className="tb-waiting-error" role="alert">{errorText}</div>
+      ) : null}
+    </div>
   );
 }
 
@@ -417,15 +605,32 @@ export function TaskBoard({
   paused = false,
   pauseBusy = false,
   onTogglePause,
+  storageScope,
+  onAnswerRequest,
+  permissionDetail,
 }: TaskBoardProps) {
+  const snoozeKey = waitingSnoozeStorageKey(storageScope);
   const [board, setBoard] = useState<CliBoard | null>(null);
   const [error, setError] = useState("");
   const [tab, setTab] = useState<BoardTab>("active");
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedWaiting, setExpandedWaiting] = useState<ReadonlySet<string>>(() => new Set());
+  const [snoozes, setSnoozes] = useState<WaitingSnoozeMap>(() => readWaitingSnoozes(snoozeKey, Date.now()));
+  const [busyWaiting, setBusyWaiting] = useState<Readonly<Record<string, string>>>({});
+  const [waitingErrors, setWaitingErrors] = useState<Readonly<Record<string, string>>>({});
   const [cancelling, setCancelling] = useState<CliBoardDispatch | null>(null);
   const inFlight = useRef<AbortController | null>(null);
   const lastLoadAt = useRef(0);
   const lastAttentionSig = useRef<string | null>(null);
+  const lastRequestsSig = useRef(new Map<string, string>());
+  const loadedSnoozeKey = useRef(snoozeKey);
+  const busyWaitingRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (loadedSnoozeKey.current === snoozeKey) return;
+    loadedSnoozeKey.current = snoozeKey;
+    setSnoozes(readWaitingSnoozes(snoozeKey, Date.now()));
+  }, [snoozeKey]);
 
   const load = useCallback(async () => {
     inFlight.current?.abort();
@@ -437,7 +642,7 @@ export function TaskBoard({
       if (controller.signal.aborted) return;
       // Only the first load sets the baseline. After that, attention is compared with the previous attention message:
       // the board also lists sessions attention leaves out, so the two signatures may never match.
-      if (lastAttentionSig.current === null) lastAttentionSig.current = boardDispatchSignature(next);
+      if (lastAttentionSig.current === null) lastAttentionSig.current = boardAttentionSignature(next);
       setBoard(next);
       setError("");
     } catch (cause) {
@@ -490,11 +695,24 @@ export function TaskBoard({
 
     const off = stream.on((event) => {
       if (event.type !== "message") return;
-      const msgType: string = event.message.type;
+      const message = event.message;
+      const msgType: string = message.type;
       if (msgType === "attention") {
-        const sig = attentionDispatchSignature(event.message);
+        const sig = attentionSignature(message);
         if (sig === lastAttentionSig.current) return;
         lastAttentionSig.current = sig;
+        scheduleLoad();
+        return;
+      }
+      if (message.type === "requests") {
+        const sig = message.requests.map((r) => `${r.id}:${r.summary}:${r.expiresAt}`).join("|");
+        if (lastRequestsSig.current.get(message.key) === sig) return;
+        lastRequestsSig.current.set(message.key, sig);
+        scheduleLoad();
+        return;
+      }
+      if (message.type === "request.resolved") {
+        lastRequestsSig.current.delete(message.key);
         scheduleLoad();
         return;
       }
@@ -552,8 +770,77 @@ export function TaskBoard({
     });
   }, []);
 
+  const toggleWaitingExpand = useCallback((id: string) => {
+    setExpandedWaiting((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const resolveWaitingTitle = useCallback((item: CliBoardWaitingItem): string => {
+    const found = sessionsByKey.get(item.sessionKey);
+    if (found) {
+      const provided = titleOf(item.sessionKey).trim();
+      if (provided) return provided;
+      return sessionTitle(found);
+    }
+    return item.sessionTitle.trim() || resolveTitle(item.sessionKey);
+  }, [sessionsByKey, titleOf, resolveTitle]);
+
+  const handleSnooze = useCallback((item: CliBoardWaitingItem) => {
+    const at = Date.now();
+    setSnoozes((current) => {
+      const next = snoozeWaitingItem(current, item, at);
+      writeWaitingSnoozes(snoozeKey, next, at);
+      return next;
+    });
+  }, [snoozeKey]);
+
+  const handleAnswer = useCallback(async (
+    item: CliBoardWaitingItem,
+    decision: CliAnswerDecision,
+    answers?: Record<string, string>,
+    busyKey?: string,
+  ) => {
+    if (!item.requestId || busyWaitingRef.current.has(item.id)) return;
+    busyWaitingRef.current.add(item.id);
+    setBusyWaiting((current) => ({ ...current, [item.id]: busyKey ?? decision }));
+    setWaitingErrors((current) => {
+      if (!(item.id in current)) return current;
+      const next = { ...current };
+      delete next[item.id];
+      return next;
+    });
+    try {
+      if (onAnswerRequest) {
+        await onAnswerRequest(item.sessionKey, item.requestId, decision, answers);
+      } else {
+        await answerRequest(item.requestId, decision, answers);
+      }
+      setBoard((current) => current
+        ? { ...current, waiting: current.waiting?.filter((entry) => entry.id !== item.id) }
+        : current);
+      void load();
+    } catch (cause) {
+      setWaitingErrors((current) => ({ ...current, [item.id]: waitingAnswerErrorText(cause) }));
+      if (cause instanceof CliApiError && cause.code === "not_found") void load();
+    } finally {
+      busyWaitingRef.current.delete(item.id);
+      setBusyWaiting((current) => {
+        if (!(item.id in current)) return current;
+        const next = { ...current };
+        delete next[item.id];
+        return next;
+      });
+    }
+  }, [onAnswerRequest, load]);
+
   const current = tab === "active" ? split.active : split.ended;
-  const hasContent = current.dispatches.length > 0 || current.runs.length > 0;
+  const visibleWaiting = visibleWaitingItems(board?.waiting, snoozes, Date.now());
+  const showWaiting = tab === "active" && visibleWaiting.length > 0;
+  const hasContent = showWaiting || current.dispatches.length > 0 || current.runs.length > 0;
   const now = board && board.at > 0 ? board.at : Date.now();
 
   return (
@@ -624,6 +911,35 @@ export function TaskBoard({
           </div>
         ) : (
           <div className="tb-body">
+            {showWaiting ? (
+              <section className="tb-section" aria-label="等你处理">
+                <h3 className="tb-section-head">
+                  <span>等你处理</span>
+                  <small>{visibleWaiting.length}</small>
+                </h3>
+                <div className="tb-dispatch-list">
+                  {visibleWaiting.map((item) => (
+                    <WaitingRow
+                      key={item.id}
+                      item={item}
+                      sessionName={resolveWaitingTitle(item)}
+                      relativeTime={formatRelativeTime(item.since, now)}
+                      detail={item.requestKind === "permission" && item.requestId ? permissionDetail?.(item.sessionKey, item.requestId) : undefined}
+                      expanded={expandedWaiting.has(item.id)}
+                      busyAction={busyWaiting[item.id]}
+                      errorText={waitingErrors[item.id]}
+                      onToggleExpand={toggleWaitingExpand}
+                      onSelect={onSelect}
+                      onPeek={onPeek}
+                      onPin={onPin}
+                      onAnswer={(target, decision, answers, busyKey) => { void handleAnswer(target, decision, answers, busyKey); }}
+                      onSnooze={handleSnooze}
+                    />
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
             {current.dispatches.length > 0 ? (
               <section className="tb-section" aria-label="派活">
                 <h3 className="tb-section-head">

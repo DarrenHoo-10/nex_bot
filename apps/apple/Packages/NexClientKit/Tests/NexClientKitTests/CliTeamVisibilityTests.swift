@@ -9,6 +9,24 @@ final class CliTeamVisibilityTests: XCTestCase {
         return try JSONDecoder().decode(CliTeamWorkerView.self, from: Data(json.utf8))
     }
 
+    func testPendingRequestIsOptionalAndDecodesTerminalTrust() throws {
+        XCTAssertNil(try worker("").pendingRequest)
+        let current = try worker(#","pendingRequest":{"id":"q1","kind":"question","tool":"TerminalPrompt","summary":"Trust?","trust":true}"#)
+        XCTAssertEqual(current.pendingRequest?.kind, .question)
+        XCTAssertEqual(current.pendingRequest?.trust, true)
+        let permission = try worker(#","pendingRequest":{"id":"p1","kind":"permission","tool":"Bash","summary":"读取项目文件"}"#)
+        XCTAssertEqual(permission.pendingRequest?.summary, "读取项目文件")
+        XCTAssertNil(permission.pendingRequest?.trust)
+    }
+
+    func testOptionalWorkerStats() throws {
+        XCTAssertNil(try worker("").stats)
+        let current = try worker(#","stats":{"elapsedMs":720000,"tokens":38000,"changes":{"files":5,"added":120,"removed":30}}"#)
+        XCTAssertEqual(current.stats?.summary, "用时 12 分 · 38K token · 未提交 5 文件 +120/-30")
+        XCTAssertEqual(try worker(#","stats":{"elapsedMs":12500}"#).stats?.summary, "用时 12 秒")
+        XCTAssertNil(try worker(#","stats":{"tokens":"bad"}"#).stats)
+    }
+
     func testUnusedStoppedWorkerIsHidden() throws {
         let unused = try worker(#","unused":true"#)
         XCTAssertTrue(unused.unused)

@@ -1,22 +1,49 @@
-// Read-only task overview ("任务总览") for the Agent area: aggregates Bot dispatches
-// (`bot_cli_dispatches`) and multi-agent collaboration runs (`cli_team_*`) into one snapshot.
-import { CLI_ERROR_TEXT, isCliErrorCode, type CliDispatchLink, type CliSessionKey } from "../../../shared/cli-agents.ts";
+// Read-only task overview ("任务总览") for the Agent area: aggregates waiting-on-user items
+// (pending requests, dispatch decisions, unseen errors), Bot dispatches (`bot_cli_dispatches`)
+// and multi-agent collaboration runs (`cli_team_*`) into one snapshot.
+import {
+  CLI_ERROR_TEXT,
+  isCliErrorCode,
+  summarizeUserMessage,
+  type CliDispatchLink,
+  type CliEngine,
+  type CliRequestView,
+  type CliSessionKey,
+  type CliSessionView,
+} from "../../../shared/cli-agents.ts";
 import {
   BOARD_MAX_DISPATCHES,
   BOARD_MAX_RUNS,
+  BOARD_MAX_WAITING,
   BOARD_NOTE_MAX,
   BOARD_RECENT_MS,
+  BOARD_WAITING_TEXT_MAX,
   type CliBoard,
   type CliBoardDispatch,
   type CliBoardDispatchStatus,
   type CliBoardRun,
   type CliBoardTask,
   type CliBoardTaskStatus,
+  type CliBoardWaitingItem,
 } from "../../../shared/cli-board.ts";
 import { parseDispatchChecks } from "../../../shared/cli-dispatch.ts";
 import type { CliTeamRunStatus } from "../../../shared/cli-team.ts";
 import type { CoreStore, Row } from "../store.ts";
 import { teamDispatchLink, UNCLAIMED_TEAM_RUN } from "./team-links.ts";
+import type { CliAttention } from "./attention.ts";
+import { CORE_REQUEST_PREFIX, type CliAgentHub } from "./hub.ts";
+
+export interface BoardWaitingSources {
+  hub?: Pick<CliAgentHub, "visibleSessions" | "requests">;
+  attention?: Pick<CliAttention, "snapshot">;
+}
+
+const ENGINE_LABEL: Record<CliEngine, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  zcode: "ZCode",
+  agy: "Antigravity",
+};
 
 interface WorkerInfo {
   id: string;
@@ -380,12 +407,166 @@ function readRuns(store: CoreStore, cutoff: number): CliBoardRun[] {
   });
 }
 
-/** Reads the Agent-area task overview snapshot without writing to the store or contacting devices. */
-export function readBoard(store: CoreStore, at = Date.now()): CliBoard {
+function waitingItemFromRequest(req: CliRequestView, sessionTitle: string): CliBoardWaitingItem {
+  const tool = req.tool.trim();
+  if (req.kind === "question") {
+    const questions = req.questions ?? [];
+    const first = questions[0];
+    const rawQuestion = first?.question ?? "";
+    const options = first?.options?.map((option) => option.label).filter((label) => label.length > 0) ?? [];
+    const singleChoice = questions.length === 1 && first !== undefined && first.multiSelect !== true && options.length > 0;
+    return {
+      id: `request:${req.id}`,
+      sessionKey: req.key,
+      sessionTitle,
+      kind: "request",
+      text: clipNote(rawQuestion || req.summary, BOARD_WAITING_TEXT_MAX) ?? "等待你的回复",
+      since: req.createdAt,
+      requestId: req.id,
+      requestKind: req.kind,
+      ...(tool ? { tool } : {}),
+      ...(rawQuestion ? { question: rawQuestion } : {}),
+      ...(options.length > 0 ? { options } : {}),
+      ...(singleChoice ? { singleChoice: true } : {}),
+    };
+  }
+  if (req.kind === "permission") {
+    const summary = req.summary.trim();
+    const rawText = tool && !tool.startsWith(CORE_REQUEST_PREFIX)
+      ? (summary ? `${tool}：${summary}` : tool)
+      : (summary || tool || "等待审批");
+    return {
+      id: `request:${req.id}`,
+      sessionKey: req.key,
+      sessionTitle,
+      kind: "request",
+      text: clipNote(rawText, BOARD_WAITING_TEXT_MAX) ?? "等待审批",
+      since: req.createdAt,
+      requestId: req.id,
+      requestKind: req.kind,
+      ...(tool ? { tool } : {}),
+    };
+  }
+  const fallback = req.kind === "secret-reveal" ? "密钥查看请求" : "密钥填写请求";
+  return {
+    id: `request:${req.id}`,
+    sessionKey: req.key,
+    sessionTitle,
+    kind: "request",
+    text: clipNote(req.summary, BOARD_WAITING_TEXT_MAX) ?? fallback,
+    since: req.createdAt,
+    requestId: req.id,
+    requestKind: req.kind,
+    ...(tool ? { tool } : {}),
+  };
+}
+
+function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources): CliBoardWaitingItem[] {
+  if (typeof sources.hub?.visibleSessions !== "function" || typeof sources.hub?.requests !== "function") {
+    return [];
+  }
+
+  const activeWorkbench = new Map<string, { title: string; archived: boolean }>();
+  const deletedWorkbench = new Set<string>();
+  for (const row of store.all(
+    "SELECT session_key, title, archived, deleted_at FROM cli_agent_workbench WHERE session_key IS NOT NULL ORDER BY updated_at DESC, rowid DESC",
+  )) {
+    const key = String(row.session_key);
+    if (row.deleted_at !== null && row.deleted_at !== undefined) {
+      deletedWorkbench.add(key);
+      continue;
+    }
+    if (!activeWorkbench.has(key)) {
+      activeWorkbench.set(key, {
+        title: typeof row.title === "string" ? row.title : "",
+        archived: Number(row.archived ?? 0) === 1,
+      });
+    }
+  }
+
+  const workerTitles = new Map<string, string>();
+  for (const row of store.all(
+    "SELECT session_key, title FROM cli_team_workers WHERE session_key IS NOT NULL ORDER BY created_at DESC, rowid DESC",
+  )) {
+    const key = String(row.session_key);
+    const title = typeof row.title === "string" ? row.title.trim() : "";
+    if (title && !workerTitles.has(key)) workerTitles.set(key, title);
+  }
+
+  const eligible = new Map<CliSessionKey, { session: CliSessionView; title: string }>();
+  for (const session of sources.hub.visibleSessions()) {
+    if (!session.online || session.hidden || session.archived) continue;
+    const wb = activeWorkbench.get(session.key);
+    if (wb?.archived) continue;
+    if (!wb && deletedWorkbench.has(session.key)) continue;
+    const wbTitle = wb?.title ? summarizeUserMessage(wb.title).trim() : "";
+    const workerTitle = workerTitles.get(session.key) ?? "";
+    const ownTitle = summarizeUserMessage(session.title).trim();
+    const title = wbTitle || workerTitle || ownTitle || `${ENGINE_LABEL[session.engine]} 会话`;
+    eligible.set(session.key, { session, title });
+  }
+  if (!eligible.size) return [];
+
+  const items: CliBoardWaitingItem[] = [];
+  for (const req of sources.hub.requests()) {
+    const entry = eligible.get(req.key);
+    if (!entry) continue;
+    if (Number.isFinite(req.expiresAt) && req.expiresAt <= at) continue;
+    items.push(waitingItemFromRequest(req, entry.title));
+  }
+
+  const allPending = new Set(sources.hub.requests(undefined, { includeHidden: true }).map(req => req.key));
+  const attention = sources.attention?.snapshot();
+  if (attention) {
+    for (const view of attention.sessions) {
+      const entry = eligible.get(view.key);
+      if (!entry) continue;
+      if (view.phase === "needs_you") {
+        if (allPending.has(view.key) || entry.session.state !== "waiting") continue;
+        items.push({
+          id: `waiting:${view.key}`,
+          sessionKey: view.key,
+          sessionTitle: entry.title,
+          kind: "request",
+          text: clipNote(entry.session.waitingFor, BOARD_WAITING_TEXT_MAX) ?? "等待你的回复",
+          since: view.since,
+        });
+      } else if (view.phase === "decide") {
+        const dispatch = view.dispatch;
+        if (!dispatch || dispatch.status !== "needs_user") continue;
+        items.push({
+          id: `decide:${dispatch.id}`,
+          sessionKey: view.key,
+          sessionTitle: entry.title,
+          kind: "decide",
+          text: clipNote(dispatch.question, BOARD_WAITING_TEXT_MAX) ?? clipNote(dispatch.title, BOARD_WAITING_TEXT_MAX) ?? "待你决定",
+          since: view.since,
+          dispatchId: dispatch.id,
+        });
+      } else if (view.phase === "error") {
+        items.push({
+          id: `error:${view.key}`,
+          sessionKey: view.key,
+          sessionTitle: entry.title,
+          kind: "error",
+          text: clipNote(view.error, BOARD_WAITING_TEXT_MAX) ?? "上一轮执行出错",
+          since: view.since,
+        });
+      }
+    }
+  }
+
+  items.sort((a, b) => b.since - a.since || a.id.localeCompare(b.id));
+  return items.slice(0, BOARD_MAX_WAITING);
+}
+
+/** Reads the Agent-area task overview snapshot without contacting devices. */
+export function readBoard(store: CoreStore, at = Date.now(), sources?: BoardWaitingSources): CliBoard {
   const cutoff = at - BOARD_RECENT_MS;
   return {
     dispatches: readDispatches(store, cutoff),
     runs: readRuns(store, cutoff),
+    ...(sources !== undefined ? { waiting: readWaiting(store, at, sources) } : {}),
     at,
   };
 }

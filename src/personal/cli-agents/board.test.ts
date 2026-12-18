@@ -2,21 +2,32 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BOARD_MAX_DISPATCHES,
   BOARD_MAX_RUNS,
+  BOARD_MAX_WAITING,
   BOARD_NOTE_MAX,
   type CliBoard,
   type CliBoardDispatch,
   type CliBoardRun,
   type CliBoardTask,
+  type CliBoardWaitingItem,
 } from "../../../shared/cli-board";
 import { fetchBoard } from "./api";
 import {
+  BOARD_SNOOZE_MS,
+  BOARD_WAITING_SNOOZE_KEY,
   dispatchByTeamRun,
   formatRelativeTime,
   formatWaitingDependencies,
+  isWaitingSnoozed,
   parseBoard,
+  readWaitingSnoozes,
   resolveTaskDependencies,
+  snoozeWaitingItem,
   splitBoard,
   teamRunForDispatch,
+  visibleWaitingItems,
+  waitingKindLabel,
+  waitingSnoozeStorageKey,
+  writeWaitingSnoozes,
 } from "./board";
 
 afterEach(() => {
@@ -69,6 +80,21 @@ function makeRun(overrides: Partial<CliBoardRun> = {}): CliBoardRun {
     tasks: [makeTask()],
     createdAt: 1_000_000,
     updatedAt: 1_060_000,
+    ...overrides,
+  };
+}
+
+function makeWaiting(overrides: Partial<CliBoardWaitingItem> = {}): CliBoardWaitingItem {
+  return {
+    id: "request:req-1",
+    sessionKey: KEY_A,
+    sessionTitle: "发布脚本",
+    kind: "request",
+    text: "Bash：git push",
+    since: 1_050_000,
+    requestId: "req-1",
+    requestKind: "permission",
+    tool: "Bash",
     ...overrides,
   };
 }
@@ -217,6 +243,94 @@ describe("parseBoard", () => {
     expect(parsed.runs).toHaveLength(BOARD_MAX_RUNS);
     expect(parsed.runs[0]!.id).toBe("r-0");
     expect(parsed.at).toBe(0);
+  });
+
+  it("parses waiting items strictly, drops malformed entries, and enforces BOARD_MAX_WAITING", () => {
+    const manyWaiting = [
+      null,
+      { id: "bad-key", sessionKey: "oops", kind: "request", text: "x", since: 1 },
+      { id: "bad-kind", sessionKey: KEY_A, kind: "unknown", text: "x", since: 1 },
+      { id: "empty-text", sessionKey: KEY_A, kind: "error", text: "   ", since: 1 },
+      makeWaiting({
+        id: "request:q1",
+        requestId: "q1",
+        requestKind: "question",
+        question: "选择部署环境？",
+        options: ["灰度", "生产"],
+        singleChoice: true,
+        text: "选择部署环境？",
+      }),
+      makeWaiting({
+        id: "request:q-bad-single",
+        requestId: "q-bad-single",
+        requestKind: "permission",
+        singleChoice: true,
+      }),
+      ...Array.from({ length: BOARD_MAX_WAITING + 5 }, (_, i) => makeWaiting({ id: `request:extra-${i}`, requestId: `extra-${i}` })),
+    ];
+
+    const parsed = parseBoard({ at: 4_000, dispatches: [], runs: [], waiting: manyWaiting });
+    expect(parsed.waiting).toHaveLength(BOARD_MAX_WAITING);
+    expect(parsed.waiting![0]).toMatchObject({
+      id: "request:q1",
+      requestKind: "question",
+      question: "选择部署环境？",
+      options: ["灰度", "生产"],
+      singleChoice: true,
+    });
+    expect(parsed.waiting![1]?.singleChoice).toBeUndefined();
+    expect(waitingKindLabel(parsed.waiting![0]!)).toBe("提问");
+    expect(waitingKindLabel(parsed.waiting![1]!)).toBe("待审批");
+    expect(waitingKindLabel({ kind: "decide" })).toBe("待你决定");
+    expect(waitingKindLabel({ kind: "error" })).toBe("出错");
+  });
+});
+
+describe("waiting snooze helpers", () => {
+  function memoryStorage(): Storage {
+    const map = new Map<string, string>();
+    return {
+      get length() { return map.size; },
+      clear: () => map.clear(),
+      getItem: (k: string) => map.get(k) ?? null,
+      key: (i: number) => [...map.keys()][i] ?? null,
+      removeItem: (k: string) => { map.delete(k); },
+      setItem: (k: string, v: string) => { map.set(k, v); },
+    };
+  }
+
+  it("hides snoozed items for 1 hour, reappears on expiry or content change, and isolates by account scope", () => {
+    const storage = memoryStorage();
+    const now = 5_000_000;
+    const item = makeWaiting();
+    const keyA = waitingSnoozeStorageKey("core-a");
+    const keyB = waitingSnoozeStorageKey("core-b");
+    expect(keyA).toBe(`${BOARD_WAITING_SNOOZE_KEY}:core-a`);
+    expect(waitingSnoozeStorageKey()).toBe(BOARD_WAITING_SNOOZE_KEY);
+
+    const snoozed = snoozeWaitingItem({}, item, now);
+    storage.setItem(keyA, JSON.stringify({ old: { until: now + 1000, sig: "old plaintext" } }));
+    expect(readWaitingSnoozes(keyA, now, storage)).toEqual({});
+    expect(storage.getItem(keyA)).toBeNull();
+    writeWaitingSnoozes(keyA, snoozed, now, storage);
+    expect(snoozed[item.id]?.sig).toMatch(/^[a-f0-9]{64}$/);
+    expect(storage.getItem(keyA)).not.toContain(item.text);
+
+    expect(isWaitingSnoozed(item, readWaitingSnoozes(keyA, now + 1_000, storage), now + 1_000)).toBe(true);
+    expect(visibleWaitingItems([item], readWaitingSnoozes(keyA, now + BOARD_SNOOZE_MS - 1, storage), now + BOARD_SNOOZE_MS - 1)).toEqual([]);
+
+    // Isolated per account
+    expect(visibleWaitingItems([item], readWaitingSnoozes(keyB, now + 1_000, storage), now + 1_000)).toEqual([item]);
+
+    // Reappears immediately when request id or content changes
+    const newReq = makeWaiting({ id: "request:req-2", requestId: "req-2" });
+    const changedText = makeWaiting({ text: "Bash：git push --force" });
+    const changedSince = makeWaiting({ since: item.since + 5_000 });
+    expect(visibleWaitingItems([newReq, changedText, changedSince], snoozed, now + 1_000)).toEqual([newReq, changedText, changedSince]);
+
+    // Reappears after 1 hour and prunes expired storage key
+    expect(visibleWaitingItems([item], readWaitingSnoozes(keyA, now + BOARD_SNOOZE_MS, storage), now + BOARD_SNOOZE_MS)).toEqual([item]);
+    expect(storage.getItem(keyA)).toBeNull();
   });
 });
 

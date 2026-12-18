@@ -32,6 +32,9 @@ importers:
       '@luzixu/mi-sans':
         specifier: ^0.1.2
         version: 0.1.2
+      '@noble/hashes':
+        specifier: 2.3.0
+        version: 2.3.0
       '@trycua/cua-driver':
         specifier: 0.68.0
         version: 0.68.0

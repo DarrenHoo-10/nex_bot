@@ -3,8 +3,9 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
-import type { CliBoard } from "../../../shared/cli-board";
-import { acceptDispatch, cancelDispatch, CliApiError, fetchBoard } from "./api";
+import type { CliBoard, CliBoardWaitingItem } from "../../../shared/cli-board";
+import { acceptDispatch, answerRequest, cancelDispatch, CliApiError, fetchBoard } from "./api";
+import { BOARD_SNOOZE_MS, BOARD_WAITING_SNOOZE_KEY } from "./board";
 import { session } from "./fixtures";
 import type { CliStream, StreamEvent } from "./stream";
 import { TaskBoard, type TaskBoardProps } from "./TaskBoard";
@@ -16,6 +17,7 @@ vi.mock("./api", async (original) => {
     fetchBoard: vi.fn(),
     acceptDispatch: vi.fn().mockResolvedValue({ ok: true, accepted: true }),
     cancelDispatch: vi.fn().mockResolvedValue({ ok: true, cancelled: true }),
+    answerRequest: vi.fn().mockResolvedValue({ outcome: "ok" }),
   };
 });
 
@@ -216,6 +218,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  localStorage.clear();
   Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -542,5 +545,235 @@ describe("TaskBoard", () => {
     expect(resumeBtn!.textContent?.trim()).toBe("恢复");
     await act(async () => { resumeBtn!.click(); });
     expect(onTogglePause).toHaveBeenCalledWith(false);
+  });
+
+  it("opens the original session when approval details cannot be verified", async () => {
+    vi.mocked(fetchBoard).mockResolvedValue({ at: NOW, dispatches: [], runs: [], waiting: [{
+      id: "request:no-detail", sessionKey: LEAD_KEY, sessionTitle: "主控", kind: "request",
+      requestId: "no-detail", requestKind: "permission", text: "删除知识库", since: NOW,
+    }] });
+    const onSelect = vi.fn();
+    await renderBoard({ onSelect });
+    const row = container.querySelector(".tb-waiting-item")!;
+    expect(row.textContent).not.toContain("允许");
+    await act(async () => [...row.querySelectorAll("button")].find(b => b.textContent === "去处理")!.click());
+    expect(onSelect).toHaveBeenCalledWith(LEAD_KEY);
+  });
+
+  it("renders waiting section at the top with inline actions, expand/collapse, row click and peek", async () => {
+    const waiting: CliBoardWaitingItem[] = [
+      {
+        id: "request:req-perm",
+        sessionKey: LEAD_KEY,
+        sessionTitle: "主控会话",
+        kind: "request",
+        requestId: "req-perm",
+        requestKind: "permission",
+        tool: "Bash",
+        text: "Bash：git push origin main --dry-run",
+        since: NOW - 60_000,
+      },
+      {
+        id: "request:req-single",
+        sessionKey: DISP_KEY,
+        sessionTitle: "鉴权修复会话",
+        kind: "request",
+        requestId: "req-single",
+        requestKind: "question",
+        tool: "AskUserQuestion",
+        question: "选择目标环境？",
+        options: ["灰度", "生产"],
+        singleChoice: true,
+        text: "选择目标环境？",
+        since: NOW - 120_000,
+      },
+      {
+        id: "request:req-multi",
+        sessionKey: WORKER_KEY,
+        sessionTitle: "后端工人会话",
+        kind: "request",
+        requestId: "req-multi",
+        requestKind: "question",
+        tool: "AskUserQuestion",
+        question: "选择多项？",
+        options: ["A", "B"],
+        text: "选择多项？",
+        since: NOW - 180_000,
+      },
+      {
+        id: "decide:d-need",
+        sessionKey: DISP_KEY,
+        sessionTitle: "鉴权修复会话",
+        kind: "decide",
+        dispatchId: "d-need",
+        text: "是否允许同时修改回调地址？",
+        since: NOW - 240_000,
+      },
+      {
+        id: "error:err-1",
+        sessionKey: WORKER_KEY,
+        sessionTitle: "后端工人会话",
+        kind: "error",
+        text: "rate limit exceeded",
+        since: NOW - 300_000,
+      },
+    ];
+    vi.mocked(fetchBoard)
+      .mockResolvedValueOnce({ at: NOW, dispatches: [], runs: [], waiting })
+      .mockResolvedValueOnce({ at: NOW + 500, dispatches: [], runs: [], waiting: waiting.filter((w) => w.id !== "request:req-single") })
+      .mockResolvedValue({ at: NOW + 1_000, dispatches: [], runs: [], waiting: waiting.slice(2) });
+
+    const onSelect = vi.fn();
+    const onPeek = vi.fn();
+    const onAnswerRequest = vi.fn().mockResolvedValue({ outcome: "ok" });
+    await renderBoard({ onSelect, onPeek, onAnswerRequest, permissionDetail: () => "审核完整命令" });
+
+    // Waiting section renders even when dispatches and runs are empty
+    const section = container.querySelector('section[aria-label="等你处理"]');
+    expect(section).not.toBeNull();
+    expect(container.querySelector(".tb-state")).toBeNull();
+    const rows = section!.querySelectorAll(".tb-waiting-item");
+    expect(rows).toHaveLength(5);
+
+    expect(rows[0]!.textContent).not.toContain("允许");
+    // Expand verbatim text on first row
+    const firstText = rows[0]!.querySelector(".tb-waiting-text")!;
+    expect(firstText.getAttribute("data-expanded")).toBeNull();
+    await act(async () => rows[0]!.querySelector<HTMLButtonElement>(".tb-expand-btn")!.click());
+    expect(firstText.getAttribute("data-expanded")).toBe("1");
+    expect(rows[0]!.textContent).toContain("审核完整命令");
+
+    // Click row main -> onSelect; click peek -> onPeek
+    await act(async () => rows[0]!.querySelector<HTMLButtonElement>(".tb-row-main")!.click());
+    expect(onSelect).toHaveBeenLastCalledWith(LEAD_KEY);
+    const peekBtn = rows[0]!.querySelector<HTMLButtonElement>('[aria-label="速览"]')!;
+    await act(async () => peekBtn.click());
+    expect(onPeek).toHaveBeenLastCalledWith(LEAD_KEY, peekBtn);
+
+    // Multi-question -> 「去回复」; decide -> 「去回复」; error -> 「打开」
+    const multiBtn = [...rows[2]!.querySelectorAll<HTMLButtonElement>(".tb-waiting-btn")].find((b) => b.textContent === "去回复")!;
+    await act(async () => multiBtn.click());
+    expect(onSelect).toHaveBeenLastCalledWith(WORKER_KEY);
+
+    const decideBtn = [...rows[3]!.querySelectorAll<HTMLButtonElement>(".tb-waiting-btn")].find((b) => b.textContent === "去回复")!;
+    await act(async () => decideBtn.click());
+    expect(onSelect).toHaveBeenLastCalledWith(DISP_KEY);
+
+    const errBtn = [...rows[4]!.querySelectorAll<HTMLButtonElement>(".tb-waiting-btn")].find((b) => b.textContent === "打开")!;
+    await act(async () => errBtn.click());
+    expect(onSelect).toHaveBeenLastCalledWith(WORKER_KEY);
+
+    // Single-choice question -> clicking option answers inline with exact question key
+    const optBtn = [...rows[1]!.querySelectorAll<HTMLButtonElement>(".tb-waiting-btn")].find((b) => b.textContent === "灰度")!;
+    await act(async () => optBtn.click());
+    expect(onAnswerRequest).toHaveBeenCalledWith(DISP_KEY, "req-single", "allow", { "选择目标环境？": "灰度" });
+
+    // Permission request -> 「允许」 calls onAnswerRequest
+    const livePermRow = container.querySelectorAll(".tb-waiting-item")[0]!;
+    const allowBtn = [...livePermRow.querySelectorAll<HTMLButtonElement>(".tb-waiting-btn")].find((b) => b.textContent === "允许")!;
+    await act(async () => allowBtn.click());
+    expect(onAnswerRequest).toHaveBeenCalledWith(LEAD_KEY, "req-perm", "allow", undefined);
+  });
+
+  it("snoozes waiting items for 1 hour per account and reappears when content changes or snooze expires", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const permItem: CliBoardWaitingItem = {
+      id: "request:req-s1",
+      sessionKey: LEAD_KEY,
+      sessionTitle: "主控会话",
+      kind: "request",
+      requestId: "req-s1",
+      requestKind: "permission",
+      tool: "Bash",
+      text: "Bash：npm test",
+      since: NOW - 10_000,
+    };
+    const changedItem: CliBoardWaitingItem = {
+      ...permItem,
+      id: "request:req-s2",
+      requestId: "req-s2",
+      text: "Bash：npm run deploy",
+      since: NOW + 5_000,
+    };
+
+    vi.mocked(fetchBoard)
+      .mockResolvedValueOnce({ at: NOW, dispatches: [], runs: [], waiting: [permItem] })
+      .mockResolvedValueOnce({ at: NOW + 5_000, dispatches: [], runs: [], waiting: [changedItem] })
+      .mockResolvedValue({ at: NOW + BOARD_SNOOZE_MS + 1_000, dispatches: [], runs: [], waiting: [permItem] });
+
+    const { fakeStream } = await renderBoard({ storageScope: "core-a" });
+    expect(container.querySelectorAll(".tb-waiting-item")).toHaveLength(1);
+
+    // Click 「稍后」 -> section hides because it is now empty, persisted under account scope
+    const snoozeBtn = [...container.querySelectorAll<HTMLButtonElement>(".tb-waiting-btn")].find((b) => b.textContent === "稍后")!;
+    await act(async () => snoozeBtn.click());
+    expect(container.querySelector('section[aria-label="等你处理"]')).toBeNull();
+    expect(localStorage.getItem(`${BOARD_WAITING_SNOOZE_KEY}:core-a`)).toContain("request:req-s1");
+    expect(localStorage.getItem(`${BOARD_WAITING_SNOOZE_KEY}:core-b`)).toBeNull();
+
+    // New request push triggers debounced reload -> new request id reappears immediately
+    fakeStream.emit({
+      type: "message",
+      message: {
+        type: "requests",
+        key: LEAD_KEY,
+        requests: [{ id: "req-s2", key: LEAD_KEY, kind: "permission", tool: "Bash", summary: "npm run deploy", createdAt: NOW + 5_000, expiresAt: NOW + 60_000 }],
+      },
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    expect(container.querySelectorAll(".tb-waiting-item")).toHaveLength(1);
+    expect(container.querySelector(".tb-waiting-text")?.textContent).toBe("Bash：npm run deploy");
+
+    // Advance system clock past 1 hour and trigger one periodic poll -> original snoozed item reappears
+    vi.setSystemTime(NOW + BOARD_SNOOZE_MS + 1_000);
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(container.querySelectorAll(".tb-waiting-item")).toHaveLength(1);
+    expect(container.querySelector(".tb-waiting-text")?.textContent).toBe("Bash：npm test");
+  });
+
+  it("refreshes board on requests/request.resolved and attention error changes, and reports answerRequest errors", async () => {
+    vi.useFakeTimers();
+    const permItem: CliBoardWaitingItem = {
+      id: "request:req-err",
+      sessionKey: LEAD_KEY,
+      sessionTitle: "主控会话",
+      kind: "request",
+      requestId: "req-err",
+      requestKind: "permission",
+      tool: "Bash",
+      text: "Bash：rm -rf tmp",
+      since: NOW - 1_000,
+    };
+    vi.mocked(fetchBoard).mockResolvedValue({ at: NOW, dispatches: [], runs: [], waiting: [permItem] });
+    vi.mocked(answerRequest).mockRejectedValueOnce(new CliApiError("gone", "not_found", 404));
+
+    const { fakeStream } = await renderBoard();
+    expect(fetchBoard).toHaveBeenCalledTimes(1);
+
+    // Fallback answerRequest error surfaces concise message and triggers reload
+    const denyBtn = [...container.querySelectorAll<HTMLButtonElement>(".tb-waiting-btn")].find((b) => b.textContent === "拒绝")!;
+    await act(async () => denyBtn.click());
+    expect(answerRequest).toHaveBeenCalledWith("req-err", "deny", undefined);
+    expect(container.querySelector(".tb-waiting-error")?.textContent).toBe("请求已处理或已过期");
+    expect(fetchBoard).toHaveBeenCalledTimes(2);
+
+    // request.resolved triggers debounced reload
+    fakeStream.emit({ type: "message", message: { type: "request.resolved", key: LEAD_KEY, id: "req-err", by: "terminal" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    expect(fetchBoard).toHaveBeenCalledTimes(3);
+
+    // attention entering error phase triggers debounced reload
+    fakeStream.emit({
+      type: "message",
+      message: {
+        type: "attention",
+        needsYou: 1,
+        unread: 0,
+        sessions: [{ key: WORKER_KEY, phase: "error", rank: 0, counted: true, since: NOW + 10_000, error: "boom" }],
+      },
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    expect(fetchBoard).toHaveBeenCalledTimes(4);
   });
 });

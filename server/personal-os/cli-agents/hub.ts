@@ -36,6 +36,7 @@ import {
   hasCliFeature,
   normalizeCliTaskItem,
   parseCliKey,
+  isGitObjectId,
   parseCliOpArgs,
   parseCliAccountWeeklyWindow,
   CLI_BASIC_PERMISSION_MODES,
@@ -135,6 +136,17 @@ export interface CliOpSettledEvent {
   result?: CliOpResult[CliOp];
   sessionKey?: CliSessionKey | null;
   errorCode?: CliErrorCode;
+}
+
+/** Keep a clean tree distinct from missing diff data. Never expose the filenames. */
+export function gitChanges(info?: CliGitInfo) {
+  if (info?.source !== "worktree" || !info.files || info.added === undefined || info.removed === undefined) return undefined;
+  return {
+    files: info.fileCount ?? info.files.length, added: info.added, removed: info.removed,
+    ...(info.untracked !== undefined && { untracked: info.untracked }),
+    ...(info.committed && { committed: info.committed }),
+    ...((info.incomplete || info.fileCount === undefined || !info.committed) && { incomplete: true }),
+  };
 }
 
 /** What the Git card says when the computer runs an executor without the `git` op. */
@@ -1123,7 +1135,7 @@ export class CliAgentHub {
         if (wire.repoRoot || wire.forkOf || wire.sideOf) this.placement.set(key, { ...(wire.repoRoot ? { repoRoot: wire.repoRoot } : {}), ...(wire.forkOf ? { forkOf: wire.forkOf } : {}), ...(wire.sideOf ? { sideOf: wire.sideOf } : {}) });
         else this.placement.delete(key);
         const context = this.contexts.get(key);
-        const contextChanged = context?.used !== wire.context?.used || context?.window !== wire.context?.window;
+        const contextChanged = context?.used !== wire.context?.used || context?.window !== wire.context?.window || context?.totalTokens !== wire.context?.totalTokens;
         if (wire.context) this.contexts.set(key, wire.context); else this.contexts.delete(key);
         const prevTelemetry = this.telemetries.get(key);
         const nextTelemetry = wire.telemetry;
@@ -2521,10 +2533,12 @@ export class CliAgentHub {
 
   /** The Git snapshot of a session's repository, gathered on the device that
    * owns it. An offline device answers "failed" instead of failing the page. */
-  async git(actor: string, key: string): Promise<CliGitInfo> {
+  async git(actor: string, key: string, base?: unknown): Promise<CliGitInfo> {
     const parsed = this.requireKey(key);
     try {
-      return await this.op(actor, parsed.deviceId, key, "git", { ref: parsed.ref, action: "info" });
+      return await this.op(actor, parsed.deviceId, key, "git", {
+        ref: parsed.ref, action: "info", ...(isGitObjectId(base) && { base }),
+      });
     } catch (error) {
       if (error instanceof CliOpError && (error.code === "device_offline" || error.code === "unknown")) {
         return { source: "failed", error: CLI_ERROR_TEXT[error.code] };
@@ -2586,7 +2600,7 @@ export class CliAgentHub {
   /** A legacy executor ignores view arguments. It may serve the old chat feed,
    * never a detail request (which would expose events from other turns). */
   async items(actor: string, key: string, before?: string, options: {
-    view?: "conversation" | "detail"; turnId?: string; epoch?: number;
+    view?: "conversation" | "detail"; turnId?: string; epoch?: number; requireLive?: boolean;
   } = {}): Promise<CliOpResult["read"]> {
     const { deviceId, ref } = this.requireKey(key);
     const { turnId } = options;
@@ -2635,7 +2649,7 @@ export class CliAgentHub {
       } catch (error) {
         if (!(error instanceof CliOpError)) throw error;
         if (error.code === "too_large" && limit > 1) continue;
-        if (error.code !== "device_offline" && error.code !== "unknown") throw error;
+        if (options.requireLive || (error.code !== "device_offline" && error.code !== "unknown")) throw error;
         const epoch = this.itemEpoch(key);
         if (view === "detail" && turnId) {
           const log = this.conversation.detail(key, turnId, epoch, before);

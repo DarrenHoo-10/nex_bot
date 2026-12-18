@@ -576,10 +576,12 @@ export class CoreIdentity {
       for (const candidate of this.store.all("SELECT * FROM user_sessions WHERE protocol='native-v1' AND external_identity_id=? AND workspace_id=? AND user_id=? AND revoked_at IS NULL AND expires_at>? ORDER BY created_at DESC", this.configuration()!.external_identity_id, this.store.workspace, this.store.owner, now())) if (this.clients.authenticateTokenSession(String(candidate.id)) && await this.verify(candidate, fresh)) return true;
       return await this.channelAuthorize?.(task) ?? false;
     }
+    return this.authorizeClient(sessionId, fresh);
+  }
+  async authorizeClient(sessionId: string, fresh = false) {
     const session = this.clients.authenticateTokenSession(sessionId);
-    if (!session) return false;
-    if (session.protocol !== "native-v1" || session.external_identity_id !== this.configuration()!.external_identity_id) return false;
-    return session.protocol !== "native-v1" || !!await this.verify(session, fresh);
+    if (!session || session.protocol !== "native-v1" || !this.connected() || session.external_identity_id !== this.configuration()!.external_identity_id) return false;
+    return !!await this.verify(session, fresh);
   }
   prune() {
     for (const txn of this.store.all("SELECT id,secret_ref FROM login_transactions WHERE status='pending' AND expires_at<=?", now())) {

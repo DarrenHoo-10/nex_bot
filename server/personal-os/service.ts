@@ -1,3 +1,4 @@
+import { apnsFromEnvironment } from "./apns.ts";
 import { OssAttachmentObjects } from './attachment-objects.ts';
 import { gmailFromEnvironment } from './gmail-provider.ts';
 import { githubFromEnvironment } from './github-provider.ts';
@@ -92,6 +93,8 @@ async function initialCredentials(jsonInput: boolean) {
 }
 export async function runService(options: ServiceOptions) {
   const key = serviceVault(options.dir), release = serviceLock(options.dir);
+  const apns = options.command === "start" ? apnsFromEnvironment() : undefined;
+  if (options.command === "start" && !apns) process.stderr.write("APNs 未启用（配置缺失或无效）\n");
   let app: Awaited<ReturnType<typeof createPersonalApp>> | undefined;
   let stopping = false;
   let finish!: () => void;
@@ -106,7 +109,7 @@ export async function runService(options: ServiceOptions) {
       ? (await import(new URL("./workspaces" + extension, import.meta.url).href) as typeof import("./workspaces.ts")).createWorkspaceService
       : (await import(new URL("./index" + extension, import.meta.url).href) as { createPersonalApp: typeof createPersonalApp }).createPersonalApp;
     const resources = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-    app = await start({ userServiceSecret: userServiceSecretFromEnvironment(), maxWorkspaces: maxWorkspacesFromEnvironment(), retrieval: retrievalDefaultsFromEnvironment(), gmail: gmailFromEnvironment(), github: githubFromEnvironment(), attachmentObjects: OssAttachmentObjects.fromEnvironment(), releaseMirror: OssReleaseMirror.fromEnvironment(), dir: options.dir, key, token: randomBytes(32).toString("base64url"), strictPort: true, host: options.command === "init" ? "127.0.0.1" : options.host, port: options.command === "init" ? 0 : options.port,
+    app = await start({ apns, userServiceSecret: userServiceSecretFromEnvironment(), maxWorkspaces: maxWorkspacesFromEnvironment(), retrieval: retrievalDefaultsFromEnvironment(), gmail: gmailFromEnvironment(), github: githubFromEnvironment(), attachmentObjects: OssAttachmentObjects.fromEnvironment(), releaseMirror: OssReleaseMirror.fromEnvironment(), dir: options.dir, key, token: randomBytes(32).toString("base64url"), strictPort: true, host: options.command === "init" ? "127.0.0.1" : options.host, port: options.command === "init" ? 0 : options.port,
       publicOrigin: options.command === "init" ? undefined : options.publicOrigin, trustProxy: options.command === "init" ? false : options.trustProxy, uiDir: path.join(resources, "ui"), ...(options.fixtureOrigin ? { identity: { fixtureOrigin: options.fixtureOrigin } } : {}) });
     if (stopping) return;
     if (options.command === "init") {
@@ -129,6 +132,7 @@ export async function runService(options: ServiceOptions) {
     process.off("SIGINT", stop); process.off("SIGTERM", stop); process.off("message", onMessage);
     try { if (app) await app.close(); }
     finally {
+      apns?.close();
       const file = path.join(options.dir, "service.json");
       if (existsSync(file) && JSON.parse(readFileSync(file, "utf8")).pid === process.pid) writeFileSync(file, JSON.stringify({ type: "stopped", pid: process.pid }), { mode: 0o600 });
       release();

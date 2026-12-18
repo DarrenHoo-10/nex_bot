@@ -176,36 +176,46 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         const own = typeof call.id === "string" ? store.get("SELECT status FROM tool_calls WHERE id=?", call.id) : undefined;
         return own !== undefined && own.status !== "executing";
       };
+      const assertCanSend = () => {
+        assertNotPaused();
+        if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
+        if (hub.session(key)?.state === "waiting" || hub.requests(key, { includeHidden: true }).length) {
+          throw new Error(WAITING_SESSION_ERROR);
+        }
+      };
       // Wait out the user's typing before a dispatch is opened or moved: its base turn is read when it is written,
       // so a turn the user finishes during the wait is never taken for the Bot's result.
       if (action === "cli.review") {
         if (!links) throw new Error("能力尚未配置");
         const verdict = String(args.verdict);
         if (verdict === "rework") {
-          assertNotPaused();
-          if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
+          assertCanSend();
           await guard?.wait(key, { shouldAbort: isTaskStopped });
-          if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
-          assertNotPaused();
+          assertCanSend();
         }
         const reviewed = await links.review(call, args, (body) => hub.send(actor, key, labelBotBody(body)));
         store.audit("cli.review", "cli_session", key, { ...detail, verdict, ...(typeof args.text === "string" ? { length: args.text.length } : {}) });
         return reviewed;
       }
       if (action === "cli.send") {
-        assertNotPaused();
+        assertCanSend();
         const body = String(args.text);
-        if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
         await guard?.wait(key, { shouldAbort: isTaskStopped });
-        if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
-        assertNotPaused();
-        if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
+        assertCanSend();
+        let gitBase: string | undefined;
+        if (links && args.title) {
+          gitBase = await links.gitBaseline(key);
+          // Typing, a permission request or a workspace pause may have started during the device read.
+          assertCanSend();
+          await guard?.wait(key, { shouldAbort: isTaskStopped });
+          assertCanSend();
+        }
         const delivered = labelBotBody(body);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log
           store.audit("cli.send", "cli_session", key, { ...detail, length: body.length, ...(typeof args.title === "string" ? { dispatch: true } : {}) });
         };
-        if (links) return await links.send(call, key, args, () => { auditSend(); return hub.send(actor, key, delivered); });
+        if (links) return await links.send(call, key, args, () => { auditSend(); return hub.send(actor, key, delivered); }, gitBase);
         auditSend();
         await hub.send(actor, key, delivered);
         return { sent: true, key };

@@ -60,6 +60,7 @@ import {
   parseTeamRun,
   parseTeamRuns,
   parseTeamSettings,
+  type CliTeamRetryOptions,
   type CliTeamRunView,
   type CliTeamSettings,
 } from "./team";
@@ -917,6 +918,15 @@ export async function stopTeamWorker(runId: string, workerName: string): Promise
   const data = await call<{ run?: unknown }>(
     `/teams/${encodeURIComponent(runId)}/workers/${encodeURIComponent(workerName)}/stop`,
     {},
+  );
+  return parseTeamRun(data.run);
+}
+
+export async function retryTeamWorker(runId: string, workerName: string, options: CliTeamRetryOptions = {}): Promise<CliTeamRunView | null> {
+  const data = await call<{ run?: unknown }>(
+    `/teams/${encodeURIComponent(runId)}/workers/${encodeURIComponent(workerName)}/retry`,
+    // An unpicked model or effort means the engine default, not an empty override.
+    { requestId: crypto.randomUUID(), ...Object.fromEntries(Object.entries(options).filter(([, value]) => value)) },
   );
   return parseTeamRun(data.run);
 }

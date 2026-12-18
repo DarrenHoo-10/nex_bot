@@ -335,7 +335,7 @@ struct ChatView: View {
             ToolbarItem(placement: .principal) {
                 if isPhone {
                     PhoneWorkspaceSwitch(
-                        active: .bot, agentWaiting: workspace.state?.cliAgents?.needsYou ?? 0,
+                        active: .bot, agentWaiting: workspace.state?.cliAgents?.badge ?? 0,
                         assistant: bot, selectAssistant: { switchingAssistant = true }
                     ) { nav.selectTab($0) }
                     .frame(maxWidth: 230)

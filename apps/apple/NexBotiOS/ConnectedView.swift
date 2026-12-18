@@ -74,7 +74,16 @@ private struct ConnectedWorkspace: View {
         sceneBoundContacts
             .onChange(of: model.credential?.token, initial: false, handleTokenChange)
             .onAppear(perform: configureLifecycle)
-            .onDisappear { if model.workspace !== workspace { agents.stop() } }
+            .onChange(of: workspace.state?.sync.bootId) { _, _ in syncPush() }
+            .onDisappear {
+                if model.workspace !== workspace {
+                    agents.stop()
+                    if AgentNotifier.shared.connectedWorkspace === workspace {
+                        RemoteNotifications.shared.stop()
+                        AgentNotifier.shared.disconnect()
+                    }
+                }
+            }
     }
 
     private var sceneBoundContacts: some View {
@@ -98,16 +107,19 @@ private struct ConnectedWorkspace: View {
     }
 
     private func handleScenePhaseChange(_ previous: ScenePhase, _ next: ScenePhase) {
+        if next == .active { RemoteNotifications.shared.refreshAuthorization() }
         syncAgentStream(reconnect: previous == .background && next == .active)
     }
 
-    private func handleNotificationsChange(_: Bool, _: Bool) {
+    private func handleNotificationsChange(_: Bool, _ on: Bool) {
+        RemoteNotifications.shared.setCliEnabled(on)
         syncAgentStream()
     }
 
     private func handleTokenChange(_ old: String?, _ new: String?) {
         if new == nil { agents.stop(); return }
         if old != nil, old != new {
+            syncPush()
             syncAgentStream(reconnect: true, forceReplace: true)
         }
     }
@@ -131,12 +143,27 @@ private struct ConnectedWorkspace: View {
         }
     }
 
+    private func syncPush() {
+        guard model.workspace === workspace, workspace.state != nil,
+              AgentNotifier.shared.connectedWorkspace === workspace, let session = model.credential?.sessionId else { return }
+        AgentNotifier.shared.ready(session: session)
+        RemoteNotifications.shared.connect(workspace, cliEnabled: agents.notificationsOn)
+    }
+
     private func configureLifecycle() {
+        guard model.workspace === workspace else { return }
+        let notifier = AgentNotifier.shared
+        if let previous = notifier.connectedWorkspace, previous !== workspace {
+            RemoteNotifications.shared.stop()
+            notifier.disconnect()
+        }
+        notifier.connectedWorkspace = workspace
         agents.installNotifier()
-        agents.onUnauthorized = {
+        agents.onUnauthorized = { [weak agents, weak workspace] in
             Task {
+                guard let workspace else { return }
                 await workspace.refresh()
-                if workspace.connection == .connected { agents.reconnect(force: true) }
+                if workspace.connection == .connected { agents?.reconnect(force: true) }
             }
         }
         nav.onSelectSplitBot = { botID in
@@ -154,16 +181,19 @@ private struct ConnectedWorkspace: View {
             agents.start()
             nav.selectTab(.agent, target: key)
         }
-        workspace.onNotify = { title, body, botID, kind in
+        workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
+            guard let workspace, model?.workspace === workspace else { return }
+            let push = RemoteNotifications.shared
+            if kind == "reply" && push.enabled && !push.replyBotIDs.contains(botID) { return }
             AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
         }
-        #if DEBUG
-        if ProcessInfo.processInfo.environment["NEXBOT_FIXTURE_AUTOLOGIN_ACCOUNT"] == nil {
-            Task { _ = await AgentNotifier.requestAuthorization() }
+        Task {
+            #if DEBUG
+            guard ProcessInfo.processInfo.environment["NEXBOT_FIXTURE_AUTOLOGIN_ACCOUNT"] == nil else { return }
+            #endif
+            _ = await AgentNotifier.requestAuthorization()
+            syncPush()
         }
-        #else
-        Task { _ = await AgentNotifier.requestAuthorization() }
-        #endif
         syncAgentStream()
     }
 

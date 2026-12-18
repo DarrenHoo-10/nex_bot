@@ -898,7 +898,7 @@ describe("feishu connector in disposable Core", () => {
     await until(() => f.app.store.get("SELECT state FROM personal_feishu_messages WHERE message_id='om_human_on_old'")?.state === "ignored");
   }, 60_000);
 
-  it("keeps the earliest-created Bot as the default blue avatar in assistantProfile when contacts arrive out of creation order", async () => {
+  it("keeps the earliest-created Bot as the default blue avatar when contacts are reordered", async () => {
     const f = await fixture(true);
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=", "base64");
     for (const color of plushIds) {
@@ -907,8 +907,7 @@ describe("feishu connector in disposable Core", () => {
 
     const firstBotId = String(f.bot.id);
     const firstCreatedAt = Number(f.app.store.get("SELECT created_at FROM bots WHERE id=?", firstBotId)!.created_at);
-    // Pick a newer Bot whose hash-based default color is not "blue", so listing it first would visibly flip
-    // both avatars if assistantProfile mistakenly anchored on contacts()[0].
+    // A non-blue second Bot makes an accidental contacts()[0] anchor observable.
     let newerBotId = "";
     let newerColor = "blue";
     for (let attempt = 0; attempt < 30; attempt += 1) {
@@ -925,12 +924,12 @@ describe("feishu connector in disposable Core", () => {
     expect(newerBotId).toBeTruthy();
     expect(newerColor).not.toBe("blue");
 
-    // Simulate a different display order without assigning any Bot a special role.
-    const contacts = f.app.agents.contacts();
-    const listing = vi.spyOn(f.app.agents, "contacts").mockReturnValue([
-      contacts.find((bot) => bot.id === newerBotId)!, ...contacts.filter((bot) => bot.id !== newerBotId),
-    ]);
-    cleanup.push(async () => { listing.mockRestore(); });
+    const contacts = f.app.agents.contacts.bind(f.app.agents);
+    const reordered = vi.spyOn(f.app.agents, "contacts").mockImplementation(compact => {
+      const rows = contacts(compact);
+      return [...rows.filter(bot => bot.id === newerBotId), ...rows.filter(bot => bot.id !== newerBotId)];
+    });
+    cleanup.push(async () => { reordered.mockRestore(); });
     expect(f.app.agents.contacts()[0]?.id).toBe(newerBotId);
 
     // Registration preset for the earliest-created Bot must still use plush-blue.png.
@@ -940,7 +939,7 @@ describe("feishu connector in disposable Core", () => {
       appPreset: { name: "秘书", avatar: "https://nexbot.example.test/feishu-avatars/plush-blue.png" },
     });
 
-    // Registration preset for the newer Bot must keep its own hash color, not plush-blue.png.
+    // The newer Bot keeps its own hash color even at the top of the list.
     expect((await f.api("feishu/register/start", { botId: newerBotId })).status).toBe(200);
     await until(() => f.fake.registrationRequests.length >= 2);
     expect(f.fake.registrationRequests[1]).toMatchObject({

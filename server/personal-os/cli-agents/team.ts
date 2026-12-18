@@ -5,6 +5,7 @@
 // silent workers, enforces limits, and pushes live `cli.team` updates to browsers.
 //
 // Design: docs/design/nexagent-multi-agent.md §§7–10.
+import { createHash } from "node:crypto";
 import {
   CLI_ERROR_TEXT,
   CLI_OUTDATED_TEXT,
@@ -39,20 +40,25 @@ import {
   buildTeamReportBrief,
   buildTeamTaskBrief,
   extractTeamBlockerInfo,
+  formatWorkerStats,
   isRunLive,
+  isWorkerLive,
   isWorkerVisible,
   parseTeamSettings,
   type CliTeamCardKind,
   type CliTeamDeviceConfig,
   type CliTeamFinding,
   type CliTeamFindingCount,
+  type CliTeamPendingRequest,
+  type CliTeamRetryOptions,
   type CliTeamRunStatus,
   type CliTeamSettings,
+  type CliTeamWorkerStats,
   type CliTeamWorkerStatus,
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { isHumanSendActor } from "./attention.ts";
-import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import { prependTeamSenderHeader } from "./sender-label.ts";
 import { teamDispatchLink } from "./team-links.ts";
 import { readView } from "./tools.ts";
@@ -183,6 +189,33 @@ interface PlannedLaunchSpec {
   brief?: string;
 }
 
+interface FollowUpSpec {
+  body: string;
+  goal?: string;
+  brief?: string;
+}
+
+interface UserRetry {
+  actor: string;
+  runId: string;
+  requestId: string;
+  taskId: string;
+  sourceName: string;
+  sourceTaskId: string;
+  sourceDispatchId: string;
+  worktree?: PlannedLaunchSpec["worktree"];
+  baseRef: string | null;
+}
+
+function workerWorktree(run: Row, workerName: string, requestId: string, baseBranch?: string): PlannedLaunchSpec["worktree"] {
+  const suffix = String(run.id).replace(/[^a-zA-Z0-9]/g, "").slice(-6) || "run";
+  return {
+    branch: `team/${shortSlug(String(run.title))}-${suffix}/${workerName}`,
+    requestId: `team-${requestId.replace(/[^A-Za-z0-9-]/g, "")}`.slice(0, 64),
+    ...(baseBranch ? { baseBranch } : {}),
+  };
+}
+
 function worktreeNotice(baseBranch: unknown): string[] {
   return isCliBranchName(baseBranch) && isSafeCliArg(baseBranch)
     ? [`工作树只包含主会话分支 ${baseBranch} 已提交的内容。`]
@@ -210,6 +243,13 @@ function asStr(value: unknown, max = 32_000): string {
 function firstLine(text: string, max = 160): string {
   const line = text.split(/\r?\n/).map((part) => part.trim()).find(Boolean) ?? "";
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+function pendingRequestView(request: CliRequestView): CliTeamPendingRequest {
+  const { id, kind, tool, summary } = request;
+  // screen-prompts.ts carries the trust flag in the terminal choice card's header.
+  const trust = kind === "question" && tool === "TerminalPrompt" && request.questions?.[0]?.header === "目录信任";
+  return { id, kind, tool, summary, ...(trust ? { trust: true } : {}) };
 }
 
 function shortSlug(value: string): string {
@@ -262,6 +302,8 @@ export class CliAgentTeamScheduler {
   private readonly deliveryBackoffMs: number[];
   /** Mail id -> definitive delivery failures so far (in memory: a restart leaves held mail held, the lead was told). */
   private readonly deliveryFailures = new Map<string, number>();
+  /** Allow a full delivery window after a long prompt, even if the idle update arrives later. */
+  private readonly workerAnsweredAt = new Map<string, number>();
   private readonly nudgeDelayMs: number;
   private readonly stoppedGraceMs: number;
   private readonly detach = new Set<() => void>();
@@ -274,6 +316,7 @@ export class CliAgentTeamScheduler {
   /** Worker permission requests held for lead-session review (in memory: Core restart fails open to the user). */
   private readonly leadHeldApprovals = new Map<string, HeldLeadApproval>();
   private readonly deliveryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly workerGit = new Map<string, { at: number; changes?: CliTeamWorkerStats["changes"]; unavailable?: boolean }>();
   private readonly delivering = new Set<string>();
   private readonly sweepTimer: NodeJS.Timeout;
   private automationResumedAt = 0;
@@ -323,6 +366,7 @@ export class CliAgentTeamScheduler {
     clearInterval(this.sweepTimer);
     for (const timer of this.nudgeTimers.values()) clearTimeout(timer);
     this.nudgeTimers.clear();
+    this.workerGit.clear();
     for (const timer of this.stoppedTimers.values()) clearTimeout(timer);
     this.stoppedTimers.clear();
     for (const timer of this.deliveryTimers.values()) clearTimeout(timer);
@@ -443,7 +487,7 @@ export class CliAgentTeamScheduler {
         }
       } else if (outboxStatus === "failed" || outboxStatus === "withdrawn") {
         const errCode = String(freshOutbox.error_code ?? outboxStatus);
-        if (outboxStatus === "failed" && (errCode === "busy" || errCode === "device_offline" || errCode === "turn_changed")) {
+        if (outboxStatus === "failed" && this.canRequeue(mail, String(freshOutbox.session_key), errCode)) {
           try {
             this.workbench.withdrawEntry({ entryId: String(freshOutbox.id), expectedVersion: Number(freshOutbox.version) });
           } catch {
@@ -665,11 +709,13 @@ export class CliAgentTeamScheduler {
     };
   }
 
-  // A retry or follow-up creates a new assignment, not a new task. Read both
-  // identities together so an older attempt cannot supply another task's status.
+  // Launch retries and follow-ups keep the task. A user retry gets a new worker and task.
+  // Read status, timing and follow-up from the same assignment as the task.
   private workerTask(runId: string, workerId: string): Row | undefined {
     return this.store.get(
-      `SELECT t.*, d.id AS assignment_id, d.status AS assignment_status
+      `SELECT t.*, d.id AS assignment_id, d.status AS assignment_status, d.followup_spec,
+              d.created_at AS assignment_created_at, d.updated_at AS assignment_updated_at,
+              d.settled_at AS assignment_settled_at
        FROM cli_team_tasks t
        LEFT JOIN cli_team_dispatches d ON d.task_id=t.id AND d.worker_id=t.worker_id
        WHERE t.run_id=? AND t.worker_id=?
@@ -679,13 +725,38 @@ export class CliAgentTeamScheduler {
     );
   }
 
-  private workerView(row: Row, link: CliDispatchLink): CliTeamWorkerView {
+  // Sample during live activity and once more when the dispatch settles. Reading a view (including
+  // the full history on reconnect) must never fan out Git operations to devices.
+  private refreshWorkerGit(worker: Row, final = false): void {
+    if (!worker.session_key) return;
+    // A reused session must not mix different workers' baselines or cached changes.
+    const workerId = String(worker.id);
+    const runId = String(worker.run_id);
+    const prior = this.workerGit.get(workerId);
+    const at = this.clock();
+    if (!final && prior && at - prior.at < 30_000) return;
+    const entry = { at, changes: prior?.changes, unavailable: prior?.unavailable };
+    this.workerGit.delete(workerId);
+    this.workerGit.set(workerId, entry);
+    if (this.workerGit.size > 1000) this.workerGit.delete(this.workerGit.keys().next().value!);
+    void this.hub.git(`team:${runId}`, String(worker.session_key), worker.base_ref).catch(() => undefined).then((info) => {
+      if (this.closed || this.workerGit.get(workerId) !== entry) return;
+      entry.changes = gitChanges(info);
+      entry.unavailable = !entry.changes && info?.source !== "none" && info?.source !== "folder";
+      if (entry.changes || prior?.changes || entry.unavailable || prior?.unavailable) this.notifyRun(runId);
+    });
+  }
+
+  private workerView(
+    row: Row, link: CliDispatchLink, latestTask = this.workerTask(String(row.run_id), String(row.id)),
+  ): CliTeamWorkerView {
     const workerId = String(row.id);
     const runId = String(row.run_id);
     const sessionKey = row.session_key ? String(row.session_key) as CliSessionKey : null;
     const liveSession = sessionKey ? this.hub.session(sessionKey) : null;
-    const pendingReqs = sessionKey ? this.hub.requests(sessionKey).length : 0;
-    const latestTask = this.workerTask(runId, workerId);
+    const pending = sessionKey ? this.hub.requests(sessionKey)[0] : undefined;
+    const waitingForUser = liveSession?.online && liveSession.state === "waiting"
+      && ![...this.leadHeldApprovals.values()].some((held) => held.workerKey === sessionKey);
     const result = latestTask?.result ? this.decryptJson<StoredTaskResult>(latestTask.result) : null;
     const findingsCount = result?.findings?.length
       || result?.findingCounts?.reduce((sum, entry) => sum + entry.count, 0)
@@ -700,12 +771,22 @@ export class CliAgentTeamScheduler {
     if (dbStatus === "stopped" || dispStatus === "stopped") status = "stopped";
     else if (dbStatus === "failed" || dispStatus === "failed") status = "failed";
     else if (dbStatus === "starting" || dispStatus === "starting") status = "starting";
-    else if (pendingReqs > 0 || (liveSession?.online && liveSession.state === "waiting")) status = "waiting";
+    else if (pending || waitingForUser) status = "waiting";
     else if (dispStatus === "reported" || latestTask?.status === "succeeded" || latestTask?.status === "failed") {
       status = latestTask?.status === "failed" ? "failed" : "reported";
     } else if (dispStatus === "running" || (liveSession?.online && liveSession.state === "running")) status = "running";
     else status = "reported";
     const unused = status === "stopped" && !this.workerEngaged(runId, workerId);
+    const stats: CliTeamWorkerStats = {};
+    // A dependency may wait long before its dispatch. Follow-ups have their own clock.
+    if (latestTask?.assignment_id) {
+      const end = Number(latestTask.assignment_settled_at ?? (isWorkerLive(status) ? this.clock() : latestTask.assignment_updated_at));
+      stats.elapsedMs = Math.max(0, end - Number(latestTask.assignment_created_at));
+    }
+    if (liveSession?.context?.totalTokens !== undefined) stats.tokens = liveSession.context.totalTokens;
+    const git = this.workerGit.get(workerId);
+    if (git?.changes) stats.changes = git.changes;
+    if (git?.unavailable) stats.gitUnavailable = true;
 
     return {
       id: workerId,
@@ -721,18 +802,21 @@ export class CliAgentTeamScheduler {
       permissions: (CLI_PERMISSION_MODES.includes(String(row.permissions) as CliPermissionMode) ? String(row.permissions) : "full") as CliPermissionMode,
       ...(row.model ? { model: String(row.model) } : {}),
       status,
+      ...(pending ? { pendingRequest: pendingRequestView(pending) } : {}),
       ...(unused ? { unused: true } : {}),
       ...(result?.brief || result?.summary ? { summary: result.brief || result.summary } : {}),
       ...(findingsCount > 0 ? { findingsCount } : {}),
       ...(unreadCount > 0 ? { unreadCount } : {}),
       ...(liveSession?.context ? { context: { ...liveSession.context } } : {}),
+      ...(Object.keys(stats).length ? { stats } : {}),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
   }
 
-  /** Marks a worker whose mail the device refused: retrying now, or held after the retries ran out. */
-  private deliveryIssue(runId: string, workerId: string): string {
+  private deliveryIssue({ runId, id: workerId, pendingRequest }: CliTeamWorkerView): string {
+    if (pendingRequest?.trust) return "（等你确认目录信任）";
+    if (pendingRequest) return `（等你处理：${firstLine(pendingRequest.summary) || pendingRequest.tool}）`;
     const recipient = `worker:${workerId}`;
     const held = this.store.get(
       "SELECT 1 FROM cli_team_mail WHERE run_id=? AND recipient=? AND status='held' AND hold_reason NOT IN ('boundary','denied','cancelled','uncertain','timeout') LIMIT 1",
@@ -843,6 +927,54 @@ export class CliAgentTeamScheduler {
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) throw new CliOpError("not_found", `找不到工人 ${workerName}`);
     await this.stopWorkerInternal(`team:${runId}:${actor}`, runId, worker, "用户手动停止", true);
+    return this.runView(runId)!;
+  }
+
+  private failedWorkerTask(runId: string, workerName: string) {
+    const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
+    if (!worker) throw new CliOpError("not_found", `找不到工人 ${workerName}`);
+    const task = this.workerTask(runId, String(worker.id));
+    if (!task) throw new CliOpError("not_found", "找不到原任务");
+    // A failed report leaves the session active, unlike a failed launch or a crash.
+    const link = teamDispatchLink(this.store, runId);
+    if (this.workerView(worker, link, task).status !== "failed") {
+      throw new CliOpError("conflict", "只能重试失败的工人");
+    }
+    if (!task.assignment_id) throw new CliOpError("conflict", "找不到失败的派活轮次");
+    return { worker, task, link };
+  }
+
+  async retryWorkerByUser(
+    actor: string, runId: string, workerName: string, options: CliTeamRetryOptions & { requestId: string },
+  ): Promise<CliTeamRunView> {
+    if (!isHumanSendActor(actor)) throw new CliOpError("invalid", "只有用户本人可以重试失败的工人");
+    const run = this.requireRun(runId);
+    const { requestId } = options;
+    // The task primary key doubles as a durable receipt, including across Core restarts.
+    const taskId = "retry_" + createHash("sha256").update(JSON.stringify([runId, workerName, requestId])).digest("hex");
+    if (this.store.get("SELECT 1 FROM cli_team_tasks WHERE id=?", taskId)) return this.runView(runId)!;
+    if (run.status !== "active") throw new CliOpError("conflict", "只能在协作进行中重试");
+    const { worker, task, link } = this.failedWorkerTask(runId, workerName);
+    const followUp = this.decryptJson<FollowUpSpec>(task.followup_spec);
+    if ((Number(task.rounds) > 1 || task.followup_spec != null) && !followUp?.body?.trim()) {
+      throw new CliOpError("conflict", "缺少本轮跟进要求，请重新派活");
+    }
+    const launch = this.parseLaunchSpec(task.launch_json, worker);
+    const lead = parseCliKey(run.lead_key);
+    if (!lead) throw new CliOpError("not_found", "找不到主会话");
+    const engine = options.engine ?? launch.engine;
+    const model = options.model ?? (engine === launch.engine ? launch.model : undefined);
+    const effort = options.effort ?? (engine === launch.engine ? launch.effort : undefined);
+    const result = await this.cmdStart(lead.deviceId, lead.ref, String(run.lead_key) as CliSessionKey, {
+      ...link,
+      engine, model, effort, title: task.title, body: followUp?.body ?? this.decryptText(task.spec), role: task.role ?? worker.role,
+      in: launch.inTarget, after: this.parseJson<string[]>(task.after_json),
+      goal: followUp ? followUp.goal : launch.goal, brief: followUp ? followUp.brief : launch.brief,
+    }, {
+      actor, runId, requestId, taskId, sourceName: workerName, sourceTaskId: String(task.id), sourceDispatchId: String(task.assignment_id),
+      worktree: launch.worktree, baseRef: worker.base_ref ? String(worker.base_ref) : null,
+    });
+    if (!result.ok) throw new CliOpError("conflict", result.error);
     return this.runView(runId)!;
   }
 
@@ -980,7 +1112,7 @@ export class CliAgentTeamScheduler {
       "## 规则",
       triggerRule,
       `- 用户一旦提出协作，派几个、派给谁、怎么安排、来回几轮都由你决定，不用每一步都问用户。单次协作最多 ${current.maxWorkers} 个有效工人（启动失败不占名额）。`,
-      "- 审查角色（review、审查、评审、验收、复核）只读，不修改代码。支持权限模式时，非 Windows 的 Codex 使用 readonly，Claude Code 使用 plan。Windows 的 Codex 和其他工人使用 full，无需传 `--permissions`。",
+      "- 审查角色（review、审查、评审、验收、复核）只允许阅读和分析，不得修改代码。设备支持权限模式时，审查用的非 Windows Codex 启用 readonly，Claude Code 启用 plan。Windows Codex 等以 full 启动的审查工人靠任务规则约束。其他角色使用 full，无需传 `--permissions`。",
       "- 指定 `--model` 时，必须先运行 `nex agents` 或 `nex models <agent>` 并选用返回列表中的精确模型 ID，不要自行猜测简称。",
       "- 派完或发完消息后立即结束本轮，不要轮询；工人汇报后会自动叫醒你。",
       "- 要求协作者汇报时用精炼简报（`--brief` + 审查附 `--findings`），主会话卡片会直接展示简报。",
@@ -1149,7 +1281,9 @@ export class CliAgentTeamScheduler {
     return this.reviewPermissions(deviceId, engine) ?? "full";
   }
 
-  private async cmdStart(deviceId: string, leadRef: CliSessionRef, leadKey: CliSessionKey, args: Record<string, unknown>): Promise<TeamCallResult> {
+  private async cmdStart(
+    deviceId: string, leadRef: CliSessionRef, leadKey: CliSessionKey, args: Record<string, unknown>, retry?: UserRetry,
+  ): Promise<TeamCallResult> {
     const settings = this.settings();
     if (settings.dispatchMode === "off") return { ok: false, error: "协作派活已在设置中关闭" };
     if (!this.hub.hasFeature(deviceId, "team")) return { ok: false, error: CLI_OUTDATED_TEXT };
@@ -1198,6 +1332,11 @@ export class CliAgentTeamScheduler {
       if (origin?.id !== current?.id || origin?.rework_count !== current?.rework_count) {
         return { ok: false, error: "派活已变更，请确认当前任务" };
       }
+      if (retry && !catalog?.models.some((entry) => entry.id === requestedModel)) {
+        throw new CliOpError("invalid", catalog?.models.length
+          ? `${ENGINE_DISPLAY[engine]} 未找到可用模型「${requestedModel}」`
+          : "无法获取可用模型，请稍后重试");
+      }
       if (catalog && catalog.models.length > 0) {
         const matched = matchHarnessModel(catalog, requestedModel);
         if (!matched.ok) {
@@ -1218,6 +1357,8 @@ export class CliAgentTeamScheduler {
 
     // Find or create live run for this lead
     let run = this.activeRunRow(leadKey);
+    // Recheck after the catalog lookup. A retry must never open or join a different run.
+    if (retry && run?.id !== retry.runId) throw new CliOpError("conflict", "当前协作已结束");
     if ((priorRunId !== undefined && priorRunId !== run?.id) || (args.runId !== undefined && args.runId !== run?.id)) {
       return { ok: false, error: "协作已变更，请确认当前任务" };
     }
@@ -1255,7 +1396,7 @@ export class CliAgentTeamScheduler {
       createdRun = true;
     }
 
-    this.leadDispatchedAt.set(leadKey, ts);
+    if (!retry) this.leadDispatchedAt.set(leadKey, ts);
     if (createdRun) this.pushConfigToDevice(deviceId);
 
     const runId = String(run.id);
@@ -1270,13 +1411,20 @@ export class CliAgentTeamScheduler {
       ...(explicitBrief ? { brief: explicitBrief } : {}),
     };
     const workerId = id();
-    const taskId = id();
+    const taskId = retry?.taskId ?? id();
     let workerName = "";
     let unmetDeps: string[] = [];
     let validationError: string | null = null;
     let limitHitReason: string | null = null;
 
-    this.store.transaction(() => {
+    const duplicate = this.store.transaction(() => {
+      if (retry) {
+        if (this.store.get("SELECT 1 FROM cli_team_tasks WHERE id=?", taskId)) return true;
+        const source = this.failedWorkerTask(runId, retry.sourceName);
+        if (source.task.id !== retry.sourceTaskId || source.task.assignment_id !== retry.sourceDispatchId) {
+          throw new CliOpError("conflict", "工人任务已更新");
+        }
+      }
       const existingWorkers = this.store.all("SELECT * FROM cli_team_workers WHERE run_id=?", runId);
       const failedWorkers = existingWorkers.filter((w) => String(w.status) === "failed").length;
       // Failed starts and workers that ended without ever being used do not take a place under the limit.
@@ -1288,7 +1436,7 @@ export class CliAgentTeamScheduler {
         return;
       }
       const maxFailedAttempts = Math.max(6, limits.circuitBreakerFailures * 3);
-      if (failedWorkers >= maxFailedAttempts) {
+      if (!retry && failedWorkers >= maxFailedAttempts) {
         limitHitReason = `本次协作启动失败次数过多（${failedWorkers} 次）`;
         this.store.run("UPDATE cli_team_runs SET limit_hit=?, updated_at=? WHERE id=?", limitHitReason, ts, runId);
         validationError = `${limitHitReason}，请检查模型/权限配置或向用户说明。`;
@@ -1331,6 +1479,10 @@ export class CliAgentTeamScheduler {
       while (existingWorkers.some((w) => String(w.name) === `${engine}-${index}`)) index++;
       workerName = `${engine}-${index}`;
       unmetDeps = pendingDeps;
+      if (retry?.worktree) {
+        // Keep the original baseline but never reuse another worker's branch or device request.
+        launchSpec.worktree = workerWorktree(run!, workerName, workerId, retry.worktree.baseBranch);
+      }
 
       this.store.insert("cli_team_workers", {
         id: workerId,
@@ -1341,7 +1493,7 @@ export class CliAgentTeamScheduler {
         session_key: null,
         workbench_id: null,
         cwd: initialCwd,
-        base_ref: null,
+        base_ref: retry?.worktree ? retry.baseRef : null,
         role: role ?? null,
         title,
         permissions: effectivePermissions,
@@ -1367,8 +1519,17 @@ export class CliAgentTeamScheduler {
         updated_at: ts,
       });
       this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+      if (retry) {
+        const notice = `用户重试了 ${retry.sourceName}，新工人 ${workerName}（${engine}/${model ?? "默认模型"}）`;
+        this.enqueueMail({ runId, sender: "nex", recipient: "lead", type: "notice", subject: notice, body: notice });
+        this.store.audit("team.retry", "cli_team_worker", workerId, {
+          actor: retry.actor, runId, requestId: retry.requestId, sourceWorker: retry.sourceName, sourceTaskId: retry.sourceTaskId,
+          workerName, engine, model, effort,
+        });
+      }
     });
 
+    if (duplicate) return { ok: true };
     if (validationError) {
       if (limitHitReason) this.notifyRun(runId);
       return { ok: false, error: validationError };
@@ -1376,7 +1537,7 @@ export class CliAgentTeamScheduler {
 
     const taskLink = { runId, taskId, ...teamDispatchLink(this.store, runId) };
     this.store.audit("team.start", "cli_team_worker", workerId, {
-      actor: `team:${runId}:lead`,
+      actor: retry?.actor ?? `team:${runId}:lead`,
       ...taskLink,
       workerName,
       engine,
@@ -1386,6 +1547,7 @@ export class CliAgentTeamScheduler {
       after: afterNames,
     });
     this.notifyRun(runId);
+    if (retry) this.scheduleDeliveryScan();
 
     if (unmetDeps.length) {
       return {
@@ -1650,12 +1812,7 @@ export class CliAgentTeamScheduler {
           ? leadBranch : undefined;
         // Never reuse a requestId with a different fingerprint if device capabilities changed.
         if (!previousTree || previousTree.baseBranch !== baseBranch || launchSpec.permissions !== permissions) {
-          const runSuffix = runId.replace(/[^a-zA-Z0-9]/g, "").slice(-6) || "run";
-          launchSpec.worktree = {
-            branch: `team/${shortSlug(String(run.title))}-${runSuffix}/${workerName}`,
-            requestId: `team-${dispatchId.replace(/[^A-Za-z0-9-]/g, "")}`.slice(0, 64),
-            ...(baseBranch ? { baseBranch } : {}),
-          };
+          launchSpec.worktree = workerWorktree(run, workerName, dispatchId, baseBranch);
         }
       }
       const { worktree } = launchSpec;
@@ -1766,8 +1923,7 @@ export class CliAgentTeamScheduler {
         });
       });
 
-      this.scheduleDeliveryScan();
-      this.notifyRun(runId);
+      this.workerStarted(runId, started.key);
       return { ok: true, sessionKey: started.key, cwd: finalCwd, permissions };
     } catch (error) {
       const code = error instanceof CliOpError ? error.code : "unknown";
@@ -1842,10 +1998,11 @@ export class CliAgentTeamScheduler {
           `- ${worker.name} (${worker.engine})`,
           worker.role ? `[${worker.role}]` : "",
           worker.title,
-          `状态=${worker.status}${this.deliveryIssue(view.id, worker.id)}`,
+          `状态=${worker.status}${this.deliveryIssue(worker)}`,
           `权限=${worker.permissions}`,
           worker.findingsCount ? `问题=${worker.findingsCount}` : "",
           worker.summary ? `摘要=${firstLine(worker.summary, 80)}` : "",
+          formatWorkerStats(worker.stats),
         ].filter(Boolean);
         return parts.join(" · ");
       }),
@@ -1948,49 +2105,48 @@ export class CliAgentTeamScheduler {
     const needsFollowUp = Boolean(
       latestTask && (!latestTask.assignment_id || ["reported", "stopped", "failed"].includes(String(latestTask.assignment_status))),
     );
-    let followUp = false;
-    if (needsFollowUp) {
-      followUp = true;
-      this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), ts);
-    }
-
-    const leadEngine = this.hub.session(leadKey)?.engine;
-    const taskTitle = String(worker.title || workerName);
-    const followUpBrief = buildTeamTaskBrief({
-      title: taskTitle,
-      goal: asStr(args.goal, 400).trim() || undefined,
+    const spec: FollowUpSpec = {
+      body, goal: asStr(args.goal, 400).trim() || undefined,
       brief: asStr(args.brief ?? args.summary, 2000).trim() || undefined,
-      body,
+    };
+    const mailId = this.store.transaction(() => {
+      if (needsFollowUp) {
+        this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), ts, spec);
+      }
+
+      const leadEngine = this.hub.session(leadKey)?.engine;
+      const taskTitle = String(worker.title || workerName);
+      const followUpBrief = buildTeamTaskBrief({ title: taskTitle, ...spec });
+      return this.enqueueMail({
+        runId,
+        sender: "lead",
+        recipient: `worker:${workerId}`,
+        type: "message",
+        subject: needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`,
+        body,
+        payload: {
+          cardKind: "followup",
+          taskTitle,
+          assignee: workerName,
+          workerName,
+          targetLabel: workerName,
+          role: worker.role ? String(worker.role) : undefined,
+          ...(followUpBrief.goal ? { goal: followUpBrief.goal } : {}),
+          ...(followUpBrief.brief ? { brief: followUpBrief.brief } : {}),
+          actorEngine: leadEngine,
+          targetEngine: String(worker.engine),
+          targetSessionKey: String(worker.session_key),
+        },
+      });
     });
-    const mailId = this.enqueueMail({
-      runId,
-      sender: "lead",
-      recipient: `worker:${workerId}`,
-      type: "message",
-      subject: needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`,
-      body,
-      payload: {
-        cardKind: "followup",
-        taskTitle,
-        assignee: workerName,
-        workerName,
-        targetLabel: workerName,
-        role: worker.role ? String(worker.role) : undefined,
-        ...(followUpBrief.goal ? { goal: followUpBrief.goal } : {}),
-        ...(followUpBrief.brief ? { brief: followUpBrief.brief } : {}),
-        actorEngine: leadEngine,
-        targetEngine: String(worker.engine),
-        targetSessionKey: String(worker.session_key),
-      },
-    });
-    this.store.audit("team.send", "cli_team_worker", workerId, { actor: `team:${runId}:lead`, runId, workerName, followUp });
+    this.store.audit("team.send", "cli_team_worker", workerId, { actor: `team:${runId}:lead`, ...link, workerName, followUp: needsFollowUp });
     this.notifyRun(runId);
 
     this.scheduleDeliveryScan();
     return {
       ok: true,
-      text: `已把${followUp ? "跟进任务" : "消息"}交给 ${workerName}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`,
-      data: { ...link, mailId, worker: workerName, followUp },
+      text: `已把${needsFollowUp ? "跟进任务" : "消息"}交给 ${workerName}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`,
+      data: { ...link, mailId, worker: workerName, followUp: needsFollowUp },
     };
   }
 
@@ -2460,6 +2616,7 @@ export class CliAgentTeamScheduler {
       readyDownstream = this.applyWorkerSettledTx(runId, String(worker.name), outcome);
     });
 
+    this.refreshWorkerGit(worker, true);
     this.store.audit("team.report", "cli_team_worker", workerId, {
       actor: `team:${runId}:${String(worker.name)}`,
       ...link,
@@ -2707,6 +2864,7 @@ export class CliAgentTeamScheduler {
     });
 
     if (sessionKey) {
+      if (hadUnsettled) this.refreshWorkerGit(freshWorker, true);
       await this.stopWorkerSession(actor, sessionKey, reason);
     }
 
@@ -2836,9 +2994,11 @@ export class CliAgentTeamScheduler {
       );
       const ts = this.clock();
 
-      // Check 10-minute max hold expiry first (do not penalize time spent under workspace-wide pause).
-      const expired = mails.filter((m) => ts - Math.max(Number(m.created_at), this.automationResumedAt) >= this.maxHoldMs);
-      if (expired.length && (!session || !session.online || session.state !== "idle" || this.hub.requests(targetKey, { includeHidden: true }).length > 0 || queueBlocked)) {
+      // A worker's user prompt is not a delivery timeout. Resolution triggers another scan.
+      const requests = this.hub.requests(targetKey, { includeHidden: true });
+      if (!isLead && requests.some((request) => !this.leadHeldApprovals.has(request.id))) return;
+      const expired = mails.filter((m) => this.deliveryExpired(m, targetKey, ts));
+      if (expired.length && (!session || !session.online || session.state !== "idle" || requests.length > 0 || queueBlocked)) {
         for (const m of expired) {
           this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='timeout' WHERE id=? AND status='pending'", String(m.id));
         }
@@ -2852,7 +3012,7 @@ export class CliAgentTeamScheduler {
       }
       // Pre-delivery safety guards (design §8.4):
       // 1. No pending permission/question requests
-      if (this.hub.requests(targetKey, { includeHidden: true }).length > 0) {
+      if (requests.length > 0) {
         this.scheduleRetryFor(targetKey);
         return;
       }
@@ -2964,12 +3124,33 @@ export class CliAgentTeamScheduler {
     }
   }
 
+  private deliveryExpired(mail: Row, key: string, ts: number): boolean {
+    return ts - Math.max(Number(mail.created_at), this.automationResumedAt, this.workerAnsweredAt.get(key) ?? 0) >= this.maxHoldMs;
+  }
+
+  private canRequeue(mail: Row, key: string, code: string): boolean {
+    return code === "busy" || code === "device_offline" || code === "turn_changed" ||
+      (mail.recipient !== "lead" && mail.hold_reason === null && code !== "unknown" && this.hub.requests(key).length > 0);
+  }
+
   /** The device definitively refused a delivery (e.g. an AGY session that could not be reopened). Retries with backoff,
    * tells the lead every time a worker's mail fails, and holds the mail once the retries are spent. */
   private deliveryFailed(
     runId: string, targetKey: string, mails: Row[], claimedIds: string[], isLead: boolean,
     code: string, outboxId: string | null, detail?: string,
   ): void {
+    // The prompt may have appeared while submit was in flight. Only undo a definitive refusal.
+    if (!isLead && code !== "unknown" && this.hub.requests(targetKey).length) {
+      const failed = outboxId && this.store.get("SELECT version FROM cli_agent_outbox WHERE id=? AND status='failed'", outboxId);
+      this.store.transaction(() => {
+        if (outboxId && failed) this.workbench.withdrawEntry({ entryId: outboxId, expectedVersion: Number(failed.version) });
+        for (const mailId of claimedIds) {
+          this.store.run("UPDATE cli_team_mail SET status='pending', hold_reason=NULL, outbox_id=NULL WHERE id=? AND status='queued'", mailId);
+        }
+      });
+      if (failed) this.workbench.clearTeamPause(targetKey, "failed");
+      return;
+    }
     const attempts = Math.max(...claimedIds.map((mailId) => this.deliveryFailures.get(mailId) ?? 0)) + 1;
     const retryIn = this.deliveryBackoffMs[attempts - 1];
     const recipient = String(mails[0]!.recipient);
@@ -3074,7 +3255,7 @@ export class CliAgentTeamScheduler {
         }
       } else if (status === "failed" || status === "withdrawn") {
         const errCode = String(outbox.error_code ?? status);
-        if (status === "failed" && (errCode === "busy" || errCode === "device_offline" || errCode === "turn_changed")) {
+        if (status === "failed" && this.canRequeue(mail, targetKey, errCode)) {
           // Definitively not delivered to the session: withdraw the failed entry, lift our pause, and retry cleanly.
           try {
             this.workbench.withdrawEntry({ entryId: String(outbox.id), expectedVersion: Number(outbox.version) });
@@ -3092,9 +3273,9 @@ export class CliAgentTeamScheduler {
           );
           runsTouched.add(runId);
         }
-      } else if (status === "pending" && String(mail.recipient).startsWith("worker:") && this.hub.automationPaused()) {
+      } else if (status === "pending" && mail.recipient !== "lead" && (this.hub.automationPaused() || this.hub.requests(targetKey).length)) {
         stillPending = true;
-      } else if (status === "pending" && ts - Math.max(Number(mail.created_at), this.automationResumedAt) >= this.maxHoldMs) {
+      } else if (status === "pending" && this.deliveryExpired(mail, targetKey, ts)) {
         try {
           this.workbench.withdrawEntry({ entryId: String(outbox.id), expectedVersion: Number(outbox.version) });
           this.store.run("UPDATE cli_team_mail SET status='held', hold_reason='timeout' WHERE id=? AND status='queued'", mailId);
@@ -3506,8 +3687,7 @@ export class CliAgentTeamScheduler {
           });
         }
       });
-      this.scheduleDeliveryScan();
-      this.notifyRun(runId);
+      this.workerStarted(runId, sessionKey);
       return;
     }
 
@@ -3571,6 +3751,7 @@ export class CliAgentTeamScheduler {
     const runId = String(worker.live_run_id);
     const dispatch = this.store.get("SELECT * FROM cli_team_dispatches WHERE worker_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", workerId);
     if (!dispatch || dispatch.status !== "running") return;
+    this.refreshWorkerGit(worker);
     if (dispatch.last_action_turn !== null && Number(dispatch.last_action_turn) >= event.turn) return;
     if (this.hub.requests(event.key, { includeHidden: true }).length > 0) return;
 
@@ -3666,6 +3847,7 @@ export class CliAgentTeamScheduler {
         this.notifyRun(runId);
         continue;
       }
+      if (session.state === "running" && worker.status === "active") this.refreshWorkerGit(worker);
       if (session.state === "stopped" && worker.status === "active") {
         // Wait briefly before failing so a reconnect resync (which reports `stopped` until herdr-core terminals load)
         // never falsely kills a still-running worker.
@@ -3722,6 +3904,7 @@ export class CliAgentTeamScheduler {
       });
       this.applyWorkerSettledTx(runId, String(worker.name), "failed");
     });
+    this.refreshWorkerGit(worker, true);
     this.notifyRun(runId);
     this.scheduleDeliveryScan();
   }
@@ -3851,6 +4034,14 @@ export class CliAgentTeamScheduler {
     return out;
   }
 
+  private workerStarted(runId: string, key: CliSessionKey): void {
+    // Startup dialogs can arrive before the start receipt binds the session to its worker.
+    const requests = this.hub.requests(key);
+    if (requests.length) this.onRequestEvent({ type: "requests", key, requests });
+    else this.notifyRun(runId);
+    this.scheduleDeliveryScan();
+  }
+
   private onRequestEvent(message: ServerMessage): void {
     if (this.closed) return;
     if (message.type !== "requests" && message.type !== "request.resolved") return;
@@ -3858,35 +4049,44 @@ export class CliAgentTeamScheduler {
     const worker = this.store.get(
       `SELECT w.*, r.id AS live_run_id FROM cli_team_workers w
        JOIN cli_team_runs r ON r.id = w.run_id
-       WHERE w.session_key=? AND r.status='active'
+       WHERE w.session_key=? AND r.status IN ('active','paused')
        LIMIT 1`,
       message.key,
     );
     if (!worker) return;
     const runId = String(worker.live_run_id);
-    if (message.type === "requests" && message.requests.length > 0) {
-      const fresh = message.requests.filter((req) => !this.seenApprovalRequests.has(req.id));
-      if (fresh.length) {
-        for (const req of fresh) this.seenApprovalRequests.add(req.id);
+    if (message.type === "request.resolved") {
+      this.workerAnsweredAt.set(message.key, this.clock());
+    } else {
+      for (const req of message.requests) {
+        if (this.seenApprovalRequests.has(req.id)) continue;
+        this.seenApprovalRequests.add(req.id);
         this.clearNudge(String(worker.id));
+        const workerName = String(worker.name);
+        const { trust } = pendingRequestView(req);
         this.enqueueMail({
           runId,
           sender: "nex",
           recipient: "lead",
           type: "notice",
-          subject: `${String(worker.name)} 在等用户审批`,
-          body: `工人 ${String(worker.name)} 触发了审批请求（${fresh[0]!.tool}），已展示给用户处理。`,
-          payload: { cardKind: "nudge", actorEngine: String(worker.engine), sourceSessionKey: message.key, workerName: String(worker.name) },
+          subject: trust ? `${workerName} 停在目录信任确认上` : `${workerName} 在等用户审批`,
+          body: trust
+            ? `工人 ${workerName} 需要用户在 NexBot 里确认目录信任。确认后会自动继续，主会话结束本轮等待即可。`
+            : `工人 ${workerName} 触发了审批请求（${req.tool}），已展示给用户处理。`,
+          payload: { cardKind: "nudge", actorEngine: String(worker.engine), sourceSessionKey: message.key, workerName },
         });
-        this.scheduleDeliveryScan();
       }
     }
+    this.scheduleDeliveryScan();
     this.notifyRun(runId);
   }
 
   private sweep(): void {
     if (this.closed) return;
     const ts = this.clock();
+    for (const [key, at] of this.workerAnsweredAt) {
+      if (ts - at >= this.maxHoldMs) this.workerAnsweredAt.delete(key);
+    }
     const activeRuns = this.store.all("SELECT * FROM cli_team_runs WHERE status='active'");
     for (const run of activeRuns) {
       const limits = this.parseLimits(run.limits_json);
@@ -3934,27 +4134,26 @@ export class CliAgentTeamScheduler {
     this.stoppedTimers.delete(workerId);
   }
 
-  private reopenWorkerFollowUp(runId: string, workerId: string, taskId: string, ts: number): void {
+  private reopenWorkerFollowUp(runId: string, workerId: string, taskId: string, ts: number, spec: FollowUpSpec): void {
     const dispatchId = id();
-    this.store.transaction(() => {
-      this.store.run("UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=?", ts, workerId);
-      this.store.run("UPDATE cli_team_tasks SET status='running', rounds=rounds+1, updated_at=? WHERE id=?", ts, taskId);
-      this.store.insert("cli_team_dispatches", {
-        id: dispatchId,
-        task_id: taskId,
-        worker_id: workerId,
-        start_op_id: null,
-        retry_of: null,
-        failures: 0,
-        status: "running",
-        nudged_turn: null,
-        last_action_turn: null,
-        created_at: ts,
-        updated_at: ts,
-        settled_at: null,
-      });
-      this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+    this.store.run("UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=?", ts, workerId);
+    this.store.run("UPDATE cli_team_tasks SET status='running', rounds=rounds+1, updated_at=? WHERE id=?", ts, taskId);
+    this.store.insert("cli_team_dispatches", {
+      id: dispatchId,
+      task_id: taskId,
+      worker_id: workerId,
+      start_op_id: null,
+      retry_of: null,
+      followup_spec: this.store.encrypt(JSON.stringify(spec)),
+      failures: 0,
+      status: "running",
+      nudged_turn: null,
+      last_action_turn: null,
+      created_at: ts,
+      updated_at: ts,
+      settled_at: null,
     });
+    this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
   }
 
   private withdrawTeamOutboxEntries(sessionKey: string): void {

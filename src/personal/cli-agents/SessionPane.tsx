@@ -28,7 +28,7 @@ import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type Guide
 import { TranscriptView } from "./TranscriptView";
 import { QueueTray } from "./QueuedMessage";
 import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
-import { TeamPanel } from "./TeamPanel";
+import { TeamPanel, type TeamPanelProps } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
 import type { BackStep } from "../android-back";
 import type { CliAttentionView } from "./attention";
@@ -91,6 +91,9 @@ export interface SessionPaneProps extends DispatchActions {
   onTeamResume?(runId: string): Promise<void>;
   onTeamCancel?(runId: string): Promise<void>;
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
+  onTeamRetryWorker?: TeamPanelProps["onRetryWorker"];
+  permissionDetail?: TeamPanelProps["permissionDetail"];
+  onTeamAnswer?: TeamPanelProps["onAnswer"];
   workspaceTelemetry?: WorkspaceTelemetryState;
   companionsEnabled?: boolean;
   /** Keep the composer focused when opening right after a new-session send. */
@@ -106,7 +109,7 @@ export interface SessionPaneProps extends DispatchActions {
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -898,6 +901,10 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
               onResume={onTeamResume ?? (async () => {})}
               onCancel={onTeamCancel ?? (async () => {})}
               onStopWorker={onTeamStopWorker ?? (async () => {})}
+              onRetryWorker={onTeamRetryWorker}
+              onAnswer={onTeamAnswer}
+              permissionDetail={permissionDetail}
+              device={device}
             />
           </div>
         ) : null}

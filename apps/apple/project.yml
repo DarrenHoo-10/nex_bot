@@ -125,6 +125,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSPhotoLibraryAddUsageDescription: "保存对话中的图片和视频到相册"
+        NexBotAPNsEnvironment: "$(NEXBOT_APNS_ENVIRONMENT)"
         NexBotDistributionChannel: "$(NEXBOT_DISTRIBUTION_CHANNEL)"
         NexBotAppStoreURL: "$(NEXBOT_APP_STORE_URL)"
     settings:
@@ -134,6 +135,11 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_ENTITLEMENTS: NexBotiOS/NexBotiOS.entitlements
+      configs:
+        Debug:
+          NEXBOT_APNS_ENVIRONMENT: development
+        Release:
+          NEXBOT_APNS_ENVIRONMENT: production
 schemes:
   NexBotMac:
     build: { targets: { NexBotMac: all } }

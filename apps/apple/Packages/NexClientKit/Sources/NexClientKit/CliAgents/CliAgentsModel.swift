@@ -617,6 +617,11 @@ public final class CliAgentsModel {
         else { await refreshTeams() }
     }
 
+    public func retryTeamWorker(runId: String, workerName: String) async throws {
+        if let updated = try await clientProvider().cliRetryTeamWorker(runId: runId, workerName: workerName) { mergeTeamRun(updated) }
+        else { await refreshTeams() }
+    }
+
     public func refreshWorkbench() async { await refresh() }
 
     // MARK: Task Board
@@ -733,6 +738,24 @@ public final class CliAgentsModel {
     /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes the board if visible.
     public func cancelDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {
         try await clientProvider().cancelBotDispatch(id: id, key: key)
+        if boardVisible { await refreshBoard() }
+    }
+
+    /// Answers a pending request directly from the task board ("等你处理") and refreshes the board if visible.
+    public func answerBoardRequest(
+        sessionKey: CliSessionKey,
+        requestId: String,
+        decision: CliDecision,
+        answers: [String: String]? = nil
+    ) async throws {
+        try await clientProvider().cliAnswer(id: requestId, decision: decision, answers: answers, always: false)
+        touch()
+        requests.markAnswered(sessionKey, requestId, decision, always: false)
+        scheduleExpiry()
+        if var current = board {
+            current.waiting.removeAll { $0.requestId == requestId }
+            board = current
+        }
         if boardVisible { await refreshBoard() }
     }
 
@@ -1980,9 +2003,23 @@ public final class CliAgentsModel {
     public func answer(_ request: CliRequest, decision: CliDecision, selection: CliRequestStore.Selection = [:], other: CliRequestStore.OtherAnswers = [:], always: Bool = false) async throws {
         let answers = decision == .allow && request.kind == .question ? CliRequestStore.answers(request.questions ?? [], selection, other: other) : nil
         let forSession = always && decision == .allow && request.offersAlways
-        try await clientProvider().cliAnswer(id: request.id, decision: decision, answers: answers, always: forSession)
+        try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
+    }
+
+    public func permissionDetail(_ key: CliSessionKey, _ id: String) -> String? {
+        let card = requests.pending(key, now: now).first { $0.view.id == id && $0.view.kind == .permission }
+        guard let detail = card?.view.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty else { return nil }
+        return detail
+    }
+
+    public func answerTeamPermission(key: CliSessionKey, id: String, decision: CliDecision) async throws {
+        try await submitAnswer(key: key, id: id, decision: decision, answers: nil, always: false)
+    }
+
+    private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws {
+        try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
         touch()
-        requests.markAnswered(request.key, request.id, decision, always: forSession)
+        requests.markAnswered(key, id, decision, always: always)
         scheduleExpiry()
     }
 
@@ -2320,15 +2357,23 @@ public final class CliAgentsModel {
                 }
             }
         case .requests(let key, let list):
+            let before = requests
             requests.setPending(key, list)
             evaluateNotifications()
+            if requests != before {
+                scheduleBoardRefresh()
+            }
         case .requestResolved(let key, let id, let by):
+            let before = requests
             requests.resolve(key, id, by: by)
+            if requests != before {
+                scheduleBoardRefresh()
+            }
         case .attention(let views, let needsYou, let unread):
-            let prevSig = Self.boardDispatchSignature(of: attention)
+            let prevSig = Self.boardAttentionSignature(of: attention)
             let next = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
             if attention != next { attention = next }
-            if Self.boardDispatchSignature(of: next) != prevSig {
+            if Self.boardAttentionSignature(of: next) != prevSig {
                 scheduleBoardRefresh()
             }
         case .summary(_, _, let paused):
@@ -2513,17 +2558,21 @@ public final class CliAgentsModel {
         clearPrefetchState()
     }
 
-    private static func boardDispatchSignature(of snapshot: CliAttentionSnapshot?) -> String {
+    private static func boardAttentionSignature(of snapshot: CliAttentionSnapshot?) -> String {
         guard let snapshot else { return "" }
         return snapshot.byKey.values
             .compactMap { view -> String? in
                 if let d = view.dispatch {
-                    return "\(view.key)|\(view.phase.rawValue)|\(d.id)|\(d.status.rawValue)|\(d.reworkCount)|\(d.title)|\(d.question ?? "")"
+                    return "\(view.key)|\(view.phase.rawValue)|\(d.id)|\(d.status.rawValue)|\(d.reworkCount)|\(d.title)|\(d.question ?? "")|\(view.error ?? "")"
                 }
-                if view.phase == .dispatched || view.phase == .reviewing || view.phase == .decide {
+                switch view.phase {
+                case .dispatched, .reviewing, .decide, .needsYou:
                     return "\(view.key)|\(view.phase.rawValue)"
+                case .error:
+                    return "\(view.key)|\(view.phase.rawValue)|\(view.since)|\(view.error ?? "")"
+                case .asked, .done, .working, .idle:
+                    return nil
                 }
-                return nil
             }
             .sorted()
             .joined(separator: "\n")

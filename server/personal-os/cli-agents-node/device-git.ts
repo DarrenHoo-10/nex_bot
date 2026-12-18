@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { CLI_BRANCH_LIMIT, CLI_LIMITS, isAbsoluteCwd, isCliBranchName, isSafeCliArg } from "../../../shared/cli-agents.ts";
+import { CLI_BRANCH_LIMIT, CLI_LIMITS, isAbsoluteCwd, isCliBranchName, isGitObjectId, isSafeCliArg } from "../../../shared/cli-agents.ts";
 import type { CliGitBranches, CliGitInfo, CliGitWorktree } from "../../../shared/cli-agents.ts";
 
 export interface DeviceGitOptions {
@@ -83,7 +83,23 @@ export class DeviceGit {
 
   /** The status snapshot of `cwd`, or `source: "none"` when it is not a
    * repository. A failing git answers `source: "failed"` with a short reason. */
-  async info(cwd: string): Promise<CliGitInfo> {
+  async info(cwd: string, base?: string): Promise<CliGitInfo> {
+    if (base !== undefined && !isGitObjectId(base)) return { source: "failed", error: "无效的基线提交" };
+    let incomplete = false;
+    const diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z"];
+    const counts = (rows: string) => {
+      let added = 0, removed = 0, files = 0;
+      for (const line of rows.split("\0")) {
+        if (!line) continue;
+        files++;
+        const match = /^(\d+)\t(\d+)\t/.exec(line);
+        if (!match) { incomplete = true; continue; } // Binary files have no line counts.
+        added += Number(match[1]);
+        removed += Number(match[2]);
+      }
+      if (added > 1_000_000 || removed > 1_000_000) incomplete = true;
+      return { files, added: Math.min(added, 1_000_000), removed: Math.min(removed, 1_000_000) };
+    };
     // git refusing (not a repository, no commits yet) is an answer; git not
     // starting at all is a failure the user can act on
     const soft = (work: Promise<string>): Promise<string> =>
@@ -92,24 +108,20 @@ export class DeviceGit {
         return "";
       });
     try {
-      const [head, branch, changes, stats, toplevel, commonDir] = await Promise.all([
+      const [head, branch, changes, stats, toplevel, commonDir, committedStats] = await Promise.all([
         soft(this.run(cwd, ["rev-parse", "--short", "HEAD"])),
         soft(this.run(cwd, ["branch", "--show-current"])),
-        soft(this.run(cwd, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all"])),
-        soft(this.run(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", "HEAD", "--"])),
+        this.run(cwd, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all"]).catch(() => undefined),
+        this.run(cwd, [...diff, "HEAD", "--"]).catch(() => undefined),
         soft(this.run(cwd, ["rev-parse", "--show-toplevel"])),
         soft(this.run(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+        base ? this.run(cwd, [...diff, base, "HEAD", "--"]).catch(() => undefined) : undefined,
       ]);
       if (!head && !branch) return { source: "none" };
-      let added = 0;
-      let removed = 0;
-      for (const line of stats.split("\0")) {
-        const match = /^(\d+)\t(\d+)\t/.exec(line);
-        if (match) {
-          added += Number(match[1]);
-          removed += Number(match[2]);
-        }
-      }
+      const entries = changes?.split("\0").filter(Boolean);
+      const work = stats === undefined ? undefined : counts(stats);
+      const committed = committedStats === undefined ? undefined : counts(committedStats);
+      if (!entries || !work || (base && !committed)) incomplete = true;
       const platform = this.options.platform ?? process.platform;
       const pathApi = platform === "win32" ? path.win32 : path.posix;
       const worktree = toplevel.trim() || cwd;
@@ -125,9 +137,14 @@ export class DeviceGit {
         ...(project ? { project } : {}),
         branch: branch.trim() || "分离 HEAD",
         ...(head ? { head: head.trim() } : {}),
-        files: changes.split("\0").filter(Boolean).map((entry) => entry.slice(3)).slice(0, 500),
-        added,
-        removed,
+        ...(entries && {
+          files: entries.slice(0, 500).map(entry => entry.slice(3)),
+          fileCount: entries.length,
+          untracked: entries.filter(entry => entry.startsWith("?? ")).length,
+        }),
+        ...(work && { added: work.added, removed: work.removed }),
+        ...(committed && { committed }),
+        ...(incomplete && { incomplete }),
       };
     } catch (error) {
       return { source: "failed", error: shortReason(error) };

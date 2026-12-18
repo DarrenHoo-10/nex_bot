@@ -347,7 +347,8 @@ struct AgentSessionDetail: View {
         guard controlActiveState == .key else { return nil }
         #else
         guard phoneNavigation == nil || phoneNavigation?.rootTab == .agent || phoneNavigation?.path.last == .agentSessions,
-              usesSidePane || (executionTarget == nil && !sidePaneOpen && !projectSessionsOpen && !phoneActionsOpen && !teamPanelOpen) else { return nil }
+              !projectSessionsOpen, !phoneActionsOpen,
+              usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return nil }
         #endif
         return model.attention?.byKey[key]
     }
@@ -703,7 +704,7 @@ struct AgentSessionDetail: View {
         #if os(macOS)
         return true
         #else
-        return horizontalSizeClass == .regular
+        return horizontalSizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone
         #endif
     }
 
@@ -814,7 +815,7 @@ struct AgentSessionDetail: View {
         }()
 
         #if os(iOS)
-        let hideComposer = horizontalSizeClass == .compact && revision != nil
+        let hideComposer = !usesSidePane && revision != nil
         #endif
         let visibleCards: [CliRequestRecord] = pendingCards.isEmpty
             ? cards
@@ -1058,7 +1059,7 @@ struct AgentSessionDetail: View {
         #if os(macOS)
         return sidePaneLayout(conversationColumn, session: session, attach: attach, visible: sidePaneVisible)
         #else
-        let regular = horizontalSizeClass == .regular
+        let regular = usesSidePane
         // iPhone swaps in a full page for execution details; iPad shows them in the side panel like the Mac.
         let pagedExecution = executionTarget != nil && !regular
         return Group {
@@ -1204,7 +1205,7 @@ struct AgentSessionDetail: View {
                             .frame(width: 404, height: 480)
                     }
                 }
-                if sideCount > 0 && horizontalSizeClass == .regular {
+                if sideCount > 0 && regular {
                     Button { openInspector(.sideChats) } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "bubble.left")
@@ -1243,7 +1244,10 @@ struct AgentSessionDetail: View {
             onPause: { try await model.pauseTeam($0) },
             onResume: { try await model.resumeTeam($0) },
             onCancel: { try await model.cancelTeam($0) },
-            onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) }
+            onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
+            onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
+            permissionDetail: { model.permissionDetail($0, $1) },
+            onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) }
         )
     }
 
@@ -1470,7 +1474,10 @@ struct AgentSessionDetail: View {
                             onPause: { try await model.pauseTeam($0) },
                             onResume: { try await model.resumeTeam($0) },
                             onCancel: { try await model.cancelTeam($0) },
-                            onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) }
+                            onStopWorker: { try await model.stopTeamWorker(runId: $0, workerName: $1) },
+                            onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
+                            permissionDetail: { model.permissionDetail($0, $1) },
+                            onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) }
                         )
                         .frame(width: 360, height: 420)
                     }

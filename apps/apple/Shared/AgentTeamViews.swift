@@ -15,6 +15,9 @@ struct AgentTeamPanel: View {
     let onResume: (String) async throws -> Void
     let onCancel: (String) async throws -> Void
     let onStopWorker: (String, String) async throws -> Void
+    let onRetryWorker: (String, String) async throws -> Void
+    let permissionDetail: (CliSessionKey, String) -> String?
+    let onAnswer: (CliSessionKey, String, CliDecision) async throws -> Void
     var onPeekSession: ((CliSessionKey) -> Void)? = nil
     var onOpenSideSession: ((CliSessionKey) -> Void)? = nil
     // Callers may pass actions; otherwise the Agent area injects them (AgentPinnedSessions.swift).
@@ -118,6 +121,9 @@ struct AgentTeamPanel: View {
         VStack(spacing: 6) {
             ForEach(activeWorkers) { worker in
                 workerRow(worker, runId: run.id, allowStop: true)
+                if let request = worker.pendingRequest, let key = worker.sessionKey {
+                    pendingRow(request, key: key)
+                }
             }
         }
 
@@ -222,6 +228,27 @@ struct AgentTeamPanel: View {
         }
     }
 
+    private func pendingRow(_ request: CliTeamPendingRequest, key: CliSessionKey) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(request.trust == true ? "等你确认目录信任" : (request.summary.isEmpty ? request.tool : request.summary))
+                    .lineLimit(1)
+                Spacer()
+                Button("去处理") { onOpenSession(key) }
+            }
+            if request.kind == .permission, let detail = permissionDetail(key, request.id) {
+                DisclosureGroup("查看详情") {
+                    Text(detail).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("允许") { runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .allow) } }
+                        Button("拒绝") { runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .deny) } }
+                    }
+                }.id(request.id)
+            }
+        }
+        .buttonStyle(.bordered).controlSize(.small).disabled(busyKey != nil)
+    }
+
     private func workerRow(_ worker: CliTeamWorkerView, runId: String, allowStop: Bool) -> some View {
         let tone = workerTone(worker.status)
         let active = worker.sessionKey == selectedKey
@@ -264,6 +291,11 @@ struct AgentTeamPanel: View {
                         .font(Theme.font(11))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .lineLimit(1)
+                        if let stats = worker.stats?.summary, !stats.isEmpty {
+                            Text(stats)
+                                .font(Theme.font(11))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                        }
                         if let reason = failureReason(for: worker) {
                             Text(reason)
                                 .font(Theme.font(11.5))
@@ -310,6 +342,11 @@ struct AgentTeamPanel: View {
                 .disabled(busyKey != nil)
                 .help(stopping ? "停止中…" : "停止工人")
                 .accessibilityLabel("停止 \(worker.title)")
+            } else if worker.status == .failed, activeRun?.id == runId, activeRun?.status == .active {
+                Button("重试") {
+                    runAction("retry:\(worker.id)") { try await onRetryWorker(runId, worker.name) }
+                }
+                .buttonStyle(.bordered).controlSize(.small).disabled(busyKey != nil)
             } else if worker.sessionKey != nil {
                 Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.6))
             }

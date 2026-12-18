@@ -78,6 +78,29 @@ describe("git info", () => {
     expect(info.removed).toBe(0);
   });
 
+  it("separates committed work and counts all untracked files beyond the filename preview", async () => {
+    const git = new DeviceGit({ run: async (_, args) => {
+      if (args[0] === "status") return " M tracked\0" + Array.from({ length: 507 }, (_, i) => "?? new-" + i + "\0").join("");
+      if (args[0] === "diff") return args.includes("abcdef1") ? "12\t3\tcommitted\0" : "1\t0\ttracked\0";
+      return "fedcba9";
+    } });
+    const result = await git.info("/repo", "abcdef1");
+    expect(result.files).toHaveLength(500);
+    expect(result).toMatchObject({ fileCount: 508, untracked: 507, added: 1, removed: 0, committed: { files: 1, added: 12, removed: 3 } });
+    expect(await git.info("/repo", "--bad-option")).toMatchObject({ source: "failed" });
+  });
+
+  it("does not present an unreadable diff as a clean worktree", async () => {
+    const git = new DeviceGit({ run: async (_, args) => {
+      if (args[0] === "diff") throw new Error("limit");
+      return args[0] === "status" ? "" : "abcdef0";
+    } });
+    const result = await git.info("/repo", "abcdef1");
+    expect(result.incomplete).toBe(true);
+    expect(result.added).toBeUndefined();
+    expect(result.committed).toBeUndefined();
+  });
+
   it("reports the main checkout as project and the linked worktree path as worktree", async () => {
     const repo = tempRepo();
     const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(repo, "cfg"), GIT_CONFIG_NOSYSTEM: "1" };

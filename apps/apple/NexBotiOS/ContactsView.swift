@@ -23,7 +23,7 @@ struct ContactsView: View {
     private var groups: (pinned: [Bot], rest: [Bot]) { preferences.groups(of: workspace.bots) }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searching: Bool { !trimmedQuery.isEmpty }
-    /// iPhone always keeps the bottom 3-tab bar (including landscape); iPad uses the sidebar layout in regular width.
+    /// Keep the phone header in landscape. Only regular-width tablets use the sidebar.
     private var isWide: Bool { sizeClass == .regular && UIDevice.current.userInterfaceIdiom != .phone }
     // The library supplies its own shelf navigation / outline, including on iPad.
     private var isSplit: Bool { isWide && !nav.path.contains(.library) }
@@ -80,9 +80,21 @@ struct ContactsView: View {
         .onChange(of: nav.missingConversation) { _, missing in
             if missing { nav.selectTab(nav.rootTab) }
         }
-        .onChange(of: isWide, initial: true) { _, wide in
+        .onChange(of: isWide, initial: true) { wasWide, wide in
             nav.regularWidth = wide
             if wide && nav.rootTab == .me { nav.rootTab = .bot }
+            // The same chat is a pushed page on compact widths and the root
+            // of the detail column on iPad. Keep one copy when resizing.
+            if nav.rootTab == .bot, !nav.path.contains(.library) {
+                if wide, case .chat(let id)? = nav.path.first {
+                    preferences.selectedAgentID = id
+                    workspace.select(id)
+                    nav.path.removeFirst()
+                } else if wasWide && !wide, let id = workspace.selectedBotID,
+                          workspace.bot(id) != nil, !nav.path.contains(.chat(id)) {
+                    nav.path.insert(.chat(id), at: 0)
+                }
+            }
         }
         .onChange(of: agents.pendingNavigationKey) { _, pending in
             guard isWide, let pending else { return }
@@ -368,7 +380,7 @@ struct ContactsView: View {
                 .navigationTitle("时间线")
                 .navigationBarTitleDisplayMode(.inline)
             } else if agentBoard {
-                AgentTaskBoardView(model: agents) { key in
+                AgentTaskBoardView(model: agents, storageScope: workspace.sync?.coreId) { key in
                     agentBoard = false
                     agents.select(key)
                 }
@@ -487,6 +499,12 @@ struct ContactsView: View {
             }
             .contextMenu {
                 pinButton(bot)
+                if RemoteNotifications.shared.enabled {
+                    let on = RemoteNotifications.shared.replyBotIDs.contains(bot.id)
+                    Button { RemoteNotifications.shared.toggleReply(bot.id) } label: {
+                        Label(on ? "关闭回复提醒" : "开启回复提醒", systemImage: on ? "bell.slash" : "bell")
+                    }
+                }
                 Button { nav.openAgentDetail(bot.id) } label: { Label("助手详情", systemImage: "info.circle") }
             }
         }

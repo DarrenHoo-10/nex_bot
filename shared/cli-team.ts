@@ -1,7 +1,8 @@
 // Shared contract for NexAgent multi-agent collaboration ("协作", code name `team`).
 // Pure TypeScript with no Node or DOM APIs so Core, device executor, and Web UI share
 // the same types, strict wire parsers, and pure-`nex` command validator.
-import type { CliContextUsage, CliEngine, CliPermissionMode, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
+import type { CliContextUsage, CliGitCounts, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
+import { formatCompactTokens } from "./token-count.ts";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
@@ -53,6 +54,47 @@ interface CliTeamTaskLink extends CliDispatchLink {
   taskId?: string;
 }
 
+export interface CliTeamPendingRequest extends Pick<CliRequestView, "id" | "kind" | "tool" | "summary"> {
+  trust?: boolean;
+}
+
+export interface CliTeamRetryOptions {
+  engine?: CliEngine;
+  model?: string;
+  effort?: string;
+}
+
+export interface CliTeamWorkerStats {
+  elapsedMs?: number;
+  tokens?: number;
+  gitUnavailable?: boolean;
+  changes?: CliGitCounts & { committed?: CliGitCounts; untracked?: number; incomplete?: boolean };
+}
+
+export function formatGitChanges(changes: NonNullable<CliTeamWorkerStats["changes"]>): string {
+  const parts: string[] = [];
+  const { committed, untracked, files, added, removed } = changes;
+  if (committed) parts.push(`已提交 ${committed.files} 文件 +${committed.added}/-${committed.removed}`);
+  parts.push(`未提交 ${Math.max(0, files - (untracked ?? 0))} 文件 +${added}/-${removed}`);
+  if (untracked) parts.push(`未跟踪 ${untracked} 文件（不计行数）`);
+  if (changes.incomplete) parts.push("统计不完整");
+  return parts.join(" · ");
+}
+
+export function formatWorkerStats(stats?: CliTeamWorkerStats): string {
+  if (!stats) return "";
+  const { elapsedMs, tokens, changes } = stats;
+  const parts: string[] = [];
+  if (elapsedMs !== undefined) {
+    const minutes = Math.floor(elapsedMs / 60_000);
+    parts.push(minutes ? `用时 ${minutes} 分` : `用时 ${Math.floor(elapsedMs / 1000)} 秒`);
+  }
+  if (tokens !== undefined) parts.push(`${formatCompactTokens(tokens)} token`);
+  if (changes) parts.push(formatGitChanges(changes));
+  else if (stats.gitUnavailable) parts.push("Git 统计不可用");
+  return parts.join(" · ");
+}
+
 export interface CliTeamWorkerView extends CliTeamTaskLink {
   id: string;
   runId: string;
@@ -65,6 +107,8 @@ export interface CliTeamWorkerView extends CliTeamTaskLink {
   permissions: CliPermissionMode;
   model?: string;
   status: CliTeamWorkerStatus;
+  /** Oldest request visible to the user, excluding approvals held for the lead. */
+  pendingRequest?: CliTeamPendingRequest;
   /** Ended without ever receiving its task or reporting (e.g. a held-then-cancelled start, a session lost before
    * delivery). It neither takes a place under the worker limit nor appears in any list. */
   unused?: boolean;
@@ -72,6 +116,7 @@ export interface CliTeamWorkerView extends CliTeamTaskLink {
   findingsCount?: number;
   unreadCount?: number;
   context?: CliContextUsage;
+  stats?: CliTeamWorkerStats;
   createdAt: number;
   updatedAt: number;
 }
@@ -968,6 +1013,42 @@ function validLinkId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 128 && value.trim() === value;
 }
 
+function parseWorkerStats(value: unknown): CliTeamWorkerStats | undefined {
+  const row = asRecord(value);
+  if (!row) return undefined;
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const stats: CliTeamWorkerStats = {};
+  if (count(row.elapsedMs)) stats.elapsedMs = row.elapsedMs;
+  if (count(row.tokens)) stats.tokens = row.tokens;
+  if (row.gitUnavailable === true) stats.gitUnavailable = true;
+  const changes = asRecord(row.changes);
+  if (changes && count(changes.files) && count(changes.added) && count(changes.removed)) {
+    const committed = asRecord(changes.committed);
+    stats.changes = {
+      files: changes.files, added: changes.added, removed: changes.removed,
+      ...(count(changes.untracked) && { untracked: changes.untracked }),
+      ...(changes.incomplete === true && { incomplete: true }),
+      ...(committed && count(committed.files) && count(committed.added) && count(committed.removed)
+        && { committed: { files: committed.files, added: committed.added, removed: committed.removed } }),
+    };
+  }
+  return Object.keys(stats).length ? stats : undefined;
+}
+
+function parsePendingRequest(value: unknown): CliTeamPendingRequest | undefined {
+  const row = asRecord(value);
+  if (!row || typeof row.id !== "string" || !row.id || row.id.length > 128 ||
+    typeof row.tool !== "string" || typeof row.summary !== "string" ||
+    (row.kind !== "permission" && row.kind !== "question" && row.kind !== "secret-fill" && row.kind !== "secret-reveal")) return undefined;
+  return {
+    id: row.id,
+    kind: row.kind,
+    tool: row.tool.slice(0, 200),
+    summary: row.summary.slice(0, 2048),
+    ...(row.kind === "question" && row.trust === true ? { trust: true } : {}),
+  };
+}
+
 export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   const row = asRecord(value);
   if (!row || typeof row.id !== "string" || typeof row.runId !== "string" || typeof row.name !== "string" || !isEngine(row.engine)) {
@@ -980,6 +1061,8 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     ? row.permissions as CliPermissionMode
     : "full";
   const context = parseContext(row.context);
+  const stats = parseWorkerStats(row.stats);
+  const pendingRequest = parsePendingRequest(row.pendingRequest);
   return {
     id: row.id.slice(0, 128),
     runId: row.runId.slice(0, 128),
@@ -994,11 +1077,13 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     permissions,
     ...(typeof row.model === "string" && row.model.trim() ? { model: row.model.trim().slice(0, 200) } : {}),
     status,
+    ...(pendingRequest ? { pendingRequest } : {}),
     ...(row.unused === true ? { unused: true } : {}),
     ...(typeof row.summary === "string" && row.summary.trim() ? { summary: row.summary.trim().slice(0, 2000) } : {}),
     ...(typeof row.findingsCount === "number" && Number.isFinite(row.findingsCount) && row.findingsCount >= 0 ? { findingsCount: Math.round(row.findingsCount) } : {}),
     ...(typeof row.unreadCount === "number" && Number.isFinite(row.unreadCount) && row.unreadCount >= 0 ? { unreadCount: Math.round(row.unreadCount) } : {}),
     ...(context ? { context } : {}),
+    ...(stats ? { stats } : {}),
     createdAt: typeof row.createdAt === "number" && Number.isFinite(row.createdAt) ? row.createdAt : 0,
     updatedAt: typeof row.updatedAt === "number" && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
   };

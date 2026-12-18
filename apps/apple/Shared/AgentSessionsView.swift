@@ -191,7 +191,7 @@ struct AgentSessionsView: View {
                         model.select(key)
                     }
                 } else if boardOpen {
-                    AgentTaskBoardView(model: model) { key in
+                    AgentTaskBoardView(model: model, storageScope: workspace.sync?.coreId) { key in
                         boardOpen = false
                         model.select(key)
                     }
@@ -265,7 +265,7 @@ struct AgentSessionsView: View {
         .navigationDestination(isPresented: $boardOpen) {
             VStack(spacing: 0) {
                 pauseBanner
-                AgentTaskBoardView(model: model) { key in
+                AgentTaskBoardView(model: model, storageScope: workspace.sync?.coreId) { key in
                     model.select(key)
                     boardOpen = false
                     DispatchQueue.main.async { pushed = key }

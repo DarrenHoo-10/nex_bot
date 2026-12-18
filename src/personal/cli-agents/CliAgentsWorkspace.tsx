@@ -573,6 +573,10 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     previousRequests.current = new Set(open.map((request) => request.id));
   }, [active, loaded, sessions, requests.store, requests.now, select]);
 
+  // Use the live card, never copy potentially sensitive arguments into team history.
+  const permissionDetail = (key: CliSessionKey, id: string) => requests.store.get(key)
+    ?.find(record => record.view.id === id && record.view.kind === "permission" && cardState(record, requests.now) === "pending")
+    ?.view.detail?.trim();
   const answer = useCallback(async (key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
     await answerRequest(id, decision, answers, always);
     requests.answered(key, id, decision, always);
@@ -750,7 +754,8 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
               ) : !review && selection === "tasks" ? (
                 <TaskBoard stream={stream} sessions={sessions} titleOf={sessionDisplayTitle} onSelect={select}
                   onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>}
-                  paused={paused} pauseBusy={pauseBusy} onTogglePause={togglePause} />
+                  paused={paused} pauseBusy={pauseBusy} onTogglePause={togglePause}
+                  storageScope={accountScope} permissionDetail={permissionDetail} onAnswerRequest={answer} />
               ) : canViewTimeline && selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : paneSession ? (() => {
@@ -827,6 +832,9 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                   onTeamResume={teams.resume}
                   onTeamCancel={teams.cancel}
                   onTeamStopWorker={teams.stopWorker}
+                  onTeamRetryWorker={teams.retryWorker}
+                  onTeamAnswer={answer}
+                  permissionDetail={permissionDetail}
                   workspaceTelemetry={workspaceTelemetry}
                   companionsEnabled={companionsEnabled}
                   autoFocusComposer={paneSession.key === autoFocusKey}

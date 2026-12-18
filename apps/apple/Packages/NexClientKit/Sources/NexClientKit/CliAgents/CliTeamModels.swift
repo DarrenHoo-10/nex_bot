@@ -577,6 +577,56 @@ public enum CliTeamBriefing {
     }
 }
 
+public struct CliTeamPendingRequest: Sendable, Hashable, Identifiable, Decodable {
+    public let id: String
+    public let kind: CliRequestKind
+    public let tool: String
+    public let summary: String
+    public let trust: Bool?
+}
+
+public struct CliTeamWorkerStats: Sendable, Hashable, Decodable {
+    public struct Counts: Sendable, Hashable, Decodable {
+        public let files: Int
+        public let added: Int
+        public let removed: Int
+    }
+
+    public struct Changes: Sendable, Hashable, Decodable {
+        public let files: Int
+        public let added: Int
+        public let removed: Int
+        public let untracked: Int?
+        public let committed: Counts?
+        public let incomplete: Bool?
+    }
+
+    public let elapsedMs: Int?
+    public let tokens: Int?
+    public let changes: Changes?
+    public let gitUnavailable: Bool?
+
+    public var summary: String {
+        var parts: [String] = []
+        if let elapsedMs, elapsedMs >= 0 {
+            parts.append(elapsedMs >= 60_000 ? "用时 \(elapsedMs / 60_000) 分" : "用时 \(elapsedMs / 1000) 秒")
+        }
+        if let tokens, tokens >= 0 {
+            parts.append("\(CliContext.tokens(tokens)) token")
+        }
+        if let changes, changes.files >= 0, changes.added >= 0, changes.removed >= 0 {
+            if let committed = changes.committed {
+                parts.append("已提交 \(committed.files) 文件 +\(committed.added)/-\(committed.removed)")
+            }
+            let untracked = max(0, changes.untracked ?? 0)
+            parts.append("未提交 \(max(0, changes.files - untracked)) 文件 +\(changes.added)/-\(changes.removed)")
+            if untracked > 0 { parts.append("未跟踪 \(untracked) 文件（不计行数）") }
+            if changes.incomplete == true { parts.append("统计不完整") }
+        } else if gitUnavailable == true { parts.append("Git 统计不可用") }
+        return parts.joined(separator: " · ")
+    }
+}
+
 public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var id: String
     public var runId: String
@@ -589,12 +639,14 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var permissions: CliPermissionMode
     public var model: String?
     public var status: CliTeamWorkerStatus
+    public var pendingRequest: CliTeamPendingRequest?
     /// Ended without ever receiving its task or reporting: no place under the worker limit, never listed (as on Web).
     public var unused: Bool
     public var summary: String?
     public var findingsCount: Int?
     public var unreadCount: Int?
     public var context: CliContextUsage?
+    public var stats: CliTeamWorkerStats?
     public var createdAt: Int
     public var updatedAt: Int
     public var isVisible: Bool { status.isVisible && !unused }
@@ -602,15 +654,18 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public init(id: String, runId: String, name: String, engine: CliEngine, sessionKey: CliSessionKey? = nil, cwd: String = "",
                 role: String? = nil, title: String = "", permissions: CliPermissionMode = .full, model: String? = nil,
                 status: CliTeamWorkerStatus = .stopped, unused: Bool = false, summary: String? = nil, findingsCount: Int? = nil, unreadCount: Int? = nil,
-                context: CliContextUsage? = nil, createdAt: Int = 0, updatedAt: Int = 0) {
+                context: CliContextUsage? = nil, createdAt: Int = 0, updatedAt: Int = 0, pendingRequest: CliTeamPendingRequest? = nil,
+                stats: CliTeamWorkerStats? = nil) {
         self.id = id; self.runId = runId; self.name = name; self.engine = engine; self.sessionKey = sessionKey; self.cwd = cwd
         self.role = role; self.title = title.isEmpty ? name : title; self.permissions = permissions; self.model = model
         self.status = status; self.unused = unused; self.summary = summary; self.findingsCount = findingsCount; self.unreadCount = unreadCount
         self.context = context; self.createdAt = createdAt; self.updatedAt = updatedAt
+        self.pendingRequest = pendingRequest
+        self.stats = stats
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, unused, summary, findingsCount, unreadCount, context, createdAt, updatedAt
+        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, pendingRequest, unused, summary, findingsCount, unreadCount, context, stats, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -630,12 +685,14 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
         let rawModel = (try? c.decodeIfPresent(String.self, forKey: .model))?.trimmingCharacters(in: .whitespacesAndNewlines)
         model = rawModel?.isEmpty == false ? String(rawModel!.prefix(200)) : nil
         status = (try? c.decodeIfPresent(CliTeamWorkerStatus.self, forKey: .status)) ?? .stopped
+        pendingRequest = try? c.decodeIfPresent(CliTeamPendingRequest.self, forKey: .pendingRequest)
         unused = (try? c.decodeIfPresent(Bool.self, forKey: .unused)) ?? false
         let rawSummary = (try? c.decodeIfPresent(String.self, forKey: .summary))?.trimmingCharacters(in: .whitespacesAndNewlines)
         summary = rawSummary?.isEmpty == false ? String(rawSummary!.prefix(2000)) : nil
         if let n = try? c.decodeIfPresent(Int.self, forKey: .findingsCount), n >= 0 { findingsCount = n } else { findingsCount = nil }
         if let n = try? c.decodeIfPresent(Int.self, forKey: .unreadCount), n >= 0 { unreadCount = n } else { unreadCount = nil }
         context = try? c.decodeIfPresent(CliContextUsage.self, forKey: .context)
+        stats = try? c.decodeIfPresent(CliTeamWorkerStats.self, forKey: .stats)
         createdAt = (try? c.decodeIfPresent(Int.self, forKey: .createdAt)) ?? 0
         updatedAt = (try? c.decodeIfPresent(Int.self, forKey: .updatedAt)) ?? 0
     }

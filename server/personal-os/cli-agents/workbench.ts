@@ -2579,7 +2579,8 @@ export class CliAgentWorkbench {
       return;
     }
     if (session.state === "running" || session.state === "waiting" || this.hub.busy(key) || this.replacingTurn.has(key)) return;
-    if (isCompact(head) && this.pendingRequests(key).length) return;
+    // A busy team send may already be queued when a startup dialog appears.
+    if ((isCompact(head) || String(head.request_id).startsWith("team-mail:")) && this.pendingRequests(key).length) return;
     // Preserve `queue` and `send` (expected by workbench tests and client queue bubbles);
     // only convert a non-compact `steer` returned to the queue into `queue` so `claimed + steer`
     // strictly denotes an in-flight steer/answer operation.

@@ -53,6 +53,8 @@ export async function createWorkspaceService(options: AppOptions) {
   feishuRouter.setSharedApp(options.sharedFeishuAppId ?? options.stock?.managedAppId ?? process.env.NEX_CORE_STOCK_FEISHU_APP_ID);
   function installChannels(app:App) {
     app.wecom.otherWorkspaces = () => apps().filter(other => other !== app).map(other => other.wecom);
+    // A device signing into a different account after an offline logout must stop receiving the old account's alerts.
+    if (app.push) app.push.otherWorkspaces = () => apps().filter(other => other !== app).map(other => other.store);
     feishuRouter.install(app);
     app.setFeishuAccounts((action,data)=> action==='list'?feishuRouter.appsFor(app):action==='bind'?feishuRouter.startBinding(app,data):action==='unbind'?feishuRouter.unbind(app,data):feishuRouter.claim(app,data));
   }
