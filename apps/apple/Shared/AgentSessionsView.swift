@@ -2511,6 +2511,45 @@ struct AgentSessionList: View {
         }
     }
 
+    /// Draw every segment in the same row-sized coordinate space. A SwiftUI
+    /// overlay containing multiple guides can otherwise center each thin line.
+    private struct PhoneBranchLines: View {
+        let depth: Int
+        let guides: [Int]
+        let gap: CGFloat
+        let highlight: Bool
+        let compact: Bool
+
+        func indent(_ level: Int) -> CGFloat {
+            guard level > 0 else { return 0 }
+            let first: CGFloat = compact ? 22 : 38
+            let step: CGFloat = compact ? 14 : 26
+            return first + (level > 1 ? step : 0) + CGFloat(min(max(level - 2, 0), 2)) * 11
+        }
+
+        var body: some View {
+            Canvas { context, size in
+                for level in guides {
+                    let x = indent(level) - 11
+                    var rail = Path()
+                    rail.move(to: CGPoint(x: x, y: level == depth ? gap + 13 : 0))
+                    rail.addLine(to: CGPoint(x: x, y: size.height))
+                    context.stroke(rail, with: .color(Theme.muted.opacity(0.43)), lineWidth: 1.25)
+                }
+                let x = indent(depth) - 11
+                var joint = Path()
+                joint.move(to: CGPoint(x: x, y: 0))
+                joint.addLine(to: CGPoint(x: x, y: gap + 13))
+                joint.addQuadCurve(to: CGPoint(x: x + 6, y: gap + 19), control: CGPoint(x: x, y: gap + 19))
+                joint.addLine(to: CGPoint(x: x + 9, y: gap + 19))
+                context.stroke(joint, with: .color(highlight ? Theme.nexAgentWarn : Theme.muted.opacity(0.43)), lineWidth: 1.25)
+            }
+            .padding(.top, -gap)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
     private struct PhoneStatus {
         let text: String
         let color: Color
@@ -2691,6 +2730,7 @@ struct AgentSessionList: View {
             .padding(.leading, child ? 4 : 10).padding(.vertical, child ? 7 : 11)
             .frame(maxWidth: .infinity, minHeight: child ? 48 : 64, alignment: .leading)
             .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
             .accessibilityLabel((child ? "第\(depth + 1)级，" : "") + "\(title)，\(agentName(session.engine))，\(status.text)")
             .accessibilityValue([metadata, time, line ?? ""].filter { !$0.isEmpty }.joined(separator: "，"))
             .privacySensitive()
@@ -2740,13 +2780,11 @@ struct AgentSessionList: View {
         let autoOpen = !query.isEmpty || forceOpen
         let folded = !autoOpen && isClosed(branchNodeId)
         let metadata = [phoneAccount(session), role, context].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-        let firstIndent: CGFloat = typeSize.isAccessibilitySize ? 22 : 38
-        // Align the next rail with the child icon. Compress deeper nesting before it crowds the title.
-        let step: CGFloat = typeSize.isAccessibilitySize ? 14 : 26
-        let indent = depth == 0 ? 0 : firstIndent + (depth > 1 ? step : 0) + CGFloat(min(max(depth - 2, 0), 2)) * 11
-        let gap: CGFloat = byTime ? WorkspaceDirectory.gap : 2
         let highlight = depth > 0 && waiting
-        let styled = HStack(spacing: 0) {
+        let lines = PhoneBranchLines(depth: depth, guides: guides, gap: byTime ? WorkspaceDirectory.gap : 2,
+                                     highlight: highlight, compact: typeSize.isAccessibilitySize)
+        let indent = lines.indent(depth)
+        let styled = HStack(spacing: 6) {
             Button { onSelect(session.key) } label: {
                 PhoneSessionLabel(
                     model: model, session: session, title: title, status: status, tone: effectiveTone,
@@ -2782,7 +2820,7 @@ struct AgentSessionList: View {
                 UnevenRoundedRectangle(topLeadingRadius: start, bottomLeadingRadius: end,
                                        bottomTrailingRadius: end, topTrailingRadius: start)
                     .fill(Theme.ink.opacity(depth > 0 ? 0.029 : 0.046))
-                    .padding(.top, depth > 0 ? -gap : 0)
+                    .padding(.top, depth > 0 ? -lines.gap : 0)
             }
             if isSelected || highlight {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -2791,24 +2829,7 @@ struct AgentSessionList: View {
                     .padding(.trailing, 6)
             }
         }
-        .overlay(alignment: .leading) {
-            if depth > 0 {
-                ForEach(guides, id: \.self) { level in
-                    Rectangle().fill(Theme.muted.opacity(0.38)).frame(width: 1)
-                        .padding(.leading, firstIndent + (level > 1 ? step : 0) + CGFloat(max(level - 2, 0)) * 11 - 11.5)
-                        .padding(.top, level == depth ? 13 : -gap).allowsHitTesting(false)
-                }
-                Path { path in
-                    let x = indent - 11
-                    path.move(to: CGPoint(x: x, y: -gap))
-                    path.addLine(to: CGPoint(x: x, y: 13))
-                    path.addQuadCurve(to: CGPoint(x: x + 6, y: 19), control: CGPoint(x: x, y: 19))
-                    path.addLine(to: CGPoint(x: x + 9, y: 19))
-                }
-                .stroke(highlight ? Theme.nexAgentWarn : Theme.muted.opacity(0.48), lineWidth: 1.25)
-                .allowsHitTesting(false)
-            }
-        }
+        .overlay { if depth > 0 { lines } }
         #else
         let status: String = {
             switch badge {

@@ -1240,7 +1240,7 @@ struct AgentSessionDetail: View {
     #endif
 
     /// Top-right floating workspace/team overlay matching Android & Web `.na-workspace-layer`.
-    private func floatingWorkspaceLayer<Card: View>(compact: Bool, @ViewBuilder card: () -> Card) -> some View {
+    private func floatingWorkspaceLayer<Card: View>(compact: Bool, @ViewBuilder card: @escaping () -> Card) -> some View {
         let topInset: CGFloat = compact ? 8 : 12
         let trailingInset: CGFloat = compact ? 9 : 14
         return GeometryReader { geo in
