@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseCliSessionWire } from "../../../shared/cli-agents.ts";
 import { parseTranscriptEdges } from "./claude.ts";
-import { claudeUsed, claudeWindow, codexContext, resetContextSettings } from "./context-usage.ts";
+import { cacheHitRate, claudeCacheHitRate, claudeUsed, claudeWindow, codexContext, resetContextSettings } from "./context-usage.ts";
 
 const dirs: string[] = [];
 const temp = () => { const dir = mkdtempSync(path.join(os.tmpdir(), "cli-context-")); dirs.push(dir); return dir; };
@@ -17,10 +17,24 @@ describe("context usage", () => {
     expect(claudeUsed({ input_tokens: "x" })).toBe(0);
   });
 
+  it("counts only valid cached input and includes Claude cache writes in the denominator", () => {
+    expect(cacheHitRate(0, 100)).toBe(0);
+    expect(cacheHitRate(100, 100)).toBe(1);
+    expect(cacheHitRate(0, 0)).toBeUndefined();
+    expect(cacheHitRate(101, 100)).toBeUndefined();
+    expect(claudeCacheHitRate({ input_tokens: 10, cache_creation_input_tokens: 30, cache_read_input_tokens: 60, output_tokens: 15 })).toBe(0.6);
+    expect(claudeCacheHitRate({ input_tokens: 100 })).toBeUndefined();
+  });
+
   it("reads Codex's last request and window from token_count", () => {
     expect(codexContext({ type: "token_count", info: { last_token_usage: { input_tokens: 144266, output_tokens: 450, total_tokens: 144716 }, model_context_window: 475000 } }))
       .toEqual({ used: 144716, window: 475000 });
     expect(codexContext({ type: "token_count", info: null })).toBeUndefined();
+    expect(codexContext({ info: {
+      total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, total_tokens: 1500 },
+      last_token_usage: { input_tokens: 100, cached_input_tokens: 99, output_tokens: 20 },
+    } })).toEqual({ used: 120, cacheHitRate: 0.8 });
+    expect(codexContext({ info: { last_token_usage: { input_tokens: 20, cached_input_tokens: 30 } } })).toEqual({ used: 20 });
   });
 
   it("takes Claude's window from the settings, the env cap or a 1M default model, else 200K", () => {
@@ -73,11 +87,27 @@ describe("context usage", () => {
     writeFileSync(file, lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
     const entry = await parseTranscriptEdges(file, "s1", 4096, Date.now());
     expect(entry?.contextUsed).toBe(5100);
+    expect(entry?.model).toBe("claude-opus-5-5");
+    expect(entry?.cacheHitRate).toBe(5000 / 5010);
+    const boundary = { type: "system", subtype: "compact_boundary", compactMetadata: { postTokens: 1500 } };
+    const compacted = [...lines, boundary].map((line) => JSON.stringify(line)).join("\n") + "\n";
+    writeFileSync(file, compacted);
+    const next = await parseTranscriptEdges(file, "s1", Buffer.byteLength(compacted), Date.now());
+    expect(next?.contextUsed).toBe(1500);
+    expect(next?.cacheHitRate).toBeUndefined();
   });
 
   it("travels on the session row, and a usage the other side cannot read drops only itself", () => {
     const row = { engine: "claude", nativeId: "s1", configDir: "", cwd: "/w", title: "t", state: "idle", lastActivityAt: 1 };
     expect(parseCliSessionWire({ ...row, context: { used: 5100, window: 200000 } })?.context).toEqual({ used: 5100, window: 200000 });
+    for (const cacheHitRate of [0, 0.5, 1]) {
+      const context = { used: 5100, window: 200000, cacheHitRate };
+      expect(parseCliSessionWire({ ...row, context })?.context).toEqual(context);
+    }
+    for (const cacheHitRate of [-1, 1.1, "90%", NaN]) {
+      const context = { used: 5100, window: 200000, cacheHitRate };
+      expect(parseCliSessionWire({ ...row, context })?.context).toEqual({ used: 5100, window: 200000 });
+    }
     const odd = parseCliSessionWire({ ...row, context: { used: -1 } });
     expect(odd).not.toBeNull();
     expect(odd?.context).toBeUndefined();

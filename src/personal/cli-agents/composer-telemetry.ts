@@ -1,5 +1,3 @@
-// Live composer telemetry: combines TokenDance quota/overview snapshots with
-// per-session TTFT and live output TPS.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CliEngine, CliItem, CliSessionKey, CliSessionState, CliSessionView } from "../../../shared/cli-agents";
 import type {
@@ -233,20 +231,14 @@ export function deriveHistoricalTurnMetrics(_items: readonly CliItem[]) {
   return { ttftMs: null, recentTps: null, avgTps: null, streaming: false };
 }
 
-/** Warm the exact same unfiltered queries the dashboard opens. The seven-day
- * fallback only supplies composer metrics, never the dashboard's today value. */
+/** Reuse the dashboard queries for the activity calendar and account quotas. */
 export function useWorkspaceTelemetry(enabled: boolean): WorkspaceTelemetryState {
   const cache = useStatsCache();
   const day = useStatsToday();
   const todayQuery = useMemo(() => ({ range: "today" as const, tzOffsetMinutes: -new Date().getTimezoneOffset() }), [day]);
-  const weekQuery = useMemo(() => ({ ...todayQuery, range: "7d" as const }), [todayQuery]);
   const today = useStatsRequest(cache.overview, enabled, day, todayQuery);
   const quotas = useStatsRequest(cache.quotas, enabled, day);
-  const summary = today.data?.summary;
-  const needsWeek = Boolean(today.data?.configured && (!summary ||
-    (summary.cacheHitRate.value == null && (summary.outputTps.p50 ?? summary.outputTps.value) == null)));
-  const week = useStatsRequest(cache.overview, enabled && needsWeek, day, weekQuery);
-  const overview = needsWeek ? week.data ?? today.data : today.data;
+  const overview = today.data;
 
   // A completed turn is an automatic refresh and respects the same deadlines as polling.
   const refresh = useCallback(() => {
@@ -371,7 +363,7 @@ export function useSessionTurnMetrics(
 export function composeTelemetry(
   workspace: WorkspaceTelemetryState | undefined,
   turn: SessionTurnMetrics | undefined,
-  session: Pick<CliSessionView, "engine" | "deviceId" | "telemetry" | "online" | "state">,
+  session: Pick<CliSessionView, "engine" | "deviceId" | "context" | "telemetry" | "online" | "state">,
 ): ComposerTelemetryData | undefined {
   const { engine, deviceId, telemetry: sessionTelemetry } = session;
   const response = workspace?.quotas;
@@ -383,11 +375,8 @@ export function composeTelemetry(
   const quotaMessage = workspace?.quotaDenied ? "无权查看额度"
     : failed ? (accounts.length ? "刷新失败" : "额度读取失败") : undefined;
 
-  const summary = workspace?.overview?.configured ? workspace.overview.summary : undefined;
-  const rawCache = summary?.cacheHitRate?.value;
-  const cacheHitRate = typeof rawCache === "number" && Number.isFinite(rawCache)
-    ? Math.max(0, Math.min(100, rawCache <= 1 ? rawCache * 100 : rawCache))
-    : null;
+  const rate = session.context?.cacheHitRate;
+  const cacheHitRate = typeof rate === "number" && rate >= 0 && rate <= 1 ? rate * 100 : null;
 
   // Once the executor reports a stream end, a delayed transcript update must not revive it.
   let liveTps: number | null = null;

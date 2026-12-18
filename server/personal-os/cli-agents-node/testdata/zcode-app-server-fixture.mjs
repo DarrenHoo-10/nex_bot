@@ -163,7 +163,8 @@ function finishTurn(session, responseText) {
   }
   persistMessage(session.id, "assistant", responseText);
   if (session.subscribed) {
-    emit(session.id, "turn.completed", { response: responseText, tokenCount: 420, usage: { total: 420 } });
+    // The completion counters span all model calls, including compaction.
+    emit(session.id, "turn.completed", { response: responseText, tokenCount: 3862766, usage: { total: 3862766 } });
   }
 }
 

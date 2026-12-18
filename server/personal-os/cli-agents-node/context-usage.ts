@@ -8,11 +8,26 @@ type Rec = Record<string, unknown>;
 const rec = (value: unknown): Rec | undefined => (value && typeof value === "object" && !Array.isArray(value) ? (value as Rec) : undefined);
 const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0);
 
+export function cacheHitRate(read: unknown, input: unknown): number | undefined {
+  return typeof read === "number" && Number.isSafeInteger(read) && read >= 0 &&
+    typeof input === "number" && Number.isSafeInteger(input) && input > 0 && read <= input ? read / input : undefined;
+}
+
 /** A Claude assistant record's `message.usage`: everything the request carried, plus what it wrote, which the next one carries. */
 export function claudeUsed(usage: unknown): number {
   const u = rec(usage);
   if (!u) return 0;
   return count(u.input_tokens) + count(u.cache_creation_input_tokens) + count(u.cache_read_input_tokens) + count(u.output_tokens);
+}
+
+export function claudeCacheHitRate(usage: unknown): number | undefined {
+  const u = rec(usage);
+  if (!u) return undefined;
+  // Anthropic reports uncached, written and read input as disjoint counters.
+  const { input_tokens: input, cache_creation_input_tokens: written = 0, cache_read_input_tokens: read } = u;
+  if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0 ||
+    typeof written !== "number" || !Number.isSafeInteger(written) || written < 0 || typeof read !== "number") return undefined;
+  return cacheHitRate(read, input + written + read);
 }
 
 export function claudeCompactUsage(metadata: unknown) {
@@ -28,7 +43,9 @@ export function codexContext(payload: unknown): CliContextUsage | undefined {
   const used = count(last.total_tokens) || count(last.input_tokens) + count(last.output_tokens);
   if (!used) return undefined;
   const window = count(info?.model_context_window);
-  return { used, ...(window ? { window } : {}) };
+  const total = rec(info?.total_token_usage);
+  const rate = cacheHitRate(total?.cached_input_tokens, total?.input_tokens) ?? cacheHitRate(last.cached_input_tokens, last.input_tokens);
+  return { used, ...(window ? { window } : {}), ...(rate !== undefined ? { cacheHitRate: rate } : {}) };
 }
 
 const settingsCache = new Map<string, { mtimeMs: number; value: Rec | null }>();

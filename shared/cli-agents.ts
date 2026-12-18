@@ -218,9 +218,8 @@ export function isCliKey(value: unknown): value is CliSessionKey {
 // ---------------------------------------------------------------------------
 // Sessions
 
-/** What a device sends for one session. Never a local file path. */
-/** How full a session's context is: the tokens its last request carried, and the window when known. */
-export interface CliContextUsage { used: number; window?: number }
+/** The last request's token count and its model window. Cache hits are a fraction of this session's input (0–1). */
+export interface CliContextUsage { used: number; window?: number; cacheHitRate?: number }
 
 /** Verified streaming throughput & first-token latency observed by the local executor. */
 export interface CliSessionTelemetry {
@@ -233,6 +232,7 @@ export interface CliSessionTelemetry {
   sampleCount?: number;
 }
 
+/** What a device sends for one session. Never a local file path. */
 export interface CliSessionWire {
   engine: CliEngine;
   nativeId: string;
@@ -1821,7 +1821,10 @@ function sessionWire(value: unknown): CliSessionWire {
 
 const TOKENS_MAX = 100_000_000;
 function contextUsage(o: Rec): CliContextUsage {
-  return pick({ used: int(o.used, 1, TOKENS_MAX), window: optInt(o, "window", 1, TOKENS_MAX) });
+  return pick({
+    used: int(o.used, 1, TOKENS_MAX), window: optInt(o, "window", 1, TOKENS_MAX),
+    cacheHitRate: guard(() => optFinite(o, "cacheHitRate", 0, 1)) ?? undefined,
+  });
 }
 
 function optFinite(o: Rec, key: string, min: number, max: number): number | undefined {
