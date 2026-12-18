@@ -493,6 +493,7 @@ export class CliAgentBridge {
       findCli: (engine) => this.findCli(engine),
       env: options.env,
       platform: this.platform,
+      systemProxy: options.systemProxy,
       onUpdate: (flow) => {
         this.sendJson({ type: "cli.auth", flow });
       },
