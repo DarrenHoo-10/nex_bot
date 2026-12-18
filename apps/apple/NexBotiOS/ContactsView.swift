@@ -112,7 +112,13 @@ struct ContactsView: View {
             guard isWide, CliLaunches.isLaunchKey(previous), agentAutoFocusKey == previous else { return }
             agentAutoFocusKey = next
         }
-        .sheet(isPresented: $nav.showMenu) { AccountMenu(model: model, nav: nav) }
+        .sheet(isPresented: $nav.showMenu) {
+            if isWide {
+                AccountMenu(model: model, nav: nav)
+            } else {
+                MeView(model: model, workspace: workspace, agents: agents, asSheet: true)
+            }
+        }
         .sheet(item: $groupTarget) { NativeGroupPanel(workspace: workspace, target: $0) }
         .sheet(isPresented: $showCreateHub, onDismiss: {
             if let id = pendingCreatedGroupID {
@@ -531,18 +537,12 @@ struct ContactsView: View {
 
     private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
         HStack(spacing: 4) {
-            Button { nav.selectTab(tab == .me ? nav.lastWorkspace : .me) } label: {
-                Group {
-                    if tab == .me {
-                        Image(systemName: "chevron.left").font(.system(size: 17, weight: .medium))
-                    } else {
-                        AccountAvatar(size: 30, initial: accountInitial(workspace), connected: workspace.connection == .connected)
-                    }
-                }
-                .frame(width: 44, height: 44).contentShape(Rectangle())
+            Button { nav.showMenu = true } label: {
+                AccountAvatar(size: 30, initial: accountInitial(workspace), connected: workspace.connection == .connected)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .iosTonePress(.icon)
-            .accessibilityLabel(tab == .me ? "返回工作区" : "我的")
+            .accessibilityLabel("我的")
             Spacer(minLength: 0)
             PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
                 if $0 != tab { nav.selectTab($0) }

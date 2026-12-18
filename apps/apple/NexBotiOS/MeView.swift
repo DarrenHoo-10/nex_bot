@@ -6,7 +6,9 @@ struct MeView: View {
     let model: AppModel
     let workspace: WorkspaceStore
     let agents: CliAgentsModel
+    var asSheet: Bool = false
     @Environment(Navigation.self) private var nav
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
     @State private var confirmLogout = false
@@ -30,17 +32,32 @@ struct MeView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: asSheet ? 10 : 14) {
                 profileCard
+                shortcutsCard
                 actionCard
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 24)
+            .padding(.top, asSheet ? 18 : 12)
+            .padding(.bottom, asSheet ? 16 : 24)
             .frame(maxWidth: 520)
             .frame(maxWidth: .infinity)
         }
-        .background(Theme.canvas)
+        .scrollBounceBehavior(.basedOnSize)
+        .background(asSheet ? Color.clear : Theme.canvas)
+        .presentationDetents(asSheet ? [.height(560), .large] : [.large])
+        .presentationDragIndicator(asSheet ? .visible : .hidden)
+        .presentationCornerRadius(IOSToneRadius.xl)
+        .presentationBackground {
+            if !asSheet || reduceTransparency {
+                Theme.canvas
+            } else {
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial)
+                    Theme.canvas.opacity(0.84)
+                }
+            }
+        }
         .sheet(isPresented: $confirmLogout) {
             LogoutConfirmationSheet(model: model, isPresented: $confirmLogout)
         }
@@ -49,31 +66,70 @@ struct MeView: View {
         }
     }
 
+    private var onlineDeviceCount: Int {
+        let managed = workspace.managedDevices.filter { $0.online && $0.isComputer }.count
+        if managed > 0 { return managed }
+        return workspace.state?.onlineDevices.count ?? 0
+    }
+
     private var profileCard: some View {
-        HStack(spacing: 14) {
-            AccountAvatar(
-                size: 48,
-                initial: accountInitial(workspace),
-                agentMode: false,
-                connected: workspace.connection == .connected
-            )
-            VStack(alignment: .leading, spacing: 4) {
-                Text(accountName(workspace))
-                    .font(.headline)
-                    .foregroundStyle(Theme.foreground)
-                    .lineLimit(1)
-                Text(workspace.connection == .connected ? "在线" : "正在重新连接…")
-                    .font(.caption)
+        Button {
+            nav.openSettings(.account, direct: true)
+        } label: {
+            HStack(spacing: 14) {
+                AccountAvatar(
+                    size: 48,
+                    initial: accountInitial(workspace),
+                    agentMode: false,
+                    connected: workspace.connection == .connected
+                )
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(accountName(workspace))
+                        .font(.headline)
+                        .foregroundStyle(Theme.foreground)
+                        .lineLimit(1)
+                    Text(workspace.connection == .connected ? "在线 · 账号与登录设备" : "正在重新连接…")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.muted)
             }
-            Spacer(minLength: 0)
+            .padding(16)
+            .contentShape(Rectangle())
         }
-        .padding(16)
+        .iosTonePress(.row)
         .cardStyle()
     }
 
-    private var actionCard: some View {
+    private var shortcutsCard: some View {
         VStack(spacing: 0) {
+            row(
+                icon: SettingsCategory.devices.icon,
+                title: SettingsCategory.devices.rawValue,
+                trailing: onlineDeviceCount > 0 ? .value("\(onlineDeviceCount) 台在线") : .chevron
+            ) {
+                nav.openSettings(.devices, direct: true)
+            }
+            Divider().overlay(Theme.hairline).padding(.leading, 58)
+            row(
+                icon: SettingsCategory.stats.icon,
+                title: SettingsCategory.stats.rawValue,
+                trailing: .chevron
+            ) {
+                nav.openSettings(.stats, direct: true)
+            }
+            Divider().overlay(Theme.hairline).padding(.leading, 58)
+            row(
+                icon: SettingsCategory.connectors.icon,
+                title: SettingsCategory.connectors.rawValue,
+                trailing: .chevron
+            ) {
+                nav.openSettings(.connectors, direct: true)
+            }
+            Divider().overlay(Theme.hairline).padding(.leading, 58)
             row(
                 icon: "gearshape",
                 title: "设置",
@@ -81,7 +137,13 @@ struct MeView: View {
             ) {
                 nav.openSettings()
             }
-            Divider().overlay(Theme.hairline).padding(.leading, 58)
+        }
+        .padding(6)
+        .cardStyle()
+    }
+
+    private var actionCard: some View {
+        VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
                     rowIcon(appearanceIcon, danger: false)

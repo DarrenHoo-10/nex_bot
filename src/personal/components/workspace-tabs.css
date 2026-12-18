@@ -355,14 +355,27 @@
   display: flex;
   align-items: center;
   gap: 14px;
+  width: 100%;
   padding: 18px 20px;
   border-radius: 18px;
   background: var(--card);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-card);
+  text-align: left;
+  color: inherit;
 }
 
-.rk-workspace .me-avatar {
+.me-profile-card.is-clickable {
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.me-profile-card.is-clickable:hover {
+  background: color-mix(in srgb, var(--foreground) 2.5%, var(--card));
+}
+
+.rk-workspace .me-avatar,
+.me-sheet .me-avatar {
   width: 48px;
   height: 48px;
   flex: 0 0 48px;
@@ -401,13 +414,14 @@
   box-shadow: var(--shadow-card);
 }
 
-.rk-workspace .me-menu-row {
+.rk-workspace .me-menu-row,
+.me-sheet .me-menu-row {
   display: flex;
   align-items: center;
   justify-content: flex-start;
   gap: 12px;
   width: 100%;
-  min-height: 50px;
+  min-height: 48px;
   padding: 10px 12px;
   border: 0;
   border-radius: 12px;
@@ -416,11 +430,21 @@
   font-size: 14px;
   font-weight: 500;
   text-align: left;
+  cursor: pointer;
   transition: background-color 140ms ease;
 }
 
-.rk-workspace .me-menu-row:hover {
+.rk-workspace .me-menu-row:hover,
+.me-sheet .me-menu-row:hover {
   background: var(--wash, var(--secondary));
+}
+
+.me-sheet .me-menu-appearance {
+  cursor: default;
+}
+
+.me-sheet .me-menu-appearance:hover {
+  background: transparent;
 }
 
 .me-menu-icon {
@@ -453,13 +477,81 @@
   background: var(--border);
 }
 
-.rk-workspace .me-menu-danger {
+.rk-workspace .me-menu-danger,
+.me-sheet .me-menu-danger {
   color: var(--destructive, #dc2626);
 }
 
 .me-menu-danger .me-menu-icon {
   color: var(--destructive, #dc2626);
   background: color-mix(in srgb, var(--destructive, #dc2626) 10%, transparent);
+}
+
+/* Mobile bottom sheet variant (Scheme C) */
+.me-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.42);
+  animation: me-sheet-fade 160ms ease-out;
+}
+
+.nex-app-shell[data-dark="1"] .me-sheet-backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.me-sheet {
+  width: 100%;
+  max-width: 520px;
+  max-height: 86dvh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px calc(18px + env(safe-area-inset-bottom, 0px));
+  border-radius: 22px 22px 0 0;
+  background: var(--background, var(--na-bg, #f5f6f5));
+  color: var(--foreground);
+  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.22);
+  animation: me-sheet-up 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.me-sheet .me-page-inner {
+  gap: 10px;
+  max-width: 100%;
+}
+
+.me-sheet .me-profile-card {
+  padding: 14px 16px;
+}
+
+.me-sheet-grabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong, rgba(128, 128, 128, 0.35));
+  flex: none;
+}
+
+@keyframes me-sheet-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes me-sheet-up {
+  from { transform: translateY(28px); opacity: 0.92; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .me-sheet-backdrop,
+  .me-sheet {
+    animation: none;
+  }
 }
 
 /* ---------- Unified directory toolbar (shared by desktop & mobile, Bot & Agent) ---------- */

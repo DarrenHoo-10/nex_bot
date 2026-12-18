@@ -401,6 +401,7 @@ export function AgentDesktop() {
   const [settingsDetailOpen, setSettingsDetailOpen] = useState(() => page === "settings");
   const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
   const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library" | "me">("agent");
+  const [meSheetOpen, setMeSheetOpen] = useState(false);
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const openSettings = (category?: SettingsCategory, statsDate: string | null = null) => {
     // A heatmap date belongs to this navigation, not the next visit to Settings.
@@ -493,6 +494,7 @@ export function AgentDesktop() {
   }, [wide, page]);
   // Desktop has no 我的 page: its account menu lives at the bottom of the sidebar.
   useEffect(() => { if (wide && page === "me") setPage("agent"); }, [wide, page]);
+  useEffect(() => { if (wide && meSheetOpen) setMeSheetOpen(false); }, [wide, meSheetOpen]);
   type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
@@ -783,6 +785,7 @@ export function AgentDesktop() {
     const back = () => {
       if (page === "cli" && agentSection) return;
       if (closeTopLayer()) return;
+      if (meSheetOpen) { setMeSheetOpen(false); return; }
       if (dialog) { setDialog(null); return; }
       if (preview) { setPreview(undefined); return; }
       if (page === "library") {
@@ -819,7 +822,7 @@ export function AgentDesktop() {
       window.removeEventListener("nex-android-agent", select);
       window.removeEventListener("nex-download-error", downloadError);
     };
-  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings]);
+  }, [dialog, preview, detail, page, sidebarOpen, wide, settingsDetailOpen, settingsDirectOpen, closeSettings, meSheetOpen]);
   const memoryVersions = useRef(new Map<string, string>()), messagesRef = useRef(messages);
   messagesRef.current = messages;
   const transcriptScroll = useTranscriptScroll({
@@ -2247,9 +2250,9 @@ export function AgentDesktop() {
       ? "agent"
       : "bot";
   const selectTab = (tab: WorkspaceTab) => {
-    if (tab === "bot") navigate("agent");
-    else if (tab === "agent") navigate("cli");
-    else navigate("me");
+    if (tab === "bot") { setMeSheetOpen(false); navigate("agent"); }
+    else if (tab === "agent") { setMeSheetOpen(false); navigate("cli"); }
+    else setMeSheetOpen((open) => !open);
   };
   const showBottomTabs = showingAgentWorkspace ? page !== "settings" : page === "me" || (sidebarOpen && page !== "library");
   // Desktop: Bot | Agent tops the sidebar and the account row closes it; there is no separate 我的 page.
@@ -2324,7 +2327,7 @@ export function AgentDesktop() {
         : page === "me" ? <>
           {desktop?.mode === "client" && desktop.platform !== "android" ? <header className="me-window-bar" aria-hidden="true"/> : null}
           {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
-          <MePage userName={userDisplayName} connected={connected} theme={themePreference} onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
+          <MePage userName={userDisplayName} connected={connected} onlineDevices={state.onlineDevices.length} theme={themePreference} onSettings={(category) => openSettings(category)} onTheme={chooseTheme} onLogout={signOut}/>
         </> : <>
       <header>
         <div className="header-side"><button className="icon-button mobile-menu" aria-label="展开联系人列表" onClick={() => setSidebarOpen(true)}><PanelLeft size={19}/></button></div>
@@ -2614,6 +2617,25 @@ export function AgentDesktop() {
           tabs={wide ? undefined : { active: activeTab, hidden: !showBottomTabs, showAgent: agentSection, botUnread, agentWaiting, userName: userDisplayName, connected, onSelect: selectTab,
             onCreate: activeTab === "agent" ? () => agentCreateRef.current?.() : activeTab === "bot" ? () => setDialog("create-menu") : undefined,
             createLabel: activeTab === "agent" ? "新建会话" : "新建" }}/>
+        {!wide && meSheetOpen ? (
+          <MePage
+            asSheet
+            userName={userDisplayName}
+            connected={connected}
+            onlineDevices={state.onlineDevices.length}
+            theme={themePreference}
+            onSettings={(category) => {
+              setMeSheetOpen(false);
+              openSettings(category);
+            }}
+            onTheme={chooseTheme}
+            onLogout={() => {
+              setMeSheetOpen(false);
+              signOut();
+            }}
+            onClose={() => setMeSheetOpen(false)}
+          />
+        ) : null}
       </div>
     </StatsCacheContext.Provider>
   );
