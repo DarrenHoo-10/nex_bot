@@ -485,7 +485,6 @@ struct AgentTelemetryControl: View {
 
     private func telemetryPill<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         Button {
-            onPulse()
             toggle()
         } label: {
             HStack(spacing: 3, content: content)

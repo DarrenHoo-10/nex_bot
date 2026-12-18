@@ -247,7 +247,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const running=session.online&&session.state==="running"&&!draft;
   const context=draft||starter?undefined:session.context;
   const [sentAt,setSentAt]=useState(0);
-  const [localCelebrate,setLocalCelebrate]=useState(0);
   const active=!draft && (running||!!steerQuestionId||interruptWaiting||(!!review&&sentAt>Date.now()-9000));
   const [dictating, setDictating] = useState(false);
   const localInput = useRef<HTMLTextAreaElement>(null);
@@ -650,7 +649,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   return (
     <form ref={formRef} className="cli-composer na-message-box message-composer" data-testid="cli-composer" data-running={running ? "1" : undefined} onSubmit={(event) => { event.preventDefault(); void submit(); }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => { if (!event.dataTransfer?.files?.length) return; event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
       {!draft && !starter && companionsEnabled !== false ? (
-        <PixelCompanions running={running} celebrateNonce={(celebrateNonce ?? 0) + localCelebrate} />
+        <PixelCompanions running={running} celebrateNonce={celebrateNonce ?? 0} />
       ) : null}
       <input type="file" hidden multiple ref={picker} aria-label="选择附件" onChange={e=>{
         const files=Array.from(e.currentTarget.files||[]);e.currentTarget.value="";addFiles(files);
@@ -890,7 +889,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
               telemetry={telemetry} selectedQuotaId={selectedQuotaId}
               panelOpen={panel === "context"}
               onTogglePanel={() => setPanel(panel === "context" ? null : "context")}
-              onPulse={() => setLocalCelebrate((n) => n + 1)}
             />
           )}
           {draft||starter ? null : <button type="button" className="na-context" data-panel-trigger="context" aria-label="上下文用量" title={contextSummary(context)} data-level={contextLevel(context)} aria-expanded={panel==="context"} onClick={()=>setPanel(panel==="context"?null:"context")}><ContextRing usage={context}/>{contextShare(context) !== null ? <span className="na-context-pct">{Math.round(contextShare(context)! * 100)}%</span> : null}</button>}

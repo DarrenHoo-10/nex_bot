@@ -4726,19 +4726,6 @@
   .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-pill[data-tone="exhaust"] strong {
     color: var(--na-danger, #dc2626);
   }
-  .na-stage .cli-app .na-message-box .cli-composer-actions button.na-tel-pill.is-burst::after {
-    content: "";
-    position: absolute;
-    inset: -5px;
-    border-radius: 12px;
-    border: 2px dashed color-mix(in srgb, var(--na-accent) 78%, var(--na-accent-2, #38bdf8));
-    pointer-events: none;
-    animation: na-pill-burst 440ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
-  }
-  @keyframes na-pill-burst {
-    0% { opacity: 0.95; transform: scale(0.86); }
-    100% { opacity: 0; transform: scale(1.24); }
-  }
   .na-stage .cli-app .na-tel-k {
     color: var(--na-muted);
     font-weight: 500;
@@ -5442,8 +5429,7 @@
     :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pets[data-running] .na-pet,
     :is(.na-stage .cli-app, .rk-workspace .conversation-input) .na-pet-plus,
     .na-stage .cli-app .na-tube-meniscus,
-    .na-stage .cli-app .na-tube-bubble,
-    .na-stage .cli-app .na-tel-pill.is-burst::after {
+    .na-stage .cli-app .na-tube-bubble {
       animation: none;
     }
   }
