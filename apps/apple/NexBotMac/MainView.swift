@@ -8,6 +8,7 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @Environment(ContactPreferences.self) private var preferences
     @Environment(LocalDeviceController.self) private var device
+    @Environment(\.openWindow) private var openWindow
     @State private var agents: CliAgentsModel
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
@@ -272,6 +273,9 @@ struct MainView: View {
             }
         }
         .agentMultiSessionActions(agentMultiActions)
+        .environment(\.agentOpenFloat) { key in
+            FloatingPanelController.shared.open(key: key, hideMain: true)
+        }
     }
 
     var body: some View {
@@ -323,6 +327,7 @@ struct MainView: View {
             if !visible { ui.libraryItemID = nil }
         }
         .logoutConfirmation(isPresented: Bindable(ui).logoutConfirmOpen) {
+            FloatingPanelController.shared.close()
             AppUpdater.shared.stop()
             await device.stop(revoke: true)
             await model.logout()
@@ -336,6 +341,11 @@ struct MainView: View {
             let store = pinnedSessions
             agents.onSessionRekey = { [weak store] oldKey, newKey in
                 store?.rekey(from: oldKey, to: newKey)
+                FloatingPanelController.shared.rekey(from: oldKey, to: newKey)
+            }
+            FloatingPanelController.shared.attach(workspace: workspace, agents: agents, ui: ui) {
+                openWindow(id: "main")
+                NSApp.activate()
             }
             agents.onUnauthorized = {
                 Task {
@@ -364,6 +374,7 @@ struct MainView: View {
         }
         .onDisappear {
             if model.workspace !== workspace {
+                FloatingPanelController.shared.detachIfMatching(workspace)
                 agents.stop()
                 if ui.page == .library { ui.page = .conversation }
             }
@@ -400,7 +411,11 @@ struct MainView: View {
             }
         }
         .onChange(of: model.credential?.token) { old, new in
-            if new == nil { agents.stop(); return }
+            if new == nil {
+                FloatingPanelController.shared.close()
+                agents.stop()
+                return
+            }
             if old != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {
                 agents.reconnect(force: true)
             }

@@ -114,6 +114,7 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        FloatingPanelController.shared.close()
         guard LocalDeviceController.shared.isRunning else { return .terminateNow }
         Task { @MainActor in
             await LocalDeviceController.shared.shutdown()

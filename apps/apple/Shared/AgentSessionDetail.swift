@@ -280,10 +280,23 @@ private struct AgentGuidanceAlert: ViewModifier {
     }
 }
 
+/// Opens a CLI session inside the macOS floating panel (nil on iOS).
+private struct AgentOpenFloatKey: EnvironmentKey {
+    static var defaultValue: (@MainActor (CliSessionKey) -> Void)? { nil }
+}
+
+extension EnvironmentValues {
+    var agentOpenFloat: (@MainActor (CliSessionKey) -> Void)? {
+        get { self[AgentOpenFloatKey.self] }
+        set { self[AgentOpenFloatKey.self] = newValue }
+    }
+}
+
 /// The session chat, workspace inspector and persistent remote terminal.
 struct AgentSessionDetail: View {
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.agentOpenFloat) private var agentOpenFloat
     #endif
     @State private var detailVisible = false
     @Environment(\.scenePhase) private var scenePhase
@@ -291,6 +304,7 @@ struct AgentSessionDetail: View {
     let workspace: WorkspaceStore
     let key: CliSessionKey
     var autoFocusComposer: Bool = false
+    var compact: Bool = false
     let openAssistant: (String) -> Void
     /// The session continues under another key (or user navigates to a lead/worker session).
     let onKeyChange: (CliSessionKey) -> Void
@@ -827,7 +841,9 @@ struct AgentSessionDetail: View {
         let conversationColumn = ZStack {
         VStack(spacing: 0) {
             #if os(macOS)
-            macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.flatMap(Self.launchStatus))
+            if !compact {
+                macHeader(session, attach: attach, teamRuns: teamRuns, sideCount: sideCount, status: launch.flatMap(Self.launchStatus))
+            }
             #endif
             ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
@@ -1007,7 +1023,7 @@ struct AgentSessionDetail: View {
                 onPreviewPastedCard: { openPastedTextPreview($0) },
                 discussionFocusRequest: discussionFocusRequest,
                 editingRevision: revision != nil,
-                onOpenInSide: usesSidePane && CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil ? { text in
+                onOpenInSide: !compact && usesSidePane && CliSessions.deviceBlocker(model.device(session.deviceId), engine: session.engine) == nil ? { text in
                     sideChatPrefill = text
                     openInspector(.sideChats)
                 } : nil,
@@ -1100,7 +1116,7 @@ struct AgentSessionDetail: View {
             }
         }()
         #if os(macOS)
-        return sidePaneLayout(conversationColumn, session: session, attach: attach, visible: sidePaneVisible)
+        return sidePaneLayout(conversationColumn, session: session, attach: attach, visible: !compact && sidePaneVisible)
         #else
         let regular = usesSidePane
         // iPhone swaps in a full page for execution details; iPad shows them in the side panel like the Mac.
@@ -1579,6 +1595,19 @@ struct AgentSessionDetail: View {
                     .buttonStyle(.plain)
                     .help("交给助手")
                     .accessibilityLabel("交给助手")
+                }
+
+                if let onOpenFloat = agentOpenFloat, !CliLaunches.isLaunchKey(key), !session.hidden, !model.isArchived(session) {
+                    Button { onOpenFloat(key) } label: {
+                        Image(systemName: "pip.enter")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("在悬浮窗中打开")
+                    .accessibilityLabel("在悬浮窗中打开")
                 }
 
                 Button {
