@@ -97,6 +97,30 @@ describe('Feishu durable routing and SDK boundary',()=>{
     f.channel.receiveMessage('cli_other', {...f.event('a'),header:{app_id:'cli_other'}});await settle();
     expect(f.send).toHaveBeenCalledTimes(4);
   });
+  it('keeps Markdown in one post paragraph and records the original text for follow-ups',async()=>{
+    const f=fixture();
+    f.channel.receiveMessage('cli_fake',f.event('om_md'));
+    await settle();
+    const text='**结果**\n- [说明](https://example.com)\n\n```ts\n  let x = 1;\n```';
+    f.publishReply('task-1',text);
+    await settle();
+    const posts=f.sent.filter(entry=>entry.method==='POST');
+    expect(posts).toHaveLength(1);
+    expect(posts[0].path).toBe('/open-apis/im/v1/messages/om_md/reply');
+    expect(posts[0].body.msg_type).toBe('post');
+    expect(JSON.parse(String(posts[0].body.content))).toEqual({zh_cn:{content:[[{tag:'md',text}]]}});
+    expect(f.store.get("SELECT msg_type,text_content FROM feishu_chat_history WHERE message_id='out-1'"))
+      .toEqual({msg_type:'post',text_content:text});
+  });
+  it('prefers the original Markdown over a flattened incoming post',async()=>{
+    const f=fixture();
+    const event=messageEvent({messageId:'om_rich',chatId:'chat',senderOpenId:'ou_owner',messageType:'post',
+      content:JSON.stringify({content:[[{tag:'text',text:'标题'}]]})});
+    Object.assign(event.event.message,{content_v2:JSON.stringify({content:[[{tag:'md',text:'**标题**'}]]})});
+    f.channel.receiveMessage('cli_fake',event);
+    await settle();
+    expect(f.send.mock.calls[0][1]).toBe('**标题**');
+  });
   it('joins child-before-root and isolates equal ids in other chats',async()=>{
     const f=fixture();f.channel.receiveMessage('cli_fake',f.event('child','chat','root'));await settle();
     const first=f.store.get("SELECT conversation_id FROM personal_feishu_messages WHERE message_id='child'")!;
