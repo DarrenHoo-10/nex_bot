@@ -586,6 +586,54 @@ final class CliAgentsModelTests: XCTestCase {
         r.model.stop()
     }
 
+    func testFailedSteerRefreshesThePendingEntry() async throws {
+        let r = await rig()
+        defer { r.model.stop() }
+        let key = "d1:claude:s1"
+        r.model.openSession(key)
+        await eventually { r.socket.sentTypes().contains("sub.session") }
+        r.socket.push(["type": "queue", "queue": ["sessionKey": key, "paused": false, "entries": [
+            ["id": "q1", "version": 1, "text": "check", "status": "pending"]
+        ]]])
+        await eventually { r.model.queues[key]?.entries.count == 1 }
+        let entry = try XCTUnwrap(r.model.queues[key]?.entries.first)
+        r.core.handle { request in
+            if request.path == "/api/cli-agents/queue/steer" { return .json(["error": "offline"], status: 503) }
+            return .json(["queue": ["sessionKey": key, "paused": false, "entries": [
+                ["id": "q1", "version": 3, "text": "check", "status": "pending"]
+            ]]])
+        }
+        do {
+            _ = try await r.model.steerQueued(entry, in: key, questionId: nil, interruptWaiting: false)
+            XCTFail("Expected the failed steer to be reported")
+        } catch {}
+        await eventually { r.model.queues[key]?.entries.first?.version == 3 }
+        XCTAssertEqual(r.model.queues[key]?.entries.first?.status, "pending")
+    }
+
+    func testUncertainQueueWithdrawalDoesNotLeaveADeliveredBubble() async throws {
+        let r = await rig()
+        defer { r.model.stop() }
+        let key = "d1:claude:s1"
+        r.model.openSession(key)
+        await eventually { r.socket.sentTypes().contains("sub.session") }
+        func push(_ entries: [[String: Any]]) {
+            r.socket.push(["type": "queue", "queue": ["sessionKey": key, "entries": entries, "paused": false]])
+        }
+        let local: [String: Any] = ["id": "local", "version": 3, "text": "one", "delivery": "queue", "status": "uncertain"]
+        let remote: [String: Any] = ["id": "remote", "version": 3, "text": "two", "delivery": "queue", "status": "uncertain"]
+        push([local, remote])
+        await eventually { r.model.queueAnchors[key]?.count == 2 }
+        push([local])
+        await eventually { r.model.queues[key]?.entries.count == 1 }
+        XCTAssertNil(r.model.queueAnchors[key]?["remote"])
+        let entry = try XCTUnwrap(r.model.queues[key]?.entries.first)
+        r.core.handle { _ in .json([:]) }
+        try await r.model.withdrawQueued(entry, in: key)
+        XCTAssertNil(r.model.queueAnchors[key]?["local"])
+        XCTAssertEqual(r.model.queues[key]?.entries, [])
+    }
+
     func testQuickReturnReusesStreamAndMemoryDoesNotSuppressFallback() async {
         let r = await rig { _ in .json(["sessions": [cliSessionJSON()], "teams": []]) }
         defer { r.model.stop() }

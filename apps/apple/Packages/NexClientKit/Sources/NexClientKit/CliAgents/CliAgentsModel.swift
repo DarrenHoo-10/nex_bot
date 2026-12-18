@@ -1290,7 +1290,9 @@ public final class CliAgentsModel {
         if compactRequests[key] != nil, queue.compactEntry != queues[key]?.compactEntry { compactRequests[key] = nil }
         let previous = queues[key]?.entries ?? []
         let waiting = Set(previous.filter { $0.status == "pending" || $0.status == "claimed" }.map(\.id))
-        var anchors = queueAnchors[key] ?? [:]
+        // Core omits withdrawn entries. A missing uncertain row has no delivery receipt.
+        let live = Set(queue.entries.map(\.id))
+        var anchors = (queueAnchors[key] ?? [:]).filter { $0.value.entry.status != "uncertain" || live.contains($0.key) }
         for entry in queue.entries where !entry.isHiddenInQueue {
             switch entry.status {
             case "claimed", "sent", "confirmed", "uncertain":
@@ -1319,12 +1321,40 @@ public final class CliAgentsModel {
         try await clientProvider().cliEditQueued(entry, text: text)
     }
 
-    public func withdrawQueued(_ entry: CliQueuedEntry) async throws {
-        try await clientProvider().cliWithdrawQueued(entry)
+    private func refreshQueue(_ key: CliSessionKey) {
+        guard let generation = openGeneration[key] else { return }
+        let previous = queues[key]
+        Task {
+            guard authorized, openGeneration[key] == generation,
+                  let snapshot = try? await clientProvider().cliQueue(key: key), snapshot.sessionKey == key,
+                  authorized, openGeneration[key] == generation, queues[key] == previous else { return }
+            receiveQueue(snapshot)
+        }
     }
 
-    public func steerQueued(_ entry: CliQueuedEntry, questionId: String?, interruptWaiting: Bool) async throws -> CliQueuedEntry {
-        try await clientProvider().cliSteerQueued(entry, questionId: questionId, interruptWaiting: interruptWaiting)
+    public func withdrawQueued(_ entry: CliQueuedEntry, in key: CliSessionKey) async throws {
+        let generation = openGeneration[key]
+        try await clientProvider().cliWithdrawQueued(entry)
+        guard openGeneration[key] == generation else { return }
+        queueAnchors[key]?[entry.id] = nil
+        if let queue = queues[key], queue.entries.contains(where: { $0.id == entry.id }) {
+            receiveQueue(CliSessionQueue(sessionKey: key, entries: queue.entries.filter { $0.id != entry.id },
+                                         paused: queue.paused, pauseReason: queue.pauseReason))
+            refreshQueue(key)
+        }
+    }
+
+    public func steerQueued(_ entry: CliQueuedEntry, in key: CliSessionKey, questionId: String?, interruptWaiting: Bool) async throws -> CliQueuedEntry {
+        let generation = openGeneration[key]
+        do {
+            let result = try await clientProvider().cliSteerQueued(entry, questionId: questionId, interruptWaiting: interruptWaiting)
+            if openGeneration[key] == generation, ["pending", "failed", "uncertain"].contains(result.status),
+               queues[key]?.entries.first(where: { $0.id == entry.id }) != result { refreshQueue(key) }
+            return result
+        } catch {
+            if openGeneration[key] == generation { refreshQueue(key) }
+            throw error
+        }
     }
 
     public func resumeQueue(_ key: CliSessionKey) async throws {
@@ -1700,7 +1730,6 @@ public final class CliAgentsModel {
         let fallback = CliModelCatalog(models: CliLaunches.fallbackModels[engine] ?? [])
         return (try? await loadModels(deviceId: deviceId, engine: engine, accountId: accountId)) ?? fallback
     }
-
 
     public func accounts(for deviceId: String, engine: CliEngine? = nil) -> [CliAccountView] {
         let all = device(deviceId)?.accounts ?? []

@@ -183,7 +183,6 @@ struct AgentSessionInfoCard: View {
             }
         }
         .background(Theme.nexAgentSurface)
-        .agentFileLinks(model: model, key: session.key)
         .task(id: session.key) { await load() }
         .onChange(of: latestActivity, initial: true) { _, query in watchActivity(query) }
         .onDisappear { watchActivity(nil) }

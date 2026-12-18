@@ -1191,7 +1191,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const hasCore = sameSource && translationEnabled === true && !localOnly;
     const guide = block.kind === "user" ? guides?.find(row => "guide:" + row.id === block.id) : undefined;
     const status = guide && queueEntries?.find(entry => entry.id === guide.id)?.status;
-    const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" || guide.uncertain ? "待确认"
+    const guideStatus = !guide ? undefined : status === "failed" ? "发送失败" : status === "uncertain" ? "待确认"
       : guide.accepted || status === "sent" || status === "confirmed" ? "已引导本轮" : "正在引导";
     // copy and branch: only on a finished reply's conclusion, not on what the agent wrote while working
     const conclusion = complete && block.id === turn.conclusion && (keptClosed || block.id !== turn.info.provisionalId);

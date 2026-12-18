@@ -408,6 +408,28 @@ it.each(["blur", "pointercancel"])("reports a startup interruption on %s and let
   expect(sent).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("never promotes a canceled mic tap to hands-free listening (preview=%s)", async hasPreview => {
+  await pointer("pointerdown", 300);
+  const interrupted = capture.current!;
+  await act(async () => {
+    interrupted.listening?.();
+    if (hasPreview) interrupted.preview?.("已有文字");
+  });
+  nowMs += 80;
+  await pointer("pointercancel", 300);
+  expect(capture.cancel).toHaveBeenCalledTimes(hasPreview ? 0 : 1);
+  expect(capture.stop).toHaveBeenCalledTimes(hasPreview ? 1 : 0);
+  expect(listeningPill()).toBeNull();
+  await act(async () => {
+    vi.advanceTimersByTime(300);
+    interrupted.done("已有文字");
+  });
+  expect(editor.value).toBe(hasPreview ? "前文已有文字后文" : "前文后文");
+  expect(backdrop()).toBeNull();
+  expect(sent).not.toHaveBeenCalled();
+  expect(micButton().getAttribute("aria-pressed")).toBe("false");
+});
+
 it("saves spoken text to draft on unexpected pointercancel and cancels on Escape or page hide", async () => {
   await holdMic(300, 100);
   await pointer("pointercancel", 0, 100);

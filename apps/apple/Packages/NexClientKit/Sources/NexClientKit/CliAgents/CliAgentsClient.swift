@@ -351,6 +351,12 @@ extension CoreClient {
         return result.queue
     }
 
+    func cliQueue(key: CliSessionKey) async throws -> CliSessionQueue {
+        struct Response: Decodable, Sendable { let queue: CliSessionQueue }
+        let result: Response = try await get(Self.cliBase + "/queue", query: [("key", key)], timeout: 10)
+        return result.queue
+    }
+
     public func cliEditQueued(_ entry: CliQueuedEntry, text: String) async throws {
         struct Body: Encodable { let entryId: String; let expectedVersion: Int; let text: String }
         try await post(Self.cliBase + "/queue/edit", body: Body(entryId: entry.id, expectedVersion: entry.version, text: text))
