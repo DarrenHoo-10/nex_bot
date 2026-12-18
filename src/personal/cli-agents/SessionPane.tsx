@@ -64,6 +64,8 @@ export interface SessionPaneProps extends DispatchActions {
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   /** Only the main session owns a terminal, never a side chat or a floating window. */
   terminal?: { connected: boolean; dark: boolean; visible: boolean };
+  /** False while the pane is kept mounted behind the mobile directory or an inactive workspace. */
+  paneVisible?: boolean;
   onTerminalOpen?(launch?: CliLaunchOptions): void | Promise<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean } | void>;
   onSideRestore?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
@@ -112,7 +114,7 @@ export interface SessionPaneProps extends DispatchActions {
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, paneVisible = true, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -717,7 +719,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     <>
       <div className="cli-pane-main">
         <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-          <TranscriptView hidden={inTerminal} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries} teamRuns={!compact ? teamRuns : undefined}
+          <TranscriptView hidden={inTerminal} paneVisible={paneVisible} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries} teamRuns={!compact ? teamRuns : undefined}
             pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
             onStop={session.state === "running" ? () => review ? interruptSession(session.key) : stop() : undefined} />
         </div>

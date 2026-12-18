@@ -208,10 +208,12 @@ export async function prefetchHotSession(
   scope: string,
   session: { key: CliSessionKey; lastActivityAt: number },
   signal: AbortSignal,
+  shouldContinue?: () => boolean,
 ): Promise<boolean> {
-  if (signal.aborted || !stream.isOpen || localCacheScope() !== scope) return false;
+  const canProceed = () => !signal.aborted && stream.isOpen && localCacheScope() === scope && (shouldContinue ? shouldContinue() : true);
+  if (!canProceed()) return false;
   const cached = await readTail(scope, session.key);
-  if (signal.aborted || !stream.isOpen || localCacheScope() !== scope) return false;
+  if (!canProceed()) return false;
   if (cached && cached.items.length > 0 && (cached.syncedActivityAt ?? 0) >= session.lastActivityAt) return true;
   return await new Promise<boolean>((resolve) => {
     let settled = false;
@@ -233,6 +235,7 @@ export async function prefetchHotSession(
       if (event.type !== "message") return;
       const message = event.message;
       if (message.type !== "items" || message.key !== session.key) return;
+      if (!canProceed()) { finish(false); return; }
       if (message.snapshot) {
         const byMark = new Map(cached?.marks.map((mark, index) => [mark, cached.items[index]]));
         const changed = new Map(message.items.map(item => [item.id, item]));

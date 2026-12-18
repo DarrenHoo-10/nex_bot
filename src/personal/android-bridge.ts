@@ -36,45 +36,237 @@ export function installAndroidBridge() {
   // Android transfers this port to the main frame at the exact bundled origin.
   // No addJavascriptInterface object is exposed to arbitrary child frames.
   let port: MessagePort | undefined;
-  const queued: string[] = [];
-  const send = (method: string, args: string[]) => {
-    const message = JSON.stringify({ method, args });
-    if (port) port.postMessage(message); else queued.push(message);
+  let hadPort = false;
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  let reloadTriggered = false;
+  const notifiedErrorStreams = new Set<string>();
+  const BRIDGE_RECOVERY_TIMEOUT_MS = 2000;
+  const BRIDGE_RELOAD_GUARD_KEY = "__nex_bridge_reload_at";
+  const BRIDGE_RELOAD_COOLDOWN_MS = 10_000;
+  const clearRecoveryTimer = () => {
+    if (recoveryTimer !== undefined) {
+      clearTimeout(recoveryTimer);
+      recoveryTimer = undefined;
+    }
   };
-  const dispatchNative = (raw: unknown) => {
-    if (typeof raw !== "string") return;
-    let payload: { k?: string; i?: string; v?: Reply; t?: string; d?: string; m?: Array<[string, string, string, string]> };
-    try { payload = JSON.parse(raw); } catch { return; }
-    if (payload.k === "r" && typeof payload.i === "string" && payload.v) host.__nexReply?.(payload.i, payload.v);
-    else if (payload.k === "e" && typeof payload.i === "string" && typeof payload.t === "string") host.__nexEvent?.(payload.i, payload.t, payload.d ?? "");
-    else if (payload.k === "s" && typeof payload.i === "string" && typeof payload.t === "string") host.__nexStream?.(payload.i, payload.t, payload.d ?? "");
-    else if (payload.k === "b" && Array.isArray(payload.m)) {
-      for (const item of payload.m) {
-        const [kind, id, type, data] = item;
-        if (kind === "e") host.__nexEvent?.(id, type, data);
-        else if (kind === "s") host.__nexStream?.(id, type, data);
+  type SendMeta = { pendingId?: string; subscribeId?: string; streamId?: string };
+  type QueuedMessage = SendMeta & { message: string };
+  type PendingEntry = { resolve(value: Reply): void; reject(error: Error): void; sent: boolean };
+  interface LiveEventStream extends EventTarget { readonly id: string; readonly query: string; readyState: number; queuedSubscribe: boolean }
+  interface LiveStreamSocket { queuedOpen: boolean; receive(type: string, data: string): void }
+  const queued: QueuedMessage[] = [];
+  const pending = new Map<string, PendingEntry>();
+  const streams = new Map<string, LiveEventStream>();
+  const sockets = new Map<string, LiveStreamSocket>();
+  const failActiveSession = () => {
+    const error = new Error("连接已断开，请重试");
+    for (const [id, entry] of Array.from(pending)) {
+      if (!entry.sent) continue;
+      pending.delete(id);
+      entry.reject(error);
+    }
+    for (const stream of streams.values()) {
+      if (stream.readyState === 1) stream.readyState = 0;
+    }
+    for (const [id, socket] of Array.from(sockets)) {
+      if (socket.queuedOpen) continue;
+      sockets.delete(id);
+      try { socket.receive("close", "1006"); } catch { /* ignore */ }
+    }
+  };
+  const failQueuedSession = () => {
+    const error = new Error("连接已断开，请重试");
+    for (const item of queued.splice(0)) {
+      if (item.pendingId) {
+        const entry = pending.get(item.pendingId);
+        if (entry && !entry.sent) {
+          pending.delete(item.pendingId);
+          entry.reject(error);
+        }
+      }
+      if (item.subscribeId) {
+        const stream = streams.get(item.subscribeId);
+        if (stream) stream.queuedSubscribe = false;
+      }
+      if (item.streamId) {
+        const socket = sockets.get(item.streamId);
+        if (socket) {
+          socket.queuedOpen = false;
+          sockets.delete(item.streamId);
+          try { socket.receive("close", "1006"); } catch { /* ignore */ }
+        }
       }
     }
   };
-  window.addEventListener('message', event => {
-    if (port || event.source !== null || event.data !== 'nex-workspace-port' || event.ports.length !== 1) return;
-    port = event.ports[0];
-    port.onmessage = (incoming) => dispatchNative(incoming.data);
-    for (const message of queued.splice(0)) port.postMessage(message);
-  });
-  const native: NativeWorkspace = {
-    request: (...args) => send('request', args), action: (...args) => send('action', args),
-    subscribe: (id, query) => send('subscribe', query === undefined ? [id] : [id, query]), unsubscribe: (...args) => send('unsubscribe', args),
-    streamOpen: (...args) => send('streamOpen', args), streamText: (...args) => send('streamText', args),
-    streamBinary: (...args) => send('streamBinary', args), streamClose: (...args) => send('streamClose', args),
+  const notifyLiveStreamsError = () => {
+    for (const stream of Array.from(streams.values())) {
+      if (stream.readyState === 2 || notifiedErrorStreams.has(stream.id)) continue;
+      notifiedErrorStreams.add(stream.id);
+      stream.readyState = 0;
+      try { stream.dispatchEvent(new Event("error")); } catch { /* ignore */ }
+    }
   };
+  const triggerControlledReload = () => {
+    if (reloadTriggered || typeof location.reload !== "function") return;
+    try {
+      if (typeof sessionStorage !== "undefined") {
+        const last = Number(sessionStorage.getItem(BRIDGE_RELOAD_GUARD_KEY) ?? "0");
+        const now = Date.now();
+        if (last > 0 && now - last < BRIDGE_RELOAD_COOLDOWN_MS) return;
+        sessionStorage.setItem(BRIDGE_RELOAD_GUARD_KEY, String(now));
+      }
+    } catch { /* ignore storage restrictions */ }
+    reloadTriggered = true;
+    try { location.reload(); } catch { /* ignore */ }
+  };
+  const scheduleRecoveryTimer = () => {
+    if (!hadPort || port || recoveryTimer !== undefined) return;
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = undefined;
+      if (port) return;
+      failActiveSession();
+      failQueuedSession();
+      notifyLiveStreamsError();
+      triggerControlledReload();
+    }, BRIDGE_RECOVERY_TIMEOUT_MS);
+  };
+  const detachPort = (target: MessagePort, allowRecovery = true) => {
+    const wasActive = port === target;
+    target.onmessage = null;
+    try {
+      if (typeof target.close === "function") target.close();
+    } catch { /* ignore */ }
+    if (wasActive) {
+      port = undefined;
+      notifiedErrorStreams.clear();
+      failActiveSession();
+      if (allowRecovery) scheduleRecoveryTimer();
+    }
+  };
+  const send = (method: string, args: string[], meta?: SendMeta) => {
+    const message = JSON.stringify({ method, args });
+    if (!port) {
+      queued.push({ message, ...meta });
+      if (meta?.subscribeId) {
+        const stream = streams.get(meta.subscribeId);
+        if (stream) stream.queuedSubscribe = true;
+      }
+      if (meta?.streamId) {
+        const socket = sockets.get(meta.streamId);
+        if (socket) socket.queuedOpen = true;
+      }
+      scheduleRecoveryTimer();
+      return;
+    }
+    const current = port;
+    try {
+      current.postMessage(message);
+    } catch (error) {
+      detachPort(current);
+      throw error;
+    }
+    if (meta?.pendingId) {
+      const entry = pending.get(meta.pendingId);
+      if (entry) entry.sent = true;
+    }
+  };
+  const dispatchNative = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { return; }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+    const payload = parsed as { k?: unknown; i?: unknown; v?: unknown; t?: unknown; d?: unknown; m?: unknown };
+    if (payload.k === "r") {
+      if (typeof payload.i === "string" && typeof payload.v === "object" && payload.v !== null && !Array.isArray(payload.v)) {
+        try { host.__nexReply?.(payload.i, payload.v as Reply); } catch { /* ignore */ }
+      }
+    } else if (payload.k === "e") {
+      if (typeof payload.i === "string" && typeof payload.t === "string" && (payload.d === undefined || typeof payload.d === "string")) {
+        try { host.__nexEvent?.(payload.i, payload.t, payload.d ?? ""); } catch { /* ignore */ }
+      }
+    } else if (payload.k === "s") {
+      if (typeof payload.i === "string" && typeof payload.t === "string" && (payload.d === undefined || typeof payload.d === "string")) {
+        try { host.__nexStream?.(payload.i, payload.t, payload.d ?? ""); } catch { /* ignore */ }
+      }
+    } else if (payload.k === "b" && Array.isArray(payload.m)) {
+      for (const item of payload.m) {
+        if (!Array.isArray(item) || item.length !== 4) continue;
+        const [kind, id, type, data] = item;
+        if (typeof kind !== "string" || typeof id !== "string" || typeof type !== "string" || typeof data !== "string") continue;
+        try {
+          if (kind === "e") host.__nexEvent?.(id, type, data);
+          else if (kind === "s") host.__nexStream?.(id, type, data);
+        } catch { /* ignore */ }
+      }
+    }
+  };
+  const native: NativeWorkspace = {
+    request: (...args) => send('request', args, { pendingId: args[0] }),
+    action: (...args) => send('action', args, { pendingId: args[0] }),
+    subscribe: (id, query) => send('subscribe', query === undefined ? [id] : [id, query], { subscribeId: id }),
+    unsubscribe: (...args) => send('unsubscribe', args),
+    streamOpen: (...args) => send('streamOpen', args, { streamId: args[0] }),
+    streamText: (...args) => send('streamText', args),
+    streamBinary: (...args) => send('streamBinary', args),
+    streamClose: (...args) => send('streamClose', args),
+  };
+  window.addEventListener('message', event => {
+    if (event.source !== null || event.data !== 'nex-workspace-port' || event.ports.length !== 1) return;
+    const next = event.ports[0];
+    if (!next || next === port) return;
+    const recovering = hadPort;
+    clearRecoveryTimer();
+    const alreadyNotified = new Set(notifiedErrorStreams);
+    notifiedErrorStreams.clear();
+    if (port) detachPort(port, false);
+    const toResubscribe = recovering
+      ? [...streams.values()].filter((stream) => stream.readyState !== 2 && !stream.queuedSubscribe)
+      : [];
+    port = next;
+    hadPort = true;
+    next.onmessage = (incoming) => {
+      if (port === next) dispatchNative(incoming.data);
+    };
+    while (queued.length > 0 && port === next) {
+      const item = queued[0];
+      try {
+        next.postMessage(item.message);
+        queued.shift();
+        if (item.pendingId) {
+          const entry = pending.get(item.pendingId);
+          if (entry) entry.sent = true;
+        }
+        if (item.subscribeId) {
+          const stream = streams.get(item.subscribeId);
+          if (stream) stream.queuedSubscribe = false;
+        }
+        if (item.streamId) {
+          const socket = sockets.get(item.streamId);
+          if (socket) socket.queuedOpen = false;
+        }
+      } catch {
+        detachPort(next);
+        return;
+      }
+    }
+    for (const stream of toResubscribe) {
+      if (port !== next || stream.readyState === 2 || streams.get(stream.id) !== stream) continue;
+      if (!alreadyNotified.has(stream.id)) {
+        try { stream.dispatchEvent(new Event("error")); } catch { /* ignore */ }
+      }
+      if (port !== next || stream.readyState === 2 || streams.get(stream.id) !== stream || stream.queuedSubscribe) continue;
+      try {
+        if (stream.query) native.subscribe(stream.id, stream.query); else native.subscribe(stream.id);
+      } catch {
+        break;
+      }
+    }
+  });
   let sequence = 0;
-  const pending = new Map<string, { resolve(value: Reply): void; reject(error: Error): void }>();
-  const streams = new Map<string, EventTarget>();
   function call(invoke: (id: string) => void): Promise<Reply> {
     const id = String(++sequence);
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      pending.set(id, { resolve, reject, sent: false });
       try { invoke(id); } catch (error) { pending.delete(id); reject(error); }
     });
   }
@@ -105,8 +297,10 @@ export function installAndroidBridge() {
   class NativeEvents extends EventTarget {
     readonly id = String(++sequence);
     readonly url: string;
+    readonly query: string;
     readonly withCredentials = false;
     readyState = 0;
+    queuedSubscribe = false;
     onerror: ((event: Event) => void) | null = null;
     onopen: ((event: Event) => void) | null = null;
     onmessage: ((event: MessageEvent) => void) | null = null;
@@ -114,10 +308,17 @@ export function installAndroidBridge() {
       super(); this.url = String(url);
       const events = new URL(this.url, location.origin);
       if (events.origin !== location.origin || events.pathname !== "/api/events") throw new Error("不支持的事件地址");
+      this.query = events.search;
       streams.set(this.id, this);
-      if (events.search) native.subscribe(this.id, events.search); else native.subscribe(this.id);
+      try {
+        if (this.query) native.subscribe(this.id, this.query); else native.subscribe(this.id);
+      } catch (error) {
+        this.readyState = 2;
+        streams.delete(this.id);
+        throw error;
+      }
     }
-    close() { this.readyState = 2; streams.delete(this.id); native.unsubscribe(this.id); }
+    close() { this.readyState = 2; this.queuedSubscribe = false; streams.delete(this.id); native.unsubscribe(this.id); }
     dispatchEvent(event: Event) {
       if (event.type === "open") { this.readyState = 1; this.onopen?.(event); }
       if (event.type === "error") { this.readyState = 0; this.onerror?.(event); }
@@ -132,18 +333,18 @@ export function installAndroidBridge() {
   // The app never reconnects; it reports the close code and CliStream reconnects. Like
   // WebSocket it takes `string | Uint8Array` and delivers binary as ArrayBuffer, but a
   // close() made by the page is silent (no close event) because CliStream detaches first.
-  const sockets = new Map<string, NativeStreamSocket>();
   class NativeStreamSocket implements SocketLike {
     readonly id = String(++sequence);
     binaryType = "arraybuffer";
     readyState = 0;
+    queuedOpen = false;
     onopen: SocketLike["onopen"] = null;
     onmessage: SocketLike["onmessage"] = null;
     onclose: SocketLike["onclose"] = null;
     onerror: SocketLike["onerror"] = null;
     constructor(dictation = false) {
       sockets.set(this.id, this);
-      if (dictation) send("dictationOpen", [this.id]);
+      if (dictation) send("dictationOpen", [this.id], { streamId: this.id });
       else native.streamOpen(this.id);
     }
     send(data: string | Uint8Array) {

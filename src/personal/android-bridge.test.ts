@@ -283,3 +283,279 @@ it("dispatches replies and batched events/streams over WebMessagePort in order",
   expect(frames).toEqual(["hi"]);
   expect(socket.readyState).toBe(3);
 });
+
+function makeMockPort(postImpl?: (text: string) => void) {
+  return {
+    postMessage: postImpl ? vi.fn(postImpl) : vi.fn<(text: string) => void>(),
+    close: vi.fn(),
+    onmessage: null as ((event: MessageEvent) => void) | null,
+  };
+}
+function handoffPort(port: ReturnType<typeof makeMockPort>, source: unknown = null) {
+  const event = new MessageEvent("message", { data: "nex-workspace-port" });
+  Object.defineProperties(event, { source: { value: source }, ports: { value: [port] } });
+  host.dispatchEvent(event);
+}
+function postedMessages(port: ReturnType<typeof makeMockPort>) {
+  return port.postMessage.mock.calls.map((call) => JSON.parse(call[0] as string) as { method: string; args: string[] });
+}
+
+it("rejects in-flight calls without replaying, closes live sockets with 1006, and resubscribes EventSource on replacement port", async () => {
+  const first = makeMockPort();
+  const second = makeMockPort();
+  const forged = makeMockPort();
+  handoffPort(first);
+
+  const events = new host.EventSource("/api/events?bot=alpha");
+  const received: string[] = [];
+  const errors = vi.fn();
+  events.addEventListener("delta", (e: MessageEvent) => received.push(e.data));
+  events.onerror = errors;
+  const closedEvents = new host.EventSource("/api/events?bot=closed");
+  const closedErrors = vi.fn();
+  closedEvents.onerror = closedErrors;
+  closedEvents.close();
+
+  const socket = host.nex.openCliSocket() as Handlers & { readyState: number };
+  const socketClosed = vi.fn();
+  socket.onclose = socketClosed;
+
+  const inFlight = host.fetch("/api/messages", { method: "POST", body: '{"text":"hi"}' });
+  const inFlightRejection = expect(inFlight).rejects.toThrow("连接已断开");
+
+  const firstSent = postedMessages(first);
+  const evId = firstSent[0].args[0];
+  const sockId = firstSent[3].args[0];
+  first.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ k: "e", i: evId, t: "open", d: "" }) }));
+  first.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ k: "s", i: sockId, t: "open", d: "" }) }));
+  expect(events.readyState).toBe(1);
+  expect(socket.readyState).toBe(1);
+
+  // A child-frame port must still be ignored after the native port is established.
+  handoffPort(forged, {});
+  expect(first.close).not.toHaveBeenCalled();
+  expect(forged.postMessage).not.toHaveBeenCalled();
+  expect(socketClosed).not.toHaveBeenCalled();
+
+  const staleHandler = first.onmessage;
+  handoffPort(second);
+  expect(first.onmessage).toBeNull();
+  expect(first.close).toHaveBeenCalledTimes(1);
+  await inFlightRejection;
+  expect(socketClosed).toHaveBeenCalledTimes(1);
+  expect(socketClosed).toHaveBeenCalledWith({ code: 1006 });
+  expect(socket.readyState).toBe(3);
+  expect(errors).toHaveBeenCalledTimes(1);
+  expect(closedErrors).not.toHaveBeenCalled();
+  expect(events.readyState).toBe(0);
+
+  // Only the live EventSource is resubscribed (preserving query); the in-flight POST is never replayed.
+  expect(postedMessages(second)).toEqual([{ method: "subscribe", args: [evId, "?bot=alpha"] }]);
+
+  // Messages arriving on the detached port handler are ignored, and same-port re-delivery is a no-op.
+  staleHandler?.(new MessageEvent("message", { data: JSON.stringify({ k: "e", i: evId, t: "delta", d: "stale" }) }));
+  handoffPort(second);
+  expect(second.close).not.toHaveBeenCalled();
+  expect(second.postMessage).toHaveBeenCalledTimes(1);
+
+  // Once the native side re-opens the resubscribed stream on the new port, events flow again.
+  second.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ k: "e", i: evId, t: "open", d: "" }) }));
+  second.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ k: "e", i: evId, t: "delta", d: "fresh" }) }));
+  expect(events.readyState).toBe(1);
+  expect(received).toEqual(["fresh"]);
+});
+
+it("ignores malformed top-level payloads and isolates per-frame errors inside batches", () => {
+  connectNative();
+  const events = new host.EventSource("/api/events");
+  const evId = native.subscribe.mock.calls[0][0] as string;
+  const deltas: string[] = [];
+  const revoked = vi.fn();
+  events.addEventListener("delta", (e: MessageEvent) => deltas.push(e.data));
+  events.addEventListener("revoked", revoked);
+  events.onmessage = () => { throw new Error("event listener failed"); };
+
+  const socket = host.nex.openCliSocket() as Handlers & { readyState: number };
+  const sockId = native.streamOpen.mock.calls[0][0] as string;
+  const frames: unknown[] = [];
+  const closed = vi.fn();
+  socket.onmessage = (e) => {
+    if (e.data === "boom") throw new Error("stream listener failed");
+    frames.push(e.data);
+  };
+  socket.onclose = closed;
+
+  for (const invalid of [null, 42, "text", [], { k: "r", i: "1", v: null }, { k: "r", i: "1", v: [] }, { k: "b", m: "bad" }]) {
+    expect(() => sendFromNative(invalid)).not.toThrow();
+  }
+
+  sendFromNative({
+    k: "b",
+    m: [
+      null,
+      "not-a-tuple",
+      ["e", evId, "delta"],
+      ["e", 123, "delta", "bad-id"],
+      ["s", sockId, "open", ""],
+      ["e", evId, "delta", "first"],
+      ["e", evId, "message", "throws"],
+      ["s", sockId, "binary", "!!!not-base64!!!"],
+      ["s", sockId, "text", "boom"],
+      ["e", evId, "revoked", "{}"],
+      ["e", evId, "delta", "second"],
+      ["s", sockId, "text", "after"],
+      ["s", sockId, "close", "1001"],
+    ],
+  });
+
+  expect(deltas).toEqual(["first", "second"]);
+  expect(revoked).toHaveBeenCalledTimes(1);
+  expect(frames).toEqual(["after"]);
+  expect(closed).toHaveBeenCalledWith({ code: 1001 });
+  expect(socket.readyState).toBe(3);
+});
+
+it("fails active work when send throws on a broken port, queues only unsent work, and recovers on re-handshake", async () => {
+  let failSend = false;
+  const broken = makeMockPort(() => { if (failSend) throw new Error("port closed"); });
+  handoffPort(broken);
+
+  const events = new host.EventSource("/api/events?bot=one");
+  const eventsErrors = vi.fn();
+  events.onerror = eventsErrors;
+  const socket = host.nex.openCliSocket() as Handlers & { readyState: number };
+  const socketClosed = vi.fn();
+  socket.onclose = socketClosed;
+  const inFlight = host.fetch("/api/messages", { method: "POST", body: '{"text":"once"}' });
+  const inFlightRejection = expect(inFlight).rejects.toThrow("连接已断开");
+
+  const initialSent = postedMessages(broken);
+  const evId = initialSent[0].args[0];
+  const sockId = initialSent[1].args[0];
+  broken.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ k: "e", i: evId, t: "open", d: "" }) }));
+  broken.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ k: "s", i: sockId, t: "open", d: "" }) }));
+
+  failSend = true;
+  await expect(host.nex.setTheme("dark")).rejects.toThrow("port closed");
+  await inFlightRejection;
+  expect(broken.close).toHaveBeenCalledTimes(1);
+  expect(broken.onmessage).toBeNull();
+  expect(socketClosed).toHaveBeenCalledWith({ code: 1006 });
+  expect(socket.readyState).toBe(3);
+  expect(events.readyState).toBe(0);
+
+  // Calls created while disconnected remain queued (unsent) and are flushed once the new port attaches.
+  const queuedCall = host.nex.setTheme("light");
+  const queuedEvents = new host.EventSource("/api/events?bot=queued");
+  const queuedEventsErrors = vi.fn();
+  queuedEvents.onerror = queuedEventsErrors;
+  const queuedSocket = host.nex.openCliSocket() as Handlers & { readyState: number };
+  const queuedSocketClosed = vi.fn();
+  queuedSocket.onclose = queuedSocketClosed;
+
+  const recovered = makeMockPort();
+  handoffPort(recovered);
+
+  const recoveredSent = postedMessages(recovered);
+  expect(recoveredSent).toEqual([
+    { method: "action", args: [expect.any(String), "theme", "light"] },
+    { method: "subscribe", args: [queuedEvents.id, "?bot=queued"] },
+    { method: "streamOpen", args: [expect.any(String)] },
+    { method: "subscribe", args: [evId, "?bot=one"] },
+  ]);
+  expect(eventsErrors).toHaveBeenCalledTimes(1);
+  expect(queuedEventsErrors).not.toHaveBeenCalled();
+  expect(queuedSocketClosed).not.toHaveBeenCalled();
+
+  recovered.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ k: "r", i: recoveredSent[0].args[0], v: { value: true } }) }));
+  expect(await queuedCall).toBe(true);
+});
+
+it("rejects only the already-sent call when flushing a queue fails mid-way on a new port", async () => {
+  const firstCall = host.nex.setTheme("dark");
+  const secondCall = host.nex.setTheme("light");
+  const firstRejection = expect(firstCall).rejects.toThrow("连接已断开");
+
+  let count = 0;
+  const flaky = makeMockPort(() => {
+    count++;
+    if (count === 2) throw new Error("port dropped");
+  });
+  handoffPort(flaky);
+  await firstRejection;
+  expect(flaky.close).toHaveBeenCalledTimes(1);
+
+  const healthy = makeMockPort();
+  handoffPort(healthy);
+  const sent = postedMessages(healthy);
+  expect(sent).toEqual([{ method: "action", args: [expect.any(String), "theme", "light"] }]);
+  healthy.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ k: "r", i: sent[0].args[0], v: { value: true } }) }));
+  expect(await secondCall).toBe(true);
+});
+
+it("rejects queued calls and notifies both open and queued streams once on one-sided port drop, honoring reload cooldown", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-19T00:00:05.000Z"));
+  const reload = vi.fn();
+  const storage = new Map<string, string>([["__nex_bridge_reload_at", String(Date.now() - 2000)]]);
+  vi.stubGlobal("location", { origin: "https://fixture.nexbot.invalid", reload });
+  vi.stubGlobal("sessionStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => { storage.set(key, value); },
+  });
+  try {
+    let fail = false;
+    const first = makeMockPort(() => {
+      if (fail) throw new Error("port dead");
+    });
+    handoffPort(first);
+    const openEvents = new host.EventSource("/api/events?bot=open");
+    const openErrors = vi.fn();
+    openEvents.onerror = openErrors;
+    openEvents.dispatchEvent(new Event("open"));
+    const inFlight = host.fetch("/api/config", { method: "POST", body: '{"a":1}' });
+    const inFlightRejection = expect(inFlight).rejects.toThrow("连接已断开");
+    fail = true;
+    await expect(host.nex.setTheme("dark")).rejects.toThrow("port dead");
+    await inFlightRejection;
+
+    const queuedCall = host.nex.setTheme("light");
+    const queuedRejection = expect(queuedCall).rejects.toThrow("连接已断开");
+    const queuedEvents = new host.EventSource("/api/events?bot=queued");
+    const queuedErrors = vi.fn();
+    queuedEvents.onerror = queuedErrors;
+    const queuedSocket = host.nex.openCliSocket() as Handlers & { readyState: number };
+    const socketClosed = vi.fn();
+    queuedSocket.onclose = socketClosed;
+
+    // First timeout at t+2s (4s since last reload): skips reload inside 10s cooldown, notifies each stream once.
+    await vi.advanceTimersByTimeAsync(2000);
+    await queuedRejection;
+    expect(socketClosed).toHaveBeenCalledWith({ code: 1006 });
+    expect(openErrors).toHaveBeenCalledTimes(1);
+    expect(queuedErrors).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+
+    // Advance past 10s cooldown; subsequent timeout triggers reload once without duplicating stream error.
+    await vi.advanceTimersByTimeAsync(7000);
+    const laterCall = host.nex.setTheme("dark");
+    const laterRejection = expect(laterCall).rejects.toThrow("连接已断开");
+    await vi.advanceTimersByTimeAsync(2000);
+    await laterRejection;
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(openErrors).toHaveBeenCalledTimes(1);
+    expect(queuedErrors).toHaveBeenCalledTimes(1);
+
+    // A late handshake still re-subscribes both live streams with original queries without re-emitting error.
+    const latePort = makeMockPort();
+    handoffPort(latePort);
+    expect(postedMessages(latePort)).toEqual([
+      { method: "subscribe", args: [openEvents.id, "?bot=open"] },
+      { method: "subscribe", args: [queuedEvents.id, "?bot=queued"] },
+    ]);
+    expect(openErrors).toHaveBeenCalledTimes(1);
+    expect(queuedErrors).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});

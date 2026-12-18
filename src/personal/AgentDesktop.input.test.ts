@@ -1826,3 +1826,34 @@ describe("Web todo surfaces", () => {
     }
   });
 });
+
+it("reopens the mention menu and resets its index on repeated identical drafts after editing", async () => {
+  state = { ...state, bots: [...state.bots, { id: "alpha", name: "Alpha", instructions: "" }, { id: "beta", name: "Beta", instructions: "" }] };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "mention-revision" })); });
+
+  const selected = () => container.querySelector(".at-menu button.selected strong")?.textContent;
+  await type("@");
+  expect(container.querySelectorAll(".at-menu button")).toHaveLength(2);
+  expect(selected()).toBe("@Alpha");
+
+  await enter({ key: "Escape" });
+  expect(container.querySelector(".at-menu")).toBeNull();
+
+  // Deleting and retyping the exact same "@" text must reopen the menu instead of reusing dismissed state.
+  await type("");
+  await type("@");
+  expect(container.querySelectorAll(".at-menu button")).toHaveLength(2);
+  expect(selected()).toBe("@Alpha");
+
+  // Moving selection and editing back to the same text must reset selection to index 0.
+  await enter({ key: "ArrowDown" });
+  expect(selected()).toBe("@Beta");
+  await type("");
+  await type("@");
+  expect(selected()).toBe("@Alpha");
+
+  await enter({ key: "ArrowDown" });
+  await enter({ key: "Tab" });
+  expect(composer().value).toBe("@Beta ");
+  expect(container.querySelector(".at-menu")).toBeNull();
+});

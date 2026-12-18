@@ -1,9 +1,9 @@
 /* ============================================================================
    NexBot Design System — Tailwind CSS v4 + Tone tokens (warm sand, ink, blue accent)
-   Cascade order: theme < base (Preflight) < legacy < components < utilities
+   Cascade order: theme < base (Preflight) < legacy < components < tone < plush < utilities < android
    ============================================================================ */
 
-@layer theme, base, legacy, components, tone, plush, utilities;
+@layer theme, base, legacy, components, tone, plush, utilities, android;
 
 @import "tailwindcss" source(".");
 @import "./agent.css" layer(legacy);
@@ -2558,29 +2558,6 @@
   }
 
   /* ---------- 9. Mobile Viewport Polish ---------- */
-  /* Android WebView: avoid full-screen blur/SVG-noise compositing and residual backdrop-filter passes. */
-  html[data-platform="android"] .workspace-stage > .app.rk-workspace::before,
-  html[data-platform="android"] .workspace-stage > .app.rk-workspace::after {
-    display: none;
-  }
-  html[data-platform="android"] .rk-workspace .glass,
-  html[data-platform="android"] .rk-workspace .scroll-pill,
-  html[data-platform="android"] .rk-workspace .modal-backdrop,
-  html[data-platform="android"] .rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .modal) {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
-  html[data-platform="android"] .rk-workspace .composer.glass,
-  html[data-platform="android"] .rk-workspace .scroll-pill {
-    background: var(--card);
-  }
-  html[data-platform="android"] .rk-workspace :is(.contact-sidebar, .inspector.ds-drawer) {
-    background: var(--drawer-surface);
-  }
-  html[data-platform="android"] .rk-workspace .hero-halo::before {
-    animation: none;
-    filter: none;
-  }
   @media (max-width: 1040px) {
     .rk-workspace .inspector.ds-drawer {
       background: var(--drawer-surface);
@@ -2600,9 +2577,11 @@
       backdrop-filter: none;
     }
     .rk-workspace .scroll-pill {
-      background: var(--card);
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
+    }
+    .rk-workspace .scroll-pill:not(.has-new) {
+      background: var(--card);
     }
     html[data-platform="android"] .rk-workspace .contact-sidebar.is-open {
       inset: 0;
@@ -7509,5 +7488,59 @@
   .na-fork-cancel:disabled {
     opacity: 0.5;
     cursor: not-allowed;
+  }
+}
+
+/* ============================================================================
+   12. Android WebView Overrides (final cascade layer)
+   Avoid full-screen blur/SVG-noise compositing and residual backdrop-filter
+   passes introduced by legacy, components, tone, and plush layers.
+   ============================================================================ */
+@layer android {
+  html[data-platform="android"] .workspace-stage > .app.rk-workspace::before,
+  html[data-platform="android"] .workspace-stage > .app.rk-workspace::after {
+    display: none;
+  }
+  html[data-platform="android"] .rk-workspace .glass,
+  html[data-platform="android"] .rk-workspace .scroll-pill,
+  html[data-platform="android"] .modal-backdrop,
+  html[data-platform="android"] .create-hub-dialog::backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  html[data-platform="android"] :is(
+    .acct-menu,
+    .na-skin-popover,
+    .create-hub-vessel,
+    .account-menu,
+    .composer-popover,
+    .composer-menu,
+    .model-picker-popover,
+    .model-menu,
+    .na-menu,
+    .connector-account-menu,
+    .image-context-menu,
+    .modal
+  ) {
+    background: var(--card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  html[data-platform="android"] .na-stage .cli-app .na-message-box .na-compose-pop[data-panel="context"] {
+    background: var(--na-paper, var(--card));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  html[data-platform="android"] .rk-workspace .composer.glass,
+  html[data-platform="android"] .rk-workspace .scroll-pill:not(.has-new) {
+    background: var(--card);
+  }
+  html[data-platform="android"] .rk-workspace :is(.contact-sidebar, .inspector.ds-drawer) {
+    background: var(--drawer-surface);
+  }
+  html[data-platform="android"] .rk-workspace .hero-halo::before,
+  html[data-platform="android"] .create-hub-stage-btn::before {
+    animation: none;
+    filter: none;
   }
 }

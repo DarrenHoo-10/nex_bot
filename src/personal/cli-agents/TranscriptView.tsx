@@ -427,7 +427,7 @@ export function EchoMessage({ text, images, messageKey }: MessageEcho & { messag
   );
 }
 
-export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, teamRuns, onStop }: { onStop?(): Promise<unknown>; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
+export const TranscriptView = memo(function TranscriptView({ stream, sessionKey, engine, notes = NO_NOTES, onNotes, onSide, onItems, regenerate, dismissMessage, onBranch, branching = false, onSelectSession, onEchoSettled, echo, guides, queueEntries, queueActions, queueNotice, pending = NO_PENDING, working, scrollPinNonce = 0, active = false, running = active, compact = false, hidden = false, paneVisible = true, teamRuns, onStop }: { onStop?(): Promise<unknown>; scrollPinNonce?: number; guides?: readonly GuideMessage[]; queueEntries?: readonly CliQueueEntry[]; queueActions?: Omit<QueuedMessageProps, "entry" | "engine" | "onEditingChange">; queueNotice?: ReactNode; active?: boolean; running?: boolean; compact?: boolean; hidden?: boolean; paneVisible?: boolean; teamRuns?: readonly CliTeamRunView[]; echo?: MessageEcho & { at: number }; pending?: readonly (MessageEcho & { id: string; at?: number; known?: ReadonlySet<string> })[]; working?: { label: string; waitingSince?: ReadonlySet<string> }; onItems?(items: CliItem[]): void; onSide?(quote: string, message: string): Promise<void>; regenerate?: Regenerate; dismissMessage?: { current: (() => boolean) | null }; onBranch?(messageId: string, turnId?: string): void; branching?: boolean; onSelectSession?(key: CliSessionKey): void; onEchoSettled?(key: CliSessionKey): void; engine?: CliEngine; stream: CliStream; sessionKey: CliSessionKey; notes?: Note[]; onNotes?(notes: Note[]): void }) {
   const review=useReview(), details=review?.records[sessionKey];
   const openFileIn = useContext(CliFileOpenContext);
   // Agents often name a file by its bare name ("items.ts"): use the full path the session's own tools touched.
@@ -441,6 +441,27 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   // Disk pages omit tool calls and thinking. Never use that sparse preview as a pagination cursor
   // or merge it with a live page: the first authoritative response replaces it, even if empty.
   const [preview, setPreview] = useState<CliItem[] | null>(null);
+  const paneVisibleRef = useRef(paneVisible);
+  paneVisibleRef.current = paneVisible;
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const liveTranscriptRef = useRef<TranscriptSyncState>(transcript);
+  const livePreviewRef = useRef<CliItem[] | null>(preview);
+  const renderedTranscriptItemsRef = useRef(transcript.items);
+  renderedTranscriptItemsRef.current = transcript.items;
+  const hasDeferredTranscriptRef = useRef(false);
+  const pendingPrependAnchorRef = useRef<{ sessionKey: CliSessionKey; epoch: number } | null>(null);
+  const deferredFlushTargetRef = useRef<CliItem[] | null>(null);
+  const displayStatusRef = useRef({ sessionKey, active, running, working });
+  if (paneVisible || displayStatusRef.current.sessionKey !== sessionKey) {
+    const prev = displayStatusRef.current;
+    if (prev.sessionKey !== sessionKey || prev.active !== active || prev.running !== running || prev.working !== working) {
+      displayStatusRef.current = { sessionKey, active, running, working };
+    }
+  }
+  const displayActive = displayStatusRef.current.active;
+  const displayRunning = displayStatusRef.current.running;
+  const displayWorking = displayStatusRef.current.working;
   const items = transcript.items.length ? transcript.items : preview ?? transcript.items;
   const more = transcript.more;
   useEffect(() => {
@@ -462,6 +483,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const [translationVerdicts, setTranslationVerdicts] = useState<Record<string, CliTranslationVerdictRecord>>(() => memory?.translationVerdicts ?? {});
   useEffect(() => { onItems?.(transcript.items); }, [transcript.items, onItems]);
   const [loading, setLoading] = useState(true);
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState("");
   const [error, setError] = useState("");
@@ -471,14 +494,14 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const scroll = useTranscriptScroll({
     scrollRef,
     contentRef: listRef,
-    observeKey: sessionKey,
+    observeKey: paneVisible && !hidden ? sessionKey : null,
     pillShowDistance: compact ? 140 : 220,
     pillHideDistance: compact ? 70 : 120,
     onPillChange: setShowScrollPill,
   });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
-  const latestTranscript = useRef({ sessionKey, ...transcript, translationEnabled, translationVerdicts });
-  latestTranscript.current = { sessionKey, ...transcript, translationEnabled, translationVerdicts };
+  const latestTranscript = useRef({ sessionKey, ...liveTranscriptRef.current, translationEnabled, translationVerdicts });
+  latestTranscript.current = { sessionKey, ...liveTranscriptRef.current, translationEnabled, translationVerdicts };
   const position = useRef<ReadingPosition | undefined>(undefined);
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
@@ -499,6 +522,57 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const refreshDeltas = useRef<TranscriptDelta[] | null>(null);
   const generation = useRef(0);
   const localTail = useRef<StoredTail | undefined>(undefined);
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPersistTimer = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+  }, []);
+  const schedulePersist = useCallback(() => {
+    clearPersistTimer();
+    const scope = localCacheScope();
+    const key = sessionKeyRef.current;
+    if (!scope || loadingRef.current || !fetchedAt.current) return;
+    persistTimerRef.current = setTimeout(() => {
+      persistTimerRef.current = null;
+      const last = latestTranscript.current;
+      if (last.sessionKey === key) persistTranscript(scope, key, last, localTail.current);
+    }, 500);
+  }, [clearPersistTimer]);
+  useEffect(() => clearPersistTimer, [clearPersistTimer]);
+  const commitTranscript = useCallback((
+    updater: TranscriptSyncState | ((current: TranscriptSyncState) => TranscriptSyncState),
+    immediate = false,
+  ) => {
+    const current = liveTranscriptRef.current;
+    const next = typeof updater === "function" ? updater(current) : updater;
+    liveTranscriptRef.current = next;
+    if (latestTranscript.current.sessionKey === sessionKeyRef.current) {
+      latestTranscript.current = { ...latestTranscript.current, ...next };
+    }
+    if (immediate || paneVisibleRef.current) {
+      hasDeferredTranscriptRef.current = false;
+      if (immediate) {
+        pendingPrependAnchorRef.current = null;
+        deferredFlushTargetRef.current = null;
+      } else if (deferredFlushTargetRef.current !== null) {
+        deferredFlushTargetRef.current = next.items;
+      }
+      setTranscript(next);
+    } else {
+      hasDeferredTranscriptRef.current = true;
+      schedulePersist();
+    }
+  }, [schedulePersist]);
+  const commitPreview = useCallback((next: CliItem[] | null, immediate = false) => {
+    livePreviewRef.current = next;
+    if (immediate || paneVisibleRef.current) {
+      setPreview(next);
+    } else {
+      hasDeferredTranscriptRef.current = true;
+    }
+  }, []);
 
   const loadFirst = useCallback(async () => {
     const mine = ++generation.current;
@@ -506,6 +580,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const resetAtStart = streamResets.current;
     const pushed: TranscriptDelta[] = [];
     refreshDeltas.current = pushed;
+    loadingRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -514,10 +589,16 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       nextBeforeRef.current = page.nextBefore;
       // Pushes that arrived while the page was loading stay.
       if (streamResets.current === resetAtStart) {
-        setPreview(null);
-        setTranscript((current) => {
+        commitPreview(null);
+        commitTranscript((current) => {
           let next = applyTranscriptSnapshot(current, page);
           for (const delta of pushed) next = applyTranscriptDelta(next, delta);
+          const keptOldest = next.epoch === current.epoch
+            && next.view === current.view
+            && current.items.length > 0
+            && next.items.length > 0
+            && next.items[0]!.id === current.items[0]!.id;
+          if (!keptOldest) pendingPrependAnchorRef.current = null;
           return next;
         });
       }
@@ -529,20 +610,25 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     } catch (cause) {
       if (generation.current === mine && streamResets.current === resetAtStart) setError(cliErrorText(cause, "记录读取失败"));
     } finally {
-      if (generation.current === mine) { refreshDeltas.current = null; setLoading(false); }
+      if (generation.current === mine) {
+        refreshDeltas.current = null;
+        loadingRef.current = false;
+        setLoading(false);
+        if (!paneVisibleRef.current) schedulePersist();
+      }
     }
-  }, [sessionKey]);
+  }, [sessionKey, commitPreview, commitTranscript, schedulePersist]);
 
   useEffect(() => {
     const prevKey = prevSessionKeyRef.current;
     prevSessionKeyRef.current = sessionKey;
     const promotedFromLaunch = prevKey !== null && isLaunchKey(prevKey) && !isLaunchKey(sessionKey);
     fetchedAt.current = memory?.refreshedAt ?? 0;
-    setPreview(null);
+    commitPreview(null, true);
     if (!promotedFromLaunch || memory?.items.length) {
-      setTranscript(memory ?? EMPTY_TRANSCRIPT);
+      commitTranscript(memory ?? EMPTY_TRANSCRIPT, true);
     } else {
-      setTranscript((current) => (current.more ? { ...current, more: false } : current));
+      commitTranscript((current) => (current.more ? { ...current, more: false } : current), true);
     }
     setTranslationEnabled(memory?.translationEnabled);
     setTranslationVerdicts(memory?.translationVerdicts ?? {});
@@ -562,10 +648,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     window.addEventListener("nex-translation-settings", onSettingsChanged);
     const open = (cached?: StoredTail) => {
       if (stopped || removed || release || scope !== localCacheScope()) return;
-      if (isLaunchKey(sessionKey)) { setLoading(false); return; }
+      if (isLaunchKey(sessionKey)) { loadingRef.current = false; setLoading(false); return; }
       localTail.current = cached;
       if (cached && !memory) {
-        setPreview(cached.items);
+        commitPreview(cached.items);
         if (!settingsController.signal.aborted) setTranslationEnabled(cached.translationEnabled ?? null);
         setTranslationVerdicts(cached.translationVerdicts ?? {});
       }
@@ -588,16 +674,18 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       clearTimeout(fallback);
       streamResets.current++;
       fetchedAt.current = Date.now();
-      setPreview(null);
+      commitPreview(null);
       setError("");
+      loadingRef.current = false;
       setLoading(false);
-      setTranscript(current => {
+      commitTranscript(current => {
         const next = applyTranscriptSnapshot(current, { items, more, epoch, view });
         const keptOldest = next.epoch === current.epoch
           && next.view === current.view
           && current.items.length > 0
           && next.items.length > 0
           && next.items[0].id === current.items[0].id;
+        if (!keptOldest) pendingPrependAnchorRef.current = null;
         if (!keptOldest || !nextBeforeRef.current) {
           nextBeforeRef.current = nextBefore;
         }
@@ -653,7 +741,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           ...(message.more !== undefined ? { more: message.more } : {}),
         };
         refreshDeltas.current?.push(delta);
-        setTranscript((current) => applyTranscriptDelta(current, delta));
+        commitTranscript((current) => applyTranscriptDelta(current, delta));
         return;
       }
       batch.items.push(...message.items);
@@ -676,17 +764,35 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       off();
       release?.();
     };
-  }, [stream, sessionKey, memory, loadFirst, scroll.reset]);
+  }, [stream, sessionKey, memory, loadFirst, scroll.reset, commitPreview, commitTranscript]);
 
   useEffect(() => {
-    const scope = localCacheScope();
-    if (!scope || loading || !fetchedAt.current) return;
-    const timer = setTimeout(() => {
-      const last = latestTranscript.current;
-      if (last.sessionKey === sessionKey) persistTranscript(scope, sessionKey, last, localTail.current);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [sessionKey, loading, transcript, translationEnabled, translationVerdicts]);
+    schedulePersist();
+    return clearPersistTimer;
+  }, [sessionKey, loading, transcript, translationEnabled, translationVerdicts, schedulePersist, clearPersistTimer]);
+
+  useLayoutEffect(() => {
+    if (!paneVisible || !hasDeferredTranscriptRef.current) return;
+    hasDeferredTranscriptRef.current = false;
+    const nextTranscript = liveTranscriptRef.current;
+    const nextPreview = livePreviewRef.current;
+    const renderedItems = renderedTranscriptItemsRef.current;
+    const pendingPrepend = pendingPrependAnchorRef.current;
+    pendingPrependAnchorRef.current = null;
+    if (pendingPrepend
+      && pendingPrepend.sessionKey === sessionKeyRef.current
+      && pendingPrepend.epoch === nextTranscript.epoch
+      && renderedItems.length > 0
+      && nextTranscript.items !== renderedItems) {
+      const oldestRenderedId = renderedItems[0]!.id;
+      if (nextTranscript.items.findIndex((item) => item.id === oldestRenderedId) > 0) {
+        scroll.capturePrependAnchor();
+      }
+    }
+    deferredFlushTargetRef.current = nextTranscript.items !== renderedItems ? nextTranscript.items : null;
+    setTranscript(nextTranscript);
+    setPreview(nextPreview);
+  }, [paneVisible, scroll.capturePrependAnchor]);
 
   const settledPending = useMemo(() => settlePending(pending, transcript.items), [pending, transcript.items]);
   const echoShown = !!echo && !transcript.items.some((item) => item.kind === "user");
@@ -714,8 +820,14 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   // after a render: keep the tail in view while following, or hold the reader's
   // place after older items were put in front
   useLayoutEffect(() => {
+    if (!paneVisible) {
+      deferredFlushTargetRef.current = null;
+      return;
+    }
+    if (deferredFlushTargetRef.current !== null && transcript.items !== deferredFlushTargetRef.current) return;
+    deferredFlushTargetRef.current = null;
     scroll.applyLayout();
-  }, [items, !!working, settledPending.length, guides?.length, echoShown, dispatchWorkers.length, scroll.applyLayout]);
+  }, [paneVisible, transcript.items, items, !!displayWorking, settledPending.length, guides?.length, echoShown, dispatchWorkers.length, scroll.applyLayout]);
 
   useLayoutEffect(() => {
     if (scrollPinNonce > 0) scroll.pinToBottom("auto");
@@ -766,10 +878,23 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
       nextBeforeRef.current = page.nextBefore;
       const older = view === "conversation" ? page.items.filter(item => !shownIds.has(item.turnId ?? item.id)) : page.items;
-      scroll.capturePrependAnchor();
-      setTranscript(current => current.view === view && current.epoch === epoch && oldestId(current.items) === anchorOldest
-        ? { ...current, items: prependItems(current.items, older), more: page.more }
-        : current);
+      let didPrepend = false;
+      if (paneVisibleRef.current && older.length > 0) {
+        scroll.capturePrependAnchor();
+      }
+      commitTranscript(current => {
+        if (current.view !== view || current.epoch !== epoch || oldestId(current.items) !== anchorOldest) {
+          return current;
+        }
+        const nextItems = prependItems(current.items, older);
+        if (nextItems.length > current.items.length && current.items.length > 0) {
+          didPrepend = true;
+        }
+        return { ...current, items: nextItems, more: page.more };
+      });
+      if (didPrepend && !paneVisibleRef.current) {
+        pendingPrependAnchorRef.current = { sessionKey, epoch };
+      }
       if (page.translationVerdicts) {
         setTranslationVerdicts(prev => ({ ...page.translationVerdicts, ...prev }));
       }
@@ -781,7 +906,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       olderBusy.current = false;
       setLoadingOlder(false);
     }
-  }, [sessionKey, scroll.capturePrependAnchor]);
+  }, [sessionKey, scroll.capturePrependAnchor, commitTranscript]);
 
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [flashTurnId, setFlashTurnId] = useState<string | null>(null);
@@ -812,6 +937,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, []);
 
   const onScroll = () => {
+    if (!paneVisible) return;
     const scroller = scrollRef.current;
     if (!scroller) return;
     scroll.onScroll();
@@ -850,11 +976,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     setOlderError("");
   }, [stream, sessionKey, transcript.epoch]);
   useEffect(() => {
-    if (loading || loadingOlder || olderBusy.current || !more || error || olderError) return;
+    if (!paneVisible || loading || loadingOlder || olderBusy.current || !more || error || olderError) return;
     if (transcript.view === "conversation" || !shouldLoadEarlierTurns(transcript.items, autoLoads.current)) return;
     autoLoads.current++;
     void loadOlder();
-  }, [transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder]);
+  }, [paneVisible, transcript.items, transcript.epoch, transcript.view, more, loading, loadingOlder, error, olderError, loadOlder]);
 
   const translations = useMemo(() => ({ ...review?.translations, ...details?.translations }), [review?.translations, details?.translations]);
   const { itemsWithPending, tailPending } = useMemo(() => {
@@ -883,19 +1009,25 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const blocks = useMemo(() => groupItems(timeline), [timeline]);
   const timelineTurns = useMemo(() => (compact ? [] : extractTimelineTurns(blocks)), [blocks, compact]);
   useEffect(() => {
-    if (compact) return;
+    if (compact || !paneVisible) {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      return;
+    }
     const id = requestAnimationFrame(syncActiveTurn);
     return () => cancelAnimationFrame(id);
-  }, [compact, timelineTurns.length, sessionKey, syncActiveTurn]);
+  }, [compact, paneVisible, timelineTurns.length, sessionKey, syncActiveTurn]);
   const directEcho = echoShown || tailPending.some(entry => entry.known);
   const pendingKnown = useMemo(() => {
-    if (!tailPending.length) return working?.waitingSince;
-    const merged = new Set<string>(working?.waitingSince);
+    if (!tailPending.length) return displayWorking?.waitingSince;
+    const merged = new Set<string>(displayWorking?.waitingSince);
     for (const entry of tailPending) {
       if (entry.known) for (const id of entry.known) merged.add(id);
     }
     return merged.size ? merged : undefined;
-  }, [tailPending, working?.waitingSince]);
+  }, [tailPending, displayWorking?.waitingSince]);
   // Remember already-settled replies/durations so a transient `active: true` flash
   // between sending a follow-up and the CLI writing the new user turn cannot hide
   // the previous reply's footer (`复制 · 用时 …`) and shift the transcript height.
@@ -907,8 +1039,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [sessionKey, transcript.epoch]);
   const dock = useContext(ExecutionDock);
   const turns = useMemo(() => {
-    const all = conversationTurns(outbox.timeline, active);
-    if (!compact || !active || !all.length) return all;
+    const all = conversationTurns(outbox.timeline, displayActive);
+    if (!compact || !displayActive || !all.length) return all;
     const last = all[all.length - 1]!;
     if (last.info.state !== "running") return all;
     let lastUserIdx = -1;
@@ -920,15 +1052,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     if (streamingTail.length <= 1) return all;
     const latest = streamingTail[streamingTail.length - 1]!;
     return [...all.slice(0, -1), { ...last, blocks: [...last.blocks.slice(0, tailStart), latest] }];
-  }, [outbox.timeline, active, compact]);
+  }, [outbox.timeline, displayActive, compact]);
   const visibleRows = useMemo(() => turns.flatMap(turn => turn.blocks), [turns]);
   const selectedDetail = dock?.target?.key === sessionKey ? dock.target : undefined;
   const selectedTurn = selectedDetail && selectedDetail.epoch === transcript.epoch && preview === null
     ? turns.find(turn => turn.id === selectedDetail.turnId) : undefined;
   const tails = useMemo(() => replyTails(blocks), [blocks]);
   const turnPages = useMemo(() => htmlPagesByReply(blocks, tails), [blocks, tails]);
-  const completed = useMemo(() => completedCliReplies(itemsWithPending, active), [itemsWithPending, active]);
-  const translatable = useMemo(() => translatableCliReplies(itemsWithPending, running), [itemsWithPending, running]);
+  const completed = useMemo(() => completedCliReplies(itemsWithPending, displayActive), [itemsWithPending, displayActive]);
+  const translatable = useMemo(() => translatableCliReplies(itemsWithPending, displayRunning), [itemsWithPending, displayRunning]);
   useEffect(() => {
     for (const turn of turns) {
       if (turn.info.state !== "running" && turn.info.endedAt) {
@@ -949,7 +1081,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     setSelected(current => current?.edit && next ? current : next);
   }, [scroll.detach]);
   const [lastSubmitted, setLastSubmitted] = useState<MessageSelection | null>(null);
-  const currentPrompt = useMemo(() => cliRegenerationTarget(items, active), [items, active]);
+  const currentPrompt = useMemo(() => cliRegenerationTarget(items, displayActive), [items, displayActive]);
   const alreadySent = lastSubmitted?.edit && lastSubmitted.edit.epoch === transcript.epoch && lastSubmitted.id === currentPrompt?.id &&
     lastSubmitted.edit.ts === currentPrompt.ts && lastSubmitted.edit.turnId === currentPrompt.turnId;
   const target = regenerate && !alreadySent && !echoShown && !settledPending.length && preview === null ? currentPrompt : undefined;
@@ -991,11 +1123,11 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const hasFinal = liveTurn?.blocks.some(block => block.kind === "assistant" && block.item.replyPhase === "final");
   // SessionPane receives this render's transcript in an effect. Check the current
   // frame too, so a final reply and the local indicator never overlap.
-  const known = working?.waitingSince;
+  const known = displayWorking?.waitingSince;
   const awaitingCodex = engine === "codex" && known && !hasNewAgentItem(transcript.items, known, engine);
   const tail = transcript.items.at(-1);
   const pendingTurn = awaitingCodex && tail && !known.has(tail.id) ? latestTurn : undefined;
-  const showWorking = working && (awaitingCodex || (!hasFinal && (
+  const showWorking = displayWorking && (awaitingCodex || (!hasFinal && (
     (engine !== "codex" && known) || liveTurn || !latestTurn || preview !== null
   )));
   const workingCommand = liveTurn?.info.activity ?? (liveTurn?.legacyDetails ? liveWorkingCommand(liveTurn.legacyDetails) : undefined);
@@ -1048,7 +1180,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
 
   useEffect(() => () => clearTranscriptHighlights(), []);
 
-  useSessionFindShortcut(!compact && !hidden, (selected) => {
+  useSessionFindShortcut(!compact && !hidden && paneVisible, (selected) => {
     if (selected) setFindQuery(selected);
     setFindOpen(true);
     setFindFocusNonce((n) => n + 1);
@@ -1127,6 +1259,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   }, [findMatches, findIndex]);
 
   useEffect(() => {
+    if (!paneVisible) return;
     if (!findOpen || !findQuery.trim() || !findMatches.length) {
       clearTranscriptHighlights();
       lastScrolledFindRef.current = { id: null, nav: -1, query: "" };
@@ -1151,7 +1284,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
+  }, [paneVisible, findOpen, findQuery, findMatches, findMatchedIds, activeFindMatch, findNavNonce, scroll.detach]);
 
   function renderBlock(block: Block, turn: ConversationTurn, showByline: boolean) {
     const localOnly = preview !== null || block.id.startsWith("guide:") || block.id.startsWith("after-guide:") ||
@@ -1182,7 +1315,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         coreKey={hasCore ? sessionKey : undefined}
         coreGeneration={hasCore ? translationGeneration : undefined}
         coreAuto={hasCore ? settled : undefined}
-        coreDebounce={hasCore ? (!settled && running) : undefined}
+        coreDebounce={hasCore ? (!settled && displayRunning) : undefined}
         coreVerdict={hasCore ? translationVerdicts[block.id] : undefined}
         local={translationEnabled === null && settled}
         selected={block.kind === "user" && !selected?.edit && selected?.id === block.id}
@@ -1300,7 +1433,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   const livePlan = liveTurn && hasTurnPlan(liveTurn.info.plan) ? liveTurn.info.plan : undefined;
   const livePreview = guidePreview(liveTurn, guides);
   if (showWorking && !(livePlan?.steps.length && !livePreview)) {
-    renderedRows.splice(streamEnd ?? renderedRows.length, 0, <WorkingRow key="local:working" engine={engine} label={working.label} command={workingCommand}
+    renderedRows.splice(streamEnd ?? renderedRows.length, 0, <WorkingRow key="local:working" engine={engine} label={displayWorking.label} command={workingCommand}
       preview={livePreview}
       onOpen={dock && liveTurn && (liveTurn.info.hasDetails || !liveTurn.legacyDetails) ? () => openExecution(liveTurn) : undefined}
       byline={directEcho || !seenAssistant}/>);
@@ -1308,7 +1441,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   if (liveTurn && livePlan) {
     renderedRows.splice(streamEnd ?? renderedRows.length, 0, <LiveTurnPlan key="local:plan" plan={livePlan} title={turnPlanTitle(liveTurn, "本轮任务")}
       startedAt={liveTurn.info.startedAt} activity={workingCommand} onStop={onStop}
-      mark={<HarnessWorking engine={engine} label={working?.label ?? "运行中"}/>}/>);
+      mark={<HarnessWorking engine={engine} label={displayWorking?.label ?? "运行中"}/>}/>);
   }
   const [imageGallery, setImageGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
   useEffect(() => { setImageGallery(null); }, [sessionKey]);
