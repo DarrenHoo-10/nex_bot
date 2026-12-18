@@ -7,7 +7,7 @@ export const UNCLAIMED_TEAM_RUN = `NOT EXISTS (
   WHERE linked.session_key=r.lead_key AND json_extract(j.value,'$.id')=r.id
 )`;
 
-/** Reverse the explicit migration-101 link, including after a rework or session reuse.
+/** Reverse the explicit migration-105 link, including after a rework or session reuse.
  * Legacy time overlap is a fallback for old records, never a dispatch identity. */
 export function teamDispatchLink(store: CoreStore, runId: string): CliDispatchLink {
   const rows = store.all(

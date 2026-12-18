@@ -1,6 +1,6 @@
 // Pure helpers over the session rows Core sends: grouping, labels and what the
 // composer may do. No React, no network.
-import { CLI_ENGINES, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { CLI_ENGINES, compareSessionsByOrder, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView, type SortableCliSession } from "../../../shared/cli-agents";
 
 export const ENGINE_LABEL: Record<CliEngine, string> = { claude: "Claude", codex: "Codex", zcode: "ZCode", agy: "Antigravity" };
 /** The agent names the session list groups by. */
@@ -179,6 +179,24 @@ export function moveProject(saved: readonly string[], key: string, target: strin
   return rest;
 }
 
+/** Newest created session first; falls back to lastActivityAt (legacy Core / same-ms discovery) and key for stability. */
+export function byCreatedDesc(a: Pick<SortableCliSession, "key" | "createdAt" | "lastActivityAt">, b: Pick<SortableCliSession, "key" | "createdAt" | "lastActivityAt">): number {
+  const createdA = a.createdAt ?? a.lastActivityAt;
+  const createdB = b.createdAt ?? b.lastActivityAt;
+  return createdB - createdA || b.lastActivityAt - a.lastActivityAt || a.key.localeCompare(b.key);
+}
+
+/** Sessions ordered by user-defined sortOrder (descending) when present, falling back to createdAt descending. */
+export function orderSessions<T extends SortableCliSession>(rows: readonly T[], overrides?: ReadonlyMap<CliSessionKey, number>): T[] {
+  const withOrder = overrides?.size
+    ? (row: T): SortableCliSession => {
+      const ov = overrides.get(row.key);
+      return ov === undefined ? row : { ...row, sortOrder: ov };
+    }
+    : (row: T): SortableCliSession => row;
+  return [...rows].sort((a, b) => compareSessionsByOrder(withOrder(a), withOrder(b)));
+}
+
 /** Projects whose sessions are hidden from the list per device; the device-level
  * project manager and the archive view still list and restore them. */
 export type HiddenProjects = Record<string, string[]>;
@@ -344,8 +362,10 @@ export function askedSession<T extends Pick<CliSessionView, "state" | "online">>
   return pending > 0 && session.online && session.state !== "waiting" ? { ...session, state: "waiting" } : session;
 }
 
-export function terminalBlocker(session: CliSessionView): "offline" | "stopped" | "unmanaged" | null {
+export function terminalBlocker(session: CliSessionView, hasPendingHandoff = false): "offline" | "stopped" | "unmanaged" | null {
   if (!session.online) return "offline";
+  // A pending account handoff starts a new managed terminal on demand.
+  if (hasPendingHandoff) return session.engine === "agy" || session.engine === "zcode" ? "unmanaged" : null;
   if (session.state === "stopped") return "stopped";
   if (session.liveIn !== "nexbot" || !session.terminal) return "unmanaged";
   return null;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { isMacDesktop } from "../transcript-search";
@@ -39,16 +39,42 @@ function initialView(key: CliSessionKey, available: boolean) {
   return { key, view, mounted: view === "terminal" };
 }
 
-export function useSessionView(key: CliSessionKey, available: boolean, visible: boolean, closePanels: () => void) {
-  const [state, setState] = useState(() => initialView(key, available));
+export function useSessionView(key: CliSessionKey, available: boolean, visible: boolean, closePanels: () => void,
+  prepareTerminal?: () => Promise<CliSessionKey | undefined>) {
+  const [state, setState] = useState(() => initialView(key, available && !prepareTerminal));
+  const starting = useRef(false);
+  const [prepared, setPrepared] = useState<CliSessionKey>();
   // A resumed session may change its key without remounting the composer.
-  if (state.key !== key) setState(initialView(key, available));
+  // Never restore the previous account's terminal during a pending handoff.
+  if (state.key !== key || (prepareTerminal && state.mounted)) {
+    setState(initialView(key, available && !prepareTerminal));
+  }
+  useEffect(() => {
+    // The workbench can clear the handoff after the terminal start request
+    // returns. Wait for the live session instead of attaching to its old key.
+    if (!prepared || prepared !== key || prepareTerminal || !available) return;
+    setState({ key, view: "terminal", mounted: true });
+    setPrepared(undefined);
+  }, [prepared, key, prepareTerminal, available]);
+
   const select = useCallback((view: SessionView) => {
     if (view === "terminal" && !available) return;
     closePanels();
+    if (view === "terminal" && prepareTerminal) {
+      if (starting.current || prepared === key) return;
+      starting.current = true;
+      void prepareTerminal().then(target => {
+        if (!target) return;
+        // The workbench push can rekey the pane before or after the HTTP response.
+        saveSessionView(target, "terminal");
+        setPrepared(target);
+      }).finally(() => { starting.current = false; });
+      return;
+    }
+    setPrepared(undefined);
     saveSessionView(key, view);
     setState(current => ({ key, view, mounted: view === "terminal" || current.mounted }));
-  }, [key, available, closePanels]);
+  }, [key, available, closePanels, prepareTerminal, prepared]);
 
   useEffect(() => {
     if (state.view !== "chat" || !state.mounted) return;

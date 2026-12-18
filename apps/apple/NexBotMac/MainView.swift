@@ -12,7 +12,6 @@ struct MainView: View {
     @State private var dragStartRailWidth: CGFloat?
     @State private var resizeCursorPushed = false
     @State private var selectedTodo: String?
-    @State private var mainBotOpened = false
     @State private var pinnedSessions: AgentPinnedSessionsStore
     @State private var externalPeek: AgentPeekTarget?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -33,9 +32,7 @@ struct MainView: View {
     }
 
     private var agentWaitingCount: Int {
-        // The live attention push is freshest; state carries it between stream connections; older Cores only report waiting.
-        let summary = workspace.state?.cliAgents
-        return agents.attention?.needsYou ?? summary?.needsYou ?? max(summary?.waiting ?? 0, agents.waitingCount)
+        max(workspace.state?.cliAgents?.waiting ?? 0, agents.waitingCount)
     }
 
     private var visibleAgentSessionKeys: Set<CliSessionKey> {
@@ -52,7 +49,7 @@ struct MainView: View {
     }
 
     private var mainAgentSessionKey: CliSessionKey? {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return (ui.agentComposing == nil && !ui.agentBoard && !(canViewTimeline && ui.agentTimeline)) ? agents.selectedKey : nil
     }
 
@@ -76,7 +73,7 @@ struct MainView: View {
     }
 
     @ViewBuilder private func contactRail(widthLimit: CGFloat, topInset: CGFloat) -> some View {
-        if ui.page != .library {
+        if ui.page != .library && ui.railOpen {
             let expandedWidth = min(ui.railWidth, widthLimit)
             ZStack(alignment: .trailing) {
                 ContactsList(
@@ -85,7 +82,7 @@ struct MainView: View {
                     botUnread: totalBotUnread,
                     agentWaiting: agentWaitingCount
                 )
-                    .frame(width: ui.railOpen ? expandedWidth : 68)
+                    .frame(width: expandedWidth)
                     .padding(.top, topInset)
                     .background(Theme.sidebar.ignoresSafeArea())
                     .overlay(alignment: .trailing) {
@@ -161,8 +158,16 @@ struct MainView: View {
         let trailingDrawerTransition: AnyTransition = reduceMotion
             ? .opacity
             : .move(edge: .trailing).combined(with: .opacity)
+        let railExpandAction: MacRailExpandAction? = (!ui.railOpen && ui.page != .library)
+            ? MacRailExpandAction(
+                hasBadge: totalBotUnread > 0 || agentWaitingCount > 0,
+                isAgentBadge: agentWaitingCount > 0,
+                open: { ui.railOpen = true }
+            )
+            : nil
         return HStack(spacing: 0) {
             contactRail(widthLimit: widthLimit, topInset: topInset)
+                .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
             VStack(spacing: 0) {
                 ZStack {
                     Group {
@@ -181,8 +186,25 @@ struct MainView: View {
                             if let id = workspace.selectedBotID, workspace.bot(id) != nil {
                                 if id == workspace.financeBotID { FinanceTopicsView(workspace: workspace, botID: id).id(id) }
                                 else { ConversationView(workspace: workspace, botID: id, showsInspectorToggle: allowsInspector).id(id) }
-                            } else if workspace.bots.isEmpty && workspace.state != nil { NoAgentsWelcome() }
-                            else { EmptyChat(noAgents: false) }
+                            } else if workspace.bots.isEmpty && workspace.state != nil {
+                                NoAgentsWelcome()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .overlay(alignment: .topLeading) {
+                                        if let railExpandAction {
+                                            MacRailExpandButton(action: railExpandAction)
+                                                .padding(.leading, 18).padding(.top, 12)
+                                        }
+                                    }
+                            } else {
+                                EmptyChat(noAgents: false)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .overlay(alignment: .topLeading) {
+                                        if let railExpandAction {
+                                            MacRailExpandButton(action: railExpandAction)
+                                                .padding(.leading, 18).padding(.top, 12)
+                                        }
+                                    }
+                            }
                         }
                     }
                     .id(ui.rootTab)
@@ -195,6 +217,7 @@ struct MainView: View {
                 NoticeBanner(workspace: workspace)
             }
             .padding(.top, topInset)
+            .environment(\.macRailExpand, railExpandAction)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Theme.card.ignoresSafeArea())
             if reading, let reader {
@@ -299,7 +322,6 @@ struct MainView: View {
             )
         }
         .modifier(DailyTodoPresentation(workspace: workspace) { id in
-            mainBotOpened = true
             selectedTodo = id
             ui.page = .todos
         })
@@ -332,13 +354,11 @@ struct MainView: View {
             }
             AgentNotifier.shared.activeBotID = { ui.page == .conversation ? workspace.selectedBotID : nil }
             AgentNotifier.shared.onOpenBot = { botID in
-                mainBotOpened = true
                 ui.page = .conversation
                 workspace.showLatest(botID: botID)
                 workspace.select(botID)
             }
             AgentNotifier.shared.onOpenCliSession = { key in
-                mainBotOpened = true
                 ui.page = .agents
                 ui.agentTimeline = false
                 ui.agentBoard = false
@@ -374,45 +394,25 @@ struct MainView: View {
         .onChange(of: workspace.selectedBotID) { _, next in
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
-            if let next {
-                mainBotOpened = true
-                preferences.selectedAgentID = next
-            }
-        }
-        .onChange(of: workspace.state != nil, initial: true) { _, ready in
-            if ready { openInitialBotIfNeeded() }
+            if let next { preferences.selectedAgentID = next }
         }
         .onChange(of: workspace.contentCacheScope) { old, new in
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
-        .task(id: workspace.connection) { if workspace.connection == .connected, agents.notificationsOn { agents.start() } }
+        .task(id: workspace.connection) { if workspace.connection == .connected, workspace.contentCacheScope != nil { agents.start() } }
         .task(id: workspace.connection) {
-            openInitialBotIfNeeded()
+            if workspace.connection == .connected, workspace.selectedBotID == nil {
+                let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
+                if let bot = saved ?? workspace.bots.first { workspace.select(bot.id) }
+            }
         }
         .onChange(of: model.credential?.token) { old, new in
             if new == nil { agents.stop(); return }
             if old != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {
                 agents.reconnect(force: true)
             }
-        }
-    }
-
-    private func openInitialBotIfNeeded() {
-        guard workspace.state != nil else { return }
-        if !mainBotOpened {
-            mainBotOpened = true
-            let hasFocusedTarget = workspace.selectedBotID.flatMap { workspace.conversation(for: $0).focusedMessageID } != nil
-            if ui.page == .conversation, !hasFocusedTarget, let main = workspace.bots.first(where: \.isMain) {
-                preferences.selectedAgentID = main.id
-                workspace.select(main.id)
-                return
-            }
-        }
-        if workspace.connection == .connected, workspace.selectedBotID == nil {
-            let saved = preferences.selectedAgentID.flatMap { workspace.bot($0) }
-            if let bot = saved ?? workspace.bots.first { workspace.select(bot.id) }
         }
     }
 }
@@ -496,7 +496,7 @@ func message(of error: Error) -> String {
             case "logoutcancel": ui.logoutConfirmOpen = false
             case "logout": ui.accountMenuOpen = false; ui.logoutConfirmOpen = true
             case "settings":
-                let category: SettingsCategory? = ["account": .account, "model": .model, "memory": .memory, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
+                let category: SettingsCategory? = ["account": .account, "model": .model, "team": .team, "stats": .stats, "connectors": .connectors, "secrets": .secrets, "devices": .devices, "about": .about][arg]
                 ui.openSettings(category)
             case "attach":
                 if let id = workspace.selectedBotID { await workspace.conversation(for: id).addFiles(arg.split(separator: "|").map { URL(fileURLWithPath: String($0)) }) }

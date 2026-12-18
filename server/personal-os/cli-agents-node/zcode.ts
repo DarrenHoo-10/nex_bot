@@ -933,6 +933,7 @@ export class ZcodeScanner {
           title: row.title,
           state,
           liveIn: row.opened ? "desktop" : undefined,
+          ...(row.timeCreated > 0 ? { createdAt: row.timeCreated } : {}),
           lastActivityAt: row.timeUpdated,
           transcript: "",
         };
@@ -1026,6 +1027,44 @@ function personalProviderConfig(homedir: string, env: NodeJS.ProcessEnv): string
   return personalProviderConfigPath(homedir, env);
 }
 
+/** Picks the newest ZCode runtime-refreshed `zcode-builtin.json` under `~/.zcode/v2/runtime/provider` (e.g. `3.16.3`),
+ * falling back to the app bundle's copy when absent. */
+function resolveBuiltinProviderConfig(bundled: string, homedir: string, env: NodeJS.ProcessEnv): string | null {
+  const explicit = env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim();
+  if (explicit && existsSync(explicit)) return explicit;
+  const runtimeRoot = path.join(path.dirname(personalProviderConfig(homedir, env)), "runtime", "provider");
+  let bestPath: string | null = null;
+  let bestMtime = -1;
+  const walk = (dir: string, depth: number) => {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (depth === 0 && name === "bundled") continue;
+      const full = path.join(dir, name);
+      if (name === "zcode-builtin.json") {
+        try {
+          const st = statSync(full);
+          if (st.isFile() && st.mtimeMs > bestMtime) {
+            bestMtime = st.mtimeMs;
+            bestPath = full;
+          }
+        } catch {
+          // ignore transient file
+        }
+        continue;
+      }
+      if (depth < 3) walk(full, depth + 1);
+    }
+  };
+  walk(runtimeRoot, 0);
+  if (bestPath) return bestPath;
+  return existsSync(bundled) ? bundled : null;
+}
+
 function desktopBundleSpec(
   resourcesDir: string,
   executableCandidate: string | null,
@@ -1035,14 +1074,19 @@ function desktopBundleSpec(
 ): ZcodeLaunchSpec | null {
   const entry = path.join(resourcesDir, "glm", "zcode.cjs");
   if (!existsSync(entry)) return null;
-  const builtin = path.join(resourcesDir, "config", "provider", "zcode-builtin.json");
+  const bundled = path.join(resourcesDir, "config", "provider", "zcode-builtin.json");
+  const builtin = resolveBuiltinProviderConfig(bundled, homedir, env);
   const asarModules = path.join(resourcesDir, "app.asar", "node_modules");
   const command = executableCandidate && existsSync(executableCandidate) ? executableCandidate : process.execPath;
   const launchEnv: Record<string, string> = {
     ELECTRON_RUN_AS_NODE: "1",
-    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env),
   };
-  if (existsSync(builtin)) launchEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtin;
+  // zcode.cjs requires builtin and personal provider config paths to be provided together (or both omitted).
+  if (builtin) {
+    launchEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = builtin;
+    launchEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = personalProviderConfig(homedir, env);
+    if (existsSync(bundled)) launchEnv.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE = bundled;
+  }
   if (existsSync(asarModules)) {
     launchEnv.NODE_PATH = env.NODE_PATH ? `${asarModules}${path.delimiter}${env.NODE_PATH}` : asarModules;
   }
@@ -1099,7 +1143,9 @@ export async function resolveZcodeLaunch(options: {
       argsPrefix: isScript ? [override] : [],
       env: {
         ...(isScript ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-        ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env),
+        ...(env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim()
+          ? { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env) }
+          : {}),
       },
       version: null,
     };
@@ -1120,7 +1166,9 @@ export async function resolveZcodeLaunch(options: {
       argsPrefix: isScript ? [cli] : [],
       env: {
         ...(isScript ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-        ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env),
+        ...(env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim()
+          ? { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalProviderConfig(homedir, env) }
+          : {}),
       },
       version: null,
     };
@@ -1152,9 +1200,13 @@ export async function resolveZcodeLaunch(options: {
     }
   } else if (!found && platform === "darwin") {
     for (const app of ["/Applications/ZCode.app", path.join(homedir, "Applications", "ZCode.app")]) {
+      // Prefer ZCode Helper (LSUIElement=1) over Contents/MacOS/ZCode so background app-server / skills
+      // spawns do not add repeated ZCode icons to the macOS Dock.
+      const helper = path.join(app, "Contents", "Frameworks", "ZCode Helper.app", "Contents", "MacOS", "ZCode Helper");
+      const executable = existsSync(helper) ? helper : path.join(app, "Contents", "MacOS", "ZCode");
       const spec = desktopBundleSpec(
         path.join(app, "Contents", "Resources"),
-        path.join(app, "Contents", "MacOS", "ZCode"),
+        executable,
         homedir,
         env,
         null,

@@ -115,7 +115,7 @@ const floatFailures = new Map<string, FloatFailure>();
 const floatPending = new Set<string>();
 const floatListeners = new Map<string, () => void>();
 
-export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null}); }
+export function discardComposerDraft(id:string){ drafts.delete(id);saveExtras(id,{files:[],goal:null});storeNotes(id,[]); }
 
 /** What was typed while a session was being started follows it to the session it became. */
 export function transferComposerDraft(from:string,to:string, keepSettings = false){
@@ -124,6 +124,8 @@ export function transferComposerDraft(from:string,to:string, keepSettings = fals
   if(draft && !drafts.has(to))drafts.set(to,draft);
   const extra=getExtras(from), current=getExtras(to);
   if((extra.files.length||extra.restored.length||extra.pastes.length) && !current.files.length && !current.restored.length && !current.pastes.length)saveExtras(to,{...current,files:extra.files,restored:extra.restored,pastes:extra.pastes});
+  const pendingNotes=readNotes(from);
+  if(pendingNotes.length && !readNotes(to).length)storeNotes(to,pendingNotes);
   transferGoal(from,to);
   discardComposerDraft(from);
   if (!keepSettings) { saveLaunch(from,{model:"",effort:""});savePermission(from,null); }
@@ -142,7 +144,7 @@ export function deliveryNote(result: unknown): string {
   return [sent.delivery === "unconfirmed" ? UNCONFIRMED_NOTE : "", sent.waiting ? WAITING_NOTE : ""].filter(Boolean).join("，");
 }
 
-import { useReview, type Note } from "./WorkbenchReview";
+import { readNotes, storeNotes, useReview, type Note } from "./WorkbenchReview";
 
 export interface SideDraftOptions {
   id:string; quote:string; message?:string; model:string; effort:string;
@@ -183,6 +185,8 @@ export interface ComposerProps {
   /** Only an existing session with native compaction support supplies this action. */
   onCompact?(instructions?: string): Promise<boolean>;
   compactOutstanding?: boolean;
+  /** True while a prior send is awaiting reply, tail turn is projected running, or the outbox already holds entries. */
+  queueBusy?: boolean;
   /** fork an externally opened session into a managed terminal, optionally delivering the current draft */
   onTakeover?(prepare: (nextKey: CliSessionKey) => Promise<string | null>): Promise<void>;
   onUploadPreview?(preview: AttachmentPreview | null): void;
@@ -201,19 +205,27 @@ export interface ComposerProps {
   celebrateNonce?: number;
   /** Opens a pasted long-text card in the right-side preview window. */
   onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
+  accounts?: readonly import("../../../shared/cli-agents").CliAccountView[];
+  activeAccountId?: string;
+  onSwitchAccount?(accountId: string): void;
+  onManageAccounts?(): void;
+  modelMenuSignal?: number;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, onTakeover, onUploadPreview, onInterrupt, notes=[], onNotes, draft, starter, features, launch, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, companionsEnabled, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, modelMenuSignal }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
   const effort=draft?.effort || details?.effort || "标准";
   // the context popover names the model like the chip does: display label, not the raw catalog id
   const liveModels = !onFloatSent && session.online && !!features?.includes("models");
-  const { catalog } = useModelCatalog(session.deviceId, session.engine, liveModels);
+  const { catalog } = useModelCatalog(session.deviceId, session.engine, liveModels, true, activeAccountId ?? session.accountId);
   const modelName = launch?.model || model || "";
   const modelLabel = modelName ? cliModelDisplayLabel(catalog.models, modelName) : "";
   const [panel,setPanel]=useState<"add"|"skill"|"model"|"notes"|"context"|"permissions"|null>(null);
+  useEffect(() => {
+    if (modelMenuSignal) setPanel("model");
+  }, [modelMenuSignal]);
   const compact = useCompactComposer();
   const modelTrigger = compact ? "na-model-button na-model-chip" : "na-model-button";
   const [slashSearch, setSlashSearch] = useState(false);
@@ -312,9 +324,12 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   /** a Claude in a NexBot terminal switches at once (/model, /effort); anything else on its next start */
   const switchesNow=!draft && !starter && mode.kind==="send" && !mode.outside && session.engine==="claude";
   const managedProtocol = !draft && (session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background"));
-  const protocolModelBlocked = !starter && !draft && (session.engine === "agy" || session.engine === "zcode") && session.state !== "stopped" && (!managedProtocol || session.state !== "idle");
+  // External idle agy/zcode sessions without a host-only route are resumed into a managed process on send.
+  const takeoverProtocol = !draft && ((session.engine === "agy" && session.sendVia !== "acp") || (session.engine === "zcode" && !session.sendVia));
+  const configurableProtocol = managedProtocol || takeoverProtocol;
+  const protocolModelBlocked = !starter && !draft && (session.engine === "agy" || session.engine === "zcode") && session.state !== "stopped" && (!configurableProtocol || session.state !== "idle");
   const pickerOff=(!launchOptions && !switchesNow) || protocolModelBlocked;
-  const pickerNote=protocolModelBlocked ? (managedProtocol ? "会话空闲时可更改模型" : session.engine === "agy" ? "可在终端里更改模型" : "当前无法更改模型") : pickerOff ? "电脑端版本过旧，升级后可用" : "";
+  const pickerNote=protocolModelBlocked ? (configurableProtocol ? "会话空闲时可更改模型" : "当前无法更改模型") : pickerOff ? "电脑端版本过旧，升级后可用" : "";
   const canOpenModelMenu = true;
   function choose(next:LaunchChoice){if(draft)draft.configure(next.model,next.effort);else onLaunch?.(next)}
   function configure(nextModel:string,nextEffort:string) {
@@ -451,7 +466,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const stopOnly = mode.kind==="send" && mode.running && !sending && !(body || hasAttachments || compactCommand);
   const managedTerminal = !draft && session.liveIn === "nexbot" && !!session.terminal;
   const claudeInbox = !draft && session.engine === "claude" && session.sendVia === "inbox";
-  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding);
+  const queuesWhileBusy = mode.kind === "send" && (managedTerminal || managedProtocol || claudeInbox) && (running || session.state === "waiting" || compactOutstanding || Boolean(queueBusy));
   const canTakeover = !draft && !starter && !review && mode.kind === "blocked" && session.online && session.state !== "stopped" && !!onTakeover;
   const takeover = async () => {
     if (!onTakeover || submitting.current || busy || sending || takingOver || draft?.busy) return;
@@ -551,7 +566,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     submitting.current = true;
     if (floating) floatPending.add(key);
     setSending(true);
-    if (uploads) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
+    if (uploads && !queuesWhileBusy) onUploadPreview?.(attachmentPreview([body, ...kept.restored.map(entry => entry.reference)].filter(Boolean).join("\n\n"), kept.files.map(entry => entry.file)));
     let result:unknown;
     try {
       // Images use Core storage even when the executor cannot upload device files.
@@ -865,7 +880,10 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
             <span>{model}</span><span className="na-effort">{effort}</span><ChevronDown size={13}/>
           </button> : !canOpenModelMenu ? null : <CliModelMenu deviceId={session.deviceId} engine={session.engine} live={liveModels}
             triggerClassName={modelTrigger} open={panel === "model"} onOpenChange={open => setPanel(current => open ? "model" : current === "model" ? null : current)}
-            choice={choice} onChange={choose} running={session.model} disabled={pickerOff} note={pickerNote}/>}
+            choice={choice} onChange={choose} running={session.model} disabled={pickerOff} note={pickerNote}
+            accountId={activeAccountId ?? session.accountId} accounts={draft || starter ? undefined : accounts}
+            onSwitchAccount={draft || starter ? undefined : onSwitchAccount}
+            onManageAccounts={draft || starter ? undefined : onManageAccounts}/>}
           <span className="na-grow"/>
           {draft || starter ? null : (
             <ComposerTelemetryPills

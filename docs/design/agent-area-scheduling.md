@@ -1,6 +1,8 @@
 # Agent 区多会话调度与任务总览
 
-状态：开发中（分支 `feat/main-bot-agent-link`，第三期）。前两期见 `main-bot-agent-link.md`、`agent-area-attention.md`。
+状态：已实现（0.9.94）。前两期见 `bot-agent-link.md`、`agent-area-attention.md`。
+
+> 2026-12-17 修订（用户决定）：Bot 不绑定项目和会话，也不受限制。下文的「项目归属检查」「started 关联」「目录占用」检查与 `shareDir` 参数、以及任务页里的「负责的 Bot」已删除，只作历史记录；派活遇到协作、并行工作树、任务总览、固定会话与速览仍然有效。
 
 ## 一、调度修正
 

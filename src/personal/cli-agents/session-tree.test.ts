@@ -10,7 +10,8 @@ import { groupSessions } from "./session-model";
 import { SessionList, type WorkbenchActions, type WorkbenchMeta } from "./SessionList";
 
 const searchSessions = vi.hoisted(() => vi.fn(async (_query: string, _signal?: AbortSignal): Promise<{ key: CliSessionKey; snippet: string }[]> => []));
-vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), searchSessions }));
+const reorderSessions = vi.hoisted(() => vi.fn(async (_orders: readonly { key: CliSessionKey; sortOrder: number | null }[]) => ({ ok: true, count: _orders.length })));
+vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), searchSessions, reorderSessions }));
 
 const DAY = 86_400_000;
 const now = Date.now();
@@ -90,7 +91,7 @@ describe("directory text selection", () => {
     const first = session({ nativeId: "first", title: "第一条会话", state: "running", lastActivityAt: recent(1) });
     const next = session({ nativeId: "next", title: "下一条会话", lastActivityAt: recent(2) });
     await mount([first, next]);
-    const title = container.querySelector('.na-active [title="第一条会话"] .cli-row-title')!;
+    const title = container.querySelector('[title="第一条会话"] .cli-row-title')!;
     const otherRow = container.querySelector('[title="下一条会话"]')!;
     const selection = document.getSelection()!;
     selection.selectAllChildren(title);
@@ -363,6 +364,54 @@ describe("project order", () => {
     await mount(two());
     await click(container.querySelector('[aria-label="在 beta 中新建会话"]'));
     expect(onNew).toHaveBeenCalledWith(device().id, String.raw`D:\work\beta`);
+  });
+});
+
+describe("session order", () => {
+  const cwd = String.raw`D:\work\alpha`;
+  const rowOf = (title: string) => [...container.querySelectorAll(".cli-row")].find((entry) => entry.querySelector(".cli-row-title")?.textContent === title)!;
+  const nodeOf = (title: string) => rowOf(title).closest(".na-node")!;
+  const fireDrag = (target: Element, type: string, clientY = 0) => act(async () => {
+    const event = new Event(type, { bubbles: true, cancelable: true }) as Event & { dataTransfer: unknown; clientY: number };
+    Object.assign(event, { dataTransfer: { setData: vi.fn(), effectAllowed: "", dropEffect: "" }, clientY });
+    target.dispatchEvent(event);
+  });
+
+  it("orders by createdAt descending, stays stable when activity changes, and puts new sessions first", async () => {
+    await mount([
+      session({ nativeId: "a", title: "早创建", cwd, createdAt: recent(20), lastActivityAt: recent(1) }),
+      session({ nativeId: "b", title: "晚创建", cwd, createdAt: recent(5), lastActivityAt: recent(5) }),
+    ]);
+    expect(titles(project("alpha"))).toEqual(["晚创建", "早创建"]);
+    // earlier-created session becomes active again: order stays fixed
+    await mount([
+      session({ nativeId: "a", title: "早创建", cwd, createdAt: recent(20), lastActivityAt: now }),
+      session({ nativeId: "b", title: "晚创建", cwd, createdAt: recent(5), lastActivityAt: recent(5) }),
+    ]);
+    expect(titles(project("alpha"))).toEqual(["晚创建", "早创建"]);
+    // newly created session goes to the top
+    await mount([
+      session({ nativeId: "a", title: "早创建", cwd, createdAt: recent(20), lastActivityAt: now }),
+      session({ nativeId: "b", title: "晚创建", cwd, createdAt: recent(5), lastActivityAt: recent(5) }),
+      session({ nativeId: "c", title: "最新创建", cwd, createdAt: now, lastActivityAt: now }),
+    ]);
+    expect(titles(project("alpha"))).toEqual(["最新创建", "晚创建", "早创建"]);
+  });
+
+  it("reorders sibling sessions by dragging and persists sortOrder to Core without moving projects", async () => {
+    reorderSessions.mockClear();
+    const topCreated = recent(10);
+    await mount([
+      session({ nativeId: "a", title: "甲", cwd, createdAt: recent(30), lastActivityAt: recent(30) }),
+      session({ nativeId: "b", title: "乙", cwd, createdAt: recent(20), lastActivityAt: recent(20) }),
+      session({ nativeId: "c", title: "丙", cwd, createdAt: topCreated, lastActivityAt: topCreated }),
+    ]);
+    expect(titles(project("alpha"))).toEqual(["丙", "乙", "甲"]);
+    await fireDrag(rowOf("甲"), "dragstart");
+    await fireDrag(nodeOf("丙"), "dragover", -100);
+    await fireDrag(nodeOf("丙"), "drop", -100);
+    expect(titles(project("alpha"))).toEqual(["甲", "丙", "乙"]);
+    expect(reorderSessions).toHaveBeenCalledWith([{ key: `${device().id}:claude:a`, sortOrder: topCreated + 1 }]);
   });
 });
 

@@ -110,13 +110,22 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
   let first = last;
   let numbered = true;
   if (last >= 0) {
-    // walk up over consecutive numbered options: n, n-1, ... 1
+    // walk up over consecutive numbered options: n, n-1, ... 1, joining wrapped continuation lines
+    let pendingCont: string[] = [];
     for (let i = last; i >= 0; i -= 1) {
-      const match = OPTION_RE.exec(lines[i]!);
-      if (!match) break;
+      const line = lines[i]!;
+      const match = OPTION_RE.exec(line);
+      if (!match) {
+        const trimmed = line.trim();
+        if (!trimmed || pendingCont.length >= 4 || RULE_RE.test(trimmed) || QUESTION_RE.test(trimmed) || NOISE_RE.test(trimmed)) break;
+        pendingCont.unshift(trimmed);
+        continue;
+      }
       const expected = found.length ? Number(found[0]!.number) - 1 : undefined;
       if (expected !== undefined && Number(match[1]) !== expected) break;
-      found.unshift({ number: match[1]!, label: match[2]!.trim(), selected: CURSOR_PREFIX_RE.test(lines[i]!) });
+      const label = pendingCont.length ? [match[2]!.trim(), ...pendingCont].join(" ") : match[2]!.trim();
+      pendingCont = [];
+      found.unshift({ number: match[1]!, label, selected: CURSOR_PREFIX_RE.test(line) });
       first = i;
       if (match[1] === "1") break;
     }
@@ -170,9 +179,19 @@ export function parsePromptScreen(text: string): ScreenPrompt | null {
     if (!/^continue without trusting(?: \([^()]+\))?$/iu.test(lastLabel)) return null;
     found[2]!.label = lastLabel;
   }
+  const hasHotkey = (label: string) => /\((esc|[a-z])\)\s*$/iu.test(label);
+  if (!reviewHooks && numbered && below.length > 0 && found.length > 0) {
+    const extra: string[] = [];
+    for (const entry of below) {
+      if (extra.length >= 2 || RULE_RE.test(entry) || NOISE_RE.test(entry) || CONFIRM_FOOTER_RE.test(entry) || CONFIRM_SKIP_RE.test(entry)) break;
+      extra.push(entry);
+    }
+    if (extra.length && hasHotkey(extra.at(-1)!)) {
+      found[found.length - 1]!.label = [found[found.length - 1]!.label, ...extra].join(" ");
+    }
+  }
   const confirmFooter = (confirmSkip && (reviewHooks || below.length === 1)) || below.some((line) => CONFIRM_FOOTER_RE.test(line));
   const hasStartupOption = found.some((entry) => STARTUP_OPTION_RE.test(entry.label));
-  const hasHotkey = (label: string) => /\((esc|[a-z])\)\s*$/iu.test(label);
   const useCursorNav = cursorIndex >= 0 && (!numbered || hasStartupOption || confirmFooter);
   const options: ScreenOption[] = found.map((entry, index) => {
     const key = numbered ? keyOf(entry.number, entry.label) : "enter";

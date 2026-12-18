@@ -30,9 +30,17 @@ const PLUSH_SPECS = {
     width: 46.7,
     tilt: 8.6,
   },
+  me: {
+    body: "/companions/plush/me.webp",
+    eyes: "/companions/plush/blue-eyes.webp",
+    x: 50,
+    y: 54,
+    width: 45.5,
+    tilt: 0,
+  },
 } as const;
 
-function PlushTabMark({ variant, size }: { variant: "bot" | "agent"; size: number }) {
+function PlushTabMark({ variant, size }: { variant: WorkspaceTab; size: number }) {
   const spec = PLUSH_SPECS[variant];
   const eyesStyle = {
     left: `${spec.x}%`,
@@ -47,12 +55,13 @@ function PlushTabMark({ variant, size }: { variant: "bot" | "agent"; size: numbe
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
-      <img className="workspace-tab-plush-body" src={spec.body} alt="" draggable={false} />
+      <img className="workspace-tab-plush-body" src={spec.body} alt="" draggable={false} decoding="sync" />
       <img
         className="workspace-tab-plush-eyes"
         src={spec.eyes}
         alt=""
         draggable={false}
+        decoding="sync"
         style={eyesStyle}
       />
     </span>
@@ -64,12 +73,9 @@ export function WorkspaceTabs({
   showAgent,
   botUnread = 0,
   agentWaiting,
-  userName,
-  connected,
   onSelect,
 }: WorkspaceTabsProps) {
   const iconSize = 26;
-  const initial = Array.from(userName.trim())[0] || "?";
   const showBotBadge = active !== "bot" && botUnread > 0;
   const showAgentBadge = active !== "agent" && agentWaiting > 0;
 
@@ -100,7 +106,7 @@ export function WorkspaceTabs({
           type="button"
           className={`workspace-tab ${active === "agent" ? "is-active" : ""}`}
           data-tab="agent"
-          aria-label={showAgentBadge ? `Agent，${agentWaiting} 个需要你处理` : "Agent"}
+          aria-label={showAgentBadge ? `Agent，${agentWaiting} 个等你处理` : "Agent"}
           aria-current={active === "agent" ? "page" : undefined}
           title="Agent"
           onClick={() => onSelect("agent")}
@@ -127,10 +133,7 @@ export function WorkspaceTabs({
         onClick={() => onSelect("me")}
       >
         <span className="workspace-tab-icon">
-          <span className="workspace-tab-avatar" aria-hidden="true">
-            {initial}
-            <i className={connected ? "online" : "offline"} />
-          </span>
+          <PlushTabMark variant="me" size={iconSize} />
         </span>
         <span className="workspace-tab-label">我的</span>
       </button>

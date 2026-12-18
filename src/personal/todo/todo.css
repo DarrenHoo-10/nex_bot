@@ -250,6 +250,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   padding: 10px 20px 28px;
   scrollbar-width: thin;
 }
@@ -3622,4 +3623,244 @@
   .daily-todo-counts { padding-left: max(18px, env(safe-area-inset-left, 0px)); }
   .daily-todo-body { padding-inline: max(8px, env(safe-area-inset-left, 0px)) max(8px, env(safe-area-inset-right, 0px)); }
   .daily-todo-content > footer { padding: 12px max(16px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom, 0px)) max(18px, env(safe-area-inset-left, 0px)); }
+}
+
+/* ---------- Multi-select & scroll stability ---------- */
+.todo-app .todo-row {
+  -webkit-touch-callout: none;
+}
+.todo-app .todo-content.is-multi .todo-row {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.todo-app .todo-row.is-picked {
+  background: var(--wash, var(--secondary));
+}
+.todo-app .todo-pick-box {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  margin: 0 4px;
+  border: 1.5px solid var(--border-hover, var(--input));
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--primary-foreground, #fff);
+  transition: background-color 140ms var(--ease-out, ease), border-color 140ms var(--ease-out, ease);
+}
+.todo-app .todo-pick-box.is-picked {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+.todo-app .todo-multi-trigger {
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border-strong, var(--input));
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.todo-app .todo-multi-trigger:hover:not(:disabled) {
+  background: var(--wash, var(--secondary));
+}
+.todo-app .todo-multi-trigger.is-active {
+  background: var(--secondary);
+  border-color: transparent;
+}
+.todo-group-heading .todo-group-select {
+  margin-left: auto;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.todo-inbox-summary-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.todo-multi-mobile-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 0 16px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.todo-multi-mobile-bar strong {
+  font-weight: 600;
+  color: var(--foreground);
+}
+.todo-batch-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  max-width: min(var(--todo-stage-max), 920px);
+  min-height: 46px;
+  margin: 0 auto;
+  padding: 6px 10px 6px 14px;
+  border: 1px solid var(--border-strong, var(--input));
+  border-radius: 13px;
+  background: var(--background);
+}
+.todo-batch-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.todo-batch-summary strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+.todo-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.todo-batch-anchor {
+  position: relative;
+}
+.todo-app .todo-batch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.todo-app .todo-batch-btn:hover:not(:disabled),
+.todo-app .todo-batch-btn.is-open {
+  background: var(--secondary);
+}
+.todo-app .todo-batch-btn.is-danger {
+  color: var(--destructive);
+}
+.todo-app .todo-batch-btn.is-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 10%, transparent);
+}
+.todo-app .todo-batch-close {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+}
+.todo-batch-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: 40;
+  min-width: 168px;
+  padding: 6px;
+  border: 1px solid var(--border-strong, var(--input));
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: var(--shadow-float, 0 12px 32px rgba(0, 0, 0, 0.16));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.todo-app .todo-batch-popover > button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 13px;
+  text-align: left;
+}
+.todo-app .todo-batch-popover > button:hover {
+  background: var(--wash, var(--secondary));
+}
+.todo-batch-date-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 8px 10px 4px;
+  border-top: 1px solid var(--border, var(--input));
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+.todo-batch-date-custom input[type="date"] {
+  height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong, var(--input));
+  border-radius: 7px;
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12.5px;
+}
+@media (max-width: 640px) {
+  .todo-content.is-multi .todo-header-inner {
+    display: none;
+  }
+  .todo-content.is-multi .todo-multi-mobile-bar {
+    display: flex;
+  }
+  .todo-batch-bar {
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom, 0px));
+    border: 0;
+    background: transparent;
+  }
+  .todo-batch-summary,
+  .todo-batch-close {
+    display: none;
+  }
+  .todo-batch-actions {
+    width: 100%;
+    margin-left: 0;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2px;
+  }
+  .todo-batch-anchor {
+    display: flex;
+  }
+  .todo-app .todo-batch-btn {
+    width: 100%;
+    height: auto;
+    min-height: 48px;
+    padding: 6px 4px;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+  }
+  .todo-batch-popover {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+  }
 }

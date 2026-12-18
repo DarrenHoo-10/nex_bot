@@ -7,11 +7,11 @@ enum InspectorTab: String, CaseIterable { case work = "工作", settings = "设�
 
 /// Categories of the Settings window. Raw values double as the `@AppStorage("nexbot.settingsCategory")` value.
 enum SettingsCategory: String, CaseIterable {
-    case account = "账号与登录设备", model = "模型", memory = "长期记忆", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     static let storageKey = "nexbot.settingsCategory"
     var icon: String {
         switch self {
-        case .account: "person"; case .model: "key"; case .memory: "sparkles"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
+        case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle"
         }
     }
 }
@@ -180,6 +180,9 @@ struct NexBotMacApp: App {
                     .disabled(model.workspace == nil)
             }
             CommandGroup(after: .toolbar) {
+                Button(ui.railOpen ? "收起左栏" : "展开左栏") { ui.railOpen.toggle() }
+                    .keyboardShortcut("b", modifiers: .command)
+                    .disabled(model.workspace == nil || ui.page == .library)
                 Button("在会话中查找") { NotificationCenter.default.post(name: .nexSessionFind, object: nil) }
                     .keyboardShortcut("f", modifiers: .command)
                     .disabled(model.workspace == nil)

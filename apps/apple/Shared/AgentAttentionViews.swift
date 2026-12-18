@@ -1,9 +1,8 @@
 import SwiftUI
 import NexClientKit
 
-// Agent area phase 2 shared UI components:
-// result dot, attention status pill, 16pt Bot owner avatar, Bot picker sheet,
-// and the session detail top owner/dispatch bar.
+// Agent area shared UI components:
+// result dot, attention status pill, 16pt Bot avatar, and the session detail dispatch bar.
 
 /// 7pt blue indicator dot for unread (`done`) session results.
 struct AgentResultDot: View {
@@ -50,14 +49,13 @@ struct AgentAttentionBadgeView: View {
     }
 }
 
-/// 16pt responsible Bot avatar shown after a session title or inside the owner bar.
-struct AgentOwnerAvatar: View {
+/// 16pt avatar of the Bot that dispatched work to a session.
+struct AgentSmallBotAvatar: View {
     let botId: String
     let name: String
     let bots: [Bot]
 
     private var bot: Bot? { bots.first { $0.id == botId } }
-    private var label: String { "\(name) 负责" }
     private var initial: String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.first.map(String.init) ?? "?"
@@ -80,129 +78,27 @@ struct AgentOwnerAvatar: View {
         }
         .frame(width: 16, height: 16)
         .fixedSize()
-        .help(label)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
+        .accessibilityHidden(true)
     }
 }
 
-/// Sheet for picking the Bot responsible for a CLI session.
-struct AgentOwnerPickerSheet: View {
-    let title: String
-    let bots: [Bot]
-    let currentBotId: String?
-    let onPick: (Bot) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-
-    private var choices: [Bot] {
-        CliAttention.ownerChoices(bots: bots, excluding: currentBotId)
-    }
-
-    var body: some View {
-        #if os(macOS)
-        VStack(spacing: 0) {
-            HStack {
-                Text(title)
-                    .font(Theme.font(14, weight: .semibold))
-                    .foregroundStyle(Theme.nexAgentInk)
-                Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            Divider().overlay(Theme.nexAgentBorder)
-            listContent
-        }
-        .frame(minWidth: 280, idealWidth: 320, minHeight: 180, idealHeight: 280)
-        .background(Theme.nexAgentCanvas)
-        #else
-        NavigationStack {
-            listContent
-                .background(Theme.nexAgentCanvas)
-                .navigationTitle(title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { dismiss() }
-                    }
-                }
-        }
-        .presentationDetents([.medium, .large])
-        #endif
-    }
-
-    @ViewBuilder
-    private var listContent: some View {
-        if choices.isEmpty {
-            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(choices) { bot in
-                        Button {
-                            onPick(bot)
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 10) {
-                                AgentAvatar(appearance: .of(bot, in: bots), size: 22)
-                                Text(bot.name)
-                                    .font(Theme.font(13.5))
-                                    .foregroundStyle(Theme.nexAgentInk)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.vertical, 6)
-                .padding(.horizontal, 6)
-            }
-        }
-    }
-}
-
-/// Top bar of `AgentSessionDetail`: responsible Bot, active dispatch title/status/criteria,
-/// `decide` question + reply button, and `⋯` actions for reassigning or unlinking.
-struct AgentSessionOwnerBar: View {
+/// Top bar of `AgentSessionDetail`, shown only for an open dispatch: dispatching Bot, title, status,
+/// 完成标准, the `decide` question with 去回复, and 取消派活.
+struct AgentDispatchBar: View {
     let view: CliAttentionView
+    let dispatch: CliAttentionDispatch
     let asked: Int
     let bots: [Bot]
     let onOpenBot: (String) -> Void
-    let onRequestChangeOwner: () -> Void
-    let onUnlink: () -> Void
-    var onCancelDispatch: (() -> Void)? = nil
+    let onCancelDispatch: () -> Void
 
     @State private var criteriaExpanded = false
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
 
-    private var resolvedOwner: (botId: String, name: String, origin: BotLinkOrigin?)? {
-        if let owner = view.owner {
-            return (owner.botId, owner.name, owner.origin)
-        }
-        if let dispatch = view.dispatch {
-            let name = bots.first(where: { $0.id == dispatch.botId })?.name ?? dispatch.botId
-            return (dispatch.botId, name, nil)
-        }
-        return nil
-    }
-
-    private var hasOwnerChoices: Bool {
-        let current = view.owner?.botId ?? view.dispatch?.botId
-        return !CliAttention.ownerChoices(bots: bots, excluding: current).isEmpty
-    }
-
-    private var canUnlink: Bool {
-        guard let owner = view.owner else { return false }
-        return owner.origin != .project
+    private var botName: String {
+        bots.first(where: { $0.id == dispatch.botId })?.name ?? dispatch.botId
     }
 
     private var isCompact: Bool {
@@ -214,69 +110,67 @@ struct AgentSessionOwnerBar: View {
     }
 
     var body: some View {
-        if let owner = resolvedOwner {
-            VStack(alignment: .leading, spacing: 6) {
-                if isCompact && view.dispatch != nil {
-                    compactBar(owner: owner)
-                } else {
-                    wideBar(owner: owner)
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            if isCompact {
+                compactBar
+            } else {
+                wideBar
+            }
 
-                if criteriaExpanded, let dispatch = view.dispatch, !dispatch.doneWhen.isEmpty {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(dispatch.doneWhen.enumerated()), id: \.offset) { _, item in
-                            HStack(alignment: .top, spacing: 6) {
-                                Text("•")
-                                    .font(Theme.font(12))
-                                    .foregroundStyle(Theme.nexAgentMuted)
-                                Text(item)
-                                    .font(Theme.font(12.5))
-                                    .foregroundStyle(Theme.nexAgentMuted)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-                    .padding(.leading, 22)
-                }
-
-                if view.phase == .decide, let dispatch = view.dispatch {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        if let question = dispatch.question, !question.isEmpty {
-                            Text(question)
-                                .font(Theme.font(13))
-                                .foregroundStyle(Theme.nexAgentInk)
-                                .lineLimit(3)
+            if criteriaExpanded, !dispatch.doneWhen.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(dispatch.doneWhen.enumerated()), id: \.offset) { _, item in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("•")
+                                .font(Theme.font(12))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                            Text(item)
+                                .font(Theme.font(12.5))
+                                .foregroundStyle(Theme.nexAgentMuted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer(minLength: 4)
-                        Button("去回复") {
-                            onOpenBot(owner.botId)
-                        }
-                        .font(Theme.font(13, weight: .medium))
-                        .foregroundStyle(Theme.nexAgentAccent)
-                        .buttonStyle(.plain)
-                        .fixedSize()
                     }
                 }
+                .padding(.leading, 22)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 7)
-            .background(Theme.nexAgentSurface)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
+
+            if view.phase == .decide || dispatch.status == .needsUser {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if let question = dispatch.question?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty {
+                        Text(question)
+                            .font(Theme.font(13))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button("去回复") {
+                        onOpenBot(dispatch.botId)
+                    }
+                    .font(Theme.font(13, weight: .medium))
+                    .foregroundStyle(Theme.nexAgentAccent)
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
             }
-            .onChange(of: view.dispatch?.id) { _, _ in criteriaExpanded = false }
-            .onChange(of: view.key) { _, _ in criteriaExpanded = false }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .background(Theme.nexAgentSurface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Theme.nexAgentBorder).frame(height: 1)
+        }
+        .onChange(of: dispatch.id) { _, _ in criteriaExpanded = false }
+        .onChange(of: view.key) { _, _ in criteriaExpanded = false }
     }
 
-    private func ownerButton(_ owner: (botId: String, name: String, origin: BotLinkOrigin?)) -> some View {
+    private var botButton: some View {
         Button {
-            onOpenBot(owner.botId)
+            onOpenBot(dispatch.botId)
         } label: {
             HStack(spacing: 6) {
-                AgentOwnerAvatar(botId: owner.botId, name: owner.name, bots: bots)
-                Text("\(owner.name) 负责")
+                AgentSmallBotAvatar(botId: dispatch.botId, name: botName, bots: bots)
+                Text(botName)
                     .font(Theme.font(13, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(1)
@@ -284,10 +178,10 @@ struct AgentSessionOwnerBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("\(owner.name) 负责")
+        .help(botName)
     }
 
-    private func criteriaButton(_ dispatch: CliAttentionDispatch) -> some View {
+    private var criteriaButton: some View {
         Button {
             criteriaExpanded.toggle()
         } label: {
@@ -303,28 +197,10 @@ struct AgentSessionOwnerBar: View {
 
     private var moreMenu: some View {
         Menu {
-            Button {
-                onRequestChangeOwner()
+            Button(role: .destructive) {
+                onCancelDispatch()
             } label: {
-                Label("改由…负责", systemImage: "person.crop.circle")
-            }
-            .disabled(!hasOwnerChoices)
-
-            if canUnlink {
-                Button {
-                    onUnlink()
-                } label: {
-                    Label("取消关联", systemImage: "link.badge.minus")
-                }
-            }
-
-            if view.dispatch != nil, let onCancelDispatch {
-                Divider()
-                Button(role: .destructive) {
-                    onCancelDispatch()
-                } label: {
-                    Label("取消派活", systemImage: "xmark.circle")
-                }
+                Label("取消派活", systemImage: "xmark.circle")
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -338,43 +214,41 @@ struct AgentSessionOwnerBar: View {
         .menuIndicator(.hidden)
         .fixedSize()
         #endif
-        .accessibilityLabel("会话操作")
+        .accessibilityLabel("派活操作")
     }
 
-    private func wideBar(owner: (botId: String, name: String, origin: BotLinkOrigin?)) -> some View {
+    private var wideBar: some View {
         HStack(spacing: 6) {
-            ownerButton(owner)
+            botButton
                 .layoutPriority(1)
-            if let dispatch = view.dispatch {
-                if !dispatch.title.isEmpty {
-                    Text("· \(dispatch.title)")
-                        .font(Theme.font(13))
-                        .foregroundStyle(Theme.nexAgentMuted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(dispatch.title)
-                }
-                AgentAttentionBadgeView(view: view, asked: asked)
-                    .fixedSize()
-                if !dispatch.doneWhen.isEmpty {
-                    criteriaButton(dispatch)
-                }
+            if !dispatch.title.isEmpty {
+                Text("· \(dispatch.title)")
+                    .font(Theme.font(13))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(dispatch.title)
+            }
+            AgentAttentionBadgeView(view: view, asked: asked)
+                .fixedSize()
+            if !dispatch.doneWhen.isEmpty {
+                criteriaButton
             }
             Spacer(minLength: 4)
             moreMenu
         }
     }
 
-    private func compactBar(owner: (botId: String, name: String, origin: BotLinkOrigin?)) -> some View {
+    private var compactBar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                ownerButton(owner)
+                botButton
                 Spacer(minLength: 4)
                 AgentAttentionBadgeView(view: view, asked: asked)
                     .fixedSize()
                 moreMenu
             }
-            if let dispatch = view.dispatch, !dispatch.title.isEmpty || !dispatch.doneWhen.isEmpty {
+            if !dispatch.title.isEmpty || !dispatch.doneWhen.isEmpty {
                 HStack(spacing: 6) {
                     if !dispatch.title.isEmpty {
                         Text(dispatch.title)
@@ -385,7 +259,7 @@ struct AgentSessionOwnerBar: View {
                     }
                     Spacer(minLength: 4)
                     if !dispatch.doneWhen.isEmpty {
-                        criteriaButton(dispatch)
+                        criteriaButton
                     }
                 }
             }

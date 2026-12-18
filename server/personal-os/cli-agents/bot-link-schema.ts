@@ -1,5 +1,5 @@
-// Migration 98: which Agent looks after which project directories and Agent sessions, and the work an Agent
-// handed to a session (bot-links.ts). The main Agent is a row in agent_roles (role='main'), not a column here.
+// Migration 98 is preserved for compatibility. Only dispatches remain active.
+// The legacy project and session tables are never used to route work.
 export const botLinkSchema = `
 CREATE TABLE IF NOT EXISTS bot_projects (
   id TEXT PRIMARY KEY,
@@ -53,7 +53,7 @@ CREATE INDEX IF NOT EXISTS bot_cli_dispatches_bot ON bot_cli_dispatches(bot_id,s
 CREATE INDEX IF NOT EXISTS bot_cli_dispatches_session ON bot_cli_dispatches(session_key,created_at);
 `;
 
-// Migration 101. NULL means the dispatch predates explicit links. A new dispatch
+// Migration 105 (101 on the preview branch). NULL means the dispatch predates explicit links. A new dispatch
 // starts with [], so even a live run inherited from the same session is unrelated.
 // Bind at insertion, atomically with the run, before any team events can fire.
 export const dispatchChecksSchema = `

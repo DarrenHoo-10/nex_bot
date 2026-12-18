@@ -4,9 +4,9 @@ import NexClientKit
 
 /// Categories of the Settings screen (index list pushing into each category detail screen).
 enum SettingsCategory: String, CaseIterable, Hashable {
-    case account = "账号与登录设备", model = "模型", memory = "长期记忆", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
+    case account = "账号与登录设备", model = "模型", team = "协作", stats = "用量统计", connectors = "连接器", secrets = "密钥", devices = "设备", about = "关于"
     var icon: String {
-        switch self { case .account: "person"; case .model: "key"; case .memory: "sparkles"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
+        switch self { case .account: "person"; case .model: "key"; case .team: "network"; case .stats: "chart.bar.xaxis"; case .connectors: "powerplug"; case .secrets: "lock"; case .devices: "cpu"; case .about: "info.circle" }
     }
 }
 
@@ -72,18 +72,13 @@ final class Navigation {
         self.workspace = workspace
         self.agents = agents
     }
-    /// Whether the iPad regular-width left 3-tab rail is expanded (persisted under `nexbot.navRail`).
-    static let navRailKey = "nexbot.navRail"
-    var sideRailOpen = UserDefaults.standard.string(forKey: Navigation.navRailKey) != "0" {
-        didSet { UserDefaults.standard.set(sideRailOpen ? "1" : "0", forKey: Navigation.navRailKey) }
-    }
     var agentMode: Bool {
         get { rootTab == .agent }
         set { rootTab = newValue ? .agent : .bot }
     }
-    /// Whether iPad split-view is active (contacts in sidebar, active chat at detail root).
+    /// iPad keeps Bot and Agent directories in the sidebar. The library has its own shelf.
     var regularWidth = false
-    var isSplit: Bool { regularWidth && rootTab == .bot && !path.contains(.library) }
+    var isSplit: Bool { regularWidth && !path.contains(.library) }
     /// Callback wired by ConnectedView to switch the split-view detail root cleanly.
     var onSelectSplitBot: ((String) -> Void)?
     /// The account menu sheet.

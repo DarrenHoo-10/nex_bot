@@ -48,8 +48,7 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/home/me/proj", worktree: false })).not.toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "/home/me/proj", worktree: true, branch: "feat/demo", baseBranch: "release/1.0" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue" })).not.toThrow();
-    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", title: "任务", shareDir: true })).not.toThrow();
-    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", shareDir: false })).not.toThrow();
+    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "continue", title: "任务" })).not.toThrow();
     expect(() => validateCliToolArgs("cli.interrupt", { key: KEY })).not.toThrow();
   });
 
@@ -59,7 +58,6 @@ describe("argument rules", () => {
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "   " })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "x".repeat(40_000) })).toThrow();
     expect(() => validateCliToolArgs("cli.send", { key: "dev-1:other:s1", text: "hi" })).toThrow();
-    expect(() => validateCliToolArgs("cli.send", { key: KEY, text: "hi", shareDir: "yes" })).toThrow();
     expect(() => validateCliToolArgs("cli.interrupt", {})).toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "gemini", cwd: "/x" })).toThrow();
     expect(() => validateCliToolArgs("cli.start", { deviceId: "dev-1", engine: "claude", cwd: "relative/dir" })).toThrow();
@@ -296,16 +294,12 @@ describe("a background job driving a session", () => {
     expect(f.ops().filter((op) => op.op === "send")).toHaveLength(0);
   }, 60_000);
 
-  it("starts a worktree session with explicit/default branch, enforces project ownership on original cwd, checks gitBranch capability, and dedups retries by call id", async () => {
+  it("starts a worktree session with explicit/default branch, checks gitBranch capability, and dedups retries by call id", async () => {
     const f = await ready([], {}, { features: ["gitBranch"] });
-    const otherBot = f.app.store.createBot("其他助手");
-    f.app.botLinks.addProject(f.bot, f.deviceId, "/work/repo");
-    f.app.botLinks.addProject(otherBot, f.deviceId, "/work/foreign");
 
     f.fake.scripts.push(
       f.tool("wt-explicit", { action: "cli.start", deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true, branch: "feat/isolated", baseBranch: "release" }),
       f.tool("wt-default", { action: "cli.start", deviceId: f.deviceId, engine: "claude", cwd: "/work/repo", worktree: true }),
-      f.tool("wt-foreign", { action: "cli.start", deviceId: f.deviceId, engine: "claude", cwd: "/work/foreign", worktree: true }),
       f.say("已开工作树"),
     );
     const job = f.app.jobs.start({ botId: f.bot, title: "Fix Parser", prompt: "在隔离工作树里修解析器", sourceKey: "cli-job-wt" });
@@ -321,7 +315,7 @@ describe("a background job driving a session", () => {
       started: true, key: `${f.deviceId}:claude:wt-1`,
       cwd: "/work/.nexbot-worktrees/repo/feat-isolated", branch: "feat/isolated",
     });
-    expect(f.app.store.get("SELECT bot_id,origin FROM bot_cli_sessions WHERE session_key=?", `${f.deviceId}:claude:wt-1`)).toEqual({ bot_id: f.bot, origin: "started" });
+    expect(f.app.store.get("SELECT 1 FROM bot_cli_sessions")).toBeUndefined();
 
     const defaultBranch = String(startOps[1].args.worktree.branch);
     expect(defaultBranch).toMatch(/^bot\/fix-parser-[0-9a-f]{6}$/);
@@ -330,7 +324,6 @@ describe("a background job driving a session", () => {
       started: true, key: `${f.deviceId}:claude:wt-2`,
       cwd: `/work/.nexbot-worktrees/repo/${defaultBranch.replace(/[^a-zA-Z0-9._-]/g, "-")}`, branch: defaultBranch,
     });
-    expect(f.result("wt-foreign").error).toContain("该目录在 其他助手 负责的项目内");
 
     // Retrying the same tool call id reuses the same requestId and default branch, returning the exact same session without a second device op.
     const exec = cliToolExecutor(f.app.cliHub, f.app.store, f.app.botLinks);

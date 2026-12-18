@@ -1,8 +1,7 @@
 import Foundation
 
-// Agent area phase 2: attention phases, responsible Bot / dispatch metadata, sorting,
-// section counts, status badges, seen deduplication and keyboard stepping.
-// Port of `shared/cli-agents.ts` (`CliAttention*`), `SessionList.tsx` and `SessionOwner.tsx`.
+// Agent area: attention phases, dispatch metadata, result tracking and keyboard stepping.
+// Port of `shared/cli-agents.ts` (`CliAttention*`) and `SessionList.tsx`.
 
 /// What the Agent area shows about a session beyond its own runtime state.
 public enum CliAttentionPhase: String, Sendable, Hashable, Codable, CaseIterable {
@@ -73,36 +72,6 @@ public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
     }
 }
 
-/// The Bot responsible for a CLI session.
-public struct CliAttentionOwner: Sendable, Hashable, Decodable {
-    public var botId: String
-    public var name: String
-    public var origin: BotLinkOrigin
-
-    public init(botId: String, name: String, origin: BotLinkOrigin) {
-        self.botId = botId
-        self.name = name
-        self.origin = origin
-    }
-
-    enum CodingKeys: String, CodingKey { case botId, name, origin }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let botId = try c.decode(String.self, forKey: .botId)
-        guard !botId.isEmpty else {
-            throw DecodingError.dataCorruptedError(forKey: .botId, in: c, debugDescription: "empty owner botId")
-        }
-        let rawOrigin = try c.decode(String.self, forKey: .origin)
-        guard let origin = BotLinkOrigin(rawValue: rawOrigin) else {
-            throw DecodingError.dataCorruptedError(forKey: .origin, in: c, debugDescription: "unknown owner origin")
-        }
-        self.botId = botId
-        self.name = try c.decode(String.self, forKey: .name)
-        self.origin = origin
-    }
-}
-
 /// One session entry in the `attention` WebSocket snapshot.
 public struct CliAttentionView: Sendable, Hashable, Decodable {
     public var key: CliSessionKey
@@ -115,7 +84,6 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     public var since: Int
     /// A focused pane can mark this result read before its badge is shown.
     public var pendingResult: Bool
-    public var owner: CliAttentionOwner?
     public var dispatch: CliAttentionDispatch?
     /// Last turn's error text, only kept when `phase == .error`.
     public var error: String?
@@ -127,7 +95,6 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         counted: Bool,
         since: Int,
         pendingResult: Bool = false,
-        owner: CliAttentionOwner? = nil,
         dispatch: CliAttentionDispatch? = nil,
         error: String? = nil
     ) {
@@ -137,12 +104,11 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.counted = counted
         self.since = since
         self.pendingResult = pendingResult
-        self.owner = owner
         self.dispatch = dispatch
         self.error = phase == .error ? error : nil
     }
 
-    enum CodingKeys: String, CodingKey { case key, phase, rank, counted, since, pendingResult, owner, dispatch, error }
+    enum CodingKeys: String, CodingKey { case key, phase, rank, counted, since, pendingResult, dispatch, error }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -163,7 +129,6 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.counted = counted
         self.since = since
         self.pendingResult = (try? c.decode(Bool.self, forKey: .pendingResult)) ?? false
-        self.owner = try? c.decodeIfPresent(CliAttentionOwner.self, forKey: .owner)
         self.dispatch = try? c.decodeIfPresent(CliAttentionDispatch.self, forKey: .dispatch)
         let rawError = try? c.decodeIfPresent(String.self, forKey: .error)
         self.error = phase == .error ? rawError : nil
@@ -192,7 +157,7 @@ public struct CliAttentionSnapshot: Sendable, Equatable {
     }
 }
 
-/// Anchor keeping the currently selected session at the index it held when selected.
+/// Keep the selection in place while marking a result seen.
 public struct CliAttentionPin: Sendable, Equatable {
     public var key: CliSessionKey
     public var index: Int
@@ -268,7 +233,7 @@ public struct CliAttentionSeenTracker: Sendable, Equatable {
     }
 }
 
-/// Pure logic for Agent area phase 2 (sorting, selection pin, section header count, badges, keyboard cycling).
+/// Pure logic for the Agent area (sorting, selection pin, section header count, badges, keyboard cycling).
 public enum CliAttention {
     /// Fallback rank for a live session missing from the snapshot (matches Web `left?.rank ?? 30`).
     public static let defaultRank = 30
@@ -390,12 +355,21 @@ public enum CliAttention {
         }
         return delta > 0 ? visibleKeys.first : visibleKeys.last
     }
+}
 
-    /// Bot candidates for setting/changing session ownership: excludes `currentBotId` and places the main Bot first.
-    public static func ownerChoices(bots: [Bot], excluding currentBotId: String?) -> [Bot] {
-        let filtered = bots.filter { $0.id != currentBotId }
-        let main = filtered.filter(\.isMain)
-        let rest = filtered.filter { !$0.isMain }
-        return main + rest
+extension CoreClient {
+    public func markSeen(key: CliSessionKey) async throws {
+        struct Body: Encodable { let key: CliSessionKey }
+        try await post(Self.cliBase + "/seen", body: Body(key: key))
     }
+
+    public func markAllSeen() async throws {
+        struct Body: Encodable { let all: Bool }
+        try await post(Self.cliBase + "/seen", body: Body(all: true))
+    }
+}
+
+extension CliAgentsSummary {
+    /// Cores without attention tracking only report the waiting count.
+    public var badge: Int { needsYou ?? waiting }
 }

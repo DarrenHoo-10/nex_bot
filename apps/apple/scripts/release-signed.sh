@@ -130,6 +130,20 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 require_cmd() { command -v "$1" >/dev/null 2>&1 || fail "Missing required tool: $1"; }
 
 [ "$(uname -s)" = "Darwin" ] || fail "This script must run on macOS."
+# App Store Connect requires iOS 26+ SDK (Xcode 26+). When DEVELOPER_DIR is unset and the active
+# Xcode is older, prefer /Applications/Xcode.app if it provides a newer compatible iOS SDK.
+if [ -z "${DEVELOPER_DIR:-}" ] && [ "$DO_IOS" = true ] && [ -d /Applications/Xcode.app/Contents/Developer ]; then
+  active_sdk=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo 0)
+  active_major="${active_sdk%%.*}"
+  if [ "${active_major:-0}" -lt 26 ]; then
+    alt_sdk=$(DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo 0)
+    alt_major="${alt_sdk%%.*}"
+    if [ "${alt_major:-0}" -ge 26 ]; then
+      export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+      echo "Note: active iOS SDK is ${active_sdk} (< 26); switching DEVELOPER_DIR to /Applications/Xcode.app/Contents/Developer (iOS SDK ${alt_sdk})."
+    fi
+  fi
+fi
 for tool in xcodebuild xcodegen codesign xcrun plutil python3 hdiutil shasum ditto spctl security; do
   require_cmd "$tool"
 done

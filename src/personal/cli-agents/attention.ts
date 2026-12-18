@@ -1,6 +1,6 @@
 import type { CliAttentionView, CliSessionKey } from "../../../shared/cli-agents";
 
-export type { CliAttentionDispatch, CliAttentionOwner, CliAttentionPhase, CliAttentionView } from "../../../shared/cli-agents";
+export type { CliAttentionDispatch, CliAttentionPhase, CliAttentionView } from "../../../shared/cli-agents";
 
 export function isUnreadResult(phase: CliAttentionView["phase"] | undefined): boolean {
   return phase === "done" || phase === "asked";

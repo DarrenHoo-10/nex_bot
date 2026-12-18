@@ -47,6 +47,15 @@ struct ConnectorCatalogStatus {
         return connected == enabled.count ? Self(label: "已连接", color: Theme.success) : Self(label: "部分已连接")
     }
 
+    static func wecom(_ state: WecomState) -> Self {
+        let label = state.statusLabel
+        switch label {
+        case "已连接": return Self(label: label, color: Theme.success)
+        case "连接异常": return Self(label: label, color: Theme.danger)
+        default: return Self(label: label)
+        }
+    }
+
     var view: some View {
         HStack(spacing: 5) {
             Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
@@ -156,7 +165,7 @@ struct ConnectorCatalog: View {
         let showGmail = matches(["gmail google 邮箱 邮件"] + connectors.filter(\.isGmail).compactMap(\.account))
         let showGithub = matches(["github 仓库 pr ci issue"] + connectors.filter(\.isGithub).compactMap(\.account))
         let wecom = workspace.state?.wecom
-        let showWecom = wecom != nil && matches(["企业微信 企微 wecom wework"] + (wecom?.apps.flatMap { [$0.displayName, $0.wecomBotID, $0.botName] } ?? []))
+        let showWecom = wecom != nil && matches(["企业微信 企微 wecom wework 机器人 群聊"] + (wecom?.apps.flatMap { [$0.displayName, $0.wecomBotID, $0.botName] } ?? []))
         let showFeishu = feishu != nil && matches(["飞书 feishu lark 群聊"] + apps.flatMap { [$0.displayName, $0.appID, $0.botName] })
         let appIDs = Set(apps.map(\.id))
         let custom = connectors.filter {
@@ -170,12 +179,11 @@ struct ConnectorCatalog: View {
                         if showGmail { GmailCatalogButton(workspace: workspace) { open(.gmail) } }
                         if showGithub { GithubCatalogButton(workspace: workspace) { open(.github) } }
                         if showWecom, let wecom {
+                            let names = Array(NSOrderedSet(array: wecom.apps.map(\.botName).filter { !$0.isEmpty })) as? [String] ?? []
                             Button { open(.wecom) } label: {
-                                ConnectorAppLabel(name: "企业微信", description: "智能机器人 · WebSocket 长连接",
-                                                  status: ConnectorCatalogStatus(label: wecom.statusLabel),
-                                                  count: wecom.apps.isEmpty ? nil : "\(wecom.apps.count) 个机器人") {
-                                    Image(systemName: "bubble.left.and.bubble.right.fill").foregroundStyle(Theme.brandInk).frame(width: 36, height: 36)
-                                }
+                                ConnectorAppLabel(name: "企业微信", description: names.isEmpty ? "接收和回复企业微信消息" : names.joined(separator: "、"),
+                                                  status: .wecom(wecom),
+                                                  count: wecom.apps.isEmpty ? nil : "\(wecom.apps.count) 个机器人") { WecomLogo(size: 36) }
                             }.buttonStyle(.plain).modifier(ConnectorCatalogCard())
                         }
                         if showFeishu, let feishu {

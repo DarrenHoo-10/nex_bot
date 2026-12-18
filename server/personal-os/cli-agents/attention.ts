@@ -15,9 +15,6 @@ export const ATTENTION_DEBOUNCE_MS = 300;
 export const ATTENTION_MAX_WAIT_MS = 1_500;
 /** Unread results and failures must survive this long before interrupting a person. */
 export const ATTENTION_GRACE_MS = 20_000;
-/** Idle project-owned sessions older than 48h are omitted from the snapshot unless explicitly linked or watched. */
-export const IDLE_OWNER_WINDOW_MS = 48 * 60 * 60_000;
-export const IDLE_OWNER_MAX = 200;
 export const DRAFT_TTL_MS = 20_000;
 export const HUMAN_SEND_COOLDOWN_MS = 30_000;
 export const INPUT_GUARD_MAX_MS = 90_000;
@@ -76,7 +73,6 @@ export interface CliAttentionSnapshot {
 export interface CliAttentionOptions {
   debounceMs?: number;
   maxWaitMs?: number;
-  idleOwnerWindowMs?: number;
   clock?: () => number;
 }
 
@@ -85,7 +81,6 @@ const EMPTY_SNAPSHOT_JSON = JSON.stringify({ sessions: [], needsYou: 0, unread: 
 export class CliAttention {
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
-  private readonly idleOwnerWindowMs: number;
   private readonly clock: () => number;
   private readonly listeners = new Set<(snapshot: CliAttentionSnapshot) => void>();
   private readonly running = new Set<string>();
@@ -117,7 +112,6 @@ export class CliAttention {
   ) {
     this.debounceMs = options.debounceMs ?? ATTENTION_DEBOUNCE_MS;
     this.maxWaitMs = Math.max(this.debounceMs, options.maxWaitMs ?? ATTENTION_MAX_WAIT_MS);
-    this.idleOwnerWindowMs = options.idleOwnerWindowMs ?? IDLE_OWNER_WINDOW_MS;
     this.clock = options.clock ?? now;
     // Drop orphaned attention rows left by sessions that were deleted while Core was down.
     this.store.run(
@@ -140,8 +134,8 @@ export class CliAttention {
     this.offList = hub.onList((delta) => this.onList(delta));
     this.offRequests = hub.onRequests(() => this.schedule());
     this.offSummary = hub.onSummary(() => this.schedule());
-    this.offWatch = hub.onWatchChange((key) => {
-      if (this.graceAt !== null || this.botLinks.ownerOf(key)) this.schedule();
+    this.offWatch = hub.onWatchChange(() => {
+      if (this.graceAt !== null) this.schedule();
     });
   }
 
@@ -167,7 +161,7 @@ export class CliAttention {
     this.questions.clear();
   }
 
-  /** Called when BotLinks ownership or dispatch state changes. */
+  /** Called when BotLinks dispatch state changes. */
   notify(): void {
     this.schedule();
   }
@@ -491,13 +485,8 @@ export class CliAttention {
   private compute(): CliAttentionSnapshot {
     const at = this.clock();
     const visible = this.hub.visibleSessions();
-    const { owners, dispatches } = this.botLinks.attentionData(visible);
-    const pendingRequests = new Set(
-      this.store
-        .all("SELECT DISTINCT session_key FROM cli_agent_requests WHERE status='pending'")
-        .map((row) => String(row.session_key)),
-    );
-    for (const card of this.hub.secretRequestsProvider?.() ?? []) pendingRequests.add(card.key);
+    const { dispatches } = this.botLinks.attentionData();
+    const { visible: pendingRequests, held } = this.hub.pendingRequestKeys();
 
     const existingRows = this.loadRows(visible.map((session) => session.key));
     const unseenKeys: string[] = [];
@@ -521,19 +510,16 @@ export class CliAttention {
     const updates: Array<{ key: string; phase: CliAttentionPhase; since: number }> = [];
     let needsYou = 0;
     let unread = 0;
-    let idleProjectOwners = 0;
     let nextGraceAt: number | null = null;
 
     for (const session of visible) {
       const row = existingRows.get(session.key);
-      const owner = owners.get(session.key);
       const dispatch = dispatches.get(session.key);
       const turnReason = typeof row?.turn_reason === "string" ? row.turn_reason : null;
       const turnError = typeof row?.turn_error === "string" && row.turn_error.length > 0 ? row.turn_error : undefined;
       const route = routing.get(session.key);
-      // Project ownership and manual links alone do not delegate a turn.
       // Workers can still fail or ask for help even when launched automatically.
-      const child = typeof route?.worker_lead === "string" || owner?.origin === "started"
+      const child = typeof route?.worker_lead === "string"
         || dispatch !== undefined || typeof route?.dispatch_status === "string";
       const hasResult = route !== undefined && (!row?.turn_by_bot || child);
       const handling = route?.dispatch_status === "accepted"
@@ -544,7 +530,7 @@ export class CliAttention {
         && this.turnAsked(session.key, row);
 
       let phase: CliAttentionPhase;
-      if (session.online && (session.state === "waiting" || pendingRequests.has(session.key))) {
+      if (session.online && (pendingRequests.has(session.key) || (session.state === "waiting" && !held.has(session.key)))) {
         phase = "needs_you";
       } else if (dispatch?.status === "needs_user" && session.state !== "running") {
         phase = "decide";
@@ -580,16 +566,7 @@ export class CliAttention {
           pendingResult = true;
         }
       }
-      let showIdleOwner = false;
-      if (displayPhase === "idle" && !dispatch && owner !== undefined) {
-        if (owner.origin !== "project" || this.hub.isWatched(session.key)) {
-          showIdleOwner = true;
-        } else if (idleProjectOwners < IDLE_OWNER_MAX && session.lastActivityAt >= at - this.idleOwnerWindowMs) {
-          showIdleOwner = true;
-          idleProjectOwners += 1;
-        }
-      }
-      const inSnapshot = displayPhase !== "idle" || dispatch !== undefined || showIdleOwner
+      const inSnapshot = displayPhase !== "idle" || dispatch !== undefined
         || (pendingResult && this.hub.isWatched(session.key));
 
       const prevPhase = typeof row?.phase === "string" ? row.phase : null;
@@ -628,7 +605,6 @@ export class CliAttention {
         rank: PHASE_RANK[displayPhase],
         counted,
         since,
-        ...(owner ? { owner } : {}),
         ...(dispatch ? { dispatch } : {}),
         ...(pendingResult ? { pendingResult: true } : {}),
         ...(displayPhase === "error" && turnError !== undefined ? { error: turnError } : {}),

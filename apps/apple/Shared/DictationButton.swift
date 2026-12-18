@@ -414,6 +414,8 @@ struct DictationButton: View {
     @Binding var draft: String
     var disabled = false
     var onSend: (() -> Void)? = nil
+    /// Called right before the transcript lands in the draft, so the composer does not take it for a paste.
+    var onInsert: (() -> Void)? = nil
     let onError: (String) -> Void
 
     @State private var pointerStarted = false
@@ -515,9 +517,17 @@ struct DictationButton: View {
             mode: mode,
             onComplete: { text, shouldSend in
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // Long dictation must not look like a paste: that turned the sent text into a pasted card
+                    // that went out again with the next message.
+                    onInsert?()
                     draft += text
                     if shouldSend {
-                        Task { @MainActor in onSend?() }
+                        // Like Web: send once, and only the draft this dictation produced.
+                        let expected = draft
+                        Task { @MainActor in
+                            guard draft == expected else { return }
+                            onSend?()
+                        }
                     }
                 }
             },

@@ -5,11 +5,26 @@ import XCTest
 final class CliAttentionFilterTests: XCTestCase {
     private func view(_ key: String, phase: CliAttentionPhase, since: Int = 100) -> CliAttentionView {
         let ranks: [CliAttentionPhase: Int] = [
-            .error: 0, .needsYou: 10, .decide: 11, .done: 20,
+            .error: 0, .needsYou: 10, .decide: 11, .asked: 15, .done: 20,
             .working: 30, .dispatched: 31, .reviewing: 32, .idle: 40,
         ]
         let counted = phase == .error || phase == .needsYou || phase == .decide
         return CliAttentionView(key: key, phase: phase, rank: ranks[phase] ?? 40, counted: counted, since: since)
+    }
+
+    func testNewResultsIncludeBothAskedAndDone() {
+        let reply = cliSession("d1:claude:reply", title: "已回复")
+        let result = cliSession("d1:claude:result", title: "已完成")
+        let snapshot = CliAttentionSnapshot(sessions: [
+            view(reply.key, phase: .asked),
+            view(result.key, phase: .done),
+        ], needsYou: 0, unread: 2)
+        let filtered = CliAttentionFiltering.apply(
+            active: [reply, result], query: "", matchesQuery: { _ in true },
+            selectedFilter: .done, folded: false, attention: snapshot
+        )
+        XCTAssertEqual(filtered.chips, [CliAttentionFilterChip(filter: .done, count: 2)])
+        XCTAssertEqual(filtered.displayedActive.map(\.key), [reply.key, result.key])
     }
 
     func testChipsMergeDispatchedAndReviewingAndOmitZeros() {

@@ -297,15 +297,21 @@ function parseAvailableModels(
 ): {
   catalog: CliModelCatalog;
   meta: Map<string, ModelMeta>;
+  disabledReasons: string[];
 } {
   const modelSettings = asZcodeRecord(settings.model);
   const available = asZcodeArray(modelSettings.available);
   const meta = new Map<string, ModelMeta>();
+  const disabledSet = new Set<string>();
   const planOptions: CliModelCatalog["models"] = [];
   const apiOptions: CliModelCatalog["models"] = [];
   for (const entry of available) {
     const rec = asZcodeRecord(entry);
-    if (asZcodeString(rec.disabledReason).trim()) continue;
+    const disabled = asZcodeString(rec.disabledReason).trim();
+    if (disabled) {
+      if (disabledSet.size < 5) disabledSet.add(disabled);
+      continue;
+    }
     const ref = formatModelRef(asZcodeRecord(rec.ref));
     if (!ref || !isCliModel(ref.id) || meta.has(ref.id)) continue;
     const label = clipUnits(asZcodeString(rec.label).trim() || ref.modelId, CLI_MODEL_LIMITS.label);
@@ -361,6 +367,7 @@ function parseAvailableModels(
       ...(currentEffort ? { currentEffort } : {}),
     },
     meta,
+    disabledReasons: [...disabledSet],
   };
 }
 
@@ -565,6 +572,7 @@ export class ZcodeRuntime {
         ...(row.opened ? { liveIn: "desktop" as const } : {}),
         ...(row.archived && !row.running && !row.waiting ? { archived: true } : {}),
         ...(row.parentId && isCliNativeId(row.parentId) ? { forkOf: row.parentId } : {}),
+        ...(row.timeCreated > 0 ? { createdAt: row.timeCreated } : {}),
         lastActivityAt: row.timeUpdated,
         transcript: "",
         ...(row.version ? { cliVersion: row.version } : {}),
@@ -597,6 +605,7 @@ export class ZcodeRuntime {
         sendVia: "host",
         liveIn: "background",
         transcript: "",
+        ...(existing?.createdAt ? { createdAt: existing.createdAt } : {}),
         lastActivityAt: Math.max(session.at, existing?.lastActivityAt ?? 0),
         ...(existing?.cliVersion ? { cliVersion: existing.cliVersion } : {}),
         ...(model ? { model } : {}),
@@ -766,7 +775,9 @@ export class ZcodeRuntime {
     const result = this.readModels();
     this.catalog = { until: now + MODEL_TTL, result };
     try {
-      return await result;
+      const catalog = await result;
+      if (!catalog.models.length && this.catalog?.result === result) this.catalog = undefined;
+      return catalog;
     } catch (error) {
       if (this.catalog?.result === result) this.catalog = undefined;
       throw error;
@@ -797,6 +808,9 @@ export class ZcodeRuntime {
     this.armServerIdle();
     const parsed = parseAvailableModels(asZcodeRecord(response.settings), this.providerMeta());
     this.modelMeta = parsed.meta;
+    if (!parsed.catalog.models.length && parsed.disabledReasons.length) {
+      throw new ZcodeError("invalid", `ZCode 没有可用的模型（${parsed.disabledReasons[0]}），请检查 ZCode 登录状态或模型配置`);
+    }
     return parsed.catalog;
   }
 
@@ -1033,9 +1047,17 @@ export class ZcodeRuntime {
       const modelUnavailable = !session.model || (this.modelMeta.size > 0 && !this.modelMeta.has(session.model));
       const desired: CliLaunchOptions = { ...settings };
       if (!desired.model && (hasRestoreWarning || modelUnavailable)) {
-        const available = parseAvailableModels(responseSettings, this.providerMeta()).catalog;
-        const fallback = this.pickFallbackModel(available, session.model);
-        if (!fallback) throw new ZcodeError("invalid", "ZCode 没有可用的模型，请先在 ZCode 中配置模型");
+        const parsed = parseAvailableModels(responseSettings, this.providerMeta());
+        const fallback = this.pickFallbackModel(parsed.catalog, session.model);
+        if (!fallback) {
+          const detail = parsed.disabledReasons[0];
+          throw new ZcodeError(
+            "invalid",
+            detail
+              ? `ZCode 没有可用的模型（${detail}），请检查 ZCode 登录状态或模型配置`
+              : "ZCode 没有可用的模型，请先在 ZCode 中配置模型",
+          );
+        }
         desired.model = fallback;
       }
       if (Object.keys(desired).length > 0) {

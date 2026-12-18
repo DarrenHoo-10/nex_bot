@@ -70,6 +70,7 @@ extension View {
         disabled: Bool = false,
         onTapToType: @escaping () -> Void,
         onSend: (() -> Void)? = nil,
+        onInsert: (() -> Void)? = nil,
         onError: @escaping (String) -> Void
     ) -> some View {
         #if os(iOS)
@@ -81,6 +82,7 @@ extension View {
             disabled: disabled,
             onTapToType: onTapToType,
             onSend: onSend,
+            onInsert: onInsert,
             onError: onError
         ))
         #else
@@ -98,6 +100,8 @@ private struct DictationHoldFieldModifier: ViewModifier {
     let disabled: Bool
     let onTapToType: () -> Void
     let onSend: (() -> Void)?
+    /// Called right before the transcript lands in the draft, so the composer does not take it for a paste.
+    let onInsert: (() -> Void)?
     let onError: (String) -> Void
 
     @State private var holding = false
@@ -203,9 +207,17 @@ private struct DictationHoldFieldModifier: ViewModifier {
                 mode: .hold,
                 onComplete: { text, shouldSend in
                     if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        // Long dictation must not look like a paste: that turned the sent text into a pasted card
+                        // that went out again with the next message.
+                        onInsert?()
                         draft += text
                         if shouldSend {
-                            Task { @MainActor in onSend?() }
+                            // Like Web: send once, and only the draft this dictation produced.
+                            let expected = draft
+                            Task { @MainActor in
+                                guard draft == expected else { return }
+                                onSend?()
+                            }
                         }
                     }
                 },

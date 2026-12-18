@@ -34,26 +34,25 @@ struct AgentSessionPeekView: View {
         CliLaunches.isLaunchKey(key) ? nil : model.attention?.byKey[key]
     }
 
-    private func resolvedOwner(for view: CliAttentionView?) -> (botId: String, name: String)? {
-        if let owner = view?.owner {
-            return (owner.botId, owner.name)
-        }
-        if let dispatch = view?.dispatch {
-            let name = bots.first(where: { $0.id == dispatch.botId })?.name ?? dispatch.botId
-            return (dispatch.botId, name)
-        }
-        return nil
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let session {
                 if showActions {
-                    ScrollView {
-                        bodyContent(for: session)
-                            .padding(14)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                bodyContent(for: session)
+                                    .padding(14)
+                                Color.clear.frame(height: 1).id("peek-bottom")
+                            }
+                        }
+                        .defaultScrollAnchor(.bottom)
+                        .scrollBounceBehavior(.basedOnSize)
+                        .task(id: "\(key)|\(fetchedItems?.count ?? -1)|\(model.transcripts[key]?.items.count ?? -1)") {
+                            await Task.yield()
+                            proxy.scrollTo("peek-bottom", anchor: .bottom)
+                        }
                     }
-                    .scrollBounceBehavior(.basedOnSize)
                 } else {
                     bodyContent(for: session)
                         .padding(14)
@@ -109,7 +108,6 @@ struct AgentSessionPeekView: View {
         let effectiveTone: CliTone = waiting ? .waiting
             : (baseTone == .running || (binding != nil && workerState == .starting && session.online)) ? .running
             : baseTone
-        let owner = resolvedOwner(for: view)
         let pendingRecords = model.requests.pending(key, now: model.now)
         let activeRun = model.teamIndex.activeRunByLead[key].flatMap { $0.status.isLive ? $0 : nil }
         let teamCounts: (working: Int, waiting: Int)? = activeRun.map { _ in
@@ -131,7 +129,7 @@ struct AgentSessionPeekView: View {
             : nil
 
         VStack(alignment: .leading, spacing: 10) {
-            // Header: engine icon + title + status + responsible Bot
+            // Header: engine icon + title + status
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 8) {
                     AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 22, failed: failedWorker)
@@ -147,15 +145,6 @@ struct AgentSessionPeekView: View {
                 HStack(spacing: 8) {
                     statusBadge(session: session, view: view, asked: asked, effectiveTone: effectiveTone, failedWorker: failedWorker)
                         .fixedSize()
-                    if let owner {
-                        HStack(spacing: 5) {
-                            AgentOwnerAvatar(botId: owner.botId, name: owner.name, bots: bots)
-                            Text("\(owner.name) 负责")
-                                .font(Theme.font(11.5))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .lineLimit(1)
-                        }
-                    }
                     Spacer(minLength: 0)
                 }
             }
@@ -179,7 +168,7 @@ struct AgentSessionPeekView: View {
                 .background(Theme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            // Dispatch details (title, rework n/2, needs_user question)
+            // Dispatch details (dispatching Bot, title, rework n/2, needs_user question)
             if let dispatch = view?.dispatch {
                 dispatchBlock(dispatch: dispatch, phase: view?.phase)
             }
@@ -189,8 +178,7 @@ struct AgentSessionPeekView: View {
                 let isPaused = activeRun.status == .paused
                 let highlight = counts.waiting > 0 || isPaused
                 HStack(spacing: 6) {
-                    Image(systemName: "network")
-                        .font(.system(size: 11.5, weight: .medium))
+                    LucideIcon(glyph: .network, size: 12.5)
                         .foregroundStyle(highlight ? Theme.approval : Theme.nexAgentAccent)
                     Text("\(counts.working) 个工作中 · \(counts.waiting) 个等待")
                         .font(Theme.font(12, weight: .medium))
@@ -279,11 +267,15 @@ struct AgentSessionPeekView: View {
     }
 
     private func dispatchBlock(dispatch: CliAttentionDispatch, phase: CliAttentionPhase?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let botName = bots.first(where: { $0.id == dispatch.botId })?.name ?? dispatch.botId
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "paperplane")
-                    .font(.system(size: 11))
+                AgentSmallBotAvatar(botId: dispatch.botId, name: botName, bots: bots)
+                Text(botName)
+                    .font(Theme.font(12.5))
                     .foregroundStyle(Theme.nexAgentMuted)
+                    .lineLimit(1)
+                    .fixedSize()
                 Text(dispatch.title.isEmpty ? "派活中" : dispatch.title)
                     .font(Theme.font(12.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)

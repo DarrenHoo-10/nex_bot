@@ -25,6 +25,7 @@ import type {
 } from "../../../shared/cli-board";
 import { dispatchCheckLine } from "../../../shared/cli-dispatch";
 import { ConfirmDialog } from "../ui/Dialog";
+import { buildTeamReportBrief } from "./team";
 import { acceptDispatch, cancelDispatch, cliErrorText, fetchBoard } from "./api";
 import {
   BOARD_DISPATCH_STATUS_LABEL,
@@ -396,9 +397,10 @@ function RunCard({
           ))}
         </div>
       ) : null}
-      {ended && run.summary ? (
-        <p className="tb-run-summary" title={run.summary}>{run.summary}</p>
-      ) : null}
+      {ended && run.summary ? (() => {
+        const brief = buildTeamReportBrief({ body: run.summary }).brief;
+        return brief ? <p className="tb-run-summary" title={brief}>{brief}</p> : null;
+      })() : null}
     </article>
   );
 }
@@ -537,7 +539,7 @@ export function TaskBoard({
 
   // Build across all dispatches so an ended collaboration card still links to an open/reviewing dispatch.
   const dispatchByRun = useMemo(
-    () => (board ? dispatchByTeamRun(board.dispatches) : new Map<string, CliBoardDispatch>()),
+    () => (board ? dispatchByTeamRun(board.dispatches, board.runs) : new Map<string, CliBoardDispatch>()),
     [board],
   );
 

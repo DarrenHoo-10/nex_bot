@@ -2,6 +2,8 @@
 .connectors-page .connector-icon { width: 56px; height: 56px; display: grid; place-items: center; border-radius: 15px; border: 1px solid var(--input); background: var(--card); }
 .connectors-page .connector-icon.is-gmail { background: #fff; }
 .connectors-page .connector-icon.is-github { background: #fff; }
+.connectors-page .connector-icon.is-wecom { background: #fff; overflow: hidden; }
+.connector-icon.is-wecom img { width: 76%; height: 76%; object-fit: contain; }
 .connector-icon img { width: 44px; height: 44px; object-fit: contain; }
 .connector-navigation { margin-bottom: 30px; }
 .rk-workspace .connector-back { padding: 5px 0; gap: 5px; border: 0; background: transparent; color: var(--muted-foreground); font-size: 13px; }
@@ -209,3 +211,42 @@
 .feishu-app-groups .feishu-app-copy > small { margin-top: 2px; }
 
 @media (max-width: 640px) { .feishu-group-body { margin-left: 10px; } .feishu-app-note { padding-left: 20px; } }
+
+/* WeCom: bot cards, setup form and short guide. */
+.wecom-add-form { margin-top: 20px; padding: 18px 20px; }
+.wecom-form { display: flex; flex-direction: column; }
+.wecom-form .field { margin-bottom: 14px; }
+.wecom-form .field:last-of-type { margin-bottom: 0; }
+.wecom-form .field input[readonly] { opacity: 0.72; cursor: default; }
+.wecom-form input[name="wecomBotId"], .wecom-form input[name="secret"] { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12.5px; }
+.wecom-form input[name="wecomBotId"]::placeholder, .wecom-form input[name="secret"]::placeholder { font-family: var(--font-sans); }
+.wecom-form .actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.wecom-guide { margin: 0 0 16px; color: var(--muted-foreground); font-size: 12.5px; line-height: 1.55; }
+.wecom-stale { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; padding: 9px 12px; border-radius: 10px; background: color-mix(in srgb, #dca842 12%, transparent); color: light-dark(#835a0e, #e7bf74); font-size: 12.5px; }
+.wecom-stale button { flex-shrink: 0; min-height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+.wecom-app { padding: 16px 20px; border-top: 1px solid var(--border); }
+.wecom-app:first-child { border-top: 0; }
+.wecom-app-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.wecom-app-title { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.wecom-app-title > strong { font-size: 14.5px; font-weight: 600; color: var(--foreground); overflow-wrap: anywhere; }
+.wecom-app-actions { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+.rk-workspace .wecom-app-actions button { min-height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--muted-foreground); font-size: 12.5px; font-weight: 500; white-space: nowrap; }
+.rk-workspace .wecom-app-actions button:hover:not(:disabled) { background: var(--secondary); color: var(--foreground); }
+.rk-workspace .wecom-app-actions button.danger-link:hover:not(:disabled) { background: color-mix(in srgb, var(--destructive) 10%, transparent); color: var(--destructive); }
+.wecom-app-error { margin: 10px 0 0; }
+.wecom-app-edit { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.wecom-meta { display: grid; gap: 7px; margin: 12px 0 0; font-size: 13px; }
+.wecom-meta > div { display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: baseline; gap: 12px; }
+.wecom-meta dt { color: var(--muted-foreground); font-size: 12.5px; }
+.wecom-meta dd { margin: 0; min-width: 0; color: var(--foreground); overflow-wrap: anywhere; }
+.wecom-meta dd code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; color: var(--foreground); }
+.wecom-bind { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; padding: 9px 12px; border-radius: 10px; background: var(--secondary); font-size: 12.5px; color: var(--foreground); }
+.wecom-bind code { padding: 1px 6px; border-radius: 5px; background: var(--card); font-family: var(--font-mono, ui-monospace, monospace); font-size: 13px; font-weight: 600; letter-spacing: 0.08em; }
+.rk-workspace .wecom-bind-btn { display: inline-flex; align-items: center; gap: 4px; min-height: 26px; padding: 0 8px; border: 1px solid var(--border-strong, var(--input)); border-radius: 7px; background: var(--card); color: var(--foreground); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.rk-workspace .wecom-bind-btn:hover:not(:disabled) { background: var(--wash, var(--card)); }
+@media (max-width: 640px) {
+  .wecom-add-form { padding: 14px 16px; }
+  .wecom-app { padding: 14px 16px; }
+  .wecom-form .actions { flex-wrap: wrap; }
+  .wecom-form .feishu-console { width: 100%; margin-bottom: 4px; }
+}

@@ -61,7 +61,7 @@ export function isScreenImage(value: unknown): value is { mimeType: string; data
   const { mimeType, data } = value as { mimeType?: unknown; data?: unknown };
   return typeof mimeType === "string" && mimeType.startsWith("image/") && typeof data === "string" && data.length > 0 && data.length <= 2_800_000;
 }
-function summarizeComputerCall(args: Record<string, unknown>): string {
+export function summarizeComputerCall(args: Record<string, unknown>): string {
   const op = String(args.operation || "");
   const label = computerOpLabels[op] ?? op;
   const p = (args.parameters && typeof args.parameters === "object" && !Array.isArray(args.parameters) ? args.parameters : {}) as Record<string, unknown>;
@@ -86,7 +86,7 @@ export class AgentModule {
   onPublished?: (botId: string, event: PublishedMessage) => void;
   /** Background jobs; set by the app once the job module exists. */
   jobs?: JobModule;
-  /** Runs inside the archive transaction: the Agent's main role, projects, session links and open dispatches end (bot-links.ts). */
+  /** Runs inside the archive transaction: the Agent's open dispatches end (bot-links.ts). */
   onArchive?: (botId: string) => void;
   constructor(readonly store: CoreStore, readonly runtime: TaskRuntime) {
     store.transaction(() => {
@@ -865,6 +865,6 @@ export class AgentModule {
     const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))`;
     const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND ${humanUnread})`;
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
-    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at,EXISTS(SELECT 1 FROM agent_roles r WHERE r.bot_id=b.id AND r.role='main' AND r.workspace_id=b.workspace_id AND r.owner_user_id=b.owner_user_id) is_main FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY is_main DESC,b.created_at");
+    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at");
   }
 }

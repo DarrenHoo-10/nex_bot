@@ -3,21 +3,24 @@ import { useLayoutEffect, useRef, type RefObject } from "react";
 const activePopover = new WeakMap<Document, () => void>();
 
 function positionFullContent(el: HTMLElement, anchor: DOMRect, align: "start" | "end") {
-  // Follow keyboard insets, but let the user pinch to magnify the card.
+  // Follow keyboard insets; while a browser is pinch-zoomed, keep the layout viewport.
   const visual = window.visualViewport;
   const viewport = visual && visual.scale <= 1 ? visual : null;
   const left = (viewport?.offsetLeft ?? 0) + 12;
   const top = (viewport?.offsetTop ?? 0) + 12;
   const width = Math.max(1, (viewport?.width ?? innerWidth) - 24);
   const height = Math.max(1, (viewport?.height ?? innerHeight) - 24);
-  // Use the whole viewport before reducing the size of an unusually tall card.
-  const scale = Math.min(1, width / Math.max(1, el.offsetWidth), height / Math.max(1, el.offsetHeight));
-  const panelWidth = el.offsetWidth * scale, panelHeight = el.offsetHeight * scale;
+  // A card taller than the screen (a phone with its keyboard up) scrolls inside instead of shrinking:
+  // the Android client cannot zoom, so a shrunken card was simply too small to read. Same as iOS.
+  const natural = el.scrollHeight;
+  const tall = natural > height;
+  el.style.maxHeight = tall ? `${height}px` : "";
+  el.style.overflowY = tall ? "auto" : "";
+  const panelWidth = Math.min(el.offsetWidth, width), panelHeight = Math.min(natural, height);
   const above = anchor.top - 6 - panelHeight;
   const below = anchor.bottom + 6;
   const preferredTop = above >= top || below + panelHeight > top + height ? above : below;
   const preferredLeft = align === "end" ? anchor.right - panelWidth : anchor.left;
-  el.style.scale = String(scale);
   el.style.left = `${Math.max(left, Math.min(preferredLeft, left + width - panelWidth))}px`;
   el.style.top = `${Math.max(top, Math.min(preferredTop, top + height - panelHeight))}px`;
 }
@@ -101,7 +104,7 @@ export function useAnchoredPopover(open: boolean, panel: RefObject<HTMLElement |
       if (layout === "full-content" && onResize) {
         window.visualViewport?.removeEventListener("resize", onResize);
         window.visualViewport?.removeEventListener("scroll", onResize);
-        el.style.scale = "";
+        el.style.overflowY = "";
       }
       doc.removeEventListener("pointerdown", outside, true);
       doc.removeEventListener("click", outside, true);

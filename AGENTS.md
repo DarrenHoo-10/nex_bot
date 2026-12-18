@@ -10,7 +10,7 @@ except for the commit, push, and release rules below.
 ## Commits, pushes, and release checks
 
 - 提交和推送代码时只做静态检查，运行 pre-push 的 lint、类型检查和多语言校验。
-  严禁在此阶段构建、打包或手动运行测试。推送后由 CI 自动运行核心链路测试。
+  严禁在此阶段构建、打包或手动运行测试。
 - 构建、打包和手动测试只在用户明确要求的发布准备阶段执行，该阶段无需另行审批。
   此规则也适用于在 Mac 上直接执行或通过 SSH 执行的命令。严禁在日常开发或提交推送时自行发起 Mac 构建或测试。
 
@@ -34,11 +34,8 @@ limits.
    pushed commit. If GitHub is unreachable, use the machine's proxy on git/`gh`
    commands only (`git -c http.proxy=…`, `HTTPS_PROXY=… gh`). Never change global
    config.
-   Use the static-only pre-push hook (lint, typecheck, locale catalogs). CI runs
-   the core-path tests in `server/personal-os`, `src/personal`, and `shared` after
-   the push. Check that run afterwards and fix what it finds. The release does
-   not wait for CI. Perform artifact checks during release preparation as
-   described below.
+   Use the static-only pre-push hook (lint, typecheck, locale catalogs). Perform
+   artifact checks during release preparation as described below.
 2. **Core and web UI → Mac Air** (`ssh mac-air`; root `~/nexbot`). Since
    2026-11-14 production Core runs there; Tokyo's Core is retired, so never
    deploy to it. The launchd job `gui/<uid>/cn.nexorai.nexbot-core` runs
@@ -54,41 +51,77 @@ limits.
    interrupt it: back up data and config to `~/nexbot/backups/<release>-pre`,
    switch by pointing `run-core.py` at the new release and restarting the launchd
    job, roll back automatically on any failed check, and confirm data hashes are
-   unchanged. Reuse the newest `release/deployment-mac-air-*/` scripts in the main
-   checkout as the template. Verify over the public URL: the HTML and every
-   referenced asset match the local build byte for byte, `/health` is 200 and
-   unauthenticated API calls are 401.
-3. **Every client the change touches.** Web UI code is shared by Web, Windows
-   (loaded from Core, and bundled in the installer) and Android (bundled in the
-   APK). macOS and iOS are native SwiftUI in `apps/apple`: when a UI behaviour
-   changes, update its Apple equivalent in the same task. During release
+   unchanged. After a verified deploy, prune old artifacts on the Mac: remove
+   `~/nexbot/staging`, `staging-*`, `mirror-*`, and `prepare-*`, keep only the
+   active release plus the 5 newest entries in `~/nexbot/releases`, and keep
+   only the 5 newest `main-*-pre` backups in `~/nexbot/backups` (retaining
+   `manifest*` rollback snapshots and any special manual backups). Reuse the
+   newest `release/deployment-mac-air-*/` scripts in the main checkout as the
+   template. Verify over the public URL: the HTML and every referenced asset
+   match the local build byte for byte, `/health` is 200 and unauthenticated
+   API calls are 401.
+3. **Every client the change touches.** Web UI code (`src/personal/`) is shared
+   by Web (loaded live from Core), Windows (bundled into `resources/client-ui` and
+   served locally by `installLocalUi`, overriding Core's static assets), and
+   Android (bundled into `assets/workspace/` and served exclusively from the APK
+   by `WorkspaceScreen.kt`). macOS and iOS are native SwiftUI in `apps/apple`:
+   when a UI behaviour changes, update its Apple equivalent in the same task. During release
    preparation, use `ssh mac-air` for Apple builds and tests. Copy sources into a
    fresh temporary directory there, convert CRLF to LF (a Windows checkout
    breaks bash scripts), and never touch the user's existing checkouts.
-   Release builds come from a fresh `git clone` of the pushed
-   commit on the Mac (it reaches GitHub directly): run
-   `corepack pnpm install --frozen-lockfile` and `node scripts/build-nexbot-icons.mjs`
-   (the icon files are generated, not tracked; `release-preview.sh` also fetches the
-   MiSans and Inter fonts with `scripts/fetch-apple-fonts.mjs`, which are not tracked
-   either), create a dedicated simulator with
-   `xcrun simctl create` and pass it as `SIM_ID` to `release-preview.sh`, so the
-   user's booted simulator is never used. Delete the simulator and directory afterwards.
-4. **Packages.** Unless the user explicitly specifies a subset of platforms,
-   every release builds and publishes all four client platforms together
-   (Windows, Android, Mac, and iOS) from the pushed commit:
-   Windows `pnpm package:client:win`; Android
-   `./gradlew --no-daemon :app:assembleDebug`
-   in `android/` (JDK 17, Android SDK 36, the machine's debug key, so updates only
-   install over builds signed with it); Mac/iOS `apps/apple/scripts/release-preview.sh`
-   on the Mac (it skips its render tests unless `RENDER_TESTS=true`). Clients update by comparing version numbers, so bump the version
-   (`electron-builder.client.yml`, `android/app/build.gradle.kts`,
-   `apps/apple/project.yml`) for every platform you ship, and never replace the
-   bytes of an already published version or asset name. Check each exact artifact,
-   not only the source: Windows with `node scripts/smoke-shell-login.mjs --exe=<exe>`,
-   Android's version and `apksigner` (same certificate as the published build),
-   Mac/iOS version, signature and bundle contents.
+   Release builds reuse a dedicated persistent checkout on the Mac (e.g.
+   `~/nexbot-release`, separate from the user's own checkouts; the Mac reaches
+   GitHub directly): update it to the pushed commit with `git fetch --depth 1 origin <sha>`
+   and `git checkout --force <sha>` (keeping untracked caches such as `node_modules`,
+   `apps/apple/build/native`, `apps/apple/build/cache`, `apps/apple/Shared/Fonts`,
+   and `apps/mac-computer/.build` intact, or passing persistent `DERIVED_DATA_PATH`,
+   `NEXBOT_APPLE_CACHE_DIR`, `NEXBOT_FONT_CACHE_DIR`, `NEXBOT_MAC_COMPUTER_BUILD_DIR`,
+   and `NEX_HERDR_CORE_ARCHIVE_DIR`). Run `corepack pnpm install --frozen-lockfile --prefer-offline`
+   and `node scripts/build-nexbot-icons.mjs` (the icon files are generated, not tracked;
+   `release-preview.sh` also fetches and SHA-256-verifies MiSans and Inter with
+   `scripts/fetch-apple-fonts.mjs`). Only when `RENDER_TESTS=true` (or
+   `BUILD_IOS_SIMULATOR=true`) is a dedicated simulator needed: create one with
+   `xcrun simctl create`, pass it as `SIM_ID`, and delete the simulator afterwards
+   so the user's booted simulator is never used.
+4. **Packages.** Ship only the platforms affected by the changes since the last
+   release, unless the user explicitly asks for all four client platforms or a
+   specific subset:
+   - `server/` only (excluding `cli-agents-node/`): deploy Core alone.
+   - `server/personal-os/cli-agents-node/` or desktop runtime: deploy Core and
+     rebuild Windows and Mac.
+   - `src/personal/` or `shared/`: deploy Core and rebuild **Windows and Android**
+     (both serve bundled Web UI assets rather than loading live from Core; only
+     plain browser Web updates from Core alone).
+   - `apps/apple/` or `apps/mac-computer/`: rebuild Mac and iOS.
+   - `electron/` or `apps/windows-computer-preview/`: rebuild Windows; `android/`
+     (Kotlin/resources/manifest): rebuild Android.
+   Run local builds (Core, Windows, Android) and the Mac Air SSH
+   build in parallel when building multiple targets. Build every shipped artifact
+   from the pushed commit:
+   Windows `pnpm package:client:win` (pass `NEXBOT_REUSE_UI=1` after `build:core`
+   on the same commit to reuse `dist-personal/server/ui`); Android
+   `./gradlew :app:assembleDebug`
+   in `android/` (reuses the Gradle daemon and configuration cache; JDK 17, Android
+   SDK 36, the machine's debug key, so updates only install over builds signed with
+   it); Mac/iOS `apps/apple/scripts/release-preview.sh`
+   on the Mac (skips render tests, `Testing` project generation, and the unused iOS
+   Simulator Debug build unless `RENDER_TESTS=true` or `BUILD_IOS_SIMULATOR=true`;
+   defaults to `MAC_ARCHS=arm64` to match `mac-arm64.dmg`; supports
+   `PARALLEL_XCODEBUILD=true` when RAM allows). For formal signing/TestFlight,
+   `apps/apple/scripts/release-signed.sh` automatically selects `/Applications/Xcode.app`
+   when the active iOS SDK is below 26 (App Store Connect requires iOS 26+ SDK) and
+   `DEVELOPER_DIR` is unset. When invoking Node `fetch` scripts (such as
+   `fetch-apple-fonts.mjs`) over a local proxy in non-interactive SSH on the Mac,
+   also set `NODE_USE_ENV_PROXY=1`. Clients update by comparing
+   version numbers, so bump the version (`electron-builder.client.yml`,
+   `android/app/build.gradle.kts`, `apps/apple/project.yml`) for every platform you
+   ship, and never replace the bytes of an already published version or asset name.
+   Check each exact artifact, not only the source: Windows with
+   `node scripts/smoke-shell-login.mjs --exe=<exe>`, Android's version and
+   `apksigner` (same certificate as the published build), Mac/iOS version, signature
+   and bundle contents.
 
-   如无用户特别指定，每次构建与发布都必须四端（Windows、Android、Mac、iOS）一起打包并同步发布；仅在用户明确指定时才可单独发布部分平台。
+   默认按变更范围按需打包与发布（注意：只有纯浏览器 Web 会在线加载 Core 的 UI，Windows 与 Android 均默认读取安装包内内置的 UI 副本；因此只要改动 `src/personal/` 或 `shared/`，必须同步重打 Windows 与 Android；仅改纯后端 `server/` 且不涉及 `cli-agents-node/` 时才可只部署 Core）。如用户明确指定全量四端或特定平台，则按用户要求执行。未重发的平台保留其最新已验证版本。
 5. **Publish.** Create a GitHub pre-release tagged `nexbot-v<windows>-preview.N`
    (or `nexbot-apple-v<version>-preview.N` only when the user explicitly requests
    an Apple-only release) at the build commit, with a

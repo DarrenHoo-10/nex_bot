@@ -1,16 +1,32 @@
 import Foundation
 
+internal final class GregorianCalendarCache: @unchecked Sendable {
+    static let shared = GregorianCalendarCache()
+    private let lock = NSLock()
+    private var cache: [TimeZone: Calendar] = [:]
+
+    func calendar(for timeZone: TimeZone) -> Calendar {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = cache[timeZone] { return existing }
+        if cache.count >= 16 { cache.removeAll(keepingCapacity: true) }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        cache[timeZone] = cal
+        return cal
+    }
+}
+
 /// zh-CN time formatting that matches the web UI (`M/D HH:mm`). Pure functions so tests can pin time zone and clock.
 public enum TimeFormat {
     private static func parts(_ date: Date, _ tz: TimeZone) -> (m: Int, d: Int, h: Int, min: Int) {
-        var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
+        let cal = GregorianCalendarCache.shared.calendar(for: tz)
         let c = cal.dateComponents([.month, .day, .hour, .minute], from: date)
         return (c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
     }
     private static func hm(_ p: (m: Int, d: Int, h: Int, min: Int)) -> String { String(format: "%02d:%02d", p.h, p.min) }
     private static func isSameDay(_ a: Date, _ b: Date, _ tz: TimeZone) -> Bool {
-        var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
-        return cal.isDate(a, inSameDayAs: b)
+        GregorianCalendarCache.shared.calendar(for: tz).isDate(a, inSameDayAs: b)
     }
 
     /// "10/17 09:05".
@@ -25,7 +41,7 @@ public enum TimeFormat {
     /// 今天 / 昨天 / "10月17日" (transcript day dividers).
     public static func dayLabel(_ date: Date, now: Date = Date(), timeZone: TimeZone = .current) -> String {
         if isSameDay(date, now, timeZone) { return "今天" }
-        var cal = Calendar(identifier: .gregorian); cal.timeZone = timeZone
+        let cal = GregorianCalendarCache.shared.calendar(for: timeZone)
         if let yesterday = cal.date(byAdding: .day, value: -1, to: now), cal.isDate(date, inSameDayAs: yesterday) { return "昨天" }
         let p = parts(date, timeZone); return "\(p.m)月\(p.d)日"
     }

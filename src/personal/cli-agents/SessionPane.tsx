@@ -32,10 +32,10 @@ import { TeamPanel } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
 import type { BackStep } from "../android-back";
 import type { CliAttentionView } from "./attention";
-import { SessionOwner, type OwnerActions } from "./SessionOwner";
+import { SessionDispatch, type DispatchActions } from "./SessionDispatch";
 import type { PastedTextCard } from "../paste-cards";
 
-export interface SessionPaneProps extends OwnerActions {
+export interface SessionPaneProps extends DispatchActions {
   session: CliSessionView;
   attention?: CliAttentionView;
   onOpenBot?(botId: string): void;
@@ -51,14 +51,17 @@ export interface SessionPaneProps extends OwnerActions {
   requests?: readonly RequestRecord[];
   now?: number;
   onAnswer?(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
+  /** persists dismissal of lapsed cards in the workspace store across session switches */
+  onDismissRequests?(ids: readonly string[]): void;
   /** hand the session to an assistant; absent when there is no assistant to take it */
   onFork?(): void;
   /** fork an externally opened session into a managed nex_bot terminal */
   onForkTakeover?(launch?: CliLaunchOptions): Promise<CliSessionKey>;
-  onBranchReply?(itemId: string): void | Promise<void>;
+  onBranchReply?(itemId: string, turnId?: string): void | Promise<void>;
   onSideOpen?(quote?:string,message?:string):Promise<void>;
   /** Only the main session owns a terminal, never a side chat or a floating window. */
   terminal?: { connected: boolean; dark: boolean; visible: boolean };
+  onTerminalOpen?(launch?: CliLaunchOptions): void | Promise<{ key: CliSessionKey; permissions?: CliPermissionMode; applied?: boolean } | void>;
   onSideRestore?():void;
   /** side chats of this session that are not showing: a button brings the panel back */
   sideCount?:number;
@@ -94,24 +97,30 @@ export interface SessionPaneProps extends OwnerActions {
   autoFocusComposer?: boolean;
   /** Opens a pasted long-text card in the right-side preview window. */
   onInspectPaste?(card: PastedTextCard, onExpand: () => void): void;
+  activeAccountId?: string;
+  hasPendingHandoff?: boolean;
+  onSwitchAccount?(accountId: string): void;
+  onManageAccounts?(): void;
 }
 
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onChangeOwner, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
+  const [modelMenuSignal,setModelMenuSignal]=useState(0);
   const [teamOpen,setTeamOpen]=useState(false);
   const labels = terminalLabels();
-  const blocker = terminalBlocker(session);
+  const blocker = terminalBlocker(session, hasPendingHandoff);
   const closePanels = useCallback(() => {
     setWorkspaceOpen(false);
     setTeamOpen(false);
   }, []);
-  const { view, mounted, select: changeView, shortcut } = useSessionView(session.key, !!terminal && !blocker, !!terminal?.visible, closePanels);
+  const { view, mounted, select: changeView, shortcut } = useSessionView(session.key, !!terminal && !blocker, !!terminal?.visible, closePanels,
+    hasPendingHandoff ? prepareTerminal : undefined);
   const inTerminal = view === "terminal";
   const workspaceId=useId();
   const teamPanelId=useId();
@@ -137,8 +146,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     document.addEventListener("click",closeOutside,true);
     return ()=>document.removeEventListener("click",closeOutside,true);
   },[teamOpen]);
-  // Core keeps the notes; the isolated review fixture keeps them in the tab
-  const {notes,update:updateNotes,error:noteError,dismissError:dismissNoteError}=useNotes(session.key,!review);
+  // Pending annotations stay local to this client until sent.
+  const {notes,update:updateNotes}=useNotes(session.key);
   const composerInput = useRef<HTMLTextAreaElement>(null);
   // Only a local annotation action should move focus. Loading saved notes must not.
   const changeTranscriptNotes = useCallback((next: typeof notes) => {
@@ -148,12 +157,12 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   const [branching, setBranching] = useState(false);
   const [branchError, setBranchError] = useState("");
   useEffect(() => { setBranching(false); setBranchError(""); }, [session.key]);
-  const handleBranchReply = useMemo(() => (onBranchReply ? async (itemId: string) => {
+  const handleBranchReply = useMemo(() => (onBranchReply ? async (itemId: string, turnId?: string) => {
     if (branching) return;
     setBranching(true);
     setBranchError("");
     try {
-      await onBranchReply(itemId);
+      await onBranchReply(itemId, turnId);
     } catch (cause) {
       setBranchError(cause instanceof Error && cause.message ? cause.message : "分支会话启动失败");
     } finally {
@@ -195,12 +204,11 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   // handled cards show their outcome for a moment, then leave the space above the box;
   // pending requests are presented strictly one at a time in FIFO order
   // A lapsed request stays until it is retried, dismissed, or the next message makes it moot (§11).
-  const [dismissedRequests, setDismissedRequests] = useState<ReadonlySet<string>>(() => new Set());
-  const cards = shownCards(requests, now).filter((record) => !dismissedRequests.has(record.view.id));
-  const dismissLapsed = () => setDismissedRequests((current) => {
+  const cards = shownCards(requests, now);
+  const dismissLapsed = () => {
     const lapsed = cards.filter((record) => cardState(record, now) === "expired").map((record) => record.view.id);
-    return lapsed.length ? new Set([...current, ...lapsed]) : current;
-  });
+    if (lapsed.length) onDismissRequests?.(lapsed);
+  };
   const pendingCards = cards.filter((record) => cardState(record, now) === "pending");
   const visibleCards = pendingCards.length > 0
     ? [pendingCards[0]!, ...cards.filter((record) => cardState(record, now) !== "pending" && record.view.kind === "secret-reveal")]
@@ -365,7 +373,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   }, [session.key, session.permissions, permission?.pending, permission?.mode]);
   const permissionModes = review || compact ? [] : cliPermissionModes(session.engine, features ?? []);
   const managedProtocol = session.sendVia === "acp" || (session.sendVia === "host" && session.liveIn === "background");
-  const takesNow = session.state === "stopped" || managedProtocol;
+  const takeoverProtocol = (session.engine === "agy" && session.sendVia !== "acp") || (session.engine === "zcode" && !session.sendVia);
+  const takesNow = session.state === "stopped" || managedProtocol || takeoverProtocol;
   const effectivePermission = permission?.pending ? permission.mode : (session.permissions ?? permission?.mode);
   const choosePermission = (mode: CliPermissionMode) => {
     const matchesActive = session.permissions !== undefined
@@ -376,6 +385,22 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     savePermission(session.key, next);
   };
   const tookPermission = (key: CliSessionKey, mode: CliPermissionMode) => { const next = { mode, pending: false }; setPermission(next); savePermission(key, next); };
+  async function prepareTerminal() {
+    const pendingMode = !review && permission?.pending ? permission.mode : undefined;
+    const options = !review && features?.includes("launchOptions")
+      ? { ...(launch.model ? { model: launch.model } : {}), ...(launch.effort ? { effort: launch.effort } : {}) }
+      : {};
+    const launchOptions: CliLaunchOptions | undefined = (pendingMode || Object.keys(options).length)
+      ? { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) }
+      : undefined;
+    const res = await onTerminalOpen?.(launchOptions);
+    if (!res) return;
+    if (pendingMode && res.permissions === pendingMode) tookPermission(res.key, pendingMode);
+    else if (pendingMode && res.key !== session.key) savePermission(res.key, { mode: pendingMode, pending: true });
+    if (Object.keys(options).length && res.key !== session.key) saveLaunch(res.key, launch);
+    if (Object.keys(options).length && res.applied === true) markApplied(res.key, launch);
+    return res.key;
+  }
   const chooseLaunch = (next: LaunchChoice) => {
     // a change not sent yet stays a change after the page reopens
     if (!getApplied(session.key)) saveApplied(session.key, JSON.parse(applied.current) as LaunchChoice);
@@ -461,18 +486,21 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     const localId = uploadId.current;
     const echoId = localId ?? crypto.randomUUID();
     if (localId) showUploadPreview(null);
-    else setScrollPinNonce(n => n + 1);
-    if (delivery === "queue") {
-      // The stream and HTTP receipt may arrive in either order.
+    const canQueue = !review && composerMode(shown).kind === "send" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox"));
+    const hasPendingQueue = Boolean(effectiveQueue?.entries.some(isVisibleQueueEntry) || (effectiveQueue?.paused && !compactPaused && compactEntry));
+    const shouldQueue = delivery === "queue" || (!delivery && canQueue && Boolean(shown.state === "running" || shown.state === "waiting" || projectedRunning || awaitingActive || compactOutstanding || hasPendingQueue));
+    if (shouldQueue) {
+      // The stream and HTTP receipt may arrive in either order; place directly in the tray without flashing in the transcript.
       const tempId = echoId;
       const previousIds = new Set(queue?.entries.map(entry => entry.id));
       setOptimisticQueue(list => [...list, { tempId, text, createdAt: Date.now(), previousIds }]);
-      try { return await deliver(text, known, delivery, echoId, tempId); }
+      try { return await deliver(text, known, "queue", echoId, tempId); }
       catch (cause) {
         setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== tempId));
         throw cause;
       }
     }
+    if (!localId) setScrollPinNonce(n => n + 1);
     noteTurnSend();
     // the message and the dots show before any request leaves
     setEchoes((list) => [...list, { id: echoId, text, at: Date.now(), known }]);
@@ -491,24 +519,39 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     if (session.state === "stopped" && !replacementKey.current) {
       // the chosen model, effort and permission mode start the CLI (an older executor only takes a plain continue)
       const launchOptions = { ...(!review && features?.includes("launchOptions") ? options : {}), ...(pendingMode ? { permissions: pendingMode } : {}) };
-      key = (await continueSession(session.key, Object.keys(launchOptions).length ? launchOptions : undefined)).key;
+      const continued = await continueSession(session.key, Object.keys(launchOptions).length ? launchOptions : undefined);
+      key = continued.key;
       if (key !== session.key) replacementKey.current = key;
-      markApplied(key, launch);
-      if (pendingMode) tookPermission(key, pendingMode);
+      if (!continued.pendingHandoff) {
+        markApplied(key, launch);
+        if (pendingMode) tookPermission(key, pendingMode);
+      }
     }
-    if (!direct && !review && managedProtocol && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
+    if (((!direct && managedProtocol) || takeoverProtocol) && !review && session.state === "idle" && delivery !== "steer" && delivery !== "queue" && (applied.current !== JSON.stringify(launch) || (pendingMode && key === session.key))) {
       const next = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
       if (Object.keys(next).length) await continueSession(key, next);
       applied.current = JSON.stringify(launch);
       if (pendingMode) tookPermission(key, pendingMode);
     }
-    // a Claude in a NexBot terminal takes the change at once, typed as its own commands
+    // a Claude in a NexBot terminal takes the change at once, typed as its own commands.
+    // When a handoff is still pending, update via /continue instead so config commands never consume the first handoff message.
     if(!direct && delivery!=="steer" && !review && session.engine==="claude" && session.liveIn==="nexbot" && !!session.terminal && session.state!=="stopped" && applied.current!==JSON.stringify(launch)){
-      const before = JSON.parse(applied.current) as LaunchChoice;
-      for (const command of [launch.model && launch.model!==before.model ? "/model "+launch.model : "", launch.effort && launch.effort!==before.effort ? "/effort "+launch.effort : ""].filter(Boolean)) {
-        await sendMessage(key, command, { delivery: delivery ?? "send", clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+      if (hasPendingHandoff) {
+        const next: CliLaunchOptions = { ...options, ...(pendingMode ? { permissions: pendingMode } : {}) };
+        if (Object.keys(next).length) {
+          const updated = await continueSession(key, next);
+          if (!updated.pendingHandoff) {
+            markApplied(key, launch);
+            if (pendingMode) tookPermission(key, pendingMode);
+          }
+        }
+      } else {
+        const before = JSON.parse(applied.current) as LaunchChoice;
+        for (const command of [launch.model && launch.model!==before.model ? "/model "+launch.model : "", launch.effort && launch.effort!==before.effort ? "/effort "+launch.effort : ""].filter(Boolean)) {
+          await sendMessage(key, command, { delivery: delivery ?? "send", clientMessageId: crypto.randomUUID(), requestId: crypto.randomUUID() });
+        }
+        markApplied(key, launch);
       }
-      markApplied(key, launch);
     }
     let result: unknown;
     if(review&&details?.quote&&!details.quoteSent){
@@ -526,11 +569,21 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         const messageId = (result as { messageId?: string }).messageId;
         if (optimisticQueueId) {
           if (messageId) setOptimisticQueue((list) => list.map((entry) => entry.tempId === optimisticQueueId ? { ...entry, messageId } : entry));
-          else setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
-        } else if (messageId) {
-          setEchoes((list) => list.map((entry) => entry.id === echoId ? { ...entry, queueId: messageId } : entry));
+        } else {
+          dropPending(echoId);
+          if (messageId) {
+            const previousIds = new Set(queue?.entries.map(entry => entry.id));
+            setOptimisticQueue((list) => list.some((entry) => entry.tempId === echoId || entry.messageId === messageId)
+              ? list
+              : [...list, { tempId: echoId, messageId, text, createdAt: Date.now(), previousIds }]);
+          }
         }
-        void refreshQueue();
+        const refreshed = refreshQueue();
+        if (optimisticQueueId && !messageId) {
+          void refreshed.finally(() => {
+            setOptimisticQueue((list) => list.filter((entry) => entry.tempId !== optimisticQueueId));
+          });
+        }
         if (!optimisticQueueId) setAwaiting(current => current?.known === known ? null : current);
       } else if (optimisticQueueId) {
         // Only a send originally expected to queue needs to start waiting here.
@@ -626,7 +679,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     <>
       <div className="cli-pane-main">
         <div className={"cli-pane-body"+(compact?"":" na-conversation-body")}>
-          <TranscriptView hidden={inTerminal} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries}
+          <TranscriptView hidden={inTerminal} compact={compact} active={session.state === "running" || session.state === "waiting"} running={session.state === "running"} echo={echo} onEchoSettled={onEchoSettled} guides={guides} queueEntries={allQueueEntries} teamRuns={!compact ? teamRuns : undefined}
             pending={pendingForTranscript} working={compactClaimed ? undefined : working} scrollPinNonce={scrollPinNonce} onItems={receiveItems} onSide={onSideOpen} onBranch={handleBranchReply} branching={branching} regenerate={canRegenerate ? regenerate : undefined} dismissMessage={dismissMessage} onSelectSession={onSelectSession} engine={session.engine} stream={stream} sessionKey={session.key} notes={notes} onNotes={changeTranscriptNotes}
             onStop={session.state === "running" ? () => review ? interruptSession(session.key) : stop() : undefined} />
         </div>
@@ -653,7 +706,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
                 onAnswer={onAnswer}
                 queueCount={cardState(record, now) === "pending" ? pendingCards.length : 1}
                 onRetry={() => void send("刚才的请求过期了，我没来得及处理。请重新发起。")}
-                onDismiss={() => setDismissedRequests((current) => new Set(current).add(record.view.id))}
+                onDismiss={onDismissRequests ? () => onDismissRequests([record.view.id]) : undefined}
               />
             ))}
           </div>
@@ -729,6 +782,11 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           autoFocus={!inTerminal && autoFocusComposer}
           celebrateNonce={celebrateNonce}
           onInspectPaste={onInspectPaste}
+          accounts={device?.accounts}
+          activeAccountId={activeAccountId}
+          onSwitchAccount={onSwitchAccount}
+          onManageAccounts={onManageAccounts}
+          modelMenuSignal={modelMenuSignal}
         />
       </div>
     </>
@@ -781,8 +839,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           <PanelRightOpen size={17}/>
         </button>}
       </header>}
-      {attention && (attention.owner || attention.dispatch) && <SessionOwner key={attention.dispatch?.id ?? session.key}
-        view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onChangeOwner={onChangeOwner} onCancelDispatch={onCancelDispatch}/>}
+      {attention?.dispatch && <SessionDispatch key={attention.dispatch.id}
+        view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onCancelDispatch={onCancelDispatch}/>}
       {!compact && workerBinding ? (
         <div className="na-worker-banner" role="region" aria-label="协作工人信息">
           <button
@@ -813,7 +871,6 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           </div>
         </div>
       ) : null}
-      {noteError?<div role="alert" className="cli-banner">{noteError}<button type="button" className="text-button" onClick={dismissNoteError}>关闭</button></div>:null}
       {branchError?<div role="alert" className="cli-banner">{branchError}<button type="button" className="text-button" onClick={()=>setBranchError("")}>关闭</button></div>:null}
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       {compact ? chat : <div className="cli-view-stack">
@@ -846,7 +903,9 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         ) : null}
         <div ref={workspaceLayer} id={workspaceId} className="na-workspace-layer" data-open={workspaceOpen} inert={!workspaceOpen} aria-hidden={!workspaceOpen}
           onKeyDown={event=>{if(event.key==="Escape" && !(event.target as Element).closest("dialog")){setWorkspaceOpen(false);workspaceToggle.current?.focus()}}}>
-          <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={terminal && (() => changeView("terminal"))}/>
+          <SessionInfoCard stream={stream} session={session} device={device} items={items} open={workspaceOpen} onTerminalOpen={terminal && (() => changeView("terminal"))}
+            accounts={device?.accounts} activeAccountId={activeAccountId} hasPendingHandoff={hasPendingHandoff}
+            onOpenAccountSwitch={onSwitchAccount ? () => { changeView("chat"); setModelMenuSignal((n) => n + 1); } : undefined}/>
         </div>
       </div>}
     </section>

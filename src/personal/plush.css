@@ -9,7 +9,7 @@
 /* ---------- 1. Shared tokens ---------- */
 :root,
 :root[data-dark="0"],
-:is(.workspace-stage, .rk-workspace)[data-dark="0"] {
+:is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="0"] {
   color-scheme: light;
 
   --brand: #0d0d0d;
@@ -106,7 +106,7 @@
 }
 
 :root[data-dark="1"],
-:is(.workspace-stage, .rk-workspace)[data-dark="1"] {
+:is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="1"] {
   color-scheme: dark;
 
   --brand: #f2f2ef;

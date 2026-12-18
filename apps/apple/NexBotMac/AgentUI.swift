@@ -19,7 +19,7 @@ final class AgentUI {
     static let shared = AgentUI()
 
     var editor: AgentEditorRequest?
-    var createHub: CreateHubLaunch?
+    var showCreateHub = false
     var avatar: BotRef?
     var policy: BotRef?
     var memory: MemoryRequest?
@@ -36,7 +36,6 @@ final class AgentUI {
     var alwaysShowActions = false
 
     func createAgent() { editor = .create }
-    func createMainBot() { createHub = .mainBot }
     func editIdentity(_ botID: String) { editor = .edit(botID) }
     func pickAvatar(_ botID: String) { avatar = BotRef(id: botID) }
     func editPolicy(_ botID: String) { policy = BotRef(id: botID) }

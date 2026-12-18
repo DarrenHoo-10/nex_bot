@@ -281,7 +281,11 @@ describe("constants and tables", () => {
       archive: 20_000,
       delete: 20_000,
     });
-    expect([...CLI_OP_MUTATING].sort()).toEqual(["answer", "archive", "compact", "continue", "delete", "interrupt", "send", "start", "steer"]);
+    expect([...CLI_OP_MUTATING].sort()).toEqual([
+      "account_remove", "account_set_default", "account_upsert", "answer", "archive",
+      "auth_cancel", "auth_start", "auth_submit", "compact", "continue", "delete",
+      "interrupt", "send", "start", "steer", "stop_session",
+    ]);
   });
 });
 
@@ -784,6 +788,14 @@ describe("parseCoreCliMessage", () => {
       delete: { ref },
       file: { ref, path: "docs/design/page.html", root: "D:\\work", maxBytes: 1000 },
       probe: {},
+      account_upsert: { engine: "codex", name: "工作", sharedHome: true },
+      account_remove: { id: "acc_1" },
+      account_set_default: { id: "acc_1" },
+      account_probe: { includeQuota: true },
+      auth_start: { flowId: "flow-1", accountId: "acc_1", method: "device" },
+      auth_submit: { flowId: "flow-1", value: "code-123" },
+      auth_cancel: { flowId: "flow-1" },
+      stop_session: { ref, force: true },
     };
     expect(Object.keys(ops).sort()).toEqual([...CLI_OPS].sort());
     for (const [op, args] of Object.entries(ops)) {
@@ -944,6 +956,13 @@ describe("parseServerMessage", () => {
       { type: "error", code: "busy", req: "r1", message: "later" },
       { type: "summary", waiting: 2, running: 0 },
       { type: "summary", waiting: 2, running: 1, paused: true },
+      { type: "attention", needsYou: 0, unread: 0, sessions: [
+        { key, phase: "idle", since: 123, counted: false, rank: 40, pendingResult: true },
+      ] },
+      { type: "attention", needsYou: 0, unread: 1, sessions: [
+        { key, phase: "asked", since: 123, counted: false, rank: 15,
+          dispatch: { id: "d1", botId: "b1", title: "审查", status: "running", reworkCount: 0, doneWhen: ["git:clean"] } },
+      ] },
       { type: "summary", waiting: 0, running: 0, paused: false },
       { type: "requests", key, requests: [] },
       { type: "requests", key, requests: [requestView(), requestView({ id: "r2", kind: "question", questions: QUESTIONS })] },
@@ -988,6 +1007,9 @@ describe("parseServerMessage", () => {
       { type: "summary", waiting: 1.5, running: 0 },
       { type: "summary", waiting: "1", running: 0 },
       { type: "summary", waiting: 0, running: 0, paused: "yes" },
+      { type: "attention", needsYou: 0, unread: 0, sessions: [
+        { key, phase: "idle", since: 123, counted: false, rank: 40, pendingResult: "yes" },
+      ] },
       { type: "requests", key: "x", requests: [] },
       { type: "requests", key },
       { type: "requests", key, requests: [{ ...requestView(), key: "dev-2:claude:other" }] },
@@ -1164,6 +1186,8 @@ describe("features", () => {
     expect(parseCliAgentsCapability(capability)).not.toHaveProperty("features");
     expect(parseCliAgentsCapability({ ...capability, features: ["search", "attach", "search", "teleport"] })?.features).toEqual(["search", "attach"]);
     expect(parseCliAgentsCapability({ ...capability, features: "search" })).toBeNull();
+    const combined = ["accounts", "forkAt", "dispatchChecks"];
+    expect(parseCliAgentsCapability({ ...capability, features: combined })?.features).toEqual(combined);
     expect(parseCliAgentsCapability({ ...capability, features: [1] })).toBeNull();
     const parsed = parseCliAgentsCapability({ ...capability, features: ["launchOptions"] });
     expect(hasCliFeature(parsed, "launchOptions")).toBe(true);

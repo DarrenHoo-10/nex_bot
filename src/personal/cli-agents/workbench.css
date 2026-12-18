@@ -71,6 +71,10 @@
 .na-project{border-radius:6px}
 .na-project[data-drop="before"]{box-shadow:inset 0 2px var(--na-accent)}
 .na-project[data-drop="after"]{box-shadow:inset 0 -2px var(--na-accent)}
+.cli-row[draggable="true"]{cursor:grab}.cli-row[data-dragging]{opacity:.45}
+.na-node{border-radius:8px}
+.na-node[data-drop="before"]{box-shadow:inset 0 2px var(--na-accent)}
+.na-node[data-drop="after"]{box-shadow:inset 0 -2px var(--na-accent)}
 /* device-level project manager (portalled to document.body, so it carries its own light/dark token fallbacks) */
 .modal-backdrop.na-pm-backdrop{padding:16px;background:rgba(10,22,18,.44);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
 .modal-backdrop.na-pm-backdrop[data-dark="1"]{background:rgba(2,8,6,.72)}
@@ -414,17 +418,15 @@
 @keyframes na-cmd-enter{from{opacity:0;transform:translate3d(0,5px,0)}to{opacity:1;transform:translate3d(0,0,0)}}
 @media(prefers-reduced-motion:reduce){.na-stage .cli-app .na-working-dots>span,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"] .na-companion-eyes{animation:none!important;transform:none!important;opacity:.88}.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo,.na-stage .cli-app .na-working-dots[data-kind="claude-ember"]>.na-claude-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo,.na-stage .cli-app .na-working-dots[data-kind="codex-step"]>.na-codex-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo,.na-stage .cli-app .na-working-dots[data-kind="agy-gemini"]>.na-agy-halo-inner,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo,.na-stage .cli-app .na-working-dots[data-kind="nexagent-companion"]>.na-companion-halo-inner{opacity:.35}.na-stage .cli-app .na-working-cmd{animation:none!important;background:none!important;-webkit-background-clip:initial!important;background-clip:initial!important;-webkit-text-fill-color:initial!important;color:var(--na-muted)!important;transition:none!important;transform:none!important;opacity:1!important}}
 
-/* Session list: a new-session button on top, what is running pinned above the projects, projects as headings. */
+/* Status filters share the search area; there is only one copy of each row. */
+.na-attention-filters{display:flex;gap:4px;flex-wrap:wrap;margin:0 2px 8px}
+.na-stage .cli-app .na-attention-filters button{display:flex;gap:4px;align-items:center;border:0;border-radius:6px;background:var(--na-inset);color:var(--na-muted);padding:3px 6px;font-size:12px}
+.na-stage .cli-app .na-attention-filters button[aria-pressed="true"]{background:var(--na-selected);color:var(--na-ink)}
 .na-stage .cli-app .na-new-session{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:36px;margin:2px 0 6px;padding:0 12px;border:1px solid var(--na-line);border-radius:10px;background:var(--na-paper);color:var(--na-ink);font-size:13px;font-weight:600;box-shadow:0 1px 2px #17271b0d;cursor:pointer}
 .na-stage .cli-app .na-new-session svg{color:var(--na-accent)}
 .na-stage .cli-app .na-new-session:hover{background:color-mix(in srgb,var(--na-soft) 45%,var(--na-paper));border-color:color-mix(in srgb,var(--na-accent) 35%,var(--na-line))}
-.na-stage .cli-app .na-active{display:grid;gap:0;margin:0 0 4px;padding:2px 0 8px;border-bottom:1px solid var(--na-line)}
-.na-section-head{display:flex;align-items:center;justify-content:space-between;padding:4px 8px 3px;color:var(--na-muted);font-size:11px;font-weight:650;letter-spacing:.03em}
-.na-section-head small{font-weight:500}
-.na-stage .cli-app .na-active .cli-row{padding-left:4px}
 .na-row-context{flex-shrink:1;min-width:48px;max-width:35%!important;margin-inline-start:auto;overflow:hidden;color:var(--na-muted);font-size:11px;text-align:right;text-overflow:ellipsis;white-space:nowrap}
 .na-stage .cli-app .cli-row-main .na-worker-role{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
-.na-stage .cli-app .cli-row .cli-row-main:has(.na-owner-avatar){container:session-row owned-session / inline-size;gap:4px}
 .na-stage .cli-app .cli-waiting-tag{flex:none;margin-inline-start:auto}
 .na-stage .cli-app .na-row-context + .cli-waiting-tag{margin-inline-start:0}
 /* Keep at least 48px for project context; hide it when title and status leave less, keeping it in row aria-label. */
@@ -432,11 +434,10 @@
   .na-row-context:has(+ .cli-waiting-tag){display:none}
   .na-stage .cli-app .na-row-context + .cli-waiting-tag{margin-inline-start:auto}
 }
-@container owned-session (max-width:244px){
-  .na-row-context:has(+ .cli-waiting-tag),.na-worker-role:has(~ .cli-waiting-tag){display:none}
-  .na-stage .cli-app .na-row-context + .cli-waiting-tag{margin-inline-start:auto}
+@container session-row (max-width:244px){
+  .na-worker-role:has(~ .cli-waiting-tag){display:none}
 }
-@container owned-session (max-width:190px){
+@container session-row (max-width:190px){
   .na-stage .cli-app .cli-row-main .cli-waiting-tag{display:block;max-width:42%;overflow:hidden;text-overflow:ellipsis;line-height:20px}
 }
 @container session-row (max-width:148px){
@@ -460,14 +461,7 @@
 .na-folder .na-twist{opacity:.45}.na-folder:hover .na-twist{opacity:1}
 .na-project>.na-branch{margin-left:6px;padding-left:0;border-left:0}
 
-.na-stage .cli-app button.na-section-head{width:100%;gap:5px;justify-content:flex-start;min-height:26px;border:0;border-radius:6px;background:transparent;cursor:pointer;text-align:left}
-.na-stage .cli-app button.na-section-head:hover{background:var(--na-hover);color:var(--na-ink)}
-.na-stage .cli-app button.na-section-head small{margin-left:auto;color:inherit}
-.na-stage .cli-app .na-active:has(.na-section-head[aria-expanded="false"]){padding-bottom:4px}
 .na-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#2f9e5f}.na-dot[data-tone="waiting"]{background:#d68a12}
-.na-attention-heading{display:flex;align-items:center;min-width:0}
-.na-attention-heading .na-section-head{min-width:0;flex:1}
-.na-stage .cli-app .na-read-all{flex:none;font-size:12px;color:var(--na-muted);padding:4px 8px}
 .na-dot[data-tone="done"]{flex:none;background:#2f6fdb}
 .cli-app[data-dark="1"] .na-dot[data-tone="done"]{background:#6b9cff}
 .cli-app .cli-chip[data-tone="muted"]{color:var(--na-muted);background:var(--na-inset)}
@@ -477,23 +471,18 @@
 .na-owner{flex:none;min-width:0;max-height:40%;overflow:auto;padding:6px 16px;min-height:36px;font-size:13px;color:var(--na-muted);border-bottom:1px solid var(--na-line)}
 .na-owner-bar,.na-owner-question{display:flex;align-items:center;gap:6px;min-width:0}
 .na-owner-bar{flex-wrap:wrap;min-height:23px}
-.na-owner-name,.na-owner-task,.na-owner-choice>span:last-child{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.na-owner-name,.na-owner-task{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .na-owner-name{max-width:45%;color:var(--na-ink)}
 .na-owner-task{flex:1 1 6em}
 .na-stage .cli-app .na-owner-bar>.cli-waiting-tag{margin-inline-start:0}
 .na-owner-bar>button,.na-owner-question>button{min-height:22px;padding:0;border:0;background:transparent;font:inherit;color:var(--na-accent);cursor:pointer}
 .na-owner-bar>button.na-owner-name{display:block;text-align:left;color:var(--na-ink)}
-.na-owner-bar>button.na-owner-more{margin-inline-start:auto;flex:none;width:22px;color:var(--na-muted)}
-.na-owner-bar>button:hover,.na-owner-question>button:hover,.na-stage .cli-app .na-read-all:hover{color:var(--na-ink);background:var(--na-hover)}
+.na-owner-bar>button.na-owner-cancel{margin-inline-start:auto;flex:none;color:var(--na-muted)}
+.na-owner-bar>button:hover,.na-owner-question>button:hover{color:var(--na-ink);background:var(--na-hover)}
 .na-owner ul{margin:6px 0 0;padding-inline-start:22px;list-style:disc;overflow-wrap:anywhere}
 .na-owner-question{margin-top:6px;color:var(--na-ink)}
 .na-owner-question span{flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap}
 .na-owner-question button{flex:none}
-.na-menu.na-owner-menu{inset:auto;margin:0;overflow:auto}
-.na-menu .na-owner-choice{min-width:0}
-.na-menu .na-owner-choice .agent-glyph{flex:none}
-.na-stage .cli-app button.na-section-head{padding:4px 8px 3px;color:var(--na-muted);font-size:11px;font-weight:650;letter-spacing:.03em;line-height:1.4}
-.na-stage .cli-app button.na-section-head svg{flex:none}
 /* context ring: how much of the window the last request used */
 .na-stage .cli-app .na-context .na-context-track{stroke:var(--na-line)}
 .na-stage .cli-app .na-context .na-context-fill{stroke:var(--na-accent);transition:stroke-dasharray 300ms ease}

@@ -23,6 +23,7 @@ export const CLI_TEAM_COMMANDS = [
   "inbox",
   "send",
   "reply",
+  "approve",
   "read",
   "stop",
   "done",

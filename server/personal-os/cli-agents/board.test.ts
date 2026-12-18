@@ -501,7 +501,7 @@ describe("readBoard", () => {
       updatedAt: NOW - 1_000,
     });
 
-    // Simulate the rows that existed before migration 101 installed the insertion trigger.
+    // Simulate the rows that existed before migration 105 installed the insertion trigger.
     store.run("UPDATE bot_cli_dispatches SET team_runs_json=NULL");
     const board = readBoard(store, NOW);
     const byId = new Map(board.dispatches.map((d) => [d.id, d]));

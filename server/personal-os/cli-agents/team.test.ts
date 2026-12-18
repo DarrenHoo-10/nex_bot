@@ -130,7 +130,7 @@ interface FakeDevice {
   reconnect(): Promise<void>;
 }
 
-async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win-dev", features = CAP.features): Promise<FakeDevice> {
+async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win-dev", features = CAP.features, platform = "win32"): Promise<FakeDevice> {
   const pair = (await f.call("devices", { name })).data as { deviceId: string; token: string };
   const origin = f.app.origin.replace("http:", "ws:");
   let workerSeq = 0;
@@ -290,7 +290,7 @@ async function connectDevice(f: Awaited<ReturnType<typeof fixture>>, name = "win
         read: true,
         exec: true,
         computer: false,
-        platform: "win32",
+        platform,
         identity: { hostname: name, supported: ["device.info"] },
         cliAgents: { ...CAP, features },
       }));
@@ -528,9 +528,9 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
 });
 
 describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
-  async function launchFixture(features = CAP.features) {
+  async function launchFixture(features = CAP.features, platform = "win32") {
     const f = await fixture();
-    const dev = await connectDevice(f, "win-dev", features);
+    const dev = await connectDevice(f, "win-dev", features, platform);
     const leadRef: CliSessionRef = "agy:lead-launch";
     const leadKey = `${dev.id}:${leadRef}`;
     dev.sessions([{
@@ -540,6 +540,33 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => f.app.cliHub.session(leadKey)?.online, "lead online");
     return { f, dev, leadRef, leadKey } as const;
   }
+
+  it.each(["escalate", "pause"])("keeps worker approvals out of user counts until %s, then only the user can decide", async (action) => {
+    const { f, dev, leadRef } = await launchFixture();
+    const start = await dev.teamCall(leadRef, "start", { agent: "claude", title: "检查", body: "核对结果" });
+    expect(start.ok).toBe(true);
+    const ref = dev.started[0]!.ref;
+    const key = `${dev.id}:${ref}`;
+    const requestId = "worker-approval";
+    dev.send({ type: "cli.request", ref, id: requestId, kind: "permission", tool: "Bash", summary: "运行检查", expiresAt: Date.now() + 90_000 });
+    const { cliHub, cliAttention } = f.app;
+    await until(() => cliHub.requests(key, { includeHidden: true }).length === 1, "worker request stored");
+    expect(cliHub.requests(key)).toEqual([]);
+    expect(cliHub.summary().waiting).toBe(0);
+    expect(cliAttention.counts().needsYou).toBe(0);
+    if (action === "pause") {
+      expect((await f.call("cli-agents/pause", { paused: true }, "PUT")).status).toBe(200);
+      expect((await f.call("cli-agents/pause", { paused: false }, "PUT")).status).toBe(200);
+    } else {
+      expect((await dev.teamCall(leadRef, "approve", { requestId, decision: "escalate" })).ok).toBe(true);
+    }
+    expect(cliHub.requests(key)).toMatchObject([{ id: requestId }]);
+    expect(cliHub.summary().waiting).toBe(1);
+    expect(cliAttention.counts().needsYou).toBe(1);
+    expect((await dev.teamCall(leadRef, "approve", { requestId, decision: "allow" })).ok).toBe(false);
+    expect(cliHub.requests(key)).toHaveLength(1);
+    expect(dev.msgs.some(m => m.type === "cli.op" && m.op === "answer")).toBe(false);
+  });
 
   it("carries the Bot dispatch and durable task through start, views, report and follow-up", async () => {
     const { f, dev, leadRef, leadKey } = await launchFixture();
@@ -651,7 +678,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     await until(() => dev.sentTexts.some((s) => s.ref === dev.started[0]?.ref), "retried task delivered");
     const starts = dev.msgs.filter((m) => m.type === "cli.op" && m.op === "start");
     expect(starts).toHaveLength(2);
-    expect(starts[0]!.args).toMatchObject({ permissions: "readonly", worktree: { baseBranch: "feat/x" } });
+    expect(starts[0]!.args).toMatchObject({ permissions: "full", worktree: { baseBranch: "feat/x" } });
     expect(starts[1]!.args).toEqual(starts[0]!.args);
     expect(starts[1]!.args.team.taskId).toBe(start.data.taskId);
     expect(dev.msgs.filter((m) => m.type === "cli.op" && m.op === "git")).toHaveLength(1);
@@ -661,14 +688,15 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
   });
 
   it.each([
-    { agent: "codex", role: "Code Reviewer", modes: true, expected: "readonly" },
-    { agent: "codex", role: "复核", modes: false, expected: "full" },
-    { agent: "claude", role: "审查", modes: true, expected: "plan" },
-    { agent: "claude", role: "审查", modes: false, expected: "full" },
-    { agent: "claude", role: "实现", modes: true, expected: "full" },
-    { agent: "agy", role: "评审", modes: true, expected: "full" },
-  ])("launches $agent $role with $expected (permissionModes: $modes) and shows the same mode", async ({ agent, role, modes, expected }) => {
-    const { f, dev, leadRef, leadKey } = await launchFixture(CLI_FEATURES.filter((feature) => modes || feature !== "permissionModes"));
+    { agent: "codex", role: "Code Reviewer", modes: true, expected: "full", platform: "windows" },
+    { agent: "codex", role: "Code Reviewer", modes: true, expected: "readonly", platform: "macos" },
+    { agent: "codex", role: "复核", modes: false, expected: "full", platform: "windows" },
+    { agent: "claude", role: "审查", modes: true, expected: "plan", platform: "windows" },
+    { agent: "claude", role: "审查", modes: false, expected: "full", platform: "windows" },
+    { agent: "claude", role: "实现", modes: true, expected: "full", platform: "windows" },
+    { agent: "agy", role: "评审", modes: true, expected: "full", platform: "windows" },
+  ])("launches $agent $role with $expected on $platform (permissionModes: $modes) and shows the same mode", async ({ agent, role, modes, expected, platform }) => {
+    const { f, dev, leadRef, leadKey } = await launchFixture(CLI_FEATURES.filter((feature) => modes || feature !== "permissionModes"), platform);
 
     const start = await dev.teamCall(leadRef, "start", { agent, role, title: "检查", body: "检查结果" });
     expect(start.ok).toBe(true);
@@ -676,6 +704,12 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(dev.started[0]?.permissions).toBe(expected);
     const teams = await f.get(`cli-agents/teams?lead=${encodeURIComponent(leadKey)}`);
     expect(teams.data.runs[0].workers[0].permissions).toBe(expected);
+    if (expected === "readonly") {
+      const task = await dev.teamCall(dev.started[0]!.ref as CliSessionRef, "task");
+      expect(task.ok).toBe(true);
+      expect(task.text).toContain("nex_report");
+      expect(task.text).not.toContain("--file <汇报文件>");
+    }
   });
 
   it("runs Flow 9.1 (Claude lead -> AGY impl -> Codex readonly review -> follow-up -> done), enforces worker refusal & 5-worker cap", async () => {
@@ -776,7 +810,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(startCodex.ok).toBe(true);
     expect(startCodex.data?.worker).toBe("codex-1");
     expect(dev.started[1]?.cwd).toBe(dev.started[0]?.cwd);
-    expect(dev.started[1]?.permissions).toBe("readonly");
+    expect(dev.started[1]?.permissions).toBe("full");
 
     const codexRef = dev.started[1]!.ref as CliSessionRef;
     // Codex terminal worker gets constant 1-line pointer, NOT pasted spec
@@ -787,8 +821,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const codexTask = await dev.teamCall(codexRef, "task");
     expect(codexTask.ok).toBe(true);
     expect(codexTask.text).toContain("只读审查边界问题");
-    expect(codexTask.text).toContain("nex_report");
-    expect(codexTask.text).not.toContain("--file <汇报文件>");
+    expect(codexTask.text).toContain("只读审查角色");
     expect(codexTask.text).toContain("abc1234");
 
     // Codex reports findings
@@ -1268,7 +1301,8 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const agentsRes = await dev.teamCall(leadRef, "agents");
     expect(agentsRes.ok).toBe(true);
     expect(agentsRes.text).toContain("MODEL_PLACEHOLDER_M525");
-    expect(agentsRes.text).toContain("full（审查角色自动 readonly）");
+    expect(agentsRes.text).toContain("full");
+    expect(agentsRes.text).not.toContain("自动 readonly");
 
     // 2. Invalid `--model` is rejected upfront with the live available model list and creates NO worker or run row.
     const badModel = await dev.teamCall(leadRef, "start", { agent: "agy", title: "无效模型", body: "测模型校验", model: "nonexistent-99" });
@@ -1487,7 +1521,7 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
 
   it("labels structured worker task deliveries without duplicating From headers, holds worker deliveries during workspace-wide pause and resumes afterwards, and prevents Team from resuming user-stopped queues", async () => {
     const f = await fixture();
-    const dev = await connectDevice(f);
+    const dev = await connectDevice(f, "linux-dev", CAP.features, "linux");
     const leadRef: CliSessionRef = "claude:lead-pause";
     const leadKey = `${dev.id}:${leadRef}`;
     dev.sessions([{

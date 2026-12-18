@@ -3,7 +3,7 @@
 import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX } from "../../../shared/cli-dispatch.ts";
 
-export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review", "cli.assign"] as const;
+export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review"] as const;
 export type CliToolAction = (typeof CLI_TOOL_ACTIONS)[number];
 export const isCliToolAction = (action: string): action is CliToolAction => (CLI_TOOL_ACTIONS as readonly string[]).includes(action);
 
@@ -26,6 +26,10 @@ export function cliToolDevice(args: Record<string, unknown>): string {
 export function validateCliToolArgs(action: CliToolAction, args: Record<string, unknown>) {
   const key = () => { if (!parseCliKey(args.key)) throw new Error("会话 key 无效，请用 cli.list 返回的 key"); };
   const device = () => { if (typeof args.deviceId !== "string" || !args.deviceId.trim() || args.deviceId.length > CLI_LIMITS.deviceId) throw new Error("设备无效"); };
+  if ((action === "cli.send" || action === "cli.review") && args.dispatchId !== undefined) {
+    if (typeof args.dispatchId !== "string" || !args.dispatchId.trim() || args.dispatchId.length > 128) throw new Error("dispatchId 无效");
+    if (action === "cli.send" && args.title !== undefined) throw new Error("新派活不能指定 dispatchId");
+  }
   if (action === "cli.list") {
     if (args.deviceId !== undefined) device();
   } else if (action === "cli.read") {
@@ -43,15 +47,6 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
     if (args.baseBranch !== undefined) {
       if (args.worktree !== true) throw new Error("baseBranch 须与 worktree: true 一起传");
       if (!isCliBranchName(args.baseBranch) || !isSafeCliArg(args.baseBranch)) throw new Error("baseBranch 基准分支名不合法");
-    }
-  } else if (action === "cli.assign") {
-    if (typeof args.botId !== "string" || !args.botId.trim() || args.botId.length > 100) throw new Error("botId 无效，请用 agent.directory 返回的 ID");
-    if (args.key !== undefined) {
-      key();
-      if (args.deviceId !== undefined || args.cwd !== undefined) throw new Error("转交会话传 key；转交项目传 deviceId 和 cwd，二者只能选一种");
-    } else {
-      device();
-      if (!isAbsoluteCwd(args.cwd)) throw new Error("转交会话须传 key；转交项目须传 deviceId 和绝对路径 cwd");
     }
   } else if (action === "cli.review") {
     key();
@@ -73,7 +68,6 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
           throw new Error(`doneWhen 最多 ${DISPATCH_DONE_WHEN_MAX} 条，每条是不超过 ${DISPATCH_DONE_WHEN_ITEM_MAX} 字的非空文字`);
         }
       }
-      if (args.shareDir !== undefined && typeof args.shareDir !== "boolean") throw new Error("shareDir 须为布尔值");
     }
   }
 }

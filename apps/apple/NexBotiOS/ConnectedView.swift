@@ -19,9 +19,7 @@ private struct ConnectedWorkspace: View {
     @State private var preferences = ContactPreferences()
     @State private var updater = IOSAppUpdater()
     @State private var update: ClientUpdateOffer?
-    @State private var mainBotOpened = false
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("nexbot.skippedUpdate") private var skipped = ""
     @State private var agents: CliAgentsModel
     @Environment(\.openURL) private var openURL
@@ -46,7 +44,6 @@ private struct ConnectedWorkspace: View {
             .environment(preferences)
             .environment(updater)
             .modifier(DailyTodoPresentation(workspace: workspace) { id in
-                mainBotOpened = true
                 nav.rootTab = .bot
                 nav.selectedTodo = id
                 nav.push(.todos)
@@ -88,7 +85,6 @@ private struct ConnectedWorkspace: View {
 
     private var agentStreamBoundContacts: some View {
         workspaceBoundContacts
-            .onChange(of: inAgentUI) { _, _ in syncAgentStream() }
             .onChange(of: nav.path) { _, next in
                 if !next.contains(.library) { nav.libraryItemID = nil }
             }
@@ -97,9 +93,6 @@ private struct ConnectedWorkspace: View {
     private var workspaceBoundContacts: some View {
         ContactsView(model: model, workspace: workspace, agents: agents, nav: nav)
             .task(id: workspace.connection) { syncAgentStream() }
-            .onChange(of: workspace.state != nil, initial: false) { _, ready in
-                if ready { openMainBotIfNeeded() }
-            }
             .onChange(of: chatVisible, initial: true, handleChatVisibleChange)
             .onChange(of: workspace.contentCacheScope, initial: false, handleCacheScopeChange)
     }
@@ -118,8 +111,6 @@ private struct ConnectedWorkspace: View {
             syncAgentStream(reconnect: true, forceReplace: true)
         }
     }
-
-    private var inAgentUI: Bool { nav.agentMode || nav.path.contains(.agentSessions) }
 
     private func handleChatVisibleChange(_: Bool, _ visible: Bool) {
         workspace.setChatVisible(visible)
@@ -155,13 +146,12 @@ private struct ConnectedWorkspace: View {
         AgentNotifier.shared.activeBotID = { nav.rootTab != .bot || nav.path.last == .library ? nil : (nav.currentBotID ?? workspace.selectedBotID) }
         AgentNotifier.shared.onOpenBot = { botID in
             guard model.workspace === workspace else { return }
-            mainBotOpened = true
             nav.selectTab(.bot, target: botID)
             if workspace.selectedBotID == botID { preferences.selectedAgentID = botID }
         }
         AgentNotifier.shared.onOpenCliSession = { key in
             guard model.workspace === workspace else { return }
-            mainBotOpened = true
+            agents.start()
             nav.selectTab(.agent, target: key)
         }
         workspace.onNotify = { title, body, botID, kind in
@@ -175,22 +165,6 @@ private struct ConnectedWorkspace: View {
         Task { _ = await AgentNotifier.requestAuthorization() }
         #endif
         syncAgentStream()
-        openMainBotIfNeeded()
-    }
-
-    private func openMainBotIfNeeded() {
-        guard workspace.state != nil, !mainBotOpened else { return }
-        mainBotOpened = true
-        let hasFocusedTarget = workspace.bots.contains { workspace.conversation(for: $0.id).focusedMessageID != nil }
-        guard nav.rootTab == .bot, nav.path.isEmpty, !hasFocusedTarget else { return }
-        guard let main = workspace.bots.first(where: \.isMain) else { return }
-        preferences.selectedAgentID = main.id
-        workspace.select(main.id)
-        if sizeClass == .regular {
-            nav.path = []
-        } else {
-            nav.path = [.chat(main.id)]
-        }
     }
 
     private func pollUpdates() async {
@@ -204,9 +178,10 @@ private struct ConnectedWorkspace: View {
     }
 
     /// Pushing a session hides the list, so only the persistent root owns the phone's stream.
+    /// Keep it running while the app is foregrounded so hot NexAgent sessions prefetch on launch.
     private func syncAgentStream(reconnect: Bool = false, forceReplace: Bool = false) {
-        if !agents.notificationsOn && (!inAgentUI || scenePhase == .background) {
-            agents.suspend(background: scenePhase == .background)
+        if !agents.notificationsOn && scenePhase == .background {
+            agents.suspend(background: true)
         } else if workspace.contentCacheScope != nil {
             agents.start()
             if reconnect { agents.reconnect(force: forceReplace) }

@@ -397,9 +397,21 @@ struct AgentTelemetryControl: View {
     var contextTitle = "上下文窗口"
     var onCompact: (() -> Void)? = nil
     var compactDisabled = false
+    /// Set on iOS: the composer draws the panel itself as Web's floating card above the box (no arrow), so this
+    /// control only toggles it. Without it the panel is a popover (macOS).
+    var panel: Binding<Bool>? = nil
 
     @State private var open = false
     @State private var selectedAccountID: String?
+
+    private var isOpen: Bool { panel?.wrappedValue ?? open }
+    private func toggle() {
+        if let panel {
+            withAnimation(.easeOut(duration: 0.16)) { panel.wrappedValue.toggle() }
+        } else {
+            open.toggle()
+        }
+    }
 
     private var ringColor: Color {
         switch CliContext.level(usage) {
@@ -453,15 +465,17 @@ struct AgentTelemetryControl: View {
 
             Button {
                 onPulse()
-                open.toggle()
+                toggle()
             } label: {
-                ComposerContextIndicator(fraction: CliContext.share(usage), tint: ringColor, open: open)
+                ComposerContextIndicator(fraction: CliContext.share(usage), tint: ringColor, open: isOpen)
             }
             .chatPress(.icon)
             .help(CliContext.summary(usage))
             .accessibilityLabel(CliContext.summary(usage))
         }
-        .popover(isPresented: $open, arrowEdge: .top) {
+        // The control sits in the composer at the bottom of the screen: open upwards, like Web's panel above the box.
+        // With the arrow on top the panel went below the button, where there is no room, and landed on the composer.
+        .popover(isPresented: Binding(get: { panel == nil && open }, set: { open = $0 }), arrowEdge: .bottom) {
             AgentTelemetryPopover(usage: usage, modelName: modelName, telemetry: telemetry,
                                   selectedAccountID: $selectedAccountID, refreshQuotas: refreshQuotas,
                                   contextTitle: contextTitle, onCompact: onCompact, compactDisabled: compactDisabled)
@@ -474,12 +488,12 @@ struct AgentTelemetryControl: View {
     private func telemetryPill<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         Button {
             onPulse()
-            open.toggle()
+            toggle()
         } label: {
             HStack(spacing: 3, content: content)
                 .font(Theme.font(11.5).monospacedDigit())
                 .padding(.horizontal, 7).padding(.vertical, 4)
-                .background(open ? Theme.nexAgentSoft : Theme.nexAgentInset.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+                .background(isOpen ? Theme.nexAgentSoft : Theme.nexAgentInset.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
     }
@@ -500,6 +514,8 @@ struct AgentTelemetryPopover: View {
     var contextTitle = "上下文窗口"
     var onCompact: (() -> Void)? = nil
     var compactDisabled = false
+    /// The card form (iOS) closes through this; `dismiss` there would pop the session page.
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var hoveredWindowId: String?
@@ -558,15 +574,8 @@ struct AgentTelemetryPopover: View {
     var body: some View {
         ViewThatFits(in: .vertical) {
             popoverContent.fixedSize(horizontal: false, vertical: true)
-            GeometryReader { available in
-                let height = available.size.height
-                popoverContent
-                    .frame(width: available.size.width)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .visualEffect { content, geometry in
-                        content.scaleEffect(min(1, height / max(1, geometry.size.height)), anchor: .top)
-                    }
-            }
+            // Short on room (keyboard up, a phone in landscape): scroll instead of shrinking the numbers.
+            ScrollView { popoverContent.fixedSize(horizontal: false, vertical: true) }
         }
         .frame(idealWidth: 448, maxWidth: 448)
         .background(Theme.nexAgentSurface)
@@ -697,7 +706,10 @@ struct AgentTelemetryPopover: View {
                 }
                 if let onCompact {
                     Spacer(minLength: 0)
-                    Button { dismiss(); onCompact() } label: {
+                    Button {
+                        if let onClose { onClose() } else { dismiss() }
+                        onCompact()
+                    } label: {
                         Text("压缩")
                             .font(Theme.font(12, weight: .medium))
                             .foregroundStyle(Theme.onInk)

@@ -48,40 +48,52 @@ struct ChatEffortChoices: View {
     private var active: Int? { preview == nil ? selected : Int(position.rounded()) }
     private var valueLabel: String { active.flatMap { levels.indices.contains($0) ? label(levels[$0]) : nil } ?? "默认" }
 
+    #if os(iOS)
+    private let stopHeight: CGFloat = 34
+    #else
+    private let stopHeight: CGFloat = 27
+    #endif
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text("思考强度").foregroundStyle(Theme.muted)
                 Spacer()
-                Text(valueLabel).fontWeight(.semibold)
-            }.font(.caption)
-            if levels.count > 1 {
-                Slider(value: Binding(get: { position }, set: { preview = $0 }), in: 0...Double(levels.count - 1)) { editing in
-                    if !editing, preview != nil { commit(Int(position.rounded())) }
-                }
-                .tint(tint)
-                .accessibilityLabel("思考强度")
-                .accessibilityValue(valueLabel)
-                .accessibilityAdjustableAction { direction in
-                    switch direction {
-                    case .increment: commit((active ?? 0) + 1)
-                    case .decrement: commit((active ?? 0) - 1)
-                    @unknown default: break
-                    }
-                }
-                .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
-                    commit((active ?? 0) + (press.key == .leftArrow || press.key == .downArrow ? -1 : 1))
-                    return .handled
-                }
+                Text(valueLabel).fontWeight(.semibold).foregroundStyle(Theme.foreground)
             }
-            HStack(spacing: 3) {
+            .font(Theme.font(12))
+            if levels.count > 1 {
+                // Web's control rather than the system slider: a 6pt track with the accent fill and a round thumb
+                // that snaps to a level when released. The iOS 26 slider's wide glass thumb overran the short list row.
+                EffortTrack(position: position, last: levels.count - 1, tint: tint,
+                            onPreview: { preview = $0 }, onCommit: { commit($0) })
+                    .frame(height: 38)
+                    .accessibilityElement()
+                    .accessibilityLabel("思考强度")
+                    .accessibilityValue(valueLabel)
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: commit((active ?? 0) + 1)
+                        case .decrement: commit((active ?? 0) - 1)
+                        @unknown default: break
+                        }
+                    }
+                    #if os(macOS)
+                    .focusable()
+                    .focusEffectDisabled()
+                    .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat]) { press in
+                        commit((active ?? 0) + (press.key == .leftArrow || press.key == .downArrow ? -1 : 1))
+                        return .handled
+                    }
+                    #endif
+            }
+            HStack(spacing: 2) {
                 ForEach(Array(levels.enumerated()), id: \.element) { index, level in
                     Button { commit(index) } label: {
-                        Text(label(level)).font(.caption)
-                            .fontWeight(index == active ? .semibold : .regular)
+                        Text(label(level)).font(Theme.font(12, weight: index == active ? .semibold : .regular))
                             .foregroundStyle(index == active ? tint : Theme.muted)
                             .fixedSize(horizontal: true, vertical: false)
-                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .frame(maxWidth: .infinity, minHeight: stopHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -99,6 +111,48 @@ struct ChatEffortChoices: View {
             preview = nil
             if next != selection { choose(next) }
         }
+    }
+}
+
+/// The thinking-effort track from Web's `EffortChoices`: drag or tap anywhere, it settles on the nearest level.
+private struct EffortTrack: View {
+    let position: Double
+    let last: Int
+    let tint: Color
+    let onPreview: (Double) -> Void
+    let onCommit: (Int) -> Void
+    private let thumb: CGFloat = 22
+
+    var body: some View {
+        GeometryReader { geo in
+            let usable = max(1, geo.size.width - thumb)
+            let progress = last > 0 ? CGFloat(position / Double(last)) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.borderStrong)
+                    .frame(width: usable, height: 6)
+                    .offset(x: thumb / 2)
+                Capsule().fill(tint)
+                    .frame(width: usable * progress, height: 6)
+                    .offset(x: thumb / 2)
+                Circle().fill(Theme.card)
+                    .overlay(Circle().strokeBorder(Theme.borderStrong))
+                    .shadow(color: .black.opacity(0.16), radius: 2.5, y: 1.5)
+                    .frame(width: thumb, height: thumb)
+                    .offset(x: usable * progress)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { onPreview(level(at: $0.location.x, usable: usable)) }
+                    .onEnded { onCommit(Int(level(at: $0.location.x, usable: usable).rounded())) }
+            )
+        }
+    }
+
+    private func level(at x: CGFloat, usable: CGFloat) -> Double {
+        let fraction = min(1, max(0, (x - thumb / 2) / usable))
+        return Double(fraction) * Double(last)
     }
 }
 

@@ -166,7 +166,8 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
   const githubAvailable = state.connectorCatalog?.find((item) => item.id === "github")?.available === true;
   const query = search.trim().toLowerCase();
   const wecomApps = state.wecom?.apps ?? [];
-  const showWecom = !!state.wecom && `企业微信 企微 wecom wework ${wecomApps.map(app => [app.name, app.wecomBotId, app.botName].join(" ")).join(" ")}`.toLowerCase().includes(query);
+  const wecomNames = [...new Set(wecomApps.map(app => app.botName).filter(Boolean))].join("、");
+  const showWecom = !!state.wecom && `企业微信 企微 wecom wework 机器人 群聊 ${wecomApps.map(app => [app.name, app.wecomBotId, app.botName].join(" ")).join(" ")}`.toLowerCase().includes(query);
   const wecomConnections = new Set(wecomApps.map(app => app.connection));
   const wecomLabel = wecomConnections.has("error") ? "连接异常" : wecomConnections.size > 1 && wecomConnections.has("connected") ? "部分已连接"
     : wecomConnections.has("idle") ? "未连接" : wecomStatus[wecomApps[0]?.connection] ?? "未连接";
@@ -260,7 +261,7 @@ export function ConnectorsPage({ state, refresh }: { state: State; refresh(): Pr
             status={accountCatalogStatus(githubAccounts)} count={githubAccounts.length ? `${githubAccounts.length} 个账户` : undefined} open={() => openDetail("github")}>
             {!githubAccounts.length && githubAvailable && <GithubConnect available={!busy} label="连接" variant="subtle" connected={githubConnected}/>}
           </CatalogApp>}
-          {showWecom && <CatalogApp id="wecom" name="企业微信" icon={<WecomIcon/>} description="智能机器人 · WebSocket 长连接"
+          {showWecom && <CatalogApp id="wecom" name="企业微信" icon={<WecomIcon/>} description={wecomNames || "接收和回复企业微信消息"}
             status={{ label: wecomLabel, tone: wecomLabel === "已连接" ? "ready" : wecomLabel === "连接异常" ? "error" : undefined }}
             count={wecomApps.length ? `${wecomApps.length} 个机器人` : undefined} open={() => openDetail("wecom")}/>}
           {showFeishu && <CatalogApp id="feishu" name="飞书" icon={<FeishuLogo/>} description={feishuNames || "接收和回复飞书消息"}

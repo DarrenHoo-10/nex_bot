@@ -104,6 +104,13 @@ public struct CliImageUpload: Sendable, Hashable, Identifiable {
     }
 }
 
+/// A non-media file for a new session's first message; it is uploaded once the session runs, as on Web.
+public struct CliLaunchFile: Sendable, Hashable {
+    public let name: String
+    public let data: Data
+    public init(name: String, data: Data) { self.name = name; self.data = data }
+}
+
 public struct CliLaunchRequest: Sendable, Hashable {
     public var deviceId: String
     public var engine: CliEngine
@@ -130,14 +137,19 @@ public struct CliLaunchRequest: Sendable, Hashable {
     public var createDir: Bool
     /// nil leaves the computer's default (full access); only sent to computers that list `permissions`
     public var permissions: CliPermissionMode?
+    public var accountId: String?
     public var images: [CliImageUpload]
+    public var files: [CliLaunchFile]
     public init(deviceId: String, engine: CliEngine, cwd: String, repoRoot: String? = nil, branch: String? = nil, message: String = "", model: String = "", effort: String = "", createDir: Bool = false,
-                permissions: CliPermissionMode? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false) {
+                permissions: CliPermissionMode? = nil, accountId: String? = nil, images: [CliImageUpload] = [], baseBranch: String? = nil, worktreeName: String? = nil, switchBranch: String? = nil, switchDirty: String? = nil, switchCreate: Bool = false,
+                files: [CliLaunchFile] = []) {
         self.deviceId = deviceId; self.engine = engine; self.cwd = cwd; self.repoRoot = repoRoot
         self.branch = branch; self.baseBranch = baseBranch; self.worktreeName = worktreeName; self.switchBranch = switchBranch; self.switchDirty = switchDirty; self.switchCreate = switchCreate
         self.message = message; self.model = model; self.effort = effort; self.createDir = createDir
         self.permissions = permissions
+        self.accountId = accountId
         self.images = images
+        self.files = files
     }
 }
 
@@ -159,6 +171,13 @@ public struct CliLaunch: Sendable, Hashable, Identifiable {
 }
 
 public enum CliLaunches {
+    /// A small UTF-8 text file that can travel inside the message when the computer cannot receive attachments.
+    public static func inlineText(_ data: Data) -> String? {
+        guard data.count <= CoreClient.cliMaxSendBytes, let text = String(data: data, encoding: .utf8),
+              !text.unicodeScalars.contains(where: { $0.value <= 0x08 || ($0.value >= 0x0E && $0.value <= 0x1F) }) else { return nil }
+        return text
+    }
+
     public static let keyPrefix = "launch-"
 
     public static func messagePreview(_ text: String, images: [CliImageUpload]) -> String {
@@ -298,6 +317,6 @@ public enum CliLaunches {
         if case .failed = launch.phase { failed = true }
         return CliSession(key: launch.key, deviceId: launch.request.deviceId, engine: launch.request.engine, nativeId: String(launch.key.split(separator: ":").last ?? ""),
                           cwd: launch.request.cwd, title: first.isEmpty ? "新会话" : String(first.prefix(80)), gitBranch: launch.request.branch ?? launch.request.switchBranch,
-                          state: failed ? .stopped : .running, lastActivityAt: launch.createdAt, repoRoot: launch.request.repoRoot, permissions: launch.request.permissions)
+                          state: failed ? .stopped : .running, lastActivityAt: launch.createdAt, createdAt: launch.createdAt, repoRoot: launch.request.repoRoot, permissions: launch.request.permissions)
     }
 }

@@ -96,6 +96,9 @@ public final class ConversationStore {
         return items
     }
 
+    /// `timelineItems.isEmpty` without building the merged list on every render.
+    public var timelineIsEmpty: Bool { messages.isEmpty && (focusedMessageID != nil || topics.isEmpty) }
+
     /// Task IDs currently executing inside sub-conversations (topics), excluded from main-chat typing dots.
     public var topicActiveTaskIDs: Set<String> {
         Set(topics.compactMap { $0.activeTask?.string("id") })
@@ -133,6 +136,14 @@ public final class ConversationStore {
         unreadAnchorID = nil
         unreadTopicAnchorID = nil
         awaitingFreshUnread = false
+    }
+
+    /// Shows cached messages immediately before the first Core sync returns without claiming an authoritative sync.
+    func hydratePreview(_ history: [AgentMessage], hasOlder: Bool?) {
+        guard messages.isEmpty, loadedSync == nil, !history.isEmpty else { return }
+        messages = history
+        isLoaded = true
+        if let hasOlder { self.hasOlder = hasOlder }
     }
 
     func commit(_ history: [AgentMessage], sync: SyncIdentity, streaming: [StreamingText], hasOlder: Bool?, topics nextTopics: [FinanceTopic]? = nil) {
@@ -355,7 +366,8 @@ public final class ConversationStore {
             if let cached { feed = cached }
             else { feed = try await workspace.client.feed(bot: botID, before: first, at: oldest.row.int("created_at")) }
             guard gen == generation else { return }
-            guard feed.sync.sameGeneration(as: sync) else { workspace.clearContent(); await workspace.refresh(); return }
+            let validSync = cached != nil ? feed.sync.sameDurableStore(as: sync) : feed.sync.sameGeneration(as: sync)
+            guard validSync else { workspace.clearContent(); await workspace.refresh(); return }
             messages = feed.messages.filter { $0.seq < first } + messages
             hasOlder = feed.hasOlder ?? (feed.messages.count >= 100)
             if cached == nil, let scope {

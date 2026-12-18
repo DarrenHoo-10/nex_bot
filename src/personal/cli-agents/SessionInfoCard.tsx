@@ -1,6 +1,6 @@
 import {useContext,useEffect,useMemo,useRef,useState} from "react";
-import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
-import type {CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
+import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,KeyRound,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
+import type {CliAccountView,CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,terminalBlocker,folderLabel,samePath,worktreeName} from "./session-model";
 import { terminalLabels } from "./terminal-i18n";
 import { sessionActivity, type ActivityEntry } from "../../../shared/cli-session-activity";
@@ -11,6 +11,7 @@ import type { CliStream } from "./stream";
 import { CliApiError, fetchSessionActivity, fetchSummarySettings, fetchSessionSummary, fetchGit, type CliGitInfo } from "./api";
 import { parseFileRef, resolveFileRef } from "../../../shared/cli-files";
 import { CliFileOpenContext } from "./file-open";
+import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
 
 interface GitInfo {branch:string;head:string;files:string[];added:number;removed:number;worktree?:string;worktreeName?:string;source?:string;error?:string;project?:string}
 function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:ActivityEntry[];icon:typeof Activity;compact?:boolean}) {
@@ -21,7 +22,7 @@ function ActivityGroup({title,entries,icon:Icon,compact}:{title:string;entries:A
       {entry.state==="已完成"?<CheckCircle2 size={13}/>:<Circle size={12}/>}<span title={compact ? entry.title : undefined}>{entry.title}</span><small>{entry.state}</small></li>)}</ul>
   </details>;
 }
-export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream}:{stream:CliStream;session:CliSessionView;device?:CliDeviceView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void}){
+export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream,accounts,activeAccountId,hasPendingHandoff,onOpenAccountSwitch}:{stream:CliStream;session:CliSessionView;device?:CliDeviceView;items:CliItem[];open:boolean;onTerminalOpen?:()=>void;accounts?:readonly CliAccountView[];activeAccountId?:string;hasPendingHandoff?:boolean;onOpenAccountSwitch?:()=>void}){
   const review=useReview(), checkout=review?.checkouts?.[session.cwd], openFile=useContext(CliFileOpenContext);
   const [git,setGit]=useState<GitInfo|null>(null),[error,setError]=useState(""),[refresh,setRefresh]=useState(0);
   const [saved,setSaved] = useState<{key:string; summary?:SavedSessionSummary}>();
@@ -138,7 +139,7 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
     : linked ?? (branch ? "主工作树" : "");
   const deviceName = device?.name?.trim() || session.deviceId;
   const deviceOnline = device ? device.online : session.online;
-  const labels = terminalLabels(), blocker = terminalBlocker(session);
+  const labels = terminalLabels(), blocker = terminalBlocker(session, hasPendingHandoff);
   return <aside className="na-info" aria-label="工作区信息">
     {summary && <section className="na-info-card"><header><strong>会话摘要</strong></header><SummaryText summary={summary}/></section>}
     <section className="na-info-card" aria-label="会话概览">
@@ -153,6 +154,21 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
         </div>
         {!deviceOnline ? <small>离线</small> : null}
       </div>
+      {(() => {
+        const list = engineAccounts(accounts ?? device?.accounts, session.engine);
+        if (list.length <= 1) return null;
+        const current = resolveAccount(list, session.engine, activeAccountId ?? session.accountId);
+        return (
+          <div className="na-info-row">
+            <KeyRound size={15}/>
+            <span>账号</span>
+            <b title={current?.name}>{current?.name ?? "默认"}</b>
+            {onOpenAccountSwitch ? (
+              <button type="button" className="na-info-row-btn" onClick={onOpenAccountSwitch}>切换</button>
+            ) : null}
+          </div>
+        );
+      })()}
       <div className="na-info-row"><GitBranch size={15}/><span>分支</span><b>{branch || "—"}</b>{git?.head ? <code>{git.head}</code> : null}</div>
       <div className="na-info-row"><Layers size={15}/><span>工作树</span><b title={git?.worktree || linked || undefined}>{worktree || "—"}</b></div>
       {git ? <details className="na-diff"><summary><FileDiff size={15}/><span>更改</span><b>{git.files.length} 个文件</b><em>+{git.added}</em><em>−{git.removed}</em></summary>

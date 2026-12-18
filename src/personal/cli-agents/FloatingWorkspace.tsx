@@ -165,6 +165,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
             await answerRequest(id, decision, answers, always);
             requests.answered(active.key, id, decision, always);
           }}
+          onDismissRequests={(ids) => requests.dismiss(active.key, ids)}
           onBack={() => show("list")}
           onKeyChange={next => {
             // Only the draft is local to this renderer. Settings are shared with the main window.

@@ -6,13 +6,14 @@ import { ArrowLeft, ListTree, PanelLeftOpen, PanelRightClose, Pin, MessageSquare
 import { ExecutionDock } from "./ExecutionDetails";
 import { WorkbenchProvider, useReview } from "./WorkbenchReview";
 import { readCompanionsEnabled, useWorkspaceTelemetry, writeCompanionsEnabled } from "./composer-telemetry";
-import { isCliKey, type CliAnswerDecision, type CliDeviceView, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { api, desktop } from "../api";
+import { type CliAnswerDecision, type CliDeviceView, type CliForkPoint, type CliLaunchOptions, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
+import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
 import { BrandMark } from "../components/BrandMark";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
-import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen } from "./api";
+import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
+import { AccountManagerDialog } from "./AccountManagerDialog";
 import { ForkDialog, type CliBotChoice } from "./ForkDialog";
 import { NewSessionComposer } from "./NewSessionComposer";
 import { apiDirectorySource } from "./directory-source";
@@ -20,7 +21,9 @@ import { isLaunchKey, launchRow, launchStatus, useLaunches } from "./use-launche
 import { newRequests, newlyWaiting, notifyRequest, notifyWaiting, sessionStates } from "./notifications";
 import { cardState, pendingCounts, pendingViews } from "./requests";
 import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionTitle } from "./session-model";
+import { localCacheScope } from "../local-content-cache";
 import { useSeen, useWorkbench } from "./use-workbench";
+import { prefetchHotSession, selectHotSessions } from "./transcript-cache";
 import type { WorkbenchMeta } from "./SessionList";
 import { archiveWorkbenchSession, branchSession, deleteWorkbenchSession, renameWorkbenchSession, startSession, type WorkbenchRef } from "./api";
 import { TimelinePane } from "./timeline/TimelinePane";
@@ -45,8 +48,6 @@ import { PastedTextPreviewPane } from "../components/PastedTextCards";
 
 const SELECTED_KEY = "nexbot.cliSelected";
 const SIDE_WIDTH_KEY = "nexagent.sideWidth";
-/** Set by the Agent inspector right before it opens a session here. */
-const OPEN_PANE_KEY = "nexbot.cliOpenPane";
 /** The right panel and the conversation never get narrower than these while dragging. */
 const SIDE_MIN = 320, CONVERSATION_MIN = 360;
 const PIN_MIN_WIDTH = 1024, SPACE_PEEK_MIN_WIDTH = 721;
@@ -81,17 +82,6 @@ function useMinWidth(minWidth: number): boolean {
 }
 
 type Selection = CliSessionKey | "timeline" | "tasks" | null;
-function readOpenPaneKey(): CliSessionKey | null {
-  try {
-    const raw = sessionStorage.getItem(OPEN_PANE_KEY);
-    if (!raw) return null;
-    const target = JSON.parse(raw) as { key?: unknown; at?: unknown } | null;
-    if (!target || !isCliKey(target.key) || typeof target.at !== "number") return null;
-    const age = Date.now() - target.at;
-    return age >= 0 && age <= 10_000 ? target.key : null;
-  } catch { return null; }
-}
-
 function readSelected(): Selection {
   try {
     const fromQuery = new URLSearchParams(location.search).get("select") as CliSessionKey | null;
@@ -121,6 +111,8 @@ export interface CliAgentsWorkspaceProps {
   /** false on narrow screens: the list keeps its own full-width view and the sidebar drawer leaves it out */
   sidebarList?: boolean;
   directoryFooter?: ReactNode;
+  /** Reports whether narrow-screen NexAgent is showing the root session list or a detail pane. */
+  onMobileViewChange?(view: "list" | "pane"): void;
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
@@ -136,16 +128,20 @@ export interface CliAgentsWorkspaceProps {
   onOpenBot?(botId: string): void;
   /** after a fork: open the assistant's new topic */
   onOpenTopic?(botId: string, conversationId: string): void;
-  /** Timeline view is temporarily visible only to admin accounts. */
+  /** The app keeps the timeline entry off. Only an explicit preview can enable it. */
   canViewTimeline?: boolean;
   /** Settings content shown in the main pane while keeping the NexAgent sidebar mounted. */
   settingsView?: ReactNode;
+  /** Compact read-only lock banner shown when membership is expired. */
+  readOnlyBanner?: ReactNode;
   /** Leaves Settings when the user picks a NexAgent destination from the sidebar. */
   onExitSettings?(): void;
   /** Account/workspace scope for per-account persisted UI state (e.g. pinned sessions). */
   accountScope?: string;
   /** Keep directory state without mounting a second interactive workspace. */
   active?: boolean;
+  /** Keep the stream alive while hidden so hot sessions prefetch in the background on launch. */
+  prefetch?: boolean;
   stream?: CliStream;
 }
 
@@ -159,8 +155,8 @@ function SideDraftComposer(props: ComposerProps) {
 
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
-}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream);
-function Workspace({ active = true, accountScope, sidebar, sidebarList = true, directoryFooter, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope);
+function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, onMobileViewChange, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -170,31 +166,20 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  const { devices, sessions, setSessions, loaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
-    paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active);
+  const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
+    paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, prefetch);
   const attention = review ? undefined : snapshot;
-  const [ownerConfirm, setOwnerConfirm] = useState<{ key: CliSessionKey; bot?: CliBotChoice } | null>(null);
-  const [dispatchCancel, setDispatchCancel] = useState<{ key: CliSessionKey; title: string } | null>(null);
-  const saveOwner = async (key: CliSessionKey, bot?: CliBotChoice) => {
-    setOwnerConfirm(null);
-    setActionError("");
-    try {
-      if (bot) await api("bots/sessions/link", { botId: bot.id, key });
-      else await api("bots/sessions/unlink", { key });
-    } catch (cause) { setActionError(cliErrorText(cause)); }
-  };
-  const changeOwner = (key: CliSessionKey, bot?: CliBotChoice) => {
-    if (attention?.byKey.get(key)?.dispatch) setOwnerConfirm({ key, bot });
-    else void saveOwner(key, bot);
-  };
+  const [dispatchCancel, setDispatchCancel] = useState<{ id: string; title: string } | null>(null);
   const confirmCancelDispatch = (key: CliSessionKey, title: string) => {
-    setDispatchCancel({ key, title });
+    // The same session can get a different dispatch while the dialog is open.
+    const dispatch = attention?.byKey.get(key)?.dispatch;
+    if (dispatch) setDispatchCancel({ id: dispatch.id, title });
   };
-  const runCancelDispatch = async (key: CliSessionKey) => {
+  const runCancelDispatch = async (id: string) => {
     setDispatchCancel(null);
     setActionError("");
     try {
-      await cancelDispatch({ key });
+      await cancelDispatch({ id });
     } catch (cause) { setActionError(cliErrorText(cause)); }
   };
   /** What SessionList reads: display title, tree parent and the mutation handles. */
@@ -211,6 +196,8 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
         archived: row.archived,
         id: row.id,
         version: row.version,
+        ...(row.activeAccountId ? { activeAccountId: row.activeAccountId } : {}),
+        ...(row.hasPendingHandoff ? { hasPendingHandoff: true } : {}),
       });
     }
     return map;
@@ -221,12 +208,11 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
   })), [sessions, listMeta, teams.index]);
   const timelineNames = useMemo(() => new Map<CliSessionKey, RowName>(JSON.parse(timelineNameList) as [CliSessionKey, RowName][]), [timelineNameList]);
-  const [openPaneKey] = useState(readOpenPaneKey);
   const [selection, setSelectedKey] = useState<Selection>(() => {
-    const initial = openPaneKey ?? readSelected();
+    const initial = readSelected();
     return initial === "timeline" && !canViewTimeline ? null : initial;
   });
-  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: CliSessionView, value?: { title?: string; row?: WorkbenchMeta; launch?: CliLaunchOptions }): Promise<{ key?: CliSessionKey }> => {
+  const runWorkbenchAction = useCallback(async (action: "fork" | "rename" | "archive" | "restore" | "delete", session: CliSessionView, value?: { title?: string; row?: WorkbenchMeta; launch?: CliLaunchOptions; forkAt?: CliForkPoint }): Promise<{ key?: CliSessionKey }> => {
     if (isLaunchKey(session.key)) throw new Error("会话还在启动");
     if (action === "fork") {
       // the branch row exists first; the device session binds to it on start
@@ -234,7 +220,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
       // forkFrom: the child carries the parent's conversation instead of starting blank
       let started: { key: CliSessionKey };
       try {
-        started = await startSession(session.deviceId, session.engine, session.cwd, { parentId: created.id, forkFrom: session.key, ...value?.launch });
+        started = await startSession(session.deviceId, session.engine, session.cwd, { parentId: created.id, forkFrom: session.key, ...(value?.forkAt ? { forkAt: value.forkAt } : {}), ...value?.launch });
       } catch (cause) {
         // a row that never got its session would sit in Core unseen: settle it,
         // and let the list show why (an old executor or a harness without fork)
@@ -263,6 +249,39 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     if (!canViewTimeline && selection === "timeline") setSelectedKey(null);
   }, [canViewTimeline, selection]);
   const selectedKey = selection === "timeline" || selection === "tasks" || (selection && pendingRemoval.has(selection)) ? null : selection;
+  const prefetchedHot = useRef(new Map<string, number>());
+  useEffect(() => {
+    const scope = localCacheScope();
+    if ((!active && !prefetch) || review || !serverLoaded || status !== "open" || !scope) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    const activeKey = active ? selectedKey : null;
+    const candidates = selectHotSessions(sessions).filter(session =>
+      session.key !== activeKey && !isLaunchKey(session.key) && prefetchedHot.current.get(`${scope}\0${session.key}`) !== session.lastActivityAt);
+    if (!candidates.length) return;
+    const controller = new AbortController();
+    const wait = (ms: number) => new Promise<void>((resolve) => {
+      const id = setTimeout(() => { controller.signal.removeEventListener("abort", cancel); resolve(); }, ms);
+      const cancel = () => { clearTimeout(id); resolve(); };
+      controller.signal.addEventListener("abort", cancel, { once: true });
+    });
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (const session of candidates) {
+          if (controller.signal.aborted || !stream.isOpen || localCacheScope() !== scope) return;
+          if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+          prefetchedHot.current.set(`${scope}\0${session.key}`, session.lastActivityAt);
+          await prefetchHotSession(stream, scope, session, controller.signal);
+          if (controller.signal.aborted) return;
+          await wait(400);
+        }
+      })();
+    }, 3000);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [active, prefetch, review, serverLoaded, status, sessions, selectedKey, stream]);
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
   const launcher = useLaunches(
@@ -270,9 +289,10 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     reload,
     (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
   );
-  // A session opened from an Agent's inspector lands on its pane, also when this workspace mounts for it.
-  const [mobileView, setMobileView] = useState<"list" | "pane">(openPaneKey ? "pane" : "list");
-  useEffect(() => { try { sessionStorage.removeItem(OPEN_PANE_KEY); } catch { /* storage unavailable */ } }, []);
+  const [mobileView, setMobileView] = useState<"list" | "pane">("list");
+  useEffect(() => {
+    if (active) onMobileViewChange?.(mobileView);
+  }, [active, mobileView, onMobileViewChange]);
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
@@ -283,6 +303,9 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
   const closePeek = useCallback(() => setPeek(null), []);
   const canPin = useMinWidth(PIN_MIN_WIDTH);
   const canSpacePeek = useMinWidth(SPACE_PEEK_MIN_WIDTH);
+  const [managingAccounts, setManagingAccounts] = useState<{ deviceId: string; authAccountId?: string } | null>(null);
+  const [confirmSwitch, setConfirmSwitch] = useState<{ key: CliSessionKey; accountId: string; accountName: string; reason: "session_busy" | "handoff_start_unknown"; expectedStartOpId?: string } | null>(null);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
 
   const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false) => {
     didSelect.current=true;
@@ -314,16 +337,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     window.addEventListener("keydown", switchSession);
     return () => window.removeEventListener("keydown", switchSession);
   }, [active, listMounted, select, selectedKey]);
-  // An Agent's inspector opens one of its sessions here.
-  useEffect(() => {
-    const pick = (event: Event) => {
-      const key = (event as CustomEvent<unknown>).detail;
-      try { sessionStorage.removeItem(OPEN_PANE_KEY); } catch { /* storage unavailable */ }
-      if (typeof key === "string" && key) select(key as CliSessionKey);
-    };
-    window.addEventListener("nex-cli-select", pick);
-    return () => window.removeEventListener("nex-cli-select", pick);
-  }, [select]);
 
   const canForkCliSession = useCallback((target: CliSessionView, dev: CliDeviceView | undefined) => {
     if (isLaunchKey(target.key)) return false;
@@ -333,11 +346,14 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     return !!dev?.online && dev.cliAgents?.terminal?.ready !== false && !!dev.cliAgents?.forkEngines?.includes(target.engine);
   }, [teams.index.workerBySession, listMeta]);
 
-  const forkCliSession = useCallback(async (target: CliSessionView) => {
-    const res = await runWorkbenchAction("fork", target);
+  /** From a reply (`at`): the branch ends there on executors that can cut a session; older ones carry it whole. */
+  const forkCliSession = useCallback(async (target: CliSessionView, at?: CliForkPoint) => {
+    const dev = devices.find((d) => d.id === target.deviceId);
+    const forkAt = at && dev?.cliAgents?.features?.includes("forkAt") ? at : undefined;
+    const res = await runWorkbenchAction("fork", target, forkAt ? { forkAt } : undefined);
     if (!res.key) throw new Error("分支会话启动失败");
     select(res.key);
-  }, [runWorkbenchAction, select]);
+  }, [runWorkbenchAction, select, devices]);
 
   useEffect(() => {
     if (!isLaunchKey(selection)) writeSelected(selection);
@@ -356,6 +372,62 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     }
     setSelectedKey((current) => current === previous ? next : current);
   }, []);
+
+  // Follow logical workbench sessionKey changes (e.g. Scheme C cross-account handoff) without unmounting SessionPane.
+  const selectedWorkbenchRef = useRef<{ key: CliSessionKey; id: string } | null>(null);
+  useEffect(() => {
+    if (!selectedKey || isLaunchKey(selectedKey)) { selectedWorkbenchRef.current = null; return; }
+    const direct = tree.find((row) => row.sessionKey === selectedKey);
+    if (direct) {
+      selectedWorkbenchRef.current = { key: selectedKey, id: direct.id };
+      return;
+    }
+    const prev = selectedWorkbenchRef.current;
+    if (prev && prev.key === selectedKey) {
+      const moved = tree.find((row) => row.id === prev.id);
+      if (moved?.sessionKey && moved.sessionKey !== selectedKey) {
+        selectedWorkbenchRef.current = { key: moved.sessionKey, id: moved.id };
+        transferComposerDraft(selectedKey, moved.sessionKey);
+        replaceSelection(selectedKey, moved.sessionKey);
+      }
+    }
+  }, [selectedKey, tree, replaceSelection]);
+
+  useEffect(() => {
+    if (confirmSwitch && !sessions.some((s) => s.key === confirmSwitch.key)) {
+      setConfirmSwitch(null);
+      setActionError("会话状态已变化，已刷新列表");
+    }
+  }, [confirmSwitch, sessions, setActionError]);
+
+  const handleSwitchAccount = useCallback(async (session: CliSessionView, accountId: string, forceStop = false, expectedStartOpId?: string) => {
+    setSwitchingAccount(true);
+    setActionError("");
+    try {
+      await switchSessionAccount(session.key, accountId, forceStop, expectedStartOpId);
+      setConfirmSwitch(null);
+      void reload();
+    } catch (cause) {
+      const rawMsg = cause instanceof CliApiError && cause.code === "busy" ? (cause.detail || cause.message || "") : "";
+      const isUnknownStart = rawMsg === "handoff_start_unknown" || rawMsg.startsWith("handoff_start_unknown:");
+      const nextStartOpId = rawMsg.startsWith("handoff_start_unknown:") ? rawMsg.slice("handoff_start_unknown:".length) || undefined : undefined;
+      const busyReason = isUnknownStart
+        ? "handoff_start_unknown" as const
+        : (rawMsg === "session_busy" ? "session_busy" as const : null);
+      if (busyReason && (!forceStop || (busyReason === "handoff_start_unknown" && nextStartOpId !== expectedStartOpId))) {
+        const acc = devicesRef.current.find((d) => d.id === session.deviceId)?.accounts?.find((a) => a.id === accountId);
+        setConfirmSwitch({ key: session.key, accountId, accountName: acc?.name ?? "目标账号", reason: busyReason, expectedStartOpId: nextStartOpId });
+      } else {
+        if (expectedStartOpId) {
+          setConfirmSwitch(null);
+          void reload();
+        }
+        setActionError(cliErrorText(cause, "切换账号失败"));
+      }
+    } finally {
+      setSwitchingAccount(false);
+    }
+  }, [reload, setActionError]);
 
   // archived (and the older "hidden") sessions stay in the groups: the list shows them in its archive view
   // sessions still starting show first; a started one keeps its placeholder until its first message is out
@@ -559,8 +631,10 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
     if (peek && (!active || showingSettings || !peekSession)) setPeek(null);
   }, [peek, active, showingSettings, peekSession]);
   const paneAttention = paneSession ? attention?.byKey.get(paneSession.key) : undefined;
-  const paneVisible = active && !showingSettings && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected));
+  const paneVisible = active && !showingSettings && !creating && (sidebarList || (mobileView === "pane" && !sideChats.selected && !pastePreview));
   useSeen(paneVisible ? paneAttention : undefined);
+  useSeen(active && !showingSettings && !creating && !pastePreview && sideChats.selected?.pinned && side && (sidebarList || mobileView === "pane")
+    ? attention?.byKey.get(side.key) : undefined);
   useEffect(() => {
     if (!active || desktop?.platform !== "android") return;
     // the app-wide handler stands aside while NexAgent is shown, so this one alone answers the gesture;
@@ -583,14 +657,12 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
 
   if (!active) return null;
 
-  const reading = !loaded && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
+  const reading = !loaded && !groups.length && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
       <SessionList
         back={listBack}
         groups={groups}
         attention={attention}
-        bots={bots}
-        onChangeOwner={changeOwner}
         onCancelDispatch={confirmCancelDispatch}
         onReadAll={() => { void markSeen({ all: true }).catch(() => undefined); }}
         onVisibleOrder={keys => { visibleOrder.current = keys; }}
@@ -642,7 +714,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
         <main className="cli-main">
           {showingSettings ? settingsView : <>
           {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
-            <div className="na-directory-brand"><BrandMark agent size={23}/><strong>NexAgent</strong></div>
+            <div className="na-directory-brand"><BrandMark agent size={26}/><strong>NexAgent</strong></div>
           </header>}
           {!review && paused && <div role="status" className="cli-banner cli-pause-banner">
             <span>已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。</span>
@@ -668,6 +740,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   onOpenStatsDate={onOpenStatsDate}
                   onInspectPaste={inspectPaste}
                   onShowDirectory={() => setMobileView("list")}
+                  onManageAccounts={review ? undefined : (deviceId, authAccountId) => setManagingAccounts({ deviceId, authAccountId })}
                   onLaunch={(request) => {
                     setPastePreview(null);
                     const keepFocus = Boolean(document.activeElement?.matches("textarea"));
@@ -694,12 +767,29 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   attention={paneAttention}
                   bots={bots}
                   onOpenBot={onOpenBot}
-                  onChangeOwner={changeOwner}
                   onCancelDispatch={confirmCancelDispatch}
                   reportDraft={!!attention && status === "open"}
                   device={selectedDevice}
+                  activeAccountId={listMeta.get(paneSession.key)?.activeAccountId}
+                  hasPendingHandoff={listMeta.get(paneSession.key)?.hasPendingHandoff}
+                  onSwitchAccount={!review && !launching && !isLaunchKey(paneSession.key) && selectedDevice?.cliAgents?.features?.includes("accounts")
+                    ? (accountId) => { void handleSwitchAccount(paneSession, accountId); } : undefined}
+                  onManageAccounts={!review && selectedDevice?.cliAgents?.features?.includes("accounts")
+                    ? () => setManagingAccounts({ deviceId: selectedDevice.id }) : undefined}
                   title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   terminal={{ connected: status === "open", dark, visible: paneVisible }}
+                  onTerminalOpen={async (launchOptions) => {
+                    try {
+                      const res = await materializeHandoff(paneSession.key, launchOptions);
+                      if (res.key !== paneSession.key) {
+                        transferComposerDraft(paneSession.key, res.key);
+                        replaceSelection(paneSession.key, res.key);
+                      }
+                      return res;
+                    } catch (cause) {
+                      setActionError(cliErrorText(cause, "启动新账号终端失败"));
+                    }
+                  }}
                   onSideOpen={canSide(paneSession)?(q,m)=>sideChats.open(paneSession,q,m):undefined}
                   onSideRestore={collapsedTab ? () => sideChats.select(collapsedTab.id) : undefined}
                   sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.executionId && !t.pinned).length}
@@ -712,13 +802,14 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                   requests={requests.store.get(launching?.target ?? paneSession.key)}
                   now={requests.now}
                   onAnswer={(id, decision, answers, always) => answer(launching?.target ?? paneSession.key, id, decision, answers, always)}
+                  onDismissRequests={(ids) => requests.dismiss(launching?.target ?? paneSession.key, ids)}
                   onFork={bots?.length && onOpenTopic ? () => setForking({ session: paneSession }) : undefined}
                   onForkTakeover={canForkTakeover ? async (launch) => {
                     const res = await runWorkbenchAction("fork", paneSession, launch ? { launch } : undefined);
                     if (!res.key) throw new Error("分支会话启动失败");
                     return res.key;
                   } : undefined}
-                  onBranchReply={canForkTakeover ? () => forkCliSession(paneSession) : undefined}
+                  onBranchReply={canForkTakeover ? (itemId, turnId) => forkCliSession(paneSession, { itemId, ...(turnId ? { turnId } : {}) }) : undefined}
                   features={selectedDevice?.cliAgents?.features}
                   echo={launcher.echo(paneSession.key)}
                   onEchoSettled={launcher.clearEcho}
@@ -818,7 +909,6 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       attention={isPinned ? attention?.byKey.get(side.key) : undefined}
                       bots={isPinned ? bots : undefined}
                       onOpenBot={isPinned ? onOpenBot : undefined}
-                      onChangeOwner={isPinned ? changeOwner : undefined}
                       onCancelDispatch={isPinned ? confirmCancelDispatch : undefined}
                       reportDraft={isPinned && !!attention && status === "open"}
                       title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
@@ -826,7 +916,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       compact
                       workspaceTelemetry={workspaceTelemetry}
                       companionsEnabled={companionsEnabled}
-                      onBranchReply={canForkCliSession(side, sideDevice) ? () => forkCliSession(side) : undefined}
+                      onBranchReply={canForkCliSession(side, sideDevice) ? (itemId, turnId) => forkCliSession(side, { itemId, ...(turnId ? { turnId } : {}) }) : undefined}
                       features={sideDevice?.cliAgents?.features}
                       onSideOpen={!isPinned && canSide(side) ? (q, m) => sideChats.open(side, q, m) : undefined}
                       onSelectSession={select}
@@ -838,6 +928,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
                       requests={requests.store.get(side.key)}
                       now={requests.now}
                       onAnswer={(id, d, a, al) => answer(side.key, id, d, a, al)}
+                      onDismissRequests={(ids) => requests.dismiss(side.key, ids)}
                       onInspectPaste={inspectPaste}
                     />
                   );
@@ -851,6 +942,7 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
           </ExecutionDock.Provider>
           </CliFileOpenContext.Provider>
           {status === "closed" && <span className="cli-link-state" role="status">连接已断开</span>}
+          {readOnlyBanner ? <div style={{ padding: "8px 16px 12px" }}>{readOnlyBanner}</div> : null}
           {actionError && <div role="alert" className="cli-banner">
             {actionError}
             <button type="button" className="text-button" onClick={() => setActionError("")}>关闭</button>
@@ -873,14 +965,10 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
           onForked={(botId, conversationId) => { setForking(null); onOpenTopic(botId, conversationId); }}
         />
       ) : null}
-      {ownerConfirm && <ConfirmDialog open
-        title={ownerConfirm.bot ? "更换负责 Bot" : "取消关联"}
-        description={ownerConfirm.bot ? `当前派活会被取消，改由 ${ownerConfirm.bot.name} 负责？` : "当前派活会被取消，确认取消关联？"}
-        onClose={() => setOwnerConfirm(null)} onConfirm={() => saveOwner(ownerConfirm.key, ownerConfirm.bot)}/>}
       {dispatchCancel && <ConfirmDialog open
         title="取消派活"
         description={dispatchCancel.title ? `取消派活「${dispatchCancel.title}」？` : "取消当前派活？"}
-        onClose={() => setDispatchCancel(null)} onConfirm={() => runCancelDispatch(dispatchCancel.key)}/>}
+        onClose={() => setDispatchCancel(null)} onConfirm={() => runCancelDispatch(dispatchCancel.id)}/>}
       {!showingSettings && peek && peekSession ? (() => {
         const peekRun = teams.index.activeRunByLead.get(peekSession.key);
         const peekTeamCounts = peekRun && isRunLive(peekRun.status)
@@ -905,6 +993,57 @@ function Workspace({ active = true, accountScope, sidebar, sidebarList = true, d
           />
         );
       })() : null}
+      {managingAccounts ? (() => {
+        const targetDevice = devices.find((d) => d.id === managingAccounts.deviceId);
+        if (!targetDevice) return null;
+        return (
+          <AccountManagerDialog
+            deviceId={targetDevice.id}
+            deviceName={targetDevice.name}
+            isCurrentDevice={!!localDeviceId && localDeviceId === targetDevice.id}
+            initialAccounts={targetDevice.accounts}
+            stream={stream}
+            initialAuthAccountId={managingAccounts.authAccountId}
+            onClose={() => setManagingAccounts(null)}
+          />
+        );
+      })() : null}
+      {confirmSwitch ? (
+        <div className="na-acc-backdrop" onClick={() => { if (!switchingAccount) setConfirmSwitch(null); }}>
+          <div className="na-acc-dialog" role="dialog" aria-modal="true" aria-label="切换账号">
+            <header className="na-acc-head">
+              <h2>切换账号</h2>
+            </header>
+            <div className="na-acc-body">
+              <div className="na-acc-card-sub">
+                {confirmSwitch.reason === "handoff_start_unknown"
+                  ? `上次切换的启动结果待确认，放弃并切换到「${confirmSwitch.accountName}」？待发消息将保留，若原进程稍后启动将自动停止并隐藏。`
+                  : `停止当前回复并切换到「${confirmSwitch.accountName}」？`}
+              </div>
+              <div className="na-acc-foot">
+                <button type="button" className="na-acc-btn" disabled={switchingAccount} onClick={() => setConfirmSwitch(null)}>取消</button>
+                <button
+                  type="button"
+                  className="na-acc-btn is-primary"
+                  disabled={switchingAccount}
+                  onClick={() => {
+                    const target = sessions.find((s) => s.key === confirmSwitch.key);
+                    if (target) {
+                      void handleSwitchAccount(target, confirmSwitch.accountId, true, confirmSwitch.expectedStartOpId);
+                    } else {
+                      setConfirmSwitch(null);
+                      setActionError("会话状态已变化，已刷新列表");
+                      void reload();
+                    }
+                  }}
+                >
+                  {switchingAccount ? "切换中…" : (confirmSwitch.reason === "handoff_start_unknown" ? "放弃并切换" : "停止并切换")}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
       {overlay}
     </div>
     </CliSessionActionsContext.Provider>

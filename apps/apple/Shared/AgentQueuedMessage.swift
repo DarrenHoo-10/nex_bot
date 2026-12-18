@@ -43,6 +43,30 @@ struct AgentQueuedMessage: Identifiable {
         let compact = cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return compact.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : compact
     }
+
+    @MainActor
+    static func splitAttachments(_ raw: String) -> (body: String, references: String, labels: [String]) {
+        let (caption, images) = AgentImageMessage.contents(of: raw)
+        let files = CliFileRefs.sentFiles(in: caption)
+        if images.isEmpty && files.isEmpty { return (raw, "", []) }
+        var body = caption
+        for file in files.reversed() { body.removeSubrange(file.range) }
+        let mediaRefs = images.map { "![\($0.name)](\($0.path))" }
+        let fileRefs = files.map { String(caption[$0.range]) }
+        let references = (mediaRefs + fileRefs).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let labels = images.map(\.name) + files.map { $0.label.isEmpty ? "附件" : $0.label }
+        return (body.trimmingCharacters(in: .whitespacesAndNewlines), references, labels)
+    }
+
+    @MainActor
+    static func composeEdit(draft: String, original: String) -> String {
+        let split = splitAttachments(original)
+        if split.references.isEmpty { return draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if draft == split.body { return original.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return [draft.trimmingCharacters(in: .whitespacesAndNewlines), split.references]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
 }
 
 /// Delivered handoff bubble rendered inside the transcript until the CLI's own user record arrives.
@@ -183,16 +207,21 @@ struct AgentQueueTray: View {
         let current = entry.flatMap { row in queue?.entries.first { $0.id == row.id } }
         let editingThis = entry != nil && editing?.id == entry?.id
         let writable = current.map { ["pending", "failed"].contains($0.status) && (!editingThis || editing?.version == $0.version) } ?? false
+        let stale = editingThis && !writable && !sending
         let status = current?.status ?? (entry == nil ? "pending" : entry?.status)
 
         if editingThis {
+            let originalText = editing?.text ?? message.text
+            let attachmentLabels = AgentQueuedMessage.splitAttachments(originalText).labels
+            let composed = AgentQueuedMessage.composeEdit(draft: editedText, original: originalText)
             VStack(alignment: .leading, spacing: 6) {
                 Group {
-                    if writable && !revisionActive {
+                    if !stale && !revisionActive {
                         TextField("编辑排队消息", text: $editedText, axis: .vertical)
                             .lineLimit(1...5)
                             .textFieldStyle(.plain)
                             .focused($editFocused)
+                            .disabled(sending)
                             .accessibilityLabel("编辑排队消息")
                             .onAppear { editFocused = true }
                             .onSubmit { onSaveEdit() }
@@ -207,26 +236,49 @@ struct AgentQueueTray: View {
                 .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
 
-                if !writable {
+                if !attachmentLabels.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(attachmentLabels.enumerated()), id: \.offset) { _, name in
+                                HStack(spacing: 4) {
+                                    Image(systemName: "paperclip")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                    Text(name)
+                                        .font(Theme.font(11.5))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Theme.nexAgentSurface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
+                            }
+                        }
+                    }
+                }
+
+                if stale {
                     Text(status == "sent" || status == "confirmed" ? "已投递，草稿仍可复制" : "状态已更新，草稿仍可复制")
                         .font(.caption2)
                         .foregroundStyle(Theme.nexAgentMuted)
                 }
 
                 HStack(spacing: 4) {
-                    if writable, let current {
+                    if !stale, let current {
                         editorIcon("撤销排队", "trash") { onWithdraw(current) }
+                            .disabled(sending)
                     }
                     Spacer()
-                    editorIcon(writable ? "取消修改" : "关闭", "xmark") {
+                    editorIcon(stale ? "关闭" : "取消修改", "xmark") {
                         editing = nil
                         queueError = ""
                     }
+                    .disabled(sending)
                     .keyboardShortcut(.cancelAction)
-                    if writable {
+                    if !stale {
                         editorIcon("保存修改", "checkmark", action: onSaveEdit)
                             .foregroundStyle(Theme.nexAgentAccent)
-                            .disabled(sending || editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(sending || composed.isEmpty)
                     }
                 }
             }
@@ -295,7 +347,7 @@ struct AgentQueueTray: View {
                         Menu {
                             Button {
                                 editing = current
-                                editedText = message.text
+                                editedText = AgentQueuedMessage.splitAttachments(message.text).body
                                 queueError = ""
                             } label: {
                                 Label("编辑消息", systemImage: "pencil")

@@ -946,6 +946,37 @@ public struct CliTeamCard: Sendable, Hashable {
 
     public var jumpKey: CliSessionKey? { sourceSessionKey ?? targetSessionKey }
 
+    /// Synthesizes a read-only inline dispatch card for the lead session transcript without injecting fake mail.
+    public static func dispatch(for worker: CliTeamWorkerView, leadEngine: CliEngine? = nil) -> CliTeamCard {
+        let trimmedTitle = worker.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmedTitle.isEmpty ? worker.name : trimmedTitle
+        let summary = worker.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CliTeamCard(
+            kind: .task,
+            heading: "派发给 \(worker.name)",
+            subtitle: title != worker.name ? title : nil,
+            actorEngine: leadEngine,
+            actorLabel: "主会话",
+            targetEngine: worker.engine,
+            targetLabel: worker.name,
+            targetSessionKey: worker.sessionKey,
+            sourceSessionKey: nil,
+            role: worker.role,
+            assignee: worker.name,
+            workerName: worker.name,
+            taskTitle: title,
+            goal: nil,
+            outcome: worker.status == .failed ? "failed" : nil,
+            brief: summary?.isEmpty == false ? summary : nil,
+            blocker: nil,
+            needsHelp: nil,
+            findingCounts: [],
+            body: nil,
+            files: [],
+            findings: []
+        )
+    }
+
     private static let subtitlePrefixPattern = #"^(?:跟进要求|补充说明|阻塞升级|提问|答复)\s*·\s*"#
 
     private static func trimOptional(_ raw: Any?) -> String? {
@@ -985,12 +1016,42 @@ public struct CliTeamCard: Sendable, Hashable {
         return head
     }
 
+    private static let assignedTaskRegex = try! NSRegularExpression(pattern: #"^\[NexAgent\]\s+The lead assigned you a task\."#)
+    private static let newMessagesRegex = try! NSRegularExpression(pattern: #"^\[NexAgent\]\s+You have (\d+) new team messages?\."#)
+    private static let envelopeRegex = try! NSRegularExpression(pattern: #"^\s*<!--\s*nexagent-team:([\s\S]*?)-->\s*([\s\S]*)$"#)
+    private static let plainHeadRegex = try! NSRegularExpression(pattern: #"^\[NexAgent team\]\s+From\s+([^\s·]+)\s+·\s+([^\s·]+)\s+·\s+([^\n]+)(?:\n+([\s\S]*))?$"#)
+    private static let nudgeRegex = try! NSRegularExpression(pattern: #"^\[NexAgent\]\s+(Your turn ended without a report\.[\s\S]*)$"#)
+
+    private final class ParsedCard {
+        let card: CliTeamCard?
+        init(_ card: CliTeamCard?) { self.card = card }
+    }
+    /// Transcript rows ask for their card on every render while scrolling; a team card also parses JSON and builds briefs.
+    nonisolated(unsafe) private static let parsedCards: NSCache<NSString, ParsedCard> = {
+        let cache = NSCache<NSString, ParsedCard>()
+        cache.countLimit = 400
+        return cache
+    }()
+
     public static func parse(_ text: String) -> CliTeamCard? {
+        // Every card starts with its envelope or a `[NexAgent…]` line; anything else is a plain message.
+        let head = text.drop(while: { $0.isWhitespace })
+        guard head.hasPrefix("<!--") || head.hasPrefix("[NexAgent") else { return nil }
+        let key = text as NSString
+        if let hit = parsedCards.object(forKey: key) { return hit.card }
+        let card = parseUncached(text)
+        parsedCards.setObject(ParsedCard(card), forKey: key)
+        return card
+    }
+
+    private static func parseUncached(_ text: String) -> CliTeamCard? {
         if let envelope = matchEnvelope(text) { return envelope }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("[NexAgent") else { return nil }
         if let plain = matchPlainHead(trimmed) { return plain }
         if let nudge = matchNudge(trimmed) { return nudge }
-        if trimmed.range(of: #"^\[NexAgent\]\s+The lead assigned you a task\."#, options: .regularExpression) != nil {
+        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
+        if assignedTaskRegex.firstMatch(in: trimmed, range: fullRange) != nil {
             return CliTeamCard(
                 kind: .task,
                 heading: "主会话 · 已派发任务",
@@ -1000,8 +1061,7 @@ public struct CliTeamCard: Sendable, Hashable {
                 findings: []
             )
         }
-        if let regex = try? NSRegularExpression(pattern: #"^\[NexAgent\]\s+You have (\d+) new team messages?\."#),
-           let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        if let m = newMessagesRegex.firstMatch(in: trimmed, range: fullRange),
            let r = Range(m.range(at: 1), in: trimmed) {
             return CliTeamCard(kind: .nudge, heading: "协作通知 · \(trimmed[r]) 条新消息", subtitle: "通过 nex inbox 读取", files: [], findings: [])
         }
@@ -1024,8 +1084,8 @@ public struct CliTeamCard: Sendable, Hashable {
     }
 
     private static func matchEnvelope(_ text: String) -> CliTeamCard? {
-        guard let regex = try? NSRegularExpression(pattern: #"^\s*<!--\s*nexagent-team:([\s\S]*?)-->\s*([\s\S]*)$"#),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        guard text.contains("nexagent-team:"),
+              let match = envelopeRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let metaRange = Range(match.range(at: 1), in: text),
               let bodyRange = Range(match.range(at: 2), in: text) else { return nil }
         let metaText = text[metaRange].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1139,8 +1199,8 @@ public struct CliTeamCard: Sendable, Hashable {
     }
 
     private static func matchPlainHead(_ text: String) -> CliTeamCard? {
-        guard let regex = try? NSRegularExpression(pattern: #"^\[NexAgent team\]\s+From\s+([^\s·]+)\s+·\s+([^\s·]+)\s+·\s+([^\n]+)(?:\n+([\s\S]*))?$"#),
-              let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        guard text.hasPrefix("[NexAgent team]"),
+              let m = plainHeadRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let rSender = Range(m.range(at: 1), in: text),
               let rType = Range(m.range(at: 2), in: text),
               let rSub = Range(m.range(at: 3), in: text) else { return nil }
@@ -1212,8 +1272,7 @@ public struct CliTeamCard: Sendable, Hashable {
     }
 
     private static func matchNudge(_ text: String) -> CliTeamCard? {
-        guard let regex = try? NSRegularExpression(pattern: #"^\[NexAgent\]\s+(Your turn ended without a report\.[\s\S]*)$"#),
-              let m = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        guard let m = nudgeRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let rBody = Range(m.range(at: 1), in: text) else { return nil }
         return CliTeamCard(kind: .nudge, heading: "系统催促", subtitle: "本轮结束但尚未汇报", body: String(text[rBody]), files: [], findings: [])
     }

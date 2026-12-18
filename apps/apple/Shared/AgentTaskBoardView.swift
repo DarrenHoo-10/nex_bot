@@ -471,8 +471,7 @@ struct AgentTaskBoardView: View {
                         teamStatusPill(run.status.label, tone: runStatusTone(run.status))
                     }
                     HStack(spacing: 4) {
-                        Image(systemName: "network")
-                            .font(.system(size: 10.5))
+                        LucideIcon(glyph: .network, size: 11)
                         Text(leadName)
                             .lineLimit(1)
                         if let held = run.heldCount, held > 0 {
@@ -528,14 +527,22 @@ struct AgentTaskBoardView: View {
             }
 
             if !run.isLive, let summary = run.summary, !summary.isEmpty {
-                Divider().overlay(Theme.nexAgentBorder)
-                Text(summary)
-                    .font(Theme.font(12))
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .lineLimit(4)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                let brief = CliTeamBriefing.buildReportBrief(
+                    brief: nil,
+                    body: summary,
+                    findings: [],
+                    isReview: false,
+                    outcome: nil
+                ).brief
+                if !brief.isEmpty {
+                    Divider().overlay(Theme.nexAgentBorder)
+                    Text(brief)
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.nexAgentMuted)
+                        .lineLimit(2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                }
             }
         }
         .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)

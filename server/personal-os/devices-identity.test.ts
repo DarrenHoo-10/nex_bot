@@ -100,4 +100,33 @@ describe("stable per-machine device_id", () => {
     gateway.close();
     store.close();
   });
+  it("retires an offline record of the same computer once the new one reports the same native sessions", () => {
+    const { store, gateway, aliases } = setup();
+    const session = (deviceId: string, nativeId: string) => store.insert("cli_agent_sessions", {
+      key: `${deviceId}:codex:${nativeId}`, device_id: deviceId, engine: "codex", native_id: nativeId,
+      config_dir: "/Users/me/.codex", cwd: "/Users/me/repo", state: "idle",
+      last_activity_at: now(), first_seen_at: now(), updated_at: now(),
+    });
+    const shared = "019b0000-0000-7000-8000-000000000001";
+    const old = gateway.pair("我的 MacBook Pro", undefined, "macos", "11111111-1111-4111-8111-111111111111");
+    const other = gateway.pair("我的 MacBook Pro", undefined, "macos", "33333333-3333-4333-8333-333333333333");
+    const renamed = gateway.pair("别的 Mac", undefined, "macos", "44444444-4444-4444-8444-444444444444");
+    session(old.deviceId, shared);
+    session(other.deviceId, "019b0000-0000-7000-8000-000000000002");
+    session(renamed.deviceId, shared);
+    aliases.upsert({ deviceId: old.deviceId, repoRoot: "/Users/me/repo", path: "/Users/me/wt-1", name: "长期优化" });
+    const fresh = gateway.pair("我的 MacBook Pro", undefined, "macos", "22222222-2222-4222-8222-222222222222");
+    expect(fresh.deviceId).not.toBe(old.deviceId);
+    session(fresh.deviceId, shared);
+
+    expect(gateway.retireSupersededBy(fresh.deviceId)).toEqual([old.deviceId]);
+    expect(store.get("SELECT status FROM devices WHERE id=?", old.deviceId)?.status).toBe("revoked");
+    // No shared session, or a different name: not provably the same computer.
+    expect(store.get("SELECT status FROM devices WHERE id=?", other.deviceId)?.status).toBe("bound");
+    expect(store.get("SELECT status FROM devices WHERE id=?", renamed.deviceId)?.status).toBe("bound");
+    expect(aliases.listAll(fresh.deviceId).map((entry) => entry.name)).toEqual(["长期优化"]);
+    expect(gateway.retireSupersededBy(fresh.deviceId)).toEqual([]);
+    gateway.close();
+    store.close();
+  });
 });

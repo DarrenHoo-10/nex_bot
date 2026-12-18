@@ -53,6 +53,8 @@ struct ComposerView: View {
     @State private var textCards: [PastedTextCard] = []
     @State private var previewingPastedCard: PastedTextCard?
     @State private var suppressPasteDetect = false
+    /// One send at a time: between a successful post and the draft clearing, the same text must not go out again.
+    @State private var submitting = false
     @State private var lastDraftBotID = ""
     @State private var revokingRule = false
     @State private var composerInput = ComposerInput()
@@ -60,7 +62,7 @@ struct ComposerView: View {
     private var hasModel: Bool { workspace.state?.isModelReady(forBotID: botID) ?? false }
     private var canSend: Bool {
         let hasBody = conversation.canSend || (!conversation.isSending && !conversation.isUploadingAttachments && !textCards.isEmpty)
-        return !dictating && hasBody && hasModel && !workspace.isSavingAgentModel(botID)
+        return !dictating && !submitting && hasBody && hasModel && !workspace.isSavingAgentModel(botID)
     }
     private var bot: Bot? { workspace.bot(botID) }
     /// The assistant's own model; empty while it follows the default.
@@ -172,6 +174,7 @@ struct ComposerView: View {
                                 disabled: workspace.connection != .connected || conversation.isSending,
                                 onTapToType: { composerFocused = true },
                                 onSend: { Task { await send() } },
+                                onInsert: { suppressPasteDetect = true },
                                 onError: { actionError = $0 }
                             )
                         HStack(spacing: 2) {
@@ -202,7 +205,8 @@ struct ComposerView: View {
                                 .fixedSize()
                             DictationButton(controller: dictation, client: workspace.client, draft: $conversation.draft,
                                             disabled: workspace.connection != .connected || conversation.isSending,
-                                            onSend: { Task { await send() } }) { actionError = $0 }
+                                            onSend: { Task { await send() } },
+                                            onInsert: { suppressPasteDetect = true }) { actionError = $0 }
                                 .id([botID, conversation.replyJob?.id ?? ""])
                                 .fixedSize()
 
@@ -767,6 +771,8 @@ struct ComposerView: View {
 
     private func send() async {
         guard canSend else { return }
+        submitting = true
+        defer { submitting = false }
         let keepKeyboard = composerFocused
         menu = nil; actionError = nil
         let submittedDraft = conversation.draft

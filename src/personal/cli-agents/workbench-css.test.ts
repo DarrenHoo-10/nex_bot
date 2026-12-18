@@ -18,7 +18,7 @@ function rule(selector: string, source = css): string {
 }
 
 describe("workbench tree styles", () => {
-  it("reserves four characters for titles and lets project context yield to fixed-size status and owner marks", () => {
+  it("reserves four characters for titles and lets project context yield to fixed-size status and Bot marks", () => {
     const title = rule(".na-stage .cli-app .cli-row-title");
     expect(title).toContain("min-width:4em!important");
     expect(title).toContain("text-overflow:ellipsis");
@@ -28,7 +28,7 @@ describe("workbench tree styles", () => {
     expect(context).toContain("max-width:35%!important");
     expect(context).toContain("text-overflow:ellipsis");
     expect(css).toMatch(/@container\s+session-row\s*\(max-width:224px\)\{[^}]*\.na-row-context:has\(\+\s*\.cli-waiting-tag\)\{display:none\}/);
-    expect(css).toMatch(/@container\s+owned-session\s*\(max-width:244px\)\{[^}]*\.na-row-context:has\(\+\s*\.cli-waiting-tag\)/);
+    expect(css).toMatch(/@container\s+session-row\s*\(max-width:244px\)\{[^}]*\.na-worker-role:has\(~\s*\.cli-waiting-tag\)/);
     expect(themeCss).toMatch(/\.na-stage\s+\.cli-app\s+\.na-row-context\s*\{[^}]*min-width:\s*48px/);
     expect(rule(".na-owner-avatar")).toContain("flex:none");
     expect(rule(".na-stage .cli-app .cli-waiting-tag")).toContain("flex:none");

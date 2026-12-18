@@ -43,14 +43,9 @@ public struct Bot: RowBacked {
     private func jsonField(_ key: String) -> JSONValue? { parseJSONText(row.string(key)) }
     /// First visible character, for avatar initials.
     public var initials: String { String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
-    /// The user's designated main Bot (`is_main`). Core lists it first.
-    public var isMain: Bool { row.bool("is_main") ?? false }
     /// When the Bot was created (`created_at`), nil on older Cores.
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
-    /// Folders this Bot looks after (`projects`). Only the workspace owner gets them; nil from older Cores or other accounts.
-    public var projects: [BotProject]? { row["projects"]?.arrayValue.map { $0.compactMap(\.objectValue).map(BotProject.init) } }
-    /// Earliest-created Bot's id (stable default-avatar anchor unaffected by main-Bot pinning;
-    /// breaks equal timestamps by lexicographically smaller id), falling back to `bots.first?.id`.
+    /// Earliest-created Bot's id (stable default-avatar anchor independent of list order), falling back to `bots.first?.id`.
     public static func firstCreatedID(in bots: [Bot]) -> String? {
         var bestID: String?
         var bestAt = Double.infinity
@@ -114,6 +109,18 @@ public struct AgentTask: RowBacked {
     public var objective: String { row.string("objective") ?? "" }
     public var origin: String { row.string("origin") ?? "" }
     public var activeTool: String? { row.string("active_tool") }
+    /// Target device of this task's most recent `device.computer` call, or nil when absent/null.
+    public var computerDeviceId: String? {
+        row.string("computer_device_id").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// Name of that device (`devices[]` is absent from chat-scoped state), or nil.
+    public var computerDeviceName: String? {
+        row.string("computer_device_name").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
+    /// Normalized platform of that device (`"windows"`, `"macos"`, or `"linux"`), or nil.
+    public var computerDevicePlatform: String? {
+        WorkspaceState.normalizeComputerDevicePlatform(row.string("computer_device_platform"))
+    }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }
     /// Nil while the task is unfinished.
     public var endedAt: Date? { dateFromMilliseconds(row.double("ended_at")) }
@@ -143,8 +150,6 @@ public struct CliAgentsSummary: Codable, Sendable, Hashable {
         needsYou = c.lenient(.init("needsYou"))?.intValue
         paused = c.lenient(.init("paused"))?.boolValue
     }
-    /// The Agent tab badge: what needs the user, or the waiting count from older Cores.
-    public var badge: Int { needsYou ?? waiting }
 }
 
 public enum OnboardingStep: CaseIterable, Hashable, Sendable {
@@ -265,6 +270,49 @@ public struct WorkspaceState: Codable, Sendable {
     public func unfinishedTask(botID: String) -> AgentTask? { tasks.first { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished } }
     /// All unfinished main-chat tasks of a bot, newest first.
     public func unfinishedTasks(botID: String) -> [AgentTask] { tasks.filter { $0.botID == botID && $0.origin == "owner" && $0.isUnfinished } }
+    /// Task statuses eligible for the live computer-preview entry bar.
+    public static let activeComputerTaskStatuses: Set<String> = ["queued", "running", "awaiting_approval"]
+    /// Most recently started active task of `botID` that has a non-empty `computerDeviceId`.
+    public func activeComputerTask(botID: String) -> AgentTask? {
+        var best: AgentTask?
+        for task in tasks {
+            guard task.botID == botID,
+                  task.isUnfinished,
+                  Self.activeComputerTaskStatuses.contains(task.status),
+                  task.computerDeviceId != nil else { continue }
+            if let current = best {
+                if let candidateDate = task.createdAt {
+                    if let currentDate = current.createdAt {
+                        if candidateDate > currentDate { best = task }
+                    } else {
+                        best = task
+                    }
+                }
+            } else {
+                best = task
+            }
+        }
+        return best
+    }
+    /// Normalizes a target computer platform (`"windows"`, `"macos"`, or `"linux"`), returning nil otherwise.
+    public static func normalizeComputerDevicePlatform(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "windows", "macos", "linux": return normalized
+        default: return nil
+        }
+    }
+    /// Looks up a device's display name by id from `devices[]`.
+    public func deviceName(for deviceID: String) -> String? {
+        guard let raw = devices.first(where: { $0.id == deviceID })?.name else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+    /// Looks up a device's normalized platform by id from `devices[]`.
+    public func devicePlatform(for deviceID: String) -> String? {
+        Self.normalizeComputerDevicePlatform(devices.first(where: { $0.id == deviceID })?.platform)
+    }
     public func jobs(botID: String) -> [Job] { jobs.filter { $0.botID == botID } }
     /// Task plans belonging to `botID`.
     public func plans(botID: String) -> [NexBotPlan] { plans.filter { $0.botID == botID } }

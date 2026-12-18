@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { type CliTeamCard, type CliTeamCardKind } from "./team";
+import { TEAM_WORKER_STATUS_LABEL, type CliTeamCard, type CliTeamCardKind, type CliTeamWorkerStatus } from "./team";
 import "./team-card.css";
 
 const RichText = lazy(() => import("../AgentDesktop").then((module) => ({ default: module.RichText })));
@@ -79,11 +79,29 @@ function normalizeComparableText(text: string): string {
     .toLowerCase();
 }
 
+function workerStatusTone(status: CliTeamWorkerStatus): "running" | "waiting" | "reported" | "failed" | "stopped" {
+  switch (status) {
+    case "starting":
+    case "running":
+      return "running";
+    case "waiting":
+      return "waiting";
+    case "reported":
+      return "reported";
+    case "failed":
+      return "failed";
+    case "stopped":
+      return "stopped";
+  }
+}
+
 export function TeamMessageCard({
   card,
+  liveStatus,
   onSelectSession,
 }: {
   card: CliTeamCard;
+  liveStatus?: CliTeamWorkerStatus;
   onSelectSession?(key: CliSessionKey): void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -101,7 +119,9 @@ export function TeamMessageCard({
       ? { label: "已阻塞", tone: "failed" as const }
       : card.outcome === "succeeded"
         ? { label: "已完成", tone: "reported" as const }
-        : null;
+        : liveStatus
+          ? { label: TEAM_WORKER_STATUS_LABEL[liveStatus], tone: workerStatusTone(liveStatus) }
+          : null;
 
   const normGoal = card.goal ? normalizeComparableText(card.goal) : "";
   const normBrief = card.brief ? normalizeComparableText(card.brief) : "";

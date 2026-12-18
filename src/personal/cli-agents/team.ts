@@ -4,6 +4,7 @@
 import {
   isCliEngine,
   isCliKey,
+  type CliEngine,
   type CliSessionKey,
   type CliSessionView,
 } from "../../../shared/cli-agents";
@@ -422,4 +423,25 @@ export function parseTeamCard(text: string): CliTeamCard | null {
   }
 
   return null;
+}
+
+/** Synthesizes a read-only inline dispatch card for the lead session transcript without injecting fake mail. */
+export function teamDispatchCard(worker: CliTeamWorkerView, leadEngine?: CliEngine): CliTeamCard {
+  const title = worker.title.trim() || worker.name;
+  return {
+    kind: "task",
+    heading: `派发给 ${worker.name}`,
+    subtitle: title !== worker.name ? title : undefined,
+    actorEngine: leadEngine,
+    actorLabel: "主会话",
+    targetEngine: worker.engine,
+    targetLabel: worker.name,
+    targetSessionKey: worker.sessionKey ?? undefined,
+    role: worker.role,
+    assignee: worker.name,
+    workerName: worker.name,
+    taskTitle: title,
+    brief: worker.summary?.trim() || undefined,
+    outcome: worker.status === "failed" ? "failed" : undefined,
+  };
 }

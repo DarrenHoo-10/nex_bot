@@ -33,7 +33,7 @@ struct CliChip: View {
 
 /// "NexAgent": the coding-agent workbench of the person's computers.
 /// On macOS the session list lives directly in the left sidebar (`ContactsList`) so this view renders the right-hand
-/// opaque Emerald-Teal Studio stage; on iOS it renders the list and pushes sessions or the new-session composer.
+/// detail pane. On iOS it renders the list and pushes sessions or the new-session composer.
 struct AgentSessionsView: View {
     let model: CliAgentsModel
     let workspace: WorkspaceStore
@@ -44,6 +44,7 @@ struct AgentSessionsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var errorText = ""
     #if os(macOS)
+    @Environment(\.macRailExpand) private var macRailExpand
     @Binding var timelineOpen: Bool
     @Binding var boardOpen: Bool
     @Binding var composing: AgentNewTarget?
@@ -67,10 +68,12 @@ struct AgentSessionsView: View {
     @State private var mountedStack: UUID?
     @State private var autoFocusKey: CliSessionKey?
     @State private var externalPeek: AgentPeekTarget?
-    init(model: CliAgentsModel, workspace: WorkspaceStore, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
+    private let isActive: Bool
+    init(model: CliAgentsModel, workspace: WorkspaceStore, isActive: Bool = true, openModelSettings: @escaping () -> Void, openAssistant: @escaping (String) -> Void) {
         self.openModelSettings = openModelSettings
         self.model = model
         self.workspace = workspace
+        self.isActive = isActive
         self.openAssistant = openAssistant
     }
     #endif
@@ -149,13 +152,16 @@ struct AgentSessionsView: View {
     // An outgoing tab can still observe changes during the transition. Only
     // the current stack owns the request, including when reopening the same key.
     private func consumeNavigationRequest() {
-        guard mountedStack == navigation?.stackID, let pending = model.pendingNavigationKey else { return }
+        guard isActive, mountedStack == navigation?.stackID, let pending = model.pendingNavigationKey else { return }
         model.pendingNavigationKey = nil
+        composing = nil
+        boardOpen = false
+        autoFocusKey = nil
         pushed = pending
     }
 
     private func list(onSelect: @escaping (CliSessionKey) -> Void) -> some View {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return AgentSessionList(
             model: model,
             selected: composing == nil && !(canViewTimeline && timelineOpen) && !boardOpen ? model.selectedKey : nil,
@@ -166,14 +172,14 @@ struct AgentSessionsView: View {
             timelineSelected: canViewTimeline && timelineOpen && composing == nil,
             onBoard: { composing = nil; pushed = nil; timelineOpen = false; boardOpen = true },
             boardSelected: boardOpen && composing == nil,
-            shortcutsEnabled: pushed == nil && composing == nil && !timelineOpen && !boardOpen
+            shortcutsEnabled: isActive && pushed == nil && composing == nil && !timelineOpen && !boardOpen
         )
     }
     #endif
 
     #if os(macOS)
     private var layout: some View {
-        let canViewTimeline = workspace.state?.workspaceAdmin == true
+        let canViewTimeline = false
         return VStack(spacing: 0) {
             pauseBanner
             Group {
@@ -216,6 +222,12 @@ struct AgentSessionsView: View {
                         .disabled(model.devices.isEmpty)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .topLeading) {
+                        if let macRailExpand {
+                            MacRailExpandButton(action: macRailExpand)
+                                .padding(.leading, 18).padding(.top, 12)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -232,7 +244,7 @@ struct AgentSessionsView: View {
         }
         .background { WorkspaceSurface(kind: .nexAgent) }
         .onChange(of: navigation?.newSessionRequest) { _, _ in
-            guard let device = model.devices.first(where: \.online) else { return }
+            guard isActive, mountedStack == navigation?.stackID, let device = model.devices.first(where: \.online) else { return }
             let selected = model.selected
             composing = selected?.online == true ? AgentNewTarget(session: selected) : AgentNewTarget(deviceId: device.id, cwd: nil)
         }
@@ -288,6 +300,9 @@ struct AgentSessionsView: View {
         .onAppear {
             mountedStack = navigation?.stackID
             consumeNavigationRequest()
+        }
+        .onChange(of: isActive) { _, active in
+            if active { consumeNavigationRequest() }
         }
         .onChange(of: model.pendingNavigationKey) { _, _ in
             consumeNavigationRequest()
@@ -368,7 +383,7 @@ private struct AgentConnectEmptyCard: View {
 }
 #endif
 
-/// A new-session button, toolbar (timeline toggle + notification bell + full-text search), what is running pinned on top,
+/// A new-session button, task board, notifications, full-text search and a folded attention summary,
 /// then computers (only when there are several), draggable projects, 7-day history folding, and team worker trees.
 struct AgentSessionList: View {
     let model: CliAgentsModel
@@ -384,11 +399,7 @@ struct AgentSessionList: View {
 
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @Environment(\.agentPinSession) private var pinSession
-    #if os(iOS)
     @AppStorage("nexagent.activeFolded") private var activeFolded = true
-    #else
-    @AppStorage("nexagent.activeFolded") private var activeFolded = false
-    #endif
     @AppStorage("nexagent.timeSort") private var byTime = false
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
@@ -408,6 +419,8 @@ struct AgentSessionList: View {
     @State private var showDirectoryOptions = false
     @State private var pendingManagementID: String?
     #endif
+    @State private var draggingSession: CliSessionKey?
+    @State private var sessionDropTarget: (key: CliSessionKey, after: Bool)?
     @State private var archivedMode = false
     @State private var renaming: (session: CliSession, id: String?, version: Int?)?
     @State private var renameText = ""
@@ -421,9 +434,6 @@ struct AgentSessionList: View {
     /// the device whose projects the manager sheet is open for
     @State private var managingDevice: String?
     @State private var selectionPin: CliAttentionPin?
-    @State private var ownerPickerSession: CliSession?
-    @State private var queuedOwnerPick: (key: CliSessionKey, bot: Bot)?
-    @State private var confirmingReassign: (key: CliSessionKey, bot: Bot)?
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var attentionFilter: CliAttentionFilter?
     #if os(macOS)
@@ -484,6 +494,15 @@ struct AgentSessionList: View {
         let current = CliSessions.rememberProjects(nonScratch, saved: map[deviceId] ?? [])
         map[deviceId] = CliSessions.moveProject(current, moving: moving, target: target, after: after)
         saveOrder(map)
+    }
+
+    private func moveSession(siblings: [CliSession], moving: CliSessionKey, target: CliSessionKey, after: Bool) {
+        let updates = CliSessions.computeSessionSortUpdates(siblings: siblings, movingKey: moving, targetKey: target, after: after)
+        guard !updates.isEmpty else { return }
+        Task {
+            do { try await model.reorderSessions(updates) }
+            catch { actionError = CliErrorText.text(for: error, fallback: "调整会话顺序失败") }
+        }
     }
 
     /// Hides or shows every session of one project in one batch; the archive view and the manager still list them.
@@ -565,14 +584,14 @@ struct AgentSessionList: View {
     }
 
     private enum TreeEntry: Identifiable {
-        case session(CliSession, depth: Int, hasChildren: Bool, historyStyle: Bool)
+        case session(CliSession, depth: Int, hasChildren: Bool, historyStyle: Bool, parent: CliSessionKey?)
         case pendingFork(parentKey: CliSessionKey, title: String, depth: Int)
         case teamHistoryToggle(leadKey: CliSessionKey, count: Int, expanded: Bool, depth: Int)
         case teamHistoryHeader(runId: String, title: String, status: String, depth: Int)
 
         var id: String {
             switch self {
-            case .session(let s, _, _, _): "s:\(s.key)"
+            case .session(let s, _, _, _, _): "s:\(s.key)"
             case .pendingFork(let p, _, _): "fork:\(p)"
             case .teamHistoryToggle(let l, _, _, _): "th-toggle:\(l)"
             case .teamHistoryHeader(let r, _, _, _): "th-head:\(r)"
@@ -742,7 +761,7 @@ struct AgentSessionList: View {
                     primary.append(s)
                 }
             }
-            primary.sort { $0.lastActivityAt > $1.lastActivityAt }
+            primary = CliSessions.orderSessions(primary)
 
             for s in primary where !reachable.contains(s.key) {
                 reachable.insert(s.key)
@@ -751,7 +770,7 @@ struct AgentSessionList: View {
                 let hasKids = !kids.isEmpty || creatingChild
                 let binding = model.teamIndex.workerBySession[s.key]
                 let historyStyle = parent != nil && binding != nil && binding?.isActiveRun == false
-                out.append(.session(s, depth: depth, hasChildren: hasKids, historyStyle: historyStyle))
+                out.append(.session(s, depth: depth, hasChildren: hasKids, historyStyle: historyStyle, parent: parent))
                 if hasKids {
                     if depth < 24 && !isClosed("branch:\(s.key)") {
                         if let pf = pendingFork, pf.parentKey == s.key {
@@ -782,7 +801,7 @@ struct AgentSessionList: View {
                         out.append(.teamHistoryHeader(runId: bucket.run.id, title: bucket.run.title, status: bucket.run.status.label, depth: depth))
                         for item in bucket.items.sorted(by: { $0.lastActivityAt > $1.lastActivityAt }) where !reachable.contains(item.key) {
                             reachable.insert(item.key)
-                            out.append(.session(item, depth: depth, hasChildren: false, historyStyle: true))
+                            out.append(.session(item, depth: depth, hasChildren: false, historyStyle: true, parent: parent))
                         }
                     }
                 } else {
@@ -1079,7 +1098,7 @@ struct AgentSessionList: View {
     }
     #endif
 
-    /// Pinned sessions, then the sessions by time or by device and project, then the archive switch.
+    /// Attention starts folded so running sessions only appear once in the directory by default.
     @ViewBuilder
     private func directorySessions(
         attentionResult: CliAttentionListResult,
@@ -1335,7 +1354,7 @@ struct AgentSessionList: View {
                 for dev in renderedDevices where single || !isClosed(dev.nodeId) {
                     for f in dev.folders where !isClosed(f.nodeId) {
                         for entry in f.rows {
-                            if case .session(let s, _, _, _) = entry { add(s.key, section: "folder:\(f.nodeId)") }
+                            if case .session(let s, _, _, _, _) = entry { add(s.key, section: "folder:\(f.nodeId)") }
                         }
                     }
                 }
@@ -1359,7 +1378,7 @@ struct AgentSessionList: View {
                 for dev in renderedDevices where single || !isClosed(dev.nodeId) {
                     for f in dev.folders where !isClosed(f.nodeId) {
                         for entry in f.rows {
-                            if case .session(let s, _, _, _) = entry { add(s.key) }
+                            if case .session(let s, _, _, _, _) = entry { add(s.key) }
                         }
                     }
                 }
@@ -1531,7 +1550,7 @@ struct AgentSessionList: View {
         return withDirectoryDialogs(keyed)
     }
 
-    /// The rename, archive, delete, ID, owner and dispatch dialogs and the project and peek sheets of the directory.
+    /// The rename, archive, delete, ID and dispatch dialogs and the project and peek sheets of the directory.
     private func withDirectoryDialogs<Content: View>(_ content: Content) -> some View {
         content
             .alert("重命名会话", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -1597,39 +1616,6 @@ struct AgentSessionList: View {
                     }
                 }
             }
-            .sheet(item: $ownerPickerSession, onDismiss: {
-                if let picked = queuedOwnerPick {
-                    queuedOwnerPick = nil
-                    handleOwnerPick(key: picked.key, bot: picked.bot)
-                }
-            }) { target in
-                let view = model.attention?.byKey[target.key]
-                let picker = AgentOwnerPickerSheet(
-                    title: view?.owner != nil ? "改由…负责" : "设置负责 Bot",
-                    bots: workspace?.state?.bots ?? [],
-                    currentBotId: view?.owner?.botId ?? view?.dispatch?.botId
-                ) { bot in
-                    queuedOwnerPick = (target.key, bot)
-                }
-                if let workspace {
-                    picker.environment(workspace)
-                } else {
-                    picker
-                }
-            }
-            .alert(
-                "更换负责 Bot",
-                isPresented: Binding(get: { confirmingReassign != nil }, set: { if !$0 { confirmingReassign = nil } }),
-                presenting: confirmingReassign
-            ) { target in
-                Button("取消", role: .cancel) { confirmingReassign = nil }
-                Button("确认") {
-                    confirmingReassign = nil
-                    performLinkOwner(key: target.key, bot: target.bot)
-                }
-            } message: { target in
-                Text("当前派活会被取消，改由 \(target.bot.name) 负责？")
-            }
             .alert(
                 "取消派活",
                 isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
@@ -1671,11 +1657,11 @@ struct AgentSessionList: View {
     private var hasModalOpen: Bool {
         let base = renaming != nil || confirmingArchive != nil || confirmingDelete != nil
             || showingID != nil || managingDevice != nil
-            || ownerPickerSession != nil || confirmingReassign != nil || confirmingCancelDispatch != nil
+            || confirmingCancelDispatch != nil
         #if os(macOS)
         return base || fallbackPeek != nil
         #else
-        return base || peekSheetTarget != nil
+        return base || peekSheetTarget != nil || showDirectoryOptions
         #endif
     }
 
@@ -1696,23 +1682,6 @@ struct AgentSessionList: View {
         onSelect(next)
     }
     #endif
-
-    private func handleOwnerPick(key: CliSessionKey, bot: Bot) {
-        if let dispatch = model.attention?.byKey[key]?.dispatch, dispatch.botId != bot.id {
-            confirmingReassign = (key, bot)
-        } else {
-            performLinkOwner(key: key, bot: bot)
-        }
-    }
-
-    private func performLinkOwner(key: CliSessionKey, bot: Bot) {
-        Task {
-            actionBusy = true; defer { actionBusy = false }
-            actionError = ""
-            do { try await model.linkOwner(key: key, botId: bot.id) }
-            catch { actionError = CliErrorText.text(for: error) }
-        }
-    }
 
     private func performCancelDispatch(id: String) {
         Task {
@@ -1964,8 +1933,8 @@ struct AgentSessionList: View {
                         if !isClosed(folderNodeId) {
                             ForEach(renderedFolder.rows) { entry in
                                 switch entry {
-                                case .session(let s, let depth, let hasChildren, let historyStyle):
-                                    row(s, asked: pending[s.key] ?? 0, context: nil, snippet: contentHits[s.key], depth: depth, hasChildren: hasChildren, historyStyle: historyStyle, section: "folder:\(folderNodeId)")
+                                case .session(let s, let depth, let hasChildren, let historyStyle, let parent):
+                                    sessionTreeRow(s, deviceId: group.device.id, rows: renderedFolder.rows, folderNodeId: folderNodeId, parent: parent, asked: pending[s.key] ?? 0, depth: depth, hasChildren: hasChildren, historyStyle: historyStyle)
                                 case .pendingFork(_, let title, let depth):
                                     HStack(spacing: 7) {
                                         Color.clear.frame(width: 16, height: 14)
@@ -2124,17 +2093,85 @@ struct AgentSessionList: View {
                 .dropDestination(for: String.self) { items, location in
                     dropTarget = nil
                     draggingProject = nil
-                    guard let payload = items.first else { return false }
+                    guard let payload = items.first, !payload.hasPrefix("cli-session\n") else { return false }
                     let parts = payload.split(separator: "\n", maxSplits: 1).map(String.init)
                     guard parts.count == 2, parts[0] == group.device.id else { return false }
                     moveProject(deviceId: group.device.id, folders: group.folders, moving: parts[1], target: folder.id, after: location.y > 16)
                     return true
                 } isTargeted: { targeted in
-                    if targeted { dropTarget = (folderNodeId, true) }
+                    if targeted && draggingSession == nil { dropTarget = (folderNodeId, true) }
                     else if dropTarget?.id == folderNodeId { dropTarget = nil }
                 }
         } else {
             header
+        }
+    }
+
+    @ViewBuilder
+    private func sessionTreeRow(
+        _ session: CliSession,
+        deviceId: String,
+        rows: [TreeEntry],
+        folderNodeId: String,
+        parent: CliSessionKey?,
+        asked: Int,
+        depth: Int,
+        hasChildren: Bool,
+        historyStyle: Bool
+    ) -> some View {
+        let rowView = row(session, asked: asked, context: nil, snippet: contentHits[session.key], depth: depth, hasChildren: hasChildren, historyStyle: historyStyle, section: "folder:\(folderNodeId)")
+        let movable = query.isEmpty && !archivedMode && !historyStyle && !CliLaunches.isLaunchKey(session.key)
+        if movable {
+            let payload = "cli-session\n\(deviceId)\n\(folderNodeId)\n\(parent ?? "")\n\(session.key)"
+            let dropHere = sessionDropTarget?.key == session.key
+            VStack(alignment: .leading, spacing: 0) {
+                if dropHere && sessionDropTarget?.after == false {
+                    Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
+                }
+                rowView
+                    .opacity(draggingSession == session.key ? 0.45 : 1)
+                    .draggable(payload) {
+                        Text(model.displayTitle(for: session))
+                            .font(Theme.font(12, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 8))
+                            .onAppear { draggingSession = session.key }
+                            .onDisappear { if draggingSession == session.key { draggingSession = nil } }
+                    }
+                    .dropDestination(for: String.self) { items, location in
+                        sessionDropTarget = nil
+                        draggingSession = nil
+                        guard let raw = items.first, raw.hasPrefix("cli-session\n") else { return false }
+                        let parts = raw.split(separator: "\n", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+                        guard parts.count == 5,
+                              parts[1] == deviceId,
+                              parts[2] == folderNodeId,
+                              parts[3] == (parent ?? ""),
+                              parts[4] != session.key else { return false }
+                        // Scan the folder once on drop, never once per rendered row.
+                        let siblings = rows.compactMap { candidate -> CliSession? in
+                            guard case .session(let row, _, _, let history, let rowParent) = candidate,
+                                  !history, rowParent == parent, !CliLaunches.isLaunchKey(row.key) else { return nil }
+                            return row
+                        }
+                        guard siblings.contains(where: { $0.key == parts[4] }) else { return false }
+                        moveSession(siblings: siblings, moving: parts[4], target: session.key, after: location.y > 16)
+                        return true
+                    } isTargeted: { targeted in
+                        if targeted && draggingProject == nil && draggingSession != nil && draggingSession != session.key {
+                            sessionDropTarget = (session.key, true)
+                        } else if sessionDropTarget?.key == session.key {
+                            sessionDropTarget = nil
+                        }
+                    }
+                if dropHere && sessionDropTarget?.after == true {
+                    Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
+                }
+            }
+        } else {
+            rowView
         }
     }
 
@@ -2189,25 +2226,13 @@ struct AgentSessionList: View {
             } label: { Label("删除会话", systemImage: "trash") }
             .disabled(manageBlocked)
         } else {
-            if model.attention != nil, !CliLaunches.isLaunchKey(session.key) {
-                let view = model.attention?.byKey[session.key]
-                let currentBotId = view?.owner?.botId ?? view?.dispatch?.botId
-                let hasChoices = !CliAttention.ownerChoices(bots: workspace?.state?.bots ?? [], excluding: currentBotId).isEmpty
-                Button {
-                    ownerPickerSession = session
+            if !CliLaunches.isLaunchKey(session.key), let dispatch = model.attention?.byKey[session.key]?.dispatch {
+                Button(role: .destructive) {
+                    confirmingCancelDispatch = dispatch
                 } label: {
-                    Label(view?.owner != nil ? "改由…负责" : "设置负责 Bot…", systemImage: "person.crop.circle")
+                    Label("取消派活", systemImage: "xmark.circle")
                 }
-                .disabled(!hasChoices || actionBusy)
-
-                if let dispatch = view?.dispatch {
-                    Button(role: .destructive) {
-                        confirmingCancelDispatch = dispatch
-                    } label: {
-                        Label("取消派活", systemImage: "xmark.circle")
-                    }
-                    .disabled(actionBusy)
-                }
+                .disabled(actionBusy)
 
                 Divider()
             }
@@ -2278,7 +2303,6 @@ struct AgentSessionList: View {
         teamSummary: (working: Int, paused: Bool)? = nil,
         section: String = "list"
     ) -> some View {
-        let attentionView = model.attention?.byKey[session.key]
         let bots = workspace?.state?.bots ?? []
         let binding = model.teamIndex.workerBySession[session.key]
         let baseTone = CliSessions.tone(session)
@@ -2290,21 +2314,15 @@ struct AgentSessionList: View {
             : baseTone
         let waitingLabel = asked > 1 ? "等你处理 \(asked)" : "等你处理"
         let title = model.displayTitle(for: session)
-        let statusDescription: String = {
-            if let view = attentionView, view.phase != .idle, let badge = CliAttention.badge(for: view, asked: asked) {
-                switch badge {
-                case .tag(let text, _): return text
-                case .doneDot: return "有新结果"
-                }
+        let attentionView = model.attention?.byKey[session.key]
+        let badge = attentionView.flatMap { CliAttention.badge(for: $0, asked: asked) }
+        let status: String = {
+            switch badge {
+            case .tag(let text, _): return text
+            case .doneDot: return "有新结果"
+            case nil: return waiting ? waitingLabel : CliSessions.statusLabel(session)
             }
-            return waiting ? waitingLabel : CliSessions.statusLabel(session)
         }()
-        let accessibilitySummary = [
-            title,
-            attentionView?.owner.map { "\($0.name) 负责" },
-            agentName(session.engine),
-            statusDescription,
-        ].compactMap { $0 }.joined(separator: "，")
         let branchNodeId = "branch:\(session.key)"
         let isSelected = selected == session.key
         #if os(macOS)
@@ -2344,7 +2362,7 @@ struct AgentSessionList: View {
                     #endif
                     onSelect(session.key)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 7) {
                         AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 18, failed: failedWorker)
                         Text(title)
                             #if os(iOS)
@@ -2353,9 +2371,6 @@ struct AgentSessionList: View {
                             .font(Theme.font(13, weight: isSelected ? .semibold : .regular))
                             #endif
                             .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk).lineLimit(1)
-                        if let owner = attentionView?.owner {
-                            AgentOwnerAvatar(botId: owner.botId, name: owner.name, bots: bots)
-                        }
                         if let role = binding?.worker.role, !role.isEmpty, !activeSection, !waiting, !failedWorker {
                             Text(role)
                                 .font(Theme.font(10.5))
@@ -2364,14 +2379,25 @@ struct AgentSessionList: View {
                                 .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                                 .lineLimit(1)
                         }
+                        if let devAccs = model.device(session.deviceId)?.accounts,
+                           devAccs.filter({ $0.engine == session.engine }).count > 1,
+                           let acc = resolveCliAccount(devAccs, engine: session.engine, preferredId: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId),
+                           !acc.isDefault {
+                            Text(acc.name)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .lineLimit(1)
+                        }
                         Spacer(minLength: 4)
                         if let context { Text(context).font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1) }
-                        if let ts = teamSummary, ts.working > 0 {
+                        if let attentionView, badge != nil {
+                            AgentAttentionBadgeView(view: attentionView, asked: asked).fixedSize()
+                        } else if let ts = teamSummary, ts.working > 0 {
                             CliChip(text: "\(ts.working) 个工人工作中", tone: .running).fixedSize()
                         } else if let ts = teamSummary, ts.paused {
                             CliChip(text: "协作已暂停", tone: .waiting).fixedSize()
-                        } else if let attentionView, attentionView.phase != .idle {
-                            AgentAttentionBadgeView(view: attentionView, asked: asked).fixedSize()
                         } else if waiting {
                             CliChip(text: waitingLabel, tone: .waiting).fixedSize()
                         } else if failedWorker {
@@ -2389,7 +2415,7 @@ struct AgentSessionList: View {
                 .focusEffectDisabled()
                 .focused($focusedListTarget, equals: .row(rowAnchor))
                 #endif
-                .accessibilityLabel(accessibilitySummary)
+                .accessibilityLabel("\(title)，\(agentName(session.engine))，\(status)")
 
                 if !CliLaunches.isLaunchKey(session.key) {
                     #if os(macOS)

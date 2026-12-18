@@ -21,9 +21,15 @@ struct ChatView: View {
     @State private var knownMemories: [String: String]?
     @State private var memoryNotice: String?
     @State private var jobSheet: JobSheetItem?
+    /// iPad: the file open beside the chat, as on Web; iPhone pushes the file page.
+    @State private var reader: ChatFileTarget?
     @State private var openTopicID: String?
     @State private var messageSelection: Set<String>?
     @State private var imagePreview: ImagePreview?
+    @State private var computerPreviewTarget: ComputerPreviewSessionTarget?
+    #if DEBUG
+    @State private var debugComputerPill = false
+    #endif
     @State private var dismissedPromptIDs: Set<String> = []
     @State private var sheetError: String?
     @State private var promptPresented = false
@@ -41,7 +47,7 @@ struct ChatView: View {
         }
     }
 
-    private var isPhone: Bool { sizeClass != .regular }
+    private var isPhone: Bool { sizeClass != .regular || UIDevice.current.userInterfaceIdiom == .phone }
 
     /// The search hit being viewed; the window around it replaces the latest messages.
     private var focusedID: String? { conversation.focusedMessageID }
@@ -61,7 +67,7 @@ struct ChatView: View {
     }
     private var isMainChatActive: Bool {
         isTopChat && scenePhase == .active && !showMemory && jobSheet == nil && imagePreview == nil
-            && !switchingAssistant && !promptPresented && !modelChooserOpen
+            && !switchingAssistant && !promptPresented && !modelChooserOpen && computerPreviewTarget == nil
     }
     private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
     private var botPlans: [NexBotPlan] { workspace.state?.plans(botID: botID) ?? [] }
@@ -82,7 +88,7 @@ struct ChatView: View {
     private var pendingPromptIDs: [String] { pendingPrompts.map(\.id) }
     private var activeSheetPrompt: PendingPrompt? {
         guard isPhone, isTopChat, messageSelection == nil,
-              !showMemory, jobSheet == nil, imagePreview == nil, !switchingAssistant else { return nil }
+              !showMemory, jobSheet == nil, imagePreview == nil, computerPreviewTarget == nil, !switchingAssistant else { return nil }
         return pendingPrompts.first { !dismissedPromptIDs.contains($0.id) }
     }
     private var activeSheetPromptBinding: Binding<PendingPrompt?> {
@@ -111,6 +117,45 @@ struct ChatView: View {
         Dictionary(uniqueKeysWithValues: (workspace.state?.memories(botID: botID) ?? []).map { ($0.id, "\($0.version):\($0.updatedAt?.timeIntervalSince1970 ?? 0)") })
     }
 
+    private struct ComputerBannerInfo: Equatable {
+        let taskID: String
+        let deviceID: String?
+        let deviceName: String
+        let devicePlatform: String?
+        let subtitle: String
+        let isDemo: Bool
+    }
+
+    private var activeComputerBanner: ComputerBannerInfo? {
+        if let task = workspace.state?.activeComputerTask(botID: botID),
+           let deviceID = task.computerDeviceId {
+            let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
+            let devicePlatform = task.computerDevicePlatform ?? workspace.state?.devicePlatform(for: deviceID)
+            let phrase = task.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ComputerBannerInfo(
+                taskID: task.id,
+                deviceID: deviceID,
+                deviceName: deviceName,
+                devicePlatform: devicePlatform,
+                subtitle: phrase.isEmpty ? "点按查看实时画面" : phrase,
+                isDemo: false
+            )
+        }
+        #if DEBUG
+        if debugComputerPill {
+            return ComputerBannerInfo(
+                taskID: "debug-computer-pill",
+                deviceID: "debug-mac-mini",
+                deviceName: "Fan 的 Mac mini",
+                devicePlatform: "macos",
+                subtitle: "正在操作电脑界面",
+                isDemo: true
+            )
+        }
+        #endif
+        return nil
+    }
+
     var body: some View {
         let conv = conversation
         chatShell(conv)
@@ -133,7 +178,7 @@ struct ChatView: View {
             .onDisappear {
                 conv.isActive = false
                 // Only clear selection when actually popping out of this chat on compact width, not in iPad split mode or when pushing AgentDetailView.
-                if nav.rootTab == .bot && sizeClass != .regular && workspace.selectedBotID == botID && !nav.path.contains(.chat(botID)) && !nav.path.contains(.agentDetail(botID)) {
+                if nav.rootTab == .bot && isPhone && workspace.selectedBotID == botID && !nav.path.contains(.chat(botID)) && !nav.path.contains(.agentDetail(botID)) {
                     workspace.select(nil)
                 }
             }
@@ -155,6 +200,30 @@ struct ChatView: View {
                 case "filechip": openFile(arg)
                 case "toolstep": if let step = conv.messages.reversed().compactMap({ $0.toolSteps.last }).first { Task { await openStep(step) } }
                 case "chatmemory": showMemory = true
+                case "computer-pill":
+                    #if DEBUG
+                    let flag = arg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    withAnimation(.easeOut(duration: 0.2)) { debugComputerPill = (flag != "off") }
+                    #endif
+                case "computer-demo":
+                    #if DEBUG
+                    let mode = arg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if mode == "close" {
+                        computerPreviewTarget = nil
+                    } else {
+                        computerPreviewTarget = .demo(ComputerPreviewDemoPreset.fromCommandArgument(mode))
+                    }
+                    #endif
+                case "computer-open":
+                    // Same as tapping 「查看」 on the live entry bar (fixture runs cannot tap the simulator).
+                    if let banner = activeComputerBanner, !banner.isDemo {
+                        computerPreviewTarget = .live(
+                            taskID: banner.taskID,
+                            deviceID: banner.deviceID,
+                            deviceName: banner.deviceName,
+                            devicePlatform: banner.devicePlatform
+                        )
+                    }
                 default: break
                 }
             }
@@ -172,32 +241,50 @@ struct ChatView: View {
                 )
                 .id(topicID)
             } else {
-                VStack(spacing: 0) {
-                    topInsetBar
-                    // The empty page has no bottom anchor. Keep the composer mounted
-                    // while the first message replaces it with a live transcript.
-                    if conv.isLoaded && conv.timelineItems.isEmpty && conv.optimisticMessages.isEmpty
-                        && !conv.hasStreamingReplies && livePlans.isEmpty && !processing {
-                        GeometryReader { area in
-                            ScrollView {
-                                welcome
-                                    .padding(.horizontal, 18)
-                                    .frame(minHeight: area.size.height)
-                            }
-                            .scrollBounceBehavior(.basedOnSize)
-                            .scrollDismissesKeyboard(.interactively)
-                            .overlay {
-                                if composerMenu != nil {
-                                    Color.black.opacity(0.001).onTapGesture { composerMenu = nil }
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        topInsetBar
+                        // The empty page has no bottom anchor. Keep the composer mounted
+                        // while the first message replaces it with a live transcript.
+                        if conv.isLoaded && conv.timelineIsEmpty && conv.optimisticMessages.isEmpty
+                            && !conv.hasStreamingReplies && livePlans.isEmpty && !processing {
+                            GeometryReader { area in
+                                ScrollView {
+                                    welcome
+                                        .padding(.horizontal, 18)
+                                        .frame(minHeight: area.size.height)
+                                }
+                                .scrollBounceBehavior(.basedOnSize)
+                                .scrollDismissesKeyboard(.interactively)
+                                .overlay {
+                                    if composerMenu != nil {
+                                        Color.black.opacity(0.001).onTapGesture { composerMenu = nil }
+                                    }
                                 }
                             }
+                        } else {
+                            transcriptReader(conv)
                         }
-                    } else {
-                        transcriptReader(conv)
+                        bottomInsetBar(conv)
+                            .background(Theme.canvas.ignoresSafeArea(edges: .bottom))
                     }
-                    bottomInsetBar(conv)
+                    .chatFileLinks { openFileTarget($0) }
+                    if !isPhone, let reader {
+                        Rectangle().fill(Theme.hairline).frame(width: 0.5).ignoresSafeArea(edges: .bottom)
+                        // Web's file reader column: clamp(320px, 40vw, 720px)
+                        ChatFileReader(workspace: workspace, botID: botID, target: reader) { self.reader = nil }
+                            .id(reader)
+                            .containerRelativeFrame(.horizontal) { width, _ in min(max(320, width * 0.4), 720) }
+                            .background(Theme.canvas.ignoresSafeArea(edges: .bottom))
+                    }
                 }
-                .chatFileLinks { nav.push(.file(bot: botID, target: $0)) }
+            }
+        }
+        .onChange(of: isPhone) { _, compact in
+            // A parked chat must never push its reader onto another tab's stack.
+            if compact, let open = reader {
+                reader = nil
+                if isTopChat { nav.push(.file(bot: botID, target: open)) }
             }
         }
         .background(Theme.canvas.ignoresSafeArea())
@@ -305,8 +392,23 @@ struct ChatView: View {
     private func bottomInsetBar(_ conv: ConversationStore) -> some View {
         let collapsedPrompt = isPhone && activeSheetPrompt == nil ? pendingPrompts.first : nil
         return VStack(spacing: 6) {
-            if collapsedPrompt != nil || (!isPhone && !approvals.isEmpty) || !delegatedPeers.isEmpty {
+            if activeComputerBanner != nil || collapsedPrompt != nil || (!isPhone && !approvals.isEmpty) || !delegatedPeers.isEmpty {
                 VStack(spacing: 8) {
+                    if let banner = activeComputerBanner {
+                        ComputerPreviewEntryBar(deviceName: banner.deviceName, subtitle: banner.subtitle) {
+                            if banner.isDemo {
+                                computerPreviewTarget = .demo(.live)
+                            } else {
+                                computerPreviewTarget = .live(
+                                    taskID: banner.taskID,
+                                    deviceID: banner.deviceID,
+                                    deviceName: banner.deviceName,
+                                    devicePlatform: banner.devicePlatform
+                                )
+                            }
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                     if let collapsedPrompt {
                         collapsedPromptBar(collapsedPrompt, total: pendingPrompts.count)
                     } else if !isPhone {
@@ -320,6 +422,7 @@ struct ChatView: View {
                     ForEach(delegatedPeers, id: \.self) { peerID in delegatedLine(peerID) }
                 }
                 .padding(.horizontal, 12).padding(.top, 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if messageSelection != nil {
                 ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
@@ -328,8 +431,52 @@ struct ChatView: View {
                              quote: $quote, menu: $composerMenu, composerFocused: $composerFocused)
             }
         }
-        .onChange(of: botID) { messageSelection = nil; dismissedPromptIDs = []; sheetError = nil }
+        .animation(.easeOut(duration: 0.2), value: activeComputerBanner?.taskID)
+        .fullScreenCover(item: $computerPreviewTarget) { target in
+            Group {
+                switch target.mode {
+                case .live(let taskID, let deviceID, let deviceName, let devicePlatform):
+                    ComputerPreviewViewer(
+                        workspace: workspace,
+                        taskID: taskID,
+                        deviceID: deviceID,
+                        deviceName: deviceName,
+                        devicePlatform: devicePlatform,
+                        onDismiss: { computerPreviewTarget = nil }
+                    )
+                case .demo(let preset):
+                    ComputerPreviewViewer(
+                        demo: preset,
+                        onDismiss: { computerPreviewTarget = nil }
+                    )
+                }
+            }
+            .id(target.id)
+        }
+        .onChange(of: botID) {
+            messageSelection = nil
+            dismissedPromptIDs = []
+            sheetError = nil
+            closeChatOverlays()
+        }
+        .onChange(of: isTopChat) { _, visible in
+            if !visible {
+                computerPreviewTarget = nil
+                switchingAssistant = false
+            }
+        }
+        .onChange(of: workspace.contentCacheScope) { old, _ in
+            if old != nil { closeChatOverlays() }
+        }
+        .onChange(of: workspace.state == nil) { _, isNil in if isNil { closeChatOverlays() } }
         .onChange(of: openTopicID) { messageSelection = nil }
+    }
+
+    private func closeChatOverlays() {
+        computerPreviewTarget = nil
+        switchingAssistant = false
+        reader = nil
+        imagePreview = nil
     }
 
     private func collapsedPromptBar(_ prompt: PendingPrompt, total: Int) -> some View {
@@ -381,6 +528,9 @@ struct ChatView: View {
         .accessibilityLabel("\(label)，去处理")
     }
 
+    /// Approvals and the live computer entry both change the bottom bar's height; one key keeps the modifier chain short enough to type-check.
+    private var bottomBarKey: String { "\(approvals.count)|\(activeComputerBanner?.taskID ?? "")" }
+
     private func transcriptReader(_ conv: ConversationStore) -> some View {
         ScrollViewReader { proxy in
             transcriptScroll(conv, proxy: proxy)
@@ -390,7 +540,7 @@ struct ChatView: View {
                         conv.messages.reversed().prefix { $0.seq > previous }.filter { !$0.isFromUser }.count
                     }
                 }
-                .modifier(ChatFollowChanges(conversation: conv, approvals: approvals.count, plans: livePlansKey,
+                .modifier(ChatFollowChanges(conversation: conv, bottomBar: bottomBarKey, plans: livePlansKey,
                                             processing: processing) {
                     follow.refresh(proxy)
                 })
@@ -636,7 +786,7 @@ struct ChatView: View {
                                )
                            },
                            onOpenLibrary: { nav.openLibrary(itemID: $0) },
-                           onOpenAttachment: { id, name in nav.push(.file(bot: botID, target: .attachment(AttachmentLink(id: id, name: name)))) },
+                           onOpenAttachment: { id, name in openFileTarget(.attachment(AttachmentLink(id: id, name: name))) },
                            onAnswerAsk: { text in await conv.send(text: text, plain: true) },
                            onAskReply: { reply in
                                let sent = await conv.send(ask: reply)
@@ -699,7 +849,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (follow.reading && !conv.timelineItems.isEmpty) || focusedID != nil {
+        if (follow.reading && !conv.timelineIsEmpty) || focusedID != nil {
             let showBadge = focusedID == nil && follow.unseen > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }
@@ -902,7 +1052,11 @@ struct ChatView: View {
     }
 
     private func openFile(_ path: String) {
-        nav.push(.file(bot: botID, target: .path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path))))
+        openFileTarget(.path(CliFileRefs.parse(path, loose: true) ?? CliFileRef(path: path)))
+    }
+
+    private func openFileTarget(_ target: ChatFileTarget) {
+        if !isPhone { reader = target } else { nav.push(.file(bot: botID, target: target)) }
     }
 
     /// A tool step: `device.read` opens its file, others the call preview (local fallback when unavailable).
@@ -1005,7 +1159,7 @@ private struct ChatStreamingRows<Row: View>: View {
 
 private struct ChatFollowChanges: ViewModifier {
     let conversation: ConversationStore
-    let approvals: Int
+    let bottomBar: String
     let plans: String
     let processing: Bool
     let follow: () -> Void
@@ -1013,7 +1167,7 @@ private struct ChatFollowChanges: ViewModifier {
     private struct Trigger: Equatable {
         let lastSeq: Int?
         let optimisticCount: Int
-        let approvals: Int
+        let bottomBar: String
         let plans: String
         let processing: Bool
         let streaming: [StreamingText]
@@ -1022,7 +1176,7 @@ private struct ChatFollowChanges: ViewModifier {
     func body(content: Content) -> some View {
         let change = Trigger(lastSeq: conversation.messages.last?.seq,
                              optimisticCount: conversation.optimisticMessages.count,
-                             approvals: approvals, plans: plans, processing: processing,
+                             bottomBar: bottomBar, plans: plans, processing: processing,
                              streaming: conversation.streaming)
         content.onChange(of: change) { follow() }
     }

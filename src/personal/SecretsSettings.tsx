@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronRight, Copy, Eye, KeyRound, Pencil, Plus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { Select } from "./ui";
-import { ChevronDown, ChevronRight, Eye, KeyRound, Pencil, Plus, RotateCcw, Search, Trash2, X } from "lucide-react";
 import {
   SECRET_MAX_FIELDS,
   type SecretCardView,
@@ -10,14 +10,16 @@ import {
   type SecretItemSummary,
 } from "../../shared/secrets";
 import {
+  copySensitive,
   createRevealTicket,
   deleteSecret,
   getSecret,
   listSecrets,
   patchSecret,
   restoreSecret,
+  revealSecretRequest,
 } from "./secrets-client";
-import { SecretMaskedTextarea, SecretRevealCard } from "./components/SecretCards";
+import { formatSecretJson, SecretMaskedTextarea, SecretRevealCard } from "./components/SecretCards";
 
 const FIELD_TYPES: Array<{ value: SecretFieldType; label: string }> = [
   { value: "password", label: "密钥/密码" },
@@ -90,7 +92,11 @@ export function SecretsSettings({
   const [showDeleted, setShowDeleted] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [eventsById, setEventsById] = useState<Record<string, SecretEventView[]>>({});
-  const [revealCards, setRevealCards] = useState<Record<string, SecretCardView>>({});
+  const [revealModal, setRevealModal] = useState<{ item: SecretItemSummary; card: SecretCardView } | null>(null);
+  const [revealingId, setRevealingId] = useState<string | null>(null);
+  const [copyingId, setCopyingId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [editing, setEditing] = useState<EditDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState("");
@@ -110,18 +116,60 @@ export function SecretsSettings({
   }, []);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setRevealModal(null);
+      return;
+    }
     const timer = setTimeout(() => { void load(query); }, query ? 150 : 0);
     return () => clearTimeout(timer);
   }, [active, query, load]);
 
+  useEffect(() => () => {
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!revealModal) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setRevealModal(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [revealModal]);
+
   const handleReveal = async (item: SecretItemSummary) => {
+    if (revealingId) return;
     setError("");
+    setRevealingId(item.id);
     try {
       const ticket = await createRevealTicket(item.id);
-      setRevealCards((prev) => ({ ...prev, [item.id]: ticket.card }));
+      setRevealModal({ item, card: ticket.card });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "无法查看密钥");
+    } finally {
+      setRevealingId(null);
+    }
+  };
+
+  const handleCopyJson = async (item: SecretItemSummary) => {
+    if (copyingId) return;
+    setError("");
+    setCopyingId(item.id);
+    try {
+      const ticket = await createRevealTicket(item.id);
+      const revealed = await revealSecretRequest(ticket.requestId);
+      const payload = formatSecretJson(revealed.form.fields, revealed.values);
+      await copySensitive(payload);
+      setCopiedId(item.id);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 1800);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "复制密钥失败");
+    } finally {
+      setCopyingId(null);
     }
   };
 
@@ -180,7 +228,7 @@ export function SecretsSettings({
     setError("");
     try {
       await deleteSecret(item.id, item.version);
-      setRevealCards((prev) => { const next = { ...prev }; delete next[item.id]; return next; });
+      setRevealModal((prev) => (prev?.item.id === item.id ? null : prev));
       if (expandedId === item.id) setExpandedId(null);
       await load(query);
     } catch (cause) {
@@ -392,9 +440,10 @@ export function SecretsSettings({
           {items.map((item) => {
             const isExpanded = expandedId === item.id;
             const events = eventsById[item.id];
-            const revealCard = revealCards[item.id];
+            const timeLabel = item.lastUsedAt ? `最近使用 ${formatRelative(item.lastUsedAt)}` : `更新于 ${formatRelative(item.updatedAt)}`;
+            const isCopied = copiedId === item.id;
             return (
-              <div className="secrets-item" key={item.id}>
+              <div className="secrets-item" key={item.id} data-open={isExpanded ? "1" : undefined}>
                 <div className="secrets-item-main">
                   <button
                     type="button"
@@ -402,20 +451,21 @@ export function SecretsSettings({
                     aria-expanded={isExpanded}
                     onClick={() => void toggleDetail(item)}
                   >
-                    {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-                    <KeyRound size={15} className="secret-card-icon" aria-hidden="true" />
+                    <span className="secrets-item-icon" aria-hidden="true">
+                      <KeyRound size={16} />
+                    </span>
                     <div className="secrets-item-meta">
-                      <strong>{item.scene}</strong>
-                      <small>
-                        {item.form.fields.map((f) => f.label).join(" · ")}
-                        {" · "}
-                        {item.lastUsedAt ? `最近使用 ${formatRelative(item.lastUsedAt)}` : `更新于 ${formatRelative(item.updatedAt)}`}
-                      </small>
+                      <strong title={item.scene}>{item.scene}</strong>
+                      <small className="secrets-item-time">{timeLabel}</small>
                     </div>
+                    <ChevronRight size={15} className="secrets-item-chevron" aria-hidden="true" />
                   </button>
                   <div className="secrets-item-actions">
-                    <button type="button" className="secret-btn" onClick={() => void handleReveal(item)}>
-                      <Eye size={13} />查看
+                    <button type="button" className="secret-btn secret-btn-view" disabled={revealingId === item.id} onClick={() => void handleReveal(item)}>
+                      <Eye size={13} />{revealingId === item.id ? "读取中…" : "查看"}
+                    </button>
+                    <button type="button" className={`secret-btn ${isCopied ? "is-copied" : ""}`} disabled={copyingId === item.id} onClick={() => void handleCopyJson(item)}>
+                      {isCopied ? <><Check size={13} />已复制</> : <><Copy size={13} />{copyingId === item.id ? "复制中…" : "复制"}</>}
                     </button>
                     <button type="button" className="secret-btn" onClick={() => startEdit(item)}>
                       <Pencil size={13} />编辑
@@ -425,25 +475,6 @@ export function SecretsSettings({
                     </button>
                   </div>
                 </div>
-
-                {revealCard ? (
-                  <div className="secrets-item-reveal">
-                    <SecretRevealCard
-                      key={revealCard.requestId}
-                      card={revealCard}
-                      autoReveal
-                      compact
-                      onBurned={() => {
-                        setRevealCards((prev) => {
-                          if (prev[item.id]?.requestId !== revealCard.requestId) return prev;
-                          const next = { ...prev };
-                          delete next[item.id];
-                          return next;
-                        });
-                      }}
-                    />
-                  </div>
-                ) : null}
 
                 {isExpanded ? (
                   <div className="secrets-item-events">
@@ -481,7 +512,7 @@ export function SecretsSettings({
             aria-expanded={showDeleted}
             onClick={() => setShowDeleted((v) => !v)}
           >
-            {showDeleted ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+            <ChevronRight size={14} className="secrets-item-chevron" aria-hidden="true" />
             <span>最近删除（{deleted.length}）</span>
           </button>
           {showDeleted ? (
@@ -504,6 +535,30 @@ export function SecretsSettings({
             </div>
           ) : null}
         </section>
+      ) : null}
+      {revealModal ? (
+        <div
+          className="modal-backdrop secret-reveal-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setRevealModal(null);
+          }}
+        >
+          <div
+            className="modal secret-reveal-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={revealModal.item.scene}
+          >
+            <SecretRevealCard
+              key={revealModal.card.requestId}
+              card={revealModal.card}
+              autoReveal
+              compact
+              inModal
+              onBurned={() => setRevealModal(null)}
+            />
+          </div>
+        </div>
       ) : null}
     </div>
   );

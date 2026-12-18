@@ -20,7 +20,7 @@ import type { CliBotChoice } from "./ForkDialog";
 import { requestBody } from "./notifications";
 import { cardState, type RequestRecord } from "./requests";
 import { askedSession, sessionStatusLabel, sessionTone } from "./session-model";
-import { OwnerAvatar } from "./SessionOwner";
+import { BotAvatar, dispatchBot } from "./SessionDispatch";
 import type { CliStream } from "./stream";
 import { parseTeamCard } from "./team";
 import { HarnessMark } from "./tokendance/HarnessMark";
@@ -339,10 +339,7 @@ export function SessionPeek({
   const shown = askedSession(session, pending.length);
   const engineTone = pending.length > 0 ? "waiting" : sessionTone(shown);
   const dispatch = attention?.dispatch;
-  const owner = attention?.owner ?? (dispatch ? {
-    botId: dispatch.botId,
-    name: bots?.find((bot) => bot.id === dispatch.botId)?.name ?? dispatch.botId,
-  } : undefined);
+  const dispatcher = dispatch ? dispatchBot(dispatch.botId, bots) : undefined;
   const theme = useMemo(() => readThemeVars(anchor), [anchor]);
   const isDark = explicitDark ?? theme.dark;
 
@@ -393,10 +390,10 @@ export function SessionPeek({
           </div>
           <div className="na-peek-meta-row">
             <span className="na-peek-chip" data-tone={status.tone}>{status.label}</span>
-            {owner ? (
-              <span className="na-peek-owner" title={`${owner.name} 负责`}>
-                <OwnerAvatar owner={owner} bots={bots} />
-                <span>{owner.name}</span>
+            {dispatcher ? (
+              <span className="na-peek-owner" title={dispatcher.name}>
+                <BotAvatar bot={dispatcher} bots={bots} />
+                <span>{dispatcher.name}</span>
               </span>
             ) : null}
           </div>

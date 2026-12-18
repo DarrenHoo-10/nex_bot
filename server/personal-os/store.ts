@@ -25,7 +25,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
@@ -157,7 +157,7 @@ export class CoreStore {
       });
     }
     // Preserve the policy sets and checksums used by historical migrations (tools added later stay out of them).
-    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "cli.review" && action !== "cli.assign" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
+    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "cli.review" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=5")) {
       const clientSql = readFileSync(new URL("./client-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {
@@ -954,7 +954,29 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(cliAttentionSchema);
       this.insert("schema_migrations", { version: 99, checksum: hash(cliAttentionSchema), applied_at: now() });
     });
+    // Published 100/101 are session ordering and multi-account handoffs. Some preview
+    // databases already recorded those numbers for the PR #33 repair and dispatch
+    // checks instead. Preserve their history and fill in missing DDL in 105.
+    // Main reserves 102 for APNs, 103 for the PR #33 repair, and 104 for dispatch evidence.
+    const sortSchema = `ALTER TABLE cli_agent_sessions ADD COLUMN created_at INTEGER;
+        ALTER TABLE cli_agent_sessions ADD COLUMN sort_order REAL;`;
+    // These schemas use one ADD COLUMN per line and IF NOT EXISTS on all other
+    // objects. SQLite has no ADD COLUMN IF NOT EXISTS. Never rebuild populated tables.
+    const applyCliAdditions = (schema: string) => {
+      const sql = schema.replace(/^[ \t]*ALTER TABLE (\w+) ADD COLUMN (\w+) [^;\n]+;/gm,
+        (statement, table: string, column: string) =>
+          this.get("SELECT 1 FROM pragma_table_info(?) WHERE name=?", table, column) ? "" : statement);
+      if (sql.trim()) this.db.exec(sql);
+    };
     if (!this.get("SELECT version FROM schema_migrations WHERE version=100")) this.transaction(() => {
+      applyCliAdditions(sortSchema);
+      this.insert("schema_migrations", { version: 100, checksum: hash(sortSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=101")) this.transaction(() => {
+      applyCliAdditions(cliAccountsAndSegmentsSchema);
+      this.insert("schema_migrations", { version: 101, checksum: hash(cliAccountsAndSegmentsSchema), applied_at: now() });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=103")) this.transaction(() => {
       // Compensation migration for databases that ran pre-merge PR #33 (where 97=BotLink, 98=Attention
       // and bot_cli_dispatches lacked prompt_hash/delivery_task_id/delivery_attempts). On normally upgraded
       // databases every object below already exists, so this runs as a no-op.
@@ -1003,11 +1025,15 @@ CREATE TABLE personal_connector_deliveries (
       ) {
         this.db.exec(cliAttentionSchema);
       }
-      this.insert("schema_migrations", { version: 100, checksum: hash("v100-reconcile-pr33-migrations"), applied_at: now() });
+      this.insert("schema_migrations", { version: 103, checksum: hash("v103-reconcile-pr33-migrations"), applied_at: now() });
     });
-    if (!this.get("SELECT version FROM schema_migrations WHERE version=101")) this.transaction(() => {
-      this.db.exec(dispatchChecksSchema);
-      this.insert("schema_migrations", { version: 101, checksum: hash(dispatchChecksSchema), applied_at: now() });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=105")) this.transaction(() => {
+      applyCliAdditions(sortSchema);
+      applyCliAdditions(cliAccountsAndSegmentsSchema);
+      applyCliAdditions(dispatchChecksSchema);
+      this.insert("schema_migrations", {
+        version: 105, checksum: hash(sortSchema + cliAccountsAndSegmentsSchema + dispatchChecksSchema), applied_at: now(),
+      });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
@@ -1490,7 +1516,7 @@ CREATE TABLE personal_connector_deliveries (
       delegations: this.all("SELECT * FROM a2a_messages WHERE sender_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND receiver_bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100"),
       memories: this.all(`SELECT d.id,d.scope,d.bot_id,d.title,d.version,d.updated_at${includeMemoryBodies ? ",c.content" : ""} FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.status='active' AND (d.scope='workspace' OR d.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted')) ORDER BY d.updated_at DESC`),
       devices: this.all("SELECT id,name,status,capabilities_json FROM devices"),
-      tasks: this.all("SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at,(SELECT origin FROM agent_task_links WHERE task_id=tasks.id) origin,(SELECT tool_name FROM tool_calls WHERE task_id=tasks.id AND status IN ('proposed','awaiting_approval','ready','executing','unknown') ORDER BY created_at DESC LIMIT 1) active_tool FROM tasks WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1) ORDER BY ended_at IS NULL DESC,created_at DESC LIMIT 200"),
+      tasks: this.all("SELECT t.id,t.conversation_id,t.bot_id,t.objective,t.status,t.result_summary,t.created_at,t.ended_at,(SELECT origin FROM agent_task_links WHERE task_id=t.id) origin,(SELECT tool_name FROM tool_calls WHERE task_id=t.id AND status IN ('proposed','awaiting_approval','ready','executing','unknown') ORDER BY created_at DESC LIMIT 1) active_tool,t.computer_device_id,d.name computer_device_name,d.platform computer_device_platform FROM (SELECT id,conversation_id,bot_id,objective,status,result_summary,created_at,ended_at,workspace_id,owner_user_id,(SELECT target_id FROM tool_calls WHERE task_id=tasks.id AND tool_name='device.computer' AND status!='rejected' ORDER BY created_at DESC,rowid DESC LIMIT 1) computer_device_id FROM tasks WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') AND NOT EXISTS (SELECT 1 FROM group_task_origins o WHERE o.task_id=tasks.id AND o.execution=1) ORDER BY ended_at IS NULL DESC,created_at DESC LIMIT 200) t LEFT JOIN devices d ON d.id=t.computer_device_id AND d.workspace_id=t.workspace_id AND d.owner_user_id=t.owner_user_id ORDER BY t.ended_at IS NULL DESC,t.created_at DESC"),
       usage: this.all("SELECT r.bot_id,COUNT(m.id) calls,COALESCE(SUM(m.input_tokens),0) input_tokens,COALESCE(SUM(m.output_tokens),0) output_tokens FROM model_invocations m JOIN task_runs r ON r.id=m.run_id WHERE m.status='succeeded' GROUP BY r.bot_id"),
     };
   }
