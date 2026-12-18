@@ -1085,6 +1085,34 @@
   line-height: 1.5;
   color: var(--muted-foreground);
 }
+.team-script-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.rk-workspace .preferences-page .team-script-field {
+  margin-bottom: 0;
+}
+.rk-workspace .preferences-page .team-script-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 144px;
+  padding: 10px 12px;
+  border: 1px solid var(--input);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.7;
+  resize: vertical;
+  box-shadow: none;
+  box-sizing: border-box;
+}
+.rk-workspace .preferences-page .team-script-input::placeholder {
+  color: var(--muted-foreground);
+  opacity: .8;
+}
 .team-engine-list {
   display: grid;
   gap: 10px;

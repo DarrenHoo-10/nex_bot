@@ -1408,7 +1408,8 @@
   .rk-workspace .preferences-page .field input,
   .rk-workspace .preferences-page .field select,
   .rk-workspace .preferences-page .field .nb-select-trigger,
-  .rk-workspace .core-memory textarea {
+  .rk-workspace .core-memory textarea,
+  .rk-workspace .preferences-page .team-script-input {
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
     background: var(--card);
@@ -1425,7 +1426,8 @@
   .rk-workspace .preferences-page .field input:focus,
   .rk-workspace .preferences-page .field select:focus,
   .rk-workspace .preferences-page .field .nb-select-trigger:focus-visible,
-  .rk-workspace .core-memory textarea:focus {
+  .rk-workspace .core-memory textarea:focus,
+  .rk-workspace .preferences-page .team-script-input:focus {
     border-color: var(--brand);
     box-shadow: 0 0 0 3px var(--brand-soft);
     outline: none;
@@ -2677,7 +2679,7 @@
     --na-soft: rgba(53, 105, 232, 0.10);
     --na-ink: #1a1a17;
     --na-nav: #f5f2eb;
-    --na-canvas: #ffffff;
+    --na-canvas: #f5f2eb;
     --na-paper: #ffffff;
     --na-muted: #6b6a63;
     --na-line: rgba(26, 26, 23, 0.08);
@@ -2745,7 +2747,7 @@
     --na-soft: rgba(85, 134, 255, 0.16);
     --na-ink: #f0f0ec;
     --na-nav: #111110;
-    --na-canvas: #191918;
+    --na-canvas: #111110;
     --na-paper: #1e1e1c;
     --na-muted: #a19f97;
     --na-line: rgba(240, 240, 236, 0.08);

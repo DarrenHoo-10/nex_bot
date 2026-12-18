@@ -97,7 +97,7 @@ enum Theme {
     static let nexAgentBubbleBottom = brandSoft
     #else
     static let nexAgentNav = dynamic(light: 0xF5F2EB, dark: 0x111110)
-    static let nexAgentCanvas = dynamic(light: 0xFFFFFF, dark: 0x191918)
+    static let nexAgentCanvas = dynamic(light: 0xF5F2EB, dark: 0x111110)
     static let nexAgentSurface = dynamic(light: 0xFFFFFF, dark: 0x1E1E1C)
     static let nexAgentInset = dynamic(light: 0xECE8DE, dark: 0x222220)
     static let nexAgentSelected = dynamic(light: 0xE6E1D5, dark: 0x2A2A27)

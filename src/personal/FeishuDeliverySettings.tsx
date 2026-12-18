@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api } from './api';
 import { FinanceChannelSettings } from './FinanceChannelSettings';
 import { FeishuOutboxSettings } from './FeishuOutboxSettings';
+import { FormSegmented } from './ui/motion';
+const SCENARIO_OPTIONS = [{ value: 'proactive', label: '主动推送' }, { value: 'all', label: '含话题回复', title: '主动推送与话题回复' }] as const;
 type SharedApp={appId:string;brand:string;bound:boolean;canManageChannel?:boolean;status?:string;tenantKey?:string;bindingVersion?:number};
 type Destination={app_id:string;chat_id:string;chat_type:string;enabled:number};
 type Subscription={id:string;app_id:string;chat_id:string;instance_id:string;kinds:string[];scenarios:string[];audience:string;enabled:number;version:number};
@@ -42,8 +44,7 @@ export function FeishuDeliverySettings({revision,onSharedAvailable}:{revision:un
         }))}/></label>
       <label className="field">金融实例<input name="instanceId" defaultValue={editing?.instance_id} readOnly={!!editing} required /></label>
       <label className="field">内容类型<input name="kinds" defaultValue={editing?.kinds.join(',')} required placeholder="多个类型用逗号分隔" /></label>
-      <label className="field">适用场景<Select name="scenario" defaultValue={editing?.scenarios.includes('all') ? 'all' : 'proactive'}
-        options={[{ value: "proactive", label: "主动推送" }, { value: "all", label: "主动推送与话题回复" }]}/></label>
+      <div className="field"><span>适用场景</span><FormSegmented className="field-seg" name="scenario" label="适用场景" defaultValue={editing?.scenarios.includes('all')?'all':'proactive'} options={SCENARIO_OPTIONS}/></div>
       <div className="actions"><button disabled={busy}>{editing?'保存修改':'新增订阅'}</button>{editing&&<button type="button" onClick={()=>setEditing(null)}>取消</button>}</div>
     </form>}
   </section><FeishuOutboxSettings revision={revision}/></>;

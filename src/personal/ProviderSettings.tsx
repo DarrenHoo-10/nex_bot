@@ -1,16 +1,19 @@
 import { userErrorText } from "../lib/http-errors";
-import { Select } from "./ui";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { Box, Check, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
 import { api, listConnectionModels, modelName, type Connection, type State } from "./api";
 import { useModelSelection } from "./useModelSelection";
 import { ConfirmDialog } from "./ui/Dialog";
 import { Switch } from "./ui/Switch";
+import { SegmentedControl } from "./ui/motion";
 import { ModelMenu } from "./components/ModelMenu";
 import { Fold, FieldNote, type FieldNoteValue } from "./ui/fold";
 import { providerErrorField, providerKind, providerProblem, tidyEndpoint } from "./credential-shapes";
 
-const formats = [{ value: "openai", label: "OpenAI 兼容 (/chat/completions)" }, { value: "anthropic", label: "Anthropic Messages (/v1/messages)" }];
+const formats: readonly { value: string; label: string; title: string }[] = [
+  { value: "openai", label: "OpenAI 兼容", title: "/chat/completions" },
+  { value: "anthropic", label: "Anthropic", title: "/v1/messages" },
+];
 const errorText = (error: unknown) => userErrorText(error, "操作失败");
 
 /**
@@ -40,7 +43,7 @@ export function ProviderSettings({ state, refresh, active }: { state: State; ref
 }
 
 type CredentialField = "name" | "endpoint" | "apiKey";
-const formatName = (provider: string) => formats.find((format) => format.value === provider)?.label.replace(/\s*\(.*\)$/, "") ?? provider;
+const formatName = (provider: string) => formats.find((format) => format.value === provider)?.label ?? provider;
 
 /** The saved provider’s default is immediately editable, independently of the credentials draft. A provider
  * with a saved key shows its connection folded to a summary until 修改; a value pasted into the wrong field
@@ -177,7 +180,10 @@ function ProviderForm({ connection, refresh, onCreated }: { connection?: Connect
           placeholder="https://api.example.com/v1"/>
         <FieldNote id={`${fieldId("endpoint")}-note`} note={notes.endpoint}/>
       </div></div>
-      <label className="field">API 格式<Select value={provider} options={formats} onChange={value => { setProvider(value); setSaved(false); }}/></label>
+      <div className="field"><span>API 格式</span><div className="field-control">
+        <SegmentedControl className="field-seg" label="API 格式" options={formats} value={provider}
+          onChange={(next) => { setProvider(next); setSaved(false); }}/>
+      </div></div>
       <div className="field"><label htmlFor={fieldId("apiKey")}>API Key</label><div className="field-control"><div className="preferences-secret-input">
         <input ref={inputs.apiKey} id={fieldId("apiKey")} type={showKey ? "text" : "password"} autoComplete="off" spellCheck={false} required={!connection?.configured} value={apiKey} {...invalid("apiKey")}
           onChange={(event) => { setApiKey(event.target.value); edited("apiKey"); }} onPaste={paste("apiKey")}

@@ -782,6 +782,8 @@ public enum CliNetworkProxyMode: String, Sendable, Hashable, Codable, CaseIterab
 }
 
 public struct CliTeamSettings: Sendable, Hashable, Decodable {
+    public static let maxScriptChars = 16_000
+
     public var dispatchMode: CliTeamDispatchMode
     public var maxWorkers: Int
     public var allowNexInAsk: Bool
@@ -789,6 +791,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
     public var enabledEngines: [CliEngine]
     public var installedEngines: [CliEngine]
     public var defaultPermissions: [String: String]
+    public var script: String
     public var limits: CliTeamLimits
 
     public static let defaults = CliTeamSettings(
@@ -799,13 +802,14 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
         enabledEngines: [.claude, .codex, .agy],
         installedEngines: [.claude, .codex, .agy],
         defaultPermissions: ["claude": "default", "codex": "default", "agy": "default"],
+        script: "",
         limits: .defaults
     )
 
     public init(dispatchMode: CliTeamDispatchMode = .prompt, maxWorkers: Int = 5, allowNexInAsk: Bool = true,
                 networkProxy: CliNetworkProxyMode = .system,
                 enabledEngines: [CliEngine] = [.claude, .codex, .agy], installedEngines: [CliEngine] = [.claude, .codex, .agy],
-                defaultPermissions: [String: String] = [:], limits: CliTeamLimits = .defaults) {
+                defaultPermissions: [String: String] = [:], script: String = "", limits: CliTeamLimits = .defaults) {
         self.dispatchMode = dispatchMode
         self.maxWorkers = max(1, min(10, maxWorkers))
         self.allowNexInAsk = allowNexInAsk
@@ -813,11 +817,17 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
         self.enabledEngines = enabledEngines
         self.installedEngines = installedEngines
         self.defaultPermissions = defaultPermissions
+        self.script = Self.normalizeScript(script)
         self.limits = limits
     }
 
+    public static func normalizeScript(_ raw: String) -> String {
+        let lf = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        return lf.count > maxScriptChars ? String(lf.prefix(maxScriptChars)) : lf
+    }
+
     enum CodingKeys: String, CodingKey {
-        case dispatchMode, maxWorkers, allowNexInAsk, allowNexagentInAsk, networkProxy, enabledEngines, installedEngines, defaultPermissions, limits
+        case dispatchMode, maxWorkers, allowNexInAsk, allowNexagentInAsk, networkProxy, enabledEngines, installedEngines, defaultPermissions, script, limits
     }
 
     public init(from decoder: Decoder) throws {
@@ -837,6 +847,7 @@ public struct CliTeamSettings: Sendable, Hashable, Decodable {
         installedEngines = installed
         enabledEngines = (try? c.decodeIfPresent(LossyList<CliEngine>.self, forKey: .enabledEngines))?.values ?? installed
         defaultPermissions = (try? c.decodeIfPresent([String: String].self, forKey: .defaultPermissions)) ?? d.defaultPermissions
+        script = Self.normalizeScript((try? c.decodeIfPresent(String.self, forKey: .script)) ?? d.script)
         limits = (try? c.decodeIfPresent(CliTeamLimits.self, forKey: .limits)) ?? .defaults
     }
 }
@@ -847,14 +858,16 @@ public struct CliTeamSettingsPatch: Encodable, Sendable {
     public var allowNexInAsk: Bool?
     public var networkProxy: CliNetworkProxyMode?
     public var enabledEngines: [CliEngine]?
+    public var script: String?
 
     public init(dispatchMode: CliTeamDispatchMode? = nil, maxWorkers: Int? = nil, allowNexInAsk: Bool? = nil,
-                networkProxy: CliNetworkProxyMode? = nil, enabledEngines: [CliEngine]? = nil) {
+                networkProxy: CliNetworkProxyMode? = nil, enabledEngines: [CliEngine]? = nil, script: String? = nil) {
         self.dispatchMode = dispatchMode
         self.maxWorkers = maxWorkers
         self.allowNexInAsk = allowNexInAsk
         self.networkProxy = networkProxy
         self.enabledEngines = enabledEngines
+        self.script = script
     }
 }
 

@@ -922,13 +922,31 @@ struct AgentTeamSettingsView: View {
     let workspace: WorkspaceStore
     var active = true
     @State private var settings = CliTeamSettings.defaults
+    @State private var scriptDraft = ""
     @State private var loaded = false
     @State private var saving = false
+    @State private var savingScript = false
     @State private var saved = false
+    @State private var scriptSaved = false
     @State private var error = ""
+    @State private var scriptError = ""
 
     private let workerCounts = Array(1...10)
     private let supportedEngines: [CliEngine] = [.claude, .codex, .agy]
+    private let scriptPlaceholder = """
+    用自然语言描述协作规则，主会话开启协作时注入提示词，例如：
+    - 主会话只负责规划、派发与审查闭环，不直接改业务代码
+    - 实现用 Claude，独立审查用 Codex（high 推理强度）
+    - 前后端改动分别在独立 worktree 并行
+    """
+
+    private var normalizedScriptDraft: String {
+        CliTeamSettings.normalizeScript(scriptDraft).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var scriptDirty: Bool {
+        normalizedScriptDraft != settings.script
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -1041,7 +1059,100 @@ struct AgentTeamSettingsView: View {
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
 
-            // Section 2: Available Agents
+            // Section 2: Collaboration Script
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text("协作脚本").font(Theme.font(13.5, weight: .semibold))
+                    Spacer()
+                    if scriptSaved {
+                        Label("已保存", systemImage: "checkmark").font(.caption.weight(.medium)).foregroundStyle(Theme.success)
+                    }
+                    if !scriptDraft.isEmpty {
+                        Text("\(scriptDraft.count) / \(CliTeamSettings.maxScriptChars)")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.muted)
+                            .monospacedDigit()
+                    }
+                }
+
+                ZStack(alignment: .topLeading) {
+                    if scriptDraft.isEmpty {
+                        Text(scriptPlaceholder)
+                            .font(Theme.font(13))
+                            .foregroundStyle(Theme.muted.opacity(0.65))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: Binding(
+                        get: { scriptDraft },
+                        set: { next in
+                            let clamped = next.count > CliTeamSettings.maxScriptChars
+                                ? String(next.prefix(CliTeamSettings.maxScriptChars))
+                                : next
+                            if clamped != scriptDraft {
+                                scriptDraft = clamped
+                                scriptSaved = false
+                            }
+                        }
+                    ))
+                    .font(Theme.font(13))
+                    .scrollContentBackground(.hidden)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 132, maxHeight: 260)
+                    .disabled(saving)
+                    .accessibilityLabel("协作脚本")
+                }
+                .background(Theme.secondary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.border))
+
+                if !scriptError.isEmpty {
+                    Text(scriptError).font(.caption).foregroundStyle(Theme.danger)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        update(CliTeamSettingsPatch(script: normalizedScriptDraft))
+                    } label: {
+                        Text(savingScript ? "保存中…" : "保存脚本")
+                            .font(Theme.font(12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Theme.brand, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .opacity(saving || !scriptDirty ? 0.5 : 1)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(saving || !scriptDirty)
+
+                    if scriptDirty {
+                        Button {
+                            scriptDraft = settings.script
+                            scriptSaved = false
+                            scriptError = ""
+                        } label: {
+                            Text("撤销修改")
+                                .font(Theme.font(12.5, weight: .medium))
+                                .foregroundStyle(Theme.foreground)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(saving)
+                    }
+                }
+            }
+            .padding(16)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.border))
+
+            // Section 3: Available Agents
             VStack(alignment: .leading, spacing: 12) {
                 Text("可用 Agent").font(Theme.font(13.5, weight: .semibold))
                 VStack(spacing: 0) {
@@ -1114,8 +1225,11 @@ struct AgentTeamSettingsView: View {
 
     private func load() async {
         do {
-            settings = try await workspace.client.cliTeamSettings()
+            let next = try await workspace.client.cliTeamSettings()
+            settings = next
+            scriptDraft = next.script
             error = ""
+            scriptError = ""
         } catch {
             // Older Cores without /api/cli-agents/team-settings keep defaults silently.
         }
@@ -1123,19 +1237,42 @@ struct AgentTeamSettingsView: View {
     }
 
     private func update(_ patch: CliTeamSettingsPatch) {
+        let isScript = patch.script != nil
+        let previous = settings
         if let m = patch.dispatchMode { settings.dispatchMode = m }
         if let w = patch.maxWorkers { settings.maxWorkers = w }
         if let a = patch.allowNexInAsk { settings.allowNexInAsk = a }
         if let n = patch.networkProxy { settings.networkProxy = n }
         if let e = patch.enabledEngines { settings.enabledEngines = e }
-        saving = true; saved = false; error = ""
+        if let s = patch.script { settings.script = s }
+        saving = true
+        if isScript {
+            savingScript = true
+            scriptSaved = false
+            scriptError = ""
+        } else {
+            saved = false
+            error = ""
+        }
         Task {
-            defer { saving = false }
+            defer {
+                saving = false
+                if isScript { savingScript = false }
+            }
             do {
-                settings = try await workspace.client.cliSaveTeamSettings(patch)
-                saved = true
+                let next = try await workspace.client.cliSaveTeamSettings(patch)
+                settings = next
+                if isScript {
+                    scriptDraft = next.script
+                    scriptSaved = true
+                } else {
+                    saved = true
+                }
             } catch {
-                self.error = CliErrorText.text(for: error, fallback: "保存失败")
+                settings = previous
+                let message = CliErrorText.text(for: error, fallback: "保存失败")
+                if isScript { scriptError = message }
+                else { self.error = message }
             }
         }
     }

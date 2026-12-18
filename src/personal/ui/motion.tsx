@@ -20,13 +20,14 @@ export interface SegmentOption<T extends string> {
 }
 
 /** Options share one raised thumb that stretches across to the chosen option (480ms, tactile curve). */
-export function SegmentedControl<T extends string>({ options, value, onChange, label, className, vertical = false }: {
+export function SegmentedControl<T extends string>({ options, value, onChange, label, className, vertical = false, disabled = false }: {
   options: readonly SegmentOption<T>[];
   value: T;
   onChange(value: T, event: React.MouseEvent<HTMLButtonElement>): void;
   label: string;
   className?: string;
   vertical?: boolean;
+  disabled?: boolean;
 }) {
   const host = useRef<HTMLDivElement>(null), thumb = useRef<HTMLSpanElement>(null);
   const placed = useRef<{ x: number; y: number; w: number; h: number }>(undefined);
@@ -62,12 +63,29 @@ export function SegmentedControl<T extends string>({ options, value, onChange, l
       <span ref={thumb} className="seg-thumb" aria-hidden="true"/>
       {options.map(option => (
         <button key={option.value} type="button" data-value={option.value} aria-pressed={option.value === value}
-          aria-label={option.ariaLabel} title={option.title} disabled={option.disabled} {...option.data} onClick={event => onChange(option.value, event)}>
+          aria-label={option.ariaLabel} title={option.title} disabled={disabled || option.disabled} {...option.data} onClick={event => onChange(option.value, event)}>
           {option.label}
         </button>
       ))}
     </div>
   );
+}
+
+/** Uncontrolled SegmentedControl backed by a hidden `<input>` for native `FormData` forms. */
+export function FormSegmented<T extends string>({ name, defaultValue, options, label, className, disabled = false }: {
+  name: string;
+  defaultValue: T;
+  options: readonly SegmentOption<T>[];
+  label: string;
+  className?: string;
+  disabled?: boolean;
+}) {
+  const [value, setValue] = useState<T>(defaultValue);
+  useEffect(() => { setValue(defaultValue); }, [defaultValue]);
+  return <>
+    <input type="hidden" name={name} value={value}/>
+    <SegmentedControl<T> className={className} label={label} options={options} value={value} disabled={disabled} onChange={(next) => setValue(next)}/>
+  </>;
 }
 
 /** Fired (bubbling) on a row to move the hover lens there, e.g. by ↑↓ in a result list. */

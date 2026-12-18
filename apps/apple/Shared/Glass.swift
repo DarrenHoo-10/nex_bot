@@ -469,7 +469,7 @@ struct DocumentCard<Content: View>: View {
             if measuredTall != next { measuredTall = next }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardSurface(shape)
+        .background(Theme.assistantBubble, in: shape)
         .clipShape(shape)
     }
 }

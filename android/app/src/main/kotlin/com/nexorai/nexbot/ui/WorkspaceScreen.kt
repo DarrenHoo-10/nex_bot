@@ -40,6 +40,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.compose.foundation.background
+import com.nexorai.nexbot.R
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
@@ -636,7 +637,10 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         val color = workspaceCanvasColor(dark)
         canvasColor = if (dark) Color(0xFF161616) else Color(0xFFFFFFFF)
         web.setBackgroundColor(color)
-        (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, dark) }
+        (context as? ComponentActivity)?.let {
+            it.setTheme(if (dark) R.style.Theme_NexBot_Dark else R.style.Theme_NexBot_Light)
+            applyWorkspaceSystemBars(it, dark)
+        }
     }
     private fun external(url: String) {
         openWorkspaceExternal(context, url)

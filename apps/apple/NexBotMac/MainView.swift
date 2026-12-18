@@ -219,7 +219,7 @@ struct MainView: View {
             .padding(.top, topInset)
             .environment(\.macRailExpand, railExpandAction)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Theme.card.ignoresSafeArea())
+            .background((ui.page == .conversation || ui.page == .agents ? Theme.canvas : Theme.card).ignoresSafeArea())
             if reading, let reader {
                 ChatFileReader(workspace: workspace, botID: reader.botID, target: reader.target) { AgentUI.shared.reader = nil }
                     .id(reader.target)
