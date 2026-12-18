@@ -630,7 +630,9 @@ struct ChatView: View {
                     }
                 }
                 if processing {
-                    ThinkingIndicator(name: bot?.name ?? "Agent", phrase: tasks.first?.phrase ?? "正在发送…", workspace: workspace, bot: bot).padding(.top, 14)
+                    let phrase = tasks.first?.phrase ?? "正在发送…"
+                    NexBotThinkingRow(bot: bot, bots: workspace.bots, phrase: phrase.isEmpty ? "正在处理…" : phrase)
+                        .padding(.top, 14)
                 }
                 Color.clear.frame(height: 1).id(TranscriptFollow.bottom)
             }

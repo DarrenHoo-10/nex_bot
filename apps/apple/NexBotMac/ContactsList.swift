@@ -456,7 +456,7 @@ private struct SidebarModeSwitch: View {
             let count = badgeCount(for: mode)
             if compact {
                 ZStack {
-                    BrandMark(size: 16, agent: mode == .agent)
+                    PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
                 }
                 .frame(width: 34, height: 34)
                 .overlay(alignment: .topTrailing) {
@@ -472,7 +472,7 @@ private struct SidebarModeSwitch: View {
                 .accessibilityLabel(count > 0 ? (mode == .agent ? "Agent，\(count) 个等你处理" : "Bot，\(count) 条未读") : mode.rawValue)
             } else {
                 HStack(spacing: 6) {
-                    BrandMark(size: 16, agent: mode == .agent)
+                    PlushTabIcon(agent: mode == .agent, size: 16, active: selected)
                     Text(mode.rawValue)
                         .font(Theme.font(13, weight: .medium))
                         .foregroundStyle(selected ? Theme.foreground : Theme.muted)

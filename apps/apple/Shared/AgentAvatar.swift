@@ -75,6 +75,7 @@ struct AgentAvatar: View {
     /// Plays the web companion keyframes for the current state (idle blink, thinking glance, working bob, one done hop).
     /// Off by default; also off when the system Reduce Motion setting is on. Callers apply their own preference.
     var animated = false
+    var showsBadge = true
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @State private var doneExpired = false
     private var displayedState: CompanionState { state == .done && doneExpired ? .idle : state }
@@ -87,7 +88,7 @@ struct AgentAvatar: View {
             case .custom(let id):
                 CustomAvatarBody(id: id, state: displayedState, size: size, workspace: workspace, animated: animated)
             }
-            if displayedState != .idle {
+            if showsBadge && displayedState != .idle {
                 let badgeSize = min(10, max(7, size * 0.2))
                 Circle().fill(badgeColor)
                     .frame(width: badgeSize, height: badgeSize)

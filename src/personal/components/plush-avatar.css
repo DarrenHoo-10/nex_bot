@@ -7,6 +7,20 @@
 .plush-key { position: absolute; inset: auto 4% 4%; transform-origin: 50% 80%; filter: drop-shadow(0 9px 6px #18326824); }
 .plush-key::after { content: ""; position: absolute; inset: 24% 23% 44% 20%; border-radius: 50%; background: #0a163982; filter: blur(6px); transform: rotate(-8deg); }
 
+/* Shared by NexBot replies and the generic NexAgent working indicator. */
+.thinking-avatar { display: inline-flex; flex: none; position: relative; isolation: isolate; }
+.thinking-avatar::before {
+  content: ""; position: absolute; inset: -4px; z-index: -1; border-radius: 50%;
+  background: radial-gradient(circle, var(--thinking-tint), transparent 72%); opacity: .18;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .thinking-avatar::before { animation: thinking-halo 2.6s ease-in-out infinite; }
+  .thinking-avatar > .agent-glyph { animation: thinking-float 2.6s ease-in-out infinite; }
+  .thinking-avatar .plush-avatar[data-animate="on"] .plush-gaze img { animation: plush-blink 4.8s ease-in-out infinite; }
+}
+@keyframes thinking-halo { 0%,100% { transform: scale(.78); opacity: .1; } 50% { transform: scale(1.22); opacity: .28; } }
+@keyframes thinking-float { 0%,100% { transform: translateY(.8px) scale(.96); } 50% { transform: translateY(-1.6px) scale(1.03); } }
+
 /* Still poses also convey state with reduced motion and when playback is disabled. */
 .plush-avatar[data-state="thinking"] .plush-gaze { transform: translate(10%, -16%); }
 .plush-avatar[data-state="working"] .plush-gaze { transform: translate(4%, 12%); }

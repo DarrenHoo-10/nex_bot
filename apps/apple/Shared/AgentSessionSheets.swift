@@ -263,98 +263,30 @@ private struct GeminiStepSparkle: View {
     }
 }
 
-/// Canonical NexAgent green companion silhouette matching `nexagent-mark.svg` (512x512).
-private struct NexAgentCompanionBodyShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
-        let s = { (x: CGFloat, y: CGFloat) in CGPoint(x: rect.minX + x / 512.0 * w, y: rect.minY + y / 512.0 * h) }
-        var p = Path()
-        p.move(to: s(64, 267))
-        p.addCurve(to: s(249, 78), control1: s(64, 153), control2: s(138, 78))
-        p.addCurve(to: s(360, 111), control1: s(291, 78), control2: s(330, 91))
-        p.addCurve(to: s(419, 64), control1: s(382, 104), control2: s(402, 85))
-        p.addCurve(to: s(413, 166), control1: s(430, 100), control2: s(427, 138))
-        p.addCurve(to: s(448, 271), control1: s(438, 194), control2: s(450, 230))
-        p.addCurve(to: s(257, 440), control1: s(444, 378), control2: s(367, 440))
-        p.addCurve(to: s(64, 267), control1: s(143, 440), control2: s(64, 382))
-        p.closeSubpath()
-        return p
-    }
-}
-
-/// NexAgent default / ZCode companion with attentive blink and subtle thinking glance (Option A).
-private struct NexAgentCompanionThinking: View {
+/// One reply animation for the current assistant and the generic NexAgent indicator.
+private struct ThinkingAvatar: View {
+    let appearance: AgentAppearance
     let size: CGFloat
-    let staticMode: Bool
-    let time: TimeInterval
-    @Environment(\.colorScheme) private var scheme
-
-    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
-        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
-        return t * t * (3 - 2 * t)
-    }
-
-    private func evalEyes(_ p: Double) -> (dx: Double, scaleY: Double) {
-        if staticMode { return (0, 1) }
-        var scaleY = 1.0
-        if p >= 0.28 && p < 0.33 {
-            scaleY = 1.0 - 0.88 * smoothstep(0.28, 0.33, p)
-        } else if p >= 0.33 && p < 0.38 {
-            scaleY = 0.12 + 0.88 * smoothstep(0.33, 0.38, p)
-        }
-        var dx = 0.0
-        if p >= 0.55 && p < 0.68 {
-            dx = 18.0 * smoothstep(0.55, 0.68, p)
-        } else if p >= 0.68 && p < 0.82 {
-            dx = 18.0 - 32.0 * smoothstep(0.68, 0.82, p)
-        } else if p >= 0.82 && p < 0.94 {
-            dx = -14.0 + 14.0 * smoothstep(0.82, 0.94, p)
-        }
-        return (dx / 512.0 * size, scaleY)
-    }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var lifted = false
 
     var body: some View {
-        let pBody = (time / 2.6).truncatingRemainder(dividingBy: 1.0)
-        let pInner = ((time - 0.22) / 2.6 + 10.0).truncatingRemainder(dividingBy: 1.0)
-        let pEyes = (time / 3.2).truncatingRemainder(dividingBy: 1.0)
-        let wave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pBody * 2.0 * .pi))
-        let innerWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pInner * 2.0 * .pi))
-        let eyes = evalEyes(pEyes)
-        let haloColor = scheme == .dark ? Color(hex: 0x4ADE80) : Color(hex: 0x0E7A5F)
-
-        ZStack {
-            Circle()
-                .fill(RadialGradient(colors: [haloColor.opacity(scheme == .dark ? 0.22 : 0.20), .clear], center: .center, startRadius: 0, endRadius: size * 0.68))
-                .frame(width: size + 8, height: size + 8)
-                .scaleEffect(staticMode ? 1.0 : (0.78 + 0.44 * wave))
-                .opacity(staticMode ? 0.35 : (0.24 + 0.58 * wave))
-
-            Circle()
-                .fill(RadialGradient(colors: [Color(hex: 0x38BA72).opacity(0.14), .clear], center: .center, startRadius: 0, endRadius: size * 0.58))
-                .frame(width: size + 4, height: size + 4)
-                .scaleEffect(staticMode ? 1.0 : (0.78 + 0.44 * innerWave))
-                .opacity(staticMode ? 0.30 : (0.24 + 0.58 * innerWave))
-
-            ZStack {
-                NexAgentCompanionBodyShape()
-                    .fill(LinearGradient(colors: [Color(hex: 0x38BA72), Color(hex: 0x097246)], startPoint: UnitPoint(x: 0.29, y: 0.17), endPoint: UnitPoint(x: 0.68, y: 0.85)))
-                HStack(spacing: size * (68.0 / 512.0)) {
-                    Capsule(style: .continuous)
-                        .fill(Color(hex: 0xF4FFF6))
-                        .frame(width: max(1.6, size * (43.0 / 512.0)), height: max(3.2, size * (82.0 / 512.0)))
-                    Capsule(style: .continuous)
-                        .fill(Color(hex: 0xF4FFF6))
-                        .frame(width: max(1.6, size * (43.0 / 512.0)), height: max(3.2, size * (82.0 / 512.0)))
-                }
-                .scaleEffect(x: 1.0, y: eyes.scaleY)
-                .offset(x: size * (-4.5 / 512.0) + eyes.dx, y: size * (-3.0 / 512.0))
+        let moving = !reduceMotion && isEnabled && scenePhase == .active
+        AgentAvatar(appearance: appearance, state: .thinking, size: size, animated: moving, showsBadge: false)
+            .scaleEffect(moving ? (lifted ? 1.03 : 0.96) : 1)
+            .offset(y: moving ? (lifted ? -1.6 : 0.8) : 0)
+            .background {
+                Circle()
+                    .fill(RadialGradient(colors: [appearance.accent, .clear], center: .center,
+                                         startRadius: 0, endRadius: size * 0.68))
+                    .frame(width: size + 8, height: size + 8)
+                    .scaleEffect(moving ? (lifted ? 1.22 : 0.78) : 1)
+                    .opacity(moving ? (lifted ? 0.28 : 0.10) : 0.18)
             }
-            .frame(width: size, height: size)
-            .scaleEffect(staticMode ? 1.0 : (0.96 + 0.07 * wave))
-            .offset(y: staticMode ? 0 : (0.8 - 2.4 * wave))
-        }
-        .frame(width: size, height: size)
+            .animation(moving ? .easeInOut(duration: 1.3).repeatForever(autoreverses: true) : nil, value: lifted)
+            .onChange(of: moving, initial: true) { _, active in lifted = active }
     }
 }
 
@@ -511,13 +443,7 @@ struct AgentWorkingRow: View {
                     }
                 }
             } else {
-                if paused {
-                    NexAgentCompanionThinking(size: 23, staticMode: true, time: 0)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                        NexAgentCompanionThinking(size: 23, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                    }
-                }
+                ThinkingAvatar(appearance: .plush(.green), size: 23)
             }
             LiveWorkingCommandText(text: label)
         }
@@ -529,98 +455,16 @@ struct AgentWorkingRow: View {
     }
 }
 
-/// NexBot blue companion with attentive blink and subtle thinking glance (Option A).
-private struct NexBotCompanionThinking: View {
-    let size: CGFloat
-    let staticMode: Bool
-    let time: TimeInterval
-    @Environment(\.colorScheme) private var scheme
-
-    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
-        let t = min(1, max(0, (x - edge0) / (edge1 - edge0)))
-        return t * t * (3 - 2 * t)
-    }
-
-    private func evalEyes(_ p: Double) -> (dx: Double, scaleY: Double) {
-        if staticMode { return (0, 1) }
-        var scaleY = 1.0
-        if p >= 0.28 && p < 0.33 {
-            scaleY = 1.0 - 0.88 * smoothstep(0.28, 0.33, p)
-        } else if p >= 0.33 && p < 0.38 {
-            scaleY = 0.12 + 0.88 * smoothstep(0.33, 0.38, p)
-        }
-        var dx = 0.0
-        if p >= 0.55 && p < 0.68 {
-            dx = 18.0 * smoothstep(0.55, 0.68, p)
-        } else if p >= 0.68 && p < 0.82 {
-            dx = 18.0 - 32.0 * smoothstep(0.68, 0.82, p)
-        } else if p >= 0.82 && p < 0.94 {
-            dx = -14.0 + 14.0 * smoothstep(0.82, 0.94, p)
-        }
-        return (dx / 512.0 * size, scaleY)
-    }
-
-    var body: some View {
-        let pBody = (time / 2.6).truncatingRemainder(dividingBy: 1.0)
-        let pInner = ((time - 0.22) / 2.6 + 10.0).truncatingRemainder(dividingBy: 1.0)
-        let pEyes = (time / 3.2).truncatingRemainder(dividingBy: 1.0)
-        let wave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pBody * 2.0 * .pi))
-        let innerWave = staticMode ? 0.5 : (0.5 - 0.5 * cos(pInner * 2.0 * .pi))
-        let eyes = evalEyes(pEyes)
-        let haloColor = scheme == .dark ? Color(hex: 0x6B9AFF) : Color(hex: 0x306CFF)
-
-        ZStack {
-            Circle()
-                .fill(RadialGradient(colors: [haloColor.opacity(scheme == .dark ? 0.30 : 0.24), .clear], center: .center, startRadius: 0, endRadius: size * 0.68))
-                .frame(width: size + 8, height: size + 8)
-                .scaleEffect(staticMode ? 1.0 : (0.78 + 0.44 * wave))
-                .opacity(staticMode ? 0.35 : (0.24 + 0.60 * wave))
-
-            Circle()
-                .fill(RadialGradient(colors: [Color(hex: 0x5285FF).opacity(0.16), .clear], center: .center, startRadius: 0, endRadius: size * 0.58))
-                .frame(width: size + 4, height: size + 4)
-                .scaleEffect(staticMode ? 1.0 : (0.78 + 0.44 * innerWave))
-                .opacity(staticMode ? 0.30 : (0.24 + 0.60 * innerWave))
-
-            ZStack {
-                NexAgentCompanionBodyShape()
-                    .fill(LinearGradient(colors: [Color(hex: 0x5285FF), Color(hex: 0x2859DC)], startPoint: UnitPoint(x: 0.29, y: 0.17), endPoint: UnitPoint(x: 0.68, y: 0.85)))
-                HStack(spacing: size * (68.0 / 512.0)) {
-                    Capsule(style: .continuous)
-                        .fill(Color(hex: 0xF2F6FF))
-                        .frame(width: max(1.6, size * (43.0 / 512.0)), height: max(3.2, size * (82.0 / 512.0)))
-                    Capsule(style: .continuous)
-                        .fill(Color(hex: 0xF2F6FF))
-                        .frame(width: max(1.6, size * (43.0 / 512.0)), height: max(3.2, size * (82.0 / 512.0)))
-                }
-                .scaleEffect(x: 1.0, y: eyes.scaleY)
-                .offset(x: size * (-4.5 / 512.0) + eyes.dx, y: size * (-3.0 / 512.0))
-            }
-            .frame(width: size, height: size)
-            .scaleEffect(staticMode ? 1.0 : (0.96 + 0.07 * wave))
-            .offset(y: staticMode ? 0 : (0.8 - 2.4 * wave))
-        }
-        .frame(width: size, height: size)
-    }
-}
-
-/// NexBot chat thinking row (Option A): attentive blue companion + Style 1 shimmer status text.
 struct NexBotThinkingRow: View {
-    let name: String
+    let bot: Bot?
+    let bots: [Bot]
     let phrase: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
+        let name = bot?.name ?? "Agent"
+        let appearance = bot.map { AgentAppearance.of($0, in: bots) } ?? .plush(.blue)
         HStack(spacing: 10) {
-            if reduceMotion || !isEnabled || scenePhase != .active {
-                NexBotCompanionThinking(size: 24, staticMode: true, time: 0)
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                    NexBotCompanionThinking(size: 24, staticMode: false, time: context.date.timeIntervalSinceReferenceDate)
-                }
-            }
+            ThinkingAvatar(appearance: appearance, size: 24)
             if !phrase.isEmpty {
                 LiveWorkingCommandText(text: phrase, mutedColor: Theme.muted, inkColor: Theme.foreground)
             }

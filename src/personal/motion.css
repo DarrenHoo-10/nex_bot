@@ -59,7 +59,8 @@
 .rk-workspace .workspace-brand.side-switch { gap: 6px; padding: 0; }
 .rk-workspace .side-switch .mode-switch { flex: 1; min-width: 0; }
 .rk-workspace .mode-switch > button { flex: 1; min-width: 0; height: 30px; padding: 0 8px; }
-.rk-workspace .mode-switch .nex-brand-mark { width: 16px; height: 16px; flex: none; }
+.mode-switch > button[aria-pressed="true"] .workspace-tab-plush { transform: scale(1.06); }
+.mode-switch > button[aria-pressed="false"] .workspace-tab-plush { opacity: 0.8; filter: saturate(0.84); }
 .rk-workspace .mode-badge {
   display: inline-grid;
   place-items: center;

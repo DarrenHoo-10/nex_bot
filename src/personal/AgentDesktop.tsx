@@ -8,7 +8,7 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicContextSubtitle, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
-import { createContext, lazy, memo, startTransition, Suspense, useId, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
+import { createContext, lazy, memo, startTransition, Suspense, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
 import { BOTTOM_FOLLOW_THRESHOLD, useTranscriptScroll } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
@@ -38,8 +38,8 @@ import { ProviderSettings } from "./ProviderSettings";
 import { AvatarPicker, UserAvatarPicker } from "./components/AvatarPicker";
 import { UserAvatarProvider } from "./components/UserAvatar";
 import { CreateHubDialog, type CreateHubMode } from "./components/CreateHubDialog";
-import { firstCreatedBotId } from "./avatars/appearance";
-import { AgentAvatar as Avatar } from "./components/AgentAvatar";
+import { appearanceOf, firstCreatedBotId } from "./avatars/appearance";
+import { AgentAvatar as Avatar, ThinkingAvatar } from "./components/AgentAvatar";
 import { OnboardingChecklist } from "./components/OnboardingChecklist";
 import type { TodoItem } from "../../shared/personal-todos";
 import { shanghaiDate, untilShanghaiMidnight } from "./todo/calendar-model";
@@ -339,34 +339,13 @@ function historyWindowPath(bot: string, conversation: string | undefined, cursor
 const latestCursor = (at = Date.now()): HistoryCursor => ({ before: Number.MAX_SAFE_INTEGER, at });
 const afterMessage = (last: RecordRow | undefined): HistoryCursor => ({ after: Number(last?.seq ?? 0), at: Number(last?.created_at ?? 0) });
 
-const NEXBOT_COMPANION_PATH =
-  "M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z";
-
-/** NexBot Option A thinking indicator: attentive blue companion blink/glance + Style 1 shimmer status text. */
-function NexBotProcessingRow({ name, phrase }: { name: string; phrase: string }) {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "nb";
+function NexBotProcessingRow({ bot, bots, phrase }: { bot?: RecordRow; bots: RecordRow[]; phrase: string }) {
+  const name = str(bot?.name) || "Agent";
+  const appearance = appearanceOf(bot, firstCreatedBotId(bots));
   return (
     <article className="message assistant processing-message">
       <div className="nb-processing-row" role="status" aria-label={`${name} 正在处理消息`}>
-        <div className="nb-processing-companion" aria-hidden="true">
-          <span className="nb-companion-halo" />
-          <span className="nb-companion-halo-inner" />
-          <span className="nb-companion-mark">
-            <svg viewBox="0 0 512 512" focusable="false">
-              <defs>
-                <linearGradient id={`${uid}-blue`} x1="150" y1="85" x2="346" y2="435" gradientUnits="userSpaceOnUse">
-                  <stop stopColor="#5285FF" />
-                  <stop offset="1" stopColor="#2859DC" />
-                </linearGradient>
-              </defs>
-              <path fill={`url(#${uid}-blue)`} d={NEXBOT_COMPANION_PATH} />
-              <g className="nb-companion-eyes" fill="#F2F6FF">
-                <rect x="174" y="212" width="43" height="82" rx="21.5" />
-                <rect x="285" y="212" width="43" height="82" rx="21.5" />
-              </g>
-            </svg>
-          </span>
-        </div>
+        <ThinkingAvatar appearance={appearance} size={24}/>
         <span className="nb-processing-cmd-viewport" title={phrase}>
           <span key={phrase} className="processing-caption nb-processing-cmd">
             {phrase}
@@ -2412,7 +2391,7 @@ export function AgentDesktop() {
           })}
           {/* The reply's opening words come first, then the plan they introduce. */}
           {livePlans.map((plan) => <NexBotPlan key={plan.callId} plan={plan} onError={setError}/>)}
-          {processing && !livePlans.length ? <NexBotProcessingRow name={str(bot?.name) || "Agent"} phrase={tasks[0] ? taskPhrase(tasks[0]) : "正在发送…"} /> : null}
+          {processing && !livePlans.length ? <NexBotProcessingRow bot={displayBot} bots={state.bots} phrase={tasks[0] ? taskPhrase(tasks[0]) : "正在发送…"} /> : null}
           </div>
         </div>
         </ImageGalleryContext.Provider>

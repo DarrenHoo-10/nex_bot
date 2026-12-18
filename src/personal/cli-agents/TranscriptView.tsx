@@ -1,3 +1,4 @@
+import { ThinkingAvatar } from "../components/AgentAvatar";
 import { FailureNotice } from "../components/FailureNotice";
 import { createPortal } from "react-dom";
 import { formatWorkDuration } from "../components/MoreContent";
@@ -311,28 +312,6 @@ function GeminiSparkleSvg() {
   );
 }
 
-const NEXAGENT_COMPANION_PATH =
-  "M64 267C64 153 138 78 249 78C291 78 330 91 360 111C382 104 402 85 419 64C430 100 427 138 413 166C438 194 450 230 448 271C444 378 367 440 257 440C143 440 64 382 64 267Z";
-
-function NexAgentCompanionSvg() {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "na";
-  return (
-    <svg viewBox="0 0 512 512" focusable="false">
-      <defs>
-        <linearGradient id={`${uid}-g`} x1="150" y1="85" x2="346" y2="435" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#38BA72" />
-          <stop offset="1" stopColor="#097246" />
-        </linearGradient>
-      </defs>
-      <path fill={`url(#${uid}-g)`} d={NEXAGENT_COMPANION_PATH} />
-      <g className="na-companion-eyes" fill="#F4FFF6">
-        <rect x="174" y="212" width="43" height="82" rx="21.5" />
-        <rect x="285" y="212" width="43" height="82" rx="21.5" />
-      </g>
-    </svg>
-  );
-}
-
 /** Concise one-line description of what the agent is currently executing in the active turn. */
 export function liveWorkingCommand(items: readonly CliItem[]): string | undefined {
   let latestItem: CliItem | undefined;
@@ -373,12 +352,11 @@ function LiveWorkingCommand({ text }: { text: string }) {
 export function WorkingRow({ engine, label, command, byline, preview, onOpen }: {
   engine?: CliEngine; label: string; command?: string; byline: boolean; preview?: string; onOpen?(): void;
 }) {
-  const activeEngine = engine ?? "claude";
   const displayCommand = command?.trim() || label;
   const openFile = useSessionFileOpener();
   return (
-    <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={activeEngine}>
-      {byline ? <div className="na-byline"><HarnessMark agentId={activeEngine} /><b>{engine ? AGENT_LABEL[engine] : "助手"}</b></div> : null}
+    <div className="cli-msg is-assistant na-working" data-testid="cli-working" data-engine={engine}>
+      {byline ? <Byline engine={engine}/> : null}
       {preview && (
         <div className="na-working-preview markdown">
           <Suspense fallback={<p className="cli-plain">{preview}</p>}>
@@ -388,7 +366,7 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
       )}
       <button type="button" className="na-working-indicator" aria-label={onOpen ? "执行详情" : displayCommand}
         title={onOpen ? "执行详情" : undefined} disabled={!onOpen} onClick={onOpen}>
-        <HarnessWorking engine={activeEngine} label={label}/>
+        <HarnessWorking engine={engine} label={label}/>
         {displayCommand ? <LiveWorkingCommand text={displayCommand} /> : null}
         {onOpen && <ChevronRight size={13} aria-hidden="true"/>}
       </button>
@@ -397,11 +375,10 @@ export function WorkingRow({ engine, label, command, byline, preview, onOpen }: 
 }
 
 /** Each harness keeps its own working animation, also used in the head of a running plan card. */
-export function HarnessWorking({ engine, label }: { engine: CliEngine; label: string }) {
-  const activeEngine = engine;
+export function HarnessWorking({ engine, label }: { engine?: CliEngine; label: string }) {
   return (
     <>
-        {activeEngine === "claude" ? (
+        {engine === "claude" ? (
           <span className="na-working-dots" data-kind="claude-ember" role="status" aria-label={label}>
             <span className="na-claude-halo" aria-hidden="true" />
             <span className="na-claude-halo-inner" aria-hidden="true" />
@@ -411,7 +388,7 @@ export function HarnessWorking({ engine, label }: { engine: CliEngine; label: st
               </svg>
             </span>
           </span>
-        ) : activeEngine === "codex" ? (
+        ) : engine === "codex" ? (
           <span className="na-working-dots" data-kind="codex-step" role="status" aria-label={label}>
             <span className="na-codex-halo" aria-hidden="true" />
             <span className="na-codex-halo-inner" aria-hidden="true" />
@@ -421,7 +398,7 @@ export function HarnessWorking({ engine, label }: { engine: CliEngine; label: st
               </svg>
             </span>
           </span>
-        ) : activeEngine === "agy" ? (
+        ) : engine === "agy" ? (
           <span className="na-working-dots" data-kind="agy-gemini" role="status" aria-label={label}>
             <span className="na-agy-halo" aria-hidden="true" />
             <span className="na-agy-halo-inner" aria-hidden="true" />
@@ -431,11 +408,7 @@ export function HarnessWorking({ engine, label }: { engine: CliEngine; label: st
           </span>
         ) : (
           <span className="na-working-dots" data-kind="nexagent-companion" role="status" aria-label={label}>
-            <span className="na-companion-halo" aria-hidden="true" />
-            <span className="na-companion-halo-inner" aria-hidden="true" />
-            <span className="na-companion-mark" aria-hidden="true">
-              <NexAgentCompanionSvg />
-            </span>
+            <ThinkingAvatar appearance={{ kind: "plush", id: "green" }} size={23}/>
           </span>
         )}
     </>
@@ -1335,7 +1308,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
   if (liveTurn && livePlan) {
     renderedRows.splice(streamEnd ?? renderedRows.length, 0, <LiveTurnPlan key="local:plan" plan={livePlan} title={turnPlanTitle(liveTurn, "本轮任务")}
       startedAt={liveTurn.info.startedAt} activity={workingCommand} onStop={onStop}
-      mark={<HarnessWorking engine={engine ?? "claude"} label={working?.label ?? "运行中"}/>}/>);
+      mark={<HarnessWorking engine={engine} label={working?.label ?? "运行中"}/>}/>);
   }
   const [imageGallery, setImageGallery] = useState<{ items: LightboxImageItem[]; index: number } | null>(null);
   useEffect(() => { setImageGallery(null); }, [sessionKey]);

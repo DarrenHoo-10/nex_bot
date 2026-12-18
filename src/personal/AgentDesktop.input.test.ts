@@ -457,6 +457,22 @@ describe("Personal composer (Web, Electron and Android WebView)", () => {
     expect(container.textContent).toContain("已有结果");
   });
 
+  it.each([
+    { kind: "plush", id: "iris", src: "/companions/plush/iris.webp" },
+    { kind: "custom", id: "bot-photo-42", src: "/api/bots/avatars/bot-photo-42" },
+  ])("uses the active bot's $kind avatar while processing", async ({ kind, id, src }) => {
+    state = {
+      ...state,
+      bots: [{ ...state.bots[0], appearance_json: JSON.stringify({ kind, id }) }],
+      tasks: [{ id: "t1", bot_id: "agent", origin: "owner", status: "running" }],
+    };
+    await act(async () => { sources[0].emit("change", sync); await new Promise(resolve => setTimeout(resolve, 200)); });
+    const row = container.querySelector(".processing-message");
+    expect(row?.querySelector(".agent-glyph")?.getAttribute("data-avatar")).toBe(id);
+    expect(row?.querySelector("img")?.getAttribute("src")).toBe(src);
+    expect(row?.querySelector(".companion-badge")).toBeNull();
+  });
+
   it("keeps the processing row until the finished task's reply is ready to commit", async () => {
     state = { ...state, tasks: [{ id: "t1", bot_id: "agent", origin: "owner", status: "running" }] };
     await act(async () => { sources[0].emit("change", sync); await new Promise(resolve => setTimeout(resolve, 200)); });

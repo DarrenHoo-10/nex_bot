@@ -366,17 +366,6 @@ struct StreamingRow: View {
     }
 }
 
-/// Attentive blue companion thinking indicator (Option A) with Style 1 shimmer status text.
-struct ThinkingIndicator: View {
-    let name: String
-    let phrase: String
-    var workspace: WorkspaceStore?
-    var bot: Bot?
-    var body: some View {
-        NexBotThinkingRow(name: name, phrase: phrase.isEmpty ? "正在处理…" : phrase)
-    }
-}
-
 /// The tool-activity capsule (icons, `N 项操作`, red `· M 项失败`); tap to list the steps, tap a step to open its details in the detail 工作 tab.
 struct ToolStepsRow: View {
     let steps: [ToolStep]

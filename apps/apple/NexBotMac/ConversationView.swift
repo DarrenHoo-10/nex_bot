@@ -563,7 +563,7 @@ private struct MessageList: View {
                     }
                     if processing {
                         NexBotThinkingRow(
-                            name: bot?.name ?? "Agent",
+                            bot: bot, bots: workspace.bots,
                             phrase: tasks.isEmpty ? "正在发送…" : ToolLabels.taskPhrase(tasks.first)
                         )
                         .padding(.top, 14)

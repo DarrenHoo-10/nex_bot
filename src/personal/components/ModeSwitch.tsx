@@ -1,7 +1,7 @@
 // Bot | Agent at the top of the persistent sidebar (desktop main navigation since 2026-12-16).
 // Collapsed, it stands upright with marks only. Counts show on the mode you are not in.
 // Choosing the current mode again leaves Settings or 待办 for that mode's chat, like a tab.
-import { BrandMark } from "./BrandMark";
+import { PlushTabMark } from "./WorkspaceTabs";
 import { cn } from "../ui/cn";
 import { SegmentedControl, type SegmentOption } from "../ui/motion";
 
@@ -20,12 +20,12 @@ export function ModeSwitch({ active, botUnread, agentWaiting, compact = false, o
     {
       value: "bot", title: compact ? "Bot" : undefined, data: { "data-tab": "bot" },
       ariaLabel: showBot ? `Bot，${botUnread} 条未读` : "Bot",
-      label: <><BrandMark size={16}/>{compact ? null : <span>Bot</span>}{showBot ? <span className="mode-badge">{compact ? "" : count(botUnread)}</span> : null}</>,
+      label: <><PlushTabMark variant="bot" size={16}/>{compact ? null : <span>Bot</span>}{showBot ? <span className="mode-badge">{compact ? "" : count(botUnread)}</span> : null}</>,
     },
     {
       value: "agent", title: compact ? "Agent" : undefined, data: { "data-tab": "agent" },
       ariaLabel: showAgent ? `Agent，${agentWaiting} 个等你处理` : "Agent",
-      label: <><BrandMark size={16} agent/>{compact ? null : <span>Agent</span>}{showAgent ? <span className="mode-badge" data-testid="cli-waiting">{compact ? "" : count(agentWaiting)}</span> : null}</>,
+      label: <><PlushTabMark variant="agent" size={16}/>{compact ? null : <span>Agent</span>}{showAgent ? <span className="mode-badge" data-testid="cli-waiting">{compact ? "" : count(agentWaiting)}</span> : null}</>,
     },
   ];
   return (
