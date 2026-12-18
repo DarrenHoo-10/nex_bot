@@ -330,12 +330,13 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         await refreshQueue();
         return;
       }
-      setGuides(list => list.map(row => row.id === id ? { ...row, uncertain: false,
+      setGuides(list => list.map(row => row.id === id ? { ...row,
         accepted: result.entry.status === "sent" || result.entry.status === "confirmed" } : row));
     } catch (error) {
-      const uncertain = error instanceof CliApiError && (!error.status || error.code === "unknown" || error.status >= 500);
-      setGuides(previous => uncertain ? previous.map(row => row.id === id ? { ...row, uncertain: true } : row) : previous.filter(row => row.id !== id));
-      if (uncertain) void refreshQueue();
+      // A lost request can leave the original version pending. Never let the
+      // optimistic guide hide its controls, even if refreshing also fails.
+      setGuides(previous => previous.filter(row => row.id !== id));
+      void refreshQueue();
       setQueueError(cliErrorText(error));
     }
   }
@@ -585,10 +586,9 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     return result;
   }
   const managedTerminal = shown.liveIn === "nexbot" && !!shown.terminal;
-  // The inline editor already owns a pending revision. Keep queue pause controls
-  // available, without showing a second bubble for the same uncertain send.
+  // The inline editor owns in-flight revisions. Uncertain ones still need a withdrawal control.
   const chatEntries = useMemo(() => effectiveQueue?.entries.filter(entry =>
-    !entry.revisesMessageId || entry.status === "pending" || entry.status === "failed"), [effectiveQueue]);
+    !entry.revisesMessageId || entry.status === "pending" || entry.status === "failed" || entry.status === "uncertain"), [effectiveQueue]);
   const canRegenerate = !compact && !review && !compactOutstanding && !effectiveQueue?.paused && shown.online &&
     features?.includes("regenerate") && (managedTerminal || managedProtocol || shown.sendVia === "daemon" ||
       (shown.engine === "claude" && shown.sendVia === "inbox"));

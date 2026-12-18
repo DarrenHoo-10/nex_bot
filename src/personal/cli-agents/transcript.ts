@@ -344,7 +344,6 @@ export interface GuideMessage {
   id: string;
   text: string;
   at: number;
-  uncertain?: boolean;
   accepted?: boolean;
   known: ReadonlySet<string>;
   tail?: Extract<CliItem, {kind: "assistant"}>;

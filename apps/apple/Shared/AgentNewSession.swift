@@ -676,7 +676,7 @@ struct AgentNewSessionPage: View {
         .sheet(isPresented: $managingAccounts) {
             if let dev = device {
                 CliAccountManagerSheet(
-                    client: client ?? model.currentClient(),
+                    client: client ?? model.currentClient,
                     deviceId: dev.id,
                     deviceName: dev.name,
                     model: model,

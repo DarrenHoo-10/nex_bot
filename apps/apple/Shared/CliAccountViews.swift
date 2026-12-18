@@ -645,7 +645,7 @@ struct AgentInspectorAccountRow: View {
             }
             .sheet(isPresented: $managing) {
                 if let dev = model.device(session.deviceId) {
-                    CliAccountManagerSheet(client: model.currentClient(), deviceId: dev.id, deviceName: dev.name, model: model)
+                    CliAccountManagerSheet(client: model.currentClient, deviceId: dev.id, deviceName: dev.name, model: model)
                 }
             }
             .alert(

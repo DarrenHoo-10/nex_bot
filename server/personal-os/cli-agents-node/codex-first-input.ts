@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { CodexInputBlock } from "../codex-delivery.ts";
@@ -26,6 +27,16 @@ function idleStatus(rows: string[], cols: number): boolean {
   return IDLE_STATUS.test(rows.map((line) => line.trimStart()).join(" "));
 }
 
+function composerFooter(footer: string[], cols: number): boolean {
+  const last = footer.pop();
+  if (!last) return false;
+  const withoutBadge = last.replace(WARNING_BADGE, "");
+  if (withoutBadge) footer.push(withoutBadge);
+  const shortcuts = SHORTCUTS.test(footer.at(-1)?.trimStart() ?? "");
+  if (shortcuts) footer.pop();
+  return footer.length ? idleStatus(footer, cols) : shortcuts;
+}
+
 type ComposerCheck = { frame: string } | { frame: null; reason: CodexInputBlock };
 
 export function inspectCodexComposer(screen: string, cols: number, mode: "idle" | "working" = "idle"): ComposerCheck {
@@ -39,17 +50,8 @@ export function inspectCodexComposer(screen: string, cols: number, mode: "idle" 
   if (box < 0) return { frame: null, reason: "unrecognized" };
   if (!EMPTY_COMPOSER.test(lines[box])) return { frame: null, reason: "draft" };
 
-  const footer = lines.slice(box + 1);
-  const last = footer.pop();
-  if (!last) return { frame: null, reason: "unrecognized" };
-  const withoutBadge = last.replace(WARNING_BADGE, "");
-  if (withoutBadge) footer.push(withoutBadge);
-  const shortcuts = SHORTCUTS.test(footer.at(-1)?.trimStart() ?? "");
-  if (shortcuts) footer.pop();
-
-  // Only known footer rows may follow an empty box. Never skip intervening text:
-  // a multiline draft can itself start with the placeholder or contain a status line.
-  if (footer.length ? !idleStatus(footer, cols) : !shortcuts) return { frame: null, reason: "unrecognized" };
+  // A multiline draft can itself start with the placeholder or contain a status line.
+  if (!composerFooter(lines.slice(box + 1), cols)) return { frame: null, reason: "unrecognized" };
   return { frame: lines.slice(box).join("\n") };
 }
 
@@ -57,54 +59,47 @@ export function codexEmptyComposer(screen: string, cols: number, mode: "idle" | 
   return inspectCodexComposer(screen, cols, mode).frame;
 }
 
-/** Confirms that the live Codex composer still holds the exact prompt we just pasted
- * (e.g. when Windows ConPTY + Codex PasteBurst turns the trailing Enter into a newline),
- * with no dialog, selection mode, or foreign draft present. */
+// Only join a physical wrap when the preceding row fills the terminal. Ambiguous
+// cell widths (tabs, combining sequences, emoji) cannot establish a wrap.
+function reachesMargin(row: string, cols: number): boolean {
+  let cells = 2;
+  for (const ch of row.slice(2)) {
+    if (/^[ -~]$/.test(ch)) cells++;
+    else if (/^[\u3000-\u303e\u3041-\u3096\u30a1-\u30ff\u3400-\u9fff\uac00-\ud7a3\uff01-\uff60]$/u.test(ch)) cells += 2;
+    else return false;
+  }
+  return cells === cols;
+}
+
+/** PasteBurst can leave the submitted Enter as a trailing newline. All other
+ * user content, including blank lines and indentation, must still be present. */
 export function codexComposerContainsDraft(screen: string, cols: number, text: string, mode: "idle" | "working" = "idle"): boolean {
-  void cols;
-  const lines = screen.split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
+  const expected = text.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  if (!expected.trim() || !Number.isInteger(cols) || cols <= 2) return false;
+  const lines = screen.trimEnd().split(/\r?\n/);
   const box = lines.findLastIndex((line) => line.startsWith("›"));
-  const bottom = lines.slice(-12).join("\n");
-  if (SELECTION.test(bottom)) return false;
-  if (DIALOG.test(bottom)) return false;
-  if (mode === "idle" && /esc to interrupt/i.test(bottom)) return false;
-  if (box < 0 || EMPTY_COMPOSER.test(lines[box])) return false;
+  if (box < 0 || !lines[box].startsWith("› ") || EMPTY_COMPOSER.test(lines[box])) return false;
+  const bottom = lines.filter(line => line.trim()).slice(-12).join("\n");
+  if (SELECTION.test(bottom) || DIALOG.test(bottom) || (mode === "idle" && /esc to interrupt/i.test(bottom))) return false;
 
-  const isShortcuts = (line: string) => SHORTCUTS.test(line.replace(WARNING_BADGE, "").trimStart());
-  const isStatusHeader = (line: string) => IDLE_STATUS.test(line.replace(WARNING_BADGE, "").trimStart());
+  let end = Math.max(box + 1, lines.length - 6);
+  while (end < lines.length && !composerFooter(lines.slice(end).map(line => line.trimEnd()), cols)) end++;
+  if (end === lines.length || lines.slice(end).some(line => /^\s*\d+[.)]\s/.test(line))) return false;
+  while (end > box + 1 && (lines[end - 1] === "" || lines[end - 1] === "  ")) end--;
 
-  const tailStart = Math.max(box + 1, lines.length - 5);
-  let footerAnchor = -1;
-  for (let i = lines.length - 1; i >= tailStart; i--) {
-    if (isShortcuts(lines[i]) || isStatusHeader(lines[i])) {
-      footerAnchor = i;
-      break;
+  let offset = 0;
+  for (let i = box; i < end; i++) {
+    const row = lines[i];
+    if (i > box) {
+      if (row && !row.startsWith("  ")) return false;
+      if (expected[offset] === "\n") offset++;
+      else if (row.length <= 2 || !reachesMargin(lines[i - 1], cols)) return false;
     }
+    const content = row.slice(2);
+    if (!expected.startsWith(content, offset)) return false;
+    offset += content.length;
   }
-  if (footerAnchor < 0) return false;
-
-  let footerStart = footerAnchor;
-  if (isShortcuts(lines[footerAnchor])) {
-    const statusLimit = Math.max(box + 1, footerAnchor - 4);
-    for (let start = footerAnchor - 1; start >= statusLimit; start--) {
-      if (isStatusHeader(lines[start])) {
-        footerStart = start;
-        break;
-      }
-    }
-  }
-
-  // A numbered picker or dialog below the composer status bar vetoes Enter recovery.
-  if (lines.slice(footerStart).some(line => /^\s*\d+[.)]\s/.test(line))) return false;
-
-  const draftLines = lines.slice(box, footerStart);
-  if (!draftLines.length) return false;
-  const compact = (value: string) => value.replace(/\s+/gu, "");
-  const draftCompact = compact([draftLines[0].replace(/^›/, ""), ...draftLines.slice(1)].join(""));
-  const sentCompact = compact(text);
-  if (!draftCompact || !sentCompact) return false;
-  if (draftCompact === sentCompact) return true;
-  return draftCompact.length >= Math.min(sentCompact.length, 24) && sentCompact.includes(draftCompact);
+  return offset === expected.length;
 }
 
 /** A read-only receipt on the exact rollout discovered for the native id. Hold
@@ -115,9 +110,11 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
   let handle: FileHandle | undefined;
   try {
     handle = await open(file, "r");
-    const start = (await handle.stat()).size;
+    const { size: start, dev, ino } = await handle.stat();
     const rollout = handle;
     let pos = start;
+    let cleanEof = false;
+    let malformed = false;
     let partial: Buffer = Buffer.alloc(0);
     let settled: "confirmed" | "turn_changed" | null = null;
     const chunk = Buffer.allocUnsafe(64 * 1024);
@@ -125,11 +122,15 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
       if (settled) return settled;
       // This is a receipt, not another history reader. An unexpectedly large
       // or unrecognised record yields unconfirmed; never send a second time.
+      cleanEof = false;
       for (;;) {
         if (pos - start >= 4 * 1024 * 1024) return "timeout";
         const { bytesRead } = await rollout.read(chunk, 0, chunk.length, pos);
         if (!bytesRead) {
-          if (Date.now() >= until) return "timeout";
+          if (Date.now() >= until) {
+            cleanEof = !malformed && !partial.length;
+            return "timeout";
+          }
           await delay(Math.min(150, Math.max(1, until - Date.now())));
           continue;
         }
@@ -138,6 +139,10 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
         const end = data.lastIndexOf(10);
         if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
           const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread);
+          if (match === "malformed") {
+            malformed = true;
+            continue;
+          }
           if (match === "turn_changed") {
             settled = "turn_changed";
             return "turn_changed";
@@ -148,10 +153,17 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
           }
         }
         partial = data.subarray(end + 1);
+        if (Date.now() >= until) return "timeout";
       }
     };
     return {
       close: () => rollout.close(),
+      // The final key guard must not yield between checking for new records and writing.
+      unchangedAtEof(): boolean {
+        if (settled || !cleanEof) return false;
+        const current = statSync(file, { throwIfNoEntry: false });
+        return !!current && current.dev === dev && current.ino === ino && current.size === pos;
+      },
       poll,
       async confirmed(text: string, until: number, activeThread?: string): Promise<boolean> {
         return (await poll(text, until, activeThread)) === "confirmed";
@@ -163,7 +175,7 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
   }
 }
 
-function matchesCodexInput(line: string, text: string, thread: string | undefined, steer: boolean): boolean | "turn_changed" {
+function matchesCodexInput(line: string, text: string, thread: string | undefined, steer: boolean): boolean | "turn_changed" | "malformed" {
   try {
     const { type, payload } = JSON.parse(line);
     if (type !== "event_msg") return false;
@@ -185,8 +197,10 @@ function matchesCodexInput(line: string, text: string, thread: string | undefine
       content = parts.join("\n");
     }
     if (typeof content !== "string") return "turn_changed";
-    return content.replace(/\r\n/g, "\n").trimEnd() === text.replace(/\r\n/g, "\n").trimEnd() ? true : "turn_changed";
+    const received = content.replace(/\r\n/g, "\n");
+    const expected = text.replace(/\r\n/g, "\n");
+    return received === expected || received === `${expected}\n` ? true : "turn_changed";
   } catch {
-    return false;
+    return "malformed";
   }
 }

@@ -77,13 +77,14 @@ describe("Codex pasted draft verification", () => {
     "  本地图片：C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\nexbot-attachments\\codex-01a2",
     "  a7431bcda4b0\\ab134016-cb90-4be7-8945-06953daad92c.webp",
     "",
-    "  GPT-6.3-Astra xhigh · D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\nexag",
-    "  NexAgent 新会话 · 1bcda4b0",
+    "  GPT-6.3-Astra xhigh · work · NexAgent 新会话 · 1bcda4b0",
   ];
 
   it("matches a multiline image prompt stuck in the composer with or without shortcuts footer", () => {
-    expect(codexComposerContainsDraft(stuckLines.join("\n"), 80, imagePrompt, "working")).toBe(true);
-    expect(codexComposerContainsDraft([...stuckLines, hints].join("\n"), 80, imagePrompt, "working")).toBe(true);
+    const cols = stuckLines[3].length + "本地图片：".length;
+    expect(codexComposerContainsDraft(stuckLines.join("\n"), cols, imagePrompt, "working")).toBe(true);
+    expect(codexComposerContainsDraft([...stuckLines, hints].join("\r\n"), cols, imagePrompt, "working")).toBe(true);
+    expect(codexComposerContainsDraft(stuckLines.join("\n"), cols + 1, imagePrompt, "working")).toBe(false);
   });
 
   it("matches a prompt that contains its own numbered list", () => {
@@ -95,6 +96,12 @@ describe("Codex pasted draft verification", () => {
   it.each([
     ["empty placeholder", [prompt, status, hints], "same", "working"],
     ["foreign draft", ["› unrelated local draft", status, hints], "same", "working"],
+    ["edited prefix only", ["› review every pending change", status], "review every pending change\ndo not push", "working"],
+    ["edited suffix only", ["› review every pending change", status], "do not push\nreview every pending change", "working"],
+    ["removed space", ["› gitpush", status], "git push", "working"],
+    ["changed indentation", ["› if ok:", "  work()", status], "if ok:\n  work()", "working"],
+    ["removed blank line", ["› first", "  second", status], "first\n\nsecond", "working"],
+    ["new text below footer", ["› same", status, "  more text"], "same", "working"],
     ["picker below composer", ["› same", status, "  1. Trust and continue", hints], "same", "working"],
     ["approval overlay", ["› same", status, hints, "Enter to confirm · Esc to cancel"], "same", "working"],
     ["selection mode", ["Text selection · Enter to copy · Esc to cancel", "› same", status, hints], "same", "working"],
@@ -138,8 +145,15 @@ describe("Codex receipt boundary", () => {
       const receipt = await codexReceipt(file, "target");
       try {
         expect(await receipt?.poll("line1\nline2", Date.now() + 30, "target")).toBe("timeout");
-        await appendFile(file, user("line1\nline2\n"));
+        expect(receipt?.unchangedAtEof()).toBe(true);
+        const record = user("line1\nline2\n");
+        await appendFile(file, record.slice(0, -1));
+        expect(receipt?.unchangedAtEof()).toBe(false);
+        expect(await receipt?.poll("line1\nline2", Date.now() + 30, "target")).toBe("timeout");
+        expect(receipt?.unchangedAtEof()).toBe(false);
+        await appendFile(file, "\n");
         expect(await receipt?.poll("line1\nline2", Date.now() + 200, "target")).toBe("confirmed");
+        expect(receipt?.unchangedAtEof()).toBe(false);
       } finally { await receipt?.close(); }
     } finally { await rm(root, { recursive: true, force: true }); }
   });

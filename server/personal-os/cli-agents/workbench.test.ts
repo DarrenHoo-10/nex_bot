@@ -164,6 +164,9 @@ describe("regenerate a live prompt", () => {
     device.onOp = () => ({ ok: false, error: { code: "unknown" } });
     const { data } = await f.call("cli-agents/regenerate", input);
     expect(data.status).toBe("uncertain");
+    device.turn("live", 1);
+    await until(() => f.app.cliHub.lastTurn(key)?.turn === 1);
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries[0]?.status).toBe("uncertain");
     f.app.cliHub.fromDevice(device.id, { type: "cli.reply", opId: data.operationId, ok: false, error: { code: "turn_changed" } });
     expect((await f.call("cli-agents/regenerate", input)).data.status).toBe("withdrawn");
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries.some(entry => entry.id === data.messageId)).toBe(false);
@@ -684,6 +687,7 @@ describe("uncertain outcomes", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(key)).toMatchObject({ paused: true, pauseReason: "uncertain" });
     reply({ ok: true, result: { ...unconfirmed, nativeQueued: true } });
     expect(entry()?.status).toBe("sent");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
     expect((await f.call("cli-agents/send", request)).data).toMatchObject({ status: "sent", nativeQueued: true, delivery: "unconfirmed" });
     expect(device.ops("send")).toHaveLength(1);
   });
@@ -721,7 +725,15 @@ describe("uncertain outcomes", () => {
     // a second queued entry stays behind the uncertain head
     const next = await f.call("cli-agents/send", { key, text: "排队的", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
     expect(next.data.queued).toBe(true);
-    await wait(60);
+    device.turn("u1", 9);
+    device.sessions([runningWire("u1", { state: "waiting" })]);
+    device.sessions([runningWire("u1", { state: "running" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "running");
+    device.sessions([runningWire("u1", { state: "idle" })]);
+    await until(() => f.app.cliHub.session(key)?.state === "idle");
+    const retained = f.app.cliWorkbench.queueForSessionKey(key)!;
+    expect(retained).toMatchObject({ paused: true, pauseReason: "uncertain" });
+    expect(retained.entries.map(entry => entry.status)).toEqual(["uncertain", "pending"]);
     expect(device.ops("send")).toHaveLength(1);
     // the device answers the op late; resume settles the head from the op row
     answered = true;
@@ -765,9 +777,9 @@ describe("uncertain outcomes", () => {
     expect(f.app.cliWorkbench.queueForSessionKey(key)?.paused).toBe(false);
   });
 
-  it("does not pause an empty queue on uncertain steer and auto-retires it once the session advances a turn", async () => {
+  it("keeps an uncertain steer withdrawable across turns without pausing an empty queue", async () => {
     const f = await fixture();
-    const device = await connectDevice(f, "steer-retire");
+    const device = await connectDevice(f, "steer-unknown");
     const key = keyOf(device, "sr1", "codex");
     device.sessions([runningWire("sr1", { engine: "codex", state: "running", sendVia: "terminal" })], { full: true });
     await until(() => f.app.cliHub.session(key));
@@ -777,10 +789,15 @@ describe("uncertain outcomes", () => {
     const before = f.app.cliWorkbench.queueForSessionKey(key)!;
     expect(before.paused).toBe(false);
     expect(before.entries.map((e) => e.status)).toEqual(["uncertain"]);
+    device.turn("sr1", 1, "codex");
     device.sessions([runningWire("sr1", { engine: "codex", state: "idle", sendVia: "terminal" })]);
-    await until(() => (f.app.cliWorkbench.queueForSessionKey(key)?.entries.length ?? 0) === 0, "stale uncertain steer retired on state transition");
-    const row = f.app.store.get("SELECT status FROM cli_agent_outbox WHERE id=?", steered.data.messageId);
-    expect(row?.status).toBe("withdrawn");
+    await until(() => f.app.cliHub.session(key)?.state === "idle");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)).toEqual(before);
+    const entry = before.entries[0];
+    const result = await f.call("cli-agents/queue/withdraw", { entryId: entry.id, expectedVersion: entry.version });
+    expect(result.data.entry.status).toBe("withdrawn");
+    expect(f.app.cliWorkbench.queueForSessionKey(key)?.entries).toEqual([]);
+    expect(device.ops("steer")).toHaveLength(1);
   });
 });
 

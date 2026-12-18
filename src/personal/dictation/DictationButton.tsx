@@ -609,16 +609,10 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         interrupt();
         return;
       }
-      if (session.allowTapUpgrade && !session.overlay && !session.handsFree) {
-        const heldMs = performance.now() - session.startedAt;
-        const moved = Math.max(session.maxMove, Math.hypot(event.clientX - session.startX, event.clientY - session.startY));
-        if (heldMs < holdPromoteMs && moved < shortTapMovePx) {
-          enterHandsFree(session);
-          return;
-        }
-        promoteToOverlay(session);
+      if (session.allowTapUpgrade && !session.overlay && !session.preview.trim()) {
+        cancel();
+        return;
       }
-      // A system interruption is not an explicit release on Send.
       release("draft");
     };
 

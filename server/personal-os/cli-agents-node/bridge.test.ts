@@ -860,7 +860,7 @@ describe("Codex session mapping", () => {
     expect(term.pressed).toEqual([]);
   });
 
-  it("recovers once with Enter when PasteBurst leaves a multiline steer in the Codex composer, and refuses foreign drafts", async () => {
+  it.each(["stuck", "foreign", "edited", "rebound", "reconnected", "expired", "late receipt", "malformed receipt", "partial screen"] as const)("recovers a multiline Codex steer only on a stable attributable draft: %s", async (scenario) => {
     const t = setup({ env: { CODEX_HOME: codexHome }, cliVersion: async () => "codex-cli 0.172.0", codexInputReadyMs: 700, codexReceiptMs: 250, managedCodexQueue: async (_input, check) => { await check(); return true; } });
     await t.start();
     const start = await t.call("start", { engine: "codex", cwd: workDir });
@@ -871,47 +871,40 @@ describe("Codex session mapping", () => {
     const event = (payload: object) => appendFileSync(file, JSON.stringify({ type: "event_msg", payload }) + "\n");
     event({ type: "task_started", turn_id: "original" });
     term.status = { state: "working", app: "codex" };
-    const emptyWorkingScreen = "• Working (2s • esc to interrupt)\n\n› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · work\n  NexAgent 新会话 · 1bcda4b0";
-    term.screen = emptyWorkingScreen;
-
+    const screen = (draft: string) => `• Working (2s • esc to interrupt)\n\n› ${draft.replaceAll("\n", "\n  ")}\n\n  GPT-6.3-Astra xhigh · work · NexAgent 新会话 · 1bcda4b0`;
+    term.screen = screen("Ask Codex to do anything");
     const multiline = "只处理这几个pr，拉一个release分支\n\n本地图片：C:\\Temp\\shot.webp\n请先合并再做cr";
     const submit = hc.sendGuarded.bind(hc);
-    let mode: "stuck" | "foreign" = "stuck";
-    hc.sendGuarded = async (params, options) => {
-      await options?.beforeSend?.();
-      const sent = await submit(params);
-      if (mode === "stuck") {
-        term.screen = [
-          "• Working (3s • esc to interrupt)",
-          "",
-          "› 只处理这几个pr，拉一个release分支",
-          "",
-          "  本地图片：C:\\Temp\\shot.webp",
-          "  请先合并再做cr",
-          "",
-          "  GPT-6.3-Astra xhigh · work",
-          "  NexAgent 新会话 · 1bcda4b0",
-        ].join("\n");
-      } else {
-        term.screen = "• Working (4s • esc to interrupt)\n\n› unrelated local draft\n\n  GPT-6.3-Astra xhigh · work\n  NexAgent 新会话 · 1bcda4b0";
-      }
+    hc.sendGuarded = async (...args) => {
+      const sent = await submit(...args);
+      term.screen = screen(scenario === "foreign" ? "unrelated local draft" : multiline);
+      if (scenario === "malformed receipt") appendFileSync(file, "{broken}\n");
+      if (scenario === "partial screen") hc.read = async () => ({ text: screen(multiline), complete: false });
       return sent;
     };
-    hc.onKeys = (target, keys) => {
-      if (target.address === address && keys.includes("enter")) {
-        event({ type: "user_message", thread_id: id, message: `${multiline}\n` });
+    const acknowledge = () => event({ type: "user_message", thread_id: id, message: `${multiline}\n` });
+    const enter = hc.enterGuarded.bind(hc);
+    let checks = 0;
+    hc.enterGuarded = async (terminal, deadline, allow, signal) => {
+      checks++;
+      if (scenario === "edited") term.screen = screen(multiline.slice(0, multiline.lastIndexOf("\n")));
+      if (scenario === "rebound") term.labels["nexbot.native"] = XID(2);
+      if (scenario === "reconnected") {
+        t.bridge.unlink();
+        t.bridge.link(t.link);
       }
+      if (scenario === "expired") await new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - Date.now() + 5)));
+      if (scenario === "late receipt") acknowledge();
+      await enter(terminal, deadline, allow, signal);
     };
-
-    const recovered = await t.call("steer", { ref, text: multiline }, "steer-recover");
-    expect(recovered).toMatchObject({ ok: true, result: { accepted: true, started: false, delivery: "confirmed" } });
-    expect(term.pressed).toEqual(["enter"]);
-
-    mode = "foreign";
-    term.screen = emptyWorkingScreen;
-    const refused = await t.call("steer", { ref, text: "second steer" }, "steer-foreign");
-    expect(refused).toMatchObject({ ok: false, error: { code: "unknown" } });
-    expect(term.pressed).toEqual(["enter"]);
+    hc.onKeys = acknowledge;
+    const reply = await t.call("steer", { ref, text: multiline }, "steer-recover");
+    expect(term.sent).toHaveLength(1);
+    expect(checks).toBe(["foreign", "malformed receipt", "partial screen"].includes(scenario) ? 0 : 1);
+    expect(term.pressed).toEqual(scenario === "stuck" ? ["enter"] : []);
+    if (scenario === "stuck" || scenario === "late receipt") {
+      expect(reply).toMatchObject({ ok: true, result: { accepted: true, started: false, delivery: "confirmed" } });
+    } else expect(reply).toMatchObject({ ok: false, error: { code: "unknown" } });
   });
 
   it("refuses a terminal rebound to a different thread before the queue write", async () => {

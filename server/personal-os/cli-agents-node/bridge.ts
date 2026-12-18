@@ -139,9 +139,10 @@ export interface HcLike {
   run(params: HcRunParams): Promise<HcTerminal>;
   list(params?: { all?: boolean; labels?: Record<string, string> }): Promise<HcListResult>;
   get(terminal: string): Promise<HcTerminal>;
-  read(terminal: string, params?: { lines?: number }): Promise<{ text: string }>;
+  read(terminal: string, params?: { lines?: number }): Promise<{ text: string; complete: boolean }>;
   /** presses keys (`enter`, `esc`, `1`...); answers approval dialogs read off the screen */
   keys?(terminal: string, keys: string[]): Promise<unknown>;
+  enterGuarded?: HerdrCore["enterGuarded"];
   /** `send` that fails with kind `hc_draft` instead of merging into a local draft */
   sendGuarded(params: HcSendParams, options?: { beforeSend?: () => Promise<void>; giveUpMs?: number; signal?: AbortSignal }): Promise<HcSendResult>;
   interrupt(terminal: string, params?: { timeout?: number }): Promise<{ outcome: string }>;
@@ -408,6 +409,7 @@ export class CliAgentBridge {
   private readonly busyRefs = new Set<string>();
   /** Like an exclusive operation, except Stop must still reach the terminal while we await a receipt. */
   private readonly compactions = new Map<string, AbortController>();
+  private codexRecovery = new AbortController();
   private readonly tasks = new Set<Promise<unknown>>();
   private engines: Array<{ engine: CliEngine; version: string | null }> = [];
   private agyNeedsUpdate = false;
@@ -767,7 +769,7 @@ export class CliAgentBridge {
   /** The herdr-core session follows the Core and workspace this device belongs to. Call before `link()`. */
   setScope(origin: string, workspaceId: string): void {
     if (this.scope.origin === origin && this.scope.workspaceId === workspaceId) return;
-    this.cancelCompactions();
+    this.cancelTerminalGuards();
     this.ledger?.close();
     this.ledger = undefined;
     this.transcriptEpochs.clear();
@@ -783,7 +785,7 @@ export class CliAgentBridge {
   /** Core accepted the device: report every session and start watching terminals. */
   link(link: BridgeLink): void {
     if (this.detached) return;
-    if (this.link_ && this.link_ !== link) this.cancelCompactions();
+    if (this.link_ && this.link_ !== link) this.cancelTerminalGuards();
     this.ledger?.close();
     this.ledger = undefined;
     this.link_ = link;
@@ -819,7 +821,7 @@ export class CliAgentBridge {
     this.ledger?.close();
     this.ledger = undefined;
     this.link_ = null;
-    this.cancelCompactions();
+    this.cancelTerminalGuards();
     this.streams.closeAll("link_lost");
     this.closeWatches();
     this.hooks?.linkLost();
@@ -848,7 +850,7 @@ export class CliAgentBridge {
     if (this.detached) return;
     this.detached = true;
     this.link_ = null;
-    this.cancelCompactions();
+    this.cancelTerminalGuards();
     this.streams.closeAll("detached");
     this.closeWatches();
     this.ledger?.close();
@@ -1612,7 +1614,7 @@ export class CliAgentBridge {
       if (TERMINAL_CHANGES.has(event.type)) this.scheduleRefresh();
     });
     hc.on("state", (state) => {
-      if (this.hc === hc && state.status !== "ready") this.cancelCompactions();
+      if (this.hc === hc && state.status !== "ready") this.cancelTerminalGuards();
       if (state.status === "ready") {
         this.hcStatus = "ready";
         this.hcError = "";
@@ -3558,8 +3560,10 @@ export class CliAgentBridge {
     throw new OpFailure("not_in_terminal");
   }
 
-  private cancelCompactions(): void {
+  private cancelTerminalGuards(): void {
     for (const op of this.compactions.values()) op.abort();
+    this.codexRecovery.abort();
+    this.codexRecovery = new AbortController();
   }
 
   private async opCompact(args: CliOpArgs["compact"], deadline: number): Promise<CliOpResult["compact"]> {
@@ -3684,7 +3688,7 @@ export class CliAgentBridge {
     }
   }
 
-  /** Only submit to a stable empty composer. No probe keystrokes, daemon fallback or second Enter. */
+  /** Paste once into a stable empty composer. Only a verified multiline steer may need a recovery Enter. */
   private async sendToEmptyCodex(args: CliOpArgs["send"], address: string, gate: { confirmed: boolean } | undefined, deadline: number, { steer = false, validateTerminal }: { steer?: boolean; validateTerminal?: (current: HcTerminal) => void } = {}): Promise<CliOpResult["send"]> {
     // A lost receipt or a native queue ACK must not restart a 30 s startup
     // window on every follow-up. Neither is permission to skip the screen check.
@@ -3696,46 +3700,51 @@ export class CliAgentBridge {
     const readyBy = Math.min(deadline - giveUpMs - 350, now + (this.options.codexInputReadyMs ?? Math.max(2500, startup)));
     const confirmMs = this.options.codexReceiptMs ?? 4000;
     const link = this.link_;
+    const recoverySignal = this.codexRecovery.signal;
     const nativeId = parseCliRef(args.ref)?.nativeId;
     let reason: CodexInputBlock = "unrecognized";
     const notReady = (block: CodexInputBlock = reason) => new OpFailure("read_only", CODEX_INPUT_HINTS[block]);
     const slash = !steer && /^\/[\w-]+(?:\s|$)/.test(args.text.trimStart());
     if (!plainCodexInput(slash ? args.text.trimStart().slice(1) : args.text)) throw notReady("unsafe");
     let receipt: Awaited<ReturnType<typeof codexReceipt>> = null;
-    let activeHc: Awaited<ReturnType<CliAgentBridge["requireHc"]>> | null = null;
-    let terminalPid: number | null | undefined;
+    const instance = this.terminals.get(address)?.instance;
+    let activeHc: HcLike | null = null;
+    let pastedIn: HcTerminal | undefined;
     let attempted = false;
     let expired = false;
+    const ownsTerminal = (hc: HcLike) => {
+      const known = this.terminals.get(address);
+      return !expired && !!link && !this.detached && this.link_ === link && this.hc === hc && !!nativeId &&
+        known?.nativeId === nativeId && known.instance === instance && known.firstCodexInput === gate && this.addressFor(args.ref) === address;
+    };
+    const inspectTerminal = (terminal: HcTerminal) => {
+      const label = terminal.labels["nexbot.native"];
+      const row = this.discovery.get(args.ref);
+      const home = terminal.labels["nexbot.codex-home"];
+      if (terminal.address !== address || terminalInstance(terminal) !== instance || terminal.state !== "live" || terminal.labels.nexbot !== "1" ||
+          terminal.labels["nexbot.engine"] !== "codex" || (label !== nativeId && label !== PENDING_NATIVE_ID) ||
+          (home && row && !this.codexHomeMatches(home, row.configDir))) throw new OpFailure("stopped");
+      validateTerminal?.(terminal);
+      const { status } = terminal;
+      const state = status && typeof status === "object" && "state" in status ? status.state : status;
+      return { state, blocked: state === "blocked" || row?.state === "waiting" };
+    };
     const submit = async () => {
       const hc = await this.requireHc();
       activeHc = hc;
       const check = () => {
         if (expired || Date.now() >= readyBy) throw notReady();
-        const known = this.terminals.get(address);
-        if (!link || this.detached || this.link_ !== link || this.hc !== hc || !nativeId || !known || known.nativeId !== nativeId ||
-          known.firstCodexInput !== gate || this.addressFor(args.ref) !== address) throw new OpFailure("stopped");
+        if (!ownsTerminal(hc)) throw new OpFailure("stopped");
       };
       return hc.sendGuarded({ terminal: address, text: args.text, if: steer ? "working" : "idle" }, { giveUpMs, beforeSend: async () => {
         let previous: string | null = null;
-        let pid: number | null | undefined;
         for (;;) {
           check();
           const [terminal, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
           check();
-          const label = terminal.labels["nexbot.native"];
-          const row = this.discovery.get(args.ref);
-          const home = terminal.labels["nexbot.codex-home"];
-          if (terminal.state !== "live" || (pid !== undefined && terminal.pid !== pid) || terminal.labels.nexbot !== "1" ||
-            terminal.labels["nexbot.engine"] !== "codex" || (label !== nativeId && label !== PENDING_NATIVE_ID) ||
-            (home && row && !this.codexHomeMatches(home, row.configDir))) throw new OpFailure("stopped");
-          pid = terminal.pid;
-          terminalPid = pid;
-          validateTerminal?.(terminal);
-          const { status } = terminal;
-          const state = status && typeof status === "object" && "state" in status ? status.state : status;
+          const { state, blocked } = inspectTerminal(terminal);
           if (steer && (state === "idle" || state === "done")) throw new OpFailure("turn_changed");
           const composer = inspectCodexComposer(screen.text, terminal.cols, steer ? "working" : "idle");
-          const blocked = state === "blocked" || row?.state === "waiting";
           const ready = steer ? state === "working" : state === "idle" || state === "done";
           const frame = !blocked && ready ? composer.frame : null;
           reason = blocked ? "dialog" : !steer && state === "working" ? "working" : composer.frame === null ? composer.reason : "unrecognized";
@@ -3744,6 +3753,7 @@ export class CliAgentBridge {
             // stale) frame. A receipt that arrived during preflight is old.
             receipt = await codexReceipt(this.discovery.transcriptFor(args.ref), nativeId);
             if (!receipt) throw notReady("receipt");
+            pastedIn = terminal;
             break;
           }
           previous = frame;
@@ -3755,47 +3765,33 @@ export class CliAgentBridge {
       } });
     };
     const receiptForSend = async (): Promise<"confirmed" | "unconfirmed"> => {
-      if (!receipt) return "unconfirmed";
-      const activeThread = steer ? parseCliRef(args.ref)?.nativeId : undefined;
+      const handle = receipt, hc = activeHc, original = pastedIn;
+      if (!handle) return "unconfirmed";
+      const activeThread = steer ? nativeId : undefined;
       const confirmUntil = Math.min(deadline - 150, Date.now() + confirmMs);
-      const firstUntil = Math.min(confirmUntil, Date.now() + Math.min(1000, Math.max(1, Math.floor(confirmMs / 2))));
-      const first = await receipt.poll(args.text, firstUntil, activeThread).catch(() => "timeout" as const);
-      if (first === "confirmed") return "confirmed";
-      if (first === "turn_changed" || Date.now() >= confirmUntil) return "unconfirmed";
-      // On Windows ConPTY, Codex TUI's PasteBurst heuristic can turn the trailing Enter
-      // of a multiline paste into a literal newline. Only if the live composer still holds
-      // our exact prompt (and no dialog, turn change, or foreign draft appeared), send one Enter.
-      if (activeHc?.keys && terminalPid !== undefined) {
+      if (steer && args.text.trim().includes("\n") && original?.pid != null && hc?.enterGuarded) {
+        const firstUntil = Math.min(confirmUntil, Date.now() + Math.min(1000, Math.max(1, Math.floor(confirmMs / 2))));
+        const first = await handle.poll(args.text, firstUntil, activeThread).catch(() => "unavailable" as const);
+        if (first === "confirmed") return "confirmed";
+        if (first !== "timeout" || Date.now() >= confirmUntil || !ownsTerminal(hc)) return "unconfirmed";
+        // ConPTY can leave PasteBurst's Enter in the draft. A second live frame
+        // must still match after the first read, with no intervening rollout data.
+        const allow = (terminal: HcTerminal, screen: string) => {
+          if (!ownsTerminal(hc) || Date.now() >= confirmUntil || terminal.cols !== original.cols ||
+              terminal.labels["nexbot.codex-home"] !== original.labels["nexbot.codex-home"]) return false;
+          const { state, blocked } = inspectTerminal(terminal);
+          return state === "working" && !blocked && codexComposerContainsDraft(screen, terminal.cols, args.text, "working") && handle.unchangedAtEof();
+        };
         try {
-          const known = this.terminals.get(address);
-          if (link && !this.detached && this.link_ === link && this.hc === activeHc && nativeId && known?.nativeId === nativeId &&
-            known.firstCodexInput === gate && this.addressFor(args.ref) === address) {
-            const [terminal, screen] = await Promise.all([activeHc.get(address), activeHc.read(address, { lines: 0 })]);
-            const label = terminal.labels["nexbot.native"];
-            const row = this.discovery.get(args.ref);
-            const home = terminal.labels["nexbot.codex-home"];
-            const status = terminal.status;
-            const state = status && typeof status === "object" && "state" in status ? status.state : status;
-            let valid = terminal.state === "live" && terminal.pid === terminalPid && terminal.labels.nexbot === "1" &&
-              terminal.labels["nexbot.engine"] === "codex" && (label === nativeId || label === PENDING_NATIVE_ID) &&
-              (!home || !row || this.codexHomeMatches(home, row.configDir));
-            if (valid && validateTerminal) {
-              try { validateTerminal(terminal); } catch { valid = false; }
-            }
-            const blocked = state === "blocked" || row?.state === "waiting";
-            const ready = steer ? state === "working" : state === "idle" || state === "done";
-            if (valid && !blocked && ready && codexComposerContainsDraft(screen.text, terminal.cols, args.text, steer ? "working" : "idle")) {
-              const recheck = await receipt.poll(args.text, Date.now(), activeThread).catch(() => "timeout" as const);
-              if (recheck === "confirmed") return "confirmed";
-              if (recheck === "turn_changed") return "unconfirmed";
-              await activeHc.keys(address, ["enter"]);
-            }
+          const [terminal, screen] = await withDeadline(Promise.all([hc.get(address), hc.read(address, { lines: 0 })]), confirmUntil - Date.now());
+          if (!recoverySignal.aborted && screen.complete && allow(terminal, screen.text)) {
+            await hc.enterGuarded(address, confirmUntil, allow, recoverySignal);
           }
         } catch {
-          // Best-effort recovery; continue waiting for any rollout receipt until confirmUntil.
+          // A failed guard or ambiguous key write can only be resolved by a receipt.
         }
       }
-      return (await receipt.poll(args.text, confirmUntil, activeThread).catch(() => "timeout")) === "confirmed" ? "confirmed" : "unconfirmed";
+      return await handle.confirmed(args.text, confirmUntil, activeThread).catch(() => false) ? "confirmed" : "unconfirmed";
     };
     const sending = submit();
     try {

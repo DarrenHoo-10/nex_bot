@@ -212,7 +212,6 @@ export class CliAgentWorkbench {
   /** Queues whose dispatched message started a turn: the next entry waits for
    * that turn's end, whatever the session rows say in between. */
   private readonly awaitingTurnEnd = new Map<string, number | null>();
-  private readonly lastObservedState = new Map<string, string>();
   private readonly accountLocks = new Map<string, Promise<unknown>>();
   private readonly detach = new Set<() => void>();
 
@@ -1939,7 +1938,6 @@ export class CliAgentWorkbench {
       return { ...this.submitResult(this.entryRow(entryId), this.entryOpId(entryId)), ...outcome };
     }
     if (failure.code === "unknown") {
-      this.lastObservedState.set(workbenchId, session.state);
       const ch = Number(this.store.run("UPDATE cli_agent_outbox SET status='uncertain',op_id=?,version=version+1,updated_at=? WHERE id=? AND status IN ('claimed','pending')", failure.opId, now(), entryId).changes);
       // A steer that already ended unknown only pauses the queue when later pending messages are waiting behind it.
       if (ch > 0 && (input.delivery !== "steer" || this.headEntry(workbenchId))) this.pause(workbenchId, "uncertain");
@@ -2335,7 +2333,6 @@ export class CliAgentWorkbench {
       return this.entryView(this.entryRow(input.entryId));
     }
     if (failure.code === "unknown") {
-      this.lastObservedState.set(workbenchId, session.state);
       const ch = Number(this.store.run("UPDATE cli_agent_outbox SET status='uncertain',op_id=?,version=version+1,updated_at=? WHERE id=? AND status='claimed'", failure.opId, now(), input.entryId).changes);
       if (ch > 0 && this.headEntry(workbenchId)) this.pause(workbenchId, "uncertain");
     } else {
@@ -2588,7 +2585,6 @@ export class CliAgentWorkbench {
       return;
     }
     if (failure.code === "unknown") {
-      this.lastObservedState.set(workbenchId, session.state);
       const ch = Number(this.store.run("UPDATE cli_agent_outbox SET status='uncertain',op_id=?,version=version+1,updated_at=? WHERE id=? AND status='claimed'", failure.opId, now(), head.id).changes);
       if (ch > 0) this.pause(workbenchId, "uncertain");
     } else if (failure.code === "device_offline" || (failure.code === "busy" && !isCompact(head))) {
@@ -2605,7 +2601,6 @@ export class CliAgentWorkbench {
     const row = this.store.get("SELECT id FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", event.key);
     if (!row) return;
     const id = String(row.id);
-    if (this.retireSettledUnknown(id)) this.pushQueue(id);
     const expected = this.awaitingTurnEnd.get(id);
     if (typeof expected === "number" && expected !== event.turn) return;
     this.awaitingTurnEnd.delete(id);
@@ -2856,39 +2851,12 @@ export class CliAgentWorkbench {
       if (updated) changed = true;
       if (committedHandoff) this.pushWorkbench();
       if (settled === "failed") this.pause(workbenchId, "failed");
-      // With no pending queue there is no Resume control. Do not leave a
-      // resolved revision blocking the next turn indefinitely.
-      else if (updated && (isCompact(row) || (revision && (settled === "withdrawn" || !this.headEntry(workbenchId))))) {
+      // A resolved empty queue has no Resume control. Keep any later messages
+      // paused until explicitly resumed, except for compact and rejected revisions.
+      else if (updated && (isCompact(row) || settled === "withdrawn" || !this.headEntry(workbenchId))) {
         this.clearResolvedPause(workbenchId);
       }
     }
-    return changed;
-  }
-
-  /** Retires non-compact uncertain user entries whose op reached `unknown` once the session progresses
-   * to another turn, preventing unactionable stale entries from lingering after manual recovery. */
-  private retireSettledUnknown(workbenchId: string): boolean {
-    const wb = this.rowOf(workbenchId);
-    let handoffEntryId: string | undefined;
-    if (wb && typeof wb.pending_handoff_json === "string" && wb.pending_handoff_json) {
-      try {
-        const parsed = this.decodePendingHandoff(wb.pending_handoff_json);
-        handoffEntryId = parsed?.firstEntryId ?? parsed?.waitingEntryId;
-      } catch { /* ignore */ }
-    }
-    let changed = false;
-    for (const row of this.store.all("SELECT * FROM cli_agent_outbox WHERE workbench_id=? AND status='uncertain' AND op_id IS NOT NULL", workbenchId)) {
-      if (isCompact(row) || String(row.id) === handoffEntryId || String(row.request_id ?? "").startsWith("team-mail:")) continue;
-      const op = this.store.get("SELECT status,error_code FROM cli_agent_ops WHERE id=?", String(row.op_id));
-      const settledUnknown = op && (op.status === "unknown" || (op.status === "failed" && op.error_code === "unknown"));
-      if (!settledUnknown) continue;
-      const updated = Number(this.store.run(
-        "UPDATE cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=? WHERE id=? AND status='uncertain'",
-        now(), row.id,
-      ).changes);
-      if (updated) changed = true;
-    }
-    if (changed) this.clearResolvedPause(workbenchId);
     return changed;
   }
 
@@ -2901,17 +2869,12 @@ export class CliAgentWorkbench {
       const row = this.store.get("SELECT id,archived FROM cli_agent_workbench WHERE session_key=? AND deleted_at IS NULL", upsert.key);
       if (row) {
         const workbenchId = String(row.id);
-        const prevState = this.lastObservedState.get(workbenchId);
-        this.lastObservedState.set(workbenchId, upsert.state);
         if (this.hub.hasFeature(upsert.deviceId, "sessionManage")) {
           const want = upsert.archived === true ? 1 : 0;
           if (Number(row.archived) !== want) {
             this.store.run("UPDATE cli_agent_workbench SET archived=?,version=version+1,updated_at=? WHERE id=? AND deleted_at IS NULL", want, now(), row.id);
             workbenchChanged = true;
           }
-        }
-        if (prevState !== undefined && prevState !== upsert.state && (upsert.state === "running" || upsert.state === "idle")) {
-          if (this.retireSettledUnknown(workbenchId)) this.pushQueue(workbenchId);
         }
         if (upsert.state === "idle") this.pump(workbenchId);
       }
