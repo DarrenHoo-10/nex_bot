@@ -674,6 +674,47 @@ describe("session list", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("keeps parallel workers at one level and returns to the lead only for jumps from it", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    try {
+      const now = Date.now();
+      const lead = session({ nativeId: "lead", title: "移动端更新", lastActivityAt: now });
+      const workers = ["实现交互", "检查阅读顺序"].map((title, i) =>
+        session({ nativeId: "member-" + i, engine: "codex", title, cwd: "/work/review-" + i, lastActivityAt: now - i }));
+      await mount({ devices: [device()], sessions: [lead, ...workers] }, undefined, { sidebarList: false });
+      await act(async () => socket.open());
+      await act(async () => socket.push({ type: "cli.team", run: {
+        id: "team", leadKey: lead.key, title: lead.title, status: "active", createdAt: now, updatedAt: now,
+        workers: workers.map((row, i) => ({
+          id: "w" + i, runId: "team", name: "codex-" + i, engine: row.engine, sessionKey: row.key,
+          title: row.title, status: i ? "waiting" : "running", permissions: "readonly", createdAt: now + i, updatedAt: now + i,
+        })),
+      } }));
+      const levels = () => [...container.querySelectorAll(".cli-list .cli-row")].map(row => row.getAttribute("data-level"));
+      expect(levels()).toEqual(["0", "1", "1"]);
+      await click(container.querySelector(".na-child-count"));
+      expect(levels()).toEqual(["0"]);
+      expect(container.querySelector(".na-row-sub")?.textContent).toContain("1 项待处理");
+      await click(container.querySelector(".na-child-count"));
+      await click(container.querySelector(".cli-row[data-parent] .cli-row-main"));
+      await flush();
+      expect(container.querySelectorAll("button.na-assignment")).toHaveLength(2);
+      await click(container.querySelectorAll("button.na-assignment")[1]);
+      expect(container.querySelector(".na-worker-back")?.textContent).toContain(lead.title);
+      await click(button("返回主会话"));
+      expect(container.querySelector(".cli-pane-title")?.textContent).toContain(lead.title);
+      await click(button("返回会话列表"));
+      await click(container.querySelector(".cli-row[data-worker] .cli-row-main"));
+      expect(button("返回主会话")).toBeNull();
+      await click(button("返回会话列表"));
+      expect(container.querySelector(".cli-app")?.getAttribute("data-mobile")).toBe("list");
+    } finally {
+      match.mockRestore();
+    }
+  });
+
   it("shows static mobile directory brand with bottom footer and reopens the directory from the new-session title without losing the draft", async () => {
     await mount({ devices: [device()], sessions: [session({ state: "idle" })] }, undefined, { sidebarList: false, directoryFooter: "底部导航" });
     await act(async () => socket.open());

@@ -350,6 +350,8 @@ describe("TaskBoard", () => {
     expect(card.querySelector(".tb-task-list")).toBeNull();
     await act(async () => toggle.click());
     expect(card.querySelectorAll(".tb-task-row")).toHaveLength(7);
+    expect(card.querySelector(".tb-task-byline .tb-task-worker")?.textContent).toBe("codex-1 · 后端");
+    expect(card.querySelector(".tb-task-row[data-status=blocked] .tb-task-byline")?.textContent).toContain("阻塞");
     await act(async () => card.querySelector<HTMLButtonElement>("button.tb-task-main")!.click());
     expect(props.onSelect).toHaveBeenCalledWith(WORKER_KEY);
     await act(async () => toggle.click());

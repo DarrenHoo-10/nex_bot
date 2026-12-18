@@ -6,7 +6,7 @@ import { Archive, ArchiveRestore, CheckCheck, AlignJustify, GitFork, GripVertica
 import { CompanionsMenu } from "./CompanionsMenu";
 import { computeSessionSortUpdates, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderSessions, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
-import { isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
+import { activeWorkingWorkers, isWorkerVisible, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
 import { copyText } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
@@ -291,14 +291,19 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       : action==="archive" ? wbActions!.archive(row,ownRow(row.key),true) : wbActions!.remove(row,ownRow(row.key));
     void operation.catch(cause=>setError(userErrorText(cause)));
   }
-  /** A row's tree parent: the workbench parent, else collaboration lead, else fork source (`forkOf`). */
-  const parentOf=(s:CliSessionView)=>meta(s.key)?.parent||workerBinding(s.key)?.run.leadKey||forkParentKey(s);
+  const narrow = usePhoneWidth();
+  // A collaboration run identifies the actual lead, even if the workbench
+  // snapshot still points at a previous session. Normal forks keep their tree.
+  const parentOf = (s: CliSessionView) => {
+    const lead = workerBinding(s.key)?.run.leadKey;
+    return (narrow && lead) || meta(s.key)?.parent || lead || forkParentKey(s);
+  };
   const workerLiveNow=(s:CliSessionView,binding:TeamWorkerBinding|undefined)=>{
     const asked=pending?.get(s.key)||0;
     const shown=askedSession(s,asked);
     return asked>0 || (shown.online && (shown.state==="running"||shown.state==="waiting")) || binding?.worker.status==="waiting";
   };
-  const treeIndent = (depth: number) => 32 + (depth > 1 ? 29 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 11;
+  const treeIndent = (depth: number) => 35 + (depth > 1 ? 35 : 0) + Math.min(Math.max(depth - 2, 0), 2) * 11;
   type SessionOrderCtx={deviceId:string;projectKey:string};
   function sessions(rows:CliSessionView[],parents:ReadonlyMap<CliSessionKey,CliSessionKey|null>,parent:CliSessionKey|null,depth:number,ancestors:Set<string>,orderCtx:SessionOrderCtx, guides:number[]=[]):ReactNode {
     const keys=new Set(rows.map(s=>s.key));
@@ -321,11 +326,11 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       }
     }
     const ordered=orderSessions(primary,pendingOrders);
-    const renderNode=(s:CliSessionView,historyStyle=false)=>{
+    const renderNode=(s:CliSessionView,historyStyle=false,continues=false)=>{
       const creatingChild=forking?.parent.key===s.key && !forkReady;
       const childCount = (childCounts.get(s.key) ?? 0) + Number(creatingChild);
       const has = childCount > 0;
-      const rails = narrow && depth > 0 && depth <= 4 && s !== ordered.at(-1) && !historyStyle
+      const rails = narrow && depth > 0 && depth <= 4 && continues
         ? [...guides, depth] : guides;
       const movableSession=!byTime && !filter && !archived && !historyStyle && !isLaunchKey(s.key) && editing?.key!==s.key && ordered.length>1;
       const canDropSession=movableSession && !!sessionDrag && sessionDrag.device===orderCtx.deviceId && sessionDrag.project===orderCtx.projectKey && sessionDrag.parent===parent && sessionDrag.key!==s.key;
@@ -361,7 +366,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       for(const bucket of historyByRun)bucket.items.sort((a,b)=>b.lastActivityAt-a.lastActivityAt);
     }
     return <>
-      {ordered.map(s=>renderNode(s,!!parent && !!workerBinding(s.key) && !workerBinding(s.key)!.isActiveRun))}
+      {ordered.map((s,i)=>renderNode(s,!!parent && !!workerBinding(s.key) && !workerBinding(s.key)!.isActiveRun,i < ordered.length - 1))}
       {historical.length && parent ? <>
         <button type="button" className="na-older na-team-history-toggle" aria-expanded={historyExpanded} onClick={()=>toggleTeamHistory(parent)}>
           {historyExpanded?<ChevronDown size={13}/>:<ChevronRight size={13}/>}
@@ -372,7 +377,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             <span title={run.title}>{run.title}</span>
             <small>{TEAM_RUN_STATUS_LABEL[run.status]}</small>
           </div>
-          {items.map(item=>renderNode(item,true))}
+          {items.map((item,i)=>renderNode(item,true,i < items.length - 1))}
         </div>) : null}
       </> : null}
     </>;
@@ -388,7 +393,6 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     previousOrder.current = order;
     onVisibleOrder(order);
   });
-  const narrow = usePhoneWidth();
   const spacePeek = canSpacePeek ?? !narrow;
   /** One session row, and under it the conversation line a content search matched. */
   function row(s:CliSessionView,has:boolean,context?:string,options?:{depth?:number;childCount?:number;guides?:number[];historyStyle?:boolean;draggable?:boolean;dragging?:boolean;onDragStart?:(e:ReactDragEvent<HTMLDivElement>)=>void;onDragEnd?:()=>void}):ReactNode {
@@ -414,9 +418,13 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         : undefined;
       const depth = options?.depth ?? 0;
       const role = binding?.worker.role || (isWorker(s) ? "协作" : "");
-      const progress = narrow && depth > 0
-        ? [role, tone === "reported" ? TEAM_WORKER_STATUS_LABEL.reported : detail].filter(Boolean).join(" · ")
-        : detail;
+      const child = narrow && isWorker(s);
+      const team = narrow && has && !filter && !archived ? teams?.activeRunByLead.get(s.key) : undefined;
+      const counts = team ? activeWorkingWorkers(team, listedByKey, pending) : undefined;
+      const progress = counts && (counts.working || counts.waiting)
+        ? [counts.waiting && `${counts.waiting} 项待处理`, counts.working && `${counts.working} 个 Agent 工作中`].filter(Boolean).join(" · ")
+        : undefined;
+      const summary = waiting || view?.phase === "error" ? detail : progress || detail;
       const open = filter || !closed.has(s.key);
       const childCount = options?.childCount ?? 0;
       const title = <span className="cli-row-title">{label(s)}</span>;
@@ -426,15 +434,23 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         <HarnessMark agentId={s.engine} size={narrow && !depth ? "md" : "sm"}/>
       </span>;
       const rowLabel=context ? `${label(s)} · ${context}` : undefined;
+      const attentionTag = view && view.phase !== "idle" && view.phase !== "working" && (!waiting || view.counted)
+        ? <AttentionStatus view={view} asked={asked}/>
+        : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked>1?`等你处理 ${asked}`:"等你处理"}</span>
+        : binding && tone==="failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
+        : null;
+      const childStatus = status || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
       return <>
         <div className={rowClass} data-level={narrow ? depth : undefined}
           data-parent={narrow && has ? "1" : undefined} data-end={narrow && !options?.guides?.length && (!has || !open) ? "1" : undefined}
           data-waiting={narrow && waiting ? "1" : undefined}
+          data-worker={child ? "1" : undefined}
+          data-child-waiting={counts?.waiting ? "1" : undefined}
           style={narrow && depth ? { "--tree-indent": String(treeIndent(depth)) + "px" } as CSSProperties : undefined}
           draggable={options?.draggable||undefined} data-dragging={options?.dragging?"1":undefined} onDragStart={options?.onDragStart} onDragEnd={options?.onDragEnd} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
           {narrow && options?.guides?.map(level =>
             <span className="na-tree-guide" aria-hidden key={level}
-              style={{ insetInlineStart: treeIndent(level) - 11, top: level === depth ? "50%" : 0 }} />)}
+              style={{ insetInlineStart: treeIndent(level) - 11, top: level === depth ? "var(--tree-joint)" : 0 }} />)}
           {!narrow && (has?twist(s.key,label(s)):<span className="na-twist"/>)}
           {editing?.key===s.key && editing.slot===slot ? <div className="cli-row-main na-editing-name">
             <HarnessMark agentId={s.engine} size="sm"/>
@@ -462,8 +478,16 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             }}
             aria-current={selectedKey===s.key?"true":undefined} onClick={()=>onSelect(s.key)}>
             {!narrow && engineMark}
-            {progress && progress !== label(s)
-              ? <span className="na-row-copy">{title}<span className="na-row-sub">{progress}</span></span>
+            {child ? <span className="na-row-copy">
+              {title}
+              <span className="na-worker-line">
+                {attentionTag}
+                {(!attentionTag || view?.phase === "done") && <span data-tone={tone}>{childStatus}</span>}
+                <span>{AGENT_LABEL[s.engine]}{role && role !== "协作" ? ` · ${role}` : ""}</span>
+              </span>
+              {detail && detail !== label(s) && (waiting || view?.phase === "error") && <span className="na-row-sub">{detail}</span>}
+            </span> : summary && summary !== label(s)
+              ? <span className="na-row-copy">{title}<span className="na-row-sub">{summary}</span></span>
               : title}
             {(() => {
               const devAccounts = groups.find((g) => g.device.id === s.deviceId)?.device.accounts;
@@ -473,14 +497,10 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
               const acc = resolveAccount(list, s.engine, meta?.activeAccountId ?? s.accountId);
               return acc && !acc.isDefault ? <span className="na-worker-role na-row-account" title={acc.name}>{acc.name}</span> : null;
             })()}
-            {(!narrow || !depth) && binding?.worker.role && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
-            {status&&tone!=="waiting"&&!(binding&&(tone==="reported"||tone==="failed"))?<span className="na-sr cli-chip" data-tone={tone}>{status}</span>:null}
+            {!narrow && binding?.worker.role && !waiting && tone!=="failed" ? <span className="na-worker-role">{binding.worker.role}</span> : null}
+            {!child&&status&&!(narrow && progress && tone==="running")&&tone!=="waiting"&&!(binding&&(tone==="reported"||tone==="failed"))?<span className="na-sr cli-chip" data-tone={tone}>{status}</span>:null}
             {context?<small className="na-row-context">{context}</small>:null}
-            {view && view.phase !== "idle" && view.phase !== "working" && (!waiting || view.counted)
-              ? <AttentionStatus view={view} asked={asked}/>
-              : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked>1?`等你处理 ${asked}`:"等你处理"}</span>
-              : binding && tone==="failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
-              : null}
+            {!child && attentionTag}
           </button>}
           {narrow && has && <button type="button" className="na-child-count" disabled={filter}
             aria-label={(open ? "收起" : "展开") + label(s) + "的 " + childCount + " 个子会话"}
@@ -556,6 +576,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     if(mine.length&&onHideProjectSessions)void onHideProjectSessions(device,mine,hidden).catch(cause=>setError(userErrorText(cause)));
   }
   const allListedSessions=groups.flatMap(({agents})=>listed(agents));
+  const listedByKey = new Map(narrow && teams?.activeRunByLead.size ? allListedSessions.map(s => [s.key, s] as const) : []);
   const filterPills = searchOpen && !archived && attention ? ATTENTION_FILTERS
     .map(item => ({ ...item, count: allListedSessions.filter(s => item.matches(attention.byKey.get(s.key)?.phase)).length }))
     .filter(item => item.count || item.id === activeFilter?.id) : [];

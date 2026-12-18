@@ -925,6 +925,16 @@
   .tb-task-title { font-size: .9375rem; }
   .tb-task-icon { height: 1.3125rem; }
   .tb-task-sub, .tb-task-worker { font-size: .8125rem; }
+  .tb-task-byline {
+    display: flex;
+    gap: 8px;
+    color: var(--tb-muted);
+    font-size: .8125rem;
+    line-height: 1.4;
+  }
+  .tb-task-byline .tb-task-worker { flex: 1; min-width: 0; max-width: none; }
+  .tb-task-row[data-status="succeeded"] .tb-task-byline > :first-child { color: var(--tb-green); }
+  .tb-task-row:is([data-status="blocked"],[data-status="failed"]) .tb-task-byline > :first-child { color: var(--tb-red); }
 }
 
 @media (max-width: 359px) {
@@ -976,4 +986,9 @@
     background: var(--tb-wash);
     border-inline-start: 2px solid var(--na-line);
   }
+}
+
+@media (max-width: 375px) {
+  .na-stage .cli-app .cli-list .na-tasks-entry { padding-inline: 8px; gap: 4px; }
+  .na-stage .cli-app .cli-list .na-tasks-entry > svg { display: none; }
 }

@@ -557,10 +557,14 @@ function RunTaskRow({
       <span className="tb-task-body">
         <span className="tb-task-top">
           <span className="tb-task-title" title={task.title}>{task.title}</span>
-          {assignee ? (
+          {!narrow && assignee ? (
             <span className="tb-task-worker" title={assigneeTitle}>{assignee}</span>
           ) : null}
         </span>
+        {narrow && <span className="tb-task-byline">
+          <span aria-hidden="true">{BOARD_TASK_STATUS_LABEL[task.status]}</span>
+          {assigneeTitle && <span className="tb-task-worker">{assigneeTitle}</span>}
+        </span>}
         {waitingText ? (
           <span className="tb-task-sub tb-task-wait">{waitingText}</span>
         ) : errorNote ? (

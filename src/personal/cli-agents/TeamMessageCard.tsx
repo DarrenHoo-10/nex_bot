@@ -19,6 +19,7 @@ import {
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { TEAM_WORKER_STATUS_LABEL, type CliTeamCard, type CliTeamCardKind, type CliTeamWorkerStatus } from "./team";
+import { usePhoneWidth } from "./use-phone-width";
 import "./team-card.css";
 
 const RichText = lazy(() => import("../AgentDesktop").then((module) => ({ default: module.RichText })));
@@ -165,7 +166,11 @@ export function TeamMessageCard({
   const hasFindingsDetails = Boolean(card.findings?.length);
   const canExpand = isSummaryCard && (hasExtraBody || hasExtraFiles || hasFindingsDetails);
 
-  const showDispatchMeta = isDispatch && Boolean(card.assignee);
+  // Only the live row synthesized from a worker is a navigation shortcut.
+  // Actual task mail retains the full envelope and disclosure controls.
+  const narrow = usePhoneWidth();
+  const assignment = narrow && liveStatus && card.kind === "task" && !!card.assignee;
+  const showDispatchMeta = !assignment && isDispatch && Boolean(card.assignee);
   const showReportMeta = isReportLike && Boolean(card.workerName || card.taskTitle);
   const hasContent = Boolean(
     showDispatchMeta
@@ -179,17 +184,36 @@ export function TeamMessageCard({
     || canExpand,
   );
 
+  const taskTitle = card.taskTitle || card.subtitle || card.heading;
+  const assignmentLabel = assignment && <>
+    {card.targetEngine && <HarnessMark agentId={card.targetEngine} size="md"/>}
+    <span className="na-assignment-copy">
+      <strong>{taskTitle}</strong>
+      <span>{card.heading}{card.role && ` · ${card.role}`}</span>
+    </span>
+    {statusPill && <span className="na-team-status" data-tone={statusPill.tone}>{statusPill.label}</span>}
+  </>;
+
   return (
     <article
       className="na-team-card"
       data-kind={card.kind}
+      data-assignment={assignment ? "1" : undefined}
       data-outcome={card.outcome}
       data-blocked={isBlocked ? "1" : undefined}
       data-brief={isSummaryCard ? "1" : undefined}
       data-has-findings={totalFindings > 0 ? "1" : undefined}
       data-testid="cli-team-card"
     >
-      <header className="na-team-card-head">
+      {assignment ? (
+        jumpKey && onSelectSession ? (
+          <button type="button" className="na-assignment" onClick={() => onSelectSession(jumpKey)}>
+            <span className="na-sr">打开子会话，</span>
+            {assignmentLabel}
+            <ChevronRight size={16} aria-hidden="true"/>
+          </button>
+        ) : <div className="na-assignment">{assignmentLabel}</div>
+      ) : <header className="na-team-card-head">
         <span className="na-team-card-mark" aria-hidden="true">
           {card.actorEngine ? <HarnessMark agentId={card.actorEngine} size="sm" /> : <Icon size={14} />}
         </span>
@@ -216,7 +240,7 @@ export function TeamMessageCard({
             </button>
           ) : null}
         </div>
-      </header>
+      </header>}
 
       {hasContent ? (
         <div className="na-team-card-content">

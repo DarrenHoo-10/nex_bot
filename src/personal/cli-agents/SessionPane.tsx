@@ -3,7 +3,7 @@
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
 // records the revised message.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, SquareTerminal, X } from "lucide-react";
+import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, Share2, SquareTerminal, X } from "lucide-react";
 import { SegmentedControl } from "../ui/motion";
 import { TerminalView } from "./TerminalView";
 import { terminalLabels } from "./terminal-i18n";
@@ -28,6 +28,7 @@ import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type Guide
 import { TranscriptView } from "./TranscriptView";
 import { QueueTray } from "./QueuedMessage";
 import { isVisibleQueueEntry, useCliQueue } from "./use-queue";
+import { usePhoneWidth } from "./use-phone-width";
 import { TeamPanel, type TeamPanelProps } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
 import type { BackStep } from "../android-back";
@@ -224,6 +225,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
+  const phone = usePhoneWidth();
   const seenRequests = useRef(new Set<string>());
   const pendingRequestIdsKey = pendingRequests.map((record) => record.view.id).join("\n");
   useEffect(() => {
@@ -231,8 +233,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     const ids = pendingRequestIdsKey.split("\n");
     const fresh = ids.some((id) => !seenRequests.current.has(id));
     for (const id of ids) seenRequests.current.add(id);
-    if (fresh && narrowScreen()) setWorkspaceOpen(false);
-  }, [pendingRequestIdsKey]);
+    if (fresh && phone) setWorkspaceOpen(false);
+  }, [pendingRequestIdsKey, phone]);
   const shown = askedSession(session, pendingRequests.length);
   const managedClaude = session.engine === "claude" && session.liveIn === "nexbot" && !!session.terminal;
   const steerQuestionId = managedClaude && (session.state === "running" || session.state === "waiting")
@@ -695,6 +697,21 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
           : workerBinding.worker.status === "reported" ? "reported"
             : "stopped";
 
+  const workerStatus = workerStatusTone && workerBinding && (
+    <span className="na-team-status" data-tone={workerStatusTone}>
+      {workerStatusTone === "waiting" ? "等你处理" : workerStatusTone === "running" ? "工作中" : TEAM_WORKER_STATUS_LABEL[workerBinding.worker.status]}
+    </span>
+  );
+  const workerMeta = workerBinding && <span className="na-worker-banner-meta">
+    {workerBinding.worker.role ? <><span>{workerBinding.worker.role}</span><span className="na-team-meta-sep" aria-hidden="true">·</span></> : null}
+    <span className={workerBinding.worker.permissions === "readonly" ? "na-team-perm-readonly" : undefined}>
+      {cliPermissionLabel(workerBinding.worker.engine, workerBinding.worker.permissions)}
+    </span>
+    <span className="na-team-meta-sep" aria-hidden="true">·</span>
+    <code>{workerBinding.worker.name}</code>
+    {!phone && workerStatus && <><span className="na-team-meta-sep" aria-hidden="true">·</span>{workerStatus}</>}
+  </span>;
+
   const chat = (
     <>
       <div className="cli-pane-main">
@@ -862,33 +879,28 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       {attention?.dispatch && <SessionDispatch key={attention.dispatch.id}
         view={attention} asked={pendingRequests.length} bots={bots} onOpenBot={onOpenBot} onCancelDispatch={onCancelDispatch}/>}
       {!compact && workerBinding ? (
-        <div className="na-worker-banner" role="region" aria-label="协作工人信息">
+        <div className="na-worker-banner" role="region" aria-label="协作信息">
           <button
             type="button"
             className="na-worker-back"
             title="返回主会话"
+            disabled={!onSelectSession}
             onClick={() => onSelectSession?.(workerBinding.run.leadKey)}
           >
-            <Network size={13.5} aria-hidden="true" />
-            <span>协作 · 来自</span>
-            <strong title={leadTitle || workerBinding.run.title}>{leadTitle || workerBinding.run.title}</strong>
+            {phone ? <>
+              <CornerUpLeft size={16} aria-hidden="true" />
+              <span className="na-assignment-copy">
+                <strong>来自 {leadTitle || workerBinding.run.title}</strong>
+                {workerMeta}
+              </span>
+              {workerStatus}
+            </> : <>
+              <Network size={13.5} aria-hidden="true" />
+              <span>协作 · 来自</span>
+              <strong title={leadTitle || workerBinding.run.title}>{leadTitle || workerBinding.run.title}</strong>
+            </>}
           </button>
-          <div className="na-worker-banner-meta">
-            {workerBinding.worker.role ? <><span>{workerBinding.worker.role}</span><span className="na-team-meta-sep" aria-hidden="true">·</span></> : null}
-            <span className={workerBinding.worker.permissions === "readonly" ? "na-team-perm-readonly" : undefined}>
-              {cliPermissionLabel(workerBinding.worker.engine, workerBinding.worker.permissions)}
-            </span>
-            <span className="na-team-meta-sep" aria-hidden="true">·</span>
-            <code>{workerBinding.worker.name}</code>
-            {workerStatusTone ? (
-              <>
-                <span className="na-team-meta-sep" aria-hidden="true">·</span>
-                <span className="na-team-status" data-tone={workerStatusTone}>
-                  {workerStatusTone === "waiting" ? "等你处理" : workerStatusTone === "running" ? "工作中" : TEAM_WORKER_STATUS_LABEL[workerBinding.worker.status]}
-                </span>
-              </>
-            ) : null}
-          </div>
+          {!phone && workerMeta}
         </div>
       ) : null}
       {branchError?<div role="alert" className="cli-banner">{branchError}<button type="button" className="text-button" onClick={()=>setBranchError("")}>关闭</button></div>:null}
@@ -934,10 +946,4 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
       </div>}
     </section>
   );
-}
-
-/** The phone layout of the session pane (session-info.css uses the same width). */
-function narrowScreen(): boolean {
-  try { return typeof window !== "undefined" && window.matchMedia("(max-width: 720px)").matches; }
-  catch { return false; }
 }

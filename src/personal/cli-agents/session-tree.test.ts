@@ -416,7 +416,7 @@ describe("session order", () => {
 });
 
 describe("time view", () => {
-  it("keeps the phone delegation path through recent sort, folding and search", async () => {
+  it("keeps nested session forks through phone recent sort, folding and search", async () => {
     const media = window.matchMedia.bind(window);
     const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
       media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
@@ -443,7 +443,7 @@ describe("time view", () => {
     }
   });
 
-  it("keeps delegated grandchildren under the original lead across checkouts", async () => {
+  it("groups nested legacy workbench rows across checkouts without a team snapshot", async () => {
     const lead = session({ nativeId: "lead", title: "主任务", cwd: "/app/main", lastActivityAt: now });
     const worker = session({ nativeId: "worker", title: "实现", cwd: "/app/mobile", lastActivityAt: now });
     const child = session({ nativeId: "child", title: "联调", cwd: "/app/api", lastActivityAt: now });
