@@ -12,7 +12,8 @@
 // file, so this reads the end of a Codex rollout when the session changes and
 // keeps one card open for every question that no later user message answered.
 // Answering a card sends the same envelope the Codex app sends.
-import { open } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { open, type FileHandle } from "node:fs/promises";
 import { CLI_LIMITS, SUMMARY_MAX, type CliRequestQuestion, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 
 export const CODEX_ASYNC_QUESTION_TOOL = "request_user_input_async";
@@ -20,8 +21,8 @@ const REPLY_OPEN = "<send_user_message_question_reply>";
 const REPLY_CLOSE = "</send_user_message_question_reply>";
 /** Messages the CLI or nex_bot writes as `user` that are not the person speaking. */
 const NOT_THE_PERSON = /^\s*(<environment_context>|<user_instructions>|<turn_aborted>|<permissions instructions>|# AGENTS\.md instructions|<INSTRUCTIONS>|<subagent_notification>|<!-- nexagent-team:)/;
-/** How much of a rollout's end is read: questions further back are stale. */
-const TAIL_BYTES = 512 * 1024;
+const READ_CHUNK = 256 * 1024;
+const MAX_RECORD = 4 * 1024 * 1024;
 /** A question older than this gets no card. */
 export const CODEX_QUESTION_MAX_AGE_MS = 24 * 3_600_000;
 /** A card stays open this long (Core caps device requests at two hours). */
@@ -173,49 +174,105 @@ function timeOf(record: Rec): number {
   return Number.isFinite(ts) ? ts : 0;
 }
 
-/** The questions in rollout lines (oldest first) that nothing after them answered. A reply closes the
- * calls it names; any other message from the person closes them all, as they moved on. */
-export function pendingCodexQuestions(lines: readonly string[]): CodexAsyncQuestion[] {
-  const pending = new Map<string, CodexAsyncQuestion>();
-  for (const line of lines) {
-    if (!line.includes('"response_item"')) continue;
-    let record: unknown;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!isRec(record) || record.type !== "response_item" || !isRec(record.payload)) continue;
-    const payload = record.payload;
-    if (payload.type === "function_call" && payload.name === CODEX_ASYNC_QUESTION_TOOL) {
-      const callId = str(payload.call_id);
-      const entries = callId ? parseCodexAsyncQuestions(payload.arguments) : null;
-      if (callId && entries) pending.set(callId, { callId, ts: timeOf(record), entries });
-    } else if (payload.type === "message" && payload.role === "user") {
-      const text = userText(payload);
-      const reply = parseCodexQuestionReply(text);
-      if (reply) {
-        for (const row of reply) pending.delete(row.callId);
-      } else if (text.trim() && !NOT_THE_PERSON.test(text)) {
-        pending.clear();
-      }
-    }
+type QuestionChange = CodexAsyncQuestion | { answered: string[] } | "clear";
+
+function questionChange(line: string): QuestionChange | null {
+  if (!line.includes('"response_item"') || (!line.includes(CODEX_ASYNC_QUESTION_TOOL) && !line.includes('"user"'))) return null;
+  let record: unknown;
+  try { record = JSON.parse(line); } catch { return null; }
+  if (!isRec(record) || record.type !== "response_item" || !isRec(record.payload)) return null;
+  const payload = record.payload;
+  if (payload.type === "function_call" && payload.name === CODEX_ASYNC_QUESTION_TOOL) {
+    const callId = str(payload.call_id);
+    const entries = callId ? parseCodexAsyncQuestions(payload.arguments) : null;
+    if (callId && entries) return { callId, ts: timeOf(record), entries };
+  } else if (payload.type === "message" && payload.role === "user") {
+    const text = userText(payload);
+    const reply = parseCodexQuestionReply(text);
+    if (reply) return { answered: reply.map(row => row.callId) };
+    if (text.trim() && !NOT_THE_PERSON.test(text)) return "clear";
+  }
+  return null;
+}
+
+function applyChanges(previous: CodexAsyncQuestion[], changes: (QuestionChange | null)[]): CodexAsyncQuestion[] {
+  const pending = new Map(previous.map(q => [q.callId, q]));
+  for (const change of changes) {
+    if (!change) continue;
+    if (change === "clear") pending.clear();
+    else if ("answered" in change) for (const id of change.answered) pending.delete(id);
+    else pending.set(change.callId, change);
   }
   return [...pending.values()];
 }
 
-/** The complete lines of the last `bytes` of a file. */
-export async function readTailLines(file: string, bytes = TAIL_BYTES): Promise<string[]> {
+export function pendingCodexQuestions(lines: readonly string[]): CodexAsyncQuestion[] {
+  return applyChanges([], lines.map(questionChange));
+}
+
+interface QuestionCursor {
+  file: string;
+  dev: number;
+  ino: number;
+  offset: number;
+  anchor: string;
+}
+
+async function readBlock(handle: FileHandle, start: number, end: number): Promise<Buffer> {
+  const buf = Buffer.allocUnsafe(end - start);
+  for (let offset = 0; offset < buf.length;) {
+    const { bytesRead } = await handle.read(buf, offset, buf.length - offset, start + offset);
+    if (!bytesRead) throw new Error("Codex rollout changed during read");
+    offset += bytesRead;
+  }
+  return buf;
+}
+
+async function anchorAt(handle: FileHandle, offset: number): Promise<string> {
+  return createHash("sha256").update(await readBlock(handle, Math.max(0, offset - 128), offset)).digest("hex");
+}
+
+/** A missing call in a sliding tail is not a reply. Walk new records backwards to the last
+ * human message or our previous newline; on restart or rewrite rediscover the open calls. */
+async function readChanges(file: string, oldest: number, previous?: QuestionCursor) {
   const handle = await open(file, "r");
   try {
-    const { size } = await handle.stat();
-    const start = Math.max(0, size - bytes);
-    const buffer = Buffer.alloc(size - start);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-    const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
-    // the first line is cut unless the read began at the start of the file
-    if (start > 0) lines.shift();
-    return lines.filter((line) => line.trim() !== "");
+    const { size, dev, ino } = await handle.stat();
+    const append = previous?.file === file && previous.dev === dev && previous.ino === ino &&
+      size >= previous.offset && await anchorAt(handle, previous.offset) === previous.anchor;
+    const from = append ? previous.offset : 0;
+    const changes: QuestionChange[] = [];
+    let offset = from;
+    let end = size;
+    let carry: Buffer | null = Buffer.alloc(0);
+    scan: while (end > from) {
+      const start = Math.max(from, end - READ_CHUNK);
+      const chunk = await readBlock(handle, start, end);
+      let right = chunk.length;
+      while (right > 0) {
+        const nl = chunk.lastIndexOf(10, right - 1);
+        const part = chunk.subarray(nl + 1, right);
+        if (carry) carry = part.length + carry.length > MAX_RECORD ? null : carry.length ? Buffer.concat([part, carry]) : part;
+        if (nl < 0) break;
+        if (offset === from) offset = start + nl + 1;
+        if (!append && carry) {
+          const stamp = /^\s*\{\s*"timestamp"\s*:\s*"([^"]+)"/.exec(carry.toString("utf8", 0, 80))?.[1];
+          if (stamp && Date.parse(stamp) < oldest) break scan;
+        }
+        const change = carry && questionChange(carry.toString("utf8"));
+        if (change) changes.push(change);
+        if (change === "clear") break scan;
+        carry = Buffer.alloc(0);
+        right = nl;
+      }
+      end = start;
+    }
+    if (end === from && carry?.length) {
+      const change = questionChange(carry.toString("utf8"));
+      if (change) changes.push(change);
+    }
+    const cursor = { file, dev, ino, offset, anchor: await anchorAt(handle, offset) };
+    return { cursor, append, changes: changes.reverse() };
   } finally {
     await handle.close();
   }
@@ -253,10 +310,11 @@ export function codexQuestionId(ref: CliSessionRef, callId: string): string {
 
 export class CodexQuestions {
   private readonly open = new Map<string, OpenCard>();
+  private readonly cursors = new Map<CliSessionRef, QuestionCursor>();
   /** cards answered or dismissed here; a later read must not raise them again */
   private readonly handled = new Set<string>();
   /** reads in flight per session, and whether another read was asked for meanwhile */
-  private readonly reading = new Map<CliSessionRef, { again: boolean; file: string }>();
+  private readonly reading = new Map<CliSessionRef, { again: boolean; file: string; done: Promise<boolean> }>();
   /** closes Core did not hear because the link was down; sent by relink() */
   private readonly unsent: Array<{ id: string; by: "terminal" | "gone" }> = [];
 
@@ -275,6 +333,14 @@ export class CodexQuestions {
     return false;
   }
 
+  matches(ref: CliSessionRef, question: string): boolean {
+    const normalized = question.replace(/\s+/g, "");
+    for (const card of this.open.values()) {
+      if (card.ref === ref && card.question.entries.some(entry => entry.title.replace(/\s+/g, "") === normalized)) return true;
+    }
+    return false;
+  }
+
   refOf(id: string): CliSessionRef | undefined {
     return this.open.get(id)?.ref;
   }
@@ -284,35 +350,48 @@ export class CodexQuestions {
   }
 
   /** Reads the session file again (the session changed). Overlapping calls for one session collapse into one more read. */
-  async check(ref: CliSessionRef, file: string): Promise<void> {
+  check(ref: CliSessionRef, file: string): Promise<boolean> {
     const running = this.reading.get(ref);
     if (running) {
       running.again = true;
       running.file = file;
-      return;
+      return running.done;
     }
-    const state = { again: false, file };
+    const state = { again: false, file, done: Promise.resolve(false) };
     this.reading.set(ref, state);
+    state.done = this.drain(ref, state);
+    return state.done;
+  }
+
+  private async drain(ref: CliSessionRef, state: { file: string; again: boolean }): Promise<boolean> {
     try {
+      let current: boolean;
       do {
         state.again = false;
-        await this.look(ref, state.file);
-      } while (state.again);
+        current = await this.look(ref, state.file, state);
+      } while (state.again && this.reading.get(ref) === state);
+      return current && this.reading.get(ref) === state;
     } finally {
-      this.reading.delete(ref);
+      if (this.reading.get(ref) === state) this.reading.delete(ref);
     }
   }
 
-  private async look(ref: CliSessionRef, file: string): Promise<void> {
-    let lines: string[];
+  private async look(ref: CliSessionRef, file: string, state: { file: string }): Promise<boolean> {
+    let batch;
     try {
-      lines = await (this.options.readTail ?? readTailLines)(file);
+      batch = this.options.readTail
+        ? { append: true, changes: (await this.options.readTail(file)).map(questionChange), cursor: undefined }
+        : await readChanges(file, this.now() - CODEX_QUESTION_MAX_AGE_MS, this.cursors.get(ref));
     } catch (error) {
       this.options.log?.(`codex questions of ${ref}: ${String(error)}`);
-      return;
+      return false;
     }
+    if (this.reading.get(ref) !== state || state.file !== file) return false;
+    if (batch.cursor) this.cursors.set(ref, batch.cursor);
+    const previous = batch.append ? Array.from(this.open.values()).filter(card => card.ref === ref).map(card => card.question) : [];
+    const questions = applyChanges(previous, batch.changes);
     const now = this.now();
-    const pending = pendingCodexQuestions(lines).filter((question) => !question.ts || now - question.ts <= CODEX_QUESTION_MAX_AGE_MS);
+    const pending = questions.filter((question) => !question.ts || now - question.ts <= CODEX_QUESTION_MAX_AGE_MS);
     const wanted = new Map(pending.map((question) => [codexQuestionId(ref, question.callId), question]));
     for (const card of Array.from(this.open.values())) {
       if (card.ref === ref && !wanted.has(card.id)) this.close(card, "terminal");
@@ -333,10 +412,13 @@ export class CodexQuestions {
       this.open.set(id, { id, ref, question, message });
       if (this.options.linked()) this.options.emit(message);
     }
+    return true;
   }
 
   /** The session left the list. */
   drop(ref: CliSessionRef): void {
+    this.reading.delete(ref);
+    this.cursors.delete(ref);
     for (const card of Array.from(this.open.values())) if (card.ref === ref) this.close(card, "gone");
   }
 
@@ -382,5 +464,6 @@ export class CodexQuestions {
   clear(): void {
     this.open.clear();
     this.reading.clear();
+    this.cursors.clear();
   }
 }

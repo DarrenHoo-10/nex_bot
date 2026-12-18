@@ -926,6 +926,64 @@ describe("Codex session mapping", () => {
     } else expect(reply).toMatchObject({ ok: false, error: { code: "unknown" } });
   });
 
+  it.each(["steer", "unknown footer", "draft", "approval", "lost receipt", "lost queue ack", "rebound", "answered elsewhere", "queue unavailable"] as const)("routes a managed async question once: %s", async scenario => {
+    const id = XID(1), ref = `codex:${id}` as const;
+    const file = codexRollout(id, "initial", 0, workDir, "0.177.3");
+    const append = (type: string, payload: object) => appendFileSync(file, JSON.stringify({ type, timestamp: new Date().toISOString(), payload }) + "\n");
+    append("event_msg", { type: "task_started", turn_id: "current" });
+    append("response_item", { type: "function_call", name: "request_user_input_async", call_id: "call_1",
+      arguments: JSON.stringify({ questions: [{ title: "哪一端？", options: ["Android", "Mac"] }] }) });
+    const { address } = await hc.run({ argv: [path.join(workDir, "codex.exe"), "resume", id, "--no-daemon"], cwd: workDir,
+      labels: { nexbot: "1", "nexbot.engine": "codex", "nexbot.native": id, "nexbot.codex-home": codexHome, "nexbot.codex-version": "0.177.3" } });
+    const terminal = hc.terminals.get(address)!;
+    terminal.status = { state: "working", app: "codex" };
+    const valid = scenario === "steer" || scenario === "lost receipt";
+    terminal.screen = ["• Queued follow-up inputs", "  ? 1 question", "    shift+← to answer",
+      scenario === "draft" ? "› local draft" : "› Ask Codex to do anything",
+      valid ? "  GPT-6.3-Astra xhigh · fixture" : "  unmapped footer"].join("\n");
+    const guarded = hc.sendGuarded.bind(hc);
+    hc.sendGuarded = async (params, options) => {
+      const sent = await guarded(params, options);
+      if (scenario === "steer") append("event_msg", { type: "user_message", thread_id: id, message: params.text });
+      return sent;
+    };
+    const queued: string[] = [];
+    const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0, codexInputReadyMs: 600, codexReceiptMs: 120,
+      managedCodexQueue: async (target, check) => {
+        if (scenario === "queue unavailable") return false;
+        if (scenario === "rebound") terminal.labels["nexbot.native"] = XID(2);
+        if (scenario === "answered elsewhere") append("response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "Mac" }] });
+        await check();
+        expect(target).toMatchObject({ threadId: id, home: codexHome });
+        queued.push(target.text);
+        if (scenario === "lost queue ack") throw new Error("lost ack");
+        return true;
+      } });
+    await t.start();
+    const card = (kind: string) => t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref && m.kind === kind);
+    await until(() => !!card("question") && t.sessions().some(row => row.terminal === address && row.state === "running"));
+    if (scenario === "approval") {
+      terminal.screen = "Would you like to run the following command?\n  $ pwd\n› 1. Yes, proceed (y)\n  2. No, cancel (esc)";
+      await until(() => !!card("permission"));
+    }
+    const args = { id: card("question")!.id, decision: "allow" as const, answers: { "哪一端？": "Android" } };
+    const answer = await t.call("answer", args, "answer-once");
+    expect(await t.call("answer", args, "answer-once")).toEqual(answer);
+    if (scenario === "steer") expect(answer).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    else if (scenario === "unknown footer") expect(answer).toMatchObject({ ok: true, result: { outcome: "queued" } });
+    else if (scenario === "answered elsewhere") expect(answer).toMatchObject({ ok: false, error: { code: "not_found" } });
+    else expect(answer).toMatchObject({ ok: false, error: { code: scenario === "rebound" ? "stopped" : scenario.startsWith("lost") ? "unknown" : "read_only" } });
+    expect(queued).toHaveLength(scenario === "unknown footer" || scenario === "lost queue ack" ? 1 : 0);
+    if (queued.length) expect(queued[0]).toContain('"answer":"Android"');
+    expect(terminal.sent).toHaveLength(valid ? 1 : 0);
+    expect(terminal.pressed).toEqual([]);
+    if (scenario === "approval") {
+      expect(await t.call("answer", { id: args.id, decision: "deny" })).toMatchObject({ ok: true });
+      expect(await t.call("answer", { id: card("permission")!.id, decision: "deny" })).toMatchObject({ ok: true });
+      expect(terminal.pressed).toEqual(["esc"]);
+    }
+  });
+
   it("refuses a terminal rebound to a different thread before the queue write", async () => {
     let writes = 0;
     const t = setup({ env: { CODEX_HOME: codexHome }, cliVersion: async () => "codex-cli 0.172.0", managedCodexQueue: async (_input, check) => {

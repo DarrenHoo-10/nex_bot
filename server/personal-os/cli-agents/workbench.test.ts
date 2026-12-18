@@ -467,6 +467,45 @@ describe("queue delivery", () => {
     expect(device.ops("send")).toHaveLength(2);
   });
 
+  it("holds the Codex queue behind every pending card, then wakes without an idle transition", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-approvals");
+    const key = keyOf(device, "held", "codex"), ref = "codex:held";
+    device.sessions([runningWire("held", { engine: "codex", state: "idle" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.send({ type: "cli.request", ref, id: "q", kind: "question", tool: "request_user_input_async", summary: "OS?",
+      questions: [{ question: "OS?", options: [{ label: "Android" }] }], expiresAt: Date.now() + 60_000 });
+    device.send({ type: "cli.request", ref, id: "p", kind: "permission", tool: "shell", summary: "pwd", expiresAt: Date.now() + 60_000 });
+    await until(() => f.app.cliHub.requests(key).length === 2);
+    const queued = { key, text: "next", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() };
+    await f.call("cli-agents/send", queued);
+    device.send({ type: "cli.request.resolved", id: "p", by: "terminal" });
+    await until(() => f.app.cliHub.requests(key).length === 1);
+    expect(device.ops("send")).toHaveLength(0);
+    device.send({ type: "cli.request.resolved", id: "q", by: "terminal" });
+    await until(() => device.ops("send").length === 1);
+    await f.call("cli-agents/send", queued);
+    expect(device.ops("send").map(op => op.args.text)).toEqual(["next"]);
+  });
+
+  it("repumps Codex after an input lock that outlives the idle event", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "codex-locked");
+    const key = keyOf(device, "locked", "codex");
+    device.sessions([runningWire("locked", { engine: "codex", state: "idle" })], { full: true });
+    await until(() => f.app.cliHub.session(key));
+    device.onOp = () => undefined;
+    const first = f.app.cliHub.send("owner", key, "initial");
+    const pending = await until(() => device.ops("send")[0]);
+    await f.call("cli-agents/send", { key, text: "after", delivery: "queue", clientMessageId: ids.client(), requestId: ids.request() });
+    expect(device.ops("send")).toHaveLength(1);
+    device.onOp = () => ({ ok: true, result: { turn: 1, started: true } });
+    device.send({ type: "cli.reply", opId: pending.opId, ok: true, result: { turn: 0, started: false } });
+    await first;
+    await until(() => device.ops("send").length === 2);
+    expect(device.ops("send").map(op => op.args.text)).toEqual(["initial", "after"]);
+  });
+
   it("persists only fixed Codex blockers, drops them on edit, and never revives a withdrawn entry", async () => {
     const f = await fixture();
     const device = await connectDevice(f, "codex-blocked");

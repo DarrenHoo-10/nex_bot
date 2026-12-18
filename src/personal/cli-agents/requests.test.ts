@@ -13,6 +13,16 @@ const NOW = 100_000;
 const req = (id: string, expiresAt = NOW + 60_000) => permissionRequest({ id, expiresAt });
 
 describe("pending lists", () => {
+  it("puts blocking cards ahead of an older asynchronous Codex question without dropping either", () => {
+    const key = "dev1:codex:s1";
+    const store = setPending(EMPTY_STORE, key, [
+      questionRequest({ key, id: "async", tool: "request_user_input_async" }),
+      permissionRequest({ key, id: "approve" }),
+      questionRequest({ key, id: "menu", tool: "TerminalPrompt" }),
+    ]);
+    expect(shownCards(store.get(key)!, NOW).map(r => r.view.id)).toEqual(["approve", "menu", "async"]);
+  });
+
   it("replaces the open cards of one session and leaves the others", () => {
     let store = setPending(EMPTY_STORE, KEY, [req("a"), req("b")]);
     store = setPending(store, "dev1:claude:s2", [permissionRequest({ id: "c", key: "dev1:claude:s2" })]);

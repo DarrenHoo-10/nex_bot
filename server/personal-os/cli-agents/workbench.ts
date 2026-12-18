@@ -201,6 +201,7 @@ export class CliAgentWorkbench {
   /** Single-flight per logical session: a re-entrant pump sets this and runs once more. */
   private readonly pumping = new Set<string>();
   private readonly repump = new Set<string>();
+  private readonly waitingForInput = new Set<string>();
   private readonly replacingTurn = new Set<string>();
   private readonly stopping = new Set<string>();
   private readonly switching = new Set<string>();
@@ -272,7 +273,12 @@ export class CliAgentWorkbench {
     this.detach.add(hub.onRequests(message => {
       if (message.type !== "request.resolved") return;
       const row = this.find(message.key);
-      if (row && this.compactEntry(String(row.id))?.status === "pending") this.pump(String(row.id));
+      if (!row) return;
+      const id = String(row.id);
+      if (parseCliKey(message.key)?.engine === "codex") {
+        // A skip/discuss answer can synchronously start its own follow-up after this notification.
+        setImmediate(() => { if (!this.closed && this.headEntry(id)) this.pump(id); });
+      } else if (this.compactEntry(id)?.status === "pending") this.pump(id);
     }));
     this.detach.add(hub.onTurnEnd((event) => this.onTurnEnd(event)));
     this.detach.add(hub.onDeviceOnline((deviceId) => this.onDeviceOnline(deviceId)));
@@ -2582,11 +2588,22 @@ export class CliAgentWorkbench {
       this.pushQueue(workbenchId);
       return;
     }
-    if (session.state === "running" || session.state === "waiting" || this.hub.busy(key) || this.replacingTurn.has(key)) return;
+    if (session.state === "running" || session.state === "waiting" || this.replacingTurn.has(key)) return;
+    if (this.hub.busy(key)) {
+      if (session.engine === "codex" && !this.waitingForInput.has(workbenchId)) {
+        const registered = this.hub.afterInput(key, () => setImmediate(() => {
+          this.waitingForInput.delete(workbenchId);
+          if (!this.closed) this.pump(workbenchId);
+        }));
+        if (registered) this.waitingForInput.add(workbenchId);
+      }
+      return;
+    }
     // A team submission may already be queued when the owner pauses automation.
     if (this.hub.automationPaused() && /^team:.*:worker$/.test(this.entryActor(head))) return;
-    // A busy team send may already be queued when a startup dialog appears.
-    if ((isCompact(head) || String(head.request_id).startsWith("team-mail:")) && this.pendingRequests(key).length) return;
+    // A Codex approval can be on screen while its terminal still reports idle. An automatic
+    // follow-up must not answer a dialog or implicitly dismiss an outstanding question.
+    if ((session.engine === "codex" || isCompact(head) || String(head.request_id).startsWith("team-mail:")) && this.pendingRequests(key).length) return;
     // Preserve `queue` and `send` (expected by workbench tests and client queue bubbles);
     // only convert a non-compact `steer` returned to the queue into `queue` so `claimed + steer`
     // strictly denotes an in-flight steer/answer operation.
