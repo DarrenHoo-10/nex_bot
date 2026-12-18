@@ -46,6 +46,7 @@ import type { CliAttention, CliInputGuard } from "./attention.ts";
 import { CliFiles } from "./files.ts";
 import { parseSettings, type CliAgentSupervisor } from "./supervisor.ts";
 import { MAX_TRANSLATION_SOURCE, CliTranslation } from "./translation.ts";
+import { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { CliWorktreeAliasStore } from "./worktree-aliases.ts";
 import type { CliAgentWorkbench, WaitingSteer } from "./workbench.ts";
 import type { CliImages } from "./images.ts";
@@ -131,6 +132,7 @@ export interface CliRouteExtras {
 
 export class CliAgentRoutes {
   private readonly translation: CliTranslation;
+  private readonly dispatchDefaults: CliDispatchDefaultsStore;
   private readonly worktreeAliases: CliWorktreeAliasStore;
   private readonly shortSegIds = new Map<string, { seq: number; rawId: string }>();
   /** the file viewer and page previews; index.ts serves their raw bytes */
@@ -142,6 +144,7 @@ export class CliAgentRoutes {
     private readonly extras: CliRouteExtras = {},
   ) {
     this.translation = new CliTranslation(store);
+    this.dispatchDefaults = new CliDispatchDefaultsStore(store);
     this.worktreeAliases = new CliWorktreeAliasStore(store);
     this.files = new CliFiles(hub, store, Date.now, extras.hostDeviceId);
   }
@@ -179,6 +182,7 @@ export class CliAgentRoutes {
           };
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
+          case "/api/cli-agents/dispatch-defaults": return { status: 200, body: this.dispatchDefaults.get() };
           case "/api/cli-agents/sessions/git": return await this.gitInfo(request);
           case "/api/cli-agents/file": return await this.fileView(request);
           case "/api/cli-agents/notes": return this.notes(request);
@@ -216,6 +220,7 @@ export class CliAgentRoutes {
       if (put) {
         if (pathname === "/api/cli-agents/summary-settings") return this.hub.summaries.saveSettings(data);
         if (pathname === "/api/cli-agents/team-settings") return this.putTeamSettings(data);
+        if (pathname === "/api/cli-agents/dispatch-defaults") return this.putDispatchDefaults(data);
         if (pathname === "/api/cli-agents/pause") return this.putPause(request, data);
         return this.putSupervision(request, data);
       }
@@ -582,6 +587,22 @@ export class CliAgentRoutes {
     if (!teams) return cliErrorResult("not_found");
     const patch = data.settings !== undefined ? data.settings : data;
     return { status: 200, body: { settings: teams.saveSettings(patch) } };
+  }
+
+  private putDispatchDefaults(data: Record<string, unknown>): CliRouteResult {
+    try {
+      if (data.botId !== undefined) {
+        if (typeof data.botId !== "string" || !data.botId.trim()) return cliErrorResult("invalid", "Bot ID 无效");
+        if (!("config" in data)) return cliErrorResult("invalid", "缺少 config 参数");
+        return { status: 200, body: this.dispatchDefaults.saveBot(data.botId, data.config) };
+      }
+      if ("global" in data) {
+        return { status: 200, body: this.dispatchDefaults.saveGlobal(data.global) };
+      }
+      return cliErrorResult("invalid", "请提供 global 或 botId/config");
+    } catch (error) {
+      return cliErrorResult("invalid", error instanceof Error ? error.message : "保存失败");
+    }
   }
 
   private async handleTeamPost(request: CliRouteRequest, route: TeamPostRoute): Promise<CliRouteResult> {
@@ -1663,6 +1684,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/board",
   "/api/cli-agents/teams",
   "/api/cli-agents/team-settings",
+  "/api/cli-agents/dispatch-defaults",
   "/api/cli-agents/sessions/git",
   "/api/cli-agents/notes",
   "/api/cli-agents/search",
@@ -1686,6 +1708,7 @@ const PUT_ROUTES = new Set([
   "/api/cli-agents/supervision",
   "/api/cli-agents/pause",
   "/api/cli-agents/team-settings",
+  "/api/cli-agents/dispatch-defaults",
 ]);
 
 type TeamPostRoute =

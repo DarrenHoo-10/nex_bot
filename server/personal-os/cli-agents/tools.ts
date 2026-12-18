@@ -3,9 +3,11 @@
 // same device checks, operation records and audit rows as the web client apply.
 // The dispatches a titled cli.send opens are kept in bot-links.ts; every Agent may drive every session.
 import { createHash } from "node:crypto";
-import { CLI_ERROR_TEXT, MAX_SEND_TEXT, utf8ByteLength, type CliItem } from "../../../shared/cli-agents.ts";
+import { CLI_ENGINES, CLI_ERROR_TEXT, MAX_SEND_TEXT, isCliEffort, utf8ByteLength, type CliEngine, type CliItem, type CliLaunchOptions } from "../../../shared/cli-agents.ts";
+import { emptyDispatchDefaults, isDispatchConfigEmpty, resolveDispatchCandidates } from "../../../shared/cli-dispatch.ts";
 import type { Row } from "../store.ts";
 import { hasDotSegment, normalizeCwd, WAITING_SESSION_ERROR, type BotLinks } from "./bot-links.ts";
+import type { CliDispatchDefaultsStore } from "./dispatch-defaults.ts";
 import { INPUT_GUARD_ABORTED_MESSAGE, type CliInputGuard } from "./attention.ts";
 import { AUTOMATION_PAUSED_ERROR, CliOpError, type CliAgentHub } from "./hub.ts";
 import { prependBotSenderHeader } from "./sender-label.ts";
@@ -104,7 +106,7 @@ function failure(error: unknown, mutating: boolean) {
 }
 
 /** The executor the runtime calls for an approved (or never dangerous) cli.* call. */
-export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: BotLinks, guard?: CliInputGuard) {
+export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: BotLinks, guard?: CliInputGuard, defaults?: CliDispatchDefaultsStore) {
   return async (call: Row, args: Record<string, unknown>): Promise<unknown> => {
     const action = String(call.tool_name);
     if (!isCliToolAction(action)) throw new Error("能力尚未配置");
@@ -129,8 +131,13 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         const visible = sessions.filter((session) => !session.hidden && (!only || session.deviceId === only));
         // Every Agent sees every session, with the open dispatch on it (who sent it) if any.
         const entries = links ? links.listFor(visible) : visible.map((session) => ({ session, dispatch: undefined }));
+        const allDefaults = defaults?.get();
+        const activeDefaults = allDefaults
+          ? (allDefaults.bots[botId] && !isDispatchConfigEmpty(allDefaults.bots[botId]) ? allDefaults.bots[botId] : allDefaults.global)
+          : null;
         return {
           devices: devices.filter((device) => !only || device.id === only).map((device) => ({ id: device.id, name: device.name, online: device.online, engines: device.cliAgents?.engines ?? [] })),
+          ...(activeDefaults && !isDispatchConfigEmpty(activeDefaults) ? { defaults: activeDefaults } : {}),
           sessions: entries.slice(0, LIST_MAX).map(({ session, dispatch }) => ({
             key: session.key, deviceId: session.deviceId, engine: session.engine, title: cut(session.title, 120).text, cwd: session.cwd,
             state: session.state, ...(session.waitingFor ? { waitingFor: cut(session.waitingFor, 200).text } : {}), ...(session.liveIn ? { liveIn: session.liveIn } : {}),
@@ -147,21 +154,78 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
       }
       if (action === "cli.start") {
         assertNotPaused();
-        const deviceId = String(args.deviceId), engine = args.engine as "claude" | "codex", rawCwd = String(args.cwd);
+        const rawCwd = String(args.cwd);
         if (hasDotSegment(rawCwd)) throw new Error("目录不能包含 . 或 .. 段");
         const cwd = normalizeCwd(rawCwd);
-        if (args.worktree === true) {
-          const baseBranch = typeof args.baseBranch === "string" ? args.baseBranch : undefined;
-          if (baseBranch) hub.requireFeature(deviceId, "gitBranch");
-          const requestId = cliWorktreeRequestId(String(call.id ?? ""));
-          const branch = typeof args.branch === "string" ? args.branch : defaultWorktreeBranch(store, call, requestId);
-          store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}) });
-          const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, {}, baseBranch);
-          return { started: true, key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}), branch };
+        const candidates = resolveDispatchCandidates(defaults?.get() ?? emptyDispatchDefaults(), botId, {
+          ...(typeof args.deviceId === "string" && args.deviceId.trim() ? { deviceId: args.deviceId.trim() } : {}),
+          ...(args.engine !== undefined ? { engine: args.engine as CliEngine } : {}),
+          ...(typeof args.model === "string" ? { model: args.model.trim() } : {}),
+          ...(typeof args.effort === "string" ? { effort: args.effort.trim() } : {}),
+        });
+        const knownDevices = hub.list().devices;
+        const reasons: string[] = [];
+        for (const cand of candidates) {
+          if (!cand.engine) {
+            reasons.push(`未配置默认 Harness，请显式指定 engine（${CLI_ENGINES.join(" / ")}）`);
+            continue;
+          }
+          if (!cand.deviceId) {
+            reasons.push("未配置默认设备，请显式指定 deviceId");
+            continue;
+          }
+          const engine = cand.engine;
+          const deviceId = cand.deviceId;
+          if (cand.effort && !isCliEffort(engine, cand.effort)) {
+            reasons.push(`${engine} 不支持思考强度：${cand.effort}`);
+            continue;
+          }
+          const device = knownDevices.find((entry) => entry.id === deviceId);
+          if (device && device.online === false) {
+            reasons.push(`${device.name || deviceId} 当前离线`);
+            continue;
+          }
+          const supported = device?.cliAgents?.engines;
+          if (supported && !supported.includes(engine)) {
+            reasons.push(`${device?.name || deviceId} 未安装 ${engine}（已支持：${supported.length ? supported.join(" / ") : "无"}）`);
+            continue;
+          }
+          const launch: CliLaunchOptions = {
+            ...(cand.model ? { model: cand.model } : {}),
+            ...(cand.effort ? { effort: cand.effort } : {}),
+          };
+          const fallbackMeta = cand.isFallback && reasons[0] ? { usedFallback: true, fallbackReason: reasons[0] } : {};
+          try {
+            if (args.worktree === true) {
+              const baseBranch = typeof args.baseBranch === "string" ? args.baseBranch : undefined;
+              if (baseBranch) hub.requireFeature(deviceId, "gitBranch");
+              const baseReqId = String(call.id ?? "");
+              const requestId = cliWorktreeRequestId(cand.isFallback ? `${baseReqId}-fb` : baseReqId);
+              const branch = typeof args.branch === "string" ? args.branch : defaultWorktreeBranch(store, call, requestId);
+              store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, worktree: branch, ...(baseBranch ? { baseBranch } : {}), ...(cand.model ? { model: cand.model } : {}), ...(cand.effort ? { effort: cand.effort } : {}), ...fallbackMeta });
+              const started = await hub.startWorktree(actor, deviceId, engine, cwd, branch, requestId, launch, baseBranch);
+              return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), branch, ...fallbackMeta };
+            }
+            store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd, ...(cand.model ? { model: cand.model } : {}), ...(cand.effort ? { effort: cand.effort } : {}), ...fallbackMeta });
+            const started = await hub.start(actor, deviceId, engine, cwd, undefined, launch);
+            return { started: true, key: started.key, deviceId, engine, ...(started.cwd ? { cwd: started.cwd } : {}), ...fallbackMeta };
+          } catch (error) {
+            // Never launch a fallback when the primary attempt's outcome is unknown (risk of duplicate sessions).
+            if (error instanceof CliOpError && error.code === "unknown") throw error;
+            if (!cand.isFallback && candidates.length > 1) {
+              const msg = error instanceof CliOpError ? (error.message.trim() || CLI_ERROR_TEXT[error.code]) : (error instanceof Error ? error.message : String(error));
+              reasons.push(msg);
+              continue;
+            }
+            if (cand.isFallback && reasons.length) {
+              const msg = error instanceof CliOpError ? (error.message.trim() || CLI_ERROR_TEXT[error.code]) : (error instanceof Error ? error.message : String(error));
+              throw new Error(`首选失败（${reasons[0]}），备选也失败（${msg}）`);
+            }
+            throw error;
+          }
         }
-        store.audit("cli.start", "device", deviceId, { ...detail, engine, cwd });
-        const started = await hub.start(actor, deviceId, engine, cwd);
-        return { started: true, key: started.key, ...(started.cwd ? { cwd: started.cwd } : {}) };
+        if (reasons.length > 1) throw new Error(`首选失败（${reasons[0]}），备选也失败（${reasons[1]}）`);
+        throw new Error(reasons[0] || "无法启动 NexAgent 会话");
       }
       const key = String(args.key);
       const isTaskStopped = (): boolean => {

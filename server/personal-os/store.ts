@@ -25,7 +25,7 @@ import { ModelCalibration } from "./calibration.ts";
 import { ModelLimits, modelLimitScope, parseModelLimit, validateModelLimits, type ModelCatalogConfig, type ModelLimitOverrides } from "./model-limits.ts";
 
 import { todoAttachmentsSchema, todoInboxSchema, todoSchema } from "./todo-schema.ts";
-import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
+import { cliAccountsAndSegmentsSchema, cliConversationSchema, cliDispatchDefaultsSchema, cliItemsSeqSchema, cliSummaryFailureKindsSchema, cliSummaryRetrySchema, cliSummarySchema, cliSpanSchema, cliTurnSchema, cliAgentNotesSchema, cliAgentRequestSchema, cliAgentSchema, cliAgentSessionsRebuild, cliAgentTeamSchema, cliAgentWorkbenchSchema, cliAgentWorkbenchWorkerRebuild, cliWorktreeAliasesSchema } from "./cli-agents/schema.ts";
 import { jobSchema } from "./job-schema.ts";
 import { botLinkSchema, dispatchChecksSchema } from "./cli-agents/bot-link-schema.ts";
 import { cliAttentionSchema } from "./cli-agents/attention-schema.ts";
@@ -1059,6 +1059,10 @@ CREATE TABLE personal_connector_deliveries (
       this.insert("schema_migrations", {
         version: 105, checksum: hash(sortSchema + cliAccountsAndSegmentsSchema + dispatchChecksSchema), applied_at: now(),
       });
+    });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=106")) this.transaction(() => {
+      this.db.exec(cliDispatchDefaultsSchema);
+      this.insert("schema_migrations", { version: 106, checksum: hash(cliDispatchDefaultsSchema), applied_at: now() });
     });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }

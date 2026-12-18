@@ -39,12 +39,12 @@ export function approvalRuleScope(args: Record<string, unknown>) {
   // A session key stands for one session, a device id for starting new ones there.
   const target = action.startsWith("device.") ? text(args.deviceId, 100)
     : action === "skill.delete" ? text(args.skillId, 80)
-    : action === "cli.start" ? text(args.deviceId, 128)
+    : action === "cli.start" ? (typeof args.deviceId === "string" && args.deviceId.trim() ? text(args.deviceId, 128) : "default")
       : action.startsWith("cli.") ? text(args.key, 400)
     : action === "connector.call" ? text(args.connectorId, 100)
       : action === "agent.update" ? text(args.botId, 100) : "";
   const operation = action === "device.computer" ? text(args.operation, 80)
-    : action === "cli.start" ? `${text(args.engine, 20)} ${text(args.cwd, 1000)}`
+    : action === "cli.start" ? `${typeof args.engine === "string" && args.engine.trim() ? text(args.engine, 20) : "default"} ${text(args.cwd, 1000)}`
     : action === "connector.call" ? text(args.tool, 200) : "";
   return { action, target, operation };
 }

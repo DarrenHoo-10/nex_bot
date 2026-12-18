@@ -71,9 +71,120 @@ public struct CliTranslationSettings: Decodable, Sendable, Equatable {
     public let version: Int
 }
 
+public struct CliDispatchTarget: Codable, Sendable, Equatable {
+    public var deviceId: String?
+    public var engine: CliEngine?
+    public var model: String
+    public var effort: String
+
+    public init(deviceId: String? = nil, engine: CliEngine? = nil, model: String = "", effort: String = "") {
+        self.deviceId = deviceId
+        self.engine = engine
+        self.model = model
+        self.effort = effort
+    }
+
+    public static let empty = CliDispatchTarget()
+    public var isEmpty: Bool { deviceId == nil && engine == nil && model.isEmpty && effort.isEmpty }
+
+    enum CodingKeys: String, CodingKey { case deviceId, engine, model, effort }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawDev = (try? c.decodeIfPresent(String.self, forKey: .deviceId))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        deviceId = rawDev.isEmpty ? nil : rawDev
+        engine = try? c.decodeIfPresent(CliEngine.self, forKey: .engine)
+        model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? ""
+        effort = (try? c.decodeIfPresent(String.self, forKey: .effort)) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(deviceId, forKey: .deviceId)
+        try c.encode(engine, forKey: .engine)
+        try c.encode(model, forKey: .model)
+        try c.encode(effort, forKey: .effort)
+    }
+}
+
+public struct CliDispatchConfig: Codable, Sendable, Equatable {
+    public var primary: CliDispatchTarget
+    public var fallback: CliDispatchTarget?
+
+    public init(primary: CliDispatchTarget = .empty, fallback: CliDispatchTarget? = nil) {
+        self.primary = primary
+        self.fallback = fallback
+    }
+
+    public static let empty = CliDispatchConfig()
+    public var isEmpty: Bool { primary.isEmpty && (fallback?.isEmpty ?? true) }
+
+    enum CodingKeys: String, CodingKey { case primary, fallback }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.primary) || c.contains(.fallback) {
+            primary = (try? c.decodeIfPresent(CliDispatchTarget.self, forKey: .primary)) ?? .empty
+            let rawFb = try? c.decodeIfPresent(CliDispatchTarget.self, forKey: .fallback)
+            fallback = (rawFb?.engine != nil) ? rawFb : nil
+        } else {
+            primary = (try? CliDispatchTarget(from: decoder)) ?? .empty
+            fallback = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(primary, forKey: .primary)
+        try c.encode(fallback, forKey: .fallback)
+    }
+}
+
+public struct CliDispatchDefaults: Codable, Sendable, Equatable {
+    public var global: CliDispatchConfig
+    public var bots: [String: CliDispatchConfig]
+
+    public init(global: CliDispatchConfig = .empty, bots: [String: CliDispatchConfig] = [:]) {
+        self.global = global
+        self.bots = bots
+    }
+
+    public static let empty = CliDispatchDefaults()
+}
+
 extension CoreClient {
     public func cliTranslationSettings(summary: Bool = false) async throws -> CliTranslationSettings {
         try await get(Self.cliBase + (summary ? "/summary-settings" : "/translation-settings"))
+    }
+
+    public func cliDispatchDefaults() async throws -> CliDispatchDefaults {
+        try await get(Self.cliBase + "/dispatch-defaults")
+    }
+
+    public func saveGlobalCliDispatchDefaults(_ config: CliDispatchConfig?) async throws -> CliDispatchDefaults {
+        struct Body: Encodable {
+            let global: CliDispatchConfig?
+            enum CodingKeys: String, CodingKey { case global }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(global, forKey: .global)
+            }
+        }
+        return try await send(request(Self.cliBase + "/dispatch-defaults", query: [], body: JSONEncoder().encode(Body(global: config)), method: "PUT"), as: CliDispatchDefaults.self)
+    }
+
+    public func saveBotCliDispatchDefaults(botID: String, config: CliDispatchConfig?) async throws -> CliDispatchDefaults {
+        struct Body: Encodable {
+            let botId: String
+            let config: CliDispatchConfig?
+            enum CodingKeys: String, CodingKey { case botId, config }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(botId, forKey: .botId)
+                try c.encode(config, forKey: .config)
+            }
+        }
+        return try await send(request(Self.cliBase + "/dispatch-defaults", query: [], body: JSONEncoder().encode(Body(botId: botID, config: config)), method: "PUT"), as: CliDispatchDefaults.self)
     }
 
     public func saveCliTranslationSettings(_ selection: CliTranslationSelection?, version: Int, summary: Bool = false) async throws -> CliTranslationSettings {

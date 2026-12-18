@@ -57,6 +57,82 @@ struct JobMarkerView: View {
     }
 }
 
+/// Compact clickable marker for NexAgent dispatch notices (`cli-dispatch*`).
+struct CliDispatchMarkerView: View {
+    let message: AgentMessage
+    let open: () -> Void
+
+    private var title: String { message.cliDispatchTitle.isEmpty ? "NexAgent 会话" : message.cliDispatchTitle }
+
+    private var label: String {
+        switch message.cliDispatchEvent {
+        case "start": return "已派发到 NexAgent"
+        case "accepted": return "NexAgent 已验收"
+        case "cancelled": return "NexAgent 已取消"
+        case "question", "recovery": return "NexAgent 需要决定"
+        default:
+            if message.cliDispatchReason == "error" { return "NexAgent 出错 · 待验收" }
+            if message.cliDispatchReason == "interrupted" { return "NexAgent 已中断 · 待验收" }
+            return "NexAgent 已结束 · 待验收"
+        }
+    }
+
+    private var dotColor: Color {
+        switch message.cliDispatchEvent {
+        case "start": return Theme.nexAgentAccent
+        case "accepted": return Color.green
+        case "cancelled": return Theme.muted
+        case "question", "recovery": return Color.orange
+        default:
+            if message.cliDispatchReason == "error" { return Theme.danger }
+            if message.cliDispatchReason == "interrupted" { return Theme.muted }
+            return Theme.brand
+        }
+    }
+
+    private var detail: String? {
+        guard message.cliDispatchEvent == "question" || message.cliDispatchEvent == "recovery" else { return nil }
+        let raw = message.content
+        if let range = raw.range(of: "）：") {
+            let trimmed = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 7) {
+                Circle().fill(dotColor).frame(width: 6, height: 6)
+                Text(label).font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted).fixedSize()
+                Button(action: open) {
+                    HStack(spacing: 3) {
+                        Text(title).font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)
+                        Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.muted)
+                    }
+                    .padding(.leading, 9).padding(.trailing, 7).padding(.vertical, 3)
+                    .background(Theme.canvas, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开 NexAgent 会话：\(title)")
+                if let at = message.createdAt {
+                    Text(TimeFormat.formatTime(at)).font(Theme.font(10.5)).foregroundStyle(Theme.muted).fixedSize()
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .background(Theme.card.opacity(0.82), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 0.75))
+            if let detail {
+                Text(detail).font(Theme.font(12)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
+                    .frame(maxWidth: 520)
+            }
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 6)
+    }
+}
+
 /// A background job's report: title, its current stage (from state, not the message), the conclusion and files, and
 /// the actions the stage allows. Actions appear only on the job's latest report when the user hasn't replied yet.
 struct JobReportCard<Media: View>: View {

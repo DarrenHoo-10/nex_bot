@@ -23,6 +23,14 @@ struct AgentSettingsTab: View {
                 IdentityField(workspace: workspace, botID: botID)
             }
 
+            group("NexAgent 派发") {
+                BotDispatchDefaultsSection(workspace: workspace, botID: botID) {
+                    nav.openSettings(.model)
+                }
+                .padding(14)
+                .cardStyle()
+            }
+
             group("用量") {
                 let usage = state?.usage(botID: botID)
                 row("累计调用") { Text("\(usage?.calls ?? 0) 次").font(.footnote) }

@@ -142,6 +142,8 @@ export interface CliAgentsWorkspaceProps {
   active?: boolean;
   /** Keep the stream alive while hidden so hot sessions prefetch in the background on launch. */
   prefetch?: boolean;
+  /** Optional session target to open immediately when navigating from another pane (e.g. a Bot chat notice). */
+  openSession?: { key: CliSessionKey; nonce: number } | null;
   stream?: CliStream;
 }
 
@@ -156,7 +158,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
-function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -324,6 +326,12 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     if (key) setMobileView("pane");
     onExitSettings?.();
   }, [onExitSettings, setMobileView]);
+  const handledOpenNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (!active || !openSession?.key || handledOpenNonce.current === openSession.nonce) return;
+    handledOpenNonce.current = openSession.nonce;
+    select(openSession.key);
+  }, [active, openSession, select]);
   const openBoardSession = (key: CliSessionKey) => {
     select(key);
     if (!sidebarList) setOrigin({ key, board: true });

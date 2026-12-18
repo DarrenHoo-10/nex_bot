@@ -51,6 +51,7 @@ struct ModelSettingsSections<Providers: View>: View {
         VStack(alignment: .leading, spacing: 16) {
             defaultModel
             #if os(macOS)
+            MBCard(padding: 18) { GlobalDispatchDefaultsSection(workspace: workspace, active: active) }
             MBCard(padding: 18) { MemorySettingsSection(workspace: workspace, active: active) }
             MBCard(padding: 18) {
                 VStack(alignment: .leading, spacing: 16) {
@@ -60,6 +61,7 @@ struct ModelSettingsSections<Providers: View>: View {
                 }
             }
             #else
+            GlobalDispatchDefaultsSection(workspace: workspace, active: active).padding(14).cardStyle()
             MemorySettingsSection(workspace: workspace, active: active).padding(14).cardStyle()
             TranslationModelSection(workspace: workspace, active: active)
             ImageModelSection(workspace: workspace).id(providerScope)

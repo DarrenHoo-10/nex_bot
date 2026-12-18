@@ -1460,7 +1460,7 @@ describe("scheduling fixes and directory isolation", () => {
     expect(cancelRes.status).toBe(200);
     expect(cancelRes.data).toMatchObject({ ok: true, cancelled: true, id: String(next.dispatchId) });
     expect(f.dispatch(String(next.dispatchId))?.status).toBe("cancelled");
-    expect(f.app.store.all("SELECT content FROM agent_messages WHERE bot_id=? AND content LIKE '%新活%'", b)).toHaveLength(1);
+    expect(f.app.store.all("SELECT content FROM agent_messages WHERE bot_id=? AND source_key LIKE 'cli-dispatch-cancelled:%' AND content LIKE '%新活%'", b)).toHaveLength(1);
 
     // 11. retireDevice notifies the dispatching Bot when its open dispatches are cancelled.
     notices.length = 0;

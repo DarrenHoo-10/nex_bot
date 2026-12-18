@@ -3,6 +3,7 @@ import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { AssistantActionDialog } from "./components/AssistantActions";
+import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicContextSubtitle, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
@@ -17,6 +18,7 @@ import { combineTextAndPasteCards, createPastedTextCard, insertPasteCardIntoText
 import type { ChatPreviewTarget } from "./components/FileContent";
 import { isChatFilePath } from "../../shared/chat-file-formats";
 import { canPreviewFile, parseFileRef, type FileRef } from "../../shared/cli-files";
+import type { CliSessionKey } from "../../shared/cli-agents";
 import { fileAwareUrlTransform, remarkFileRefs, remarkWindowsPaths } from "./markdown-file-refs";
 import { HtmlPreview } from "./components/HtmlPreview";
 import { htmlPreviewParts } from "../../shared/html-preview";
@@ -25,7 +27,7 @@ import { CHAT_ARCHIVE_MAX_BYTES, CHAT_ARCHIVE_PART_BYTES, chatArchiveMime, chatA
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
-import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
+import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
 import { agentModeAvailable, api, desktop, jobStageLabels, modelName, modelStatusBanner, openJob, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
@@ -494,6 +496,7 @@ export function AgentDesktop() {
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
   const [draftPreview, setDraftPreview] = useState<{ src: string; label: string; kind: "image" | "video" }>();
   const [computerPreview, setComputerPreview] = useState<ActiveComputerTaskTarget | null>(null);
+  const [cliSessionTarget, setCliSessionTarget] = useState<{ key: CliSessionKey; nonce: number } | null>(null);
   const attachmentDrafts = useRef(new Map<string, Attachment[]>()), pendingDrafts = useRef(new Map<string, PendingUpload[]>()), fileInput = useRef<HTMLInputElement>(null);
   const uploadRef = useRef<(files: FileList | readonly File[] | null) => Promise<void>>(async () => {});
   const uploading = pending.length > 0;
@@ -2021,6 +2024,7 @@ export function AgentDesktop() {
         const msgId = str(m.id);
         const jobId = str(m.job_id);
         if (jobId && str(m.source_key).startsWith("job-start:")) continue;
+        if (str(m.cli_session_key) && str(m.source_key).startsWith("cli-dispatch")) continue;
         const direction = str(m.a2a_direction);
         if (direction === "sent" || direction === "returned" || direction === "received" || (direction === "replied" && m.role === "assistant")) continue;
         const isJobReport = !!(jobId && m.job_state);
@@ -2095,7 +2099,7 @@ export function AgentDesktop() {
         {curDay && curDay !== prevDay ? <div className="day-divider"><span>{curDay}</span></div> : null}
         {isUnreadTarget && m.kind !== "finance-topic" ? <div className="unread-divider" role="separator" aria-label="以下为未读消息"><span>以下为未读消息</span></div> : null}
         {planRow}
-        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null}/></SelectableMessage>}
+        {m.kind === "finance-topic" ? <TopicBubble row={m} open={() => openTopic(str(m.id))}/> : <SelectableMessage disabled={str(m.id).startsWith("optimistic:")} id={str(m.id)} selection={messageSelection} toggle={toggleSelected}><AgentMessage todoNavigation={todoNavigation} message={m} actionsOpen={actionMessage === msgId} toggleActions={toggleActions} optimisticImages={optimisticMediaById.get(str(m.id))} hasJobReply={(lastJobReply.get(str(m.job_id)) ?? -1) > idx} bot={bot} bots={bots} jobs={jobById} jobActions={jobActions} onOpenCliSession={agentSection ? openCliSession : undefined} busy={busy} select={select} copiedId={copiedId} joined={joined} groupEnd={ends} onCopy={copyText} onPreviewFile={openFilePreview} onDeleteImage={deleteMessageImage} onDetach={transcriptScroll.detach} onQuote={handleQuoteMessage} onSecretChanged={handleSecretChanged} references={referenceActions} askActions={askActions} askAnswer={Array.isArray(m.asks) && m.asks.length ? (messages.slice(idx + 1).find((row) => row.role === "user")?.content as string | undefined) ?? null : null}/></SelectableMessage>}
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
@@ -2199,6 +2203,10 @@ export function AgentDesktop() {
     else openSettings();
   };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
+  const openCliSession = (key: CliSessionKey) => {
+    setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
+    navigate("cli");
+  };
   const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
   const agentWaiting = state.cliAgents?.needsYou ?? state.cliAgents?.waiting ?? 0;
   const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
@@ -2263,7 +2271,7 @@ export function AgentDesktop() {
     onModelSettings={() => openSettings("model")} onDeviceSettings={() => openSettings("devices")} onOpenStatsDate={openStatsDate} settingsView={settingsMain} onExitSettings={exitAgentSettings}
     bots={state.bots.map((entry) => ({ id: str(entry.id), name: str(entry.name), bot: entry, allBots: state.bots }))}
     onOpenBot={(id) => { navigate("agent"); select(id); }}
-    onOpenTopic={openForkedTopic} overlay={dialogOverlay}/>;
+    onOpenTopic={openForkedTopic} openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
     : page === "groups" ? <GroupWorkspace key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed}/>
@@ -2516,6 +2524,20 @@ export function AgentDesktop() {
             </div>
           </div>
 
+          {agentSection ? (
+            <div className="ds-field-group">
+              <div className="ds-field-label">NexAgent 派发</div>
+              <div className="ds-field-card">
+                <BotDispatchDefaults
+                  key={str(bot.id)}
+                  botId={str(bot.id)}
+                  active={panelOpen && tab === "settings"}
+                  onOpenGlobalSettings={() => openSettings("model")}
+                />
+              </div>
+            </div>
+          ) : null}
+
           <div className="ds-field-group">
             <div className="ds-field-label">用量</div>
             <div className="ds-field-card usage-card">
@@ -2610,7 +2632,38 @@ function senderLabel(m: RecordRow, bot: RecordRow | undefined, bots: RecordRow[]
 function JobMarker({ message, job, open }: { message: RecordRow; job?: Job; open: (id: string) => void }) {
   return <div className="a2a-marker job-marker"><span>已交给后台</span><button type="button" className="a2a-contact" aria-label={`查看后台任务：${job?.title ?? str(message.job_title)}`} onClick={() => open(str(message.job_id))}><span>{job?.title ?? str(message.job_title)}</span></button><time title={message.created_at ? new Date(Number(message.created_at)).toLocaleString("zh-CN") : undefined}>{formatTime(message.created_at)}</time></div>;
 }
-const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, references, askAnswer = null, askActions }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; references?: ReferenceActions }) {
+function cliDispatchMeta(message: RecordRow): { label: string; tone: "running" | "reviewing" | "error" | "accepted" | "cancelled" | "question"; detail?: string } {
+  const event = str(message.cli_dispatch_event);
+  const reason = str(message.cli_dispatch_reason);
+  if (event === "start") return { label: "已派发到 NexAgent", tone: "running" };
+  if (event === "accepted") return { label: "NexAgent 已验收", tone: "accepted" };
+  if (event === "cancelled") return { label: "NexAgent 已取消", tone: "cancelled" };
+  if (event === "question" || event === "recovery") {
+    const raw = str(message.content);
+    const sep = raw.indexOf("）：");
+    const detail = sep >= 0 ? raw.slice(sep + 2).trim() : raw;
+    return { label: "NexAgent 需要决定", tone: "question", detail: detail || undefined };
+  }
+  if (reason === "error") return { label: "NexAgent 出错 · 待验收", tone: "error" };
+  if (reason === "interrupted") return { label: "NexAgent 已中断 · 待验收", tone: "cancelled" };
+  return { label: "NexAgent 已结束 · 待验收", tone: "reviewing" };
+}
+function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key: CliSessionKey) => void }) {
+  const key = str(message.cli_session_key) as CliSessionKey;
+  const title = str(message.cli_dispatch_title) || "NexAgent 会话";
+  const { label, tone, detail } = cliDispatchMeta(message);
+  return <div className="a2a-marker cli-dispatch-marker" data-tone={tone}>
+    <div className="cli-dispatch-row">
+      <span className="cli-dispatch-dot" aria-hidden="true"/>
+      <span className="cli-dispatch-label">{label}</span>
+      {open ? <button type="button" className="a2a-contact cli-dispatch-link" aria-label={`打开 NexAgent 会话：${title}`} title={title} onClick={() => open(key)}><span>{title}</span><ChevronRight size={12} aria-hidden="true"/></button>
+        : <span className="a2a-contact cli-dispatch-link" title={title}><span>{title}</span></span>}
+      <time title={message.created_at ? new Date(Number(message.created_at)).toLocaleString("zh-CN") : undefined}>{formatShortTime(message.created_at)}</time>
+    </div>
+    {detail ? <p className="cli-dispatch-detail">{detail}</p> : null}
+  </div>;
+}
+const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, actionsOpen, toggleActions, optimisticImages, hasJobReply, bot, bots, jobs, jobActions, onOpenCliSession, busy, select, copiedId, joined = false, groupEnd = true, onCopy, onQuote, onPreviewFile, onDeleteImage, onDetach, onSecretChanged, references, askAnswer = null, askActions }: { todoNavigation?: TodoNavigation; message: RecordRow & { tool_steps?: ToolStep[]; secret?: SecretCardView; todo?: TodoLink; todos?: TodoLink[]; references?: TaskReferences; asks?: TaskAsk[] }; askAnswer?: string | null; askActions?: AskActions; actionsOpen: boolean; toggleActions: (id: string) => void; optimisticImages?: readonly MessageImage[]; hasJobReply: boolean; bot?: RecordRow; bots: RecordRow[]; jobs: Map<string, Job>; jobActions: JobCardActions; onOpenCliSession?: (key: CliSessionKey) => void; busy: boolean; select: (id: string) => void; copiedId: string; joined?: boolean; groupEnd?: boolean; onCopy: (id: string, text: string) => void; onQuote: (msg: RecordRow) => void; onPreviewFile: ChatFileHandler; onDeleteImage: (messageId: string, image: MessageImage) => Promise<void>; onDetach: () => void; onSecretChanged?: () => void; references?: ReferenceActions }) {
   const [stepDetail, setStepDetail] = useState<{ id: string; loading?: boolean; item?: PreviewItem }>();
   const parsed = useMemo(() => parseMessageMedia(str(m.content), false, m.role === "user"), [m.content, m.role]);
   const toggleStep = (step: ToolStep) => {
@@ -2628,6 +2681,7 @@ const AgentMessage = memo(function AgentMessage({ todoNavigation, message: m, ac
   const secretCard = m.secret;
   if (secretCard) return <article className="message assistant secret-message group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><SecretCard card={secretCard} onChanged={onSecretChanged}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
   if (jobId && str(m.source_key).startsWith("job-start:")) return <><JobMarker message={m} job={job} open={jobActions.open}/>{cards}</>;
+  if (str(m.cli_session_key) && str(m.source_key).startsWith("cli-dispatch")) return <><CliDispatchMarker message={m} open={onOpenCliSession}/>{cards}</>;
   if (jobId && m.job_state) return <article className="message assistant job-report group-end" data-message-id={str(m.id)}><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><JobReportCard message={m} job={job} hasReply={hasJobReply} busy={busy} actions={jobActions} renderContent={(value) => <RichText value={value} onPreviewFile={onPreviewFile}/>} onDeleteImage={(image) => onDeleteImage(str(m.id), image)}/>{cards}<div className="message-meta"><time title={formatTime(m.created_at)}>{formatShortTime(m.created_at)}</time></div></div></article>;
   if (direction === "sent" || direction === "returned" || direction === "received") return <><A2AMarker direction={direction} peer={peer} bots={bots} timestamp={m.created_at} select={select}/>{cards}</>;
   if (direction === "replied" && m.role === "assistant") return <article className="message assistant a2a-reply"><Avatar bot={bot} allBots={bots} size={26}/><div className="message-body"><div className="message-author"><strong>{bot?.name ?? "Agent"}</strong></div><FoldedReply content={str(m.content)} recipient={peer?.name ? str(peer.name) : "Agent"}/>{cards}<time>{formatTime(m.created_at)}</time></div></article>;

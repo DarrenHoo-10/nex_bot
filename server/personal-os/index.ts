@@ -43,6 +43,7 @@ import { customAvatarId } from "../../shared/personal-appearance.ts";
 import { CliAgentSupervisor } from "./cli-agents/supervisor.ts";
 import { assistantModelCaller, createTriage } from "./cli-agents/triage.ts";
 import { cliToolExecutor } from "./cli-agents/tools.ts";
+import { CliDispatchDefaultsStore } from "./cli-agents/dispatch-defaults.ts";
 import { BotLinks } from "./cli-agents/bot-links.ts";
 import { CliAttention, CliInputGuard, type CliInputGuardOptions } from "./cli-agents/attention.ts";
 import { CliAgentStream, type StreamAuth } from "./cli-agents/stream.ts";
@@ -355,7 +356,8 @@ export async function createPersonalApp(options: AppOptions) {
   cliSupervisor.onActionChange = notifyAttention;
   gateway.onDeviceRevoked = (deviceId) => { botLinks.retireDevice(deviceId); };
   agents.onArchive = (botId) => { botLinks.retire(botId); cliAttention.notify(); };
-  runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard);
+  const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
+  runtime.cliExecutor = cliToolExecutor(cliHub, store, botLinks, cliInputGuard, cliDispatchDefaults);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
   const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);

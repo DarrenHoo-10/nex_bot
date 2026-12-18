@@ -4,6 +4,7 @@ import { userErrorText } from "../lib/http-errors";
 import { api, modelName, str, type Connection, type State } from "./api";
 import { ModelMenu, type ModelChoice } from "./components/ModelMenu";
 import { ImageModelSettings } from "./ImageModelSettings";
+import { GlobalDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { useMemorySettings, type MemorySettings } from "./MemoryDashboard";
 import { ProviderSettings } from "./ProviderSettings";
 import { RetrievalSettings } from "./RetrievalSettings";
@@ -64,6 +65,7 @@ function ModelSettings({ state, memory, active, tab, onTab, refresh }: Props) {
     </div>
     <div {...panel("general")}>
       <DefaultModelSettings state={state} refresh={refresh} onManage={() => onTab("providers")}/>
+      <GlobalDispatchDefaults active={active && tab === "general"}/>
       <MemoryModelSettings state={state} memory={memory}/>
       {active && tab === "general" && <div className="model-service-grid">
         <TranslationSettings connections={connections}/>

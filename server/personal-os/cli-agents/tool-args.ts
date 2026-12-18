@@ -1,6 +1,6 @@
 // Argument rules for the cli.* broker tools. Kept free of the hub so the policy
 // module can validate a call without pulling the session machinery in.
-import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
+import { CLI_ENGINES, CLI_LIMITS, MAX_SEND_TEXT, isAbsoluteCwd, isCliBranchName, isCliEffort, isCliModel, isSafeCliArg, parseCliKey, type CliEngine } from "../../../shared/cli-agents.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_DONE_WHEN_ITEM_MAX } from "../../../shared/cli-dispatch.ts";
 
 export const CLI_TOOL_ACTIONS = ["cli.list", "cli.read", "cli.start", "cli.send", "cli.interrupt", "cli.review"] as const;
@@ -36,9 +36,14 @@ export function validateCliToolArgs(action: CliToolAction, args: Record<string, 
     key();
     if (args.before !== undefined && (typeof args.before !== "string" || !args.before || args.before.length > CLI_LIMITS.itemId)) throw new Error("before 无效");
   } else if (action === "cli.start") {
-    device();
-    if (!CLI_ENGINES.includes(args.engine as CliEngine)) throw new Error("engine 须为 claude 或 codex");
+    if (args.deviceId !== undefined) device();
+    if (args.engine !== undefined && !CLI_ENGINES.includes(args.engine as CliEngine)) throw new Error(`engine 须为 ${CLI_ENGINES.join(" / ")}`);
     if (!isAbsoluteCwd(args.cwd)) throw new Error("cwd 须为绝对路径");
+    if (args.model !== undefined && args.model !== "" && !isCliModel(args.model)) throw new Error("model 格式无效");
+    if (args.effort !== undefined && args.effort !== "") {
+      if (typeof args.effort !== "string" || args.effort.length > 32) throw new Error("effort 无效");
+      if (args.engine !== undefined && !isCliEffort(args.engine as CliEngine, args.effort)) throw new Error(`${String(args.engine)} 不支持思考强度：${args.effort}`);
+    }
     if (args.worktree !== undefined && typeof args.worktree !== "boolean") throw new Error("worktree 须为布尔值");
     if (args.branch !== undefined) {
       if (args.worktree !== true) throw new Error("branch 须与 worktree: true 一起传");

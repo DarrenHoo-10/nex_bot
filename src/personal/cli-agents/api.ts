@@ -65,6 +65,11 @@ import {
   type CliTeamRunView,
   type CliTeamSettings,
 } from "./team";
+import {
+  parseDispatchDefaults,
+  type CliDispatchConfig,
+  type CliDispatchDefaults,
+} from "../../../shared/cli-dispatch";
 import { parseBoard } from "./board";
 import type { CliBoard } from "../../../shared/cli-board";
 import type {
@@ -941,6 +946,21 @@ export async function fetchTeamSettings(): Promise<CliTeamSettings> {
 export async function saveTeamSettings(patch: Partial<CliTeamSettings>): Promise<CliTeamSettings> {
   const data = await call<{ settings?: unknown }>("/team-settings", { settings: patch }, "PUT");
   return parseTeamSettings(data.settings ?? data);
+}
+
+export async function fetchDispatchDefaults(): Promise<CliDispatchDefaults> {
+  const data = await call<unknown>("/dispatch-defaults", undefined, "GET");
+  return parseDispatchDefaults(data);
+}
+
+export async function saveGlobalDispatchDefaults(config: CliDispatchConfig | null): Promise<CliDispatchDefaults> {
+  const data = await call<unknown>("/dispatch-defaults", { global: config }, "PUT");
+  return parseDispatchDefaults(data);
+}
+
+export async function saveBotDispatchDefaults(botId: string, config: CliDispatchConfig | null): Promise<CliDispatchDefaults> {
+  const data = await call<unknown>("/dispatch-defaults", { botId, config }, "PUT");
+  return parseDispatchDefaults(data);
 }
 
 // ---------------------------------------------------------------------------

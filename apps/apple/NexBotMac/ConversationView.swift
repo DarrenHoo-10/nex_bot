@@ -893,6 +893,10 @@ private struct MessageRow: View {
     @ViewBuilder private var messageBody: some View {
         if message.isJobStart {
             JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { openJob() }
+        } else if message.isCliDispatch {
+            CliDispatchMarkerView(message: message) {
+                if let key = message.cliSessionKey { AgentNotifier.shared.onOpenCliSession?(key) }
+            }
         } else if message.isJobReport {
             AssistantFrame(workspace: workspace, bot: bot, showAvatar: true) {
                 VStack(alignment: .leading, spacing: 4) {

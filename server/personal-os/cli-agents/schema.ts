@@ -504,3 +504,12 @@ ALTER TABLE cli_agent_sessions ADD COLUMN account_id TEXT;
 ALTER TABLE cli_agent_workbench ADD COLUMN active_account_id TEXT;
 ALTER TABLE cli_agent_workbench ADD COLUMN pending_handoff_json TEXT;
 `;
+
+/** Global and per-Bot default harness/model/effort for Bot-initiated `cli.start` dispatches (migration 106). */
+export const cliDispatchDefaultsSchema = `
+CREATE TABLE IF NOT EXISTS cli_dispatch_defaults (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  settings_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+`;

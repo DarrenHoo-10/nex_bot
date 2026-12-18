@@ -89,6 +89,10 @@ struct MessageRow: View {
         Group {
             if message.isJobStart {
                 JobMarkerView(message: message, job: message.jobID.flatMap { workspace.state?.job($0) }) { if let id = message.jobID { onOpenJob(id) } }
+            } else if message.isCliDispatch {
+                CliDispatchMarkerView(message: message) {
+                    if let key = message.cliSessionKey { AgentNotifier.shared.onOpenCliSession?(key) }
+                }
             } else if message.isJobReport {
                 HStack(alignment: .bottom, spacing: 8) {
                     if let bot { AgentAvatar(appearance: workspace.appearance(of: bot), state: .idle, size: 26).padding(.bottom, 22) }

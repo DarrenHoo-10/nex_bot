@@ -5,6 +5,7 @@ import NexClientKit
 struct InspectorSettingsTab: View {
     let workspace: WorkspaceStore
     let botID: String
+    @Environment(UIState.self) private var ui
     @State private var exported = false
     @State private var confirmArchive = false
     @State private var error: String?
@@ -20,6 +21,13 @@ struct InspectorSettingsTab: View {
 
             group("关于") {
                 IdentityField(workspace: workspace, botID: botID)
+            }
+
+            group("NexAgent 派发") {
+                BotDispatchDefaultsSection(workspace: workspace, botID: botID) {
+                    ui.openSettings(.model)
+                }
+                .fieldCard(padding: 12)
             }
 
             group("用量") {

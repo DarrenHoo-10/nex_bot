@@ -623,6 +623,8 @@ export class BotLinks {
       }
       // A question still waiting for the user on this session is superseded by the new work.
       this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND status='needs_user' AND id!=?", this.clock(), key, dispatchId);
+      const savedTitle = Array.from(title).slice(0, DISPATCH_TITLE_MAX).join("");
+      this.hooks.publish(botId, `已派发到 NexAgent：${savedTitle}`, `cli-dispatch-start:${dispatchId}`);
       this.hooks.changed("dispatch");
       return { sent: true, key, dispatchId };
     }

@@ -26,7 +26,7 @@ export const agentMessageColumns = "id,bot_id,workspace_id,owner_user_id,seq,rol
 const visibleInbox = `(SELECT ${agentMessageColumns},rowid FROM visible_agent_messages)`;
 // Dispatch wakeups are durable input for the reviewing Bot. Keep them in the
 // transcript without a second human badge or a reply push from the inbox.
-const humanUnread = "m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.source_key NOT LIKE 'cli-dispatch:%'";
+const humanUnread = "m.role!='user' AND m.source_key NOT LIKE 'stock-history:%' AND m.source_key NOT LIKE 'cli-dispatch:%' AND m.source_key NOT LIKE 'cli-dispatch-start:%'";
 const computerOpLabels: Record<string, string> = {
   tools: "查询界面能力",
   check_permissions: "检查系统权限",
@@ -252,7 +252,7 @@ export class AgentModule {
       if (conversationId && this.store.get("SELECT id FROM conversations WHERE id=? AND status='deleted'", conversationId)) return;
       this.store.insert("agent_messages", { id: messageId, bot_id: botId, ...this.store.scope(), seq: inbox.next_seq, role, kind, sender_bot_id: sender, task_id: taskId, content, source_key: source, created_at: timestamp, conversation_id: conversationId });
       this.store.run("UPDATE agent_inboxes SET next_seq=next_seq+1 WHERE bot_id=?", botId);
-      if (role !== "user" && !source.startsWith("cli-dispatch:")) queueMicrotask(() => { if (!this.runtime.closing && this.store.get("SELECT id FROM agent_messages WHERE source_key=?", source)) this.onPublished?.(botId, {botId,messageId,conversationId,taskId: taskId ? String(taskId) : null}); });
+      if (role !== "user" && !source.startsWith("cli-dispatch:") && !source.startsWith("cli-dispatch-start:")) queueMicrotask(() => { if (!this.runtime.closing && this.store.get("SELECT id FROM agent_messages WHERE source_key=?", source)) this.onPublished?.(botId, {botId,messageId,conversationId,taskId: taskId ? String(taskId) : null}); });
       return messageId;
     });
   }
@@ -766,6 +766,21 @@ export class AgentModule {
         const jobId = job[1] === "start" ? job[2] : job[1] === "report" ? report?.job_id : this.store.get("SELECT j.id FROM agent_jobs j JOIN tasks t ON t.conversation_id=j.conversation_id WHERE t.id=?", String(message.task_id ?? ""))?.id;
         const row = jobId ? this.store.get("SELECT title FROM agent_jobs WHERE id=?", String(jobId)) : undefined;
         if (row) projected = { ...projected, job_id: jobId, job_title: row.title, ...(job[1] === "report" ? { job_state: report!.state } : {}) };
+      }
+      const dispatch = /^cli-dispatch(?:-(start|accepted|cancelled|question|recovery))?:([^:]+)/.exec(String(message.source_key));
+      if (dispatch) {
+        const row = this.store.get("SELECT id,session_key,title,status,result_reason FROM bot_cli_dispatches WHERE id=?", dispatch[2]);
+        if (row) {
+          projected = {
+            ...projected,
+            cli_dispatch_id: row.id,
+            cli_session_key: row.session_key,
+            cli_dispatch_title: row.title,
+            cli_dispatch_event: dispatch[1] ?? "turn_end",
+            cli_dispatch_status: row.status,
+            ...(row.result_reason ? { cli_dispatch_reason: row.result_reason } : {}),
+          };
+        }
       }
       if (String(message.source_key).startsWith("secret:")) {
         const vault = this.runtime.vault ?? new Vault(this.store);

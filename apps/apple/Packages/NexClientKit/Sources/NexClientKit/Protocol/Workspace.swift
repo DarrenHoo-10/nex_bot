@@ -414,6 +414,14 @@ public struct AgentMessage: RowBacked {
     /// 已交给后台：the main chat handed work to a job.
     public var isJobStart: Bool { jobID != nil && sourceKey.hasPrefix("job-start:") }
     public var isJobReport: Bool { jobID != nil && jobState != nil }
+    /// The NexAgent dispatch linked to this system notice (`cli-dispatch*`).
+    public var cliDispatchID: String? { row.string("cli_dispatch_id") }
+    public var cliSessionKey: String? { row.string("cli_session_key") }
+    public var cliDispatchTitle: String { row.string("cli_dispatch_title") ?? "" }
+    public var cliDispatchEvent: String? { row.string("cli_dispatch_event") }
+    public var cliDispatchStatus: String? { row.string("cli_dispatch_status") }
+    public var cliDispatchReason: String? { row.string("cli_dispatch_reason") }
+    public var isCliDispatch: Bool { cliSessionKey != nil && sourceKey.hasPrefix("cli-dispatch") }
     public var todo: MessageTodo? { MessageTodo(row: row["todo"]?.objectValue) }
     public var todos: [MessageTodo] {
         if let entries = row["todos"]?.arrayValue {
