@@ -23,5 +23,6 @@ const output = path.join(root, "android/app/build/generated/workspaceAssets/work
 writeFileSync(path.join(output, "index.html"), readFileSync(path.join(output, "android/app/build/ui-entry/index.html")));
 rmSync(path.join(output, "android"), { recursive: true, force: true });
 writeFileSync(path.join(output, "html-preview.html"), htmlPreviewShell());
-// Plush avatar layers use stable /companions URLs and must be available offline.
+// Plush avatar layers and brand icons use stable public URLs and must be available offline.
 cpSync(path.join(root, "public/companions"), path.join(output, "companions"), { recursive: true });
+cpSync(path.join(root, "public/brand"), path.join(output, "brand"), { recursive: true });
