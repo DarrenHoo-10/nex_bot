@@ -2906,7 +2906,7 @@ private struct AgentTranscript: View {
                         }
                         #endif
 
-                        if follow.reading {
+                        if follow.showJump && !followPaused {
                             Button {
                                 follow.latest(proxy, animation: reduceMotion ? nil : .easeOut(duration: 0.2))
                             } label: {

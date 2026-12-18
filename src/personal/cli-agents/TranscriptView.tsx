@@ -14,6 +14,7 @@ import { ImageLightbox, type LightboxImageItem } from "../components/ImageLightb
 import { parseMessageMedia } from "../message-media";
 import { AGENT_LABEL } from "./session-model";
 import { useTranscriptScroll } from "../../lib/bottom-follow";
+import { SCROLL_TO_BOTTOM_HIDE_THRESHOLD, SCROLL_TO_BOTTOM_THRESHOLD } from "../transcript-session";
 import {HarnessMark} from "./tokendance/HarnessMark";
 import { ArrowDown, Check, ChevronRight, Copy, GitBranch, Languages, LoaderCircle, X } from "lucide-react";
 import { useCopyFeedback } from "../../lib/copy-text";
@@ -472,8 +473,8 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     scrollRef,
     contentRef: listRef,
     observeKey: sessionKey,
-    pillShowDistance: compact ? 140 : 220,
-    pillHideDistance: compact ? 70 : 120,
+    pillShowDistance: compact ? 280 : SCROLL_TO_BOTTOM_THRESHOLD,
+    pillHideDistance: compact ? 120 : SCROLL_TO_BOTTOM_HIDE_THRESHOLD,
     onPillChange: setShowScrollPill,
   });
   const prevSessionKeyRef = useRef<CliSessionKey | null>(null);
