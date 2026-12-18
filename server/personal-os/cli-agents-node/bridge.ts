@@ -17,6 +17,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   CLI_ATTACH_MAX_BYTES,
+  CLI_ENGINES,
   CLI_ERROR_TEXT,
   CLI_FEATURES,
   cliRegenerationTarget,
@@ -42,6 +43,8 @@ import {
   type CliAgentsCapability,
   type CliEngine,
   type CliErrorCode,
+  type CliHarnessStatus,
+  type CliHarnessUpgradeResult,
   type CliItem,
   type CliLaunchOptions,
   type CliOp,
@@ -70,6 +73,7 @@ import {
   videoExtensionForMime,
 } from "../../../shared/cli-images.ts";
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
+import { killCliTree, spawnCli } from "../../procs.ts";
 import { AgyError, AgyRuntime } from "./agy.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
 import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
@@ -408,6 +412,7 @@ export class CliAgentBridge {
   private readonly pendingReplies = new Map<string, StoredReply>();
   private readonly activeStarts = new Map<string, Promise<CliOpResult["start"]>>();
   private readonly busyRefs = new Set<string>();
+  private readonly upgradingHarnesses = new Set<CliEngine>();
   /** Like an exclusive operation, except Stop must still reach the terminal while we await a receipt. */
   private readonly compactions = new Map<string, AbortController>();
   private codexRecovery = new AbortController();
@@ -698,6 +703,77 @@ export class CliAgentBridge {
     const file = await find(engine);
     if (!file) return { available: false, version: null };
     return { available: true, version: await version(file).catch(() => null) };
+  }
+
+  private async opHarnessStatus(refresh: boolean): Promise<CliOpResult["harness_status"]> {
+    if (refresh) await this.reprobe();
+    const runningByEngine = new Map<CliEngine, number>();
+    for (const row of this.discovery.snapshot()) {
+      if (row.state === "running") {
+        runningByEngine.set(row.engine, (runningByEngine.get(row.engine) ?? 0) + 1);
+      }
+    }
+    const harnesses: CliHarnessStatus[] = await Promise.all(
+      CLI_ENGINES.map(async (engine) => {
+        const probed = await this.probeCli(engine).catch(() => ({ available: false, version: null }));
+        const version = probed.version ? normalizeHarnessVersion(probed.version) : undefined;
+        return {
+          engine,
+          installed: probed.available,
+          ...(version ? { version } : {}),
+          canUpgrade: engine === "codex" || engine === "claude" || engine === "agy",
+          running: Math.min(runningByEngine.get(engine) ?? 0, MAX_SESSIONS),
+        };
+      }),
+    );
+    return { harnesses };
+  }
+
+  private async opHarnessUpgrade(engine: CliEngine, deadline: number): Promise<CliHarnessUpgradeResult> {
+    if (engine !== "codex" && engine !== "claude" && engine !== "agy") {
+      throw new OpFailure("invalid", "该工具暂不支持在线升级，请手动更新");
+    }
+    if (this.upgradingHarnesses.has(engine)) {
+      throw new OpFailure("busy", "该工具正在升级中");
+    }
+    const file = await this.findCli(engine);
+    if (!file) throw new OpFailure("cli_missing", "未检测到该工具");
+    this.upgradingHarnesses.add(engine);
+    try {
+      const before = await this.probeCli(engine).catch(() => ({ available: true, version: null }));
+      const previousVersion = before.version ? normalizeHarnessVersion(before.version) : undefined;
+      const baseEnv: NodeJS.ProcessEnv = { ...(this.options.env ?? process.env) };
+      const proxyEnv = this.teamConfig.networkProxy === "off"
+        ? {}
+        : await (this.options.systemProxy ?? systemProxyEnvironment)(this.platform, baseEnv).catch(() => ({}));
+      const env: NodeJS.ProcessEnv = { ...baseEnv, ...proxyEnv };
+      const timeoutMs = Math.max(10_000, Math.min(CLI_OP_TIMEOUT_MS.harness_upgrade - 5000, deadline - Date.now() - 2000));
+      const run = await runCliUpdate(file, env, timeoutMs);
+      if (!run.ok) {
+        return {
+          engine,
+          ok: false,
+          upgraded: false,
+          ...(previousVersion ? { previousVersion, version: previousVersion } : {}),
+          error: run.error,
+          ...(run.output ? { output: run.output } : {}),
+        };
+      }
+      await this.reprobe();
+      const after = await this.probeCli(engine).catch(() => ({ available: true, version: null }));
+      const version = after.version ? normalizeHarnessVersion(after.version) : previousVersion;
+      this.scheduleRefresh();
+      return {
+        engine,
+        ok: true,
+        upgraded: Boolean(version && previousVersion ? version !== previousVersion : version && !previousVersion),
+        ...(previousVersion ? { previousVersion } : {}),
+        ...(version ? { version } : {}),
+        ...(run.output ? { output: run.output } : {}),
+      };
+    } finally {
+      this.upgradingHarnesses.delete(engine);
+    }
   }
 
   // -- what the device tells Core about itself ---------------------------------
@@ -2204,6 +2280,10 @@ export class CliAgentBridge {
       }
       case "probe":
         return { capability: await this.reprobe() };
+      case "harness_status":
+        return this.opHarnessStatus((args as CliOpArgs["harness_status"]).refresh === true);
+      case "harness_upgrade":
+        return this.opHarnessUpgrade((args as CliOpArgs["harness_upgrade"]).engine, Date.now() + budget);
       case "account_upsert": {
         try {
           const account = await this.accounts.upsert(args as CliOpArgs["account_upsert"], {
@@ -4381,5 +4461,71 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
+  });
+}
+
+// oxlint-disable-next-line eslint/no-control-regex
+const HARNESS_ANSI_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
+
+function normalizeHarnessVersion(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /\d+\.\d+\.\d+[\w.-]*/.exec(trimmed);
+  return (match ? match[0] : trimmed).slice(0, 128);
+}
+
+function runCliUpdate(
+  file: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<{ ok: boolean; error?: string; output?: string }> {
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawnCli>;
+    try {
+      child = spawnCli(file, ["update"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      resolve({ ok: false, error: error instanceof Error ? error.message.slice(0, 400) : "无法启动升级进程" });
+      return;
+    }
+    let settled = false;
+    let timedOut = false;
+    let chunks = "";
+    const append = (buf: Buffer | string) => {
+      const text = typeof buf === "string" ? buf : buf.toString("utf8");
+      chunks = (chunks + text).slice(-16_000);
+    };
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
+    const finish = (result: { ok: boolean; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const cleaned = chunks.replace(HARNESS_ANSI_RE, "").replace(/\r\n/g, "\n").trim();
+      const output = cleaned.length > 4000 ? cleaned.slice(-4000) : cleaned;
+      resolve({ ...result, ...(output ? { output } : {}) });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      void killCliTree(child).catch(() => {});
+      finish({ ok: false, error: "升级超时" });
+    }, timeoutMs);
+    timer.unref?.();
+    child.on("error", (error) => {
+      finish({ ok: false, error: error.message.slice(0, 400) || "升级进程启动失败" });
+    });
+    child.on("close", (code, signal) => {
+      if (timedOut) return;
+      if (code === 0) {
+        finish({ ok: true });
+      } else {
+        const cleaned = chunks.replace(HARNESS_ANSI_RE, "").replace(/\r\n/g, "\n").trim();
+        const lastLine = cleaned.split("\n").map((line) => line.trim()).filter(Boolean).pop();
+        const reason = signal
+          ? `升级进程异常退出 (${signal})`
+          : lastLine
+            ? lastLine.slice(0, 300)
+            : `升级失败 (退出码 ${code ?? "未知"})`;
+        finish({ ok: false, error: reason });
+      }
+    });
   });
 }

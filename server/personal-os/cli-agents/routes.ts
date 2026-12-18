@@ -263,6 +263,8 @@ export class CliAgentRoutes {
         case "/api/cli-agents/accounts/remove": return await this.removeAccount(request, data);
         case "/api/cli-agents/accounts/default": return await this.setDefaultAccount(request, data);
         case "/api/cli-agents/accounts/probe": return await this.probeAccounts(request, data);
+        case "/api/cli-agents/harnesses/status": return await this.harnessStatus(request, data);
+        case "/api/cli-agents/harnesses/upgrade": return await this.upgradeHarness(request, data);
         case "/api/cli-agents/auth/start": return await this.authStart(request, data);
         case "/api/cli-agents/auth/submit": return await this.authSubmit(request, data);
         case "/api/cli-agents/auth/cancel": return await this.authCancel(request, data);
@@ -1044,6 +1046,23 @@ export class CliAgentRoutes {
     return { status: 200, body: result };
   }
 
+  private async harnessStatus(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    const refresh = data.refresh === true ? true : undefined;
+    const result = await this.hub.harnessStatus(request.sessionId, deviceId, refresh);
+    return { status: 200, body: result };
+  }
+
+  private async upgradeHarness(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const deviceId = data.deviceId;
+    const engine = data.engine;
+    if (!isCliDeviceId(deviceId) || !isCliEngine(engine)) return cliErrorResult("invalid");
+    this.store.audit("cli.harness_upgrade", "device", deviceId, { sessionId: request.sessionId, engine });
+    const result = await this.hub.upgradeHarness(request.sessionId, deviceId, engine);
+    return { status: 200, body: result };
+  }
+
   private async authStart(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
     const deviceId = data.deviceId;
     if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
@@ -1655,6 +1674,8 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/accounts/remove",
   "/api/cli-agents/accounts/default",
   "/api/cli-agents/accounts/probe",
+  "/api/cli-agents/harnesses/status",
+  "/api/cli-agents/harnesses/upgrade",
   "/api/cli-agents/auth/start",
   "/api/cli-agents/auth/submit",
   "/api/cli-agents/auth/cancel",

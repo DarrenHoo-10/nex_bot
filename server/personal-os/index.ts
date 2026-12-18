@@ -1851,6 +1851,19 @@ export async function createPersonalApp(options: AppOptions) {
         json(response, 200, gateway.phoneTicket(String(session.id))); return;
       }
       if (url.pathname === "/api/devices/revoke") { gateway.revoke(text(data.id, 100)); json(response, 200, { ok: true }); return; }
+      if (url.pathname === "/api/devices/rename") {
+        const deviceId = optionalText(data.deviceId, 100);
+        const sessionId = optionalText(data.sessionId, 100);
+        if (!deviceId && !sessionId) { json(response, 400, { error: "请指定要重命名的设备" }); return; }
+        try {
+          const name = deviceId ? gateway.rename(deviceId, data.name) : clients.rename(sessionId!, data.name);
+          changed();
+          json(response, 200, { ok: true, name });
+        } catch (error) {
+          json(response, 400, { error: error instanceof Error ? error.message : "重命名失败" });
+        }
+        return;
+      }
       if (url.pathname === "/api/devices/delete") {
         const deviceId = optionalText(data.deviceId, 100);
         let sessionId = optionalText(data.sessionId, 100);

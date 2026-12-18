@@ -2492,6 +2492,16 @@ export class CliAgentHub {
     return result;
   }
 
+  async harnessStatus(actor: string, deviceId: string, refresh?: boolean): Promise<CliOpResult["harness_status"]> {
+    this.requireFeature(deviceId, "harnesses");
+    return this.op(actor, deviceId, null, "harness_status", refresh ? { refresh: true } : {});
+  }
+
+  async upgradeHarness(actor: string, deviceId: string, engine: CliEngine): Promise<CliOpResult["harness_upgrade"]> {
+    this.requireFeature(deviceId, "harnesses");
+    return this.op(actor, deviceId, null, "harness_upgrade", { engine });
+  }
+
   async authStart(actor: string, deviceId: string, input: CliAuthStartInput): Promise<CliOpResult["auth_start"]> {
     this.requireFeature(deviceId, "accounts");
     const result = await this.op(actor, deviceId, null, "auth_start", input);
