@@ -1239,6 +1239,7 @@ struct AgentNewSessionPage: View {
                                                 .font(Theme.font(13, weight: isSelected ? .semibold : .medium))
                                                 .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentInk)
                                                 .lineLimit(1).truncationMode(.tail)
+                                                .layoutPriority(1)
                                             if isSelected && worktreeDirty {
                                                 Circle().fill(Theme.approval).frame(width: 6, height: 6)
                                             }
@@ -1248,6 +1249,7 @@ struct AgentNewSessionPage: View {
                                                 .foregroundStyle(isSelected ? Theme.nexAgentAccent : Theme.nexAgentMuted)
                                                 .lineLimit(1).truncationMode(.middle)
                                                 .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .frame(minWidth: 44)
                                                 .background(isSelected ? Theme.nexAgentSurface : Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                             Group {
                                                 if isSelected {

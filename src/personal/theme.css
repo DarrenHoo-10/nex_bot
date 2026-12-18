@@ -6636,9 +6636,9 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     min-width: 0;
-    max-width: 46%;
+    max-width: calc(100% - 76px);
   }
   .na-options-menu .na-wt-name {
     min-width: 0;

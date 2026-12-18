@@ -18,12 +18,12 @@ export function ModeSwitch({ active, botUnread, agentWaiting, compact = false, o
   const showBot = active !== "bot" && botUnread > 0, showAgent = active !== "agent" && agentWaiting > 0;
   const options: SegmentOption<WorkspaceMode>[] = [
     {
-      value: "bot", title: "Bot", data: { "data-tab": "bot" },
+      value: "bot", title: compact ? "Bot" : undefined, data: { "data-tab": "bot" },
       ariaLabel: showBot ? `Bot，${botUnread} 条未读` : "Bot",
       label: <><BrandMark size={16}/>{compact ? null : <span>Bot</span>}{showBot ? <span className="mode-badge">{compact ? "" : count(botUnread)}</span> : null}</>,
     },
     {
-      value: "agent", title: "Agent", data: { "data-tab": "agent" },
+      value: "agent", title: compact ? "Agent" : undefined, data: { "data-tab": "agent" },
       ariaLabel: showAgent ? `Agent，${agentWaiting} 个等你处理` : "Agent",
       label: <><BrandMark size={16} agent/>{compact ? null : <span>Agent</span>}{showAgent ? <span className="mode-badge" data-testid="cli-waiting">{compact ? "" : count(agentWaiting)}</span> : null}</>,
     },

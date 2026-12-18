@@ -89,7 +89,6 @@ export function WorkspaceTabs({
         data-tab="bot"
         aria-label={showBotBadge ? `Bot，${botUnread} 条未读` : "Bot"}
         aria-current={active === "bot" ? "page" : undefined}
-        title="Bot"
         onClick={() => onSelect("bot")}
       >
         <span className="workspace-tab-icon">
@@ -110,7 +109,6 @@ export function WorkspaceTabs({
           data-tab="agent"
           aria-label={showAgentBadge ? `Agent，${agentWaiting} 个等你处理` : "Agent"}
           aria-current={active === "agent" ? "page" : undefined}
-          title="Agent"
           onClick={() => onSelect("agent")}
         >
           <span className="workspace-tab-icon">
@@ -131,7 +129,6 @@ export function WorkspaceTabs({
         data-tab="me"
         aria-label="我的"
         aria-current={active === "me" ? "page" : undefined}
-        title="我的"
         onClick={() => onSelect("me")}
       >
         <span className="workspace-tab-icon">
