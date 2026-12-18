@@ -380,7 +380,8 @@ export function AgentDesktop() {
   });
   const [settingsDetailOpen, setSettingsDetailOpen] = useState(() => page === "settings");
   const [settingsDirectOpen, setSettingsDirectOpen] = useState(false);
-  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "todo" | "library" | "me">("agent");
+  const [settingsReturnPage, setSettingsReturnPage] = useState<"agent" | "cli" | "groups" | "todo" | "library" | "me">("agent");
+  const [settingsReturnSidebar, setSettingsReturnSidebar] = useState(false);
   const [meSheetOpen, setMeSheetOpen] = useState(false);
   const [statsDateTarget, setStatsDateTarget] = useState<{ date: string | null; nonce: number }>({ date: null, nonce: 0 });
   const openSettings = (category?: SettingsCategory, statsDate: string | null = null) => {
@@ -388,7 +389,8 @@ export function AgentDesktop() {
     setStatsDateTarget((current) => ({ date: statsDate, nonce: current.nonce + 1 }));
     const enteringFromOutside = page !== "settings";
     if (enteringFromOutside) {
-      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "me" ? "me" : page === "todo" || page === "library" ? page : "agent");
+      setSettingsReturnPage(page === "cli" && agentSection ? "cli" : page === "me" || page === "groups" || page === "todo" || page === "library" ? page : "agent");
+      setSettingsReturnSidebar(!wide && sidebarOpen);
     }
     if (category) {
       setSettingsCategory(category);
@@ -403,10 +405,11 @@ export function AgentDesktop() {
   };
   const openStatsDate = (date: string) => openSettings("stats", date);
   const closeSettings = useCallback(() => {
+    const nextPage = settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage;
     setSettingsDirectOpen(false);
-    setPage(settingsReturnPage === "cli" && !agentSection ? "agent" : settingsReturnPage);
-    setSidebarOpen(false);
-  }, [settingsReturnPage]);
+    setPage(nextPage);
+    setSidebarOpen(nextPage === "agent" || nextPage === "groups" ? settingsReturnSidebar && !window.matchMedia("(min-width: 721px)").matches : false);
+  }, [settingsReturnPage, settingsReturnSidebar]);
   const exitAgentSettings = useCallback(() => {
     setSettingsDirectOpen(false);
     setPage((current) => (current === "settings" ? "cli" : current));
@@ -2260,7 +2263,7 @@ export function AgentDesktop() {
   }}/> : dialog === "user-avatar" ? (state.userAvatar && <UserAvatarPicker current={state.userAvatar} onChange={reload} close={closeDialog}/>)
     : dialog ? <div className="modal-backdrop" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}><div className="modal" role="dialog" aria-modal="true">{dialog}</div></div> : null}</>;
 
-  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
+  const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", groups: "返回", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
   const hideSidebar = page === "library" || page === "me" || (page === "settings" && settingsReturnPage === "me");
   const settingsMain = page === "settings" ? <>
     <header>
