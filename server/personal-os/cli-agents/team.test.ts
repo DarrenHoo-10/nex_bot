@@ -1013,6 +1013,36 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(guideRes.ok).toBe(true);
     expect(guideRes.text).toContain("高风险边界动作");
     expect(guideRes.text).toContain("git push");
+    expect(guideRes.text).not.toContain("用户协作配置脚本");
+
+    // Saving a collaboration script injects it into lead `nex guide` (and fallback `nex agents` once when skipped).
+    const scriptText = "- 主会话只规划与审查，不直接改业务代码\n- 实现用 Claude，独立审查用 Codex（high）";
+    const saveScript = await f.call("cli-agents/team-settings", { settings: { script: scriptText.replace(/\n/g, "\r\n") } }, "PUT");
+    expect(saveScript.status).toBe(200);
+    expect(saveScript.data.settings.script).toBe(scriptText);
+    const guideWithScript = await dev.teamCall(leadRef, "guide");
+    expect(guideWithScript.ok).toBe(true);
+    expect(guideWithScript.text).toContain("用户协作配置脚本");
+    expect(guideWithScript.text).toContain(scriptText);
+    expect(guideWithScript.data?.script).toBe(scriptText);
+    // Already seen via `nex guide`, so repeated `nex guide` / `nex agents` do not repeat the script body.
+    const guideRepeat = await dev.teamCall(leadRef, "guide");
+    expect(guideRepeat.ok).toBe(true);
+    expect(guideRepeat.text).not.toContain(scriptText);
+    expect(guideRepeat.data?.script).toBeUndefined();
+    const agentsAfterGuide = await dev.teamCall(leadRef, "agents");
+    expect(agentsAfterGuide.ok).toBe(true);
+    expect(agentsAfterGuide.text).not.toContain("用户协作配置脚本");
+    // Updating the script re-injects once on the next collaboration entry call.
+    const updatedScript = "- 仅允许 Codex 执行只读审查";
+    const saveUpdated = await f.call("cli-agents/team-settings", { settings: { script: updatedScript } }, "PUT");
+    expect(saveUpdated.status).toBe(200);
+    const agentsAfterUpdate = await dev.teamCall(leadRef, "agents");
+    expect(agentsAfterUpdate.ok).toBe(true);
+    expect(agentsAfterUpdate.text).toContain(updatedScript);
+    const agentsAfterUpdateRepeat = await dev.teamCall(leadRef, "agents");
+    expect(agentsAfterUpdateRepeat.ok).toBe(true);
+    expect(agentsAfterUpdateRepeat.text).not.toContain(updatedScript);
 
     const startSoft = await dev.teamCall(leadRef, "start", {
       agent: "codex",
@@ -1023,6 +1053,11 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(startSoft.data?.held).toBeUndefined();
     const softWorkerRef = dev.started[0]!.ref as CliSessionRef;
     expect(f.app.cliHub.requests(leadKey).find((r) => r.tool === "nexbot:team:boundary")).toBeUndefined();
+
+    // Worker calling `nex guide` does not receive the lead's collaboration script.
+    const workerGuide = await dev.teamCall(softWorkerRef, "guide");
+    expect(workerGuide.ok).toBe(true);
+    expect(workerGuide.text).not.toContain("用户协作配置脚本");
 
     // Worker calling `nex task` receives both the prompt soft-constraint rules and the task spec.
     const taskRes = await dev.teamCall(softWorkerRef, "task");

@@ -5,11 +5,13 @@ import { QRCodeSVG } from "qrcode.react";
 import { ArrowUpRight, MoreHorizontal, Plus } from "lucide-react";
 import { feishuKind, feishuProblem, type FeishuField } from "./credential-shapes";
 import { FieldNote, type FieldNoteValue } from "./ui/fold";
+import { SegmentedControl } from "./ui/motion";
 import { FeishuDeliverySettings } from "./FeishuDeliverySettings";
 import { FeishuStickersPanel } from "./FeishuStickersPanel";
 import { api, type FeishuAppView, type FeishuState, type State } from "./api";
 
 const NO_CREDS: Record<FeishuField, string> = { appId: "", appSecret: "" };
+const FEISHU_BRANDS = [{ value: "feishu", label: "飞书" }, { value: "lark", label: "Lark" }] as const;
 
 export const feishuStatusText: Record<string, string> = { idle: "未连接", preparing: "正在生成二维码", qr: "等待扫码", connected: "已连接", busy: "已在其他位置连接", disabled: "已停用", error: "连接异常" };
 
@@ -156,8 +158,7 @@ export function FeishuCard({ state, refresh, onOpenApp }: { state: Pick<State, "
     <label className="field">接收助手<Select value={botId} disabled={!!busy || manual} onChange={setBotId}
       options={[{ value: "", label: "请选择助手" }, ...state.bots.map(bot => ({ value: String(bot.id), label: String(bot.name) }))]}/></label>
     {manual ? <form className="feishu-credentials" onSubmit={saveManual} noValidate>
-      <label className="field">品牌<Select name="brand" value={brand} disabled={busy === "save"} onChange={value => setBrand(value === "lark" ? "lark" : "feishu")}
-        options={[{ value: "feishu", label: "飞书" }, { value: "lark", label: "Lark" }]}/></label>
+      <div className="field"><span>品牌</span><SegmentedControl className="field-seg" label="品牌" options={FEISHU_BRANDS} value={brand} disabled={busy === "save"} onChange={(next) => setBrand(next)}/></div>
       {credField("appId")}{credField("appSecret")}
       <div className="actions">
         <a className="feishu-console" href={brand === "lark" ? "https://open.larksuite.com/app" : "https://open.feishu.cn/app"} target="_blank" rel="noreferrer">打开开发者后台<ArrowUpRight size={13} aria-hidden="true"/></a>

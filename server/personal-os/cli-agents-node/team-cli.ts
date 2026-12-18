@@ -1207,7 +1207,7 @@ const TIMEOUT_MS = 65_000;
 const REPLY_LIMIT = 2 * 1024 * 1024;
 
 const TOOLS = [
-  { name: "nex_guide", command: "guide", description: "打印当前版本的多 Agent 协作完整指南与规则。", inputSchema: { type: "object", properties: {} } },
+  { name: "nex_guide", command: "guide", description: "打印当前版本的多 Agent 协作完整指南、规则与用户协作配置脚本。", inputSchema: { type: "object", properties: {} } },
   { name: "nex_agents", command: "agents", description: "查看本机可派活的 Agent 及各引擎当前可用模型 ID（工人默认最高权限，Codex 审查角色只读）。", inputSchema: { type: "object", properties: {} } },
   {
     name: "nex_models", command: "models", description: "查看指定（或全部）Agent 当前可用模型 ID、名称与推理强度，启动协作前用于选择准确 model。",

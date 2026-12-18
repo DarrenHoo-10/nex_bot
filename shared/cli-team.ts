@@ -142,6 +142,8 @@ export type CliNetworkProxyMode = "system" | "off";
 export const CLI_NETWORK_PROXY_MODES: readonly CliNetworkProxyMode[] = ["system", "off"];
 export const CLI_NETWORK_PROXY_LABEL: Record<CliNetworkProxyMode, string> = { system: "跟随系统代理", off: "不干预" };
 
+export const MAX_TEAM_SCRIPT_CHARS = 16_000;
+
 export interface CliTeamSettings {
   dispatchMode: CliTeamDispatchMode;
   maxWorkers: number;
@@ -150,6 +152,8 @@ export interface CliTeamSettings {
   enabledEngines: CliEngine[];
   installedEngines: CliEngine[];
   defaultPermissions: Partial<Record<CliEngine, CliPermissionMode | "default">>;
+  /** Optional natural-language collaboration script injected when the lead enters collaboration mode. */
+  script: string;
   limits: {
     mailPerHour: number;
     idlePauseHours: number;
@@ -188,6 +192,7 @@ export const DEFAULT_TEAM_SETTINGS: CliTeamSettings = {
   enabledEngines: ["claude", "codex", "agy"],
   installedEngines: ["claude", "codex", "agy"],
   defaultPermissions: { claude: "default", codex: "default", agy: "default" },
+  script: "",
   limits: {
     mailPerHour: 60,
     idlePauseHours: 24,
@@ -1154,6 +1159,9 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
       defaultPermissions[engine] = raw as CliPermissionMode | "default";
     }
   }
+  const script = typeof row.script === "string"
+    ? row.script.replace(/\r\n?/g, "\n").slice(0, MAX_TEAM_SCRIPT_CHARS)
+    : DEFAULT_TEAM_SETTINGS.script;
   const limitsRow = asRecord(row.limits);
   return {
     dispatchMode,
@@ -1163,6 +1171,7 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
     enabledEngines,
     installedEngines,
     defaultPermissions,
+    script,
     limits: {
       mailPerHour: typeof limitsRow?.mailPerHour === "number" && Number.isFinite(limitsRow.mailPerHour) ? Math.max(1, Math.round(limitsRow.mailPerHour)) : DEFAULT_TEAM_SETTINGS.limits.mailPerHour,
       idlePauseHours: typeof limitsRow?.idlePauseHours === "number" && Number.isFinite(limitsRow.idlePauseHours) ? Math.max(1, Math.round(limitsRow.idlePauseHours)) : DEFAULT_TEAM_SETTINGS.limits.idlePauseHours,

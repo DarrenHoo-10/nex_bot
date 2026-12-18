@@ -121,6 +121,9 @@ describe("设置 → 模型: providers", () => {
     const [name, endpoint] = [...container.querySelectorAll<HTMLInputElement>(".provider-form input:not([type=password])")];
     await type(name, "新供应商"); await type(endpoint, "https://api.example.test/new/v1");
     await type(container.querySelector<HTMLInputElement>(".provider-form input[type=password]")!, "synthetic-key");
+    await act(async () => button("Anthropic").click());
+    expect(button("Anthropic").getAttribute("aria-pressed")).toBe("true");
+    await act(async () => button("OpenAI 兼容").click());
     await act(async () => container.querySelector<HTMLFormElement>(".provider-form")!.requestSubmit());
     expect(fixture.api).toHaveBeenCalledWith("connections/save", { name: "新供应商", provider: "openai", endpoint: "https://api.example.test/new/v1", apiKey: "synthetic-key" });
   });

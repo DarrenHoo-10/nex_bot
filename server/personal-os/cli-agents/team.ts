@@ -309,6 +309,7 @@ export class CliAgentTeamScheduler {
   private readonly detach = new Set<() => void>();
   private readonly userInputAt = new Map<string, number>();
   private readonly leadDispatchedAt = new Map<string, number>();
+  private readonly scriptInjectedLeads = new Map<string, string>();
   private readonly statusPolls = new Map<string, number[]>();
   private readonly nudgeTimers = new Map<string, NodeJS.Timeout>();
   private readonly stoppedTimers = new Map<string, NodeJS.Timeout>();
@@ -593,6 +594,7 @@ export class CliAgentTeamScheduler {
       ...(rec.networkProxy !== undefined ? { networkProxy: rec.networkProxy } : {}),
       ...(rec.enabledEngines !== undefined ? { enabledEngines: rec.enabledEngines } : {}),
       ...(rec.defaultPermissions !== undefined ? { defaultPermissions: rec.defaultPermissions } : {}),
+      ...(rec.script !== undefined ? { script: rec.script } : {}),
       limits: DEFAULT_TEAM_SETTINGS.limits,
     });
     const toStore = {
@@ -602,6 +604,7 @@ export class CliAgentTeamScheduler {
       networkProxy: merged.networkProxy,
       enabledEngines: merged.enabledEngines.filter((engine) => (SUPPORTED_TEAM_ENGINES as readonly string[]).includes(engine)),
       defaultPermissions: merged.defaultPermissions,
+      script: merged.script,
     };
     this.store.run(
       `INSERT INTO cli_team_settings(id, settings_json, updated_at) VALUES(1, ?, ?)
@@ -609,6 +612,9 @@ export class CliAgentTeamScheduler {
       JSON.stringify(toStore),
       this.clock(),
     );
+    if (merged.script.trim() !== current.script.trim()) {
+      this.scriptInjectedLeads.clear();
+    }
     this.pushConfigToAllDevices();
     return this.settings();
   }
@@ -989,9 +995,9 @@ export class CliAgentTeamScheduler {
       const workerIdentity = this.findWorkerIdentity(callerKey, command === "task" || command === "report" ? args.taskId : undefined);
       switch (command) {
         case "guide":
-          return this.cmdGuide();
+          return this.cmdGuide(callerKey, Boolean(workerIdentity));
         case "agents":
-          return await this.cmdAgents(deviceId);
+          return await this.cmdAgents(deviceId, workerIdentity ? undefined : callerKey);
         case "models":
           return await this.cmdModels(deviceId, args);
         case "start":
@@ -1076,8 +1082,47 @@ export class CliAgentTeamScheduler {
     return null;
   }
 
-  private cmdGuide(): TeamCallResult {
+  private teamScriptBlock(script: string): string {
+    const trimmed = script.trim();
+    if (!trimmed) return "";
+    return [
+      "## 用户协作配置脚本",
+      "以下由用户在「设置 → 协作」中配置，开启协作模式时优先遵守；若与下方默认角色边界或示例冲突，以此为准（不得绕过系统安全上限及高风险操作须经用户确认的要求）：",
+      "",
+      trimmed,
+    ].join("\n");
+  }
+
+  private markScriptInjected(leadKey: string, trimmedScript: string): void {
+    if (this.scriptInjectedLeads.size >= 500 && !this.scriptInjectedLeads.has(leadKey)) {
+      const oldest = this.scriptInjectedLeads.keys().next().value;
+      if (oldest !== undefined) this.scriptInjectedLeads.delete(oldest);
+    }
+    this.scriptInjectedLeads.set(leadKey, trimmedScript);
+  }
+
+  private consumeUnseenScript(leadKey: string, settings: CliTeamSettings): string {
+    const trimmed = settings.script.trim();
+    if (!trimmed) return "";
+    if (this.scriptInjectedLeads.get(leadKey) === trimmed) return "";
+    this.markScriptInjected(leadKey, trimmed);
+    return this.teamScriptBlock(trimmed);
+  }
+
+  private cmdGuide(callerKey?: string, isWorker = false): TeamCallResult {
     const current = this.settings();
+    const trimmedScript = !isWorker ? current.script.trim() : "";
+    let scriptBlock = "";
+    let scriptInjected = false;
+    if (trimmedScript) {
+      if (callerKey && this.scriptInjectedLeads.get(callerKey) === trimmedScript) {
+        scriptBlock = "## 用户协作配置脚本\n（已在本会话注入且未变更，请继续沿用。）";
+      } else {
+        scriptBlock = this.teamScriptBlock(trimmedScript);
+        scriptInjected = true;
+        if (callerKey) this.markScriptInjected(callerKey, trimmedScript);
+      }
+    }
     const triggerRule = current.dispatchMode === "auto"
       ? "- 你认为需要拆分并行或交由其他 Agent 协助时，可以自行开启协作并派活。"
       : current.dispatchMode === "off"
@@ -1086,6 +1131,7 @@ export class CliAgentTeamScheduler {
     const text = [
       "# NexAgent 多 Agent 协作指南 (`nex`)",
       "",
+      ...(scriptBlock ? [scriptBlock, ""] : []),
       "## 核心角色边界（开启协作模式时）",
       "- 主会话以规划、派发、决策和审查闭环为主。实现工作和审查发现的问题通常交给工人。需要时，主会话可以直接修改文件，例如更新方案、文档或记忆，或做小幅修正。",
       "- 建议用 `nex send <实现工人> --file .nex-team/fixes.md` 将问题派回原实现者。收到修复汇报后，用 `nex send <审查工人> --file .nex-team/recheck.md` 请审查员复审。通过后用 `nex done` 收尾。对仍有分歧的问题，主会话可以决定接受或询问用户。",
@@ -1142,7 +1188,15 @@ export class CliAgentTeamScheduler {
       "- 写入与整理（默认放行）：`nex kb create-book --title <书名>`、`nex kb create --book <书名> --title <页标题> --file <md>`、`nex kb update <书名> <页标识> --file <md>`。大块知识请按 LLM Wiki 思路拆成多篇 2,000–6,000 字专题页，并用 `[[页标识]]` 互相索引，用 `nex kb links <书名>` 检查死链与孤立页。",
       "- 删除知识库或页面：`nex kb delete <书名> [页标识]`（**会向用户弹 NexBot 审批卡**）。",
     ].join("\n");
-    return { ok: true, text, data: { dispatchMode: current.dispatchMode, maxWorkers: current.maxWorkers } };
+    return {
+      ok: true,
+      text,
+      data: {
+        dispatchMode: current.dispatchMode,
+        maxWorkers: current.maxWorkers,
+        ...(scriptInjected ? { script: trimmedScript } : {}),
+      },
+    };
   }
 
   private async fetchModelsForEngine(deviceId: string, engine: CliEngine): Promise<CliModelCatalog | null> {
@@ -1203,7 +1257,7 @@ export class CliAgentTeamScheduler {
     return { ok: true, text: lines.join("\n"), data: { engines: payload } };
   }
 
-  private async cmdAgents(deviceId: string): Promise<TeamCallResult> {
+  private async cmdAgents(deviceId: string, leadKey?: string): Promise<TeamCallResult> {
     const current = this.settings();
     const device = this.hub.list().devices.find((entry) => entry.id === deviceId);
     const installed = new Set(device?.cliAgents?.engines ?? []);
@@ -1251,12 +1305,14 @@ export class CliAgentTeamScheduler {
         lines.push(`  可用模型: ${preview}${extra}`);
       }
     }
+    const scriptBlock = leadKey ? this.consumeUnseenScript(leadKey, current) : "";
     return {
       ok: true,
       text: [
         `可派活 Agent（上限 ${current.maxWorkers}，模式 ${current.dispatchMode}）：`,
         ...lines,
         "下一步：用 `nex start <agent> --title <标题> --file <任务文件> [--model <精确模型ID>]` 派出工人；也可用 `nex models <agent>` 查看完整模型列表。",
+        ...(scriptBlock ? ["", scriptBlock] : []),
       ].join("\n"),
       data: { agents: rows, dispatchMode: current.dispatchMode, maxWorkers: current.maxWorkers },
     };
@@ -1549,10 +1605,15 @@ export class CliAgentTeamScheduler {
     this.notifyRun(runId);
     if (retry) this.scheduleDeliveryScan();
 
+    const withScript = (text: string) => {
+      const block = createdRun ? this.consumeUnseenScript(leadKey, settings) : "";
+      return block ? `${text}\n\n${block}` : text;
+    };
+
     if (unmetDeps.length) {
       return {
         ok: true,
-        text: `${workerName} queued (waiting for ${unmetDeps.join(", ")}). End your turn now; it will start automatically once dependencies succeed.`,
+        text: withScript(`${workerName} queued (waiting for ${unmetDeps.join(", ")}). End your turn now; it will start automatically once dependencies succeed.`),
         data: { ...taskLink, worker: workerName, status: "waiting", after: unmetDeps },
       };
     }
@@ -1562,7 +1623,7 @@ export class CliAgentTeamScheduler {
       if (launched.deferred) {
         return {
           ok: true,
-          text: `${workerName} 已排队，设备重连或协作恢复后将自动启动。请结束本轮等待，不要重复派活。`,
+          text: withScript(`${workerName} 已排队，设备重连或协作恢复后将自动启动。请结束本轮等待，不要重复派活。`),
           data: { ...taskLink, worker: workerName, status: "queued", deferred: true, permissions: effectivePermissions },
         };
       }
@@ -1570,7 +1631,7 @@ export class CliAgentTeamScheduler {
     }
     return {
       ok: true,
-      text: `${workerName} started. End your turn now; its report will be delivered to you. Do not poll.`,
+      text: withScript(`${workerName} started. End your turn now; its report will be delivered to you. Do not poll.`),
       data: { ...taskLink, worker: workerName, sessionKey: launched.sessionKey, cwd: launched.cwd, permissions: launched.permissions },
     };
   }

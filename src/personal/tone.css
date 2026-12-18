@@ -150,6 +150,14 @@
 .rk-workspace .message.assistant.group-end .bubble,
 .rk-workspace .message.assistant.streaming .bubble,
 .rk-workspace .message.assistant.processing-message .bubble { border-bottom-left-radius: 20px; }
+.rk-workspace .message.assistant .doc {
+  border: 0;
+  border-radius: 7px 20px 20px 20px;
+  background: var(--chat-assistant);
+  color: var(--foreground);
+  box-shadow: none;
+}
+.rk-workspace .message.assistant.group-end .doc { border-bottom-left-radius: 20px; }
 .rk-workspace .message.user .bubble,
 .rk-workspace[data-dark="1"] .message.user .bubble {
   border-radius: 20px 7px 20px 20px;
@@ -177,7 +185,7 @@
   font-size: 12px;
   font-weight: 500;
 }
-.rk-workspace [data-unread-target="true"] .topic-bubble { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--brand-ring); }
+.rk-workspace [data-unread-target="true"] .topic-bubble { box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--brand-ring); }
 
 /* ---------- Composer: opaque paper, quiet focus, ink send ---------- */
 .rk-workspace .composer {
@@ -313,9 +321,11 @@
   box-shadow: var(--shadow-raised);
 }
 
-/* ---------- Main area: white sheet beside the sand sidebar; Me stays on canvas ---------- */
+/* ---------- Main area: white sheet for library/todo/settings; chat & Me stay on canvas ---------- */
 .rk-workspace > main { background: var(--card); }
-.rk-workspace[data-page="me"] > main { background: var(--background); }
+.rk-workspace:is([data-page="agent"], [data-page="groups"], [data-page="me"]) > main { background: var(--background); }
+.na-stage .cli-app[data-page="cli"] > main.cli-main { background: var(--na-canvas); }
+.rk-workspace:is([data-page="agent"], [data-page="groups"]) .contact-sidebar { border-right-color: var(--sidebar-border); }
 @media (max-width: 720px) {
   .na-stage .cli-app[data-mobile="list"] .cli-main,
   .na-stage .cli-app .cli-side.glass {
@@ -348,6 +358,21 @@
   box-shadow: var(--shadow-raised);
 }
 .rk-workspace[data-dark="1"] .inspector-tabs button.selected { background: #2a2a27; }
+.rk-workspace .field-seg {
+  display: flex;
+  width: 100%;
+  border-radius: var(--radius-md);
+}
+.rk-workspace .field-seg > .seg-thumb,
+.rk-workspace .field-seg > button {
+  border-radius: calc(var(--radius-md) - 3px);
+}
+.rk-workspace .field-seg > button {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  font-size: 13px;
+}
 
 /* ---------- Settings: neutral selection, white raised groups, ink identity ---------- */
 .rk-workspace .preferences-nav button[aria-current="page"] {

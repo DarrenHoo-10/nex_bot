@@ -7,7 +7,8 @@ import { userErrorText } from "../../lib/http-errors";
 import { fetchTeamSettings, saveTeamSettings } from "./api";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { CLI_NETWORK_PROXY_LABEL, CLI_NETWORK_PROXY_MODES, type CliNetworkProxyMode } from "../../../shared/cli-team";
+import { CLI_NETWORK_PROXY_LABEL, CLI_NETWORK_PROXY_MODES, MAX_TEAM_SCRIPT_CHARS, type CliNetworkProxyMode } from "../../../shared/cli-team";
+import { SegmentedControl } from "../ui/motion";
 import {
   DEFAULT_TEAM_SETTINGS,
   TEAM_DISPATCH_MODE_LABEL,
@@ -21,14 +22,27 @@ const DISPATCH_OPTIONS: Array<{ mode: CliTeamDispatchMode; hint: string }> = [
   { mode: "off", hint: "禁止所有会话派活" },
 ];
 
+const NETWORK_PROXY_OPTIONS = CLI_NETWORK_PROXY_MODES.map((mode) => ({ value: mode, label: CLI_NETWORK_PROXY_LABEL[mode] }));
+
 const SUPPORTED_TEAM_ENGINES: readonly CliEngine[] = ["claude", "codex", "agy"];
+
+const SCRIPT_PLACEHOLDER = [
+  "用自然语言描述协作规则，主会话开启协作时注入提示词，例如：",
+  "- 主会话只负责规划、派发与审查闭环，不直接改业务代码",
+  "- 实现用 Claude，独立审查用 Codex（high 推理强度）",
+  "- 前后端改动分别在独立 worktree 并行",
+].join("\n");
 
 export function TeamSettings({ active }: { active: boolean }) {
   const [settings, setSettings] = useState<CliTeamSettings>(DEFAULT_TEAM_SETTINGS);
+  const [scriptDraft, setScriptDraft] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingScript, setSavingScript] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [scriptSaved, setScriptSaved] = useState(false);
   const [error, setError] = useState("");
+  const [scriptError, setScriptError] = useState("");
 
   useEffect(() => {
     if (!active) return;
@@ -36,8 +50,10 @@ export function TeamSettings({ active }: { active: boolean }) {
     void fetchTeamSettings().then((next) => {
       if (!live) return;
       setSettings(next);
+      setScriptDraft(next.script);
       setLoaded(true);
       setError("");
+      setScriptError("");
     }).catch(() => {
       if (live) setLoaded(true);
     });
@@ -45,21 +61,40 @@ export function TeamSettings({ active }: { active: boolean }) {
   }, [active]);
 
   async function update(patch: Partial<CliTeamSettings>) {
-    const optimistic = { ...settings, ...patch };
-    setSettings(optimistic);
+    const isScript = patch.script !== undefined;
+    const prev = settings;
+    setSettings({ ...settings, ...patch });
     setSaving(true);
-    setSaved(false);
-    setError("");
+    if (isScript) {
+      setSavingScript(true);
+      setScriptSaved(false);
+      setScriptError("");
+    } else {
+      setSaved(false);
+      setError("");
+    }
     try {
       const next = await saveTeamSettings(patch);
       setSettings(next);
-      setSaved(true);
+      if (isScript) {
+        setScriptDraft(next.script);
+        setScriptSaved(true);
+      } else {
+        setSaved(true);
+      }
     } catch (cause) {
-      setError(userErrorText(cause, "保存失败"));
+      setSettings(prev);
+      const message = userErrorText(cause, "保存失败");
+      if (isScript) setScriptError(message);
+      else setError(message);
     } finally {
       setSaving(false);
+      if (isScript) setSavingScript(false);
     }
   }
+
+  const normalizedDraft = scriptDraft.replace(/\r\n?/g, "\n").trim();
+  const scriptDirty = normalizedDraft !== settings.script;
 
   return (
     <div className="team-settings">
@@ -115,15 +150,67 @@ export function TeamSettings({ active }: { active: boolean }) {
           />
         </label>
 
-        <label className="field">
-          网络
-          <Select
+        <div className="field">
+          <span>网络</span>
+          <SegmentedControl
+            className="field-seg"
+            label="网络"
+            options={NETWORK_PROXY_OPTIONS}
             value={settings.networkProxy}
             disabled={saving}
-            onChange={value => void update({ networkProxy: value as CliNetworkProxyMode })}
-            options={CLI_NETWORK_PROXY_MODES.map(mode => ({ value: mode, label: CLI_NETWORK_PROXY_LABEL[mode] }))}
+            onChange={(mode: CliNetworkProxyMode) => void update({ networkProxy: mode })}
+          />
+        </div>
+      </section>
+
+      <section className="preferences-section" aria-label="协作脚本">
+        <div className="preferences-section-heading">
+          <h3>协作脚本</h3>
+          <div className="team-script-meta">
+            {scriptSaved ? <span className="preferences-saved"><Check size={13} />已保存</span> : null}
+            {scriptDraft.length > 0 ? <span className="preferences-status">{scriptDraft.length} / {MAX_TEAM_SCRIPT_CHARS}</span> : null}
+          </div>
+        </div>
+        <label className="field team-script-field">
+          <textarea
+            className="team-script-input"
+            aria-label="协作脚本"
+            rows={6}
+            maxLength={MAX_TEAM_SCRIPT_CHARS}
+            spellCheck={false}
+            placeholder={SCRIPT_PLACEHOLDER}
+            value={scriptDraft}
+            disabled={saving}
+            onChange={(event) => {
+              setScriptDraft(event.target.value);
+              setScriptSaved(false);
+            }}
           />
         </label>
+        {scriptError ? <p className="preferences-notice" role="alert">{scriptError}</p> : null}
+        <div className="preferences-actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={saving || !scriptDirty}
+            onClick={() => void update({ script: normalizedDraft })}
+          >
+            {savingScript ? "保存中…" : "保存脚本"}
+          </button>
+          {scriptDirty ? (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => {
+                setScriptDraft(settings.script);
+                setScriptSaved(false);
+                setScriptError("");
+              }}
+            >
+              撤销修改
+            </button>
+          ) : null}
+        </div>
       </section>
 
       <section className="preferences-section">
