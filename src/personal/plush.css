@@ -524,15 +524,9 @@
 .na-stage .cli-app .na-folder:is(:hover, :focus-within) :is(.na-folder-new, .na-project-more) { opacity: 1; }
 @media (hover: none) { .na-stage .cli-app :is(.na-folder-new, .na-project-more) { opacity: 1; } }
 
-/* Rows: tool marks in ink, the status dot keeps its colour. Selection is a soft fill, never a card. */
+/* Rows: keep tool marks in full colour; selection is a soft fill, never a card. */
 .na-stage .cli-app .cli-row { min-height: 32px; border-radius: 8px; }
 .na-stage .cli-app .cli-row-title { font-size: 13.5px; }
-.na-stage .cli-app .na-engine .harness-mark { filter: grayscale(1) contrast(1.1); opacity: 0.72; }
-.na-stage .cli-app .cli-row.is-selected .na-engine .harness-mark { opacity: 1; }
-:root[data-dark="1"] .na-stage .cli-app .na-engine .harness-mark,
-.na-stage .cli-app[data-dark="1"] .na-engine .harness-mark { filter: grayscale(1) brightness(0.8); opacity: 0.5; }
-:root[data-dark="1"] .na-stage .cli-app .cli-row.is-selected .na-engine .harness-mark,
-.na-stage .cli-app[data-dark="1"] .cli-row.is-selected .na-engine .harness-mark { opacity: 0.8; }
 .na-stage .cli-app .cli-row:hover { background: var(--na-hover); }
 .na-stage .cli-app .cli-row[aria-current="true"],
 .na-stage .cli-app .cli-row.is-selected,
