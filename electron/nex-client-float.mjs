@@ -24,7 +24,7 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
   function save() {
     try { writeFileSync(prefs, JSON.stringify({ ...anchor, ...chat, permanent })); } catch { /* keep in memory */ }
   }
-  let popup, home, ready = false, requestedKey, layout, view, drag, hideOwnerOnShow = false;
+  let popup, home, ready = false, requestedKey, layout, view, drag, hideOwnerOnShow = false, shapeTimer;
   const shortcuts = new Set();
   const owns = (contents) => Boolean(popup && !popup.isDestroyed() && home && getOrigin() === home
     && contents === popup.webContents && contents.getURL() === home + "/");
@@ -33,23 +33,49 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
     if (ready && owns(popup?.webContents)) popup.webContents.send("nex:float", { type, ...data });
   }
   function close() { popup?.destroy(); }
-  function place() {
+  function applyShape(deferShrink) {
+    if (!popup || popup.isDestroyed() || !layout || !view) return;
+    clearTimeout(shapeTimer);
+    shapeTimer = undefined;
+    const shouldTuck = view.mode === "orb" && view.tucked && !view.preview && layout.edge && !drag;
+    if (!shouldTuck) {
+      popup.setShape(layout.preview ? [layout.body, layout.preview] : [layout.body]);
+      return;
+    }
+    const peek = 22;
+    const { x, y, width, height } = layout.body;
+    const strip = [{ x: layout.right ? x + width - peek : x, y, width: peek, height }];
+    if (deferShrink === true) {
+      // Wait until the CSS slide-into-edge transition completes before shrinking the HWND region.
+      shapeTimer = setTimeout(() => {
+        shapeTimer = undefined;
+        if (popup && !popup.isDestroyed() && view?.mode === "orb" && view?.tucked && !view?.preview && layout?.edge && !drag) {
+          popup.setShape(strip);
+        }
+      }, 300);
+    } else {
+      popup.setShape(strip);
+    }
+  }
+  function place(deferShrink = false) {
     if (!ready || !popup || !view) return;
     const area = screen.getDisplayNearestPoint(anchor).workArea;
     const previous = layout;
     layout = floatLayout(area, anchor, chat, view);
     popup.setBounds(layout.bounds);
     // A plain drag needs only a native move, not a new shape and React render per pixel.
-    if (previous && !previous.preview && !layout.preview && previous.right === layout.right
+    if (previous && !previous.preview && !layout.preview && previous.right === layout.right && previous.edge === layout.edge
       && previous.body.width === layout.body.width && previous.body.height === layout.body.height) return;
-    // Exclude the large empty corner next to a two-line notification from hit testing.
-    popup.setShape(layout.preview ? [layout.body, layout.preview] : [layout.body]);
-    send("layout", { body: layout.body, preview: layout.preview, right: layout.right });
+    // Exclude the large empty corner next to a two-line notification (or hidden orb half) from hit testing.
+    applyShape(deferShrink);
+    send("layout", { body: layout.body, preview: layout.preview, right: layout.right, edge: layout.edge });
   }
   function changeView(next) {
     if (!next || !["orb", "bar", "list", "chat"].includes(next.mode)) return;
     const wasCompact = !view || compact(view);
+    const wasTucked = Boolean(view?.tucked);
     view = { mode: next.mode, preview: next.preview === true, wide: next.wide === true,
+      tucked: next.tucked === true,
       barWidth: validSize(next.barWidth) ? Math.max(160, Math.min(next.barWidth, 340)) : 246 };
     if (!compact(view) && wasCompact) {
       popup.setFocusable(true);
@@ -59,7 +85,9 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
       if (popup.isFocused()) popup.blur();
       popup.setFocusable(false);
     }
-    place();
+    const enteringTuck = view.tucked && !wasTucked;
+    place(enteringTuck);
+    if (view.tucked !== wasTucked) applyShape(enteringTuck);
     if (compact(view)) {
       if (!popup.isVisible()) popup.showInactive();
     } else if (wasCompact || !popup.isVisible()) {
@@ -132,6 +160,7 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
       const edge = ["nw", "ne", "sw", "se"].includes(data) && view.mode === "chat" && !view.wide ? data : null;
       const { body, bounds } = layout;
       drag = { edge, point: screen.getCursorScreenPoint(), start: { ...body, x: bounds.x + body.x, y: bounds.y + body.y } };
+      if (view.tucked) { view.tucked = false; applyShape(false); }
     } else if (action === "move" || action === "end") move(action === "end");
     else if (action === "main") { showMain(); close(); }
   }
@@ -186,6 +215,8 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
     ipcMain.on("client:float", receive);
     win.once("closed", () => {
       clearTimeout(timeout);
+      clearTimeout(shapeTimer);
+      shapeTimer = undefined;
       detachPaste();
       for (const name of displayEvents) screen.off(name, place);
       ipcMain.off("client:float", receive);

@@ -17,6 +17,7 @@ import "./floating.css";
 
 const rectStyle = ({ x, y, width, height }: FloatRect): CSSProperties => ({ left: x, top: y, width, height });
 const count = (n: number) => n > 99 ? "99+" : String(n);
+const MAX_FLOAT_LIST = 10;
 function mainSelection() {
   try {
     const key = localStorage.getItem("nexbot.cliSelected");
@@ -32,7 +33,7 @@ function SessionGroup({ title, rows, unread, select }: {
     <h2>{title}<span>{rows.length}</span></h2>
     {rows.map(row => <button type="button" className="float-row" key={row.key} data-tone={row.tone} onClick={() => select(row.key)}>
       <span className="float-dot" data-unread={unread.has(row.key) || undefined}/>
-      <span className="float-row-text"><strong>{row.title}</strong>
+      <span className="float-row-text"><strong title={row.title}>{row.title}</strong>
         <small>{row.request ? requestPreview(row.request) : unread.get(row.key)?.text || `${ENGINE_LABEL[row.session.engine]} · ${row.label}`}</small>
       </span>
       <ChevronRight size={14}/>
@@ -61,6 +62,10 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   const waiting = rows.filter(row => row.tone === "waiting");
   const running = rows.filter(row => row.tone === "running");
   const recent = rows.filter(row => row.tone !== "waiting" && row.tone !== "running");
+  const visibleList = [...waiting, ...running, ...recent].slice(0, MAX_FLOAT_LIST);
+  const listWaiting = visibleList.filter(row => row.tone === "waiting");
+  const listRunning = visibleList.filter(row => row.tone === "running");
+  const listRecent = visibleList.filter(row => row.tone !== "waiting" && row.tone !== "running");
   const extra = rows.filter(row => row.tone !== "waiting" && (attention ? isUnreadResult(row.attention?.phase) : unread.has(row.key)));
   const badge = waiting.length + extra.length;
   const disconnected = Boolean(error) || status === "reconnecting" || status === "closed";
@@ -90,7 +95,7 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
       case "voice": open(active?.key, true); break;
     }
   }
-  const { mode, dark, wide, layout, enlarge, dock, drag } = useFloatWindow(bridge, panel, Boolean(notification), barWidth, handleCommand);
+  const { mode, dark, wide, tucked, isDragging, layout, reveal, enlarge, dock, drag } = useFloatWindow(bridge, panel, Boolean(notification), barWidth, handleCommand, badge > 0);
   const compact = mode === "orb" || mode === "bar";
   const activeKey = active?.key;
   const currentKey = useRef(activeKey);
@@ -123,10 +128,14 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
   const theme = dark ? "1" : "0";
   const summary = disconnected ? "正在重连" : !loaded ? "连接中…" : [waiting.length && `${waiting.length} 等你处理`, extra.length && `${extra.length} 未读`, `${running.length} 进行中`].filter(Boolean).join("，");
   const shortcut = keys.toggle ? " (Alt+Q)" : "";
-  return <div className="workspace-stage na-stage float-stage" data-dark={theme} data-mode={mode} data-right={layout?.right ? "1" : "0"} {...drag}>
+  return <div className="workspace-stage na-stage float-stage" data-dark={theme} data-mode={mode} data-right={layout?.right ? "1" : "0"} data-tucked={tucked ? "1" : "0"} data-dragging={isDragging ? "1" : "0"} data-wide={wide ? "1" : "0"} {...drag}>
     {compact ? <button type="button" className="float-surface float-dock" data-float-drag="" {...dock}
       style={layout && rectStyle(layout.body)} aria-label={mode === "orb" ? `打开会话，${summary}` : `会话列表，${summary}`}
-      title={mode === "orb" ? `打开会话${shortcut} · 右键设置` : "会话列表 · 右键设置"} onClick={() => mode === "bar" ? show("list") : open()}>
+      title={mode === "orb" ? `打开会话${shortcut} · 右键设置` : "会话列表 · 右键设置"} onClick={() => {
+        if (tucked) { reveal(); return; }
+        if (mode === "bar") show("list");
+        else open();
+      }}>
       <span className="float-pill">
         <BrandMark size={mode === "orb" ? 38 : 27}/>
         {mode === "orb" ? badge > 0 ? <b className="float-badge">{count(badge)}</b> : disconnected ? <i className="float-offline"/> : null : <>
@@ -143,9 +152,9 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
     </button> : <section className="float-surface float-panel" aria-label="NexAgent 悬浮窗">
       <header className="float-header" data-float-drag="">
         <button type="button" className="float-title" data-float-drag="" onClick={() => active ? show("list") : selectedRow && open(selectedRow.key)}
-          title={active ? `会话列表 (Alt+↑ / ↓ 切换${keys.voice ? " · Alt+Shift+Q 听写" : ""})` : selectedRow ? "返回会话" : "会话列表"}>
+          title={active ? active.title : selectedRow ? "返回会话" : "选择会话"}>
           <span className="float-mark"><BrandMark size={28}/>{badge > 0 && <i/>}</span>
-          <span className="float-heading"><strong><span>{active?.title ?? "会话列表"}</span>{active && <ChevronDown size={13}/>}</strong>
+          <span className="float-heading"><strong><span title={active?.title}>{active?.title ?? "选择会话"}</span>{(active || selectedRow) && <ChevronDown size={13} className={panel === "list" ? "is-open" : undefined}/>}</strong>
             <small data-tone={active?.tone}>{disconnected ? "正在重连" : active?.label ?? summary}</small></span>
         </button>
         <div className="float-tools" data-float-control="">
@@ -177,9 +186,9 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
       </div> : <div className="float-list">
         {!loaded && <div className="float-empty" role="status">正在读取会话…</div>}
         {loaded && !rows.length && !error && <div className="float-empty">暂无会话<button type="button" onClick={bridge.main}>打开 NexBot</button></div>}
-        <SessionGroup title="等你处理" rows={waiting} unread={unread} select={open}/>
-        <SessionGroup title="进行中" rows={running} unread={unread} select={open}/>
-        <SessionGroup title="最近会话" rows={recent} unread={unread} select={open}/>
+        <SessionGroup title="等你处理" rows={listWaiting} unread={unread} select={open}/>
+        <SessionGroup title="进行中" rows={listRunning} unread={unread} select={open}/>
+        <SessionGroup title="最近会话" rows={listRecent} unread={unread} select={open}/>
       </div>}
       {active && !wide && (["nw", "ne", "sw", "se"] as const).map(edge => <span key={edge} className="float-resize" data-float-drag={edge}/>)}
     </section>}
