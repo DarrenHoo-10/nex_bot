@@ -80,6 +80,7 @@
   :root[data-dark="0"],
   :is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="0"] {
     color-scheme: light;
+    --chat-measure: clamp(760px, 56vw, 1200px);
 
     /* Accent: NexBot blue, reserved for the logo, selection, links, focus and attention */
     --brand: #3569e8;
@@ -666,7 +667,7 @@
   }
   .rk-workspace .transcript-inner > * {
     min-width: 0;
-    max-width: min(700px, 100%);
+    max-width: min(var(--chat-measure, 760px), 100%);
     margin-inline: auto;
   }
   .rk-workspace .transcript-inner > *:has(.html-preview) {
@@ -925,7 +926,7 @@
 
   /* Chat keeps its page palette while sharing the NexAgent composer surface. */
   .rk-workspace .composer-dock {
-    width: min(760px, calc(100% - clamp(24px, 5vw, 80px)));
+    width: min(var(--chat-measure, 760px), calc(100% - clamp(24px, 5vw, 80px)));
     max-width: 100%;
   }
   .rk-workspace .composer-area {
@@ -3583,7 +3584,7 @@
     padding: 26px clamp(16px, 3vw, 44px) 20px;
   }
   .na-stage .cli-app .cli-transcript-list {
-    max-width: 760px;
+    max-width: var(--chat-measure, 760px);
     gap: 24px;
   }
   .na-stage .cli-app .cli-bubble {
@@ -3955,7 +3956,7 @@
 
   /* NexAgent Permission & Question RequestCard — Crisp Hairline Card (Zero Blur Lag) */
   .na-stage .cli-app .cli-requests {
-    max-width: 760px;
+    max-width: var(--chat-measure, 760px);
     width: calc(100% - clamp(24px, 5vw, 80px));
     margin: 0 auto;
     padding: 6px 0 4px;
@@ -4540,10 +4541,11 @@
     background-image: none;
   }
   .na-stage .cli-app form.na-message-box {
-    width: min(760px, calc(100% - clamp(24px, 5vw, 80px)));
+    width: min(var(--chat-measure, 760px), calc(100% - clamp(24px, 5vw, 80px)));
     margin: 14px auto 18px;
   }
   .rk-workspace form.message-composer {
+    max-width: none;
     position: relative;
     isolation: isolate;
     padding: 12px 14px 9px;

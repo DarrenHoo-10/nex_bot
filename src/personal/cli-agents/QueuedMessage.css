@@ -2,7 +2,7 @@
 .na-composer-dock {
   flex: none;
   box-sizing: border-box;
-  width: min(940px, calc(100% - clamp(24px, 5vw, 80px)));
+  width: min(var(--chat-measure, 760px), calc(100% - clamp(24px, 5vw, 80px)));
   margin: 0 auto 20px;
   display: flex;
   flex-direction: column;
