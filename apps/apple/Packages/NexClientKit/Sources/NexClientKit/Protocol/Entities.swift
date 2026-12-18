@@ -113,6 +113,19 @@ public struct RoutineOccurrenceDetail: Decodable, Sendable {
 
 // MARK: - Background jobs
 
+public struct JobHistoryPage: Decodable, Sendable {
+    public let jobs: [Job]
+    public let nextOffset: Int?
+}
+
+public struct JobArchiveReceipt: Decodable, Sendable {
+    public struct Change: Decodable, Sendable { public let id: String }
+    public struct Skipped: Decodable, Sendable { public let id: String; public let reason: String }
+    public let batchId: String
+    public let changed: [Change]
+    public let skipped: [Skipped]
+}
+
 /// `jobs[]`: long work the main chat handed to its own conversation. Core derives ``stage``; clients never compute it.
 public struct Job: RowBacked {
     public let row: Row
@@ -134,7 +147,11 @@ public struct Job: RowBacked {
     /// Running or about to run: the assistant counts as working.
     public var isBusy: Bool { ["running", "queued", "approval"].contains(stage) }
     /// Its report card may still offer 停止. Failed jobs offer 重试/查看 instead.
-    public var isStoppable: Bool { ["running", "queued", "approval", "question", "blocked"].contains(stage) }
+    public var isStoppable: Bool { row["canStop"]?.boolValue ?? ["running", "queued", "approval", "question", "blocked"].contains(stage) }
+    public var archiveVersion: Int? { row.int("version") }
+    public var archivedAt: Date? { dateFromMilliseconds(row.double("archivedAt")) }
+    public var canArchive: Bool { row["canArchive"]?.boolValue == true }
+    public var canRestore: Bool { row["canRestore"]?.boolValue == true }
     public var stageText: String { Job.stageText(stage) }
     public static func stageText(_ stage: String) -> String {
         switch stage {

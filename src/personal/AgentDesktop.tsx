@@ -29,7 +29,7 @@ import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { rehypeStaticHTML } from "./static-html";
 import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Copy, CornerUpLeft, FileText, Film, Image as ImageIcon, Loader2, Play, Plus, PanelLeft, PanelRight, Sparkles, Square, X } from "lucide-react";
-import { agentModeAvailable, api, desktop, jobStageLabels, modelName, modelStatusBanner, openJob, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
+import { agentModeAvailable, api, desktop, modelName, modelStatusBanner, openJob, resolveModelStatus, statuses, str, taskPhrase, toolLabel, type ClientUpdateState, type Job, type PreviewItem, type ReasoningChoice, type RecordRow, type State, type ToolStep } from "./api";
 import { useAccount } from "./auth";
 import { usePersistentPreview } from "./use-persistent-preview";
 import { authorizeLocalCache, clearLocalCache, localCacheScope, queueLocalCache, readLocalCache, restoreLocalCacheScope } from "./local-content-cache";
@@ -107,6 +107,7 @@ import { BotIdentity, BotName } from "./components/BotIdentity";
 import { RoutineDetail, routineSchedule, routineEnded } from "./components/RoutineDetail";
 import { RoutineOccurrenceDetail } from "./components/RoutineOccurrenceDetail";
 import { JobChat } from "./components/JobChat";
+import { JobPanel } from "./components/JobPanel";
 import { AssistantSwitcher } from "./components/AssistantSwitcher";
 import { ConversationActionButton } from "./components/ConversationActionButton";
 import { FailureNotice } from "./components/FailureNotice";
@@ -1920,7 +1921,7 @@ export function AgentDesktop() {
     open: openJobDetail,
     reply: (job) => { setQuote(undefined); setReplyJob({ id: job.id, title: job.title }); composerRef.current?.focus(); },
     // A failed job runs a new round in its own conversation when it gets input.
-    retry: (job) => void run(() => api("jobs/input", { jobId: job.id, text: "再试一次", clientId: crypto.randomUUID() })),
+    retry: (job) => void run(() => api("jobs/input", { jobId: job.id, text: "再试一次", clientId: crypto.randomUUID(), ...(job.version == null ? {} : { taskId: job.taskId, version: job.version }) })),
     accept: (job) => void run(() => api("todos/action", { id: job.todoId, version: job.todoVersion, action: "complete" })),
     revise: (job) => { if (job.todoId && job.todoVersion != null) reviseTodo({ id: job.todoId, version: job.todoVersion }); },
   }), [openJobDetail, run, reviseTodo]);
@@ -2350,7 +2351,7 @@ export function AgentDesktop() {
         <BrandMark size={64}/>
         <h1>创建你的第一个 Agent</h1>
         <button className="primary" onClick={() => editBot()}><Plus size={16}/>创建 Agent</button>
-      </div> : page === "agent" && jobView ? <JobChat key={jobView} id={jobView} botName={str(bot?.name) || "Agent"} avatar={<Avatar bot={bot} allBots={state.bots} size={26}/>} back={() => setJobView(undefined)} renderContent={(value, pending) => <RichText value={value} pending={pending} onPreviewFile={openFilePreview}/>}/>
+      </div> : page === "agent" && jobView ? <JobChat key={jobView} id={jobView} actions={jobActions} reload={reload} botId={botId} jobRevision={botJobs.find(job => job.id === jobView)?.version} botName={str(bot?.name) || "Agent"} avatar={<Avatar bot={bot} allBots={state.bots} size={26}/>} back={() => setJobView(undefined)} renderContent={(value, pending) => <RichText value={value} pending={pending} onPreviewFile={openFilePreview}/>}/>
       : page === "agent" ? <>
         {conversation ? <div className="topic-context"><button type="button" onClick={() => openTopic()}>‹ 返回聊天</button><strong>{topic?.title}</strong><small>{topicContextSubtitle(topic)}</small></div> : null}
         <div className="session-find-stage">
@@ -2510,18 +2511,8 @@ export function AgentDesktop() {
       {bot && <div className="inspector-content">
         {tab === "profile" ? <>
           {panelOpen && summary && <InspectorTodos key={botId} owner={botId} today={summary.date} revise={reviseTodo} cache={todoCache} openTodo={openTodo}/>}
-          {openJobs.length > 0 ? <>
-            <h2>后台任务</h2>
-            <div className="job-list" aria-label="后台任务列表">
-              {openJobs.map((job) => <button type="button" className={`job-row ${jobView === job.id ? "is-active" : ""}`} key={job.id} aria-current={jobView === job.id ? "true" : undefined} onClick={() => openJobDetail(job.id)}>
-                <span className="job-row-main">
-                  <strong className="job-entry-title">{job.title}</strong>
-                  {job.progress ? <span className="job-row-progress">{job.progress}</span> : null}
-                </span>
-                <span className={`job-stage ${job.stage}`}>{jobStageLabels[job.stage]}</span>
-              </button>)}
-            </div>
-          </> : null}
+          <JobPanel key={botId} botId={botId} jobs={openJobs} current={jobView} hasHistory={!!state.jobHistoryBotIds?.includes(botId)}
+            actions={jobActions} reload={reload}/>
 
           {/* Empty sections are not shown (user, 12-17). */}
           {routines.length ? <><h2>定时任务</h2><div className="routine-list" aria-label="定时任务列表">

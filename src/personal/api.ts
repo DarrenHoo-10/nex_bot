@@ -56,6 +56,8 @@ export interface Job {
   todoId: string | null; todoVersion: number | null; todoStatus: string | null; progress: string | null;
   latestReport: { id: string; state: string; summary: string; question: string | null; messageId: string | null; createdAt: number } | null;
   createdAt: number; endedAt: number | null;
+  archivedAt?: number | null; version?: number; activityAt?: number;
+  canArchive?: boolean; canRestore?: boolean; canStop?: boolean;
 }
 export type JobStage = "approval" | "question" | "review" | "blocked" | "failed" | "queued" | "running" | "done" | "dropped" | "stopped";
 export interface JobDetail { job: Job; task: RecordRow | null; tasks: RecordRow[]; messages: RecordRow[]; steps: ToolStep[]; reports: RecordRow[]; streaming: string }
@@ -160,6 +162,7 @@ export interface State {
   routines: RecordRow[]; occurrences: RecordRow[]; journal: RecordRow[]; usage?: RecordRow[];
   /** Absent from a Core that predates background jobs. */
   jobs?: Job[];
+  jobHistoryBotIds?: string[];
   /** Task plans of the open assistant's recent tasks; absent before plans (2026-12-16). */
   plans?: NexBotPlanView[];
   hostDeviceId?: string;

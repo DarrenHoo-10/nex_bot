@@ -969,6 +969,26 @@ describe("Background jobs in the chat (Web, Electron and Android WebView)", () =
     expect(fixture.api).toHaveBeenCalledWith("agents/input", expect.objectContaining({ text: "主对话的问题" }));
   });
 
+  it("defaults bulk archive to ended failures, preserves the selected revision and undoes the returned batch", async () => {
+    await show([job({stage:"failed",canArchive:true,version:3}),
+      job({id:"ask",title:"等待回答",stage:"question",canArchive:true,version:2}),
+      job({id:"busy",title:"运行中",canArchive:false,version:0})], []);
+    const action = (label: string) => [...container.querySelectorAll<HTMLButtonElement>(".job-panel button")].find(button => button.textContent === label)!;
+    await act(async () => action("批量归档").click());
+    const checks = [...container.querySelectorAll<HTMLInputElement>('.job-panel input[type="checkbox"]')];
+    expect(checks.map(input => input.checked)).toEqual([true,false,false]);
+    expect(checks[2].disabled).toBe(true);
+    fixture.api.mockResolvedValueOnce({batchId:"batch",changed:[{id:"job-1"}],skipped:[]});
+    await act(async () => action("归档所选（1）").click());
+    expect(fixture.api).toHaveBeenCalledWith("jobs/archive", expect.objectContaining({
+      botId:"agent", targets:[{ id:"job-1",taskId:"job-task",version:3 }],
+    }));
+    fixture.api.mockResolvedValueOnce({batchId:"undo",changed:[{id:"job-1"}],skipped:[]});
+    await act(async () => action("撤销").click());
+    expect(fixture.api).toHaveBeenCalledWith("jobs/restore", expect.objectContaining({botId:"agent",batchId:"batch"}));
+    expect(fixture.api.mock.calls.some(call => call[0] === "jobs/input" || call[0] === "jobs/stop")).toBe(false);
+  });
+
   it("lists open jobs in the right inspector panel without stop controls, opens one as its own conversation, and the stop key stops only the main chat", async () => {
     await show([job(), job({ id: "job-2", title: "导出报告", stage: "question", taskId: "job-task-2" }), job({ id: "job-3", title: "旧任务", stage: "done", endedAt: 5 })], [],
       [{ id: "owner-task", bot_id: "agent", origin: "owner", status: "running" }, { id: "job-task", bot_id: "agent", origin: "job", status: "running" }]);

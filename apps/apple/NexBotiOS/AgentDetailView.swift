@@ -164,20 +164,7 @@ struct AgentDetailView: View {
 
         AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
 
-        let openJobs = state?.openJobs(botID: botID) ?? []
-        if !openJobs.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                title("后台任务")
-                VStack(spacing: 0) {
-                    ForEach(Array(openJobs.enumerated()), id: \.element.id) { index, job in
-                        if index > 0 { Divider().overlay(Theme.hairline).padding(.leading, 14) }
-                        JobListEntry(job: job) { sheet = .job(job.id) }
-                    }
-                }
-                .cardStyle(radius: IOSToneRadius.lg)
-                .accessibilityLabel("后台任务列表")
-            }
-        }
+        JobWorkPanel(workspace: workspace, botID: botID) { sheet = .job($0) }.id(botID)
 
         let routines = state?.routines(botID: botID) ?? []
         if !routines.isEmpty {

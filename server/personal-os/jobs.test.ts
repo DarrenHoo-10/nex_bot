@@ -426,6 +426,94 @@ describe('Background jobs in disposable Core fixtures', () => {
     expect(app.store.all('SELECT * FROM device_resource_leases WHERE task_id=?', a.taskId)).toEqual([]);
   }, 60_000);
 
+  it('archives only eligible rounds on schedule and retains history, messages and the original stage', async () => {
+    const f = await fixture(), { app, bot, model } = f;
+    for (const [title,state] of [['出错','failed'],['受阻','blocked'],['询问','question'],['资源','blocked']] as const) {
+      await model.lane(title, tool('report-' + title, { action: 'job.report', state, summary: title,
+        ...(state === 'question' ? {question:'要继续吗？'} : {}), ...(title === '资源' ? {waitingFor:'resource:example:screen'} : {}) }), say(title));
+      const started = app.jobs.start({botId:bot,title,prompt:title,sourceKey:'archive-' + title});
+      await wait(() => reportMessages(app,started.jobId).length === 1 && idle(app), () => app);
+    }
+    const items = app.jobs.openFor(bot);
+    const failure = items.find(j => j.stage === 'failed')!;
+    const blocked = items.find(j => j.title === '受阻')!, question = items.find(j => j.stage === 'question')!;
+    expect(items.find(j => j.title === '资源')).toMatchObject({canArchive:false, archiveAt:null});
+    expect(app.jobs.archive.sweep(failure.activityAt+86400000-1)).toBe(0);
+    expect(app.jobs.archive.sweep(failure.activityAt+86400000)).toBe(1);
+    const mixed = app.jobs.archive.change(bot, 'archive', {targets:[
+      {id:failure.id,taskId:failure.taskId,version:0},
+      {id:items.find(j => j.title === '资源')!.id,taskId:items.find(j => j.title === '资源')!.taskId,version:0},
+    ]},'manual','protected');
+    expect(mixed.skipped).toHaveLength(2);
+    expect(mixed.changed).toHaveLength(0);
+    expect(app.jobs.archive.sweep(blocked.activityAt+72*3600000)).toBe(1);
+    expect(app.jobs.archive.sweep(question.activityAt+7*86400000)).toBe(1);
+    expect(app.jobs.archive.sweep(question.activityAt+8*86400000)).toBe(0);
+    expect(app.jobs.context(bot).jobs.map(j => j.title)).toEqual(['资源']);
+    expect(app.jobs.context(bot).jobReports.some(r => r.jobId === failure.id)).toBe(false);
+    expect(app.jobs.detail(failure.id).job).toMatchObject({stage:'failed',canRestore:true});
+    expect(reportMessages(app,failure.id)).toHaveLength(1);
+    const history = await (await f.request('jobs/history?botId='+bot+'&limit=2')).json();
+    expect(history).toMatchObject({nextOffset:2});
+    expect(app.jobs.archive.page(bot,{scope:'history',offset:2}).jobs).toHaveLength(1);
+    expect(app.jobs.archive.page(bot,{scope:'all',stage:'failed',since:failure.activityAt,until:failure.activityAt+1}).jobs[0].id).toBe(failure.id);
+  }, 60_000);
+
+  it('rechecks a batch, undoes only unchanged jobs and accepts a reply without recycling a stale target', async () => {
+    const f = await fixture(), { app, bot, model } = f;
+    const lane = await model.lane('归档示例', tool('failed', {action:'job.report',state:'failed',summary:'执行失败'}), say('失败'));
+    const started = app.jobs.start({botId:bot,title:'归档示例',prompt:'归档示例',sourceKey:'archive-manual'});
+    await wait(() => reportMessages(app,started.jobId).length === 1 && idle(app), () => app);
+    const target = { id:started.jobId, taskId:started.taskId, version:0 };
+    const request = { botId:bot, clientId:'archive-1', targets:[target] };
+    expect((await f.request('jobs/archive',request,false)).status).toBe(401);
+    const receipt = await (await f.request('jobs/archive',request)).json() as { batchId:string; changed:unknown[] };
+    expect(receipt.changed).toHaveLength(1);
+    expect(await (await f.request('jobs/archive',request)).json()).toEqual(receipt);
+    expect(app.jobs.openFor(bot)).toHaveLength(0);
+    expect(app.jobs.archive.change(bot,'archive',request,'manual','second').skipped).toHaveLength(1);
+    expect(() => app.jobs.archive.change(app.store.createBot('其他助手'),'restore',{batchId:receipt.batchId},'manual','wrong')).toThrow();
+    const undo = {botId:bot,clientId:'undo',batchId:receipt.batchId};
+    expect((await f.request('jobs/restore',undo)).status).toBe(200);
+    expect(app.jobs.openFor(bot)[0]).toMatchObject({id:target.id,version:2,canArchive:true});
+    expect(tasksOf(app,target.id)).toHaveLength(1);
+    expect(app.jobs.archive.sweep()).toBe(0);
+    const again = app.jobs.archive.change(bot,'archive',{targets:[{...target,version:2}]},'manual','again');
+    expect(app.jobs.archive.change(bot,'restore',undo,'manual','old-undo').skipped).toHaveLength(1);
+    lane.scripts.push(say('完成'));
+    app.jobs.input(target.id,'继续','from-report','direct');
+    expect(app.jobs.archive.change(bot,'restore',{batchId:again.batchId},'manual','late').skipped).toHaveLength(1);
+    expect(app.jobs.archive.get(target.id).archivedAt).toBeNull();
+    expect(() => app.jobs.input(target.id,'再试一次','stale','direct',undefined,false,{taskId:target.taskId,version:3})).toThrow('已变化');
+    await wait(() => reportMessages(app,target.id).length === 2 && idle(app), () => app);
+  }, 60_000);
+
+  it('lets the owner chat archive and undo by receipt but rejects a worker and cross-bot targets', async () => {
+    const f = await fixture(), { app, bot, model } = f;
+    await model.lane('整理资料', tool('report', {action:'job.report',state:'blocked',summary:'等待补充'}), say('等待'));
+    const item = app.jobs.start({botId:bot,title:'整理资料',prompt:'整理资料',sourceKey:'archive-agent'});
+    await wait(() => reportMessages(app,item.jobId).length === 1 && idle(app), () => app);
+    const targets = [{id:item.jobId,taskId:item.taskId,version:0}];
+    const archive = {action:'job.archive',targets};
+    const other = app.store.createBot('其他助手');
+    expect(() => app.jobs.archive.change(other,'archive',archive,'manual','other')).toThrow('无权');
+    await model.lane('后台调用', tool('denied',archive),say('结束'));
+    const worker = app.jobs.start({botId:bot,title:'后台调用',prompt:'后台调用',sourceKey:'archive-worker'});
+    await wait(() => task(app,worker.taskId).ended_at != null && idle(app), () => app);
+    expect(app.jobs.archive.get(item.jobId).archivedAt).toBeNull();
+    model.main.scripts.push(tool('list',{action:'job.list'}),tool('archive',archive),say('已归档'));
+    const owner = app.agents.send(bot,'把整理资料归档','archive-owner');
+    await wait(() => task(app,owner.taskId!).ended_at != null && idle(app), () => app);
+    const archived = app.jobs.archive.get(item.jobId);
+    expect(archived).toMatchObject({archiveSource:'agent',canRestore:true});
+    expect(app.store.get("SELECT message_id FROM job_archive_batches WHERE id=?", archived.archiveBatchId)?.message_id).toBe(owner.messageId);
+    model.main.scripts.push(tool('restore',{action:'job.restore',batchId:archived.archiveBatchId}),say('已撤销'));
+    const restore = app.agents.send(bot,'撤销刚才的归档','restore-owner');
+    await wait(() => task(app,restore.taskId!).ended_at != null && idle(app), () => app);
+    expect(app.jobs.archive.get(item.jobId)).toMatchObject({archivedAt:null,stage:'blocked',version:2});
+    expect(tasksOf(app,item.jobId)).toHaveLength(1);
+  }, 60_000);
+
   it('migrates a database from before background jobs without changing existing rows', async () => {
     const f = await fixture(), { bot, model } = f;
     let app = f.app;
@@ -435,10 +523,11 @@ describe('Background jobs in disposable Core fixtures', () => {
     const item = app.todos.save({ id: 'todo-before', version: 0, title: '迁移前待办', description: '', owner: bot, date: '', priority: '普通', steps: [] });
     // Rewind the database to migration 42.
     const oldTrigger = /CREATE TRIGGER todo_task_ended[\s\S]*?END;/.exec(todoSchema)![0];
-    app.store.db.exec(`DROP TABLE device_resource_leases; DROP TABLE job_tool_receipts; DROP TABLE agent_job_reports; DROP TABLE agent_jobs; DROP TRIGGER todo_task_ended;
+    app.store.db.exec(`DROP TABLE job_archive_batches; DROP TABLE job_archive_state; DROP INDEX job_latest_round;
+      DROP TABLE device_resource_leases; DROP TABLE job_tool_receipts; DROP TABLE agent_job_reports; DROP TABLE agent_jobs; DROP TRIGGER todo_task_ended;
       CREATE TABLE agent_task_links_old (task_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES agent_inboxes(bot_id), origin TEXT NOT NULL CHECK(origin IN ('owner','routine')), source_key TEXT NOT NULL UNIQUE, FOREIGN KEY(task_id,bot_id) REFERENCES tasks(id,bot_id)) STRICT;
       INSERT INTO agent_task_links_old SELECT * FROM agent_task_links; DROP TABLE agent_task_links; ALTER TABLE agent_task_links_old RENAME TO agent_task_links;
-      ${oldTrigger} DELETE FROM schema_migrations WHERE version=43;`);
+      ${oldTrigger} DELETE FROM schema_migrations WHERE version IN (43,107);`);
     const links = app.store.all('SELECT * FROM agent_task_links ORDER BY task_id'), todos = app.store.all('SELECT * FROM todos ORDER BY id');
     expect(String(app.store.get("SELECT sql FROM sqlite_master WHERE name='agent_task_links'")?.sql)).not.toContain("'job'");
     app = await f.restart();

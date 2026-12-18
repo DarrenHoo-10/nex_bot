@@ -1,3 +1,19 @@
+// Archive metadata is scoped to one job round. Receipts contain IDs and versions only.
+export const jobArchiveSchema = `
+CREATE TABLE job_archive_state (
+ job_id TEXT PRIMARY KEY REFERENCES agent_jobs(id) ON DELETE CASCADE,
+ task_id TEXT NOT NULL, version INTEGER NOT NULL, archived_at INTEGER, restored_at INTEGER,
+ source TEXT NOT NULL, batch_id TEXT NOT NULL
+) STRICT;
+CREATE TABLE job_archive_batches (
+ id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+ request_key TEXT NOT NULL UNIQUE, argument_hash TEXT NOT NULL, source TEXT NOT NULL, message_id TEXT,
+ action TEXT NOT NULL, result_json TEXT NOT NULL, created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX job_archive_by_bot ON job_archive_batches(bot_id,created_at);
+CREATE INDEX job_latest_round ON tasks(conversation_id,created_at);
+`;
+
 // Background jobs: an assistant's long work runs in its own conversation and reports back to the one message stream.
 // Rebuilds agent_task_links (only its CHECK changes, every row is kept), adds the job, report, receipt and device
 // lease tables, and makes the todo trigger skip jobs, whose todos follow the job's reports instead (see jobs.ts).

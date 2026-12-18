@@ -240,9 +240,28 @@ extension WorkspaceStore {
 
     /// Stops a background job for good (its running round is cancelled; it takes no more input).
     public func stopJob(_ jobID: String) async throws { try await act { try await client.stopJob(jobID: jobID) } }
+    public func stopJob(_ job: Job) async throws { try await act { try await client.stopJob(jobID: job.id, expected: job) } }
+    public func jobHistory(botID: String, offset: Int) async throws -> JobHistoryPage {
+        try await act(refresh: false) {
+            try await client.get("/api/jobs/history", query: [("botId", botID), ("offset", String(offset))])
+        }
+    }
+    public func changeJobArchive(botID: String, jobs: [Job], restore: Bool, undoBatch: String? = nil) async throws -> JobArchiveReceipt {
+        let targets = try jobs.map { job -> JobArchiveBody.Target in
+            guard job.botID == botID, let task = job.taskID, let version = job.archiveVersion else {
+                throw missing("请刷新后台任务列表")
+            }
+            return JobArchiveBody.Target(id: job.id, taskId: task, version: version)
+        }
+        let body = JobArchiveBody(botId: botID, clientId: UUID().uuidString,
+                                  targets: undoBatch == nil ? targets : nil, batchId: undoBatch)
+        return try await act {
+            try await client.post(restore ? "/api/jobs/restore" : "/api/jobs/archive", body: body, as: JobArchiveReceipt.self)
+        }
+    }
     /// Retries a failed background job by sending "再试一次" to it (matches Web `JobReportCard`).
     public func retryJob(_ job: Job) async throws {
-        try await act { try await client.jobInput(jobID: job.id, text: "再试一次", clientID: UUID().uuidString) }
+        try await act { try await client.jobInput(jobID: job.id, text: "再试一次", clientID: UUID().uuidString, expected: job) }
     }
     /// Sends direct user input to a background job from the interactive JobChat view.
     public func sendJobInput(jobID: String, text: String, clientID: String = UUID().uuidString) async throws {

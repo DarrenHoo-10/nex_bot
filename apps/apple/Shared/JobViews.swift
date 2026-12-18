@@ -258,7 +258,7 @@ struct JobDetailView: View {
     @State private var detail: JobDetail?
     @State private var error: String?
     @State private var loading = false
-    @State private var stopping = false
+    @State private var manager = JobManagement()
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
     @State private var pendingSend: (text: String, clientID: String)?
@@ -415,6 +415,7 @@ struct JobDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if let job { JobManagementNotice(workspace: workspace, botID: job.botID, manager: manager) }
             Divider().overlay(Theme.border)
             if let error {
                 HStack(spacing: 8) {
@@ -476,7 +477,7 @@ struct JobDetailView: View {
             composerBar
         }
         .background(Theme.background)
-        .task(id: "\(jobID):\(refreshNonce)") {
+        .task(id: "\(jobID):\(refreshNonce):\(manager.revision):\(workspace.state?.job(jobID)?.archiveVersion ?? -1)") {
             await refresh()
             while !Task.isCancelled, (detail?.job.isOpen ?? true) {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -511,14 +512,8 @@ struct JobDetailView: View {
                     .fixedSize()
             }
             Spacer(minLength: 8)
-            if job?.isOpen == true {
-                Button(stopping ? "停止中…" : "停止") { Task { await stop() } }
-                    .font(Theme.font(12.5, weight: .medium))
-                    .foregroundStyle(Theme.danger)
-                    .padding(.horizontal, 10).frame(height: 30)
-                    .background(Theme.danger.opacity(0.10), in: Capsule())
-                    .buttonStyle(.plain)
-                    .disabled(stopping)
+            if let job {
+                JobManagementMenu(workspace: workspace, job: job, manager: manager) { composerFocused = true }.id(job)
             }
             Button("关闭") { dismiss() }
                 .font(Theme.font(12.5, weight: .medium))
@@ -747,14 +742,6 @@ struct JobDetailView: View {
         }
     }
 
-    private func stop() async {
-        stopping = true
-        defer { stopping = false }
-        do { try await workspace.stopJob(jobID) }
-        catch { self.error = (error as? CoreError)?.message ?? error.localizedDescription; return }
-        await refresh()
-    }
-
     private func refresh() async {
         guard !loading else { return }
         loading = true
@@ -779,6 +766,7 @@ struct JobDetailView: View {
 /// An open background job row in the assistant's 工作 panel (Mac inspector / iOS detail).
 struct JobListEntry: View {
     let job: Job
+    var history = false
     let open: () -> Void
 
     var body: some View {
@@ -789,7 +777,10 @@ struct JobListEntry: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Theme.foreground)
                         .lineLimit(1)
-                    if let progress = job.progress {
+                    if history, let date = job.archivedAt ?? job.endedAt {
+                        Text((job.archivedAt != nil ? "已归档 · " : "") + date.formatted(date: .abbreviated, time: .omitted))
+                            .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
+                    } else if let progress = job.progress {
                         Text(progress)
                             .font(.caption)
                             .foregroundStyle(Theme.muted)

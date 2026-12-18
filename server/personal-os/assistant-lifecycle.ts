@@ -239,6 +239,7 @@ export class AssistantLifecycle {
           s.run(`DELETE FROM ${table} WHERE bot_id=?`,bot);
         s.run("UPDATE device_calls SET result_json='{}' WHERE bot_id=? AND result_json IS NOT NULL",bot);
         s.run("UPDATE agent_inboxes SET active_task_id=NULL,read_seq=next_seq-1 WHERE bot_id=?",bot);
+        s.run("DELETE FROM job_archive_batches WHERE bot_id=?",bot);
         s.run("DELETE FROM agent_job_reports WHERE job_id IN (SELECT id FROM agent_jobs WHERE bot_id=?)",bot);
         s.run("DELETE FROM agent_jobs WHERE bot_id=?",bot);
         s.run("DELETE FROM job_tool_receipts WHERE call_id IN (SELECT id FROM tool_calls WHERE bot_id=?)",bot);

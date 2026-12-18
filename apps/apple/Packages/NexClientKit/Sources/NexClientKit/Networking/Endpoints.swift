@@ -405,8 +405,15 @@ struct PolicyBody: Encodable { let id: String; let version: Int; let tools: [Str
 struct RoutineToggleBody: Encodable { let id: String; let version: Int; let enabled: Bool }
 struct RoutineRunBody: Encodable { let id: String; let clientId: String }
 struct RoutineDeleteBody: Encodable { let id: String; let version: Int }
-struct JobInputBody: Encodable { let jobId: String; let text: String; let clientId: String }
-struct JobIDBody: Encodable { let jobId: String }
+struct JobInputBody: Encodable { let jobId: String; let text: String; let clientId: String; var taskId: String?; var version: Int? }
+struct JobIDBody: Encodable { let jobId: String; var taskId: String?; var version: Int? }
+struct JobArchiveBody: Encodable, Sendable {
+    struct Target: Encodable, Sendable { let id: String; let taskId: String; let version: Int }
+    let botId: String
+    let clientId: String
+    let targets: [Target]?
+    let batchId: String?
+}
 /// `todos/action` sent from a job's report card with the todo id and version the card shows.
 struct JobTodoAction: Encodable { let id: String; let version: Int; let action: String; let clientId: String; let feedback: String? }
 struct ConnectorToggleBody: Encodable { let id: String; let version: Int; let enabled: Bool }
@@ -554,11 +561,15 @@ extension CoreClient {
     // Background jobs
     /// `POST /api/jobs/input`: the user's direct reply to a job (steers its running round or starts the next one).
     /// The same `clientID` is idempotent; Core refuses a stopped job.
-    public func jobInput(jobID: String, text: String, clientID: String) async throws {
-        try await post("/api/jobs/input", body: JobInputBody(jobId: jobID, text: text, clientId: clientID))
+    public func jobInput(jobID: String, text: String, clientID: String, expected: Job? = nil) async throws {
+        try await post("/api/jobs/input", body: JobInputBody(jobId: jobID, text: text, clientId: clientID,
+            taskId: expected?.archiveVersion == nil ? nil : expected?.taskID, version: expected?.archiveVersion))
     }
     /// `POST /api/jobs/stop`: stops the job for good.
-    public func stopJob(jobID: String) async throws { try await post("/api/jobs/stop", body: JobIDBody(jobId: jobID)) }
+    public func stopJob(jobID: String, expected: Job? = nil) async throws {
+        try await post("/api/jobs/stop", body: JobIDBody(jobId: jobID,
+            taskId: expected?.archiveVersion == nil ? nil : expected?.taskID, version: expected?.archiveVersion))
+    }
     /// `POST /api/agents/stop-all`: the main chat and every open job of the assistant.
     public func stopAll(botID: String) async throws { try await post("/api/agents/stop-all", body: TopicBody(botId: botID)) }
     /// `GET /api/jobs/detail`.

@@ -578,6 +578,7 @@ export async function createPersonalApp(options: AppOptions) {
     const taskStatus = chat || page === "tasks";
     const settings = !scoped || page === "settings" || page === "chat-settings" || resources?.split(",").includes("settings");
     const work = !scoped || page === "work" || resources?.split(",").includes("work");
+    const jobSnapshot = chat ? jobs.archive.snapshot() : undefined;
     const base = store.state(view === "full");
     const stockBotId = finance.connectedAssistantId();
     const tasks = scoped ? (taskStatus ? [
@@ -622,7 +623,8 @@ export async function createPersonalApp(options: AppOptions) {
       plans: chat ? taskPlans(store, tasks.filter(task => !scoped || !botId || task.bot_id === botId)) : [],
       routines: work ? routines.list().filter(row => !scoped || !botId || row.bot_id === botId) : [],
       occurrences: work ? routines.occurrences().filter(row => !scoped || !botId || row.bot_id === botId) : [],
-      jobs: chat ? jobs.list().filter(job => !scoped || job.botId === botId || job.endedAt == null) : [],
+      jobHistoryBotIds: jobSnapshot?.historyBotIds ?? [],
+      jobs: jobSnapshot?.jobs.filter(job => !scoped || job.botId === botId || job.endedAt == null) ?? [],
       ...(view !== "full" ? {} : { journal: store.all("SELECT * FROM agent_journal WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY created_at DESC LIMIT 100") }),
       onlineDevices: [...gateway.sockets.keys()],
       cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
@@ -1457,6 +1459,11 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/routines/occurrence" && request.method === "GET") {
         json(response, 200, routines.occurrence(text(url.searchParams.get("id"), 256))); return;
       }
+      if (url.pathname === "/api/jobs/history" && request.method === "GET") {
+        json(response, 200, jobs.archive.page(text(url.searchParams.get("botId"),100), {
+          scope: "history", offset: url.searchParams.get("offset"), limit: url.searchParams.get("limit"),
+        })); return;
+      }
       if (url.pathname === "/api/jobs/detail" && request.method === "GET") {
         json(response, 200, jobs.detail(text(url.searchParams.get("id"), 100))); return;
       }
@@ -1688,8 +1695,24 @@ export async function createPersonalApp(options: AppOptions) {
         const result = store.transaction(() => { const sent = agents.send(botId, content, clientId, String(session.id), { ...(data.newConversation===true ? {newConversation:true} : {}), ...(typeof data.conversationId==="string" ? {conversationId:data.conversationId} : {}), ...(data.sourceContext && typeof data.sourceContext==="object" && !Array.isArray(data.sourceContext) ? {sourceContext:data.sourceContext as Record<string,unknown>} : {}), ...(data.audience ? {audience:data.audience as "private"|"public"} : {}) }); files.bind(attachments as string[], botId, clientId); return sent; });
         json(response, 202, result); return;
       }
-      if (url.pathname === "/api/jobs/input") { json(response, 202, jobs.input(text(data.jobId, 100), text(data.text), text(data.clientId, 100), "direct", String(session.id))); return; }
-      if (url.pathname === "/api/jobs/stop") { json(response, 200, jobs.stop(text(data.jobId, 100))); return; }
+      if (url.pathname === "/api/jobs/archive" || url.pathname === "/api/jobs/restore") {
+        const receipt = jobs.archive.change(text(data.botId,100), url.pathname.endsWith("/archive") ? "archive" : "restore",
+          data, "manual", text(data.clientId,100));
+        if (receipt.changed.length) changed();
+        json(response, 200, receipt); return;
+      }
+      if (url.pathname === "/api/jobs/input") {
+        const expected = data.taskId == null ? undefined : { taskId: text(data.taskId,100), version: Number(data.version) };
+        json(response, 202, jobs.input(text(data.jobId, 100), text(data.text), text(data.clientId, 100), "direct", String(session.id), false, expected)); return;
+      }
+      if (url.pathname === "/api/jobs/stop") {
+        const jobId = text(data.jobId, 100);
+        if (data.taskId != null) {
+          const current = jobs.archive.get(jobId);
+          if (current.taskId !== data.taskId || current.version !== data.version || !current.canStop) throw new Error("后台任务已变化，请刷新后再试");
+        }
+        json(response, 200, jobs.stop(jobId)); return;
+      }
       if (url.pathname === '/api/agents/delete-topic') {
         const result = stockHistory.removeTopic(text(data.botId,100), text(data.conversationId,100));
         changed(); json(response,200,result); return;
@@ -1922,6 +1945,13 @@ export async function createPersonalApp(options: AppOptions) {
   cliTeams.recover();
   // A settlement that failed after its round ended is retried here rather than lost.
   const jobRecovery = setInterval(() => { if (!closing) { jobs.recover(); groups.recover(); } }, 60_000); jobRecovery.unref();
+  const archiveJobs = () => {
+    try { if (!closing && jobs.archive.sweep()) changed(); }
+    catch { console.warn("Background job archive will retry"); }
+  };
+  const jobArchiveTimer = setInterval(archiveJobs, 3600_000);
+  jobArchiveTimer.unref();
+  archiveJobs();
   const vaultPurge = setInterval(() => { if (!closing) vault.purge(); }, 10 * 60_000); vaultPurge.unref();
   const cliImageSweep = setInterval(() => { if (!closing) void cliImages.sweepUnpublished().catch(() => undefined); }, 60 * 60_000); cliImageSweep.unref();
   const vaultWakeupTimer = setInterval(() => { if (!closing) void drainVaultWakeups(); }, 5_000); vaultWakeupTimer.unref();
@@ -1948,7 +1978,7 @@ export async function createPersonalApp(options: AppOptions) {
   }
   return { server, store, stateBody, vault, push, runtime, agents, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
 
-    closing = true; push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
+    closing = true; push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await lifecycle.close();
     await identity?.close();
     await closeDictation();
     await heartbeatJob;

@@ -1,4 +1,6 @@
 import { FailureNotice } from "./FailureNotice";
+import { useJobManagement } from "./JobPanel";
+import type { JobCardActions } from "./JobReportCard";
 import { DictationButton } from "../dictation/DictationButton";
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -41,7 +43,10 @@ export function parseJobUserMessage(raw: string): { kind: "user" | "notice"; con
 }
 
 /** The conversation with one background job's sub-agent, in place of the main chat. Messages go to the job as input. */
-export function JobChat({ id, botName, avatar, back, renderContent }: { id: string; botName: string; avatar: ReactNode; back: () => void; renderContent: (content: string, pending?: boolean) => ReactNode }) {
+export function JobChat({ id, botName, avatar, back, renderContent, botId, actions, reload, jobRevision }: {
+  id: string; botName: string; avatar: ReactNode; back: () => void; renderContent: (content: string, pending?: boolean) => ReactNode;
+  botId?: string; actions?: JobCardActions; reload?: () => void; jobRevision?: number;
+}) {
   const [detail, setDetail] = useState<JobDetail>();
   const [error, setError] = useState("");
   const field = useRef<HTMLTextAreaElement>(null);
@@ -80,9 +85,10 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     };
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [id, refresh, scroll.reset]);
+  }, [id, refresh, scroll.reset, jobRevision]);
 
   const job = detail?.job;
+  const control = useJobManagement(botId ?? job?.botId ?? "", () => { setRefresh(n => n+1); reload?.(); });
   const messages = detail?.messages ?? [];
   const reports = detail?.reports ?? [];
   const brief = messages.find((message) => message.role === "user");
@@ -215,8 +221,11 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     <div className="job-chat-bar">
       <button type="button" className="job-chat-back" aria-label={`返回 ${botName}`} onClick={back}><ChevronLeft size={16}/>{botName}</button>
       <strong>{job?.title ?? ""}</strong>
-      {job ? <span className={`job-stage ${job.stage}`}>{jobStageLabels[job.stage] ?? job.stage}</span> : null}
+      {job ? <span className={`job-stage ${job.stage}`}>{job.archivedAt ? "已归档 · " : ""}{jobStageLabels[job.stage] ?? job.stage}</span> : null}
+      {job && actions && control.more(job)}
     </div>
+    {job && actions && control.options(job, actions, () => field.current?.focus())}
+    {control.feedback}
     {error ? <div role="alert" className="error-banner">{error}</div> : null}
     <div className="transcript job-chat" ref={scrollRef} onScroll={scroll.onScroll}>
       <div className="transcript-inner" ref={contentRef}>

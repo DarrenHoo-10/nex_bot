@@ -40,7 +40,7 @@ export function policyTools(_policy: Row): string[] {
 /**
  * Background job actions move work between main chat and background jobs; every active assistant has them.
  */
-export const ownerJobActions = ["job.start", "job.list", "job.message", "job.stop"] as const;
+export const ownerJobActions = ["job.start", "job.list", "job.message", "job.stop", "job.archive", "job.restore"] as const;
 export const workerJobActions = ["job.report", "job.progress"] as const;
 export const jobActions: readonly string[] = [...ownerJobActions, ...workerJobActions];
 /** Unrestricted mode: no tool is blocked in the main chat. */

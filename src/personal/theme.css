@@ -1054,6 +1054,31 @@
     gap: 8px;
     margin-bottom: 18px;
   }
+  .rk-workspace :is(.job-panel-heading, .job-item-line, .job-actions) {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .rk-workspace .job-panel-heading { flex-wrap: wrap; margin: 10px 0 6px; }
+  .rk-workspace .job-panel-heading h2:first-child { margin: 0 auto 0 2px; }
+  .rk-workspace .job-item-line .job-row { flex: 1; }
+  .rk-workspace .job-item-line input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--identity-accent); }
+  .rk-workspace .job-actions { flex: none; flex-wrap: wrap; padding: 6px; font-size: 12px; }
+  .rk-workspace .job-actions span { flex: 1 1 100%; overflow-wrap: anywhere; }
+  .rk-workspace :is(.job-panel-heading, .job-actions) button,
+  .rk-workspace button.job-more {
+    padding: 5px 7px;
+    background: transparent;
+    border: 0;
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--identity-accent);
+  }
+  .rk-workspace button.job-more { flex: none; display: grid; place-items: center; min-height: 36px; color: var(--muted-foreground); }
+  .rk-workspace :is(.job-panel-heading, .job-actions) button:hover,
+  .rk-workspace button.job-more:is(:hover,[aria-expanded="true"]), .rk-workspace .job-feedback { background: var(--wash); }
+  .rk-workspace .job-actions button.danger { color: var(--destructive); }
   .rk-workspace .job-row {
     display: flex;
     align-items: center;

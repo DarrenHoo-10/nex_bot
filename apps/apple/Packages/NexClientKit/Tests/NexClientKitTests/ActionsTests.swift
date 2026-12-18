@@ -361,6 +361,29 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(state.unfinishedTasks(botID: "b1").map(\.id), ["main"])
     }
 
+    func testBackgroundJobArchiveAndUndo() async throws {
+        let (core, store) = await loaded { r in
+            switch r.path {
+            case "/api/jobs/history": .json(["jobs": [["id": "j1", "botId": "b1", "stage": "failed", "taskId": "t1",
+                "version": 3, "canRestore": true, "archivedAt": 19, "endedAt": 19]], "nextOffset": NSNull()])
+            case "/api/jobs/archive", "/api/jobs/restore": .json(["batchId": "batch", "changed": [["id": "j1"]], "skipped": []])
+            default: .json(["ok": true])
+            }
+        }
+        let job = Job(row: ["id": "j1", "botId": "b1", "taskId": "t1", "stage": "failed", "version": 2, "canArchive": true])
+        XCTAssertTrue(job.canArchive)
+        let receipt = try await store.changeJobArchive(botID: "b1", jobs: [job], restore: false)
+        let targets = try XCTUnwrap(core.recorded("/api/jobs/archive").first?.json["targets"] as? [[String: Any]])
+        XCTAssertEqual(targets.first?["version"] as? Int, 2)
+        let page = try await store.jobHistory(botID: "b1", offset: 0)
+        let archived = try XCTUnwrap(page.jobs.first)
+        XCTAssertFalse(archived.isOpen)
+        XCTAssertTrue(archived.canRestore)
+        _ = try await store.changeJobArchive(botID: "b1", jobs: [], restore: true, undoBatch: receipt.batchId)
+        XCTAssertEqual(core.recorded("/api/jobs/restore").first?.json["batchId"] as? String, "batch")
+        XCTAssertTrue(core.recorded("/api/jobs/input").isEmpty)
+    }
+
     func testBackgroundJobCalls() async throws {
         var state = fullState
         state["tasks"] = [["id": "job-task", "bot_id": "b1", "origin": "job", "status": "running", "ended_at": NSNull()]]

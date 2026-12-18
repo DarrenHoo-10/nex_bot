@@ -172,6 +172,7 @@ public struct WorkspaceState: Codable, Sendable {
     public var occurrences: [RoutineOccurrence]
     /// Background jobs, open first then recent (`jobs`). Empty on Cores that predate them.
     public var jobs: [Job] = []
+    public var jobHistoryBotIDs: [String] = []
     /// Task plans of the open assistant's recent tasks (`plans`). Empty on older Cores.
     public var plans: [NexBotPlan] = []
     public var devices: [Device]
@@ -242,6 +243,7 @@ public struct WorkspaceState: Codable, Sendable {
         conversations = rows("conversations"); routines = rows("routines").map(Routine.init); occurrences = rows("occurrences").map(RoutineOccurrence.init)
         delegations = rows("delegations").map(Delegation.init)
         jobs = rows("jobs").map(Job.init)
+        jobHistoryBotIDs = c.lenient(.init("jobHistoryBotIds"))?.arrayValue?.compactMap(\.stringValue) ?? []
         plans = rows("plans").map(NexBotPlan.init)
         onlineDevices = c.lenient(.init("onlineDevices"))?.arrayValue?.compactMap(\.stringValue) ?? []
         let online = Set(onlineDevices)
