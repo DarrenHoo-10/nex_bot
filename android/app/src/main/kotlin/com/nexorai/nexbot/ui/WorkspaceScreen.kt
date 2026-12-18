@@ -64,9 +64,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nexorai.nexbot.NexBotApp
 import com.nexorai.nexbot.core.CliStreamRelay
 import com.nexorai.nexbot.core.LiveFrame
 import com.nexorai.nexbot.core.WorkspaceTransport
+import com.nexorai.nexbot.phone.PhoneAppPickerDialog
 import com.nexorai.nexbot.sync.Repository
 import com.nexorai.nexbot.update.AppUpdater
 import kotlinx.coroutines.CancellationException
@@ -100,6 +103,8 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
             .take(16).joinToString("") { "%02x".format(it) }
     }
     val workspace = remember(namespace) { AndroidWorkspace(context, repository, "https://$namespace.nexbot.invalid", connection.origin) }
+    val phoneAccess = remember(context) { (context.applicationContext as NexBotApp).phoneAccess }
+    val phonePicker by phoneAccess.picker.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         workspace.fileCallback?.onReceiveValue(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
         workspace.fileCallback = null
@@ -137,6 +142,7 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         onDispose {
             lifecycle.removeObserver(observer)
             if (focusTree?.isAlive == true) focusTree.removeOnWindowFocusChangeListener(focus)
+            phoneAccess.dismissPicker()
             workspace.close()
         }
     }
@@ -147,6 +153,21 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
         factory = { workspace.web },
         modifier = Modifier.fillMaxSize().background(workspace.canvasColor).windowInsetsPadding(steadyInsets),
     )
+    val activePicker = phonePicker
+    if (activePicker != null) {
+        val activity = context as? ComponentActivity
+        NexTheme(darkTheme = workspace.darkTheme) {
+            PhoneAppPickerDialog(
+                request = activePicker,
+                onDismiss = phoneAccess::dismissPicker,
+                onRevoke = { phoneAccess.revokeFromPicker(activePicker.owner) },
+                onConfirm = { selected ->
+                    if (activity != null) phoneAccess.submitPicker(activity, activePicker.owner, selected)
+                    else phoneAccess.dismissPicker()
+                },
+            )
+        }
+    }
 }
 
 /** Keep the workspace at its layout scale. Content viewers handle their own zoom. */
@@ -203,6 +224,9 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
 
     private fun systemDark(): Boolean =
         (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    var darkTheme by mutableStateOf(systemDark())
+        private set
 
     var canvasColor by mutableStateOf(if (systemDark()) Color(0xFF161616) else Color(0xFFFFFFFF))
         private set
@@ -711,6 +735,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     }
     private fun setTheme(dark: Boolean) {
         val color = workspaceCanvasColor(dark)
+        darkTheme = dark
         canvasColor = if (dark) Color(0xFF161616) else Color(0xFFFFFFFF)
         web.setBackgroundColor(color)
         (context as? ComponentActivity)?.let {

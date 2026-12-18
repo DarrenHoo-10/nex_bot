@@ -18,6 +18,7 @@ import com.nexorai.nexbot.NexBotApp
 import com.nexorai.nexbot.R
 import com.nexorai.nexbot.core.phoneDigest
 import com.nexorai.nexbot.sync.Repository
+import java.text.Collator
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +26,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 internal data class PhoneGrant(val session: String, val packages: Set<String>, val version: Long)
+internal data class PhoneAppChoice(val packageName: String, val label: String)
+internal data class PhoneAppPicker(
+    val owner: String,
+    val hasExistingGrant: Boolean,
+    val choices: List<PhoneAppChoice>,
+    val initialSelected: Set<String>,
+)
 
 private val protectedPackages = Regex("(?:^|\\.)(?:settings|systemui|packageinstaller|permissioncontroller|securitycenter|authenticator|keychain|wallet|bank)(?:\\.|$)", RegexOption.IGNORE_CASE)
 
@@ -35,6 +43,7 @@ internal class PhoneAccess(private val app: NexBotApp, private val repository: R
     private val channel = "phone-control"
     private val notificationId = 2201
     val selection = MutableStateFlow(load())
+    val picker = MutableStateFlow<PhoneAppPicker?>(null)
     var bound = false
     var status = "连接中"
     private var pendingReview: CompletableDeferred<Unit>? = null
@@ -43,6 +52,7 @@ internal class PhoneAccess(private val app: NexBotApp, private val repository: R
     suspend fun review(operation: String) {
         val decision = CompletableDeferred<Unit>()
         pendingReview = decision
+        picker.value = null
         try {
             show("请在设备设置核对上次${phoneActions[operation] ?: "操作"}")
             decision.await()
@@ -86,6 +96,7 @@ internal class PhoneAccess(private val app: NexBotApp, private val repository: R
     }
 
     fun revoke() {
+        picker.value = null
         selection.value = null
         preferences.edit().clear().apply()
         hide()
@@ -152,19 +163,41 @@ internal class PhoneAccess(private val app: NexBotApp, private val repository: R
         }
         val grant = current()
         val (choices, selectedBefore) = withContext(Dispatchers.IO) {
-            apps().entries.sortedBy { it.value } to grant?.packages?.filter { allowed(grant, it) }.orEmpty()
+            val selectedSet = grant?.packages?.filter { allowed(grant, it) }.orEmpty().toSet()
+            val collator = Collator.getInstance()
+            val sorted = apps().entries
+                .sortedWith(
+                    compareBy<Map.Entry<String, String>> { it.key !in selectedSet }
+                        .thenBy(collator) { it.value }
+                        .thenBy { it.key },
+                )
+                .map { PhoneAppChoice(it.key, it.value) }
+            sorted to selectedSet
         }
         if (session() != owner || grant != current() || !activity.hasWindowFocus() || activity.isFinishing) return
-        val checked = BooleanArray(choices.size) { choices[it].key in selectedBefore }
-        AlertDialog.Builder(activity).setTitle("允许操作的应用")
-            .setMultiChoiceItems(choices.map { "${it.value}\n${it.key}" }.toTypedArray(), checked) { _, index, value -> checked[index] = value }
-            .setNegativeButton("取消", null)
-            .apply { if (grant != null) setNeutralButton("撤销授权") { _, _ -> revoke() } }
-            .setPositiveButton("继续") { _, _ ->
-                if (owner != session()) return@setPositiveButton
-                val selected = choices.filterIndexed { index, _ -> checked[index] }.map { it.key }.toSet()
-                if (selected.isEmpty()) revoke() else confirm(activity, owner, selected)
-            }.create().showProtected()
+        picker.value = PhoneAppPicker(
+            owner = owner,
+            hasExistingGrant = grant != null,
+            choices = choices,
+            initialSelected = selectedBefore,
+        )
+    }
+
+    fun dismissPicker() {
+        picker.value = null
+    }
+
+    fun revokeFromPicker(owner: String) {
+        picker.value = null
+        if (session() == owner) revoke()
+    }
+
+    fun submitPicker(activity: Activity, owner: String, selected: Set<String>) {
+        picker.value = null
+        if (session() != owner || activity.isFinishing) return
+        val excluded = excludedPackages()
+        val valid = selected.filterTo(LinkedHashSet()) { !protectedPackages.containsMatchIn(it) && it !in excluded }
+        if (valid.isEmpty()) revoke() else confirm(activity, owner, valid)
     }
 
     private fun confirm(activity: Activity, owner: String, selected: Set<String>) {
