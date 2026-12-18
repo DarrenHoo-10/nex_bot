@@ -75,7 +75,7 @@ export function ContactSidebar(props: Props) {
         </button>
         <button type="button" className="contact-item todo-entry library-entry" aria-label="知识库" title={collapsed ? "知识库" : undefined} onClick={() => props.onPage("library")}><BookOpen size={19}/>{!collapsed && <strong>知识库</strong>}</button>
       </div>
-      {collapsed ? null : <div className="contact-list-label"><span>对话</span><span>{state.bots.length}</span></div>}<div className="contact-groups">
+      {collapsed ? null : <div className="contact-list-label"><span>Bot</span><span>{state.bots.length}</span></div>}<div className="contact-groups">
         {props.onGroup && <GroupContacts key={`${state.sync.coreId}:${state.sync.privacyEpoch}`} state={state} initial={props.userName} selected={page === "groups" ? props.groupId : undefined} query={search} collapsed={collapsed} open={props.onGroup}/>}
         {!collapsed && search.trim() ? <ConversationSearch key={JSON.stringify([search.trim(),state.sync.coreId,state.sync.bootId,state.sync.privacyEpoch])} query={search.trim()} sync={state.sync} onSelect={props.onSearchResult} keys={searchKeys} onActive={setActiveResult}/> : <>{groups.map((group) => group.items.length ? <section key={group.title}>{collapsed ? null : <div className={`sidebar-section-title ${group.title === "我的 Agent" ? "is-default-group" : ""}`}><span>{group.title}</span></div>}{group.items.map((bot) => {
           // Working: the main chat has an unfinished task, or a background job is running or queued.

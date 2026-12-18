@@ -484,12 +484,6 @@ export function AgentDesktop() {
   }, [wide, page]);
   // Desktop has no 我的 page: its account menu lives at the bottom of the sidebar.
   useEffect(() => { if (wide && page === "me") setPage("agent"); }, [wide, page]);
-  const [modeEnter, setModeEnter] = useState<{ side: "left" | "right"; at: number }>();
-  useEffect(() => {
-    if (!modeEnter) return;
-    const timer = setTimeout(() => setModeEnter(undefined), 700);
-    return () => clearTimeout(timer);
-  }, [modeEnter]);
   type Attachment = { id: string; name: string; size: number; mime?: string; previewUrl?: string; mediaKind?: "image" | "video" };
   type PendingUpload = { key: string; file: File; error?: string; controller: AbortController };
   const [attachments, setAttachments] = useState<Attachment[]>([]), [pending, setPending] = useState<PendingUpload[]>([]);
@@ -2195,8 +2189,6 @@ export function AgentDesktop() {
       ? "agent"
       : "bot";
   const selectTab = (tab: WorkspaceTab) => {
-    // The incoming workspace slides in on desktop only; mobile bottom tabs switch in place.
-    if (wide && tab !== activeTab && tab !== "me" && activeTab !== "me") setModeEnter({ side: tab === "agent" ? "right" : "left", at: Date.now() });
     if (tab === "bot") navigate("agent");
     else if (tab === "agent") navigate("cli");
     else navigate("me");
@@ -2561,7 +2553,7 @@ export function AgentDesktop() {
   </div>;
   return (
     <StatsCacheContext.Provider value={statsCache}>
-      <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"} data-mode-enter={modeEnter?.side}>
+      <div className="nex-app-shell" data-mode={activeTab} data-dark={dark ? "1" : "0"}>
         <div className="nex-app-body">
           <Suspense fallback={showingAgentWorkspace ? <div className="boot" role="status">正在加载 NexAgent…</div> : null}>{cliWorkspace}</Suspense>
           <Suspense fallback={null}>{main}</Suspense>

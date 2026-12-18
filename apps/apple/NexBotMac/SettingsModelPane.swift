@@ -307,7 +307,7 @@ private struct ProviderForm: View {
             }
             .padding(.leading, 12).padding(.trailing, 6).frame(height: 40)
             .background(Theme.card, in: shape)
-            .overlay(shape.strokeBorder(fieldBorder(focused: isFocused, isError: isError), lineWidth: (isFocused || isError) ? 1.2 : 1))
+            .overlay(shape.strokeBorder(fieldBorder(focused: isFocused, isError: isError), lineWidth: isError ? 1.2 : 1))
             .overlay(shape.stroke(fieldRing(focused: isFocused, isError: isError), lineWidth: 3))
             fieldNoteView(note)
         }
@@ -327,7 +327,7 @@ private struct ProviderForm: View {
             content()
                 .padding(.horizontal, 12).frame(height: 40)
                 .background(Theme.card, in: shape)
-                .overlay(shape.strokeBorder(fieldBorder(focused: isFocused, isError: isError), lineWidth: (isFocused || isError) ? 1.2 : 1))
+                .overlay(shape.strokeBorder(fieldBorder(focused: isFocused, isError: isError), lineWidth: isError ? 1.2 : 1))
                 .overlay(shape.stroke(fieldRing(focused: isFocused, isError: isError), lineWidth: 3))
             fieldNoteView(note)
         }
@@ -343,14 +343,12 @@ private struct ProviderForm: View {
         }
     }
 
-    private func fieldBorder(focused: Bool, isError: Bool) -> Color {
-        if isError { return Theme.danger.opacity(0.75) }
-        return focused ? Theme.brand : Theme.borderStrong
+    private func fieldBorder(focused _: Bool, isError: Bool) -> Color {
+        isError ? Theme.danger.opacity(0.75) : Theme.borderStrong
     }
 
-    private func fieldRing(focused: Bool, isError: Bool) -> Color {
-        if isError { return Theme.danger.opacity(0.12) }
-        return focused ? Theme.brandSoft : .clear
+    private func fieldRing(focused _: Bool, isError: Bool) -> Color {
+        isError ? Theme.danger.opacity(0.12) : .clear
     }
 
     private func setFieldProgrammatically(_ field: ProviderCredentialField, to value: String) {

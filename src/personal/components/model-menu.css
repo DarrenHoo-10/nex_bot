@@ -10,7 +10,6 @@
 .model-menu-compose-heading button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .model-menu-compose-heading button svg { flex: none; }
 .model-menu-search { display: flex; align-items: center; gap: 6px; margin: 2px 4px 4px; padding: 6px 8px; border: 1px solid var(--border, #dfe6ee); border-radius: 8px; color: var(--muted-foreground, #647287); }
-.model-menu-search:focus-within { border-color: #548dd3; }
 .model-menu-search input { flex: 1; min-width: 0; border: 0; padding: 0; background: transparent; box-shadow: none; outline: none; font-size: 12.5px; color: var(--foreground, #202b3c); }
 .model-menu-list { display: flex; flex-direction: column; gap: 1px; overflow: auto; max-height: 280px; }
 .model-menu-row { display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; min-height: 36px; padding: 7px 10px; border: 0; border-radius: 9px; background: transparent; color: inherit; text-align: left; cursor: pointer; }

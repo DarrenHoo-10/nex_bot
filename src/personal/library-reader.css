@@ -42,7 +42,6 @@
 .lib-reader .lib-exit-focus { position: absolute; top: max(14px, env(safe-area-inset-top)); right: var(--right); z-index: 1; opacity: .65; border: 1px solid var(--border); background: var(--sheet); }
 .lib-reader .lib-exit-focus:hover, .lib-reader .lib-exit-focus:focus-visible { opacity: 1; }
 .lib-find { gap: 3px; width: min(355px, 100%); height: 38px; margin-left: auto; padding-inline: 14px 6px; border-radius: 7px; border: 1px solid var(--border); }
-.lib-find:focus-within { border-color: var(--brand-ink); }
 .lib-find > span { margin-right: 4px; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
 
 /* The text stays centered when possible, even with the outline expanded. */
@@ -227,7 +226,7 @@
 .lib-field { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--muted); }
 .lib-field :is(input, textarea) { width: 100%; padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--ink); font: inherit; font-size: 14px; line-height: 1.55; }
 .lib-field textarea { resize: vertical; font-family: var(--mono, ui-monospace, monospace); }
-.lib-field :is(input, textarea):focus-visible { outline: 2px solid var(--brand-ink); outline-offset: 1px; }
+.lib-field :is(input, textarea):focus-visible { outline: none; }
 .lib-editor-error { margin: 0; font-size: 13px; color: var(--danger, #ce2d32); }
 .lib-editor-actions { padding: 12px 20px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
 .lib-editor-spacer { flex: 1; }

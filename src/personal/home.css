@@ -333,7 +333,7 @@ html:has(.home-auth[open]) { overflow: hidden; }
 .home-login .login-card h1 { margin: 0; font-size: 21px; }
 .home-login .login-card h1 + * { margin-top: 24px; }
 .home-login .login-card input:not([type=hidden]) { font-size: 16px; font-weight: 400; }
-.home-login .login-card input:focus { border-color: var(--home-blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--home-blue) 16%, transparent); }
+.home-login .login-card input:focus { outline: none; }
 .home-login.login-screen .primary { background: #2455dc; box-shadow: none; }
 .home-login.login-screen .primary:hover:not(:disabled) { background: #1944bf; }
 .home-login .login-card .login-signup { margin-top: 16px; }

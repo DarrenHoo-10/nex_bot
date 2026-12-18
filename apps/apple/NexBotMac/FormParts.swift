@@ -106,8 +106,7 @@ struct MBInput: View {
             .focused($focused)
             .padding(.horizontal, 12).frame(height: 40)
             .background(Theme.card, in: shape)
-            .overlay(shape.strokeBorder(focused ? Theme.brand : Theme.borderStrong, lineWidth: focused ? 1.2 : 1))
-            .overlay(shape.stroke(focused ? Theme.brandSoft : .clear, lineWidth: 3))
+            .overlay(shape.strokeBorder(Theme.borderStrong, lineWidth: 1))
             .accessibilityLabel(label)
             .accessibilityIdentifier(identifier ?? label)
             if let hint { Text(hint).font(Theme.font(10.5)).foregroundStyle(Theme.muted) }

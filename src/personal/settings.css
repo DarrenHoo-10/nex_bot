@@ -31,7 +31,7 @@
 .rk-workspace .preferences-page .field input, .rk-workspace .preferences-page .field select, .rk-workspace .preferences-page .field .nb-select-trigger { width: 100%; min-width: 0; height: 42px; padding: 10px 12px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); font-size: 13px; font-weight: 400; box-shadow: none; }
 .rk-workspace .preferences-page .field small { color: var(--muted-foreground); font-size: 11px; font-weight: 400; line-height: 1.6; }
 .rk-workspace .preferences-page input::placeholder { color: var(--muted-foreground); opacity: .85; }
-.rk-workspace .preferences-page :is(button, input, select, summary):focus-visible { outline: 2px solid #5086ff; outline-offset: 3px; }
+.rk-workspace .preferences-page :is(button, summary):focus-visible { outline: 2px solid #5086ff; outline-offset: 3px; }
 .rk-workspace .preferences-page button { font-size: 12px; }
 .rk-workspace .preferences-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
 .rk-workspace .preferences-actions button, .rk-workspace .preferences-page .ds-account-actions button, .rk-workspace .preferences-page .ds-session-item button { min-height: 36px; padding: 8px 13px; border: 1px solid var(--input); border-radius: 8px; background: var(--card); color: var(--foreground); white-space: nowrap; }

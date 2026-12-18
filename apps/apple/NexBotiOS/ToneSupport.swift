@@ -194,15 +194,8 @@ struct IOSToneComposerSurface: ViewModifier {
             }
             .overlay {
                 shape
-                    .strokeBorder(focused ? Theme.brand.opacity(0.65) : Theme.hairline, lineWidth: 0.5)
+                    .strokeBorder(Theme.hairline, lineWidth: 0.5)
                     .allowsHitTesting(false)
-            }
-            .overlay {
-                if focused {
-                    shape
-                        .stroke(Theme.brandSoft, lineWidth: 3)
-                        .allowsHitTesting(false)
-                }
             }
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: IOSToneRadius.xl)
             .shadow(color: dark ? Color.black.opacity(0.36) : Theme.shadowInk.opacity(0.04), radius: 2, y: 1)

@@ -62,7 +62,7 @@ struct ContactsList: View {
                 .disabled(workspace.state == nil)
                 if !collapsed {
                     HStack {
-                        Text("对话")
+                        Text("Bot")
                         Spacer()
                         Text("\(workspace.bots.count)").monospacedDigit()
                     }
@@ -235,8 +235,6 @@ struct ContactsList: View {
                         shape.fill(Color.clear).recessedSurface(shape)
                     }
                 }
-                .overlay(shape.strokeBorder(searchFocused ? Theme.borderStrong : .clear, lineWidth: 0.5))
-                .overlay(shape.stroke(searchFocused ? Theme.wash : .clear, lineWidth: 3))
 
                 RailIconButton(symbol: "plus", label: "新建") { AgentUI.shared.showCreateHub = true }
                     .disabled(workspace.state == nil)

@@ -291,15 +291,6 @@
 .rk-workspace .na-engine[data-tone="running"]::before { inset: -4px; }
 @keyframes tone-comet { to { --comet: 360deg; } }
 
-/* ---------- Switching Bot / Agent: desktop only; mobile bottom tabs switch immediately without shifting ---------- */
-@media (min-width: 721px) {
-  .nex-app-shell[data-mode-enter] .contact-groups { animation: tone-fade 220ms var(--ease-out) both; }
-  .nex-app-shell[data-mode-enter="right"] .app > main { animation: tone-enter-right 320ms var(--ease-spring) both; }
-  .nex-app-shell[data-mode-enter="left"] .app > main { animation: tone-enter-left 320ms var(--ease-spring) both; }
-}
-@keyframes tone-enter-right { from { opacity: 0; translate: 10px 0; } }
-@keyframes tone-enter-left { from { opacity: 0; translate: -10px 0; } }
-
 /* ---------- Theme reveal: the new palette expands from the pressed control ---------- */
 :root.theme-reveal *, :root.theme-reveal *::before, :root.theme-reveal *::after { transition: none !important; }
 :root.theme-reveal::view-transition-old(root),
@@ -312,8 +303,7 @@
   .roll[data-out]::before { content: none; }
   .stream-edge { transition: opacity 120ms linear; }
   .streaming-md-blocks .sw { animation: none; }
-  .rk-workspace :is(.message[data-message-id^="optimistic:"], .message.streaming, .message.processing-message),
-  .nex-app-shell[data-mode-enter] .app > main { animation: tone-fade 160ms linear both; }
+  .rk-workspace :is(.message[data-message-id^="optimistic:"], .message.streaming, .message.processing-message) { animation: tone-fade 160ms linear both; }
   .rk-workspace .contact-item[data-working] > .agent-glyph::before,
   .rk-workspace .na-engine[data-tone="running"]::before { animation-duration: 3s; }
   .acct-menu, .acct-menu > * { animation: tone-fade 120ms linear both; }

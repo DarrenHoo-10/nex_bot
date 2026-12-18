@@ -413,18 +413,14 @@
   border-radius: 22px;
   box-shadow: 0 0 0 1px var(--border-strong), 0 6px 20px -14px rgba(0, 0, 0, 0.18);
 }
-.rk-workspace .composer:focus-within,
-.rk-workspace .composer.conversation-input:focus-within {
-  box-shadow: 0 0 0 1px var(--border-hover), 0 0 0 4px var(--wash), 0 6px 20px -14px rgba(0, 0, 0, 0.18);
-}
 .rk-workspace .composer .send:not(:disabled):not(.stop) {
   background: var(--primary);
   color: var(--primary-foreground);
   box-shadow: none;
 }
 .rk-workspace .composer .send:not(:disabled):not(.stop):hover { background: var(--brand-hover); }
-:root[data-dark="1"] .rk-workspace .composer:not(:focus-within),
-.rk-workspace[data-dark="1"] .composer:not(:focus-within) { box-shadow: 0 0 0 1px var(--border-strong), 0 10px 26px -16px rgba(0, 0, 0, 0.8); }
+:root[data-dark="1"] .rk-workspace .composer,
+.rk-workspace[data-dark="1"] .composer { box-shadow: 0 0 0 1px var(--border-strong), 0 10px 26px -16px rgba(0, 0, 0, 0.8); }
 
 /* ---------- 7. Cards: paper, hairline, quiet lift ---------- */
 .rk-workspace .ask-card,

@@ -59,7 +59,6 @@ private struct MessageComposerSurface: ViewModifier {
     let focused: Bool
     @ObservedObject var dictation: DictationController
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.xl, style: .continuous)
@@ -67,17 +66,12 @@ private struct MessageComposerSurface: ViewModifier {
         content
             .background(Theme.card, in: shape)
             .overlay(
-                shape.strokeBorder(focused ? Theme.borderStrong : Theme.hairline, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            )
-            .overlay(
-                shape.stroke(focused ? Theme.wash : .clear, lineWidth: 3.5)
+                shape.strokeBorder(Theme.hairline, lineWidth: 0.5)
                     .allowsHitTesting(false)
             )
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: ToneRadius.xl)
             .shadow(color: Theme.shadowInk.opacity(dark ? 0.42 : 0.08), radius: 14, y: 6)
             .shadow(color: Theme.shadowInk.opacity(dark ? 0.28 : 0.04), radius: 1.5, y: 1)
-            .animation(ToneAnimation.standard(reduceMotion: reduceMotion), value: focused)
     }
 }
 

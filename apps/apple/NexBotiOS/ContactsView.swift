@@ -446,7 +446,7 @@ struct ContactsView: View {
             // Groups share the heading's row: with none, a row of their own still took the list's minimum row height.
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text("对话").font(.footnote).foregroundStyle(Theme.muted)
+                    Text("Bot").font(.footnote).foregroundStyle(Theme.muted)
                     Spacer()
                     Text("\(workspace.bots.count)").font(.footnote.monospacedDigit()).foregroundStyle(Theme.muted)
                 }

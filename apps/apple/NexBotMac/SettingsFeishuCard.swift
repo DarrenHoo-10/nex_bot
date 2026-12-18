@@ -292,7 +292,6 @@ private struct FeishuManualSheet: View {
         text: Binding<String>
     ) -> some View {
         let note = notes[field]
-        let isFocused = focusedField == field
         let isError = note?.isError == true
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
@@ -319,8 +318,8 @@ private struct FeishuManualSheet: View {
             .onSubmit { submit() }
             .padding(.horizontal, 12).frame(height: 40)
             .background(Theme.card, in: shape)
-            .overlay(shape.strokeBorder(isError ? Theme.danger.opacity(0.75) : (isFocused ? Theme.brand : Theme.borderStrong), lineWidth: (isFocused || isError) ? 1.2 : 1))
-            .overlay(shape.stroke(isError ? Theme.danger.opacity(0.12) : (isFocused ? Theme.brandSoft : .clear), lineWidth: 3))
+            .overlay(shape.strokeBorder(isError ? Theme.danger.opacity(0.75) : Theme.borderStrong, lineWidth: isError ? 1.2 : 1))
+            .overlay(shape.stroke(isError ? Theme.danger.opacity(0.12) : .clear, lineWidth: 3))
             .accessibilityLabel(label)
             if let note {
                 Text(note.text)

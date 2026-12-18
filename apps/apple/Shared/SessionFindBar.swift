@@ -128,7 +128,7 @@ struct SessionFindBar: View {
         .background(background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(focused ? accent.opacity(0.75) : border, lineWidth: 1)
+                .strokeBorder(border, lineWidth: 1)
         )
         .shadow(color: Theme.shadowInk.opacity(0.16), radius: 12, y: 4)
         .onAppear { focused = true }

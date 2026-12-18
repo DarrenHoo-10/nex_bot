@@ -7,7 +7,6 @@ import { ImageModelSettings } from "./ImageModelSettings";
 import { useMemorySettings, type MemorySettings } from "./MemoryDashboard";
 import { ProviderSettings } from "./ProviderSettings";
 import { RetrievalSettings } from "./RetrievalSettings";
-import { SummarySettings } from "./SummarySettings";
 import { TranslationSettings } from "./TranslationSettings";
 
 const sections = [
@@ -68,7 +67,6 @@ function ModelSettings({ state, memory, active, tab, onTab, refresh }: Props) {
       <MemoryModelSettings state={state} memory={memory}/>
       {active && tab === "general" && <div className="model-service-grid">
         <TranslationSettings connections={connections}/>
-        <SummarySettings connections={connections}/>
       </div>}
       <ImageModelSettings state={state} refresh={refresh} active={active && tab === "general"}/>
     </div>

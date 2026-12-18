@@ -82,9 +82,7 @@ struct LoginView: View {
                 .textFieldStyle(.plain).font(Theme.font(14)).autocorrectionDisabled()
                 .padding(.horizontal, 14).frame(height: 44)
                 .background(Theme.card, in: shape)
-                .overlay(shape.strokeBorder(active ? Theme.brand : Theme.borderStrong, lineWidth: active ? 1.2 : 1))
-                .shadow(color: active ? Theme.brandSoft : .clear, radius: 0, x: 0, y: 0)
-                .overlay(shape.stroke(active ? Theme.brandSoft : .clear, lineWidth: 3))
+                .overlay(shape.strokeBorder(Theme.borderStrong, lineWidth: 1))
         }
     }
 

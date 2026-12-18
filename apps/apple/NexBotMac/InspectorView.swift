@@ -124,17 +124,20 @@ struct InspectorWorkTab: View {
     @State private var selectedRoutine: Routine?
 
     private var openJobs: [Job] { workspace.state?.openJobs(botID: botID) ?? [] }
+    private var routineList: [Routine] { workspace.state?.routines(botID: botID) ?? [] }
 
     // Open background jobs and scheduled routines live in the work tab; the running chat task stops from the composer.
     var body: some View {
-        if let item = AgentUI.shared.preview, AgentUI.shared.previewBotID == botID { PreviewCard(item: item) { AgentUI.shared.preview = nil } }
-        AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
-        if !openJobs.isEmpty { jobs }
-        routines
-            .onAppear { workspace.setResourceVisible("work", true) }
-            .onDisappear { workspace.setResourceVisible("work", false) }
-            .sheet(item: $selectedRoutine) { RoutinePlanDetailView(workspace: workspace, routine: $0) }
-            .sheet(item: $selectedOccurrence) { RoutineOccurrenceDetailView(workspace: workspace, occurrence: $0) }
+        Group {
+            if let item = AgentUI.shared.preview, AgentUI.shared.previewBotID == botID { PreviewCard(item: item) { AgentUI.shared.preview = nil } }
+            AssistantTodosSection(workspace: workspace, botID: botID).id(botID)
+            if !openJobs.isEmpty { jobs }
+            if !routineList.isEmpty { routines }
+        }
+        .onAppear { workspace.setResourceVisible("work", true) }
+        .onDisappear { workspace.setResourceVisible("work", false) }
+        .sheet(item: $selectedRoutine) { RoutinePlanDetailView(workspace: workspace, routine: $0) }
+        .sheet(item: $selectedOccurrence) { RoutineOccurrenceDetailView(workspace: workspace, occurrence: $0) }
     }
 
     private var jobs: some View {
@@ -153,21 +156,16 @@ struct InspectorWorkTab: View {
     }
 
     private var routines: some View {
-        let list = workspace.state?.routines(botID: botID) ?? []
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             InspectorSectionTitle(title: "定时任务")
-            if list.isEmpty {
-                Text("暂无定时任务").font(Theme.font(12)).foregroundStyle(Theme.muted).padding(14)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(list) { routine in
-                        let latest = workspace.state?.occurrences.first { $0.routineID == routine.id }
-                        RoutineListEntry(routine: routine, latest: latest,
-                            showPlan: { selectedRoutine = routine }, showResult: { selectedOccurrence = latest })
-                    }
-                }.background(Theme.wash, in: RoundedRectangle(cornerRadius: 14))
-                    .accessibilityLabel("定时任务列表")
-            }
+            VStack(spacing: 0) {
+                ForEach(routineList) { routine in
+                    let latest = workspace.state?.occurrences.first { $0.routineID == routine.id }
+                    RoutineListEntry(routine: routine, latest: latest,
+                        showPlan: { selectedRoutine = routine }, showResult: { selectedOccurrence = latest })
+                }
+            }.background(Theme.wash, in: RoundedRectangle(cornerRadius: 14))
+                .accessibilityLabel("定时任务列表")
         }
     }
 }

@@ -76,10 +76,6 @@ struct AgentTimelineView: View {
             #else
             .padding(10)
             #endif
-            if let snapshot, snapshot.supportsSummaries {
-                Button(snapshot.summaryModel.map { "摘要 · " + $0 } ?? "设置摘要模型", action: openModelSettings)
-                    .font(.caption).padding(.horizontal,10).padding(.bottom,6)
-            }
             Divider()
             if !error.isEmpty {
                 HStack { Text(error); Button("重试") { unsupported = false; refresh += 1 } }.padding()
