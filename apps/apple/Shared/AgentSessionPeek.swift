@@ -34,10 +34,29 @@ struct AgentSessionPeekView: View {
         CliLaunches.isLaunchKey(key) ? nil : model.attention?.byKey[key]
     }
 
+    private func noteFont(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        #if os(iOS)
+        return (size < 12 ? Font.caption : .subheadline).weight(weight)
+        #else
+        return Theme.font(size, weight: weight)
+        #endif
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let session {
                 if showActions {
+                    #if os(iOS)
+                    // Only the latest exchange is shown. Keep the reader's offset when a
+                    // cached stream grows, or when they expand a message in place.
+                    ScrollView {
+                        bodyContent(for: session)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .id(key)
+                    #else
                     ScrollViewReader { proxy in
                         ScrollView {
                             VStack(alignment: .leading, spacing: 0) {
@@ -53,6 +72,7 @@ struct AgentSessionPeekView: View {
                             proxy.scrollTo("peek-bottom", anchor: .bottom)
                         }
                     }
+                    #endif
                 } else {
                     bodyContent(for: session)
                         .padding(14)
@@ -65,7 +85,7 @@ struct AgentSessionPeekView: View {
             } else {
                 VStack(spacing: 8) {
                     Text("会话不存在")
-                        .font(Theme.font(13))
+                        .font(noteFont(13))
                         .foregroundStyle(Theme.nexAgentMuted)
                 }
                 .frame(maxWidth: .infinity, minHeight: 96)
@@ -120,6 +140,7 @@ struct AgentSessionPeekView: View {
         let messageItems: [CliItem]? = hasCachedTranscript ? cachedTranscript?.items : fetchedItems
         let echoText = model.echoes[key]?.text
         let hasMessageData = messageItems != nil || (echoText?.isEmpty == false)
+        #if os(macOS)
         let extracted = hasMessageData
             ? CliSessionPeekExtract.messages(
                 from: messageItems ?? [],
@@ -127,9 +148,33 @@ struct AgentSessionPeekView: View {
                 echoUserText: echoText
             )
             : nil
+        #endif
 
         VStack(alignment: .leading, spacing: 10) {
             // Header: engine icon + title + status
+            #if os(iOS)
+            HStack(alignment: .top, spacing: 10) {
+                AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 32, showStatusDot: false)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(model.displayTitle(for: session))
+                        .font(.headline)
+                        .foregroundStyle(Theme.nexAgentInk)
+                        .lineLimit(showActions ? 3 : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    HStack(spacing: 8) {
+                        statusBadge(session: session, view: view, asked: asked, effectiveTone: effectiveTone, failedWorker: failedWorker)
+                            .layoutPriority(1)
+                        Text(CliSessions.projectLabel(session))
+                            .font(.footnote)
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+            #else
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 8) {
                     AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 22, failed: failedWorker)
@@ -148,6 +193,7 @@ struct AgentSessionPeekView: View {
                     Spacer(minLength: 0)
                 }
             }
+            #endif
 
             if let view, view.phase == .error,
                let err = view.error?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -158,7 +204,7 @@ struct AgentSessionPeekView: View {
                         .foregroundStyle(Theme.danger)
                         .padding(.top, 2)
                     Text(err)
-                        .font(Theme.font(12))
+                        .font(noteFont(12))
                         .foregroundStyle(Theme.danger)
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
@@ -181,12 +227,12 @@ struct AgentSessionPeekView: View {
                     LucideIcon(glyph: .network, size: 12.5)
                         .foregroundStyle(highlight ? Theme.approval : Theme.nexAgentAccent)
                     Text("\(counts.working) 个工作中 · \(counts.waiting) 个等待")
-                        .font(Theme.font(12, weight: .medium))
+                        .font(noteFont(12, weight: .medium))
                         .foregroundStyle(Theme.nexAgentInk)
                         .monospacedDigit()
                     if isPaused {
                         Text("已暂停")
-                            .font(Theme.font(10.5, weight: .medium))
+                            .font(noteFont(10.5, weight: .medium))
                             .foregroundStyle(Theme.approval)
                     }
                     Spacer(minLength: 0)
@@ -204,7 +250,24 @@ struct AgentSessionPeekView: View {
                 pendingFallbackBlock(text: waitingFor)
             }
 
-            // Latest user message (single line) & latest assistant reply (up to 12 lines)
+            #if os(iOS)
+            if hasMessageData {
+                AgentPeekExchange(
+                    items: messageItems ?? [], echo: echoText, engine: session.engine,
+                    active: session.state == .running || session.state == .waiting,
+                    compact: !showActions, showEmpty: allowAsyncLoad && !loadingMessages && loadError == nil
+                )
+                .equatable()
+            } else if allowAsyncLoad {
+                if loadingMessages {
+                    ProgressView("正在读取最近消息…").controlSize(.small)
+                        .font(.subheadline).foregroundStyle(Theme.nexAgentMuted)
+                        .frame(maxWidth: .infinity).padding(.vertical, 20)
+                } else if let loadError {
+                    Text(loadError).font(.subheadline).foregroundStyle(Theme.danger)
+                }
+            }
+            #else
             if let extracted {
                 if !extracted.isEmpty {
                     messagesBlock(extracted)
@@ -229,6 +292,7 @@ struct AgentSessionPeekView: View {
                         .lineLimit(1)
                 }
             }
+            #endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -241,6 +305,22 @@ struct AgentSessionPeekView: View {
         effectiveTone: CliTone,
         failedWorker: Bool
     ) -> some View {
+        #if os(iOS)
+        let badge = view.flatMap { CliAttention.badge(for: $0, asked: asked) }
+        let label: (String, Color) = switch badge {
+        case .tag(let text, .danger): (text, Theme.danger)
+        case .tag(let text, .warn), .tag(let text, .done): (text, Theme.nexAgentWarn)
+        case .tag(let text, _): (text, Theme.nexAgentInk)
+        case .doneDot: ("新结果", Theme.success)
+        case nil where asked > 0: (asked > 1 ? "等你处理 \(asked)" : "等你处理", Theme.nexAgentWarn)
+        case nil where failedWorker: ("失败", Theme.danger)
+        case nil: (CliSessions.statusLabel(session), effectiveTone == .waiting ? Theme.nexAgentWarn : effectiveTone.color)
+        }
+        Text(label.0)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(label.1)
+            .fixedSize(horizontal: false, vertical: true)
+        #else
         if let view, view.phase != .idle {
             switch CliAttention.badge(for: view, asked: asked) {
             case .tag:
@@ -264,6 +344,7 @@ struct AgentSessionPeekView: View {
         } else {
             CliChip(text: CliSessions.statusLabel(session), tone: effectiveTone)
         }
+        #endif
     }
 
     private func dispatchBlock(dispatch: CliAttentionDispatch, phase: CliAttentionPhase?) -> some View {
@@ -272,18 +353,20 @@ struct AgentSessionPeekView: View {
             HStack(spacing: 6) {
                 AgentSmallBotAvatar(botId: dispatch.botId, name: botName, bots: bots)
                 Text(botName)
-                    .font(Theme.font(12.5))
+                    .font(noteFont(12.5))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .lineLimit(1)
+                    #if os(macOS)
                     .fixedSize()
+                    #endif
                 Text(dispatch.title.isEmpty ? "派活中" : dispatch.title)
-                    .font(Theme.font(12.5, weight: .medium))
+                    .font(noteFont(12.5, weight: .medium))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(2)
                 Spacer(minLength: 4)
                 if dispatch.reworkCount > 0 {
                     Text("返工 \(dispatch.reworkCount)/2")
-                        .font(Theme.font(10.5, weight: .medium))
+                        .font(noteFont(10.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(Theme.nexAgentInk)
                         .padding(.horizontal, 6).padding(.vertical, 2)
@@ -294,7 +377,7 @@ struct AgentSessionPeekView: View {
                let question = dispatch.question?.trimmingCharacters(in: .whitespacesAndNewlines),
                !question.isEmpty {
                 Text(question)
-                    .font(Theme.font(12))
+                    .font(noteFont(12))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -306,7 +389,9 @@ struct AgentSessionPeekView: View {
         .padding(.horizontal, 10).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        #if os(macOS)
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.nexAgentBorder))
+        #endif
     }
 
     private func pendingRequestsBlock(records: [CliRequestRecord]) -> some View {
@@ -316,26 +401,29 @@ struct AgentSessionPeekView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.approval)
                 Text(records.count > 1 ? "待处理请求（\(records.count)）" : "待处理请求")
-                    .font(Theme.font(11.5, weight: .semibold))
+                    .font(noteFont(11.5, weight: .semibold))
                     .foregroundStyle(Theme.approval)
             }
-            ForEach(Array(records.prefix(3))) { record in
+            let limit = showActions ? 3 : 1
+            ForEach(Array(records.prefix(limit))) { record in
                 Text(CliNotify.requestBody(record.view))
-                    .font(Theme.font(12))
+                    .font(noteFont(12))
                     .foregroundStyle(Theme.nexAgentInk)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if records.count > 3 {
-                Text("另有 \(records.count - 3) 项待处理")
-                    .font(Theme.font(11))
+            if records.count > limit {
+                Text("另有 \(records.count - limit) 项待处理")
+                    .font(noteFont(11))
                     .foregroundStyle(Theme.nexAgentMuted)
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        #if os(macOS)
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.approval.opacity(0.28)))
+        #endif
     }
 
     private func pendingFallbackBlock(text: String) -> some View {
@@ -345,7 +433,7 @@ struct AgentSessionPeekView: View {
                 .foregroundStyle(Theme.approval)
                 .padding(.top, 2)
             Text(text)
-                .font(Theme.font(12))
+                .font(noteFont(12))
                 .foregroundStyle(Theme.nexAgentInk)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -353,9 +441,12 @@ struct AgentSessionPeekView: View {
         .padding(.horizontal, 10).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.approvalSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        #if os(macOS)
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.approval.opacity(0.28)))
+        #endif
     }
 
+    #if os(macOS)
     private func messagesBlock(_ messages: CliPeekMessages) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             if let lastUser = messages.lastUser, !lastUser.isEmpty {
@@ -388,10 +479,12 @@ struct AgentSessionPeekView: View {
         }
     }
 
+    #endif
+
     private func actionBar(for session: CliSession) -> some View {
         HStack(spacing: 8) {
-            Spacer(minLength: 0)
             #if os(macOS)
+            Spacer(minLength: 0)
             if let onPinRight, !CliLaunches.isLaunchKey(session.key) {
                 Button {
                     onPinRight()
@@ -416,12 +509,21 @@ struct AgentSessionPeekView: View {
                     onOpen()
                     onClose?()
                 } label: {
+                    #if os(iOS)
+                    Text("打开会话")
+                        .font(.headline)
+                        .foregroundStyle(Theme.onInk)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .contentShape(Rectangle())
+                    #else
                     Text("打开")
                         .font(Theme.font(12.5, weight: .semibold))
                         .foregroundStyle(Theme.onInk)
                         .padding(.horizontal, 14).padding(.vertical, 6)
                         .background(Theme.nexAgentSolid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .contentShape(Rectangle())
+                    #endif
                 }
                 .buttonStyle(.plain)
             }
@@ -430,6 +532,87 @@ struct AgentSessionPeekView: View {
         .background(Theme.nexAgentSurface)
     }
 }
+
+#if os(iOS)
+/// Project the same visible turns as the conversation, without flattening the prompt
+/// to a one-line title. Isolate projection from clock and attention badge updates.
+private struct AgentPeekExchange: View, Equatable {
+    let items: [CliItem]
+    let echo: String?
+    let engine: CliEngine
+    let active: Bool
+    let compact: Bool
+    let showEmpty: Bool
+
+    private struct Message: Identifiable {
+        let id: String
+        let author: String
+        let text: String
+        let lines: Int
+    }
+
+    private var messages: [Message] {
+        var prompt: Message?
+        var reply: Message?
+        for turn in CliTranscript.conversation(items, active: active).reversed() {
+            if reply == nil {
+                let answer = turn.conclusion?.text
+                let visible = answer?.contains(where: { !$0.isWhitespace }) == true ? answer : turn.preview
+                if let visible {
+                    // The newest question may still be waiting for its first response.
+                    let card = CliTeamCard.parse(visible)
+                    let speaker = card?.actorLabel ?? engine.label
+                    let author = prompt == nil ? speaker : "\(speaker) · 上轮回复"
+                    reply = Message(id: "reply:" + turn.id, author: author,
+                                    text: card.map(readableCard) ?? visible, lines: compact ? 5 : 10)
+                }
+            }
+            if prompt == nil {
+                for item in turn.items.reversed() where item.kind == .user {
+                    let card = CliTeamCard.parse(item.text)
+                    let text = card.map(readableCard) ?? CliTranscript.summarizeUserMessage(item.text)
+                    let hasText = text.contains { !$0.isWhitespace }
+                    guard hasText || !item.images.isEmpty else { continue }
+                    let author = card?.actorLabel ?? (card == nil ? "你" : "协作消息")
+                    prompt = Message(id: "user:" + item.id, author: author, text: hasText ? text : "[图片]", lines: compact ? 2 : 4)
+                    break
+                }
+            }
+            if prompt != nil && reply != nil { break }
+        }
+        if prompt == nil, let echo {
+            let text = CliTranscript.summarizeUserMessage(echo)
+            if text.contains(where: { !$0.isWhitespace }) {
+                prompt = Message(id: "echo", author: "你", text: text, lines: compact ? 2 : 4)
+            }
+        }
+        return [prompt, reply].compactMap { $0 }
+    }
+
+    private func readableCard(_ card: CliTeamCard) -> String {
+        let body = card.body ?? card.brief ?? card.goal ?? card.subtitle
+        return [card.heading, body].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    var body: some View {
+        let recent = messages
+        if recent.isEmpty {
+            if showEmpty {
+                Text("暂无对话记录")
+                    .font(.subheadline).foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.vertical, 12)
+            }
+        } else {
+            ForEach(recent) { message in
+                VStack(alignment: .leading, spacing: compact ? 7 : 0) {
+                    Divider().overlay(Theme.nexAgentBorder)
+                    AgentReadingBlock(title: message.author, text: message.text, lines: message.lines, compact: compact)
+                }
+            }
+        }
+    }
+}
+#endif
 
 /// Compact read-only preview for iOS `contextMenu(menuItems:preview:)`: uses only cached data,
 /// never waits for network fetches, and hides the recent reply section if not yet cached.
@@ -461,6 +644,9 @@ struct AgentSessionPeekSheet: View {
     var onPinRight: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    @State private var detent: PresentationDetent = .large
+    #endif
 
     var body: some View {
         #if os(macOS)
@@ -520,7 +706,9 @@ struct AgentSessionPeekSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $detent)
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.scrolls)
         #endif
     }
 }

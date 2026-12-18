@@ -16,6 +16,13 @@ import { isUnreadResult, type AttentionSnapshot, type CliAttentionPhase } from "
 import { AttentionStatus, DispatchMenuItems, focusMenuItem, type DispatchActions } from "./SessionDispatch";
 import { isLaunchKey } from "./launch-key";
 
+// Keep raw tool payloads, credential prompts and URLs out of the phone directory.
+function phoneSummary(raw?: string): string | undefined {
+  const sample = raw?.trim().slice(0, 360);
+  if (!sample || /^(?:[[{<$]|~~~)|\x60{3}|:\/\/|\/api\/|[?&]\w+=|[\w+/=-]{28,}|(?:authorization|bearer|cookie|password|passwd|secret|token|api[_ -]?key|private[_ -]?key)\b|密码|口令|令牌|密钥|验证码|私钥|凭据|凭证/i.test(sample)) return undefined;
+  return Array.from(sample.replace(/\s+/g, " ")).slice(0, 96).join("");
+}
+
 /** One logical-session row as the list sees it, from the review fixture or from Core. */
 export interface WorkbenchMeta {
   title: string;
@@ -371,7 +378,8 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
     previousOrder.current = order;
     onVisibleOrder(order);
   });
-  const spacePeek = canSpacePeek ?? (typeof window === "undefined" ? true : window.innerWidth > 720);
+  const narrow = typeof window !== "undefined" && window.innerWidth <= 720;
+  const spacePeek = canSpacePeek ?? !narrow;
   /** One session row, and under it the conversation line a content search matched. */
   function row(s:CliSessionView,has:boolean,context?:string,options?:{historyStyle?:boolean;draggable?:boolean;dragging?:boolean;onDragStart?:(e:ReactDragEvent<HTMLDivElement>)=>void;onDragEnd?:()=>void}):ReactNode {
       visibleKeys.add(s.key);
@@ -391,6 +399,10 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         ? (tone==="running"||tone==="waiting"||tone==="reported"||tone==="failed" ? TEAM_WORKER_STATUS_LABEL[tone==="running"?"running":tone==="waiting"?"waiting":tone==="reported"?"reported":"failed"] : baseTone==="offline"?"电脑离线":"")
         : (["waiting","running","offline"].includes(baseTone)?sessionStatusLabel(shown):"");
       const snippet=query?contentHits.get(s.key):undefined;
+      const progress = narrow && !snippet
+        ? phoneSummary(view?.error || (waiting && s.waitingFor) || view?.dispatch?.question || view?.dispatch?.title || binding?.worker.summary)
+        : undefined;
+      const title = <span className="cli-row-title">{label(s)}</span>;
       const slot:RowSlot="tree";
       const rowClass="cli-row "+(s.key===selectedKey?"is-selected":"")+(binding?" is-worker":"")+(options?.historyStyle?" is-team-history":"");
       const rowLabel=context ? `${label(s)} · ${context}` : undefined;
@@ -424,7 +436,9 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             aria-current={selectedKey===s.key?"true":undefined} onClick={()=>onSelect(s.key)}>
             {/* the dot on the CLI's mark is the state: green breathing while it runs, amber while it waits for you */}
             <span className={"na-engine "+s.engine} data-tone={tone} title={AGENT_LABEL[s.engine]+(status?" · "+status:"")}><HarnessMark agentId={s.engine} size="sm"/></span>
-            <span className="cli-row-title">{label(s)}</span>
+            {progress && progress !== label(s)
+              ? <span className="na-row-copy">{title}<span className="na-row-sub">{progress}</span></span>
+              : title}
             {(() => {
               const devAccounts = groups.find((g) => g.device.id === s.deviceId)?.device.accounts;
               const list = engineAccounts(devAccounts, s.engine);
@@ -532,7 +546,11 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       <ChartGantt size={15} aria-hidden/><span>时间线</span>{timeline.waiting > 0 && <small className="timeline-count" aria-label={timeline.waiting+" 个等你处理"}>{timeline.waiting}</small>}
     </button>}
     {tasks && <button type="button" className="na-tasks-entry" aria-pressed={tasks.selected} onClick={tasks.open}>
-      <ListChecks size={15} aria-hidden/><span>任务</span>{tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项进行中"}>{tasks.count}</small>}
+      <ListChecks size={15} aria-hidden/><span>任务</span>
+      {narrow && attention && attention.needsYou > 0
+        ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou} 个会话等你处理</small>
+        : tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项进行中"}>{narrow ? `${tasks.count} 项进行中` : tasks.count}</small>}
+      {narrow && <ChevronRight size={16} aria-hidden/>}
     </button>}
     <div className="na-nav-tools"><strong>{archived?"已归档":byTime?"按时间":"会话目录"}</strong>
       <span className="na-nav-icons">

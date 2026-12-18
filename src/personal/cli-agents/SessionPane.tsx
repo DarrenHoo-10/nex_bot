@@ -45,6 +45,7 @@ export interface SessionPaneProps extends DispatchActions {
   /** a continued session gets a new key */
   onKeyChange(key: CliSessionKey): void;
   onBack(): void;
+  backLabel?: string;
   /** Android's back gesture: the workspace panel closes first, then a message being edited */
   back?: BackStep;
   /** this session's request cards */
@@ -109,7 +110,7 @@ export interface SessionPaneProps extends DispatchActions {
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, terminal, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -814,7 +815,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
   return (
     <section className="cli-pane" aria-label={heading}>
       {!onFloatSent && <header className="cli-pane-head">
-        <button type="button" className="icon-button cli-back" aria-label="返回会话列表" onClick={onBack}><ArrowLeft size={18} /></button>
+        <button type="button" className="icon-button cli-back" aria-label={backLabel} onClick={onBack}><ArrowLeft size={18} /></button>
         <div className="cli-pane-title">
           <strong title={heading}>{heading}</strong>
 

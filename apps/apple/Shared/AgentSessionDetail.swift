@@ -3750,12 +3750,24 @@ private struct AgentReplyActionLabel: View {
             if busy {
                 ProgressView().controlSize(.mini)
             } else if let symbol {
+                #if os(iOS)
+                Image(systemName: symbol).font(.footnote.weight(.medium))
+                #else
                 Image(systemName: symbol).font(.system(size: 11.5, weight: .medium))
+                #endif
             }
+            #if os(iOS)
+            Text(title).fixedSize(horizontal: false, vertical: true)
+            #else
             Text(title).lineLimit(1)
+            #endif
             if disclosure { Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium)) }
         }
+        #if os(iOS)
+        .font(.footnote)
+        #else
         .font(Theme.font(12))
+        #endif
         .padding(.horizontal, 4)
         #if os(macOS)
         .frame(minHeight: 24)
@@ -3798,7 +3810,11 @@ private struct AgentTurnFooter: View, Equatable {
     @ViewBuilder var durationLink: some View {
         if let open {
             Button(action: open) {
+                #if os(iOS)
+                AgentReplyActionLabel(title: duration.map { "执行详情 · \($0)" } ?? "执行详情", disclosure: true)
+                #else
                 AgentReplyActionLabel(title: duration ?? "执行详情", disclosure: true)
+                #endif
             }
             .foregroundStyle(Theme.nexAgentMuted).chatPress()
             .help("执行详情").accessibilityLabel(duration.map { $0 + "，执行详情" } ?? "执行详情")
@@ -4238,6 +4254,127 @@ private enum AgentToolKind {
     }
 }
 
+#if os(iOS)
+/// Shared by the read-only peek and execution log. The enclosing page owns scrolling.
+struct AgentReadingBlock: View {
+    let title: String
+    let text: String
+    var lines = 6
+    var compact = false
+    var code = false
+    var isError = false
+    var time: String? = nil
+    var onExpand: (() -> Void)? = nil
+
+    @State private var expanded = false
+    @State private var wraps = false
+    @State private var copied = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        // Bound layout work on every stream update, including very long unbroken lines.
+        let prefix = text.prefix(compact ? 360 : 1024)
+        let clipped = prefix.endIndex != text.endIndex
+        let content = rendered(expanded || !clipped ? text : String(prefix) + "…")
+        VStack(alignment: .leading, spacing: compact ? 4 : 0) {
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isError ? Theme.danger : Theme.nexAgentInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let time {
+                        Text(time).font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
+                    }
+                }
+                Spacer(minLength: 0)
+                if !compact {
+                    if expanded || clipped || wraps {
+                        Button {
+                            expanded.toggle()
+                            if expanded { onExpand?() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if !typeSize.isAccessibilitySize { Text(expanded ? "收起" : "展开") }
+                                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            }
+                            .font(.footnote.weight(.medium))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel((expanded ? "收起" : "展开") + title)
+                    }
+                    Button {
+                        copyAgentText(text)
+                        copied = true
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.subheadline)
+                            .foregroundStyle(copied ? Theme.success : Theme.nexAgentMuted)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(copied ? "已复制" : "复制全文，" + title)
+                    .task(id: copied) {
+                        guard copied else { return }
+                        try? await Task.sleep(for: .milliseconds(1500))
+                        if !Task.isCancelled { copied = false }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.nexAgentMuted)
+
+            content
+                .lineLimit(expanded ? nil : lines)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background {
+                    if !compact && !expanded && !clipped {
+                        // Measure at most one extra line. This catches soft wrapping at
+                        // the actual width and font size without a full hidden log.
+                        GeometryReader { bounds in
+                            let height = bounds.size.height
+                            content.lineLimit(lines + 1)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .hidden()
+                                .onGeometryChange(for: Bool.self) { $0.size.height > height + 0.5 } action: {
+                                    wraps = $0
+                                }
+                        }
+                    }
+                }
+                .lineSpacing(code ? 2 : 4)
+                .foregroundStyle(isError ? Theme.danger : Theme.nexAgentInk)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func rendered(_ source: String) -> Text {
+        let mono = Font.system(.footnote, design: .monospaced)
+        if code { return Text(verbatim: source).font(mono) }
+        let font = compact ? Font.subheadline : .callout
+        // Preserve literal line breaks, indentation and incomplete streamed fences.
+        // Avoid mounting the full transcript's media, file or link handlers in a peek.
+        let fence = "```"
+        guard source.contains(fence) else { return Text(verbatim: source).font(font) }
+        var result = AttributedString()
+        for (index, piece) in source.components(separatedBy: fence).enumerated() {
+            if index > 0 {
+                var marker = AttributedString(fence)
+                marker.font = mono
+                marker.foregroundColor = Theme.nexAgentMuted
+                result.append(marker)
+            }
+            var part = AttributedString(piece)
+            part.font = index.isMultiple(of: 2) ? font : mono
+            result.append(part)
+        }
+        return Text(result)
+    }
+}
+#endif
+
 /// Mounted only while the right-hand tab / phone page is visible. The model reads a
 /// revisioned HTTP log; a classic Core's already-delivered records stay local instead.
 struct AgentExecutionDetails: View {
@@ -4278,11 +4415,20 @@ struct AgentExecutionDetails: View {
                     }
                     #endif
                 if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            #if os(iOS)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                            #endif
+                    }
                         .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted).accessibilityLabel("清空搜索")
                 }
             }
+            #if os(iOS)
+            .font(.body).padding(.leading, 12).frame(minHeight: 46)
+            #else
             .font(Theme.font(13)).padding(10)
+            #endif
             .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9))
             .padding(12)
             if let error = detail?.error {
@@ -4296,10 +4442,16 @@ struct AgentExecutionDetails: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14) {
                             if detail?.more == true {
-                                Button("加载更早的记录") {
+                                Button {
                                     following = false
                                     olderAnchor = shown.first?.id
                                     model.loadOlderDetails(target)
+                                } label: {
+                                    Text("加载更早的记录")
+                                        #if os(iOS)
+                                        .font(.subheadline)
+                                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                                        #endif
                                 }
                                 .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.nexAgentAccent)
                                 .frame(maxWidth: .infinity).disabled(detail?.loading == true)
@@ -4321,7 +4473,14 @@ struct AgentExecutionDetails: View {
                         .background(GeometryReader { geo in
                             Color.clear.onChange(of: geo.frame(in: .named("execution-log"))) { old, frame in
                                 // A growing row changes the content height, not the user's scroll intent.
-                                guard needle.isEmpty, olderAnchor == nil, abs(frame.minY - old.minY) > 0.5 else { return }
+                                guard needle.isEmpty, olderAnchor == nil else { return }
+                                #if os(iOS)
+                                if frame.maxY <= viewport.size.height + 24 {
+                                    following = true
+                                    return
+                                }
+                                #endif
+                                guard abs(frame.minY - old.minY) > 0.5 else { return }
                                 following = frame.maxY <= viewport.size.height + 24
                             }
                         })
@@ -4353,7 +4512,12 @@ struct AgentExecutionDetails: View {
                                 following = true
                                 proxy.scrollTo("execution-bottom", anchor: .bottom)
                             } label: {
-                                Image(systemName: "arrow.down").frame(width: 34, height: 34)
+                                Image(systemName: "arrow.down")
+                                    #if os(iOS)
+                                    .frame(width: 44, height: 44)
+                                    #else
+                                    .frame(width: 34, height: 34)
+                                    #endif
                                     .background(Theme.nexAgentSurface, in: Circle())
                                     .overlay(Circle().strokeBorder(Theme.nexAgentBorderStrong))
                             }
@@ -4381,7 +4545,18 @@ struct AgentExecutionDetails: View {
         let time = timestamp(item)
         switch item.kind {
         case .tool:
-            AgentToolRow(item: item, timeLabel: time)
+            AgentToolRow(item: item, timeLabel: time, onExpand: { following = false }).equatable()
+        #if os(iOS)
+        default:
+            let title = switch item.kind {
+            case .user: "你"
+            case .assistant: session.engine.label
+            case .thinking: "思考"
+            default: item.level == .error ? "错误" : "提示"
+            }
+            AgentReadingBlock(title: title, text: item.text, lines: item.kind == .thinking ? 1 : 6,
+                              isError: item.level == .error, time: time, onExpand: { following = false })
+        #else
         case .thinking:
             AgentThinkingRow(text: item.text, timeLabel: time)
         default:
@@ -4397,10 +4572,12 @@ struct AgentExecutionDetails: View {
                     .foregroundStyle(item.level == .error ? Theme.danger : Theme.nexAgentInk)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+        #endif
         }
     }
 }
 
+#if os(macOS)
 private struct AgentThinkingRow: View {
     let text: String
     let timeLabel: String
@@ -4433,16 +4610,34 @@ private struct AgentThinkingRow: View {
         }
     }
 }
+#endif
 
-private struct AgentToolRow: View {
+private struct AgentToolRow: View, Equatable {
     let item: CliItem
     let timeLabel: String
+    let onExpand: () -> Void
     @State private var open = false
     @Environment(\.agentOpenFile) private var openFile
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+    #endif
+
+    // The callback always pauses following in the same execution page. Keep unrelated
+    // revisions from recomputing unchanged summaries and diffs in the lazy stack.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item && lhs.timeLabel == rhs.timeLabel
+    }
 
     private var kind: AgentToolKind { AgentToolKind.classify(item.name) }
 
-    private func toggle() { withAnimation(.easeOut(duration: 0.15)) { open.toggle() } }
+    private func toggle() {
+        #if os(iOS)
+        open.toggle()
+        if open { onExpand() }
+        #else
+        withAnimation(.easeOut(duration: 0.15)) { open.toggle() }
+        #endif
+    }
 
     /// A TodoWrite / update_plan call reads as its count, not as raw JSON (ported from `stepChip` in `ExecutionDetails.tsx`).
     private static func stepChip(_ line: String) -> String {
@@ -4455,6 +4650,80 @@ private struct AgentToolRow: View {
         return "更新待办"
     }
 
+    #if os(iOS)
+    private func phoneHeading(_ title: String, summary: String?, diffs: CliToolDiffResult?) -> some View {
+        let tint: Color = switch item.status {
+        case .error: Theme.danger
+        case .running: Theme.nexAgentInk
+        case .ok: Theme.success
+        }
+        return Button(action: toggle) {
+            HStack(spacing: 8) {
+                Image(systemName: kind.symbol)
+                    .font(.subheadline)
+                    .foregroundStyle(item.status == .error ? Theme.danger : Theme.nexAgentMuted)
+                    .frame(width: 22)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(verbatim: title).font(.subheadline.weight(.semibold))
+                            .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                        Text(CliTranscript.toolStatusText(item.status))
+                            .font(.caption.weight(.medium)).foregroundStyle(tint)
+                            .layoutPriority(1)
+                    }
+                    if let summary, summary != title {
+                        Text(verbatim: summary)
+                            .font(kind.isMonoChip ? .system(.footnote, design: .monospaced) : .footnote)
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(kind == .edit || kind == .read ? .head : .tail)
+                    }
+                    if let diffs {
+                        HStack(spacing: 5) {
+                            Text("+\(diffs.files.reduce(0) { $0 + $1.added })").foregroundStyle(CodeBlockColors.add)
+                            Text("−\(diffs.files.reduce(0) { $0 + $1.removed })").foregroundStyle(CodeBlockColors.del)
+                        }
+                        .font(.system(.caption, design: .monospaced))
+                    }
+                    if typeSize.isAccessibilitySize { phoneTime }
+                }
+                Spacer(minLength: 0)
+                if !typeSize.isAccessibilitySize { phoneTime }
+                Image(systemName: open ? "chevron.down" : "chevron.right")
+                    .font(.caption.weight(.semibold)).foregroundStyle(Theme.nexAgentMuted)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(open ? "已展开" : "已收起")
+    }
+
+    private var phoneTime: some View {
+        Text(timeLabel).font(.caption).monospacedDigit().foregroundStyle(Theme.nexAgentMuted)
+    }
+
+    private func fileButton(_ ref: CliFileRef, action: AgentOpenFileAction) -> some View {
+        Button { action.open(ref) } label: {
+            HStack(spacing: 6) {
+                Text(verbatim: ref.path).font(.system(.footnote, design: .monospaced))
+                    .lineLimit(open ? nil : 1).truncationMode(.head)
+                    .multilineTextAlignment(.leading)
+                Image(systemName: "arrow.up.right").font(.caption)
+            }
+            .foregroundStyle(Theme.nexAgentInk)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("打开 \(ref.path)")
+        .contextMenu {
+            Button("复制链接", systemImage: "link") { copyAgentText(ref.path) }
+        }
+    }
+    #else
     private var chevron: some View {
         Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
             .foregroundStyle(Theme.nexAgentMuted.opacity(0.65))
@@ -4502,6 +4771,7 @@ private struct AgentToolRow: View {
             .fixedSize()
         chevron
     }
+    #endif
 
     var body: some View {
         let isMessage = kind == .message
@@ -4522,8 +4792,49 @@ private struct AgentToolRow: View {
         let diffs = kind == .edit ? CliToolEdits.toolDiffs(edits: item.edits, output: item.output) : nil
         // a read or edit names its file: the path opens the file viewer, the rest of the row toggles
         let lineFile = isMessage || backgroundTitle != nil || openFile == nil ? nil : AgentFileTools.file(tool: item.name, input: item.input)
-        let inputFiles = isMessage || openFile == nil ? nil : AgentFileTools.files(tool: item.name, input: item.input)
+        let inputFiles = !open || isMessage || openFile == nil ? nil : AgentFileTools.files(tool: item.name, input: item.input)
 
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 0) {
+            phoneHeading(actionLabel, summary: lineFile == nil ? chipText : nil, diffs: diffs)
+            if let lineFile, let openFile, inputFiles == nil {
+                fileButton(lineFile, action: openFile)
+            }
+            if open {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !isMessage {
+                        Text(verbatim: item.name)
+                            .font(.footnote.weight(.medium)).foregroundStyle(Theme.nexAgentMuted)
+                            .textSelection(.enabled)
+                        if let inputFiles, let openFile {
+                            ForEach(Array(inputFiles.enumerated()), id: \.offset) { _, ref in
+                                fileButton(ref, action: openFile)
+                            }
+                        } else if !trimmedInput.isEmpty, trimmedInput != lineFile?.path {
+                            AgentReadingBlock(title: kind == .shell ? "命令" : "输入",
+                                              text: item.input, lines: 4, code: true, onExpand: onExpand)
+                        }
+                        if let diffs {
+                            ForEach(Array(diffs.files.enumerated()), id: \.offset) { index, file in
+                                DiffBlockView(
+                                    file: file,
+                                    note: diffs.clipped && index == diffs.files.count - 1 ? "内容较长，只显示了前一部分" : nil
+                                )
+                            }
+                        }
+                    }
+                    if let output = item.output, !output.isEmpty, !(diffs != nil && TextDiff.looksLikePatch(output)) {
+                        AgentReadingBlock(title: isMessage ? "来自 \(sender)" : "输出", text: output,
+                                          code: !isMessage, isError: item.status == .error, onExpand: onExpand)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.top, 4)
+            }
+        }
+        #else
         VStack(alignment: .leading, spacing: 4) {
             if let lineFile, let openFile {
                 HStack(spacing: 6) {
@@ -4684,6 +4995,7 @@ private struct AgentToolRow: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder))
             }
         }
+        #endif
     }
 }
 

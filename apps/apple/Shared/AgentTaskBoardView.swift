@@ -15,6 +15,11 @@ struct AgentTaskBoardView: View {
     private var peekAction: ((CliSessionKey) -> Void)? { onPeekSession ?? envPeek.map { action in { key in action(key) } } }
     private var pinAction: ((CliSessionKey) -> Void)? { onOpenSideSession ?? envPin.map { action in { key in action(key) } } }
 
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var width
+    private var isPhoneLayout: Bool { width != .regular || UIDevice.current.userInterfaceIdiom == .phone }
+    #endif
+
     @State private var tab: CliBoardTab = .open
     @State private var supervisionOpen = false
     @State private var expandedDispatches: Set<String> = []
@@ -65,7 +70,21 @@ struct AgentTaskBoardView: View {
             if let error = dispatchError ?? model.boardError, !error.isEmpty {
                 errorRow(error)
             }
+            #if os(iOS)
+            if isPhoneLayout, let board = model.board {
+                PhoneTaskList(
+                    model: model, board: board, tab: tab, snoozed: snoozedWaiting,
+                    busy: busyWaiting, errors: waitingErrors, accepting: acceptingDispatches,
+                    open: onOpenSession, peek: peekAction, snooze: snoozeWaiting, restore: restoreWaiting,
+                    answer: answerWaiting, accept: acceptDispatch, cancel: { confirmingCancelDispatch = $0 }
+                )
+                .id(storageScope)
+            } else {
+                content
+            }
+            #else
             content
+            #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.nexAgentCanvas)
@@ -74,11 +93,23 @@ struct AgentTaskBoardView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("自动处理") { supervisionOpen = true }
-                Button(model.automationPaused ? "恢复" : "全部暂停") {
-                    toggleAutomationPause()
+                if isPhoneLayout {
+                    Menu {
+                        Button { supervisionOpen = true } label: { Label("自动处理", systemImage: "slider.horizontal.3") }
+                        Button { toggleAutomationPause() } label: {
+                            Label(model.automationPaused ? "恢复自动处理" : "全部暂停",
+                                  systemImage: model.automationPaused ? "play" : "pause")
+                        }
+                        .disabled(model.automationPauseBusy)
+                    } label: {
+                        Image(systemName: "ellipsis").chatHitTarget()
+                    }
+                    .accessibilityLabel("任务设置与自动处理")
+                } else {
+                    Button("自动处理") { supervisionOpen = true }
+                    Button(model.automationPaused ? "恢复" : "全部暂停") { toggleAutomationPause() }
+                        .disabled(model.automationPauseBusy)
                 }
-                .disabled(model.automationPauseBusy)
             }
         }
         #else
@@ -100,8 +131,8 @@ struct AgentTaskBoardView: View {
             isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
             presenting: confirmingCancelDispatch
         ) { target in
-            Button("取消", role: .cancel) { confirmingCancelDispatch = nil }
-            Button("确认", role: .destructive) {
+            Button("保留派活", role: .cancel) { confirmingCancelDispatch = nil }
+            Button("确认取消", role: .destructive) {
                 confirmingCancelDispatch = nil
                 Task {
                     dispatchError = nil
@@ -119,6 +150,11 @@ struct AgentTaskBoardView: View {
         }
         .onChange(of: storageScope) { _, nextScope in
             snoozedWaiting = CliBoardWaitingSnooze.load(scope: nextScope, now: currentLocalMs())
+            expandedWaiting.removeAll()
+            expandedDispatches.removeAll()
+            waitingErrors.removeAll()
+            confirmingCancelDispatch = nil
+            dispatchError = nil
         }
         .onDisappear { model.boardVisible = false }
     }
@@ -159,8 +195,9 @@ struct AgentTaskBoardView: View {
         #else
         HStack(spacing: 10) {
             segmentedPicker
-                .frame(maxWidth: 180)
-            Spacer(minLength: 0)
+                .frame(maxWidth: isPhoneLayout ? .infinity : 180, minHeight: 44)
+                .chatFeedback(.selection, trigger: tab)
+            if !isPhoneLayout { Spacer(minLength: 0) }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -502,6 +539,11 @@ struct AgentTaskBoardView: View {
         CliBoardWaitingSnooze.save(next, scope: storageScope, now: now)
     }
 
+    private func restoreWaiting(_ item: CliBoardWaitingItem) {
+        snoozedWaiting.removeValue(forKey: item.id)
+        CliBoardWaitingSnooze.save(snoozedWaiting, scope: storageScope, now: currentLocalMs())
+    }
+
     private func answerWaiting(
         _ item: CliBoardWaitingItem,
         decision: CliDecision,
@@ -530,6 +572,16 @@ struct AgentTaskBoardView: View {
     }
 
     // MARK: - Dispatches ("派活")
+
+    private func acceptDispatch(_ dispatch: CliBoardDispatch) {
+        guard dispatch.status == .needsUser, acceptingDispatches.insert(dispatch.id).inserted else { return }
+        dispatchError = nil
+        Task {
+            defer { acceptingDispatches.remove(dispatch.id) }
+            do { try await model.acceptDispatch(id: dispatch.id) }
+            catch { dispatchError = CliErrorText.text(for: error, fallback: "验收派活失败") }
+        }
+    }
 
     private func dispatchesSection(_ dispatches: [CliBoardDispatch]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -628,13 +680,7 @@ struct AgentTaskBoardView: View {
             if dispatch.status == .needsUser {
                 HStack(spacing: 6) {
                     dispatchButton("算完成", color: Theme.nexAgentAccent) {
-                        acceptingDispatches.insert(dispatch.id)
-                        dispatchError = nil
-                        Task {
-                            defer { acceptingDispatches.remove(dispatch.id) }
-                            do { try await model.acceptDispatch(id: dispatch.id) }
-                            catch { dispatchError = CliErrorText.text(for: error, fallback: "验收派活失败") }
-                        }
+                        acceptDispatch(dispatch)
                     }
                     dispatchButton("取消这一单", color: Theme.nexAgentMuted) { confirmingCancelDispatch = dispatch }
                 }

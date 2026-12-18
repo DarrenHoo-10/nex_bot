@@ -429,6 +429,28 @@
 .na-stage .cli-app .cli-row-main .na-worker-role{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .na-stage .cli-app .cli-waiting-tag{flex:none;margin-inline-start:auto}
 .na-stage .cli-app .na-row-context + .cli-waiting-tag{margin-inline-start:0}
+@media (max-width: 720px) {
+  .na-stage .cli-app .cli-list .cli-row { min-height: 48px; padding-inline: 0; }
+  .na-stage .cli-app .cli-list .cli-row-main { min-height: 44px; gap: 9px; padding-block: 8px; }
+  .na-stage .cli-app .cli-list .cli-row-title { display: block; font-size: .9375rem; line-height: 1.4; font-weight: 550; }
+  .na-stage .cli-app .cli-list .na-row-copy { flex: 1; min-width: 4em; overflow: hidden; }
+  .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 3px; font-size: .8125rem; line-height: 1.45; color: var(--na-muted); }
+  .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: .8125rem; height: auto; }
+  .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
+    position: static!important; clip: auto; width: auto; height: auto; font-size: .8125rem;
+  }
+  .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-nav-icon, .na-folder-new, .na-project-more) {
+    width: 44px; min-width: 44px; height: 44px; opacity: 1;
+  }
+  .na-stage .cli-app .cli-list :is(.na-older, .na-attention-filters button) { min-height: 44px; }
+  .na-stage .cli-app .cli-list .na-nav-tools { flex-wrap: wrap; gap: 2px; padding-inline: 4px; }
+  .na-stage .cli-app .cli-list .na-nav-icons { margin-inline-start: auto; opacity: 1; }
+  .na-stage .cli-app .cli-list .na-engine[data-tone="running"]::after { animation: none; background: var(--na-ink); }
+  .na-stage .cli-app .cli-list .na-engine[data-tone="waiting"]::after { background: var(--na-warn); }
+}
+@media (max-width: 720px) and (prefers-reduced-motion: reduce) {
+  .na-stage .cli-app .cli-list :is(.cli-row, .na-nav-icons, .na-folder-new, .na-project-more) { transition: none; scale: none; }
+}
 /* Keep at least 48px for project context; hide it when title and status leave less, keeping it in row aria-label. */
 @container session-row (max-width:224px){
   .na-row-context:has(+ .cli-waiting-tag){display:none}

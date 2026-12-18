@@ -1,6 +1,7 @@
 /* NexAgent 任务总览: Bot dispatches and collaboration runs on one page.
    Header geometry mirrors timeline.css; colours follow NexAgent skin tokens and dark mode. */
 
+.task-board[hidden] { display: none; }
 .task-board {
   --tb-card: var(--na-paper, var(--card, #fff));
   --tb-hair: var(--na-line, rgba(15, 42, 33, .09));
@@ -348,6 +349,7 @@
   font-size: 0.875em;
 }
 
+.tb-waiting-tools { display: contents; }
 .tb-waiting-actions {
   display: flex;
   align-items: center;
@@ -688,17 +690,176 @@
 }
 
 @media (max-width: 720px) {
-  .task-board .tb-back { display: inline-grid; width: 34px; height: 34px; margin-left: 0; }
-  .tb-head { padding-inline: var(--workspace-title-inset); }
-  .tb-body { max-width: none; padding: 12px var(--workspace-title-inset) 24px; }
-  .tb-hover-actions { opacity: 1; }
-  .task-board .tb-run-lead { max-width: 100%; }
+  .task-board { --tb-gutter: max(12px, var(--workspace-title-inset, 16px)); }
+  .tb-head { gap: 4px; padding: 4px var(--tb-gutter) 10px; }
+  .tb-title { flex: none; }
+  .tb-title h2 { font-size: 1.125rem; }
+  .tb-tools { display: contents; }
+  .task-board .tb-back { display: inline-grid; margin-left: -8px; color: var(--tb-ink); }
+  .task-board .tb-icon, .task-board .tb-action-btn, .task-board .tb-settings .icon-button {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+  .task-board :is(.tb-back, .tb-action-btn, .tb-settings .icon-button) svg { width: 18px; height: 18px; }
+  .task-board .tb-pause-btn {
+    min-height: 44px;
+    height: auto;
+    padding: 4px 8px;
+    border-color: transparent;
+    background: transparent;
+    font-size: .875rem;
+  }
+  .task-board .tb-settings .cli-supervision { position: static; }
+  .task-board .cli-supervision-panel {
+    top: 100%;
+    right: var(--tb-gutter);
+    max-width: calc(100% - 2 * var(--tb-gutter));
+    max-height: 60dvh;
+    overflow: auto;
+    box-shadow: var(--na-shadow-float);
+  }
+  .task-board .cli-switch-row { min-height: 44px; font-size: .875rem; }
+  .task-board .cli-switch::before { content: ""; position: absolute; inset: -12px -5px; }
+  .tb-seg { height: auto; border-color: transparent; border-radius: 13px; }
+  .tb-seg[role="tablist"] { flex: 1 0 100%; order: 1; }
+  .task-board .tb-seg button, .task-board .tb-waiting-btn {
+    flex: 1;
+    justify-content: center;
+    height: auto;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    font-size: .9375rem;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .tb-banner, .tb-state { font-size: .9375rem; overflow-wrap: anywhere; }
+  .tb-banner button, .tb-state button { min-width: 44px; min-height: 44px; }
+  .tb-body { max-width: none; gap: 24px; padding: 18px var(--tb-gutter) calc(28px + env(safe-area-inset-bottom, 0px)); }
+  .tb-section { gap: 5px; }
+  .tb-section-head { font-size: .9375rem; color: var(--tb-ink); gap: 8px; }
+  .tb-section-head small { font-size: .8125rem; }
+  .tb-section:has(.tb-waiting-item) .tb-section-head small { color: var(--tb-warn-ink); }
+
+  /* One disclosure target per row. Keep quick actions out of the reading column. */
+  .tb-dispatch-list, .tb-run-list { gap: 0; }
+  .tb-dispatch-item, .tb-run-card { padding: 0; border: 0; border-radius: 0; }
+  .tb-dispatch-item + .tb-dispatch-item, .tb-run-card + .tb-run-card { border-top: 1px solid var(--tb-hair); }
+  .tb-dispatch-item:hover { background: transparent; }
+  .tb-dispatch-row { padding: 0; }
+  .task-board .tb-row-main { width: 100%; padding: 14px 4px; gap: 8px; min-height: 56px; }
+  .task-board .tb-row-main:active, .task-board button.tb-task-main:active { background: var(--tb-wash); }
+  .tb-chevron { flex: none; margin-top: .2rem; color: var(--tb-muted); }
+  .tb-row-main[aria-expanded="true"] .tb-chevron { transform: rotate(90deg); }
+  .tb-dot { display: none; }
+  .tb-dispatch-body { gap: 5px; }
+  .tb-waiting-head { align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .tb-waiting-head :is(.tb-dispatch-title, .tb-run-title) {
+    flex: 1 1 5em;
+    font-size: 1rem;
+    line-height: 1.4;
+    font-weight: 600;
+  }
+  .tb-waiting-head .tb-meta-time { font-size: .75rem; }
+  .tb-run-status { height: auto; font-size: .8125rem; line-height: 1.4; padding: 2px 7px; font-weight: 550; }
+  .tb-run-status[data-status="needs_user"] { color: var(--tb-warn-ink); background: var(--tb-warn-bg); }
+  .tb-run-status[data-status="accepted"] { color: var(--tb-green); background: color-mix(in srgb, var(--tb-green) 10%, transparent); }
+  .tb-dispatch-meta { flex-wrap: nowrap; font-size: .8125rem; }
+  .tb-meta-rework { white-space: nowrap; }
+  .tb-meta-bot { max-width: 30%; }
+  .tb-meta-session { max-width: none; }
+  .tb-waiting-text, .tb-dispatch-question {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    font-size: .9375rem;
+    line-height: 1.5;
+    margin: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .tb-dispatch-question { order: 1; }
+  .tb-dispatch-body .tb-task-sub { order: 2; }
+  .tb-dispatch-body .tb-task-sub[data-ok="false"] { color: var(--tb-red); }
+  .tb-row-main[aria-expanded="true"] :is(.tb-dispatch-title, .tb-run-title, .tb-meta-session, .tb-meta-bot, .tb-dispatch-question, .tb-waiting-text) {
+    display: block;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-width: none;
+  }
+  .tb-row-main[aria-expanded="true"] .tb-dispatch-meta { flex-wrap: wrap; }
+  .tb-approval-detail {
+    margin: 0 4px 12px;
+    padding: 12px;
+    border: 1px solid var(--tb-hair);
+    border-radius: 10px;
+    background: var(--tb-inset);
+    font-size: .875rem;
+    line-height: 1.55;
+  }
+  .tb-criteria, .tb-decisions, .tb-waiting-error, .tb-waiting-actions { padding: 0 4px 12px; }
+  .tb-criteria li, .tb-waiting-error { font-size: .875rem; }
+  .tb-check { margin-top: .2em; }
+  .tb-hover-actions { opacity: 1; flex-wrap: wrap; }
+  .tb-waiting-actions, .tb-decisions .tb-seg { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tb-decisions .tb-seg { padding: 0; background: transparent; border: 0; }
+  .task-board .tb-waiting-btn { flex: 0 1 auto; }
+  .tb-waiting-actions[data-inline] .tb-waiting-tools { display: flex; align-items: center; flex: 1 0 100%; flex-wrap: wrap; }
+  .task-board .tb-waiting-actions[data-inline] > .tb-waiting-btn[title] { flex: 1 0 40%; }
+  .task-board .tb-waiting-actions .tb-waiting-btn[data-tone="primary"], .task-board .tb-decisions button:first-child {
+    flex: 1;
+    border-color: var(--tb-ink);
+    background: var(--tb-ink);
+    color: var(--tb-card);
+    font-weight: 600;
+  }
+  .task-board .tb-waiting-btn[data-tone="primary"] + button { flex: 1; }
+  .task-board .tb-decisions button[data-tone="danger"] { color: var(--tb-red); background: var(--tb-inset); }
+  .task-board .tb-waiting-actions .tb-waiting-btn[data-tone="muted"], .tb-waiting-actions > .tb-hover-actions + button { margin-inline-start: auto; }
+  .task-board .tb-waiting-actions .tb-hover-actions .tb-waiting-btn { background: var(--tb-inset); border-color: transparent; }
+
+  .tb-linked-run { padding: 6px 4px; font-size: .9375rem; overflow-wrap: anywhere; }
+  .tb-run-step[data-obstacle] { color: var(--tb-red); }
+  .tb-later { font-size: .9375rem; color: var(--tb-muted); }
+  .tb-later summary { padding: 12px 4px; cursor: pointer; min-height: 44px; }
+  .tb-later > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 4px; color: var(--tb-ink); overflow-wrap: anywhere; }
+  .tb-later small { display: block; margin-top: 4px; color: var(--tb-muted); }
+  .task-board .tb-later button { flex: none; }
+  .tb-run-progress { display: flex; align-items: baseline; gap: 10px; font-size: .875rem; color: var(--tb-ink-2); line-height: 1.5; }
+  .tb-run-count { flex: none; color: var(--tb-muted); font-variant-numeric: tabular-nums; font-size: .8125rem; }
+  .tb-run-step { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tb-progress-track { margin-top: 4px; height: 4px; border-radius: 4px; background: var(--tb-inset); }
+  .tb-progress-track > span { display: block; height: 100%; border-radius: inherit; background: var(--tb-green); }
+  .tb-run-head { padding: 0 4px; }
+  .task-board .tb-run-lead { flex: 1; max-width: 100%; margin: 0; padding: 0; font-size: .875rem; min-height: 44px; color: var(--tb-ink); }
+  .tb-run-origin, .tb-run-summary, .tb-task-title, .tb-task-worker {
+    font-size: .875rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .tb-run-summary { display: block; white-space: pre-wrap; margin: 0; padding: 12px 4px; }
+  .tb-run-origin { padding: 0 4px 8px; }
+  .tb-task-list { padding: 0 0 8px; margin-top: 4px; }
+  .task-board .tb-task-main { padding: 10px 4px; min-height: 44px; }
+  .tb-task-title { font-size: .9375rem; }
+  .tb-task-icon { height: 1.3125rem; }
+  .tb-task-sub, .tb-task-worker { font-size: .8125rem; }
+}
+
+@media (max-width: 359px) {
+  .tb-waiting-head .tb-meta-time { display: none; }
+  .tb-row-main[aria-expanded="true"] .tb-waiting-head .tb-meta-time { display: block; flex-basis: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .tb-dispatch-item,
   .tb-task-row,
   .tb-hover-actions,
+  .task-board .cli-switch,
+  .task-board .cli-switch::after,
   .tb-expand-btn svg { transition: none; }
 }
 
@@ -709,3 +870,14 @@
 .na-stage .cli-app .na-tasks-entry[aria-pressed="true"] { background: var(--na-soft); color: var(--na-accent); font-weight: 600; }
 .na-stage .cli-app .na-tasks-entry[aria-pressed="true"] svg { color: var(--na-accent); }
 .na-stage .cli-app .na-tasks-entry .na-tasks-count { margin-inline-start: auto; min-width: 18px; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; text-align: right; color: var(--na-muted, #6b6b67); }
+
+@media (max-width: 720px) {
+  .na-stage .cli-app .cli-list :is(.na-tasks-entry, .na-timeline-entry, .na-new-session) {
+    min-height: 46px;
+    font-size: .9375rem;
+  }
+  .na-stage .cli-app .cli-list .na-tasks-entry { gap: 8px; background: var(--na-paper); border: 1px solid var(--na-line); border-radius: 12px; }
+  .na-stage .cli-app .cli-list .na-tasks-count { font-size: .8125rem; white-space: normal; }
+  .na-stage .cli-app .cli-list .na-tasks-count[data-waiting] { color: var(--na-warn); font-weight: 600; }
+  .na-stage .cli-app .na-tasks-entry > span + svg { margin-inline-start: auto; }
+}

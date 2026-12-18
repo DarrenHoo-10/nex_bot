@@ -64,6 +64,9 @@ struct AgentSessionsView: View {
     @State private var composing: AgentNewTarget?
     @State private var timelineOpen = false
     @State private var boardOpen = false
+    @State private var boardSession: CliSessionKey?
+    @State private var boardPeek: AgentPeekTarget?
+    @State private var peekDestination: CliSessionKey?
     @State private var pushed: CliSessionKey?
     @State private var mountedStack: UUID?
     @State private var autoFocusKey: CliSessionKey?
@@ -236,6 +239,56 @@ struct AgentSessionsView: View {
         .background(Theme.nexAgentCanvas)
     }
     #else
+    private func sessionPage(_ key: CliSessionKey, selection: Binding<CliSessionKey?>) -> some View {
+        VStack(spacing: 0) {
+            pauseBanner
+            AgentSessionDetail(model: model, workspace: workspace, key: key, autoFocusComposer: autoFocusKey == key, openAssistant: openAssistant) { next in
+                guard selection.wrappedValue == key else { return }
+                model.select(next)
+                selection.wrappedValue = next
+            }
+            .id(model.launchedFrom[key] ?? key)
+        }
+        .background { WorkspaceSurface(kind: .nexAgent) }
+        .toolbar(.visible, for: .navigationBar)
+    }
+
+    private func showBoardSession(_ key: CliSessionKey) {
+        guard boardOpen, isActive, mountedStack == navigation?.stackID else { return }
+        autoFocusKey = nil
+        model.select(key)
+        boardSession = key
+    }
+
+    // A session entered from a task is a child of the board. Back returns to
+    // the same filter and expanded rows instead of recreating the directory.
+    private var boardPage: some View {
+        VStack(spacing: 0) {
+            pauseBanner
+            AgentTaskBoardView(
+                model: model, storageScope: workspace.sync?.coreId,
+                onOpenSession: showBoardSession,
+                onPeekSession: { boardPeek = AgentPeekTarget(key: $0) }
+            )
+        }
+        .background { WorkspaceSurface(kind: .nexAgent) }
+        .navigationTitle("任务")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .navigationDestination(item: $boardSession) { key in
+            sessionPage(key, selection: $boardSession)
+        }
+        .sheet(item: $boardPeek, onDismiss: {
+            guard let key = peekDestination else { return }
+            peekDestination = nil
+            showBoardSession(key)
+        }) { target in
+            AgentSessionPeekSheet(model: model, bots: workspace.state?.bots ?? [], key: target.key) {
+                peekDestination = target.key
+            }
+        }
+    }
+
     private var layout: some View {
         VStack(spacing: 0) {
             pauseBanner
@@ -263,30 +316,17 @@ struct AgentSessionsView: View {
             .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(isPresented: $boardOpen) {
-            VStack(spacing: 0) {
-                pauseBanner
-                AgentTaskBoardView(model: model, storageScope: workspace.sync?.coreId) { key in
-                    model.select(key)
-                    boardOpen = false
-                    DispatchQueue.main.async { pushed = key }
-                }
+            boardPage
+        }
+        .onChange(of: boardOpen) { _, open in
+            if !open {
+                boardSession = nil
+                peekDestination = nil
+                boardPeek = nil
             }
-            .background { WorkspaceSurface(kind: .nexAgent) }
-            .navigationTitle("任务")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
         }
         .navigationDestination(item: $pushed) { key in
-            VStack(spacing: 0) {
-                pauseBanner
-                AgentSessionDetail(model: model, workspace: workspace, key: key, autoFocusComposer: autoFocusKey == key, openAssistant: openAssistant) { next in
-                    guard pushed == key else { return }
-                    model.select(next); pushed = next
-                }
-                .id(model.launchedFrom[key] ?? key)
-            }
-            .background { WorkspaceSurface(kind: .nexAgent) }
-            .toolbar(.visible, for: .navigationBar)
+            sessionPage(key, selection: $pushed)
         }
         .navigationDestination(item: $composing) { target in
             AgentNewSessionPage(model: model, client: workspace.client, target: target) { key in
@@ -308,7 +348,9 @@ struct AgentSessionsView: View {
             consumeNavigationRequest()
         }
         .onChange(of: model.selectedKey) { previous, next in
-            if CliLaunches.isLaunchKey(previous), pushed == previous {
+            guard CliLaunches.isLaunchKey(previous) else { return }
+            if boardSession == previous { boardSession = next }
+            if pushed == previous {
                 if autoFocusKey == previous { autoFocusKey = next }
                 pushed = next
             }
@@ -416,6 +458,7 @@ struct AgentSessionList: View {
     @State private var dropTarget: (id: String, after: Bool)?
     #if os(iOS)
     @Environment(Navigation.self) private var navigation: Navigation?
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showDirectoryOptions = false
     @State private var pendingManagementID: String?
     #endif
@@ -823,7 +866,8 @@ struct AgentSessionList: View {
         #if os(iOS)
         HStack(spacing: 4) {
             Text(archivedMode ? "已归档" : byTime ? "最近会话" : "项目会话")
-                .font(Theme.font(17, weight: .semibold)).foregroundStyle(Theme.ink)
+                .font(.headline).foregroundStyle(Theme.ink)
+                .accessibilityAddTraits(.isHeader)
             Spacer()
             Button {
                 searchOpen.toggle()
@@ -835,7 +879,7 @@ struct AgentSessionList: View {
                 Image(systemName: "ellipsis").frame(width: 44, height: 44)
             }.accessibilityLabel("会话显示选项")
         }
-        .font(.system(size: 17, weight: .medium)).foregroundStyle(Theme.ink)
+        .font(.body.weight(.medium)).foregroundStyle(Theme.ink)
         .padding(.leading, 6).chatPress(.icon)
         .sheet(isPresented: $showDirectoryOptions, onDismiss: {
             if let pendingManagementID {
@@ -845,7 +889,7 @@ struct AgentSessionList: View {
         }) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("会话显示").font(Theme.font(19, weight: .semibold)).padding(.bottom, 10)
+                    Text("会话显示").font(.title3.weight(.semibold)).padding(.bottom, 10)
                     optionRow("按项目分组", "folder", selected: !byTime) { byTime = false; showDirectoryOptions = false }
                     optionRow("按最近活动排序", "clock", selected: byTime) { byTime = true; showDirectoryOptions = false }
                     Divider().padding(.vertical, 4)
@@ -936,6 +980,41 @@ struct AgentSessionList: View {
         .chatPress(.row).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private func taskShortcut(action: @escaping () -> Void) -> some View {
+        // Match the Agent tab's attention count. Open tasks can include the same sessions.
+        let waiting = model.attention?.needsYou ?? model.waitingCount
+        let open = waiting == 0 ? model.openTaskCount : 0
+        let caption = waiting > 0 ? "\(waiting) 个会话等你处理" : "\(open) 项进行中"
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let large = typeSize.isAccessibilitySize
+        let labels = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                           : AnyLayout(HStackLayout(spacing: 8))
+        return Button(action: action) {
+            HStack(spacing: 10) {
+                PlushTabIcon(agent: true, size: 30).accessibilityHidden(true)
+                labels {
+                    Text("任务").font(.headline).fixedSize(horizontal: true, vertical: false)
+                    if !large { Spacer(minLength: 0) }
+                    if waiting > 0 || open > 0 || model.attention != nil {
+                        Text(caption)
+                            .font(.subheadline.weight(waiting > 0 ? .medium : .regular)).monospacedDigit()
+                            .foregroundStyle(waiting > 0 ? Theme.nexAgentWarn : Theme.muted)
+                            .multilineTextAlignment(large ? .leading : .trailing).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.footnote.bold())
+                    .foregroundStyle(Theme.muted).accessibilityHidden(true)
+            }
+            .foregroundStyle(Theme.ink)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .background(Theme.secondary, in: shape)
+            .contentShape(shape)
+        }
+        .chatPress(.row)
+    }
+
     private func shortcut(_ label: String, _ icon: String, count: Int, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 7) {
@@ -947,7 +1026,7 @@ struct AgentSessionList: View {
                         .background(Theme.ink, in: Capsule())
                 }
             }
-            .foregroundStyle(Theme.ink).font(Theme.font(14, weight: .medium))
+            .foregroundStyle(Theme.ink).font(.subheadline.weight(.medium))
             .frame(maxWidth: .infinity, minHeight: 46)
             .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 15))
         }
@@ -961,15 +1040,11 @@ struct AgentSessionList: View {
     private var directoryActions: some View {
         #if os(iOS)
         if !archivedMode && !searchOpen {
-            HStack(spacing: 10) {
-                if let onTimeline {
-                    shortcut("时间线", "calendar.day.timeline.left",
-                             count: model.sessions.lazy.filter { $0.online && !$0.hidden && $0.state == .waiting }.count,
-                             action: onTimeline)
-                }
-                if let onBoard {
-                    shortcut("任务", "checklist", count: model.openTaskCount, action: onBoard)
-                }
+            if let onBoard { taskShortcut(action: onBoard) }
+            if let onTimeline {
+                shortcut("时间线", "calendar.day.timeline.left",
+                         count: model.sessions.lazy.filter { $0.online && !$0.hidden && $0.state == .waiting }.count,
+                         action: onTimeline)
             }
         }
         if navigation?.regularWidth != false || navigation?.rootTab != .agent {
@@ -1036,6 +1111,21 @@ struct AgentSessionList: View {
     @ViewBuilder
     private func directoryNotices(groupsEmpty: Bool) -> some View {
             if searchOpen {
+                #if os(iOS)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+                    searchFieldInput
+                    if !filter.isEmpty {
+                        Button { filter = ""; searchFocused = true } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
+                        }
+                        .chatPress(.icon).accessibilityLabel("清除搜索")
+                    }
+                }
+                .padding(.leading, 12).padding(.trailing, filter.isEmpty ? 12 : 0)
+                .frame(minHeight: 46)
+                .background(Theme.inset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                #else
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
                     searchFieldInput
@@ -1050,6 +1140,7 @@ struct AgentSessionList: View {
                 .padding(.horizontal, 9).frame(height: 32)
                 .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(searchFocused ? Theme.nexAgentAccent : Theme.nexAgentBorder, lineWidth: searchFocused ? 1.5 : 1))
+                #endif
             }
 
             if !searchError.isEmpty {
@@ -1162,6 +1253,17 @@ struct AgentSessionList: View {
             #endif
             if showArchive {
                 Button { archivedMode.toggle() } label: {
+                    #if os(iOS)
+                    HStack(spacing: 8) {
+                        Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox")
+                        Text(archivedMode ? "返回会话目录" : "已归档")
+                        if !archivedMode { Text("\(archivedCount)").monospacedDigit() }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.footnote.bold())
+                    }
+                    .font(.subheadline).foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 10).frame(minHeight: 48).contentShape(Rectangle())
+                    #else
                     HStack(spacing: 6) {
                         Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox").font(.system(size: 12))
                         Text(archivedMode ? "返回会话目录" : archivedCount > 0 ? "已归档 (\(archivedCount))" : "已归档").font(Theme.font(12))
@@ -1169,6 +1271,7 @@ struct AgentSessionList: View {
                     .foregroundStyle(Theme.nexAgentMuted)
                     .padding(.horizontal, 6).padding(.vertical, 6)
                     .contentShape(Rectangle())
+                    #endif
                 }
                 .buttonStyle(.plain)
             }
@@ -1709,7 +1812,11 @@ struct AgentSessionList: View {
     @ViewBuilder private var searchFieldInput: some View {
         let field = TextField("搜索会话标题或内容", text: $filter)
             .textFieldStyle(.plain)
+            #if os(iOS)
+            .font(.body).submitLabel(.search)
+            #else
             .font(Theme.font(12.5))
+            #endif
             .focused($searchFocused)
         #if os(macOS)
         field.onExitCommand { searchOpen = false; filter = "" }
@@ -1742,38 +1849,58 @@ struct AgentSessionList: View {
             HStack(spacing: 4) {
                 Button { activeFolded.toggle() } label: {
                     HStack(spacing: 5) {
+                        #if os(iOS)
+                        Image(systemName: activeFolded ? "chevron.right" : "chevron.down").font(.caption.bold()).frame(width: 14)
+                        Text(sectionTitle).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink)
+                        #else
                         Image(systemName: activeFolded ? "chevron.right" : "chevron.down").font(.system(size: 9, weight: .semibold))
                         Text(sectionTitle).font(Theme.font(11, weight: .semibold))
+                        #endif
                         if activeFolded {
                             switch indicator {
                             case .needsYou:
                                 Circle().fill(Theme.approval).frame(width: 6, height: 6).accessibilityLabel("有会话等你处理")
                             case .done:
+                                #if os(iOS)
+                                Circle().fill(Theme.success).frame(width: 7, height: 7).accessibilityLabel("有新结果")
+                                #else
                                 AgentResultDot()
+                                #endif
                             case .none:
                                 EmptyView()
                             }
                         }
                         Spacer()
+                        #if os(iOS)
+                        Text("\(headerCount)").font(.footnote).monospacedDigit()
+                        #else
                         Text("\(headerCount)").font(Theme.font(11)).monospacedDigit()
+                        #endif
                     }
+                    #if os(iOS)
+                    .frame(minHeight: 44)
+                    #endif
                     .foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6).padding(.vertical, 3).contentShape(Rectangle())
                 }
-                #if os(iOS)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-                #endif
                 .buttonStyle(.plain)
                 .accessibilityLabel(activeFolded ? "展开\(sectionTitle)" : "收起\(sectionTitle)")
+                #if os(iOS)
+                .accessibilityValue("\(headerCount) 个会话")
+                #endif
 
                 if let attention, attention.unread > 0 {
                     Button("全部已读") {
                         Task { await model.markAllSeen() }
                     }
+                    #if os(iOS)
+                    .font(.footnote.weight(.medium)).foregroundStyle(Theme.ink)
+                    .chatPress(.row)
+                    #else
                     .font(Theme.font(11))
                     .foregroundStyle(Theme.nexAgentMuted)
                     .padding(.horizontal, 6).padding(.vertical, 3)
                     .buttonStyle(.plain)
+                    #endif
                 }
             }
 
@@ -1792,7 +1919,11 @@ struct AgentSessionList: View {
                     let workerSub: String? = binding.map { b in
                         "协作 · 来自 \(leadSession.map { model.displayTitle(for: $0) } ?? b.run.title)"
                     }
+                    #if os(iOS)
+                    let ctx = workerSub ?? (teamSummary == nil ? CliSessions.projectLabel(session) : nil)
+                    #else
                     let ctx = (binding != nil || teamSummary != nil) ? nil : CliSessions.projectLabel(session)
+                    #endif
                     VStack(alignment: .leading, spacing: 1) {
                         row(
                             session,
@@ -1805,9 +1936,11 @@ struct AgentSessionList: View {
                             teamSummary: teamSummary,
                             section: "active"
                         )
+                        #if os(macOS)
                         if let workerSub {
                             Text(workerSub).font(Theme.font(11)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1).padding(.leading, 44).padding(.bottom, 2)
                         }
+                        #endif
                     }
                 }
             }
@@ -1822,7 +1955,11 @@ struct AgentSessionList: View {
         case .needsYou, .decide:
             return (Theme.approval, Theme.approval.opacity(selected ? 0.24 : 0.13), selected ? Theme.approval : .clear)
         case .done:
+            #if os(iOS)
+            return (Theme.success, Theme.successSoft, selected ? Theme.success : .clear)
+            #else
             return (Theme.attentionDone, Theme.attentionDone.opacity(selected ? 0.24 : 0.13), selected ? Theme.attentionDone : .clear)
+            #endif
         case .dispatched:
             return (
                 selected ? Theme.nexAgentAccent : Theme.nexAgentInk,
@@ -1848,12 +1985,21 @@ struct AgentSessionList: View {
                             Text(chip.filter.label)
                             Text("\(chip.count)").monospacedDigit()
                         }
+                        #if os(iOS)
+                        .font(.footnote.weight(isSelected ? .semibold : .medium))
+                        .padding(.horizontal, 3).padding(.vertical, 4)
+                        #else
                         .font(Theme.font(11, weight: isSelected ? .semibold : .medium))
+                        #endif
                         .foregroundStyle(style.fg)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(style.bg, in: Capsule())
                         .overlay(Capsule().strokeBorder(style.border, lineWidth: 1.2))
+                        #if os(iOS)
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                        #else
                         .contentShape(Capsule())
+                        #endif
                     }
                     .buttonStyle(.plain)
                     #if os(macOS)
@@ -1884,6 +2030,31 @@ struct AgentSessionList: View {
         let deviceNodeId = rendered.nodeId
         return directoryStack(spacing: 4) {
             if !single {
+                #if os(iOS)
+                HStack(spacing: 0) {
+                    Button { toggleNode(deviceNodeId) } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isClosed(deviceNodeId) ? "chevron.right" : "chevron.down")
+                                .font(.caption.bold()).foregroundStyle(Theme.muted).frame(width: 14)
+                            Circle().fill(group.device.online ? Theme.success : Theme.offline).frame(width: 7, height: 7)
+                            Text(group.device.name).font(.callout.weight(.semibold)).lineLimit(1)
+                            Text(group.device.online ? "\(group.count)" : "离线")
+                                .font(.footnote).monospacedDigit().foregroundStyle(Theme.muted)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.leading, 6).frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .chatPress(.row)
+                    .accessibilityValue(isClosed(deviceNodeId) ? "已折叠" : "已展开")
+                    if !archivedMode {
+                        Button { managingDevice = group.device.id } label: {
+                            Image(systemName: "slider.horizontal.3").foregroundStyle(Theme.muted)
+                        }
+                        .chatPress(.icon).accessibilityLabel("管理 \(group.device.name) 的项目")
+                    }
+                }
+                .foregroundStyle(Theme.ink)
+                #else
                 HStack(spacing: 6) {
                     Button { toggleNode(deviceNodeId) } label: {
                         Image(systemName: isClosed(deviceNodeId) ? "chevron.right" : "chevron.down")
@@ -1903,6 +2074,7 @@ struct AgentSessionList: View {
                             .help("管理项目")
                     }
                 }
+                #endif
             }
             if single || !isClosed(deviceNodeId) {
                 #if os(iOS)
@@ -1950,7 +2122,11 @@ struct AgentSessionList: View {
                                     } label: {
                                         HStack(spacing: 5) {
                                             Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                                            #if os(iOS)
+                                            Text("历史协作 \(count)").font(.footnote.weight(.medium)).frame(minHeight: 44)
+                                            #else
                                             Text("历史协作 \(count)").font(Theme.font(11.5, weight: .medium))
+                                            #endif
                                             Spacer()
                                         }
                                         .foregroundStyle(Theme.nexAgentMuted)
@@ -1977,7 +2153,11 @@ struct AgentSessionList: View {
                                 } label: {
                                     HStack(spacing: 5) {
                                         Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                                        #if os(iOS)
+                                        Text("更早 \(renderedFolder.olderCount)").font(.footnote).frame(minHeight: 44)
+                                        #else
                                         Text("更早 \(renderedFolder.olderCount)").font(Theme.font(11.5))
+                                        #endif
                                         Spacer()
                                     }
                                     .foregroundStyle(Theme.nexAgentMuted)
@@ -2003,8 +2183,12 @@ struct AgentSessionList: View {
             Button { toggleNode(folderNodeId) } label: {
                 HStack(spacing: 8) {
                     Image(systemName: isClosed(folderNodeId) ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                    Text(folder.label).font(Theme.font(15, weight: .semibold)).lineLimit(1)
+                        .font(.caption.bold()).foregroundStyle(Theme.nexAgentMuted).frame(width: 14)
+                    Text(folder.label).font(.subheadline.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                    if query.isEmpty {
+                        Text("\(folder.sessions.count)").font(.footnote).monospacedDigit()
+                            .foregroundStyle(Theme.muted).lineLimit(1)
+                    }
                 }
                 .foregroundStyle(Theme.nexAgentInk)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
@@ -2036,7 +2220,7 @@ struct AgentSessionList: View {
                 .accessibilityLabel("在 \(folder.label) 中新建会话")
                 #else
                 Button { onNew(group.device.id, folder.cwd) } label: {
-                    Image(systemName: "plus").font(.system(size: 15)).frame(width: 44, height: 44)
+                    Image(systemName: "plus").font(.body.weight(.medium)).frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(Theme.nexAgentMuted)
@@ -2052,13 +2236,15 @@ struct AgentSessionList: View {
                         Label("隐藏项目", systemImage: "eye.slash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis").font(.system(size: 12.5))
-                        #if os(iOS)
+                    #if os(iOS)
+                    Image(systemName: "ellipsis").font(.body.weight(.medium))
                         .frame(width: 44, height: 44)
-                        #else
-                        .frame(width: 26, height: 26)
-                        #endif
                         .contentShape(Rectangle())
+                    #else
+                    Image(systemName: "ellipsis").font(.system(size: 12.5))
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                    #endif
                 }
                 #if os(macOS)
                 .menuStyle(.borderlessButton)
@@ -2291,6 +2477,194 @@ struct AgentSessionList: View {
         } label: { Label("查看会话 ID", systemImage: "number") }
     }
 
+    #if os(iOS)
+    private struct PhoneStatus {
+        let text: String
+        let color: Color
+        var marked = true
+    }
+
+    private func phoneStatus(
+        badge: CliAttentionBadge?, tone: CliTone, failed: Bool, waitingLabel: String,
+        team: (working: Int, paused: Bool)?
+    ) -> PhoneStatus {
+        switch badge {
+        case .tag(let text, let emphasis):
+            let color: Color = switch emphasis {
+            case .danger: Theme.danger
+            case .warn, .done: Theme.nexAgentWarn // A question still expects a reply.
+            case .bot: Theme.ink
+            case .muted: Theme.muted
+            }
+            return PhoneStatus(text: text, color: color)
+        case .doneDot: return PhoneStatus(text: "有新结果", color: Theme.success)
+        case nil: break
+        }
+        if tone == .waiting { return PhoneStatus(text: waitingLabel, color: Theme.nexAgentWarn) }
+        if failed { return PhoneStatus(text: "失败", color: Theme.danger) }
+        if let team, team.working > 0 { return PhoneStatus(text: "\(team.working) 个 Agent 协作中", color: Theme.ink) }
+        if team?.paused == true { return PhoneStatus(text: "协作已暂停", color: Theme.nexAgentWarn) }
+        if tone == .running { return PhoneStatus(text: "运行中", color: Theme.ink) }
+        return PhoneStatus(text: tone == .offline ? "电脑离线" : tone == .stopped ? "已停止" : "空闲",
+                           color: Theme.muted, marked: false)
+    }
+
+    private func phoneAccount(_ session: CliSession) -> String? {
+        guard let accounts = model.device(session.deviceId)?.accounts,
+              accounts.lazy.filter({ $0.engine == session.engine }).prefix(2).count == 2,
+              let account = resolveCliAccount(accounts, engine: session.engine,
+                                             preferredId: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId),
+              !account.isDefault else { return nil }
+        return account.name
+    }
+
+    private struct PhoneSessionLabel: View {
+        struct Identity: Hashable {
+            let owner: ObjectIdentifier
+            let key: CliSessionKey
+            let account: String?
+        }
+
+        let model: CliAgentsModel
+        let session: CliSession
+        let title: String
+        let status: PhoneStatus
+        let tone: CliTone
+        let metadata: String
+        let snippet: String?
+        let asked: Int
+        let history: Bool
+        let selected: Bool
+        @Environment(\.dynamicTypeSize) private var typeSize
+        @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 34
+        @State private var recent: String?
+
+        // Exclude pasted blocks, media tickets and possible credentials before cleaning Markdown.
+        private static let privateText = try! NSRegularExpression(
+            pattern: #"(?i)\x60{3}|<[^>]+>|://|/api/|[?&]\w+=|[A-Za-z0-9_+/=-]{28,}|(?:authorization|bearer|cookie|password|passwd|secret|token|api[_ -]?key|private[_ -]?key)\b|密码|口令|令牌|密钥|验证码|私钥|凭据|凭证"#)
+
+        private func preview(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let sample = String(raw.prefix(360)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sample.isEmpty, !sample.hasPrefix("[NexAgent"), !sample.hasPrefix("<"),
+                  !sample.hasPrefix("$ "), !sample.hasPrefix("{"),
+                  Self.privateText.firstMatch(in: sample, range: NSRange(sample.startIndex..., in: sample)) == nil,
+                  !CliTranscript.isInterruptRecord(sample), !CliTranscript.isCommandRecord(sample) else { return nil }
+            let text = AgentTimelineBuilder.cleanPreview(sample, maxChars: 96)
+            return text.isEmpty || text == title || text == status.text ? nil : text
+        }
+
+        // Sample only on appearance or directory changes. Reading the observable transcript
+        // dictionary in body would subscribe every visible row to every streaming delta.
+        private func readSnapshot() {
+            let snapshot = model.transcript(session.key)
+            for item in snapshot.items.suffix(16).reversed() {
+                switch item.kind {
+                case .assistant:
+                    guard item.replyPhase == "final" || (item.replyPhase == nil && snapshot.view == "conversation") else { continue }
+                case .user:
+                    guard !item.queued || item.queuedByUser == true else { continue }
+                    if item.text.isEmpty && !item.images.isEmpty {
+                        recent = "图片消息"
+                        return
+                    }
+                default: continue
+                }
+                if let line = preview(item.text) {
+                    recent = line
+                    return
+                }
+            }
+            recent = nil
+        }
+
+        private var detail: String? {
+            if let snippet, !snippet.isEmpty {
+                let sample = String(snippet.prefix(360))
+                return Self.privateText.firstMatch(in: sample, range: NSRange(sample.startIndex..., in: sample)) == nil
+                    ? sample : "正文匹配"
+            }
+            if asked > 0, let request = model.requests.pending(session.key, now: model.now).last?.view {
+                switch request.kind {
+                case .question: return preview(request.questions?.first?.question) ?? preview(request.summary) ?? "等待回答"
+                case .permission: return "请求操作权限"
+                case .secretFill, .secretReveal: return "需要安全确认"
+                }
+            }
+            let dispatch = model.attention?.byKey[session.key]?.dispatch
+            if dispatch?.status == .needsUser, let question = preview(dispatch?.question) { return question }
+            if tone == .waiting, let reason = preview(session.waitingFor) { return reason }
+            if let recent, recent != title { return recent }
+            if let task = preview(dispatch?.title) { return task }
+            return metadata.isEmpty ? preview(session.model) : nil
+        }
+
+        private var avatar: some View {
+            AgentEngineIcon(engine: session.engine, tone: tone, size: min(iconSize, 42), showStatusDot: false)
+                .overlay(alignment: .bottomTrailing) {
+                    if status.marked {
+                        Circle().fill(status.color).frame(width: 10, height: 10)
+                            .overlay(Circle().stroke(selected ? Theme.nexAgentSelected : Theme.canvas, lineWidth: 2))
+                            .offset(x: 2, y: 2)
+                    }
+                }
+                .accessibilityHidden(true)
+        }
+
+        private func previewLine(_ text: String) -> some View {
+            Text(verbatim: text).font(.subheadline).foregroundStyle(Theme.muted)
+                .lineLimit(typeSize.isAccessibilitySize || snippet != nil ? 2 : 1)
+        }
+
+        var body: some View {
+            let large = typeSize >= .xxLarge
+            let top = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+                            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+            let time = CliBoard.relativeTime(session.lastActivityAt, now: model.now)
+            let line = detail
+            let inline = metadata.isEmpty && snippet == nil && !large
+            HStack(alignment: .top, spacing: 12) {
+                avatar.padding(.top, 3)
+                VStack(alignment: .leading, spacing: 4) {
+                    top {
+                        Text(title).font(.callout.weight(.semibold))
+                            .foregroundStyle(history ? Theme.muted : Theme.ink)
+                            .lineLimit(large ? 3 : 1)
+                            .frame(minWidth: large ? 0 : 82, maxWidth: .infinity, alignment: .leading)
+                        if !time.isEmpty {
+                            Text(time).font(.caption).monospacedDigit().foregroundStyle(Theme.muted)
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                        }
+                    }
+                    top {
+                        if tone != .idle || status.marked || (line == nil && metadata.isEmpty) {
+                            Text(status.text).font(.footnote.weight(.medium)).foregroundStyle(status.color)
+                                .lineLimit(large ? 2 : 1).layoutPriority(1)
+                        }
+                        if !metadata.isEmpty {
+                            Text(metadata).font(.footnote).foregroundStyle(Theme.muted)
+                                .lineLimit(large ? 2 : 1)
+                        } else if inline, let line {
+                            previewLine(line)
+                        }
+                    }
+                    if !inline, let line { previewLine(line) }
+                }
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.leading, 6).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+            .contentShape(Rectangle())
+            .accessibilityLabel("\(title)，\(agentName(session.engine))，\(status.text)")
+            .accessibilityValue([metadata, time, line ?? ""].filter { !$0.isEmpty }.joined(separator: "，"))
+            .privacySensitive()
+            .onAppear(perform: readSnapshot)
+            .onChange(of: session.lastActivityAt) { _, _ in readSnapshot() }
+            .onChange(of: status.text) { _, _ in readSnapshot() }
+        }
+    }
+
+    #endif
     private func row(
         _ session: CliSession,
         asked: Int,
@@ -2316,6 +2690,54 @@ struct AgentSessionList: View {
         let title = model.displayTitle(for: session)
         let attentionView = model.attention?.byKey[session.key]
         let badge = attentionView.flatMap { CliAttention.badge(for: $0, asked: asked) }
+        #if os(iOS)
+        let branchNodeId = "branch:\(session.key)"
+        let isSelected = selected == session.key
+        let status = phoneStatus(badge: badge, tone: effectiveTone, failed: failedWorker,
+                                 waitingLabel: waitingLabel, team: teamSummary)
+        let role = activeSection || byTime ? nil : binding?.worker.role
+        let metadata = [phoneAccount(session), role, context].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let indent = CGFloat(min(depth, 4)) * (typeSize.isAccessibilitySize ? 6 : 12)
+        let styled = HStack(spacing: 0) {
+            Button { onSelect(session.key) } label: {
+                PhoneSessionLabel(
+                    model: model, session: session, title: title, status: status, tone: effectiveTone,
+                    metadata: metadata, snippet: query.isEmpty ? nil : snippet, asked: asked,
+                    history: historyStyle, selected: isSelected
+                )
+                .id(PhoneSessionLabel.Identity(owner: ObjectIdentifier(model), key: session.key,
+                                               account: model.workbenchMeta[session.key]?.activeAccountId ?? session.accountId))
+            }
+            .chatPress(.row)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            if hasChildren {
+                Button { toggleNode(branchNodeId) } label: {
+                    Image(systemName: isClosed(branchNodeId) ? "chevron.right" : "chevron.down")
+                        .font(.footnote.bold()).foregroundStyle(Theme.muted)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .chatPress(.icon)
+                .accessibilityLabel(isClosed(branchNodeId) ? "展开子会话" : "收起子会话")
+            }
+            if !CliLaunches.isLaunchKey(session.key) {
+                Menu {
+                    sessionMenuItems(for: session, section: section)
+                } label: {
+                    Image(systemName: "ellipsis").font(.body.weight(.medium)).foregroundStyle(Theme.muted)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("\(title) 的操作")
+            }
+        }
+        .background(isSelected ? Theme.nexAgentSelected : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.leading, indent)
+        .overlay(alignment: .leading) {
+            if depth > 0 {
+                Rectangle().fill(Theme.hairline).frame(width: 1)
+                    .padding(.leading, indent - 4).allowsHitTesting(false)
+            }
+        }
+        #else
         let status: String = {
             switch badge {
             case .tag(let text, _): return text
@@ -2325,11 +2747,9 @@ struct AgentSessionList: View {
         }()
         let branchNodeId = "branch:\(session.key)"
         let isSelected = selected == session.key
-        #if os(macOS)
         let isHovered = hoveredSession == session.key
         let showMenu = isHovered || isSelected
         let rowAnchor = PeekAnchor(key: session.key, section: section)
-        #endif
         let styled = VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 if hasChildren {
@@ -2337,39 +2757,25 @@ struct AgentSessionList: View {
                         Image(systemName: isClosed(branchNodeId) ? "chevron.right" : "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(Theme.nexAgentMuted)
-                            #if os(iOS)
-                            .frame(width: 34, height: 44)
-                            #else
                             .frame(width: 16, height: 16)
-                            #endif
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(isClosed(branchNodeId) ? "展开子会话" : "收起子会话")
                 } else {
-                    #if os(iOS)
-                    Color.clear.frame(width: 34, height: 44)
-                    #else
                     Color.clear.frame(width: 16, height: 16)
-                    #endif
                 }
 
                 Button {
-                    #if os(macOS)
                     if !CliLaunches.isLaunchKey(session.key) {
                         focusedListTarget = .row(rowAnchor)
                     }
-                    #endif
                     onSelect(session.key)
                 } label: {
                     HStack(spacing: 7) {
                         AgentEngineIcon(engine: session.engine, tone: effectiveTone, size: 18, failed: failedWorker)
                         Text(title)
-                            #if os(iOS)
-                            .font(Theme.font(15, weight: isSelected ? .semibold : .regular))
-                            #else
                             .font(Theme.font(13, weight: isSelected ? .semibold : .regular))
-                            #endif
                             .foregroundStyle(historyStyle ? Theme.nexAgentMuted : Theme.nexAgentInk).lineLimit(1)
                         if let role = binding?.worker.role, !role.isEmpty, !activeSection, !waiting, !failedWorker {
                             Text(role)
@@ -2404,21 +2810,15 @@ struct AgentSessionList: View {
                             CliChip(text: "失败", tone: .stopped, customColor: Theme.danger).fixedSize()
                         }
                     }
-                    #if os(iOS)
-                    .frame(minHeight: 44)
-                    #endif
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                #if os(macOS)
                 .focusable(!CliLaunches.isLaunchKey(session.key))
                 .focusEffectDisabled()
                 .focused($focusedListTarget, equals: .row(rowAnchor))
-                #endif
                 .accessibilityLabel("\(title)，\(agentName(session.engine))，\(status)")
 
                 if !CliLaunches.isLaunchKey(session.key) {
-                    #if os(macOS)
                     Menu {
                         sessionMenuItems(for: session, section: section)
                     } label: {
@@ -2434,18 +2834,6 @@ struct AgentSessionList: View {
                     .opacity(showMenu ? 1 : 0)
                     .allowsHitTesting(showMenu)
                     .accessibilityLabel("\(title) 的操作")
-                    #else
-                    Menu {
-                        sessionMenuItems(for: session, section: section)
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("\(title) 的操作")
-                    #endif
                 }
             }
             if let snippet, !snippet.isEmpty {
@@ -2458,24 +2846,14 @@ struct AgentSessionList: View {
         }
         .padding(.leading, CGFloat(min(depth, 6) * 14) + 6)
         .padding(.trailing, 6)
-        #if os(iOS)
-        .frame(minHeight: 42)
-        .padding(.vertical, 3)
-        #else
         .padding(.vertical, 5.5)
-        #endif
         .background {
-            #if os(macOS)
             let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
             if isSelected {
                 shape.fill(Color.clear).raisedSurface(shape, fill: Theme.nexAgentSurface)
             } else if isHovered {
                 shape.fill(Theme.hoverLens)
             }
-            #else
-            RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
-                .fill(isSelected ? Theme.nexAgentSelected : .clear)
-            #endif
         }
         .overlay(alignment: .leading) {
             if depth > 0 {
@@ -2485,14 +2863,13 @@ struct AgentSessionList: View {
                     .padding(.leading, CGFloat(min(depth, 6) * 14) - 2)
             }
         }
-        #if os(macOS)
         .onHover { inside in
             if inside { hoveredSession = session.key }
             else if hoveredSession == session.key { hoveredSession = nil }
         }
-        #endif
         .opacity(model.isArchived(session) ? 0.65 : historyStyle ? 0.78 : 1)
         .help("\(agentName(session.engine)) · \(CliSessions.statusLabel(session))")
+        #endif
 
         return applyRowInteractions(styled, session: session, bots: bots, section: section)
     }
