@@ -237,8 +237,7 @@ struct LoginView: View {
             content()
                 .padding(.horizontal, 12).frame(height: 44)
                 .background(active ? Theme.card : Theme.inset, in: shape)
-                .overlay(shape.strokeBorder(active ? Theme.brand : Theme.hairline, lineWidth: active ? 1.2 : 0.5))
-                .overlay(shape.stroke(active ? Theme.brandSoft : Color.clear, lineWidth: 3))
+                .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.5))
         }
     }
 }

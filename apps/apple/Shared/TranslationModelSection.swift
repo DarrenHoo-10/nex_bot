@@ -4,7 +4,6 @@ import NexClientKit
 struct TranslationModelSection: View {
     let workspace: WorkspaceStore
     var active = true
-    var summary = false
     @State private var settings: CliTranslationSettings?
     @State private var viewedProvider = ""
     @State private var pickerOpen = false
@@ -20,7 +19,7 @@ struct TranslationModelSection: View {
 
     private var selectedAvailable: Bool {
         guard let choice = settings?.selection, let selected = providers.first(where: { $0.id == choice.connectionId }) else { return false }
-        return (!summary || settings?.available == true) && (selected.models?.contains(choice.model) ?? true)
+        return selected.models?.contains(choice.model) ?? true
     }
 
     private var status: String {
@@ -41,7 +40,7 @@ struct TranslationModelSection: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(summary ? "会话摘要模型" : "翻译服务").font(.subheadline.weight(.semibold))
+                Text("翻译服务").font(.subheadline.weight(.semibold))
                 Spacer()
                 Text(status).font(.caption).foregroundStyle(Theme.muted)
             }
@@ -56,7 +55,7 @@ struct TranslationModelSection: View {
                     let value = settings.selection?.connectionId == provider.id && selectedAvailable ? settings.selection?.model ?? "" : ""
                     let source = ModelSource(cacheKey: "\(ModelCatalogCache.key(workspace, provider: provider.provider, endpoint: provider.endpoint, secret: ""))|\(provider.id)",
                                              fetch: { try await workspace.listModels(connectionID: provider.id) })
-                    ModelPickerField(label: summary ? "选择会话摘要模型" : "选择翻译模型", value: value, models: provider.models, source: source,
+                    ModelPickerField(label: "选择翻译模型", value: value, models: provider.models, source: source,
                                      disabled: saving, allowCustom: false, names: provider.names, isOpen: $pickerOpen) { model in
                         guard !model.isEmpty else { return }
                         Task { await save(.init(connectionId: provider.id, model: model)) }
@@ -66,7 +65,7 @@ struct TranslationModelSection: View {
                     Text("请先连接模型").font(.caption).foregroundStyle(Theme.muted)
                 }
                 if settings.selection != nil {
-                    Button(summary ? "不使用" : "关闭翻译") { Task { await save(nil) } }.disabled(saving)
+                    Button("关闭翻译") { Task { await save(nil) } }.disabled(saving)
                 }
             }
             if !error.isEmpty {
@@ -79,15 +78,10 @@ struct TranslationModelSection: View {
         }
     }
 
-    private func readSettings() async throws -> CliTranslationSettings {
-        if summary { return try await workspace.client.cliTranslationSettings(summary: true) }
-        return try await workspace.cliTranslationSettings()
-    }
-
     private func load() async {
         error = ""
         do {
-            let value = try await readSettings()
+            let value = try await workspace.cliTranslationSettings()
             if !Task.isCancelled { settings = value }
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
@@ -100,13 +94,9 @@ struct TranslationModelSection: View {
         error = ""
         defer { saving = false }
         do {
-            if summary {
-                self.settings = try await workspace.client.saveCliTranslationSettings(selection, version: settings.version, summary: true)
-            } else {
-                self.settings = try await workspace.saveCliTranslationSettings(selection, version: settings.version)
-            }
+            self.settings = try await workspace.saveCliTranslationSettings(selection, version: settings.version)
         } catch {
-            if let latest = try? await readSettings() { self.settings = latest }
+            if let latest = try? await workspace.cliTranslationSettings() { self.settings = latest }
             self.error = error.localizedDescription
         }
     }

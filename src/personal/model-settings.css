@@ -113,7 +113,7 @@
 }
 .model-settings .preferences-section-heading h3 svg { color: var(--muted-foreground); }
 .rk-workspace .model-settings .memory-models { border-bottom: 1px solid var(--border); }
-.memory-model-fields, .model-service-grid {
+.memory-model-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px;
@@ -183,7 +183,7 @@
   .model-settings .provider-model-info { flex-direction: column; align-items: stretch; gap: 4px; }
 }
 @container model-settings (max-width: 540px) {
-  .memory-model-fields, .model-service-grid, .model-settings .preferences-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .memory-model-fields, .model-settings .preferences-form-grid { grid-template-columns: minmax(0, 1fr); }
   .memory-model-fields { gap: 14px; }
   .model-settings-tabs { margin-bottom: 16px; }
   .rk-workspace .model-settings-tabs button { min-height: 40px; gap: 5px; }

@@ -164,7 +164,7 @@
 .na-stats svg[role="slider"] { -webkit-tap-highlight-color: transparent; }
 .na-stats svg[role="slider"][data-pointer-focus]:focus { outline: none; }
 .na-stats svg[role="slider"]:focus:not([data-pointer-focus]),
-.na-stats :is(button, select, summary):focus-visible {
+.na-stats :is(button, summary):focus-visible {
   outline: 2px solid var(--na-accent);
   outline-offset: 2px;
 }
@@ -324,8 +324,6 @@
 }
 .na-stats .na-stats-select-trigger:focus-visible {
   outline: 0;
-  border-color: var(--na-accent);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--na-accent) 18%, transparent);
 }
 .na-stats-select-icon {
   display: inline-flex;
@@ -459,7 +457,6 @@
   flex: none;
 }
 .na-stats-select-search:focus-within {
-  border-color: color-mix(in srgb, var(--na-accent) 60%, var(--na-line));
   background: var(--na-paper);
 }
 .na-stats-select-search input {

@@ -1049,7 +1049,7 @@ struct AgentSessionList: View {
                 }
                 .padding(.horizontal, 9).frame(height: 32)
                 .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(searchFocused ? Theme.nexAgentAccent : Theme.nexAgentBorder, lineWidth: searchFocused ? 1.5 : 1))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
             }
 
             if !searchError.isEmpty {

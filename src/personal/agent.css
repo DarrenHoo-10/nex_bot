@@ -148,8 +148,7 @@ input, textarea, select, .nb-select-trigger {
   outline: none;
 }
 input:focus, textarea:focus, select:focus, .nb-select-trigger:focus-visible {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: none;
 }
 textarea { resize: vertical; line-height: 1.65; }
 h1, h2, p { margin-top: 0; }
@@ -800,10 +799,6 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   max-width: 820px;
   margin: auto;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-.composer.ds-composer-card:focus-within {
-  border-color: var(--border);
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
 }
 .composer textarea {
   border: 0;

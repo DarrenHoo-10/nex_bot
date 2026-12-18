@@ -78,7 +78,7 @@ struct RoutineSentenceView: View {
                     .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(fieldFocused ? Theme.borderStrong : Theme.border, lineWidth: 1)
+                            .strokeBorder(Theme.border, lineWidth: 1)
                     )
                     .accessibilityLabel("用一句话写定时任务")
                     #if os(iOS)

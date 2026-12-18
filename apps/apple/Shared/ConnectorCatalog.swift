@@ -139,7 +139,7 @@ struct ConnectorCatalogSearch: View {
         }
         .font(.subheadline).padding(.horizontal, 10).frame(minHeight: 38)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(focused ? Theme.brand : Theme.borderStrong).allowsHitTesting(false) }
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.borderStrong).allowsHitTesting(false) }
     }
 }
 

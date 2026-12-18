@@ -179,17 +179,9 @@ struct AgentDetailView: View {
             }
         }
 
-        VStack(alignment: .leading, spacing: 0) {
-            let routines = state?.routines(botID: botID) ?? []
-            if routines.isEmpty {
-                title("定时任务")
-                HStack {
-                    Text("暂无定时任务").font(.footnote).foregroundStyle(Theme.muted)
-                    Spacer()
-                }
-                .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 10)
-                .cardStyle(radius: IOSToneRadius.lg)
-            } else {
+        let routines = state?.routines(botID: botID) ?? []
+        if !routines.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
                 title("定时任务")
                 VStack(spacing: 0) {
                     ForEach(Array(routines.enumerated()), id: \.element.id) { index, routine in

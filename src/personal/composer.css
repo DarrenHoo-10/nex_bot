@@ -154,7 +154,7 @@
   outline: none;
   box-shadow: none;
 }
-.rk-workspace .routine-sentence-field > input:focus-visible { border-color: var(--border-hover, var(--ring)); box-shadow: 0 0 0 3px var(--wash); }
+.rk-workspace .routine-sentence-field > input:focus-visible { outline: none; }
 .rk-workspace .routine-sentence-field > input::placeholder { color: var(--muted-foreground); }
 /* The marked copy sits under the field: same metrics, its text invisible, the time tinted. */
 .rk-workspace .routine-sentence-mirror {

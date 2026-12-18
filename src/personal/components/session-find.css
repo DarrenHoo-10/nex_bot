@@ -31,11 +31,6 @@
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28);
 }
 
-.session-find:focus-within {
-  border-color: var(--na-accent, var(--primary, #176643));
-  box-shadow: 0 10px 28px rgba(17, 32, 27, 0.14), 0 0 0 2px color-mix(in srgb, var(--na-accent, var(--primary, #176643)) 18%, transparent);
-}
-
 .session-find-icon {
   color: var(--na-muted, var(--muted-foreground, #52685a));
   margin-right: 4px;

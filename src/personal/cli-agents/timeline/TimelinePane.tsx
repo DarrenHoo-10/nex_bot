@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronLeft, ChevronRight, Sparkles } from "lucide-react";
+import { ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import type { CliSessionKey } from "../../../../shared/cli-agents";
 import { shanghaiDate, type CliTimeline } from "../../../../shared/cli-timeline";
@@ -18,7 +18,7 @@ const memory: { range: TimelineRange; expanded: Set<string>; view?: { key: strin
 };
 
 /** `names` carries the session list's titles and nesting, so a worker reads as it does there and sits under its lead. */
-export function TimelinePane({ stream, names, onSelect, onBack, onModelSettings }: {
+export function TimelinePane({ stream, names, onSelect, onBack }: {
   stream: CliStream; names?: ReadonlyMap<CliSessionKey, RowName>; onSelect(key: CliSessionKey): void; onBack(): void; onModelSettings?(): void;
 }) {
   const [range, setRange] = useState<TimelineRange>(memory.range);
@@ -169,10 +169,6 @@ export function TimelinePane({ stream, names, onSelect, onBack, onModelSettings 
           <button type="button" aria-label="往后 6 小时" onClick={() => scroller.current?.scrollBy({ left: 6 * HOUR_PX, behavior: "smooth" })}><ChevronRight size={15} /></button>
         </div>}
         <RangePicker range={range} label={win.label} now={clock} onChange={choose} />
-        {data?.summaryModel !== undefined && <button type="button" className="tl-summary-pill" data-on={data.summaryModel ? "1" : "0"} onClick={onModelSettings}
-          title={data.summaryModel ? "会话摘要模型：" + data.summaryModel : "在模型设置里选择会话摘要模型"}>
-          <Sparkles size={13} aria-hidden /><span>会话摘要</span>{data.summaryModel && <em>{data.summaryModel}</em>}
-        </button>}
       </div>
     </header>
     {error && data && <div className="tl-banner" role="alert">{error}<button type="button" onClick={() => setRefresh(n => n + 1)}>重试</button></div>}

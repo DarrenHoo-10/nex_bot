@@ -56,15 +56,12 @@ struct ModelSettingsSections<Providers: View>: View {
                 VStack(alignment: .leading, spacing: 16) {
                     TranslationModelSection(workspace: workspace, active: active)
                     Divider()
-                    SummaryModelSection(workspace: workspace, active: active)
-                    Divider()
                     ImageModelSection(workspace: workspace, active: active).id(providerScope)
                 }
             }
             #else
             MemorySettingsSection(workspace: workspace, active: active).padding(14).cardStyle()
             TranslationModelSection(workspace: workspace, active: active)
-            SummaryModelSection(workspace: workspace, active: active)
             ImageModelSection(workspace: workspace).id(providerScope)
             #endif
         }

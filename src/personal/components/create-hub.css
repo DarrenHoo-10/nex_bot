@@ -547,8 +547,7 @@
 .create-hub-input:focus,
 .create-hub-textarea:focus {
   background: var(--hub-input-focus-bg);
-  border-color: color-mix(in srgb, var(--hub-brand) 65%, transparent);
-  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--hub-brand) 16%, transparent);
+  outline: none;
 }
 
 .create-hub-input::placeholder,

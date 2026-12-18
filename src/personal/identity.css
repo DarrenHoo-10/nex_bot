@@ -82,9 +82,9 @@
 .rk-workspace .bot-identity-link.bot-name-link { color: var(--foreground); font-weight: 500; }
 .rk-workspace .bot-identity-link:hover { color: var(--foreground); }
 .rk-workspace .bot-identity-editor input { display: block; width: 100%; box-sizing: border-box; padding: 8px 12px; color: var(--foreground); background: var(--background); border: 1px solid var(--border); border-radius: 10px; font: inherit; font-size: 13px; line-height: 1.5; }
-.rk-workspace .bot-identity-editor input:focus { outline: 2px solid #3566ed; outline-offset: 1px; }
+.rk-workspace .bot-identity-editor input:focus { outline: none; }
 .rk-workspace .bot-identity-editor textarea { display: block; width: 100%; box-sizing: border-box; min-height: 130px; max-height: 360px; resize: vertical; padding: 10px 12px; color: var(--foreground); background: var(--background); border: 1px solid var(--border); border-radius: 10px; font: inherit; font-size: 13px; line-height: 1.7; }
-.rk-workspace .bot-identity-editor textarea:focus { outline: 2px solid #3566ed; outline-offset: 1px; }
+.rk-workspace .bot-identity-editor textarea:focus { outline: none; }
 .rk-workspace .bot-identity-editor .actions { margin-top: 10px; }
 .rk-workspace .routine-list { display: grid; gap: 12px; }
 .rk-workspace .routine-row { padding: 16px; min-width: 0; border-radius: 12px; background: var(--secondary); }

@@ -30,8 +30,6 @@
 button.nb-select-trigger:enabled:hover { border-color: var(--border-hover, var(--ring)); }
 button.nb-select-trigger:enabled:focus-visible {
   outline: none;
-  border-color: var(--brand);
-  box-shadow: 0 0 0 3px var(--brand-soft);
 }
 button.nb-select-trigger[aria-invalid="true"]:enabled {
   border-color: var(--destructive);

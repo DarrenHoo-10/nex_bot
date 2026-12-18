@@ -61,10 +61,11 @@
 .rk-workspace .icon-button:hover:not(:disabled) { background: var(--wash); }
 
 /* ---------- Focus: double ring in the accent ---------- */
-.rk-workspace :is(button, input, textarea, select, summary, [tabindex]):focus-visible {
+.rk-workspace :is(button, summary, [tabindex]):focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--brand), 0 0 0 6px color-mix(in srgb, var(--brand) 18%, transparent);
 }
+.rk-workspace :is(input, textarea, select):focus-visible { outline: none; box-shadow: none; }
 
 /* ---------- Sidebar: opaque sand, recessed search, raised selection ---------- */
 .rk-workspace .contact-sidebar {
@@ -83,7 +84,7 @@
 .rk-workspace .sidebar-search:focus-within {
   background: var(--card);
   border-color: transparent;
-  box-shadow: 0 0 0 0.5px var(--border-hover), 0 0 0 4px var(--wash);
+  box-shadow: var(--recessed);
 }
 .rk-workspace .sidebar-search input { font-size: 13px; }
 /* The field's own ring (above) shows focus; the global focus ring would draw a second one inside it. */
@@ -194,10 +195,6 @@
   border-radius: 22px;
   box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
   transition: box-shadow 200ms var(--ease-out);
-}
-.rk-workspace .composer:focus-within {
-  border-color: transparent;
-  box-shadow: 0 0 0 0.5px var(--border-hover), 0 0 0 4px var(--wash), var(--shadow-card);
 }
 .rk-workspace .composer .send:not(:disabled):not(.stop) {
   background: var(--primary);
@@ -705,9 +702,6 @@
 .na-stage .cli-app .na-message-box {
   border-color: transparent;
   box-shadow: 0 0 0 0.5px var(--border-strong), var(--shadow-card);
-}
-.na-stage .cli-app .na-message-box:focus-within {
-  box-shadow: 0 0 0 0.5px var(--border-hover), 0 0 0 4px var(--wash), var(--shadow-card);
 }
 .na-stage .cli-app .na-message-box button.primary:disabled,
 .rk-workspace .composer .send:disabled {
