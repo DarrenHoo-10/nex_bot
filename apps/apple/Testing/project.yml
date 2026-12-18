@@ -31,14 +31,18 @@ targetTemplates:
         buildPhase: resources
       - path: ../Shared/RoleAvatarOptions.swift
       - path: ../Shared/Theme.swift
+      - path: ../Shared/LucideIcons.swift
       - path: ../Shared/AppAppearance.swift
       - path: ../Shared/AppFonts.swift
       - path: ../Shared/Glass.swift
       - path: ../Shared/MessageComposerAppearance.swift
+      - path: ../Shared/PastedTextCards.swift
+      - path: ../Shared/TranscriptFollow.swift
       - path: ../Shared/DictationButton.swift
       - path: ../Shared/DictationMicrophone.swift
       - path: ../Shared/DictationOverlay.swift
       - path: ../Shared/ChatMarkdownBlocks.swift
+      - path: ../Shared/ChatAnimatedImage.swift
       - path: ../Shared/CodeBlockView.swift
       - path: ../Shared/MarkdownText.swift
       - path: ../Shared/ToolStepDetailView.swift
@@ -63,6 +67,7 @@ targetTemplates:
       - path: ../Shared/AgentMessageTimeline.swift
       - path: ../Shared/AgentTeamViews.swift
       - path: ../Shared/AgentWorkbenchInspector.swift
+      - path: ../Shared/CliAccountViews.swift
       - path: ../Shared/ChatSkillPicker.swift
       - path: ../Shared/AgentImages.swift
       - path: ../Shared/ImageClipboard.swift
@@ -125,6 +130,7 @@ targets:
       - path: ../NexBotiOS/ApprovalCard.swift
       - path: ../NexBotiOS/ChatModelSheet.swift
       - path: ../NexBotiOS/FormParts.swift
+      - path: ../NexBotiOS/Navigation.swift
       - path: ../NexBotiOS/ParitySupport.swift
       - path: ../NexBotiOS/PhoneTaskList.swift
       - path: ../Shared/PlushTabIcon.swift
