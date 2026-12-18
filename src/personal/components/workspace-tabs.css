@@ -67,7 +67,8 @@
 
 /* ---------- Mobile bottom tab bar ---------- */
 /* Keep decoded tab artwork mounted without reserving space over a conversation. */
-.workspace-tabs-bottom[hidden] { display: none; }
+.workspace-tabs-bottom[hidden],
+.workspace-tabs-top[hidden] { display: none; }
 
 .workspace-tabs-bottom {
   flex: 0 0 auto;
@@ -511,6 +512,226 @@
   }
 
   .rk-workspace .me-page {
-    padding: calc(env(safe-area-inset-top, 0px) + 12px) 14px 24px;
+    padding: 12px 14px 24px;
+  }
+
+  /* iOS-style mobile top navigation bar (avatar | Bot/Agent | +) */
+  .workspace-tabs-top[hidden] { display: none; }
+  .workspace-tabs-top {
+    position: relative;
+    z-index: 65;
+    flex: 0 0 auto;
+    width: 100%;
+    min-height: calc(54px + env(safe-area-inset-top, 0px));
+    padding: calc(6px + env(safe-area-inset-top, 0px)) 12px 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--glass, var(--card, #f5f2eb));
+    color: var(--foreground);
+    user-select: none;
+  }
+  .nex-app-shell[data-mode="agent"] > .workspace-tabs-top {
+    background: var(--na-nav, var(--glass, #f5f2eb));
+    color: var(--na-ink, var(--foreground));
+  }
+  .workspace-top-avatar,
+  .workspace-top-action,
+  .workspace-top-spacer {
+    flex: 0 0 auto;
+    width: 40px;
+    height: 40px;
+    display: inline-grid;
+    place-items: center;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    cursor: pointer;
+  }
+  .workspace-top-spacer { pointer-events: none; cursor: default; }
+  .workspace-top-avatar:hover,
+  .workspace-top-action:hover {
+    background: color-mix(in srgb, currentColor 7%, transparent);
+  }
+  .workspace-top-avatar-disc {
+    width: 32px;
+    height: 32px;
+    font-size: 14px;
+    font-weight: 650;
+  }
+  .workspace-top-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 16px;
+    font-weight: 680;
+    letter-spacing: -0.02em;
+  }
+  .workspace-top-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 999px;
+    background: color-mix(in srgb, currentColor 7%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  }
+  .workspace-top-switch .workspace-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 4px 13px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: color-mix(in srgb, currentColor 62%, transparent);
+    font-size: 14px;
+    font-weight: 580;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .workspace-top-switch .workspace-tab.is-active {
+    background: var(--card, #ffffff);
+    color: var(--foreground);
+    border-color: color-mix(in srgb, currentColor 10%, transparent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  }
+  [data-dark="1"] .workspace-top-switch .workspace-tab.is-active {
+    background: #272928;
+    color: #f3f4f3;
+  }
+  .workspace-top-switch .workspace-tab-badge {
+    position: static;
+    transform: none;
+    margin-inline-start: 2px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+
+  /* Hide redundant per-page mobile headers now that WorkspaceTabs sits on top */
+  .rk-workspace .contact-sidebar > .workspace-brand,
+  .na-stage .cli-app[data-mobile="list"] .cli-main > header.na-workspace-status,
+  .na-stage .cli-app .cli-list .na-new-session,
+  .rk-workspace .contact-sidebar .contact-list-label {
+    display: none;
+  }
+
+  /* Unified mobile toolbar (Bot & Agent share the exact same rhythm) */
+  .phone-dir-toolbar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 4px 0 6px;
+  }
+  .phone-dir-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 6px 12px;
+    border: 0;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--foreground) 6.5%, transparent);
+    color: var(--foreground);
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
+    cursor: pointer;
+    flex: none;
+  }
+  .phone-dir-pill .phone-dir-chev {
+    color: var(--muted-foreground);
+    margin-inline-start: -2px;
+    flex: none;
+  }
+  .phone-dir-pill .todo-count {
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--foreground) 9%, transparent);
+    color: var(--foreground);
+  }
+  .phone-dir-spacer { flex: 1; min-width: 4px; }
+  .phone-dir-search-btn {
+    width: 38px;
+    height: 38px;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--foreground);
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    flex: none;
+    cursor: pointer;
+  }
+  .phone-dir-search-btn:hover {
+    background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  }
+  .phone-inline-search {
+    flex: 1;
+    min-width: 0;
+    height: 38px;
+    padding: 0 10px 0 12px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--foreground) 6.5%, transparent);
+    border: 1px solid var(--border, var(--na-line));
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted-foreground);
+  }
+  .phone-inline-search input {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--foreground);
+    font: inherit;
+    font-size: 14px;
+    padding: 0;
+  }
+  .phone-inline-search input::placeholder { color: var(--muted-foreground); }
+  .phone-inline-search-clear {
+    width: 24px;
+    height: 24px;
+    border: 0;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--foreground) 12%, transparent);
+    color: var(--foreground);
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    flex: none;
+    cursor: pointer;
+  }
+  .phone-inline-search-cancel {
+    flex: none;
+    min-height: 36px;
+    padding: 0 6px;
+    border: 0;
+    background: transparent;
+    color: var(--muted-foreground);
+    font-size: 14px;
+    font-weight: 560;
+    white-space: nowrap;
+    cursor: pointer;
   }
 }

@@ -481,9 +481,15 @@ struct AgentSessionList: View {
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @Environment(\.agentPinSession) private var pinSession
     @AppStorage("nexagent.activeFolded") private var activeFolded = true
+    #if os(iOS)
+    @AppStorage("nexagent.mobileTimeSort") private var byTime = true
+    #else
     @AppStorage("nexagent.timeSort") private var byTime = false
+    #endif
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
+    #if os(macOS)
     @AppStorage(NexAgentComposerPrefs.companionsKey) private var companionsEnabled = true
+    #endif
 
     @State private var searchOpen = false
     @State private var filter = ""
@@ -498,8 +504,6 @@ struct AgentSessionList: View {
     #if os(iOS)
     @Environment(Navigation.self) private var navigation: Navigation?
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var showDirectoryOptions = false
-    @State private var pendingManagementID: String?
     #endif
     @State private var draggingSession: CliSessionKey?
     @State private var sessionDropTarget: (key: CliSessionKey, after: Bool)?
@@ -518,6 +522,7 @@ struct AgentSessionList: View {
     @State private var selectionPin: CliAttentionPin?
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var attentionFilter: CliAttentionFilter?
+    @State private var selectedDeviceID: String? = nil
     #if os(macOS)
     private struct PeekAnchor: Hashable {
         let key: CliSessionKey
@@ -928,65 +933,103 @@ struct AgentSessionList: View {
     /// Directory title, companions, sorting, projects, notifications and search. Kept out of `body`, which is
     /// otherwise too large for the type checker.
     @ViewBuilder
-    private func directoryHeader(single: Bool, deviceID: String?) -> some View {
+    private func directoryHeader(
+        single: Bool,
+        deviceID: String?,
+        deviceOptions: [DeviceScopeOption],
+        activeDeviceID: String?,
+        totalCount: Int
+    ) -> some View {
         #if os(iOS)
-        HStack(spacing: 4) {
-            if !archivedMode, !searchOpen, let onBoard {
-                taskShortcut(action: onBoard)
-            } else {
-                Text(archivedMode ? "已归档" : byTime ? "最近会话" : "项目会话")
-                    .font(.headline).foregroundStyle(Theme.ink)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            Spacer()
-            Button {
-                searchOpen.toggle()
-                if searchOpen { searchFocused = true } else { filter = "" }
-            } label: {
-                Image(systemName: searchOpen ? "xmark" : "magnifyingglass").frame(width: 44, height: 44)
-            }.accessibilityLabel(searchOpen ? "关闭搜索" : "搜索会话")
-            Button { showDirectoryOptions = true } label: {
-                Image(systemName: byTime ? "clock" : "folder").frame(width: 44, height: 44)
-            }.accessibilityLabel("会话显示选项").accessibilityValue(byTime ? "按最近活动排序" : "按项目分组")
-        }
-        .font(.body.weight(.medium)).foregroundStyle(Theme.ink)
-        .padding(.leading, 6).chatPress(.icon)
-        .sheet(isPresented: $showDirectoryOptions, onDismiss: {
-            if let pendingManagementID {
-                managingDevice = pendingManagementID
-                self.pendingManagementID = nil
-            }
-        }) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("会话显示").font(.title3.weight(.semibold)).padding(.bottom, 10)
-                    optionRow("按项目分组", "folder", selected: !byTime) { byTime = false; showDirectoryOptions = false }
-                    optionRow("按最近活动排序", "clock", selected: byTime) { byTime = true; showDirectoryOptions = false }
-                    Divider().padding(.vertical, 4)
-                    if single, !archivedMode, let deviceID {
-                        optionRow("管理项目", "slider.horizontal.3", selected: false) {
-                            pendingManagementID = deviceID
-                            showDirectoryOptions = false
+        Group {
+            if searchOpen {
+                HStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(Theme.muted)
+                        searchFieldInput
+                        if !filter.isEmpty {
+                            Button { filter = ""; searchFocused = true } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
+                            }
+                            .buttonStyle(.plain).accessibilityLabel("清除搜索")
                         }
                     }
-                    optionRow("会话通知", "bell", selected: model.notificationsOn) {
-                        Task {
-                            if model.notificationsOn { model.setNotifications(false) }
-                            else { model.setNotifications(await AgentNotifier.requestAuthorization()) }
-                        }
+                    .padding(.horizontal, 12).frame(minHeight: 38)
+                    .background(Theme.secondary, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
+
+                    Button("取消") {
+                        searchOpen = false
+                        filter = ""
+                        searchFocused = false
                     }
-                    optionRow("Claude 玩宠", "sparkles", selected: companionsEnabled) { companionsEnabled.toggle() }
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Theme.muted)
+                    .frame(minHeight: 38).contentShape(Rectangle())
+                    .buttonStyle(.plain)
                 }
-                .padding(24).foregroundStyle(Theme.ink)
+            } else {
+                HStack(spacing: 6) {
+                    if !archivedMode, let onBoard {
+                        taskShortcut(action: onBoard)
+                    } else {
+                        Text(archivedMode ? "已归档" : byTime ? "最近会话" : "项目会话")
+                            .font(.headline).foregroundStyle(Theme.ink)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    Spacer(minLength: 4)
+                    if !archivedMode {
+                        phoneModeSwitch
+                    }
+                    Button {
+                        searchOpen = true
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "magnifyingglass").frame(width: 40, height: 40).contentShape(Circle())
+                    }
+                    .accessibilityLabel("搜索会话")
+                }
+                .font(.body.weight(.medium)).foregroundStyle(Theme.ink)
+                .chatPress(.icon)
             }
-            .modifier(PhoneWorkspaceSheet())
         }
+        .padding(.vertical, 2)
         #else
         HStack(spacing: 4) {
-            Text(archivedMode ? "已归档" : byTime ? "按时间" : "会话目录")
-                .font(Theme.font(11.5, weight: .semibold))
-                .lineLimit(1).minimumScaleFactor(0.8)
-                .foregroundStyle(Theme.nexAgentMuted)
+            if !single && !archivedMode && !deviceOptions.isEmpty {
+                let activeName = activeDeviceID.flatMap { id in deviceOptions.first(where: { $0.id == id })?.device.name } ?? "全部设备"
+                Menu {
+                    Button { selectedDeviceID = nil } label: {
+                        if activeDeviceID == nil { Label("全部设备 (\(totalCount))", systemImage: "checkmark") }
+                        else { Text("全部设备 (\(totalCount))") }
+                    }
+                    Divider()
+                    ForEach(deviceOptions) { option in
+                        let title = "\(option.device.name)\(option.device.online ? "" : " · 离线") (\(option.count))"
+                        Button { selectedDeviceID = option.id } label: {
+                            if activeDeviceID == option.id { Label(title, systemImage: "checkmark") }
+                            else { Text(title) }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(activeName).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                    }
+                    .font(Theme.font(11.5, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Theme.nexAgentInk.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("按设备筛选")
+            } else {
+                Text(archivedMode ? "已归档" : byTime ? "按时间" : "会话目录")
+                    .font(Theme.font(11.5, weight: .semibold))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(Theme.nexAgentMuted)
+            }
             Spacer(minLength: 0)
             Menu {
                 Button {
@@ -1015,7 +1058,7 @@ struct AgentSessionList: View {
             toolbarIcon("clock", label: byTime ? "恢复项目目录" : "按时间排序", active: byTime) {
                 byTime.toggle()
             }
-            if single, !archivedMode, let deviceId = deviceID {
+            if (single || activeDeviceID != nil), !archivedMode, let deviceId = deviceID {
                 toolbarIcon("line.3.horizontal", label: "管理项目", active: false) {
                     managingDevice = deviceId
                 }
@@ -1037,17 +1080,97 @@ struct AgentSessionList: View {
     }
 
     #if os(iOS)
-    private func optionRow(_ text: String, _ icon: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: icon).frame(width: 22)
-                Text(text)
-                Spacer()
-                if selected { Image(systemName: "checkmark").font(.subheadline.bold()) }
-            }
-            .frame(minHeight: 48).contentShape(Rectangle())
+    private var phoneModeSwitch: some View {
+        HStack(spacing: 2) {
+            modeChip("最近", active: byTime) { byTime = true }
+            modeChip("目录", active: !byTime) { byTime = false }
         }
-        .chatPress(.row).accessibilityAddTraits(selected ? .isSelected : [])
+        .padding(2)
+        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 0.75))
+    }
+
+    private func modeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.weight(active ? .semibold : .medium))
+                .foregroundStyle(active ? Theme.ink : Theme.muted)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(active ? Theme.canvas : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func deviceScopeBar(options: [DeviceScopeOption], activeID: String?, total: Int) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                devicePill(name: "全部", count: total, online: nil, active: activeID == nil) {
+                    selectedDeviceID = nil
+                }
+                ForEach(options) { option in
+                    devicePill(name: option.device.name, count: option.count, online: option.device.online, active: activeID == option.id) {
+                        selectedDeviceID = option.id
+                    }
+                }
+            }
+            .padding(.horizontal, 2).padding(.vertical, 2)
+        }
+    }
+
+    private func devicePill(name: String, count: Int, online: Bool?, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let online {
+                    Circle().fill(online ? Theme.success : Theme.offline).frame(width: 6, height: 6)
+                }
+                Text(name).lineLimit(1)
+                Text("\(count)").font(.caption).monospacedDigit().opacity(0.72)
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(active ? Theme.onInk : Theme.muted)
+            .padding(.horizontal, 11).padding(.vertical, 6)
+            .background(active ? Theme.ink : Theme.secondary, in: Capsule())
+            .frame(minHeight: 34).contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func splitPhoneOutline(
+        _ outline: [CliSessionOutline],
+        sessions: [CliSessionKey: CliSession],
+        pending: [CliSessionKey: Int]
+    ) -> (pinned: [CliSessionOutline], rest: [CliSessionOutline], pinnedRoots: Int, restRoots: Int)? {
+        func isLive(_ key: CliSessionKey) -> Bool {
+            guard let s = sessions[key] else { return false }
+            let asked = pending[key] ?? 0
+            if asked > 0 { return true }
+            let shown = CliSessions.asked(s, pending: asked)
+            if shown.online && (shown.state == .running || shown.state == .waiting) { return true }
+            if let view = model.attention?.byKey[key], view.counted { return true }
+            return model.teamIndex.workerBySession[key]?.worker.status == .waiting
+        }
+        var pinned: [CliSessionOutline] = []
+        var rest: [CliSessionOutline] = []
+        var pinnedRoots = 0
+        var restRoots = 0
+        var i = 0
+        while i < outline.count {
+            var end = i + 1
+            while end < outline.count && outline[end].depth > 0 { end += 1 }
+            let branch = outline[i..<end]
+            if branch.contains(where: { isLive($0.id) }) {
+                pinned.append(contentsOf: branch)
+                pinnedRoots += 1
+            } else {
+                rest.append(contentsOf: branch)
+                restRoots += 1
+            }
+            i = end
+        }
+        return pinnedRoots > 0 ? (pinned, rest, pinnedRoots, restRoots) : nil
     }
 
     private func taskShortcut(action: @escaping () -> Void) -> some View {
@@ -1168,22 +1291,8 @@ struct AgentSessionList: View {
     /// The search field and the error, loading and empty notices under the directory header.
     @ViewBuilder
     private func directoryNotices(groupsEmpty: Bool) -> some View {
+            #if os(macOS)
             if searchOpen {
-                #if os(iOS)
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
-                    searchFieldInput
-                    if !filter.isEmpty {
-                        Button { filter = ""; searchFocused = true } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted)
-                        }
-                        .chatPress(.icon).accessibilityLabel("清除搜索")
-                    }
-                }
-                .padding(.leading, 12).padding(.trailing, filter.isEmpty ? 12 : 0)
-                .frame(minHeight: 46)
-                .background(Theme.inset, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                #else
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Theme.nexAgentMuted)
                     searchFieldInput
@@ -1198,8 +1307,8 @@ struct AgentSessionList: View {
                 .padding(.horizontal, 9).frame(height: 32)
                 .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
-                #endif
             }
+            #endif
 
             if !searchError.isEmpty {
                 Text(searchError).font(.caption2).foregroundStyle(Theme.nexAgentMuted).padding(.horizontal, 6)
@@ -1257,6 +1366,7 @@ struct AgentSessionList: View {
         outline: [CliSessionOutline],
         renderedDevices: [RenderedDevice],
         single: Bool,
+        activeDeviceID: String?,
         archivedCount: Int
     ) -> some View {
         let matchedActive = attentionResult.matchedActive
@@ -1291,17 +1401,48 @@ struct AgentSessionList: View {
                     }
                 } else {
                     #if os(iOS)
-                    phoneOutline(outline, sessions: sessionsByKey, pending: pending, active: false)
+                    let showDev = !single && activeDeviceID == nil
+                    if query.isEmpty && !archivedMode, let split = splitPhoneOutline(outline, sessions: sessionsByKey, pending: pending) {
+                        Text("进行中 · \(split.pinnedRoots)")
+                            .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+                            .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
+                        phoneOutline(split.pinned, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                        if split.restRoots > 0 {
+                            Text("最近 · \(split.restRoots)")
+                                .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
+                                .padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 2)
+                            phoneOutline(split.rest, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                        }
+                    } else {
+                        phoneOutline(outline, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev)
+                    }
                     #else
+                    let showDev = !single && activeDeviceID == nil
                     ForEach(flat) { session in
                         let binding = model.teamIndex.workerBySession[session.key]
-                        let ctx = binding.map { b in b.worker.role.map { "协作 · \($0)" } ?? "协作" } ?? CliSessions.projectLabel(session)
+                        let devName = showDev ? model.device(session.deviceId)?.name : nil
+                        let baseCtx = binding.map { b in b.worker.role.map { "协作 · \($0)" } ?? "协作" } ?? CliSessions.projectLabel(session)
+                        let ctx = [baseCtx, devName].compactMap { $0 }.joined(separator: " · ")
                         row(session, asked: pending[session.key] ?? 0, context: ctx, snippet: contentHits[session.key], depth: 0, hasChildren: false, section: "flat")
                     }
                     #endif
                 }
             } else if !collapsesDirectory {
-                ForEach(renderedDevices) { rendered in device(rendered, sessions: sessionsByKey, pending: pending, single: single) }
+                ForEach(renderedDevices) { rendered in device(rendered, sessions: sessionsByKey, pending: pending, single: single, activeDeviceID: activeDeviceID) }
+                #if os(iOS)
+                if query.isEmpty && !archivedMode, let targetID = single ? renderedDevices.first?.id : activeDeviceID {
+                    Button { managingDevice = targetID } label: {
+                        HStack(spacing: 4) {
+                            Text("管理项目")
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                        }
+                        .font(.footnote).foregroundStyle(Theme.muted)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                #endif
                 if archivedMode && archivedCount == 0 {
                     Text("没有已归档的会话")
                         .font(.caption).foregroundStyle(Theme.nexAgentMuted)
@@ -1362,6 +1503,7 @@ struct AgentSessionList: View {
         let attentionFilter: CliAttentionFilter?
         let activeFolded: Bool
         let byTime: Bool
+        let selectedDeviceID: String?
         let archived: Bool
         let query: String
         let contentHits: [CliSessionKey: String]
@@ -1373,8 +1515,17 @@ struct AgentSessionList: View {
         let forkTitle: String?
     }
 
+    private struct DeviceScopeOption: Identifiable, Equatable {
+        let device: CliDevice
+        let count: Int
+        var id: String { device.id }
+    }
+
     private struct Directory {
         let groups: [CliDeviceGroup]
+        let deviceOptions: [DeviceScopeOption]
+        let activeDeviceID: String?
+        let totalListedCount: Int
         let sessionsByKey: [CliSessionKey: CliSession]
         let attention: CliAttentionListResult
         let nextPin: CliAttentionPin?
@@ -1405,7 +1556,7 @@ struct AgentSessionList: View {
         let input = DirectoryKey(
             source: source, meta: model.workbenchMeta, teams: model.teams, deleted: model.deletedKeys,
             attention: attention, selected: selected, selectionPin: selectionPin, attentionFilter: attentionFilter,
-            activeFolded: activeFolded, byTime: byTime, archived: archivedMode, query: query,
+            activeFolded: activeFolded, byTime: byTime, selectedDeviceID: selectedDeviceID, archived: archivedMode, query: query,
             contentHits: contentHits, closed: closedNodes, earlier: earlierOpen, teamHistory: teamHistoryOpen,
             projectOrder: projectOrderJSON, forkParent: pendingFork?.parentKey, forkTitle: pendingFork?.title)
         let now = model.now
@@ -1423,8 +1574,15 @@ struct AgentSessionList: View {
         } else {
             groups = CliSessions.group(devices: source.devices, sessions: model.displaySessions, showHidden: true)
         }
+        let single = groups.count == 1 && groups.first?.device.online == true
+        let activeDeviceID: String? = single ? nil : selectedDeviceID.flatMap { id in
+            groups.contains(where: { $0.device.id == id }) ? id : nil
+        }
+        let deviceOptions = groups.map { DeviceScopeOption(device: $0.device, count: listed($0.folders.flatMap(\.sessions)).count) }
+        let totalListedCount = deviceOptions.reduce(0) { $0 + $1.count }
+        let scopedGroups = activeDeviceID.map { id in groups.filter { $0.device.id == id } } ?? groups
         let showActive = !byTime && !archivedMode
-        let allListed = groups.flatMap { listed($0.folders.flatMap(\.sessions), includeAttention: showActive) }
+        let allListed = scopedGroups.flatMap { listed($0.folders.flatMap(\.sessions), includeAttention: showActive) }
         let sessionsByKey = Dictionary(allListed.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
 
         // Mobile keeps working sessions individually addressable under their lead.
@@ -1484,17 +1642,21 @@ struct AgentSessionList: View {
             return pin
         }()
 
-        let single = groups.count == 1 && groups.first?.device.online == true
         let flat: [CliSession] = byTime
             ? allListed
                 .filter { matches($0, folderLabel: CliSessions.projectLabel($0), root: $0.repoRoot ?? $0.cwd) }
                 .sorted { $0.lastActivityAt > $1.lastActivityAt }
             : []
         let order = (byTime || collapsesDirectory) ? [:] : projectOrder
-        let renderedDevices: [RenderedDevice] = (byTime || collapsesDirectory) ? [] : groups.map { group in
+        let renderedDevices: [RenderedDevice] = (byTime || collapsesDirectory) ? [] : scopedGroups.map { group in
             let deviceNodeId = "dev:\(group.device.id)"
-            // Searching overrides collapse in isClosed. A single online device has no disclosure.
-            if !single && isClosed(deviceNodeId) {
+            #if os(iOS)
+            let hideDevice = true
+            #else
+            let hideDevice = single || activeDeviceID != nil
+            #endif
+            // Searching overrides collapse in isClosed. Hidden device headers stay expanded.
+            if !hideDevice && isClosed(deviceNodeId) {
                 return RenderedDevice(group: group, nodeId: deviceNodeId, folders: [])
             }
             let folders = projectFoldersForDevice(group, order: order[group.device.id] ?? []).compactMap { folder -> RenderedFolder? in
@@ -1521,7 +1683,7 @@ struct AgentSessionList: View {
             if byTime {
                 for s in flat { add(s.key, section: "flat") }
             } else if !collapsesDirectory {
-                for dev in renderedDevices where single || !isClosed(dev.nodeId) {
+                for dev in renderedDevices where single || activeDeviceID != nil || !isClosed(dev.nodeId) {
                     for f in dev.folders where !isClosed(f.nodeId) {
                         for entry in f.rows {
                             if case .session(let s, _, _, _, _, _) = entry { add(s.key, section: "folder:\(f.nodeId)") }
@@ -1547,7 +1709,7 @@ struct AgentSessionList: View {
             }
             for item in outline { add(item.id) }
             if !byTime && !collapsesDirectory {
-                for dev in renderedDevices where single || !isClosed(dev.nodeId) {
+                for dev in renderedDevices {
                     for f in dev.folders where !isClosed(f.nodeId) {
                         for entry in f.rows {
                             if case .session(let s, _, _, _, _, _) = entry { add(s.key) }
@@ -1563,7 +1725,8 @@ struct AgentSessionList: View {
             !model.isDeleted($0) && !model.isSideSession($0) && !isFailedWorker($0) && model.isArchived($0)
         }.count
         let signature = groups.map { "\($0.device.id):\($0.folders.map(\.id).joined(separator: ","))" }
-        var result = Directory(groups: groups, sessionsByKey: sessionsByKey, attention: attentionResult,
+        var result = Directory(groups: groups, deviceOptions: deviceOptions, activeDeviceID: activeDeviceID,
+                               totalListedCount: totalListedCount, sessionsByKey: sessionsByKey, attention: attentionResult,
                                nextPin: nextSelectionPin, single: single, flat: flat, devices: renderedDevices,
                                visibleOrder: visibleOrder, archivedCount: archivedCount, projectSignature: signature)
         #if os(macOS)
@@ -1594,12 +1757,16 @@ struct AgentSessionList: View {
                 directoryActions
 
                 // Directory title, appearance, sorting, projects, notifications and search.
+                let manageDeviceID = single ? groups.first?.device.id : list.activeDeviceID
                 #if os(iOS)
                 if onBoard != nil || !model.devices.isEmpty || !groups.isEmpty || archivedMode || searchOpen {
-                    directoryHeader(single: single, deviceID: groups.first?.device.id)
+                    directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount)
+                }
+                if !single && !list.deviceOptions.isEmpty && !archivedMode && model.loaded {
+                    deviceScopeBar(options: list.deviceOptions, activeID: list.activeDeviceID, total: list.totalListedCount)
                 }
                 #else
-                directoryHeader(single: single, deviceID: groups.first?.device.id)
+                directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount)
                 #endif
 
                 directoryNotices(groupsEmpty: groups.isEmpty)
@@ -1611,6 +1778,7 @@ struct AgentSessionList: View {
                     flat: list.flat, outline: list.outline,
                     renderedDevices: list.devices,
                     single: single,
+                    activeDeviceID: list.activeDeviceID,
                     archivedCount: list.archivedCount
                 )
             }
@@ -1835,7 +2003,7 @@ struct AgentSessionList: View {
         #if os(macOS)
         return base || fallbackPeek != nil
         #else
-        return base || peekSheetTarget != nil || showDirectoryOptions
+        return base || peekSheetTarget != nil
         #endif
     }
 
@@ -2109,11 +2277,16 @@ struct AgentSessionList: View {
         #endif
     }
 
-    private func device(_ rendered: RenderedDevice, sessions: [CliSessionKey: CliSession], pending: [CliSessionKey: Int], single: Bool) -> some View {
+    private func device(_ rendered: RenderedDevice, sessions: [CliSessionKey: CliSession], pending: [CliSessionKey: Int], single: Bool, activeDeviceID: String? = nil) -> some View {
         let group = rendered.group
         let deviceNodeId = rendered.nodeId
+        #if os(iOS)
+        let hideHeader = true
+        #else
+        let hideHeader = single || activeDeviceID != nil
+        #endif
         return directoryStack(spacing: 4) {
-            if !single {
+            if !hideHeader {
                 #if os(iOS)
                 HStack(spacing: 0) {
                     Button { toggleNode(deviceNodeId) } label: {
@@ -2160,7 +2333,7 @@ struct AgentSessionList: View {
                 }
                 #endif
             }
-            if single || !isClosed(deviceNodeId) {
+            if hideHeader || !isClosed(deviceNodeId) {
                 #if os(iOS)
                 if !archivedMode {
                     if query.isEmpty && rendered.folders.isEmpty {
@@ -2181,77 +2354,27 @@ struct AgentSessionList: View {
                         if dropHere && dropTarget?.after == false {
                             Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
                         }
-                        folderHeader(group: group, folder: folder, folderNodeId: folderNodeId, dragPayload: dragPayload, movable: movable)
+                        folderHeader(group: group, folder: folder, folderNodeId: folderNodeId, dragPayload: dragPayload, movable: movable, showDevice: !single && activeDeviceID == nil)
                         if dropHere && dropTarget?.after == true {
                             Rectangle().fill(Theme.nexAgentAccent).frame(height: 2).padding(.horizontal, 4)
                         }
 
                         if !isClosed(folderNodeId) {
-                            ForEach(renderedFolder.rows) { entry in
-                                switch entry {
-                                case .session(let s, let depth, let childCount, let guides, let historyStyle, let parent):
-                                    sessionTreeRow(s, team: teamActivity(s.key, sessions: sessions, pending: pending), deviceId: group.device.id, rows: renderedFolder.rows, folderNodeId: folderNodeId, parent: parent, asked: pending[s.key] ?? 0, depth: depth, childCount: childCount, guides: guides, historyStyle: historyStyle)
-                                case .pendingFork(_, let title, let depth):
-                                    HStack(spacing: 7) {
-                                        Color.clear.frame(width: 16, height: 14)
-                                        ProgressView().controlSize(.mini)
-                                        Text(title).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
-                                        Spacer()
-                                    }
-                                    .padding(.leading, CGFloat(min(depth, 6) * 14) + 6)
-                                    .padding(.vertical, 6)
-                                case .teamHistoryToggle(let leadKey, let count, let expanded, let depth):
-                                    Button {
-                                        if expanded { teamHistoryOpen.remove(leadKey) } else { teamHistoryOpen.insert(leadKey) }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                            #if os(iOS)
-                                            Text("历史协作 \(count)").font(.footnote.weight(.medium)).frame(minHeight: 44)
-                                            #else
-                                            Text("历史协作 \(count)").font(Theme.font(11.5, weight: .medium))
-                                            #endif
-                                            Spacer()
-                                        }
-                                        .foregroundStyle(Theme.nexAgentMuted)
-                                        .padding(.leading, CGFloat(min(depth, 6) * 14) + 22)
-                                        .padding(.vertical, 4)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                case .teamHistoryHeader(_, let title, let status, let depth):
-                                    HStack(spacing: 6) {
-                                        Text(title).font(Theme.font(11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
-                                        Spacer()
-                                        Text(status).font(Theme.font(10.5)).foregroundStyle(Theme.nexAgentMuted)
-                                    }
-                                    .padding(.leading, CGFloat(min(depth, 6) * 14) + 24)
-                                    .padding(.trailing, 8).padding(.top, 4).padding(.bottom, 1)
-                                }
+                            #if os(iOS)
+                            VStack(alignment: .leading, spacing: 0) {
+                                folderRows(renderedFolder: renderedFolder, group: group, folderNodeId: folderNodeId, sessions: sessions, pending: pending)
                             }
-
-                            if renderedFolder.olderCount > 0 {
-                                let open = earlierOpen.contains(folderNodeId)
-                                Button {
-                                    if open { earlierOpen.remove(folderNodeId) } else { earlierOpen.insert(folderNodeId) }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
-                                        #if os(iOS)
-                                        Text("更早 \(renderedFolder.olderCount)").font(.footnote).frame(minHeight: 44)
-                                        #else
-                                        Text("更早 \(renderedFolder.olderCount)").font(Theme.font(11.5))
-                                        #endif
-                                        Spacer()
-                                    }
-                                    .foregroundStyle(Theme.nexAgentMuted)
-                                    .padding(.leading, 22).padding(.vertical, 4)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
+                            .background(Theme.nexAgentSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            #else
+                            folderRows(renderedFolder: renderedFolder, group: group, folderNodeId: folderNodeId, sessions: sessions, pending: pending)
+                            #endif
                         }
                     }
+                    #if os(iOS)
+                    .padding(.bottom, 6)
+                    #endif
                 }
             }
             #if os(macOS)
@@ -2261,21 +2384,101 @@ struct AgentSessionList: View {
     }
 
     @ViewBuilder
-    private func folderHeader(group: CliDeviceGroup, folder: CliFolderGroup, folderNodeId: String, dragPayload: String, movable: Bool) -> some View {
+    private func folderRows(
+        renderedFolder: RenderedFolder,
+        group: CliDeviceGroup,
+        folderNodeId: String,
+        sessions: [CliSessionKey: CliSession],
+        pending: [CliSessionKey: Int]
+    ) -> some View {
+        ForEach(renderedFolder.rows) { entry in
+            switch entry {
+            case .session(let s, let depth, let childCount, let guides, let historyStyle, let parent):
+                sessionTreeRow(s, team: teamActivity(s.key, sessions: sessions, pending: pending), deviceId: group.device.id, rows: renderedFolder.rows, folderNodeId: folderNodeId, parent: parent, asked: pending[s.key] ?? 0, depth: depth, childCount: childCount, guides: guides, historyStyle: historyStyle)
+            case .pendingFork(_, let title, let depth):
+                HStack(spacing: 7) {
+                    Color.clear.frame(width: 16, height: 14)
+                    ProgressView().controlSize(.mini)
+                    Text(title).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                    Spacer()
+                }
+                .padding(.leading, CGFloat(min(depth, 6) * 14) + 6)
+                .padding(.vertical, 6)
+            case .teamHistoryToggle(let leadKey, let count, let expanded, let depth):
+                Button {
+                    if expanded { teamHistoryOpen.remove(leadKey) } else { teamHistoryOpen.insert(leadKey) }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                        #if os(iOS)
+                        Text("历史协作 \(count)").font(.footnote.weight(.medium)).frame(minHeight: 44)
+                        #else
+                        Text("历史协作 \(count)").font(Theme.font(11.5, weight: .medium))
+                        #endif
+                        Spacer()
+                    }
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.leading, CGFloat(min(depth, 6) * 14) + 22)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            case .teamHistoryHeader(_, let title, let status, let depth):
+                HStack(spacing: 6) {
+                    Text(title).font(Theme.font(11, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                    Spacer()
+                    Text(status).font(Theme.font(10.5)).foregroundStyle(Theme.nexAgentMuted)
+                }
+                .padding(.leading, CGFloat(min(depth, 6) * 14) + 24)
+                .padding(.trailing, 8).padding(.top, 4).padding(.bottom, 1)
+            }
+        }
+
+        if renderedFolder.olderCount > 0 {
+            let open = earlierOpen.contains(folderNodeId)
+            Button {
+                if open { earlierOpen.remove(folderNodeId) } else { earlierOpen.insert(folderNodeId) }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold))
+                    #if os(iOS)
+                    Text("更早 \(renderedFolder.olderCount)").font(.footnote).frame(minHeight: 44)
+                    #else
+                    Text("更早 \(renderedFolder.olderCount)").font(Theme.font(11.5))
+                    #endif
+                    Spacer()
+                }
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.leading, 22).padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private func folderHeader(group: CliDeviceGroup, folder: CliFolderGroup, folderNodeId: String, dragPayload: String, movable: Bool, showDevice: Bool = false) -> some View {
         let header = HStack(spacing: 5) {
             #if os(iOS)
             Button { toggleNode(folderNodeId) } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Image(systemName: isClosed(folderNodeId) ? "chevron.right" : "chevron.down")
-                        .font(.caption.bold()).foregroundStyle(Theme.nexAgentMuted).frame(width: 14)
-                    Text(folder.label).font(.subheadline.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
-                    if query.isEmpty {
-                        Text("\(folder.sessions.count)").font(.footnote).monospacedDigit()
-                            .foregroundStyle(Theme.muted).lineLimit(1)
+                        .font(.caption.bold()).foregroundStyle(Theme.muted).frame(width: 14)
+                    Text(folder.label).font(.footnote.weight(.semibold)).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                    if showDevice {
+                        Text("· \(group.device.name)\(group.device.online ? "" : " (离线)")")
+                            .font(.caption).foregroundStyle(Theme.muted).opacity(0.8).lineLimit(1)
+                    }
+                    if query.isEmpty && isClosed(folderNodeId) {
+                        Text("\(folder.sessions.count)").font(.caption).monospacedDigit()
+                            .foregroundStyle(Theme.muted)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(Theme.secondary, in: Capsule())
+                            .lineLimit(1)
                     }
                 }
-                .foregroundStyle(Theme.nexAgentInk)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                .foregroundStyle(Theme.muted)
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
             }
             .chatPress(.row)
             .accessibilityValue(isClosed(folderNodeId) ? "已折叠" : "已展开")
@@ -2566,13 +2769,16 @@ struct AgentSessionList: View {
     #if os(iOS)
     private func phoneOutline(
         _ outline: [CliSessionOutline], sessions: [CliSessionKey: CliSession],
-        pending: [CliSessionKey: Int], active: Bool, filtered: Bool = false
+        pending: [CliSessionKey: Int], active: Bool, filtered: Bool = false, showDevice: Bool = false
     ) -> some View {
         ForEach(outline) { node in
             if let session = sessions[node.id] {
                 let binding = model.teamIndex.workerBySession[node.id]
                 let summary = teamActivity(node.id, sessions: sessions, pending: pending)
-                let context = node.depth == 0 && binding == nil ? CliSessions.projectLabel(session) : nil
+                let projectPart: String? = CliSessions.projectLabel(session)
+                let devicePart = showDevice ? model.device(session.deviceId).map { $0.online ? $0.name : "\($0.name) · 离线" } : nil
+                let joined = [projectPart, devicePart].compactMap { $0 }.joined(separator: " · ")
+                let context = node.depth == 0 && binding == nil && !joined.isEmpty ? joined : nil
                 row(session, asked: pending[node.id] ?? 0, context: context, snippet: contentHits[node.id],
                     depth: node.depth, hasChildren: node.childCount > 0, childCount: node.childCount,
                     guides: node.guides, historyStyle: binding?.isActiveRun == false,

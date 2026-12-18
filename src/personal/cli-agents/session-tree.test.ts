@@ -54,8 +54,8 @@ const titles = (scope: ParentNode = container) => [...scope.querySelectorAll(".c
 const older = () => container.querySelector<HTMLButtonElement>(".na-older");
 const project = (label: string) => [...container.querySelectorAll(".na-project")].find((entry) => entry.querySelector(".na-folder strong")?.textContent === label)!;
 async function search(value: string) {
-  if (!container.querySelector(".na-search input")) await click(container.querySelector('[aria-label="搜索会话"]'));
-  const input = container.querySelector<HTMLInputElement>(".na-search input")!;
+  if (!container.querySelector('input[aria-label="搜索会话"]')) await click(container.querySelector('[aria-label="搜索会话"]'));
+  const input = container.querySelector<HTMLInputElement>('input[aria-label="搜索会话"]')!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -426,7 +426,8 @@ describe("time view", () => {
       const review = forked("worker", { nativeId: "review", title: "检查对比度", lastActivityAt: recent(1) });
       const solo = session({ nativeId: "solo", title: "独立会话", lastActivityAt: recent(3) });
       await mount([lead, worker, review, solo]);
-      await click(container.querySelector('[aria-label="按时间排序"]'));
+      const modeButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".na-mode-seg button")];
+      expect(modeButtons().map((b) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([["最近", "true"], ["目录", "false"]]);
       expect(titles()).toEqual(["主任务", "实现", "检查对比度", "独立会话"]);
       expect(container.querySelector('[data-level="2"] .cli-row-title')?.textContent).toBe("检查对比度");
       await click(container.querySelector(".na-child-count"));
@@ -438,6 +439,43 @@ describe("time view", () => {
       expect(onSelect).toHaveBeenCalledWith(review.key);
       await search("");
       expect(titles()).toEqual(["主任务", "独立会话"]);
+      await click(modeButtons()[1]);
+      expect(localStorage.getItem("nexagent.mobileTimeSort")).toBe("0");
+      expect(folders().length).toBeGreaterThan(0);
+      await click(modeButtons()[0]);
+      expect(localStorage.getItem("nexagent.mobileTimeSort")).toBe("1");
+    } finally {
+      match.mockRestore();
+    }
+  });
+
+  it("splits live sessions above recent ones and filters by device pills on phones", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    try {
+      const mac = device({ id: "mac", name: "Mac Air" });
+      const win = device({ id: "win", name: "Windows" });
+      const live = session({ deviceId: "mac", nativeId: "r", title: "运行中任务", cwd: "/work/nex_bot", state: "running", lastActivityAt: recent(5) });
+      const idle = session({ deviceId: "win", nativeId: "i", title: "普通会话", cwd: String.raw`D:\work\nex_bot`, lastActivityAt: recent(1) });
+      await act(async () => {
+        root.render(createElement(SessionList, {
+          groups: groupSessions([mac, win], [live, idle], true),
+          selectedKey: null,
+          onSelect,
+          onNew,
+          reloadSessions: async () => {},
+        }));
+      });
+      expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+      expect(titles()).toEqual(["运行中任务", "普通会话"]);
+      expect([...container.querySelectorAll(".na-row-sub")].map((el) => el.textContent)).toEqual(["nex_bot · Mac Air", "nex_bot · Windows"]);
+      const pills = () => [...container.querySelectorAll<HTMLButtonElement>(".na-device-pills button")];
+      expect(pills().map((b) => b.textContent)).toEqual(["全部2", "Mac Air1", "Windows1"]);
+      await click(pills()[2]);
+      expect(titles()).toEqual(["普通会话"]);
+      expect(container.querySelector(".na-row-sub")?.textContent).toBe("nex_bot");
+      expect(container.querySelector(".na-section-label")).toBeNull();
     } finally {
       match.mockRestore();
     }
