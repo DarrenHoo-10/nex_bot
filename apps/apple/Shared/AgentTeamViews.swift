@@ -453,6 +453,18 @@ private struct WorkerRowContextMenu: ViewModifier {
 }
 
 #if os(iOS)
+/// Keep the old session covered during the sheet's dismissal animation.
+struct AgentTeamSwitchState {
+    var showing = false
+    private(set) var destination: CliSessionKey?
+    var coversDetail: Bool { showing || destination != nil }
+
+    mutating func choose(_ key: CliSessionKey) {
+        destination = key
+        showing = false
+    }
+}
+
 /// A single run has one lead and a flat roster. Keep the server's order
 /// stable while status updates arrive, including for agents of the same engine.
 struct AgentTeamSwitcher: View {
@@ -460,10 +472,9 @@ struct AgentTeamSwitcher: View {
     let run: CliTeamRunView
     let selectedKey: CliSessionKey
     let onSelect: (CliSessionKey) -> Void
+    @Binding var picker: AgentTeamSwitchState
 
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var showing = false
-    @State private var destination: CliSessionKey?
 
     private struct Peer: Identifiable {
         let worker: CliTeamWorkerView
@@ -508,8 +519,8 @@ struct AgentTeamSwitcher: View {
     var body: some View {
         let peers = roster
         let lead = selectedKey == run.leadKey
-        if peers.count > 1 {
-            Button { showing = true } label: {
+        if peers.count > 1 || picker.coversDetail {
+            Button { picker.showing = true } label: {
                 if lead {
                     HStack(spacing: 12) {
                         HStack(spacing: -6) {
@@ -543,9 +554,10 @@ struct AgentTeamSwitcher: View {
             .chatPress(.row)
             .accessibilityLabel(lead ? "查看协作，\(peers.count) 个 Agent" : "切换协作 Agent")
             .accessibilityValue(summary(peers))
-            .sheet(isPresented: $showing, onDismiss: {
-                defer { destination = nil }
-                if let destination, peers.contains(where: { $0.key == destination }) { onSelect(destination) }
+            .onDisappear { picker = AgentTeamSwitchState() }
+            .sheet(isPresented: $picker.showing, onDismiss: {
+                defer { picker = AgentTeamSwitchState() }
+                if let destination = picker.destination, peers.contains(where: { $0.key == destination }) { onSelect(destination) }
             }) {
                 NavigationStack {
                     ScrollView {
@@ -561,7 +573,7 @@ struct AgentTeamSwitcher: View {
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭", systemImage: "xmark") { showing = false }
+                            Button("关闭", systemImage: "xmark") { picker.showing = false }
                                 .accessibilityLabel("关闭协作列表")
                         }
                     }
@@ -579,8 +591,7 @@ struct AgentTeamSwitcher: View {
         let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                                           : AnyLayout(HStackLayout(spacing: 8))
         return Button {
-            destination = peer.key
-            showing = false
+            if let key = peer.key { picker.choose(key) }
         } label: {
             HStack(spacing: 12) {
                 AgentEngineIcon(engine: worker.engine, tone: cliTone(for: peer.status), size: 30, showStatusDot: false)

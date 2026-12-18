@@ -734,7 +734,9 @@ export function TaskBoard({
   onAnswerRequest,
   permissionDetail,
 }: TaskBoardProps) {
-  const narrow = usePhoneWidth();
+  // A suspended phone board must keep its scroll container and row state
+  // even if the foreground session temporarily switches to a wide layout.
+  const narrow = usePhoneWidth() || suspended;
   const snoozeKey = waitingSnoozeStorageKey(storageScope);
   const [board, setBoard] = useState<CliBoard | null>(null);
   const [refreshing, setRefreshing] = useState(false);

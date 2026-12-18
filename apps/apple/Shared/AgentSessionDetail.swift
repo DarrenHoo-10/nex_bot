@@ -307,6 +307,7 @@ struct AgentSessionDetail: View {
     @State private var phoneActionsOpen = false
     @State private var pendingPhoneAction: (() -> Void)?
     @State private var projectSessionsOpen = false
+    @State private var teamSwitcher = AgentTeamSwitchState()
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var editingQueue: CliQueuedEntry?
@@ -347,7 +348,7 @@ struct AgentSessionDetail: View {
         guard controlActiveState == .key else { return nil }
         #else
         guard phoneNavigation == nil || phoneNavigation?.rootTab == .agent || phoneNavigation?.path.last == .agentSessions,
-              !projectSessionsOpen, !phoneActionsOpen,
+              !projectSessionsOpen, !phoneActionsOpen, !teamSwitcher.coversDetail,
               usesSidePane || (executionTarget == nil && !sidePaneOpen && !teamPanelOpen && previewingPastedCard == nil) else { return nil }
         #endif
         return model.attention?.byKey[key]
@@ -506,7 +507,7 @@ struct AgentSessionDetail: View {
         }
         #if os(iOS)
         .background {
-            if executionTarget == nil && !sidePaneOpen && !sessionInfoOpen && !teamPanelOpen && !forking && confirmingCancelDispatch == nil {
+            if executionTarget == nil && !sidePaneOpen && !sessionInfoOpen && !teamPanelOpen && !teamSwitcher.coversDetail && !forking && confirmingCancelDispatch == nil {
                 Group {
                     Button("") { stepDetailSession(1) }
                         .keyboardShortcut(.downArrow, modifiers: [.option, .command])
@@ -867,7 +868,7 @@ struct AgentSessionDetail: View {
                     )
                     #if os(iOS)
                     if !usesSidePane {
-                        AgentTeamSwitcher(model: model, run: workerBinding.run, selectedKey: key, onSelect: onKeyChange)
+                        AgentTeamSwitcher(model: model, run: workerBinding.run, selectedKey: key, onSelect: onKeyChange, picker: $teamSwitcher)
                     }
                     #endif
                 }
@@ -878,7 +879,7 @@ struct AgentSessionDetail: View {
             }
             #if os(iOS)
             if !usesSidePane, workerBinding == nil, let run = model.teamIndex.activeRunByLead[key] {
-                AgentTeamSwitcher(model: model, run: run, selectedKey: key, onSelect: onKeyChange)
+                AgentTeamSwitcher(model: model, run: run, selectedKey: key, onSelect: onKeyChange, picker: $teamSwitcher)
             }
             #endif
             AgentTranscript(

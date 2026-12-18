@@ -125,6 +125,8 @@ targets:
       - path: ../NexBotiOS/ChatModelSheet.swift
       - path: ../NexBotiOS/FormParts.swift
       - path: ../NexBotiOS/ParitySupport.swift
+      - path: ../NexBotiOS/PhoneTaskList.swift
+      - path: ../Shared/PlushTabIcon.swift
       - path: ../NexBotiOS/Support.swift
       - path: ../Shared/ComputerPreviewEntryBar.swift
       - path: ../Shared/ComputerPreviewPointer.swift

@@ -68,6 +68,24 @@ private final class AgentFixtureProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class AgentRenderingTests: XCTestCase {
+    #if os(iOS)
+    @MainActor func testAgentSwitcherKeepsOldDetailCoveredUntilPeerSelection() {
+        var picker = AgentTeamSwitchState()
+        XCTAssertFalse(picker.coversDetail)
+        picker.showing = true
+        XCTAssertTrue(picker.coversDetail)
+        picker.showing = false
+        XCTAssertFalse(picker.coversDetail)
+        XCTAssertNil(picker.destination)
+
+        picker.showing = true
+        picker.choose("win:claude:s2")
+        XCTAssertFalse(picker.showing)
+        XCTAssertTrue(picker.coversDetail)
+        XCTAssertEqual(picker.destination, "win:claude:s2")
+    }
+    #endif
+
     @MainActor private func model() async throws -> CliAgentsModel {
         let session = CoreClient.makeSession(protocolClasses: [AgentFixtureProtocol.self])
         let client = CoreClient(origin: try CoreOrigin("https://agent-fixture.example.test"), token: "synthetic", session: session)

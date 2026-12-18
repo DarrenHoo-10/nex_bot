@@ -310,9 +310,11 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   // Remember only a jump from the current lead to its own worker. A worker
   // opened directly from the board or directory goes straight back there.
   const [origin, setOrigin] = useState<{ key: CliSessionKey; board: boolean; lead?: CliSessionKey } | null>(null);
-  const mobileOrigin = !sidebarList && mobileView === "pane" && !creating && origin?.key === selectedKey ? origin : null;
-  const fromBoard = !!mobileOrigin?.board;
-  const leadKey = mobileOrigin?.lead;
+  // Rotation can temporarily show the desktop sidebar. Keep the originating
+  // board mounted until navigation actually changes the selection.
+  const paneOrigin = mobileView === "pane" && !creating && origin?.key === selectedKey ? origin : null;
+  const fromBoard = !!paneOrigin?.board;
+  const leadKey = !sidebarList ? paneOrigin?.lead : undefined;
   const returnLead = leadKey && !pendingRemoval.has(leadKey) && sessions.some(s => s.key === leadKey) ? leadKey : null;
   const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false) => {
     didSelect.current=true;

@@ -12,6 +12,7 @@ import type { CliAttentionDispatch, CliAttentionView } from "./attention";
 
 const fixture = vi.hoisted(() => ({
   fetchSnapshot: vi.fn(),
+  fetchBoard: vi.fn(),
   fetchTeams: vi.fn(async () => []),
   fetchTranslationEnabled: vi.fn(async () => false),
   fetchItems: vi.fn(),
@@ -672,6 +673,43 @@ describe("session list", () => {
       expect(stream.status).toBe("open");
       expect(notice()).toBeNull();
     } finally { vi.useRealTimers(); }
+  });
+
+  it("restores the ended board and its expanded run after rotating in a session", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia");
+    const lead = session({ title: "主会话" });
+    const now = Date.now();
+    fixture.fetchBoard.mockReset().mockResolvedValue({
+      at: now, dispatches: [], runs: [{
+        id: "ended", leadKey: lead.key, title: "联调", status: "finished",
+        createdAt: now, updatedAt: now, finishedAt: now, tasks: [],
+      }],
+    });
+    const resize = async (wide: boolean) => {
+      match.mockImplementation(query => media(query === "(max-width: 720px)"
+        ? (wide ? "(max-width: 0px)" : "(min-width: 0px)") : query));
+      await mount({ devices: [device()], sessions: [lead] }, undefined, { sidebarList: wide });
+    };
+    try {
+      await resize(false);
+      await click(container.querySelector(".na-tasks-entry"));
+      await click(button("已结束"));
+      await click(container.querySelector(".tb-run-card .tb-row-main"));
+      const scroll = container.querySelector(".tb-scroll");
+      await click(container.querySelector(".tb-run-lead"));
+      await resize(true);
+      expect(container.querySelector(".task-board")?.hasAttribute("hidden")).toBe(true);
+      await resize(false);
+      expect(fixture.fetchBoard).toHaveBeenCalledTimes(1);
+      await click(button("返回任务"));
+      expect(container.querySelector(".tb-scroll")).toBe(scroll);
+      expect(button("已结束")?.getAttribute("aria-selected")).toBe("true");
+      expect(container.querySelector(".tb-run-card")?.getAttribute("data-expanded")).toBe("1");
+    } finally {
+      fixture.fetchBoard.mockReset();
+      match.mockRestore();
+    }
   });
 
   it("keeps parallel workers at one level and returns to the lead only for jumps from it", async () => {
