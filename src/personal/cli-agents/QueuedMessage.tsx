@@ -198,15 +198,16 @@ function QueueTrayRow({
   }, [editing]);
 
   const mutable = entry.version > 0 && conflictVersion !== entry.version && (entry.status === "pending" || entry.status === "failed");
+  const withdrawable = mutable || (entry.version > 0 && conflictVersion !== entry.version && entry.status === "uncertain");
   const stale = !busy && draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
   const statusLabel = statusLabels[entry.status];
-  const statusDetail = engine !== "codex" ? undefined
-    : entry.status === "uncertain" ? "Codex 投递待确认，请勿重复发送"
-    : entry.status === "failed" && entry.errorCode === "read_only" ? entry.errorMessage ?? "Codex 未就绪，请检查终端"
+  const statusDetail = engine === "codex" && entry.status === "failed" && entry.errorCode === "read_only"
+    ? entry.errorMessage ?? "Codex 未就绪，请检查终端"
     : undefined;
   const terminal = entry.status === "sent" || entry.status === "confirmed" || entry.status === "withdrawn";
   const optimistic = entry.version === 0 && entry.status === "pending";
   const showMenu = (mutable || optimistic) && Boolean(onEdit || onOpenInSide || onWithdraw);
+  const showActions = !terminal && (mutable || optimistic || (withdrawable && Boolean(onWithdraw)));
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -260,8 +261,9 @@ function QueueTrayRow({
     setDraft(null);
   }
 
-  async function run(action: () => Promise<unknown>) {
-    if (busy || !mutable || stale) return;
+  async function run(action: () => Promise<unknown>, allowWithdraw = false) {
+    const allowed = allowWithdraw ? withdrawable : mutable;
+    if (busy || !allowed || stale) return;
     setBusy(true);
     setError("");
     try {
@@ -355,7 +357,7 @@ function QueueTrayRow({
               {statusDetail ?? statusLabel}
             </output>
           ) : null}
-          {!terminal && (mutable || optimistic) ? (
+          {showActions ? (
             <div className="na-queue-row-actions" data-pending={optimistic ? "1" : undefined}>
               {entry.status === "pending" && steerLabel && onSteer ? (
                 <button
@@ -374,10 +376,10 @@ function QueueTrayRow({
                 <button
                   type="button"
                   className="na-queue-icon-btn"
-                  disabled={busy || !mutable}
+                  disabled={busy || !withdrawable}
                   title="撤销排队"
                   aria-label="撤销排队"
-                  onClick={() => void run(() => onWithdraw(entry.id, entry.version))}
+                  onClick={() => void run(() => onWithdraw(entry.id, entry.version), true)}
                 >
                   <Trash2 size={15} strokeWidth={1.75} aria-hidden="true" />
                 </button>

@@ -2717,7 +2717,7 @@ private struct AgentTranscript: View {
         queueAction {
             do {
                 let sent = try await model.steerQueued(entry, questionId: questionId, interruptWaiting: interrupt)
-                if sent.status == "pending" || sent.status == "failed" { sessionGuides.removeAll { $0.id == entry.id } }
+                if sent.status == "pending" || sent.status == "failed" || sent.status == "uncertain" { sessionGuides.removeAll { $0.id == entry.id } }
                 else if let at = sessionGuides.firstIndex(where: { $0.id == entry.id }) { sessionGuides[at].deliveryStatus = sent.status }
             } catch {
                 let failure = CoreError.wrap(error)
@@ -5280,6 +5280,9 @@ private struct AgentComposer: View {
         guard let queue = queueSnapshot, queue.paused else { return false }
         let compactPaused = queue.compactEntry != nil && queue.compactEntry?.status == queue.pauseReason
         guard !compactPaused else { return false }
+        if queue.pauseReason == "uncertain" {
+            return trayMessages.contains { $0.entry == nil || $0.entry?.status == "pending" } || queue.compactEntry?.status == "pending"
+        }
         return !trayMessages.isEmpty || queue.compactEntry?.status == "pending"
     }
     private var hasQueueTray: Bool { !trayMessages.isEmpty || queuePausedNotice || !queueError.isEmpty }
@@ -5334,7 +5337,7 @@ private struct AgentComposer: View {
         runQueueAction {
             do {
                 let sent = try await model.steerQueued(entry, questionId: questionId, interruptWaiting: interrupt)
-                if sent.status == "pending" || sent.status == "failed" { guides.removeAll { $0.id == entry.id } }
+                if sent.status == "pending" || sent.status == "failed" || sent.status == "uncertain" { guides.removeAll { $0.id == entry.id } }
                 else if let index = guides.firstIndex(where: { $0.id == entry.id }) { guides[index].deliveryStatus = sent.status }
             } catch {
                 let failure = CoreError.wrap(error)
@@ -5498,6 +5501,13 @@ private struct AgentComposer: View {
         .onChange(of: images) { _, value in AgentDrafts.images[session.key] = value.isEmpty ? nil : value }
         .onChange(of: files) { _, value in AgentDrafts.files[session.key] = value.isEmpty ? nil : value }
         .onChange(of: goal) { _, value in AgentDrafts.goals[session.key] = value }
+        .onChange(of: queueSnapshot?.entries.map { "\($0.id):\($0.status)" } ?? []) { _, _ in
+            guard let entries = queueSnapshot?.entries, !guides.isEmpty else { return }
+            let dropped = Set(entries.filter { $0.status == "uncertain" || $0.status == "withdrawn" }.map(\.id))
+            if !dropped.isEmpty {
+                guides.removeAll { $0.key == session.key && dropped.contains($0.id) }
+            }
+        }
         .onChange(of: chosenModel) { _, name in AgentDrafts.models[session.key] = name }
         .onChange(of: notes.isEmpty) { _, empty in
             if empty {

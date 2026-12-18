@@ -860,6 +860,60 @@ describe("Codex session mapping", () => {
     expect(term.pressed).toEqual([]);
   });
 
+  it("recovers once with Enter when PasteBurst leaves a multiline steer in the Codex composer, and refuses foreign drafts", async () => {
+    const t = setup({ env: { CODEX_HOME: codexHome }, cliVersion: async () => "codex-cli 0.172.0", codexInputReadyMs: 700, codexReceiptMs: 250, managedCodexQueue: async (_input, check) => { await check(); return true; } });
+    await t.start();
+    const start = await t.call("start", { engine: "codex", cwd: workDir });
+    const { ref, terminal: address } = start.result as { ref: `codex:${string}`; terminal: string };
+    const term = hc.terminals.get(address)!;
+    expect(await t.call("send", { ref, text: "start" })).toMatchObject({ ok: true, result: { nativeQueued: true } });
+    const id = XID(9), file = codexRollout(id, "start", 0, workDir, "0.172.0");
+    const event = (payload: object) => appendFileSync(file, JSON.stringify({ type: "event_msg", payload }) + "\n");
+    event({ type: "task_started", turn_id: "original" });
+    term.status = { state: "working", app: "codex" };
+    const emptyWorkingScreen = "• Working (2s • esc to interrupt)\n\n› Ask Codex to do anything\n\n  GPT-6.3-Astra xhigh · work\n  NexAgent 新会话 · 1bcda4b0";
+    term.screen = emptyWorkingScreen;
+
+    const multiline = "只处理这几个pr，拉一个release分支\n\n本地图片：C:\\Temp\\shot.webp\n请先合并再做cr";
+    const submit = hc.sendGuarded.bind(hc);
+    let mode: "stuck" | "foreign" = "stuck";
+    hc.sendGuarded = async (params, options) => {
+      await options?.beforeSend?.();
+      const sent = await submit(params);
+      if (mode === "stuck") {
+        term.screen = [
+          "• Working (3s • esc to interrupt)",
+          "",
+          "› 只处理这几个pr，拉一个release分支",
+          "",
+          "  本地图片：C:\\Temp\\shot.webp",
+          "  请先合并再做cr",
+          "",
+          "  GPT-6.3-Astra xhigh · work",
+          "  NexAgent 新会话 · 1bcda4b0",
+        ].join("\n");
+      } else {
+        term.screen = "• Working (4s • esc to interrupt)\n\n› unrelated local draft\n\n  GPT-6.3-Astra xhigh · work\n  NexAgent 新会话 · 1bcda4b0";
+      }
+      return sent;
+    };
+    hc.onKeys = (target, keys) => {
+      if (target.address === address && keys.includes("enter")) {
+        event({ type: "user_message", thread_id: id, message: `${multiline}\n` });
+      }
+    };
+
+    const recovered = await t.call("steer", { ref, text: multiline }, "steer-recover");
+    expect(recovered).toMatchObject({ ok: true, result: { accepted: true, started: false, delivery: "confirmed" } });
+    expect(term.pressed).toEqual(["enter"]);
+
+    mode = "foreign";
+    term.screen = emptyWorkingScreen;
+    const refused = await t.call("steer", { ref, text: "second steer" }, "steer-foreign");
+    expect(refused).toMatchObject({ ok: false, error: { code: "unknown" } });
+    expect(term.pressed).toEqual(["enter"]);
+  });
+
   it("refuses a terminal rebound to a different thread before the queue write", async () => {
     let writes = 0;
     const t = setup({ env: { CODEX_HOME: codexHome }, cliVersion: async () => "codex-cli 0.172.0", managedCodexQueue: async (_input, check) => {

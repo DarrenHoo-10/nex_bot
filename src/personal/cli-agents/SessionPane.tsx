@@ -274,6 +274,16 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     });
   }, [queue, optimisticQueue.length]);
   const [guides, setGuides] = useState<GuideMessage[]>([]);
+  useEffect(() => {
+    if (!queue || !guides.length) return;
+    setGuides((current) => {
+      const next = current.filter((row) => {
+        const entry = queue.entries.find(item => item.id === row.id);
+        return !entry || (entry.status !== "uncertain" && entry.status !== "withdrawn");
+      });
+      return next.length === current.length ? current : next;
+    });
+  }, [queue, guides.length]);
   const receiveItems = useCallback((next: CliItem[]) => {
     setItems(next);
     setGuides(current => trackGuideStream(current, next));
@@ -314,18 +324,18 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     setGuides(previous => [...previous.filter(row => row.id !== id), guide]);
     try {
       const result = await steerQueued(id, version, waitingSteer);
-      // not taken into the turn (the session was waiting on the user): it stays the next message in the queue, which
-      // sends it as soon as the session takes input, so this is no error
-      if (result.entry.status === "pending" || result.entry.status === "failed") {
+      // not taken into the turn (or delivery remained unconfirmed): keep/return it in the tray where the user can inspect or delete it
+      if (result.entry.status === "pending" || result.entry.status === "failed" || result.entry.status === "uncertain") {
         setGuides(list => list.filter(row => row.id !== id));
         await refreshQueue();
         return;
       }
-      setGuides(list => list.map(row => row.id === id ? { ...row, uncertain: result.entry.status === "uncertain",
+      setGuides(list => list.map(row => row.id === id ? { ...row, uncertain: false,
         accepted: result.entry.status === "sent" || result.entry.status === "confirmed" } : row));
     } catch (error) {
       const uncertain = error instanceof CliApiError && (!error.status || error.code === "unknown" || error.status >= 500);
       setGuides(previous => uncertain ? previous.map(row => row.id === id ? { ...row, uncertain: true } : row) : previous.filter(row => row.id !== id));
+      if (uncertain) void refreshQueue();
       setQueueError(cliErrorText(error));
     }
   }
@@ -611,7 +621,13 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
     () => (allQueueEntries ?? []).filter(entry => isVisibleQueueEntry(entry) && !guidedSet.has(entry.id)),
     [allQueueEntries, guidedSet],
   );
-  const queuePausedNotice = Boolean(!review && effectiveQueue?.paused && !compactPaused && (compactEntry || trayEntries.length > 0));
+  const queuePausedNotice = Boolean(
+    !review && effectiveQueue?.paused && !compactPaused && (
+      effectiveQueue.pauseReason === "uncertain"
+        ? (compactEntry?.status === "pending" || trayEntries.some(entry => entry.status === "pending"))
+        : (compactEntry || trayEntries.length > 0)
+    ),
+  );
   const hasQueueTray = trayEntries.length > 0 || queuePausedNotice || Boolean(queueError);
   async function openQueuedInSide(entry: CliQueueEntry) {
     if (!onSideOpen) return;

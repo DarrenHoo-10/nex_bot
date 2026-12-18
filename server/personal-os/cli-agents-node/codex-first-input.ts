@@ -57,6 +57,56 @@ export function codexEmptyComposer(screen: string, cols: number, mode: "idle" | 
   return inspectCodexComposer(screen, cols, mode).frame;
 }
 
+/** Confirms that the live Codex composer still holds the exact prompt we just pasted
+ * (e.g. when Windows ConPTY + Codex PasteBurst turns the trailing Enter into a newline),
+ * with no dialog, selection mode, or foreign draft present. */
+export function codexComposerContainsDraft(screen: string, cols: number, text: string, mode: "idle" | "working" = "idle"): boolean {
+  void cols;
+  const lines = screen.split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
+  const box = lines.findLastIndex((line) => line.startsWith("›"));
+  const bottom = lines.slice(-12).join("\n");
+  if (SELECTION.test(bottom)) return false;
+  if (DIALOG.test(bottom)) return false;
+  if (mode === "idle" && /esc to interrupt/i.test(bottom)) return false;
+  if (box < 0 || EMPTY_COMPOSER.test(lines[box])) return false;
+
+  const isShortcuts = (line: string) => SHORTCUTS.test(line.replace(WARNING_BADGE, "").trimStart());
+  const isStatusHeader = (line: string) => IDLE_STATUS.test(line.replace(WARNING_BADGE, "").trimStart());
+
+  const tailStart = Math.max(box + 1, lines.length - 5);
+  let footerAnchor = -1;
+  for (let i = lines.length - 1; i >= tailStart; i--) {
+    if (isShortcuts(lines[i]) || isStatusHeader(lines[i])) {
+      footerAnchor = i;
+      break;
+    }
+  }
+  if (footerAnchor < 0) return false;
+
+  let footerStart = footerAnchor;
+  if (isShortcuts(lines[footerAnchor])) {
+    const statusLimit = Math.max(box + 1, footerAnchor - 4);
+    for (let start = footerAnchor - 1; start >= statusLimit; start--) {
+      if (isStatusHeader(lines[start])) {
+        footerStart = start;
+        break;
+      }
+    }
+  }
+
+  // A numbered picker or dialog below the composer status bar vetoes Enter recovery.
+  if (lines.slice(footerStart).some(line => /^\s*\d+[.)]\s/.test(line))) return false;
+
+  const draftLines = lines.slice(box, footerStart);
+  if (!draftLines.length) return false;
+  const compact = (value: string) => value.replace(/\s+/gu, "");
+  const draftCompact = compact([draftLines[0].replace(/^›/, ""), ...draftLines.slice(1)].join(""));
+  const sentCompact = compact(text);
+  if (!draftCompact || !sentCompact) return false;
+  if (draftCompact === sentCompact) return true;
+  return draftCompact.length >= Math.min(sentCompact.length, 24) && sentCompact.includes(draftCompact);
+}
+
 /** A read-only receipt on the exact rollout discovered for the native id. Hold
  * the same file open across submission: old records, a replacement file, an
  * assistant echo and a terminal draft are not evidence of this send. */
@@ -67,31 +117,44 @@ export async function codexReceipt(file: string | null | undefined, expectedThre
     handle = await open(file, "r");
     const start = (await handle.stat()).size;
     const rollout = handle;
+    let pos = start;
+    let partial: Buffer = Buffer.alloc(0);
+    let settled: "confirmed" | "turn_changed" | null = null;
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const poll = async (text: string, until: number, activeThread?: string): Promise<"confirmed" | "turn_changed" | "timeout"> => {
+      if (settled) return settled;
+      // This is a receipt, not another history reader. An unexpectedly large
+      // or unrecognised record yields unconfirmed; never send a second time.
+      for (;;) {
+        if (pos - start >= 4 * 1024 * 1024) return "timeout";
+        const { bytesRead } = await rollout.read(chunk, 0, chunk.length, pos);
+        if (!bytesRead) {
+          if (Date.now() >= until) return "timeout";
+          await delay(Math.min(150, Math.max(1, until - Date.now())));
+          continue;
+        }
+        pos += bytesRead;
+        const data = Buffer.concat([partial, chunk.subarray(0, bytesRead)]);
+        const end = data.lastIndexOf(10);
+        if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
+          const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread);
+          if (match === "turn_changed") {
+            settled = "turn_changed";
+            return "turn_changed";
+          }
+          if (match) {
+            settled = "confirmed";
+            return "confirmed";
+          }
+        }
+        partial = data.subarray(end + 1);
+      }
+    };
     return {
       close: () => rollout.close(),
+      poll,
       async confirmed(text: string, until: number, activeThread?: string): Promise<boolean> {
-        let pos = start;
-        let partial: Buffer = Buffer.alloc(0);
-        const chunk = Buffer.allocUnsafe(64 * 1024);
-        // This is a receipt, not another history reader. An unexpectedly large
-        // or unrecognised record yields unconfirmed; never send a second time.
-        while (Date.now() < until && pos - start < 4 * 1024 * 1024) {
-          const { bytesRead } = await rollout.read(chunk, 0, chunk.length, pos);
-          if (!bytesRead) {
-            await delay(Math.min(150, Math.max(1, until - Date.now())));
-            continue;
-          }
-          pos += bytesRead;
-          const data = Buffer.concat([partial, chunk.subarray(0, bytesRead)]);
-          const end = data.lastIndexOf(10);
-          if (end >= 0) for (const line of data.toString("utf8", 0, end).split("\n")) {
-            const match = matchesCodexInput(line, text, expectedThread ?? activeThread, !!activeThread);
-            if (match === "turn_changed") return false;
-            if (match) return true;
-          }
-          partial = data.subarray(end + 1);
-        }
-        return false;
+        return (await poll(text, until, activeThread)) === "confirmed";
       },
     };
   } catch {
@@ -122,7 +185,7 @@ function matchesCodexInput(line: string, text: string, thread: string | undefine
       content = parts.join("\n");
     }
     if (typeof content !== "string") return "turn_changed";
-    return content.replace(/\r\n/g, "\n") === text.replace(/\r\n/g, "\n") ? true : "turn_changed";
+    return content.replace(/\r\n/g, "\n").trimEnd() === text.replace(/\r\n/g, "\n").trimEnd() ? true : "turn_changed";
   } catch {
     return false;
   }
