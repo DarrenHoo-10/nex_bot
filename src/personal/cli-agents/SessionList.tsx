@@ -1,3 +1,4 @@
+import { FeltTaskMark } from "./FeltTaskMark";
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -546,7 +547,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       <ChartGantt size={15} aria-hidden/><span>时间线</span>{timeline.waiting > 0 && <small className="timeline-count" aria-label={timeline.waiting+" 个等你处理"}>{timeline.waiting}</small>}
     </button>}
     {tasks && <button type="button" className="na-tasks-entry" aria-pressed={tasks.selected} onClick={tasks.open}>
-      <ListChecks size={15} aria-hidden/><span>任务</span>
+      {narrow ? <FeltTaskMark /> : <ListChecks size={15} aria-hidden/>}<span>任务</span>
       {narrow && attention && attention.needsYou > 0
         ? <small className="na-tasks-count" data-waiting="1">{attention.needsYou} 个会话等你处理</small>
         : tasks.count > 0 && <small className="na-tasks-count" aria-label={tasks.count+" 项进行中"}>{narrow ? `${tasks.count} 项进行中` : tasks.count}</small>}

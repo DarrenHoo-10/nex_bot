@@ -17,6 +17,8 @@ struct AgentTaskBoardView: View {
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var width
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var filterSelection
     private var isPhoneLayout: Bool { width != .regular || UIDevice.current.userInterfaceIdiom == .phone }
     #endif
 
@@ -92,6 +94,16 @@ struct AgentTaskBoardView: View {
         .navigationTitle("任务")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if isPhoneLayout {
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 7) {
+                        FeltTaskMark(size: 26)
+                        Text("任务").font(.headline).foregroundStyle(Theme.ink)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
+                }
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if isPhoneLayout {
                     Menu {
@@ -171,7 +183,7 @@ struct AgentTaskBoardView: View {
         .labelsHidden()
     }
 
-    private var header: some View {
+    @ViewBuilder private var header: some View {
         #if os(macOS)
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
@@ -193,14 +205,38 @@ struct AgentTaskBoardView: View {
         }
         .workspaceHeaderRow()
         #else
-        HStack(spacing: 10) {
+        if isPhoneLayout {
+            HStack(spacing: 24) {
+                ForEach(CliBoardTab.allCases, id: \.self) { item in
+                    let selected = tab == item
+                    Button { tab = item } label: {
+                        Text(item.label)
+                            .font(.subheadline.weight(selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? Theme.ink : Theme.muted)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .overlay(alignment: .bottom) {
+                        if selected {
+                            Capsule().fill(Theme.ink).frame(width: 22, height: 2.5)
+                                .matchedGeometryEffect(id: "filter", in: filterSelection)
+                        }
+                    }
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+                Spacer(minLength: 0)
+            }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: tab)
+            .chatFeedback(.selection, trigger: tab)
+            .padding(.horizontal, 18)
+        } else {
             segmentedPicker
-                .frame(maxWidth: isPhoneLayout ? .infinity : 180, minHeight: 44)
+                .frame(maxWidth: 180, minHeight: 44)
                 .chatFeedback(.selection, trigger: tab)
-            if !isPhoneLayout { Spacer(minLength: 0) }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
         #endif
     }
 

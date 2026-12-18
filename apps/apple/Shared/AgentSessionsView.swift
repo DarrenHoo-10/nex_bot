@@ -984,14 +984,14 @@ struct AgentSessionList: View {
         // Match the Agent tab's attention count. Open tasks can include the same sessions.
         let waiting = model.attention?.needsYou ?? model.waitingCount
         let open = waiting == 0 ? model.openTaskCount : 0
-        let caption = waiting > 0 ? "\(waiting) 个会话等你处理" : "\(open) 项进行中"
+        let caption = waiting > 0 ? "\(waiting) 个会话等你处理" : open > 0 ? "\(open) 项进行中" : "查看记录"
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let large = typeSize.isAccessibilitySize
         let labels = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                            : AnyLayout(HStackLayout(spacing: 8))
         return Button(action: action) {
             HStack(spacing: 10) {
-                PlushTabIcon(agent: true, size: 30).accessibilityHidden(true)
+                FeltTaskMark(size: 33)
                 labels {
                     Text("任务").font(.headline).fixedSize(horizontal: true, vertical: false)
                     if !large { Spacer(minLength: 0) }
@@ -1008,11 +1008,12 @@ struct AgentSessionList: View {
             }
             .foregroundStyle(Theme.ink)
             .padding(.horizontal, 14).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 56)
+            .frame(maxWidth: .infinity, minHeight: 58)
             .background(Theme.secondary, in: shape)
             .contentShape(shape)
         }
         .chatPress(.row)
+        .padding(.top, 6)
     }
 
     private func shortcut(_ label: String, _ icon: String, count: Int, action: @escaping () -> Void) -> some View {

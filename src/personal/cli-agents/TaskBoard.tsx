@@ -1,4 +1,5 @@
 // Task overview ("任务") pane: summarizes Bot dispatches and collaboration runs.
+import { FeltTaskMark } from "./FeltTaskMark";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   ArrowLeft,
@@ -1059,6 +1060,7 @@ export function TaskBoard({
           </button>
         ) : null}
         <div className="tb-title">
+          {narrow && <FeltTaskMark />}
           <h2>任务</h2>
         </div>
         <div className="tb-tools">

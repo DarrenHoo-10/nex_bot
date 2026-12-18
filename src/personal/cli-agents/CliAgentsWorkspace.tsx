@@ -10,7 +10,7 @@ import { type CliAnswerDecision, type CliDeviceView, type CliForkPoint, type Cli
 import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
-import { BrandMark } from "../components/BrandMark";
+import { PlushTabMark } from "../components/WorkspaceTabs";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
@@ -732,7 +732,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
         <main className="cli-main">
           {showingSettings ? settingsView : <>
           {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
-            <div className="na-directory-brand"><BrandMark agent size={26}/><strong>NexAgent</strong></div>
+            <div className="na-directory-brand"><PlushTabMark variant="agent" size={32}/><strong>NexAgent</strong></div>
           </header>}
           {!review && paused && <div role="status" className="cli-banner cli-pause-banner">
             <span>已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。</span>
