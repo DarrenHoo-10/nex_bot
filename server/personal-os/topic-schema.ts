@@ -59,6 +59,45 @@ export const nexagentMemorySchema = `
 CREATE TABLE IF NOT EXISTS cli_memory_state(id INTEGER PRIMARY KEY CHECK(id=1),covered_until INTEGER NOT NULL DEFAULT 0,covered_turn TEXT NOT NULL DEFAULT '',failures INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0) STRICT;
 `;
 
+// Queued transfers alone are normal even without a client. An attempted write,
+// a persisted result or an unfinished remote deletion needs reconciliation before
+// we can drop its identifiers and mark a local forget operation complete.
+export const adapterActivitySql = `
+SELECT 1 WHERE EXISTS (SELECT 1 FROM memory_transfers WHERE attempts>0 OR status NOT IN ('queued','cancelled'))
+  OR EXISTS (SELECT 1 FROM memory_transfer_receipts)
+  OR EXISTS (SELECT 1 FROM memory_bank_bindings WHERE content_generation>0)
+  OR EXISTS (SELECT 1 FROM memory_bank_retirements WHERE status IN ('running','unknown'))
+  OR EXISTS (SELECT 1 FROM memory_bank_retirements WHERE status='queued'
+    AND (EXISTS (SELECT 1 FROM secrets WHERE id='memory-plugin-settings')
+      OR EXISTS (SELECT 1 FROM bot_lifecycle_banks)))
+  OR EXISTS (SELECT 1 FROM memory_model_invocations)
+  OR EXISTS (SELECT 1 FROM memory_syntheses)
+  OR EXISTS (SELECT 1 FROM memory_publications)
+`;
+
+/** Migration 85 (memory v2, decision 5). Keep task provenance for keyword
+ * forgetting in Core, then remove the unused adapter's tables children first. */
+export const dropAdapterSchema = `
+INSERT OR IGNORE INTO assistant_memory_uses(task_id,message_id)
+  SELECT u.task_id, CASE WHEN s.source_kind='document' THEN 'document:'||s.original_id ELSE s.original_id END
+  FROM memory_task_sources u JOIN memory_source_registry s ON s.id=u.source_id;
+DROP TABLE IF EXISTS memory_publications;
+DROP TABLE IF EXISTS memory_source_edges;
+DROP TABLE IF EXISTS memory_task_sources;
+DROP TABLE IF EXISTS memory_provider_documents;
+DROP TABLE IF EXISTS memory_transfer_receipts;
+DROP TABLE IF EXISTS memory_transfers;
+DROP TABLE IF EXISTS memory_bank_retirements;
+DROP TABLE IF EXISTS memory_model_invocations;
+DROP TABLE IF EXISTS memory_syntheses;
+DROP TABLE IF EXISTS memory_tombstones;
+DROP TABLE IF EXISTS bot_lifecycle_banks;
+DROP TABLE IF EXISTS memory_source_registry;
+DROP TABLE IF EXISTS memory_bank_bindings;
+UPDATE memory_forget_rules SET status='completed',completed_at=COALESCE(completed_at,CAST(strftime('%s','now') AS INTEGER)*1000) WHERE status='cleaning';
+DELETE FROM secrets WHERE id IN ('memory-plugin-settings','memory-plugin-origin','memory-pg-key');
+`;
+
 /**
  * Migration 86: the backup memory model, one of the default connection's models ('' = none). A memory or tidy-up call
  * whose primary model fails is sent once more to it (assistant-model.ts). 85 is taken by the Hindsight adapter removal.

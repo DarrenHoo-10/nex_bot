@@ -1800,14 +1800,15 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
           if (page && !query.startsWith('entry:')) throw new Error('分页仅支持 entry:<id> 原文查询');
           // Plain text queries also search the archives of closed episodes (ranked, bounded); entry:/message:/episode: expand one record.
           const plain = !/^(entry|message|episode):/.test(query);
-          result = { documents: this.memory.search(String(call.bot_id), query, found), messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic };
-          this.memory.consume(String(call.task_id), semantic.facts.flatMap((fact) => fact.refs), (result as { documents: Row[] }).documents.map((doc) => String(doc.id)));
+          const documents = this.memory.search(String(call.bot_id), query, found);
+          result = { documents, messages: this.historySearch?.(String(call.bot_id), query, page, audience) ?? [], episodes: plain ? this.episodes.search(String(call.bot_id), query, undefined, undefined, found) : [], semantic };
+          this.memory.consume(String(call.task_id), documents.map(doc => String(doc.id)));
         }
       }
       else if (call.tool_name === "memory.read") {
         const documentId = text(args.documentId, 100);
         if (taskAudience(this.store, String(call.task_id)) === "public" && !publicItem(this.store, "document", this.store.get("SELECT source_json FROM memory_documents WHERE id=?", documentId) ?? {})) throw new Error("群聊中不能读取私人记忆");
-        result = this.memory.read(String(call.bot_id), documentId); this.memory.consume(String(call.task_id), [], [documentId]);
+        result = this.memory.read(String(call.bot_id), documentId); this.memory.consume(String(call.task_id), [documentId]);
       }
       else if (call.tool_name === "memory.reflect") result = await this.memory.reflect(String(call.bot_id), text(args.query, 1000), String(call.task_id));
       else if (call.tool_name === "memory.write" && args.scope==='context') {

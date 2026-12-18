@@ -104,11 +104,6 @@ export interface KbDeleteSnapshot {
   detail: string;
 }
 
-export interface KbLedgerHooks {
-  document(doc: Row): void;
-  retractDocument(documentId: string): void;
-}
-
 function assertNoKbSecretFields(fields: Array<[string, string | undefined | null]>): void {
   for (const [label, value] of fields) {
     if (typeof value === "string" && value.trim() && looksSecret(value)) {
@@ -250,11 +245,9 @@ export function refreshBookLinksTx(store: CoreStore, bookId: string): void {
 
 export class WikiKnowledgeService {
   readonly retrievalConfig: RetrievalConfig;
-  private readonly ledger?: KbLedgerHooks;
 
-  constructor(readonly store: CoreStore, retrievalConfig?: RetrievalConfig, ledger?: KbLedgerHooks) {
+  constructor(readonly store: CoreStore, retrievalConfig?: RetrievalConfig) {
     this.retrievalConfig = retrievalConfig ?? new RetrievalConfig(store);
-    this.ledger = ledger;
   }
 
   /** Lists all explicit Wiki books plus legacy standalone active `memory_documents`. */
@@ -424,7 +417,6 @@ export class WikiKnowledgeService {
         content_hash: contentHash,
       });
       this.store.run("UPDATE kb_books SET index_document_id=? WHERE id=?", docId, bookId);
-      this.registerDocWithLedger(docId, false);
       const broken = this.refreshBookLinks(bookId);
       this.store.audit("kb.book.create", "kb_book", bookId, { scope, indexDocumentId: docId, version: 1 });
       return broken;
@@ -605,7 +597,6 @@ export class WikiKnowledgeService {
       } else {
         this.store.run("UPDATE kb_books SET updated_at=?, version=version+1 WHERE id=?", ts, bookRow.id);
       }
-      this.registerDocWithLedger(docId, false);
       const broken = this.refreshBookLinks(String(bookRow.id));
       this.store.audit("kb.page.create", "memory", docId, {
         bookId: String(bookRow.id),
@@ -702,7 +693,6 @@ export class WikiKnowledgeService {
         content: nextContent,
         content_hash: contentHash,
       });
-      this.registerDocWithLedger(docId, true);
       let broken: Array<{ fromSlug: string; target: string }> = [];
       if (resolved.bookRow) {
         this.store.run("UPDATE kb_books SET updated_at=?, version=version+1 WHERE id=?", ts, resolved.bookRow.id);
@@ -1331,22 +1321,11 @@ export class WikiKnowledgeService {
     return candidate;
   }
 
-  private registerDocWithLedger(docId: string, hadOld: boolean): void {
-    if (!this.ledger) return;
-    if (hadOld) this.ledger.retractDocument(docId);
-    const full = this.store.get(
-      "SELECT d.*, c.content FROM memory_documents d JOIN memory_content c ON c.document_id=d.id WHERE d.id=?",
-      docId,
-    );
-    if (full) this.ledger.document(full);
-  }
-
   private cleanupDeletedDocArtifactsTx(docId: string): void {
     this.store.run("DELETE FROM memory_search WHERE document_id=?", docId);
     dropVectors(this.store, "document", docId);
     this.store.run("DELETE FROM assistant_topic_members WHERE kind='document' AND ref_id=?", docId);
     this.store.run("DELETE FROM assistant_topic_member_scan WHERE kind='document' AND ref_id=?", docId);
-    this.ledger?.retractDocument(docId);
     retractWorkspaceMemoriesTx(this.store, findDocMirrorMemoryIds(this.store, docId), "delete");
   }
 

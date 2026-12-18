@@ -277,7 +277,7 @@ describe('Failure records', () => {
     expect(count(app, 'compaction_failures')).toBe(0);
     // Clearing a runtime's projection clears its records, too.
     app.runtime.failures.record(runtime, 'entry:again', 'e');
-    app.runtime.forgetFence({ bots: [bot], tasks: [], banks: [], documents: [], messages: [], hashes: [], sources: [], selectorHash: 'x' } as never);
+    app.runtime.forgetFence({ bots: [bot], tasks: [], documents: [], messages: [], selectorHash: 'x', revision: 'x' });
     expect(count(app, 'compaction_failures')).toBe(0);
   }, 120000);
 });
