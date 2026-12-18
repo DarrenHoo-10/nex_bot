@@ -26,6 +26,7 @@
 @import "./components/html-preview.css" layer(legacy);
 @import "./components/chat-file-reader.css" layer(components);
 @import "./components/plush-avatar.css" layer(legacy);
+@import "./components/user-avatar.css";
 @import "./components/assistant-switcher.css" layer(legacy);
 @import "./components/conversation-action-button.css" layer(legacy);
 @import "./components/secret-cards.css" layer(legacy);

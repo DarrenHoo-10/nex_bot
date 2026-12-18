@@ -1,5 +1,7 @@
 # Verifying OpenMausBot
 
+- [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
+
 - [0.9.99 热修发布验收：修复 Web / Windows / Android 启动 TDZ 崩溃（2026-12-18）](release-0999-20261218.md)
 - [协作分工与派发配置、记忆变更详情、后台任务归档与 0.9.98 全量四端发布验收（2026-12-18）](release-0998-20261218.md)
 - [NexAgent 按设备多账号切换（一期）与 0.9.97 发布验收（Core / Web / Windows / Android · 2026-12-18）](release-0997-20261218.md)

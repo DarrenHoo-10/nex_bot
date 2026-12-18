@@ -2,7 +2,8 @@
 // Settings, the name opens the account menu with appearance and sign-out (plan §5).
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { LogOut, Moon, Settings, Sparkles } from "lucide-react";
+import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
+import { Image, LogOut, Moon, Settings, Sparkles } from "lucide-react";
 import { eventOrigin, SegmentedControl } from "../ui/motion";
 
 export type ThemePreference = "system" | "light" | "dark";
@@ -31,7 +32,8 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
   const [place, setPlace] = useState<{ left: number; bottom: number }>();
   const root = useRef<HTMLElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null);
   const menuId = useId();
-  const initial = Array.from(props.userName.trim())[0] || "?";
+  const editAvatar = useEditUserAvatar();
+  const portrait = editAvatar ? <UserAvatar/> : Array.from(props.userName.trim())[0] || "?";
   const close = (focus = true) => { setOpen(false); setConfirming(false); if (focus) trigger.current?.focus(); };
   const toggle = () => {
     if (open) { close(false); return; }
@@ -73,11 +75,12 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
         items[next]?.focus();
       }}>
       <div className="acct-head">
-        <span className="account-avatar" aria-hidden="true">{initial}</span>
+        <span className="account-avatar" aria-hidden="true">{portrait}</span>
         <div><strong>{props.userName}</strong><span>{props.connected ? "在线" : "正在重新连接…"}</span></div>
       </div>
       <hr/>
       <button type="button" role="menuitem" onClick={() => act(props.onSettings)}><Settings size={16} aria-hidden="true"/><span>设置</span></button>
+      {editAvatar && <button type="button" role="menuitem" onClick={() => act(editAvatar)}><Image size={16} aria-hidden="true"/><span>更换头像</span></button>}
       <div className="acct-mode">
         <Moon size={16} aria-hidden="true"/>
         <span className="grow">外观</span>
@@ -107,7 +110,7 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
       <button type="button" ref={trigger} className="workspace-account-name" aria-label={`${props.userName}，账号菜单`} aria-haspopup="menu"
         aria-expanded={open} aria-controls={open ? menuId : undefined} onClick={toggle}
         onKeyDown={event => { if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !open) { event.preventDefault(); toggle(); } }}>
-        <span className="account-avatar" aria-hidden="true">{initial}<i className={props.connected ? "online" : "offline"}/></span>
+        <span className="account-avatar" aria-hidden="true">{portrait}<i className={props.connected ? "online" : "offline"}/></span>
         {props.compact ? null : <span className="workspace-account-copy"><strong>{props.userName}</strong>{props.connected ? null : <small>正在重新连接…</small>}</span>}
       </button>
       {props.compact ? null : (

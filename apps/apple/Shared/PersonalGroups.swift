@@ -98,8 +98,10 @@ struct NativeGroupAvatar: View {
                     ForEach(rows[index], id: \.self) { id in
                         if let id, let bot = workspace.bots.first(where: { $0.id == id }) {
                             AgentAvatar(appearance: .of(bot, in: workspace.bots), size: cell)
+                        } else if id == nil {
+                            UserAvatar(workspace: workspace, size: cell, animated: false)
                         } else {
-                            Text(id == nil ? workspace.account?.initial ?? "我" : "助")
+                            Text("助")
                                 .font(Theme.font(max(6, cell * 0.55), weight: .medium))
                                 .foregroundStyle(Theme.brand).frame(width: cell, height: cell)
                                 .background(Theme.brand.opacity(0.12), in: RoundedRectangle(cornerRadius: cell * 0.2))

@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
 import { BarChart3, ChevronRight, Cpu, LogOut, Moon, Plug, Settings } from "lucide-react";
 import type { SettingsCategory } from "../panels";
 import { eventOrigin, SegmentedControl } from "../ui/motion";
@@ -40,7 +41,11 @@ export function MePage({
   onLogout,
   onClose,
 }: MePageProps) {
-  const initial = Array.from(userName.trim())[0] || "?";
+  const editAvatar = useEditUserAvatar();
+  const profile = <span className="account-avatar me-avatar" aria-hidden="true">
+    {editAvatar ? <UserAvatar/> : Array.from(userName.trim())[0] || "?"}
+    <i className={connected ? "online" : "offline"} />
+  </span>;
 
   useEffect(() => {
     if (!asSheet || !onClose) return;
@@ -56,22 +61,17 @@ export function MePage({
 
   const content = (
     <div className="me-page-inner">
-      <button
-        type="button"
-        className="me-profile-card is-clickable"
-        aria-label="账号与登录设备"
-        onClick={() => onSettings("account")}
-      >
-        <span className="account-avatar me-avatar" aria-hidden="true">
-          {initial}
-          <i className={connected ? "online" : "offline"} />
-        </span>
-        <div className="me-profile-meta">
-          <strong>{userName}</strong>
-          <span>{connected ? "在线 · 账号与登录设备" : "正在重新连接…"}</span>
-        </div>
-        <ChevronRight size={16} className="me-menu-chevron" aria-hidden="true" />
-      </button>
+      <div className="me-profile-card">
+        {editAvatar ? <button className="me-edit-avatar" type="button" aria-label="更换我的头像" aria-haspopup="dialog"
+          onClick={editAvatar}>{profile}</button> : profile}
+        <button className="me-account-details" type="button" aria-label="账号与登录设备" onClick={() => onSettings("account")}>
+          <span className="me-profile-meta">
+            <strong>{userName}</strong>
+            <span>{connected ? "在线 · 账号与登录设备" : "正在重新连接…"}</span>
+          </span>
+          <ChevronRight size={16} className="me-menu-chevron" aria-hidden="true" />
+        </button>
+      </div>
 
       <section className="me-menu-card" aria-label="常用功能">
         <button type="button" className="me-menu-row" onClick={() => onSettings("devices")}>

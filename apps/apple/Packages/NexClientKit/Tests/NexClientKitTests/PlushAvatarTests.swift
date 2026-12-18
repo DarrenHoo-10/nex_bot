@@ -2,6 +2,20 @@ import XCTest
 @testable import NexClientKit
 
 final class PlushAvatarTests: XCTestCase {
+    func testUserAvatarDecodingIgnoresLegacyMotionPreference() throws {
+        XCTAssertEqual(UserAvatarPreset.allCases, [.shades, .cap, .hoops, .beanie, .breeze, .beat])
+        let json = #"{"appearance":{"kind":"preset","id":"breeze"},"animated":false,"version":2}"#
+        var value = try JSONDecoder().decode(UserAvatarPreference.self, from: Data(json.utf8))
+        XCTAssertEqual(value.appearance, .preset(.breeze))
+        XCTAssertEqual(value.version, 2)
+        value.appearance = .custom("avatar_12345678")
+        let encoded = try JSONEncoder().encode(value)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("animated"))
+        XCTAssertEqual(try JSONDecoder().decode(UserAvatarPreference.self, from: encoded), value)
+        let invalid = #"{"kind":"custom","id":"../other"}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(UserAvatarChoice.self, from: Data(invalid.utf8)))
+    }
+
     func testPlushAndCustomWireFormat() throws {
         XCTAssertEqual(PlushAvatar.allCases.map(\.rawValue), ["blue", "green", "apricot", "iris", "petal", "slate"])
         XCTAssertEqual(PlushAvatar.allCases.map(\.name), ["NexBot", "NexAgent", "杏糖", "紫苏", "桃桃", "墨团"])

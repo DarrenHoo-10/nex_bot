@@ -1,3 +1,4 @@
+import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
 import { useRef, type CSSProperties } from "react";
 import { ChevronLeft, Plus } from "lucide-react";
 
@@ -88,7 +89,7 @@ export function WorkspaceTabs({
   if (active === "bot" || active === "agent") {
     lastWorkspace.current = active;
   }
-  const initial = Array.from(userName.trim())[0] || "?";
+  const canEdit = useEditUserAvatar();
   const iconSize = 22;
   const showBotBadge = active !== "bot" && botUnread > 0;
   const showAgentBadge = active !== "agent" && agentWaiting > 0;
@@ -107,7 +108,7 @@ export function WorkspaceTabs({
           <ChevronLeft size={21} aria-hidden="true" />
         ) : (
           <span className="account-avatar workspace-top-avatar-disc" aria-hidden="true">
-            {initial}
+            {canEdit ? <UserAvatar/> : Array.from(userName.trim())[0] || "?"}
             <i className={connected ? "online" : "offline"} />
           </span>
         )}

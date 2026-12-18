@@ -39,6 +39,7 @@ import {
   X,
 } from "lucide-react";
 import { AgentAvatar } from "../components/AgentAvatar";
+import { UserAvatar } from "../components/UserAvatar";
 import { desktop, statuses, type State } from "../api";
 import type {
   TodoItem as Item,
@@ -100,7 +101,7 @@ function TodoOwnerAvatar({
 }) {
   return owner === "me" ? (
     <span className="todo-self" style={{ width: size, height: size }}>
-      <UserRound size={Math.max(13, size * 0.48)} />
+      <UserAvatar size={size} animated={false}/>
     </span>
   ) : (
     <AgentAvatar

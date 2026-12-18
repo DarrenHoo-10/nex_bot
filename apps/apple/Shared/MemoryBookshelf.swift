@@ -181,8 +181,7 @@ struct MemoryBookshelf: View {
             if let name = model.workspace.account?.displayName, !name.isEmpty {
                 Divider()
                 HStack {
-                    Text(verbatim: String(name.prefix(1))).font(.headline).foregroundStyle(Theme.brandInk)
-                        .frame(width: 32, height: 32).background(Theme.brandSoft, in: Circle())
+                    UserAvatar(workspace: model.workspace, size: 32)
                     Text(verbatim: name).font(.body.weight(.medium)).lineLimit(1)
                     Spacer()
                 }.padding(.horizontal, 6).padding(.bottom, 16)

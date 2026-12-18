@@ -96,6 +96,24 @@ it("exposes all tools for active assistants and rejects archived or unknown assi
   expect(() => searchTools(store, "unknown", {})).toThrow("无权");
 });
 
+it("discovers account avatars only in owner chats and validates changes in standard mode", () => {
+  const { store, bot } = directoryFixture();
+  const args = { action: "user.avatar", name: "节拍" };
+  expect(() => evaluateTool(store, bot, { ...args, name: "日环" })).toThrow();
+  expect(() => evaluateTool(store, bot, { ...args, on: false })).toThrow();
+  expect(() => evaluateTool(store, bot, { action: args.action, on: true })).toThrow();
+  expect(searchTools(store, bot, { query: "头像" }, "owner").items[0]).toMatchObject({ action: args.action, common: false });
+  for (const origin of ["job", "routine", "delegated"] as const)
+    expect(searchTools(store, bot, { query: args.action }, origin).items).toEqual([]);
+  expect(searchTools(store, bot, { query: args.action }, "owner", false, false).items).toEqual([]);
+  expect(() => evaluateTool(store, bot, { ...args, attachmentId: "other" })).toThrow();
+  expect(() => evaluateTool(store, bot, { ...args, name: "https://example.test/photo" })).toThrow();
+  expect(() => evaluateTool(store, bot, { action: args.action })).toThrow();
+  expect(evaluateTool(store, bot, args).approvalRequired).toBe(false);
+  store.run("UPDATE agent_approval_settings SET mode='standard' WHERE bot_id=?", bot);
+  expect(evaluateTool(store, bot, args).approvalRequired).toBe(true);
+});
+
 it("keeps todo resident while bounding common help and the wire declaration", () => {
   const prompt = commonToolPrompt([...actions]);
   expect(prompt).toContain("todo.save(title");

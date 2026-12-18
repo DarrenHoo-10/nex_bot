@@ -73,34 +73,31 @@ struct MeView: View {
     }
 
     private var profileCard: some View {
-        Button {
-            nav.openSettings(.account, direct: true)
-        } label: {
-            HStack(spacing: 14) {
-                AccountAvatar(
-                    size: 48,
-                    initial: accountInitial(workspace),
-                    agentMode: false,
-                    connected: workspace.connection == .connected
-                )
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(accountName(workspace))
-                        .font(.headline)
-                        .foregroundStyle(Theme.foreground)
-                        .lineLimit(1)
-                    Text(workspace.connection == .connected ? "在线 · 账号与登录设备" : "正在重新连接…")
-                        .font(.caption)
+        HStack(spacing: 14) {
+            EditUserAvatarButton(workspace: workspace, size: 48, connected: workspace.connection == .connected)
+            Button {
+                nav.openSettings(.account, direct: true)
+            } label: {
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(accountName(workspace))
+                            .font(.headline)
+                            .foregroundStyle(Theme.foreground)
+                            .lineLimit(1)
+                        Text(workspace.connection == .connected ? "在线 · 账号与登录设备" : "正在重新连接…")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.muted)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.muted)
+                .contentShape(Rectangle())
             }
-            .padding(16)
-            .contentShape(Rectangle())
+            .iosTonePress(.row)
         }
-        .iosTonePress(.row)
+        .padding(16)
         .cardStyle()
     }
 

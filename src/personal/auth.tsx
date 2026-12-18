@@ -1,6 +1,7 @@
 import { userErrorText } from "../lib/http-errors";
 import { BrandMark } from "./components/BrandMark";
 import { LogOut, UserX } from "lucide-react";
+import { UserAvatar, useEditUserAvatar } from "./components/UserAvatar";
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, desktop } from "./api";
 import { clearLocalCache, purgeLocalCache } from "./local-content-cache";
@@ -47,12 +48,13 @@ export function AccountDeletion() {
 
 export function AccountControls() {
   const { status, logout } = useContext(Account);
+  const editAvatar = useEditUserAvatar();
   const [error, setError] = useState("");
   const name = status?.account?.displayName || "NexorAI 用户";
   const expiresLabel = status?.expiresAt ? new Date(status.expiresAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
   return <section className="preferences-section preferences-account">
     <div className="ds-account-row">
-      <span className="account-avatar" aria-hidden="true">{Array.from(name.trim())[0] || "?"}</span>
+      <button type="button" className="account-avatar" aria-label="更换我的头像" aria-haspopup="dialog" onClick={editAvatar} disabled={!editAvatar}><UserAvatar/></button>
       <div className="ds-account-meta">
         <strong className="ds-account-name">{name}</strong>
       </div>

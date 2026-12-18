@@ -250,30 +250,6 @@ struct RootView: View {
     }
 }
 
-/// Flat ink account avatar matching `src/personal/tone.css:342-347`.
-struct PersonAvatar: View {
-    var initial = "N"
-    var size: CGFloat = 34
-    var online = true
-    var agentMode = false
-
-    var body: some View {
-        Circle()
-            .fill(Theme.ink)
-            .frame(width: size, height: size)
-            .overlay(Text(initial).font(Theme.font(size * 0.42, weight: .semibold)).foregroundStyle(Theme.onInk))
-            .overlay(alignment: .bottomTrailing) {
-                if online {
-                    Circle()
-                        .fill(Theme.success)
-                        .frame(width: max(8, size * 0.3), height: max(8, size * 0.3))
-                        .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
-                }
-            }
-            .accessibilityHidden(true)
-    }
-}
-
 extension WorkspaceStore {
     /// What an Agent's avatar and status line show.
     func companionState(_ botID: String) -> CompanionState {

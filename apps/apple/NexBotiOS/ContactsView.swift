@@ -218,7 +218,7 @@ struct ContactsView: View {
         HStack(spacing: 8) {
             Button { nav.showMenu = true } label: {
                 HStack(spacing: 10) {
-                    AccountAvatar(size: 28, initial: accountInitial(workspace), agentMode: false, connected: workspace.connection == .connected)
+                    UserAvatar(workspace: workspace, size: 28, connected: workspace.connection == .connected)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(accountName(workspace))
                             .font(Theme.font(14, weight: .medium))
@@ -538,7 +538,7 @@ struct ContactsView: View {
     private func phoneHeader(_ tab: Navigation.RootTab) -> some View {
         HStack(spacing: 4) {
             Button { nav.showMenu = true } label: {
-                AccountAvatar(size: 30, initial: accountInitial(workspace), connected: workspace.connection == .connected)
+                UserAvatar(workspace: workspace, size: 30, connected: workspace.connection == .connected)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .iosTonePress(.icon)

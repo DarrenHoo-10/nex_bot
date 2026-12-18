@@ -498,6 +498,9 @@ extension CoreClient {
     public func updateAppearance(id: String, appearance: AppearanceChoice, version: Int) async throws {
         try await post("/api/bots/appearance", body: AppearanceBody(id: id, appearance: appearance, version: version))
     }
+    public func updateUserAvatar(_ avatar: UserAvatarPreference) async throws {
+        try await post("/api/user/avatar", body: avatar)
+    }
     /// Maximum byte size accepted by `POST /api/bots/avatars` (10 MiB).
     public static let botAvatarMaxBytes = 10 * 1024 * 1024
     /// Matches Core's `CUSTOM_AVATAR_ID_PATTERN` (`/^[A-Za-z0-9_-]{8,64}$/`).

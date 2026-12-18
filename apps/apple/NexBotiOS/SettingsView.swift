@@ -126,7 +126,7 @@ struct SettingsDetailView: View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    AccountAvatar(size: 44, initial: accountInitial(workspace))
+                    EditUserAvatarButton(workspace: workspace)
                     Text(workspace.account?.displayName ?? "NexorAI 用户")
                         .font(.body.weight(.semibold))
                         .lineLimit(1)

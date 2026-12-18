@@ -213,6 +213,41 @@ it("opens the authenticated Feishu settings from a Stock management link", async
   }
 });
 
+it("previews user portraits without changing the account until saved", async () => {
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  state.userAvatar = { appearance: { kind: "preset", id: "cap" }, animated: false, version: 4 };
+  await act(async () => { root.render(createElement(AgentDesktop, { key: "user-avatar" })); });
+  const open = async () => {
+    await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click());
+    const change = [...document.querySelectorAll<HTMLButtonElement>(".acct-menu button")].find(el => el.textContent === "更换头像")!;
+    await act(async () => change.click());
+    const portraits = [...container.querySelectorAll(".user-avatar-picker [data-user-preset]")];
+    expect(portraits).toHaveLength(6);
+    expect(portraits.every(item => item.textContent === "" && item.getAttribute("aria-label"))).toBe(true);
+    expect(container.querySelector(".user-avatar-picker .portrait-preview")?.textContent).toBe("");
+    expect(container.querySelector(".user-series, .user-avatar-picker input[type=checkbox]")).toBeNull();
+    expect(container.querySelector(".user-avatar-picker .custom-avatar-section")?.textContent).toBe("上传图片");
+    expect(container.querySelector(".user-avatar-picker .portrait-motion")).not.toBeNull();
+    const selected = container.querySelector<HTMLButtonElement>('[data-user-preset="cap"]')!;
+    await act(async () => { selected.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+    expect(container.querySelector('[data-user-preset="breeze"]')?.getAttribute("aria-checked")).toBe("true");
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-user-preset="breeze"]')!.click());
+    expect(container.querySelector(".user-avatar-picker .portrait-preview img")?.getAttribute("src")).toContain("user-breeze.webp");
+    const motion = container.querySelector<HTMLElement>(".user-avatar-picker .portrait-motion")!;
+    expect(motion.style.backgroundImage).toContain("motion-breeze.webp");
+    await act(async () => container.querySelector<HTMLButtonElement>(".portrait-replay")!.click());
+    expect(container.querySelector(".user-avatar-picker .portrait-motion")).not.toBe(motion);
+    expect(container.querySelector(".account-avatar img")?.getAttribute("src")).toContain("user-cap.webp");
+  };
+  await open();
+  await act(async () => container.querySelector<HTMLButtonElement>('.user-avatar-picker button[aria-label="关闭弹窗"]')!.click());
+  expect(fixture.api.mock.calls.some(([route]) => route === "user/avatar")).toBe(false);
+  await open();
+  await act(async () => container.querySelector<HTMLButtonElement>(".user-avatar-picker .portrait-footer button:last-child")!.click());
+  expect(fixture.api).toHaveBeenCalledWith("user/avatar", { appearance: { kind: "preset", id: "breeze" }, version: 4 });
+  expect(container.querySelector(".user-avatar-picker")).toBeNull();
+});
+
 function mockPhoneWidth() {
   const originalMatchMedia = window.matchMedia;
   window.matchMedia = ((query: string) => ({

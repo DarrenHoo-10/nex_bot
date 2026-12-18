@@ -9,7 +9,8 @@ import type { AttachmentObjects } from './attachment-objects.ts';
 import { connectorSchema } from "./connector-schema.ts";
 import { feishuSchema } from "./feishu/feishu-schema.ts";
 import { appearanceSchema, migratePlushAvatars } from "./appearance-schema.ts";
-import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, parseAppearance } from "../../shared/personal-appearance.ts";
+import { CUSTOM_AVATAR_ID_PATTERN, CUSTOM_AVATAR_MAX_BYTES, customAvatarMime, customAvatarUrl, defaultUserAppearance, parseAppearance, parseUserAppearance, storedUserAppearance, type UserAvatarPreference } from "../../shared/personal-appearance.ts";
+import { imageDimensions } from "../../shared/provider-icon.ts";
 import { continuitySchema } from "./continuity-schema.ts";
 import { episodeSchema } from "./episodes-schema.ts";
 import { trigramSchema, vectorSchema } from "./retrieval-schema.ts";
@@ -157,7 +158,7 @@ export class CoreStore {
       });
     }
     // Preserve the policy sets and checksums used by historical migrations (tools added later stay out of them).
-    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "cli.review" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
+    const preDeleteActions = basicActions.filter(action => action !== "routine.delete" && action !== "user.avatar" && action !== "cli.review" && !action.startsWith("plan.") && !action.startsWith("ask.") && !action.startsWith("group.") && !isSkillMutation(action));
     if (!this.get("SELECT version FROM schema_migrations WHERE version=5")) {
       const clientSql = readFileSync(new URL("./client-schema.sql", import.meta.url), "utf8");
       this.transaction(() => {
@@ -1397,8 +1398,47 @@ CREATE TABLE personal_connector_deliveries (
     const selection=this.resolveInputModel(String(task.bot_id),JSON.parse(String(saved.selection_json)));
     return {...this.modelConfig(String(task.bot_id),{connectionId:selection.connectionId,model:selection.model}),reasoning:selection.reasoning};
   }
+  userAvatar(): UserAvatarPreference {
+    const row = this.get("SELECT version,value_json FROM user_preferences WHERE key='user.avatar'");
+    if (row) {
+      const value = JSON.parse(String(row.value_json));
+      return { appearance: storedUserAppearance(value.appearance), animated: true, version: Number(row.version) };
+    }
+    const coreId = this.get("SELECT core_id FROM workspaces WHERE id=?", this.workspace)!.core_id;
+    return { appearance: defaultUserAppearance(String(coreId)), animated: true, version: 0 };
+  }
+  updateUserAvatar(data: Record<string, unknown>, byBotId?: string): UserAvatarPreference {
+    const appearance = parseUserAppearance(data.appearance);
+    // Older clients sent a motion preference. Playback now follows system accessibility.
+    if (data.animated !== undefined && typeof data.animated !== "boolean") throw new Error("头像动效设置无效");
+    return this.transaction(() => {
+      const current = this.userAvatar();
+      if (current.version !== data.version) throw new Error("头像已在其他设备更改，请重新打开后再试");
+      if (appearance.kind === "custom") {
+        const file = this.customAvatar(appearance.id);
+        if (!file) throw new Error("自定义头像不存在或已过期，请重新上传");
+        const { bytes, mime } = file;
+        const size = mime === "image/gif" && bytes.length >= 26 && bytes.includes(0x2c, 13) && bytes.at(-1) === 0x3b
+          ? { width: bytes.readUInt16LE(6), height: bytes.readUInt16LE(8) }
+          : imageDimensions(bytes, mime);
+        if (!size?.width || !size.height) throw new Error("头像图片无效，请重新选择");
+        if (size.width * size.height > 40_000_000) throw new Error("图片分辨率过高，请缩小后再试");
+      }
+      this.run(`INSERT INTO user_preferences(key,value_json,updated_at) VALUES('user.avatar',?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,version=version+1,updated_at=excluded.updated_at`,
+        JSON.stringify({ appearance }), now());
+      if (current.appearance.kind === "custom" && current.appearance.id !== appearance.id) {
+        this.deleteUnusedCustomAvatar(current.appearance.id);
+      }
+      const version = current.version + 1;
+      this.audit("user.avatar.update", "user", this.owner, { kind: appearance.kind, version, byBotId });
+      return { appearance, animated: true, version };
+    });
+  }
   referencedCustomAvatarIds(): Set<string> {
     const ids = new Set<string>();
+    const { appearance } = this.userAvatar();
+    if (appearance.kind === "custom") ids.add(appearance.id);
     for (const row of this.all("SELECT appearance_json FROM bot_appearance")) {
       try {
         const parsed = parseAppearance(JSON.parse(String(row.appearance_json)));

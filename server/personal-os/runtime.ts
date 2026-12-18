@@ -22,6 +22,7 @@ import { cliToolDevice } from "./cli-agents/tool-args.ts";
 import { ChatFiles } from "./chat-files.ts";
 import { recentFeishuChatRows } from "./feishu/delivery.ts";
 import { saveChatSticker } from "./feishu/stickers.ts";
+import { prepareUserAvatar } from "./user-avatar.ts";
 import { ImageModels } from './image-models.ts';
 import type { ForgetPlan } from "./memory-privacy.ts";
 import { changeSkill, listSkills, readBotSkill, skillList } from "./skills.ts";
@@ -82,7 +83,7 @@ const terminal = ["succeeded", "failed", "cancelled", "rejected"];
 const deviceCallSql = "target_kind='device' AND tool_name LIKE 'device.%'";
 const RECOVERABLE_TOOLS = new Set<string>([
   ...groupActions, ...jobActions,
-  "agent.feishuDelivery", "html.render", "web.fetch", "tool.search",
+  "agent.feishuDelivery", "html.render", "web.fetch", "tool.search", "user.avatar",
   "memory.search", "memory.read", "memory.write", "memory.core.update", "memory.topic",
   "agent.directory", "agent.delegate", "agent.create", "agent.update",
   "device.inventory", "device.info", "device.read", "device.list",
@@ -274,6 +275,7 @@ export class TaskRuntime {
   phoneAllowed?: (taskId: string) => boolean;
   /** Plans need someone in the NexBot app to approve them: only the owner's own app chat. */
   planAllowed?: (taskId: string) => boolean;
+  userAvatarAllowed?: (taskId: string) => boolean;
   connectorExecutor?: (call: Row, args: Record<string, unknown>, authorize: () => Promise<void>) => Promise<unknown>;
   connectorDirectory?: (botId: string) => unknown[];
   isStockAssistant?: (botId: string) => boolean;
@@ -1414,6 +1416,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const args = event.args, action = text(args.action, 40);
     const task = this.assert(worker);
     if (action === "device.phone" && !this.phoneAllowed?.(worker.taskId)) throw new Error("仅允许从本人登录的 NexBot 私聊操作手机");
+    if (action === "user.avatar" && !this.userAvatarAllowed?.(worker.taskId)) throw new Error("仅本人可在 NexBot 私聊中修改头像");
     this.assertTopicTool(worker.taskId,action,args);
     this.groupScope?.(worker.taskId, action, args);
     const old = this.store.get("SELECT * FROM tool_calls WHERE runtime_session_id=? AND assistant_entry_id=? AND provider_tool_call_id=?", worker.runtimeId, event.entryId, event.providerId);
@@ -1432,10 +1435,10 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     const ask = approvalRequired && !coveredByPlan && !(plan && !this.planAllowed?.(worker.taskId));
     const callId = id(), target = action.startsWith("memory.") ? "memory" : (action.startsWith("device.") && action !== "device.inventory" && action !== "device.linux_command") || action.startsWith("cli.") ? "device" : "connector";
     const forget = action === "memory.forget" ? this.memory.privacy.preview(String(task.bot_id), args) : undefined;
-    const targetId = action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" || action.startsWith("plan.") || action.startsWith("ask.") ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : action === "skill.create" ? callId : action.startsWith("skill.") && action !== "skill.list" ? text(args.skillId, 80) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "device.linux_command", "skill.list"].includes(action) ? action : text(args.botId, 100);
+    const targetId = action === "user.avatar" ? this.store.owner : action.startsWith("group.") ? String(args.groupId ?? action) : action.startsWith("job.") ? String(args.jobId ?? task.bot_id) : action === "html.render" || action.startsWith("plan.") || action.startsWith("ask.") ? String(task.bot_id) : action === "web.fetch" ? (typeof args.url === "string" ? args.url.slice(0, 200) : "web.fetch") : action.startsWith("image.") ? action : (action === "attachment.read" || action === "sticker.save") ? text(args.attachmentId,100) : action === "connector.list" ? action : action.startsWith("connector.") ? text(args.connectorId, 100) : target === "memory" ? (typeof args.documentId === "string" ? args.documentId : action === "memory.write" ? id() : action === "memory.core.update" ? "core-memory" : action === "memory.topic" ? "memory-topic" : "memory-search") : action.startsWith("cli.") ? cliToolDevice(args) || action : target === "device" ? text(args.deviceId, 100) : action.startsWith("todo.") ? String(args.todoId ?? task.bot_id) : action.startsWith("routine.") ? String(args.routineId ?? task.bot_id) : action.startsWith("secret.") ? String(args.secretId ?? action) : action === "skill.create" ? callId : action.startsWith("skill.") && action !== "skill.list" ? text(args.skillId, 80) : ["tool.search", "agent.directory", "agent.create", "agent.feishuDelivery", "device.inventory", "device.linux_command", "skill.list"].includes(action) ? action : text(args.botId, 100);
     const envelope = canonical({ version: 1, callId, botId: task.bot_id, taskId: task.id, capability: action, targetId, arguments: args });
     this.store.transaction(() => {
-      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(rememberDisabled ? { rememberDisabled: true } : {}), ...(appliedApprovalRule ? { appliedApprovalRuleId: appliedApprovalRule.id } : {}), ...(coveredByPlan ? { coveredByPlan } : {}), ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length, workspaceMemories: forget.workspaceMemories?.length ?? 0, kbBooks: forget.kbBooks?.length ?? 0 } } : {}) }), created_at: now() });
+      this.store.insert("tool_calls", { id: callId, task_id: task.id, run_id: worker.runId, ...this.store.scope(), conversation_id: task.conversation_id, bot_id: task.bot_id, runtime_session_id: worker.runtimeId, assistant_entry_id: event.entryId!, provider_tool_call_id: event.providerId!, tool_name: action, tool_version: "1", target_kind: target, target_id: targetId, arguments_json: canonical(args), canonical_envelope: envelope, argument_hash: hash(envelope), status: ask ? "awaiting_approval" : "ready", authorization_snapshot_json: JSON.stringify({ ...(action === "user.avatar" ? { avatarVersion: this.store.userAvatar().version } : {}), ...(this.isTopicTask(String(task.id))?{topicAudience:this.isTopicTask(String(task.id))!.audience,topicConversationId:this.isTopicTask(String(task.id))!.conversation_id}:{}), policyVersion: policy.version, localPolicyVersion: localGrant?.policy_version ?? null, ...(rememberDisabled ? { rememberDisabled: true } : {}), ...(appliedApprovalRule ? { appliedApprovalRuleId: appliedApprovalRule.id } : {}), ...(coveredByPlan ? { coveredByPlan } : {}), ...(secretOriginMismatch ? { secretOriginMismatch: true, secretMismatchScenes } : {}), ...(forget ? { forgetRevision: forget.revision, forgetCounts: { documents: forget.documents.length, messages: forget.messages.length, tasks: forget.tasks.length, workspaceMemories: forget.workspaceMemories?.length ?? 0, kbBooks: forget.kbBooks?.length ?? 0 } } : {}) }), created_at: now() });
       if (ask) {
         this.store.insert("approvals", { id: id(), tool_call_id: callId, ...this.store.scope(), argument_hash: hash(envelope), bot_policy_version: policy.version, status: "pending", created_at: now(), expires_at: now() + 24 * 60 * 60_000 });
         this.store.run("UPDATE tasks SET status='awaiting_approval',version=version+1 WHERE id=?", task.id);
@@ -1632,6 +1635,7 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     if (task.ended_at !== null || call.status !== "awaiting_approval" || Number(approval.expires_at) <= now() || policy.version !== approval.bot_policy_version) throw new Error("任务、权限或审批已变化");
     const args = JSON.parse(String(call.arguments_json));
     const snapshot = JSON.parse(String(call.authorization_snapshot_json || "{}")) as { secretOriginMismatch?: boolean };
+    if (remember && call.tool_name === "user.avatar") throw new Error("头像修改仅可单次批准");
     const evaluated = remember ? evaluateTool(this.store, String(call.bot_id), args) : undefined;
     if (remember && (snapshot.secretOriginMismatch || evaluated?.secretOriginMismatch)) {
       throw new Error("目标域名与密钥不符的审批不能记住");
@@ -1704,7 +1708,21 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
         return;
       }
       let result: unknown;
-      if (call.tool_name === "tool.search") result = searchTools(this.store, String(call.bot_id), args, this.taskOrigin(worker.taskId), this.phoneAllowed?.(worker.taskId) === true);
+      if (call.tool_name === "tool.search") result = searchTools(this.store, String(call.bot_id), args, this.taskOrigin(worker.taskId), this.phoneAllowed?.(worker.taskId) === true, this.userAvatarAllowed?.(worker.taskId) === true);
+      else if (call.tool_name === "user.avatar") {
+        if (!this.userAvatarAllowed?.(worker.taskId)) throw new Error("仅本人可在 NexBot 私聊中修改头像");
+        const apply = await prepareUserAvatar(this.store, worker.taskId, String(call.bot_id), String(call.conversation_id), args);
+        await this.requireIdentity(worker);
+        const receipt = this.store.transaction(() => {
+          this.assert(worker);
+          const snapshot = JSON.parse(String(call.authorization_snapshot_json));
+          if (!this.userAvatarAllowed?.(worker.taskId) || evaluateTool(this.store, String(call.bot_id), args).policy.version !== snapshot.policyVersion)
+            throw new Error("头像权限已变化，请重新发起操作");
+          return this.recordCallResult(call, apply(snapshot.avatarVersion), false, worker);
+        });
+        this.deliverCallResult(call, receipt);
+        return;
+      }
       else if (call.tool_name === "web.fetch") {
         const refs = secretRefsIn(args);
         if (refs.length > 0) {

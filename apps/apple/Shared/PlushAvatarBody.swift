@@ -16,7 +16,7 @@ private extension PlushAvatar {
     }
 }
 
-/// Only the two eye layers, six coats and key can be loaded. Decode once per size tier.
+/// Bundled assistant layers and account presets, decoded once per size tier.
 @MainActor enum PlushArtwork {
     private static var images: [String: CGImage] = [:]
 
@@ -25,9 +25,11 @@ private extension PlushAvatar {
         if let cached = images[key] { return cached }
         guard let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "companions/plush"),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        // Motion sheets pack eight cels across, so the thumbnail limit applies to the entire row.
+        let maxPixels = name.hasPrefix("motion-") ? (small ? 768 : 1536) : (small ? 144 : 512)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: small ? 144 : 512,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)

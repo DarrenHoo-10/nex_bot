@@ -365,14 +365,21 @@
   color: inherit;
 }
 
-.me-profile-card.is-clickable {
+.me-profile-card .me-edit-avatar,
+.me-profile-card .me-account-details {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  border: 0;
+  text-align: left;
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease;
 }
-
-.me-profile-card.is-clickable:hover {
-  background: color-mix(in srgb, var(--foreground) 2.5%, var(--card));
-}
+.me-profile-card .me-edit-avatar { flex: none; border-radius: 50%; }
+.me-profile-card .me-account-details { flex: 1; min-height: 48px; }
 
 .rk-workspace .me-avatar,
 .me-sheet .me-avatar {

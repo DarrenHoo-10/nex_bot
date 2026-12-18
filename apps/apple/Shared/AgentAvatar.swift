@@ -85,7 +85,7 @@ struct AgentAvatar: View {
             case .plush(let avatar):
                 PlushAvatarBody(avatar: avatar, state: displayedState, size: size, animated: animated)
             case .custom(let id):
-                CustomAvatarBody(id: id, state: displayedState, size: size, workspace: workspace)
+                CustomAvatarBody(id: id, state: displayedState, size: size, workspace: workspace, animated: animated)
             }
             if displayedState != .idle {
                 let badgeSize = min(10, max(7, size * 0.2))
@@ -115,19 +115,22 @@ struct AgentAvatar: View {
     }
 }
 
-private struct CustomAvatarBody: View {
+struct CustomAvatarBody: View {
     let id: String
     let state: CompanionState
     let size: CGFloat
     let workspace: WorkspaceStore?
+    var animated = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var original: Data?
     @State private var image: CGImage?
 
     var body: some View {
         Group {
             if let image {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .scaledToFill()
+                ChatAnimatedImage(still: Image(decorative: image, scale: 1),
+                                  data: animated && scenePhase == .active ? original : nil,
+                                  contentMode: .fill, maxPixels: Int(ceil(size * 3)))
             } else {
                 Circle()
                     .fill(Theme.secondary)
@@ -145,9 +148,11 @@ private struct CustomAvatarBody: View {
         .opacity(state == .offline ? 0.6 : state == .paused ? 0.8 : 1)
         .task(id: id) {
             image = nil
+            original = nil
             guard let workspace, let data = try? await workspace.botAvatar(id: id) else { return }
             if !Task.isCancelled {
                 image = Self.decodeImage(data, targetSize: size)
+                original = data
             }
         }
     }

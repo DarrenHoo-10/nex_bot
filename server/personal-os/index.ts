@@ -541,16 +541,21 @@ export async function createPersonalApp(options: AppOptions) {
   gateway.onCallSettled = (callId) => { runtime.deliverSettledCall(callId); jobs.callSettled(callId); };
   // A plan waits for its owner to approve it in the app: never from Feishu, a group, a background job or a public topic.
   runtime.planAllowed = task => runtime.taskOrigin(task) === "owner" && !runtime.isExternalTask(task) && !groups.isExecution(task) && !runtime.isTopicTask(task);
-  runtime.phoneAllowed = task => {
+  const privateOwnerInput = (task: string, allowLocal: boolean) => {
     if (runtime.taskOrigin(task) !== "owner" || runtime.isExternalTask(task) || groups.isExecution(task) || runtime.isTopicTask(task)?.audience === "public") return false;
     // A system notification can enter an existing owner chat. Require an actual client input.
     const input = store.get(`SELECT t.authorized_session_id,i.sender_session_id,json_extract(i.content_json,'$.role') role
       FROM tasks t JOIN conversation_inputs i ON i.task_id=t.id WHERE t.id=? AND i.status='accepted' ORDER BY i.input_seq DESC LIMIT 1`, task);
     if (!input || input.role === "system") return false;
     const sessions = new Set([String(input.authorized_session_id), String(input.sender_session_id)]);
-    for (const id of sessions) if (finance.hasSession(id) || !clients.authenticateTokenSession(id)?.client_name) return false;
+    for (const id of sessions) {
+      const session = clients.authenticateTokenSession(id);
+      if (finance.hasSession(id) || !session || !(session.client_name || (allowLocal && id === store.session))) return false;
+    }
     return true;
   };
+  runtime.phoneAllowed = task => privateOwnerInput(task, false);
+  runtime.userAvatarAllowed = task => privateOwnerInput(task, true);
   gateway.phoneAllowed = runtime.phoneAllowed;
   runtime.deviceExecutor = (call, args) => gateway.execute(call, args);
   // Device calls are marked unsettled first, so a lease whose call the device has not confirmed stays held.
@@ -630,7 +635,7 @@ export async function createPersonalApp(options: AppOptions) {
       cliAgents: { ...cliHub.summary(), needsYou: cliAttention.counts().needsYou },
       workspaceAdmin: options.isAdmin ?? !options.publicCoreId,
       ...(options.apns && session.client_name && session.user_id === store.owner ? { apnsTopic: options.apns.topic } : {}),
-      ...(session.user_id === store.owner ? { todoSummary: todos.summary() } : {}),
+      ...(session.user_id === store.owner ? { todoSummary: todos.summary(), userAvatar: store.userAvatar() } : {}),
       node: { ...node.publicState(), hosted: options.hostDevice === false },
       dataDir: store.dir,
       runtime: "Pi 1.0.4",
@@ -1784,6 +1789,12 @@ export async function createPersonalApp(options: AppOptions) {
       }
       if (url.pathname === "/api/bots/update") {
         agents.updateProfile(data); json(response, 200, { ok: true }); return;
+      }
+      if (url.pathname === "/api/user/avatar") {
+        if (request.method !== "POST" || session.user_id !== store.owner) throw new IdentityError(403, "仅本人可更换账号头像");
+        const avatar = store.updateUserAvatar(data);
+        changed();
+        json(response, 200, avatar); return;
       }
       if (url.pathname === "/api/bots/avatars") { json(response, 200, store.saveCustomAvatar(data)); return; }
       if (url.pathname === "/api/bots/appearance") { agents.updateAppearance(data); json(response, 200, { ok: true }); return; }

@@ -1,5 +1,6 @@
 import { githubMonitorCapability } from "./github-monitor-capability.ts";
 import { toolFields } from "./tool-fields.ts";
+import { userPortraits } from "../../shared/personal-appearance.ts";
 import { htmlRenderDescription } from "../../shared/html-render.ts";
 import { chartPrompt } from "../../shared/chat-chart-format.ts";
 import { ownerJobActions, policyTools, workerJobActions } from "./policy.ts";
@@ -8,6 +9,7 @@ import type { CoreStore } from "./store.ts";
 type Entry = { action: string; title: string; fields: string; required: string; help: string; brief?: string; keywords?: string };
 // This is the single help catalog. Only brief entries are resident; details are queried.
 export const toolCatalog: Entry[] = [
+  { action: "user.avatar", title: "更换用户头像", fields: "name attachmentId", required: "", help: "仅在本人私聊明确要求更换自己的账号头像时使用。name 填预设名称（" + userPortraits.map(item => item.name).join("、") + "），或用 attachmentId 指定本对话用户上传或 image.generate 生成的图片，二者互斥。支持 PNG/JPG/WebP/GIF，最多 10 MB。成功后才能确认更改。", keywords: "头像 我的头像 用户头像 账号头像 动态头像 动图 换头像 修改头像 avatar profile" },
   { action: "group.create", title: "创建群聊", fields: "name memberIds rules", required: "name", help: "在本人工作区建群。memberIds 填 agent.directory 返回的助手 ID，rules.instructions 可指定 Jev 分工。", keywords: "群组 原生群 建群 群聊 group" },
   { action: "group.list", title: "我的群聊", fields: "", required: "", help: "列出当前助手加入的群。使用 group.get 和 group.history 获取详情。", keywords: "群组 群列表 列出群聊" },
   { action: "group.get", title: "群资料", fields: "groupId", required: "groupId", help: "取得成员 ID、管理员、版本与有效 Jev 规则。", keywords: "群组 成员 分工 规则" },
@@ -105,7 +107,7 @@ function expandedGrants(granted: string[], origin?: TaskOrigin) {
   const allowed = new Set([...granted, "memory.core.update", "memory.topic", "device.linux_command", ...ownerJobActions]);
   if (!origin || origin === "owner") allowed.add("device.phone");
   if (origin === "job") for (const action of workerJobActions) allowed.add(action);
-  if (origin && origin !== "owner") for (const action of ["sticker.save", "plan.propose", "plan.update", "ask.choice", "ask.connect", "job.archive", "job.restore"]) allowed.delete(action);
+  if (origin && origin !== "owner") for (const action of ["sticker.save", "user.avatar", "plan.propose", "plan.update", "ask.choice", "ask.connect", "job.archive", "job.restore"]) allowed.delete(action);
   return allowed;
 }
 export function commonToolPrompt(granted: string[], origin?: TaskOrigin) {
@@ -114,11 +116,12 @@ export function commonToolPrompt(granted: string[], origin?: TaskOrigin) {
     toolCatalog.filter((entry) => entry.brief && allowed.has(entry.action)).map((entry) => entry.brief).join("\n") +
     "\n用户询问 NexBot 是否支持某功能，先按用途调用 tool.search(query)，查看 productCapabilities 和工具说明；空 query 看目录，按 nextOffset 翻页。不得因未加载说明就声称功能不存在。";
 }
-export function searchTools(store: CoreStore, botId: string, args: Record<string, unknown>, origin?: TaskOrigin, phoneAllowed = true) {
+export function searchTools(store: CoreStore, botId: string, args: Record<string, unknown>, origin?: TaskOrigin, phoneAllowed = true, userAvatarAllowed = phoneAllowed) {
   const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
   if (!policy) throw new Error("该 Agent 无权查询工具");
   const allowed = expandedGrants(policyTools(policy), origin);
   if (!phoneAllowed) allowed.delete("device.phone");
+  if (!userAvatarAllowed) allowed.delete("user.avatar");
   const query = args.query ?? "", offset = args.offset ?? 0, limit = args.limit ?? 5;
   if (typeof query !== "string" || query.length > 200) throw new Error("工具查询须为不超过200字的文本");
   if (!Number.isSafeInteger(offset) || Number(offset) < 0 || !Number.isSafeInteger(limit) || Number(limit) < 1 || Number(limit) > 10) throw new Error("工具查询分页无效");

@@ -31,6 +31,7 @@ public enum ToolLabels {
         "agent.directory": "查看同伴目录",
         "agent.create": "招募新同伴",
         "agent.update": "更新同伴资料",
+        "user.avatar": "修改用户头像",
         "memory.search": "检索记忆",
         "memory.read": "读取记忆",
         "memory.reflect": "综合记忆",
@@ -91,6 +92,7 @@ public enum ToolLabels {
         "agent.directory": "正在查看同伴目录",
         "agent.create": "正在创建新同伴",
         "agent.update": "正在更新同伴资料",
+        "user.avatar": "正在修改你的头像",
         "memory.search": "正在检索记忆",
         "memory.read": "正在读取记忆",
         "memory.reflect": "正在综合记忆",
@@ -139,6 +141,7 @@ public enum ToolLabels {
     ]
     static let approvalTitles: [String: String] = [
         "agent.delegate": "联系其他 Agent", "agent.create": "创建新的 Agent", "agent.update": "修改 Agent 的名字和身份说明",
+        "user.avatar": "修改你的账号头像",
         "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件",
         "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑界面", "device.phone": "操作安卓手机", "connector.call": "调用连接器工具", "plan.propose": "提出任务计划",
     ]
