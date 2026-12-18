@@ -280,6 +280,7 @@
 .nex-app-shell,
 .nex-app-shell[data-dark="0"],
 .nex-app-shell[data-mode="agent"][data-dark="0"] {
+  background: var(--background, var(--rail-bg));
   --rail-bg: #f5f2eb;
   --rail-border: transparent;
   --rail-fg: #1a1a17;

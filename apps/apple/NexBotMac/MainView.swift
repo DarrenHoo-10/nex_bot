@@ -149,12 +149,6 @@ struct MainView: View {
             ? max(340 + reserved, 260 + pinnedWidth)
             : hasRightDrawer ? max(340 + reserved, 200 + readerWidth + (allowsInspector ? reserved : 0)) : 340 + reserved
         let widthLimit = max(UIState.railWidths.lowerBound, min(UIState.railWidths.upperBound, contentWidth - required))
-        let modeTransition: AnyTransition = reduceMotion
-            ? .opacity
-            : .asymmetric(
-                insertion: .opacity.combined(with: .offset(x: ui.agentsVisible ? 8 : -8)),
-                removal: .opacity
-            )
         let trailingDrawerTransition: AnyTransition = reduceMotion
             ? .opacity
             : .move(edge: .trailing).combined(with: .opacity)
@@ -207,8 +201,6 @@ struct MainView: View {
                             }
                         }
                     }
-                    .id(ui.rootTab)
-                    .transition(modeTransition)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .clipped()
@@ -291,7 +283,6 @@ struct MainView: View {
         .background { WorkspaceSurface(kind: .stage) }
         .animation(motion, value: ui.railOpen)
         .animation(motion, value: ui.inspectorVisible)
-        .animation(motion, value: ui.rootTab)
         .animation(motion, value: !visiblePinnedSessions.isEmpty)
         .onChange(of: pinnedScope, initial: true) { _, scope in
             pinnedSessions.setScope(scope)
