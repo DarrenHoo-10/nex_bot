@@ -186,7 +186,8 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
     {compact && peek && notification && layout?.preview && <aside className="float-preview" style={rectStyle(layout.preview)}>
       <div className="float-surface">
         <button type="button" className="float-preview-open" onClick={() => open(peek.key)}>
-          <BrandMark size={26}/><span><strong>{notification.title}</strong><small>{peek.text}</small></span>
+          <BrandMark size={26}/>
+          <span className="float-preview-text"><strong>{notification.title}</strong><small>{peek.text}</small></span>
         </button>
         <button type="button" className="float-dismiss" aria-label="关闭消息预览" onClick={dismiss}><X size={14}/></button>
       </div>
