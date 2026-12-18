@@ -577,6 +577,14 @@ public enum CliTeamBriefing {
     }
 }
 
+public struct CliTeamPendingRequest: Sendable, Hashable, Identifiable, Decodable {
+    public let id: String
+    public let kind: CliRequestKind
+    public let tool: String
+    public let summary: String
+    public let trust: Bool?
+}
+
 public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var id: String
     public var runId: String
@@ -589,6 +597,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public var permissions: CliPermissionMode
     public var model: String?
     public var status: CliTeamWorkerStatus
+    public var pendingRequest: CliTeamPendingRequest?
     /// Ended without ever receiving its task or reporting: no place under the worker limit, never listed (as on Web).
     public var unused: Bool
     public var summary: String?
@@ -602,15 +611,16 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
     public init(id: String, runId: String, name: String, engine: CliEngine, sessionKey: CliSessionKey? = nil, cwd: String = "",
                 role: String? = nil, title: String = "", permissions: CliPermissionMode = .full, model: String? = nil,
                 status: CliTeamWorkerStatus = .stopped, unused: Bool = false, summary: String? = nil, findingsCount: Int? = nil, unreadCount: Int? = nil,
-                context: CliContextUsage? = nil, createdAt: Int = 0, updatedAt: Int = 0) {
+                context: CliContextUsage? = nil, createdAt: Int = 0, updatedAt: Int = 0, pendingRequest: CliTeamPendingRequest? = nil) {
         self.id = id; self.runId = runId; self.name = name; self.engine = engine; self.sessionKey = sessionKey; self.cwd = cwd
         self.role = role; self.title = title.isEmpty ? name : title; self.permissions = permissions; self.model = model
         self.status = status; self.unused = unused; self.summary = summary; self.findingsCount = findingsCount; self.unreadCount = unreadCount
         self.context = context; self.createdAt = createdAt; self.updatedAt = updatedAt
+        self.pendingRequest = pendingRequest
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, unused, summary, findingsCount, unreadCount, context, createdAt, updatedAt
+        case id, runId, name, engine, sessionKey, cwd, role, title, permissions, model, status, pendingRequest, unused, summary, findingsCount, unreadCount, context, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -630,6 +640,7 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
         let rawModel = (try? c.decodeIfPresent(String.self, forKey: .model))?.trimmingCharacters(in: .whitespacesAndNewlines)
         model = rawModel?.isEmpty == false ? String(rawModel!.prefix(200)) : nil
         status = (try? c.decodeIfPresent(CliTeamWorkerStatus.self, forKey: .status)) ?? .stopped
+        pendingRequest = try? c.decodeIfPresent(CliTeamPendingRequest.self, forKey: .pendingRequest)
         unused = (try? c.decodeIfPresent(Bool.self, forKey: .unused)) ?? false
         let rawSummary = (try? c.decodeIfPresent(String.self, forKey: .summary))?.trimmingCharacters(in: .whitespacesAndNewlines)
         summary = rawSummary?.isEmpty == false ? String(rawSummary!.prefix(2000)) : nil

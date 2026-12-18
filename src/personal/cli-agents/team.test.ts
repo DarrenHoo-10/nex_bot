@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
-import { indexTeams, parseTeamCard, type CliTeamRunView } from "./team";
+import { indexTeams, parseTeamCard, parseTeamRun, type CliTeamRunView } from "./team";
 import type { CliAttentionView } from "./attention";
 
 vi.mock("../AgentDesktop", () => ({
@@ -224,6 +224,37 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     expect(activeItems[4]!.querySelector(".na-team-worker-reason")?.textContent).toBe("工作树创建失败：分支已存在");
     // Non-failed worker has no failure reason
     expect(activeItems[2]!.querySelector(".na-team-worker-reason")).toBeNull();
+  });
+
+  it("opens trust questions, answers permissions on the worker key and retries failed workers without a session", async () => {
+    const run = sampleRun();
+    run.workers[2]!.status = "waiting";
+    run.workers[2]!.pendingRequest = { id: "p1", kind: "permission", tool: "Bash", summary: "读取项目文件" };
+    run.workers[3]!.status = "waiting";
+    run.workers[3]!.pendingRequest = { id: "q1", kind: "question", tool: "TerminalPrompt", summary: "Trust?", trust: true };
+    const onOpenSession = vi.fn();
+    const onAnswer = vi.fn(async () => {});
+    const onRetryWorker = vi.fn(async () => {});
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [parseTeamRun(run)!], selectedKey: LEAD_KEY, onOpenSession, onAnswer, onRetryWorker,
+        onPause: vi.fn(), onResume: vi.fn(), onCancel: vi.fn(), onStopWorker: vi.fn(),
+      }));
+    });
+    const rows = container.querySelectorAll(".na-team-worker-item");
+    const button = (index: number, label: string) => Array.from(rows[index]!.querySelectorAll("button")).find((el) => el.textContent === label);
+    expect(rows[3]?.textContent).toContain("等你确认目录信任");
+    expect(button(3, "允许")).toBeUndefined();
+    await act(async () => button(3, "去处理")!.click());
+    expect(onOpenSession).toHaveBeenCalledWith(REV_KEY);
+    expect(rows[2]?.textContent).toContain("读取项目文件");
+    await act(async () => button(2, "允许")!.click());
+    expect(onAnswer).toHaveBeenCalledWith(OK_KEY, "p1", "allow");
+    await act(async () => button(2, "拒绝")!.click());
+    expect(onAnswer).toHaveBeenCalledWith(OK_KEY, "p1", "deny");
+    expect(button(0, "换引擎重试")).toBeDefined();
+    await act(async () => button(0, "重试")!.click());
+    expect(onRetryWorker).toHaveBeenCalledWith(run.id, "agy-1", undefined);
   });
 
   it("renders peek and pin buttons on TeamPanel workers only when worker has a session", async () => {

@@ -821,6 +821,8 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                   onTeamResume={teams.resume}
                   onTeamCancel={teams.cancel}
                   onTeamStopWorker={teams.stopWorker}
+                  onTeamRetryWorker={teams.retryWorker}
+                  onTeamAnswer={answer}
                   workspaceTelemetry={workspaceTelemetry}
                   companionsEnabled={companionsEnabled}
                   autoFocusComposer={paneSession.key === autoFocusKey}

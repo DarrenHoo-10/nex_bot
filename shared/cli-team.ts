@@ -1,7 +1,7 @@
 // Shared contract for NexAgent multi-agent collaboration ("协作", code name `team`).
 // Pure TypeScript with no Node or DOM APIs so Core, device executor, and Web UI share
 // the same types, strict wire parsers, and pure-`nex` command validator.
-import type { CliContextUsage, CliEngine, CliPermissionMode, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
+import type { CliContextUsage, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
@@ -43,6 +43,16 @@ export interface CliTeamFinding {
   issue: string;
 }
 
+export interface CliTeamPendingRequest extends Pick<CliRequestView, "id" | "kind" | "tool" | "summary"> {
+  trust?: boolean;
+}
+
+export interface CliTeamRetryOptions {
+  engine?: CliEngine;
+  model?: string;
+  effort?: string;
+}
+
 export interface CliTeamWorkerView {
   id: string;
   runId: string;
@@ -55,6 +65,8 @@ export interface CliTeamWorkerView {
   permissions: CliPermissionMode;
   model?: string;
   status: CliTeamWorkerStatus;
+  /** Oldest request visible to the user, excluding approvals held for the lead. */
+  pendingRequest?: CliTeamPendingRequest;
   /** Ended without ever receiving its task or reporting (e.g. a held-then-cancelled start, a session lost before
    * delivery). It neither takes a place under the worker limit nor appears in any list. */
   unused?: boolean;
@@ -954,6 +966,20 @@ function parseContext(value: unknown): CliContextUsage | undefined {
   return { used: row.used, ...(window ? { window } : {}) };
 }
 
+function parsePendingRequest(value: unknown): CliTeamPendingRequest | undefined {
+  const row = asRecord(value);
+  if (!row || typeof row.id !== "string" || !row.id || row.id.length > 128 ||
+    typeof row.tool !== "string" || typeof row.summary !== "string" ||
+    (row.kind !== "permission" && row.kind !== "question" && row.kind !== "secret-fill" && row.kind !== "secret-reveal")) return undefined;
+  return {
+    id: row.id,
+    kind: row.kind,
+    tool: row.tool.slice(0, 200),
+    summary: row.summary.slice(0, 2048),
+    ...(row.kind === "question" && row.trust === true ? { trust: true } : {}),
+  };
+}
+
 export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   const row = asRecord(value);
   if (!row || typeof row.id !== "string" || typeof row.runId !== "string" || typeof row.name !== "string" || !isEngine(row.engine)) {
@@ -966,6 +992,7 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     ? row.permissions as CliPermissionMode
     : "full";
   const context = parseContext(row.context);
+  const pendingRequest = parsePendingRequest(row.pendingRequest);
   return {
     id: row.id.slice(0, 128),
     runId: row.runId.slice(0, 128),
@@ -978,6 +1005,7 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     permissions,
     ...(typeof row.model === "string" && row.model.trim() ? { model: row.model.trim().slice(0, 200) } : {}),
     status,
+    ...(pendingRequest ? { pendingRequest } : {}),
     ...(row.unused === true ? { unused: true } : {}),
     ...(typeof row.summary === "string" && row.summary.trim() ? { summary: row.summary.trim().slice(0, 2000) } : {}),
     ...(typeof row.findingsCount === "number" && Number.isFinite(row.findingsCount) && row.findingsCount >= 0 ? { findingsCount: Math.round(row.findingsCount) } : {}),

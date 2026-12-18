@@ -809,6 +809,20 @@ extension CoreClient {
         return res.run
     }
 
+    public func cliRetryTeamWorker(runId: String, workerName: String, requestId: String = UUID().uuidString,
+                                   engine: CliEngine? = nil, model: String? = nil, effort: String? = nil) async throws -> CliTeamRunView? {
+        struct Req: Encodable {
+            let requestId: String
+            let engine: CliEngine?
+            let model: String?
+            let effort: String?
+        }
+        struct Body: Decodable, Sendable { let run: CliTeamRunView? }
+        let body = Req(requestId: requestId, engine: engine, model: model, effort: effort)
+        let res: Body = try await post(Self.cliBase + "/teams/\(Self.teamPathComponent(runId))/workers/\(Self.teamPathComponent(workerName))/retry", body: body)
+        return res.run
+    }
+
     public func cliTeamSettings() async throws -> CliTeamSettings {
         struct Wrapper: Decodable, Sendable { let settings: CliTeamSettings? }
         let raw: JSONValue = try await get(Self.cliBase + "/team-settings", timeout: 30)
