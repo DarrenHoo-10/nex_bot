@@ -602,6 +602,6 @@ describe("Claude desktop session store", () => {
     expect(found?.model).toBe("musicbuddy/claude-opus-5-5");
     expect(found?.contextUsed).toBe(203_869);
     const rows = mergeClaude(dir, [], entries);
-    expect(rows.find((r) => r.nativeId === SID(77))?.context).toEqual({ used: 203_869, window: 1_000_000 });
+    expect(rows.find((r) => r.nativeId === SID(77))?.context).toEqual({ used: 203_869, window: 1_000_000, cacheHitRate: 0 });
   });
 });

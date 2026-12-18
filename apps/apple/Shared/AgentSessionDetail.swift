@@ -296,7 +296,6 @@ struct AgentSessionDetail: View {
     let onKeyChange: (CliSessionKey) -> Void
 
     @State private var forking = false
-    @State private var statsOverview: CliStatsOverviewResponse?
     @State private var statsQuotas: CliStatsQuotasResponse?
     @State private var quotaReadFailed = false
     @State private var celebrateNonce = 0
@@ -437,13 +436,12 @@ struct AgentSessionDetail: View {
             AgentDrafts.notes[key] = value.isEmpty ? nil : value
         }
         .onChange(of: workspace.client.statsCache.generation) { _, _ in
-            statsOverview = nil
             statsQuotas = nil
             quotaReadFailed = false
         }
         .task(id: "\(key)|\(scenePhase == .active)|\(workspace.client.statsCache.generation)") {
             guard scenePhase == .active, !workspace.client.statsCache.accessDenied else { return }
-            await refreshTelemetry()
+            await refreshQuotas()
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 await refreshQuotas()
@@ -454,7 +452,7 @@ struct AgentSessionDetail: View {
             prevSessionState = newState
             if previous == .running && newState == .idle {
                 celebrateNonce += 1
-                Task { await refreshTelemetry() }
+                Task { await refreshQuotas() }
             }
         }
         .onChange(of: key) { previous, next in
@@ -775,22 +773,6 @@ struct AgentSessionDetail: View {
             quotaReadFailed = true
         }
     }
-    private func refreshTelemetry() async {
-        let client = workspace.client
-        let scope = client.statsCache.generation
-        async let todayTask = try? client.cachedStatsOverview()
-        await refreshQuotas()
-        let today = await todayTask
-        guard !Task.isCancelled, scope == workspace.client.statsCache.generation else { return }
-        let hasToday = today?.configured == true && (today?.summary?.cacheHitRate.value != nil || today?.summary?.outputTps.value != nil)
-        if hasToday {
-            statsOverview = today
-        } else if today?.configured == true {
-            let fallback = try? await client.cachedStatsOverview(range: "7d")
-            guard !Task.isCancelled, scope == workspace.client.statsCache.generation else { return }
-            statsOverview = fallback ?? today
-        }
-    }
 
     private func content(_ session: CliSession) -> some View {
         let attach = CliSessions.canAttach(session)
@@ -982,7 +964,7 @@ struct AgentSessionDetail: View {
                 model: model,
                 session: session,
                 telemetry: AgentComposerTelemetrySnapshot.build(
-                    overview: statsOverview,
+                    context: session.context,
                     quotas: statsQuotas,
                     quotaReadFailed: quotaReadFailed,
                     quotaDenied: workspace.client.statsCache.accessDenied,

@@ -129,7 +129,7 @@ describe("SessionDiscovery snapshot", () => {
     const { discovery } = make();
     await discovery.start();
     const rows = new Map(discovery.snapshot().map((row) => [row.engine, row]));
-    expect(rows.get("claude")?.context).toEqual({ used: 5100, window: 200000 });
+    expect(rows.get("claude")?.context).toEqual({ used: 5100, window: 200000, cacheHitRate: 5000 / 5010 });
     expect(rows.get("codex")?.context).toEqual({ used: 144716, window: 475000 });
     for (const row of rows.values()) expect(parseCliSessionWire(row)?.context).toEqual(row.context);
   });

@@ -11,7 +11,7 @@ import path from "node:path";
 import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, summarizeUserMessage, type CliLiveIn, type CliSessionState } from "../../../shared/cli-agents.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
 import { revisedUserText } from "./regeneration.ts";
-import { claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
+import { claudeCacheHitRate, claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
 import { deleteClaudeDesktopEntries, desktopHides, EMPTY_DESKTOP_INDEX, setClaudeDesktopArchived, type DesktopIndex, type DesktopSessionState } from "./claude-desktop.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
 import { isPidAlive, processStartTimes, sameProcessStart, type ProcessStartOptions } from "./liveness.ts";
@@ -241,6 +241,7 @@ export interface ClaudeHistoryEntry {
   forkedFrom?: string;
   /** tokens the last main-thread request carried */
   contextUsed?: number;
+  cacheHitRate?: number;
   /** true when read from `<configDir>/archived-projects/` */
   archived?: boolean;
 }
@@ -507,6 +508,12 @@ export async function parseTranscriptEdges(
     }
     let lastTs: number | undefined;
     let compacted = false;
+    const captureUsage = (usage: unknown) => {
+      const used = claudeUsed(usage);
+      if (!used) return;
+      entry.contextUsed = used;
+      entry.cacheHitRate = claudeCacheHitRate(usage);
+    };
     for (const rec of tail) {
       if (text(rec.entrypoint)) entry.lastEntrypoint = text(rec.entrypoint);
       if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
@@ -515,12 +522,11 @@ export async function parseTranscriptEdges(
       else if (rec.type === "system" && rec.subtype === "compact_boundary" && rec.isSidechain !== true) {
         compacted = true;
         entry.contextUsed = claudeCompactUsage(rec.compactMetadata).after || undefined;
-      } else if (rec.type === "assistant") {
+        entry.cacheHitRate = undefined;
+      } else if (rec.type === "assistant" && rec.isSidechain !== true) {
         const model = text(asRec(rec.message)?.model);
         if (model && model !== "<synthetic>") entry.model = model;
-        // a subagent's request counts against its own context, not the session's
-        const used = rec.isSidechain === true ? 0 : claudeUsed(asRec(rec.message)?.usage);
-        if (used) entry.contextUsed = used;
+        captureUsage(asRec(rec.message)?.usage);
       }
       if (typeof rec.timestamp === "string") {
         const ts = Date.parse(rec.timestamp);
@@ -558,15 +564,12 @@ export async function parseTranscriptEdges(
             compacted = true;
             entry.contextUsed = claudeCompactUsage(rec.compactMetadata).after || undefined;
           }
-          if (rec.type !== "assistant") continue;
+          if (rec.type !== "assistant" || rec.isSidechain === true) continue;
           if (!entry.model) {
             const model = text(asRec(rec.message)?.model);
             if (model && model !== "<synthetic>") entry.model = model;
           }
-          if (!entry.contextUsed && !compacted && rec.isSidechain !== true) {
-            const used = claudeUsed(asRec(rec.message)?.usage);
-            if (used) entry.contextUsed = used;
-          }
+          if (!entry.contextUsed && !compacted) captureUsage(asRec(rec.message)?.usage);
           if (entry.contextUsed && entry.model) break;
         }
         cursor = nextFrom;
@@ -718,7 +721,13 @@ function row(
     result.route = { via: "inbox", configDir: rawConfigDir, pid: live.pid, socketPath: live.messagingSocketPath, sessionId };
   }
   if (entry?.model) result.model = clipUnits(entry.model, CLI_LIMITS.model);
-  if (entry?.contextUsed) result.context = { used: entry.contextUsed, window: claudeWindow(rawConfigDir, entry.model, entry.contextUsed, process.env, sidebar?.model) };
+  if (entry?.contextUsed) {
+    result.context = {
+      used: entry.contextUsed,
+      window: claudeWindow(rawConfigDir, entry.model, entry.contextUsed, process.env, sidebar?.model),
+      ...(entry.cacheHitRate !== undefined ? { cacheHitRate: entry.cacheHitRate } : {}),
+    };
+  }
   const version = live?.version ?? entry?.version;
   if (version) result.cliVersion = clipUnits(version, CLI_LIMITS.cliVersion);
   return result;

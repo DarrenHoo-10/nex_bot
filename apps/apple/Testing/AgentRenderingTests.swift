@@ -239,6 +239,22 @@ final class AgentRenderingTests: XCTestCase {
         XCTAssertTrue(AgentStatsPlot.usage([], structure: false).buckets.isEmpty)
     }
 
+    @MainActor func testComposerCacheRateFollowsTheSessionContext() throws {
+        func rate(_ context: CliContextUsage?) -> Double? {
+            AgentComposerTelemetrySnapshot.build(context: context, quotas: nil, isRunning: false,
+                                                  engine: .zcode, deviceId: "mac").cacheHitRate
+        }
+        let json = #"{"used":83985,"window":272000,"cacheHitRate":0.875}"#
+        let usage = try JSONDecoder().decode(CliContextUsage.self, from: Data(json.utf8))
+        XCTAssertTrue(CliContext.summary(usage).contains("31%"))
+        XCTAssertEqual(rate(usage), 87.5)
+        XCTAssertEqual(rate(.init(used: 420, cacheHitRate: 0)), 0)
+        XCTAssertEqual(rate(.init(used: 420, cacheHitRate: 1)), 100)
+        XCTAssertNil(rate(.init(used: 420, cacheHitRate: 1.1)))
+        XCTAssertNil(rate(.init(used: 420)))
+        XCTAssertNil(rate(nil))
+    }
+
     @MainActor func testComposerQuotaFollowsSelectedAccountAndHidesEmptyReports() throws {
         let json = """
         {"configured":true,"devices":[
@@ -252,7 +268,7 @@ final class AgentRenderingTests: XCTestCase {
         """
         let quotas = try JSONDecoder().decode(CliStatsQuotasResponse.self, from: Data(json.utf8))
         func snapshot(_ source: CliStatsQuotasResponse?, failed: Bool = false) -> AgentComposerTelemetrySnapshot {
-            AgentComposerTelemetrySnapshot.build(overview: nil, quotas: source, quotaReadFailed: failed,
+            AgentComposerTelemetrySnapshot.build(context: nil, quotas: source, quotaReadFailed: failed,
                                                   isRunning: false, engine: .codex, deviceId: "win")
         }
         let initial = snapshot(quotas)

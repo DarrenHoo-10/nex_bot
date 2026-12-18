@@ -1135,7 +1135,8 @@ export class CliAgentHub {
         if (wire.repoRoot || wire.forkOf || wire.sideOf) this.placement.set(key, { ...(wire.repoRoot ? { repoRoot: wire.repoRoot } : {}), ...(wire.forkOf ? { forkOf: wire.forkOf } : {}), ...(wire.sideOf ? { sideOf: wire.sideOf } : {}) });
         else this.placement.delete(key);
         const context = this.contexts.get(key);
-        const contextChanged = context?.used !== wire.context?.used || context?.window !== wire.context?.window || context?.totalTokens !== wire.context?.totalTokens;
+        const contextChanged = context?.used !== wire.context?.used || context?.window !== wire.context?.window ||
+          context?.totalTokens !== wire.context?.totalTokens || context?.cacheHitRate !== wire.context?.cacheHitRate;
         if (wire.context) this.contexts.set(key, wire.context); else this.contexts.delete(key);
         const prevTelemetry = this.telemetries.get(key);
         const nextTelemetry = wire.telemetry;

@@ -108,7 +108,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
     }
 
     static func build(
-        overview: CliStatsOverviewResponse?,
+        context: CliContextUsage?,
         quotas: CliStatsQuotasResponse?,
         quotaReadFailed: Bool = false,
         quotaDenied: Bool = false,
@@ -127,11 +127,9 @@ struct AgentComposerTelemetrySnapshot: Sendable {
         else if failed { message = accounts.isEmpty ? "额度读取失败" : "刷新失败" }
         else { message = nil }
 
-        let summary = (overview?.configured == true) ? overview?.summary : nil
-        let cacheRate: Double? = summary?.cacheHitRate.value.flatMap { raw in
-            guard raw.isFinite else { return nil }
-            let pct = raw <= 1 ? raw * 100 : raw
-            return min(100, max(0, pct))
+        let cacheRate: Double? = context?.cacheHitRate.flatMap { rate in
+            guard rate.isFinite, (0...1).contains(rate) else { return nil }
+            return rate * 100
         }
         let liveTps = isRunning && sessionTelemetry?.streaming == true ? sanitizeTps(sessionTelemetry?.liveTps) : nil
         let ttftMs = sanitizeTtft(sessionTelemetry?.ttftMs)

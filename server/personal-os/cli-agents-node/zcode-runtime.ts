@@ -546,10 +546,19 @@ export class ZcodeRuntime {
         }
       }
       this.native = next;
+      for (const session of this.sessions.values()) {
+        const scanned = next.get(session.id);
+        if (scanned?.home === session.configDir) session.context = scanned.row.context;
+      }
     })().finally(() => {
       this.scans = undefined;
     });
     await this.scans;
+  }
+
+  private withWindow(context: CliContextUsage | undefined, model?: string): CliContextUsage | undefined {
+    const window = model && this.modelMeta.get(model)?.contextWindow;
+    return context && window && !context.window ? { ...context, window } : context;
   }
 
   rows(): LocalSession[] {
@@ -558,10 +567,7 @@ export class ZcodeRuntime {
     const host = this.options.host;
 
     for (const [id, { home, row }] of this.native) {
-      const meta = row.model ? this.modelMeta.get(row.model) : undefined;
-      const context = row.context
-        ? { used: row.context.used, ...(row.context.window ?? meta?.contextWindow ? { window: row.context.window ?? meta?.contextWindow } : {}) }
-        : undefined;
+      const context = this.withWindow(row.context, row.model);
       const local: LocalSession = {
         engine: "zcode",
         nativeId: id,
@@ -590,11 +596,7 @@ export class ZcodeRuntime {
       const existing = rows.get(id);
       const waiting = [...this.requests.values()].some((request) => request.session === session);
       const model = session.model ?? existing?.model;
-      const meta = model ? this.modelMeta.get(model) : undefined;
-      const rawContext = session.context ?? existing?.context;
-      const context = rawContext
-        ? { used: rawContext.used, ...(rawContext.window ?? meta?.contextWindow ? { window: rawContext.window ?? meta?.contextWindow } : {}) }
-        : undefined;
+      const context = this.withWindow(session.context, model);
       rows.set(id, {
         engine: "zcode",
         nativeId: id,
@@ -1006,10 +1008,13 @@ export class ZcodeRuntime {
 
     const server = await this.ensureServer();
     const safeCwd = await canonicalCwd(row.cwd);
+    const configDir = row.configDir || this.primaryHome;
+    const scanned = this.native.get(row.nativeId);
     const session: Session = {
       id: row.nativeId,
       cwd: safeCwd,
-      configDir: row.configDir || this.primaryHome,
+      configDir,
+      context: scanned?.home === configDir ? scanned.row.context : undefined,
       at: Date.now(),
       settings: { ...settings },
       title: "",
@@ -1364,6 +1369,8 @@ export class ZcodeRuntime {
     turn.endedAt = Date.now();
     session.active = undefined;
     session.at = turn.endedAt;
+    // turn.completed counts all requests, including repeated prompts and compaction.
+    session.context = this.dbFor(session.id).latestContext(session.id);
     this.armSessionIdle(session);
     this.options.changed();
     this.options.ended(session.id, session.count, turn.stopping ? "interrupted" : turn.error ? "error" : "end", turn.error);
@@ -1494,12 +1501,6 @@ export class ZcodeRuntime {
     }
 
     if (type === "turn.completed") {
-      const usage = asZcodeRecord(payload.usage);
-      const total = Number(usage.total ?? usage.totalTokens ?? payload.tokenCount);
-      if (Number.isFinite(total) && total > 0) {
-        const window = session.model ? this.modelMeta.get(session.model)?.contextWindow : undefined;
-        session.context = { used: Math.trunc(total), ...(window ? { window } : {}) };
-      }
       const response = asZcodeString(payload.response).trim();
       const hasAssistant = turn.items.some((item) => item.kind === "assistant");
       if (response && !hasAssistant) {

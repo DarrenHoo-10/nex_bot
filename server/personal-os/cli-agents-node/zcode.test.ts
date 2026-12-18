@@ -206,6 +206,37 @@ describe("discovery", () => {
     db.close();
   });
 
+  it("uses the last main request for context and weights cache hits across completed requests in this session", () => {
+    const home = tempHome([{ id: "sess_a" }, { id: "sess_b" }]);
+    const writer = new DatabaseSync(path.join(home, "db", "db.sqlite"));
+    cleanups.push(() => writer.close());
+    const db = new ZcodeDb(home);
+    cleanups.push(() => db.close());
+    writer.exec(`CREATE TABLE model_usage (session_id TEXT, assistant_message_id TEXT, query_source TEXT,
+      status TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_input_tokens INTEGER)`);
+    const usage = writer.prepare("INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const add = writer.prepare("INSERT INTO message (id, session_id, sequence, data) VALUES (?, ?, ?, ?)");
+    const response = (tokens: object) => JSON.stringify({ role: "assistant", semantics: { kind: "assistant_response" }, tokens });
+    add.run("first", "sess_a", 1, response({ total: 110 }));
+    usage.run("sess_a", "first", "main_turn", "completed", 100, 10, 0);
+    usage.run("sess_a", "summary", "compact", "completed", 1000, 50, 1000);
+    usage.run("sess_b", "other", "main_turn", "completed", 100, 20, 100);
+    add.run("other", "sess_b", 1, response({ total: 120 }));
+    expect(db.latestContext("sess_a")).toEqual({ used: 110, cacheHitRate: 0 });
+    add.run("last", "sess_a", 2, response({ input: 300, output: 20, cache: { read: 240 } }));
+    expect(db.latestContext("sess_a")).toEqual({ used: 320, cacheHitRate: 0.8 });
+    usage.run("sess_a", "last", "main_turn", "completed", 300, 20, 240);
+    add.run("retry", "sess_a", 3, response({ total: 9999 }));
+    usage.run("sess_a", "retry", "main_turn", "failed", 9990, 9, 9000);
+    const sessions = new Map(db.scan().map(row => [row.id, row.context]));
+    expect(sessions.get("sess_a")).toEqual({ used: 320, cacheHitRate: 0.6 });
+    expect(sessions.get("sess_b")).toEqual({ used: 120, cacheHitRate: 1 });
+    add.run("pending", "sess_a", 4, response({ input: 0, output: 0 }));
+    expect(db.latestContext("sess_a")).toEqual({ used: 320, cacheHitRate: 0.6 });
+    usage.run("sess_a", "pending", "main_turn", "completed", 100, 25, 10);
+    expect(db.latestContext("sess_a")).toEqual({ used: 125, cacheHitRate: 0.5 });
+  });
+
   it("supports legacy flat db.sqlite layout as fallback", async () => {
     const host = tempHome([{ id: "sess_legacy", timeUpdated: stamp(100) }], [], { legacyLayout: true });
     expect(await zcodeHomeExists(host)).toBe(true);
@@ -441,6 +472,37 @@ describe("ZcodeRuntime app-server lifecycle", () => {
     expect(runtime.rows().map((r) => r.nativeId)).toEqual(["sess_custom"]);
   });
 
+  it("updates a managed session during a turn and drops the old window until the first post-compaction request", async () => {
+    const home = tempHome();
+    const { runtime } = setupRuntime(home);
+    await runtime.probe();
+    const id = await runtime.start(path.dirname(home), { model: "magpie/zcode/GLM-5.3-Flash" });
+    await runtime.send(id, "wait forever");
+    const writer = new DatabaseSync(path.join(home, "db", "db.sqlite"));
+    cleanups.push(() => writer.close());
+    const insert = writer.prepare("INSERT INTO message (id, session_id, time_created, data, sequence) VALUES (?,?,?,?,?)");
+    let sequence = 1000;
+    const append = (data: object) => insert.run(`live-${++sequence}`, id, Date.now(), JSON.stringify(data), sequence);
+    const runningContext = async () => {
+      await runtime.scan();
+      const row = runtime.rows().find(r => r.nativeId === id);
+      expect(row?.state).toBe("running");
+      return row?.context;
+    };
+    append({ role: "assistant", tokens: { total: 180_000 } });
+    expect(await runningContext()).toEqual({ used: 180_000, window: 200_000 });
+    append({ role: "user", semantics: { kind: "compact_summary" }, summary: { title: "summary" } });
+    append({ role: "assistant", semantics: { kind: "timeline_event" }, tokens: { total: 190_000 } });
+    expect(await runningContext()).toBeUndefined();
+    append({ role: "assistant", tokens: { input: 56_089, output: 603 } });
+    expect(await runningContext()).toEqual({ used: 56_692, window: 200_000 });
+    append({ role: "assistant", tokens: { input: 80_906, output: 3_079, cache: { read: 40_453 } } });
+    append({ role: "assistant", error: { name: "aborted" }, tokens: { total: 1 } });
+    await runtime.interrupt(id);
+    await waitUntil(() => runtime.rows().find(r => r.nativeId === id)?.state === "idle");
+    expect(runtime.rows().find(r => r.nativeId === id)?.context).toEqual({ used: 83_985, window: 200_000, cacheHitRate: 0.5 });
+  });
+
   it("probes, lists models and skills, runs multiple turns cleanly, rejects failed steer and interrupts", async () => {
     const home = tempHome();
     const { runtime, ended } = setupRuntime(home);
@@ -473,7 +535,7 @@ describe("ZcodeRuntime app-server lifecycle", () => {
     expect(sent).toEqual({ turn: 1, started: true });
     await waitUntil(() => ended.length >= 1);
     expect(ended[0]).toMatchObject({ id, turn: 1, reason: "end" });
-    expect(runtime.rows().find((r) => r.nativeId === id)?.state).toBe("idle");
+    expect(runtime.rows().find((r) => r.nativeId === id)).toMatchObject({ state: "idle", context: { used: 420, window: 200000 } });
     const page = await runtime.page(id);
     expect(page.items.some((item) => item.kind === "assistant" && item.text.includes("echo: hello zcode [edit/zcode/GLM-5.3-Flash/high]"))).toBe(true);
 
