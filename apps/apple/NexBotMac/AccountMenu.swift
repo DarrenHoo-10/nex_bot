@@ -20,7 +20,16 @@ struct AccountMenu: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 12) {
-                UserAvatar(workspace: workspace, size: 38)
+                if workspace.state?.userAvatar != nil {
+                    Button(action: editAvatar) {
+                        UserAvatar(workspace: workspace, size: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .help("更换头像")
+                    .accessibilityLabel("更换头像")
+                } else {
+                    UserAvatar(workspace: workspace, size: 38)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(userName)
                         .font(Theme.font(14, weight: .semibold))
@@ -39,9 +48,6 @@ struct AccountMenu: View {
             Hairline().padding(.vertical, 4).padding(.horizontal, 6)
 
             MenuItem(icon: "gearshape", title: "设置", action: openSettings)
-            if workspace.state?.userAvatar != nil {
-                MenuItem(icon: "photo", title: "更换头像", action: editAvatar)
-            }
 
             HStack(spacing: 10) {
                 Image(systemName: currentAppearance == .light ? "sun.max" : "moon")

@@ -3,7 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
-import { Image, LogOut, Moon, Settings, Sparkles } from "lucide-react";
+import { LogOut, Moon, Settings, Sparkles } from "lucide-react";
 import { eventOrigin, SegmentedControl } from "../ui/motion";
 
 export type ThemePreference = "system" | "light" | "dark";
@@ -75,12 +75,15 @@ export function WorkspaceAccount(props: WorkspaceAccountProps) {
         items[next]?.focus();
       }}>
       <div className="acct-head">
-        <span className="account-avatar" aria-hidden="true">{portrait}</span>
+        {editAvatar ? (
+          <button type="button" className="account-avatar acct-avatar-btn" aria-label="更换头像" title="更换头像" aria-haspopup="dialog" onClick={() => act(editAvatar)}>{portrait}</button>
+        ) : (
+          <span className="account-avatar" aria-hidden="true">{portrait}</span>
+        )}
         <div><strong>{props.userName}</strong><span>{props.connected ? "在线" : "正在重新连接…"}</span></div>
       </div>
       <hr/>
       <button type="button" role="menuitem" onClick={() => act(props.onSettings)}><Settings size={16} aria-hidden="true"/><span>设置</span></button>
-      {editAvatar && <button type="button" role="menuitem" onClick={() => act(editAvatar)}><Image size={16} aria-hidden="true"/><span>更换头像</span></button>}
       <div className="acct-mode">
         <Moon size={16} aria-hidden="true"/>
         <span className="grow">外观</span>

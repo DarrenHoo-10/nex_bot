@@ -26,9 +26,6 @@ struct AccountMenu: View {
         VStack(spacing: 14) {
             VStack(spacing: 0) {
                 item("gearshape", "设置") { nav.openSettings() }
-                if model.workspace?.state?.userAvatar != nil {
-                    item("photo", "更换头像") { editingAvatar = true }
-                }
                 Divider().overlay(Theme.hairline).padding(.horizontal, 12)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 12) {
@@ -45,7 +42,10 @@ struct AccountMenu: View {
             }
             .padding(6)
             .cardStyle()
-            AccountIdentityRow(workspace: model.workspace)
+            AccountIdentityRow(
+                workspace: model.workspace,
+                onTapAvatar: model.workspace?.state?.userAvatar != nil ? { editingAvatar = true } : nil
+            )
                 .padding(12)
                 .background(Theme.inset, in: RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
         }
@@ -88,10 +88,19 @@ struct AccountMenu: View {
 
 struct AccountIdentityRow: View {
     let workspace: WorkspaceStore?
+    var onTapAvatar: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 10) {
-            UserAvatar(workspace: workspace, size: 36, connected: workspace?.connection == .connected)
+            if let onTapAvatar {
+                Button(action: onTapAvatar) {
+                    UserAvatar(workspace: workspace, size: 36, connected: workspace?.connection == .connected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("更换头像")
+            } else {
+                UserAvatar(workspace: workspace, size: 36, connected: workspace?.connection == .connected)
+            }
             Text(workspace.map(accountName) ?? "NexorAI 账号")
                 .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.foreground).lineLimit(1)
             Spacer()

@@ -219,7 +219,7 @@ it("previews user portraits without changing the account until saved", async () 
   await act(async () => { root.render(createElement(AgentDesktop, { key: "user-avatar" })); });
   const open = async () => {
     await act(async () => container.querySelector<HTMLButtonElement>(".workspace-account-name")!.click());
-    const change = [...document.querySelectorAll<HTMLButtonElement>(".acct-menu button")].find(el => el.textContent === "更换头像")!;
+    const change = document.querySelector<HTMLButtonElement>('.acct-menu .acct-avatar-btn[aria-label="更换头像"]')!;
     await act(async () => change.click());
     const portraits = [...container.querySelectorAll(".user-avatar-picker [data-user-preset]")];
     expect(portraits).toHaveLength(6);
