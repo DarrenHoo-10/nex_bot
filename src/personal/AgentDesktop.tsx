@@ -2100,6 +2100,11 @@ export function AgentDesktop() {
     setQuote({ author, text: parsed.text || (parsed.images.length ? "图片" : "") });
     composerRef.current?.focus();
   }, []);
+  const openCliSession = useCallback((key: CliSessionKey) => {
+    if (!agentSection) return;
+    setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
+    startTransition(() => { setPage("cli"); setSidebarOpen(false); });
+  }, []);
 
   // Composer-only changes, including a model choice, can reuse the history subtree.
   // A finished plan sits right before the first reply of its task; open ones follow the transcript.
@@ -2131,7 +2136,7 @@ export function AgentDesktop() {
         {conversation && m.input_status === "pending" ? <button type="button" onClick={() => { setEditInput(str(m.id)); changeDraft(str(m.content)); }}>编辑排队消息</button> : null}
       </div>;
     });
-  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions]);
+  }, [showingChat, todoNavigation, messageSelection, toggleSelected, actionMessage, toggleActions, bots, bot, messages, optimisticMediaById, lastJobReply, conversation, draftKey, focusedMessage, unreadAnchor, jobById, jobActions, openCliSession, busy, copiedId, select, openTopic, changeDraft, copyText, openFilePreview, deleteMessageImage, transcriptScroll.detach, handleQuoteMessage, handleSecretChanged, chatFindOpen, chatFindMatchedIds, activeChatFindMatch?.id, botPlans, askActions]);
   const loadOlder = async () => {
     const snapshot = loaded.current;
     if (!snapshot?.messages.length) return;
@@ -2231,10 +2236,6 @@ export function AgentDesktop() {
     else openSettings();
   };
   const openGroup = (id?: string, seq?: number) => { setGroupSelection({id,seq});setPage("groups");setSidebarOpen(false);setSearch(""); };
-  const openCliSession = (key: CliSessionKey) => {
-    setCliSessionTarget((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
-    navigate("cli");
-  };
   const botUnread = state.bots.reduce((sum, item) => sum + Math.max(0, Number(item.unread_count) || 0), 0);
   const agentWaiting = state.cliAgents?.needsYou ?? state.cliAgents?.waiting ?? 0;
   const activeTab: WorkspaceTab = page === "me" || (page === "settings" && settingsReturnPage === "me")
