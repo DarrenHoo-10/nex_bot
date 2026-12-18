@@ -713,7 +713,7 @@ class RepositoryTest {
     }
 
     @Test
-    fun `same-version change retries with backoff after snapshot failure`() = runBlocking {
+    fun `same-version change retries with backoff after snapshot failure`(): Unit = runBlocking {
         val clockOffset = AtomicLong(0L)
         val repo = readyRepo(
             clock = { System.currentTimeMillis() + clockOffset.get() },
@@ -743,6 +743,7 @@ class RepositoryTest {
             repo.onChangeFrame(LiveFrame.Change(cursor = 2, privacyEpoch = 1, coreId = "ws-1", bootId = "boot-1", reset = false, revision = 2))
             assertTrue(secondServed.await(3, TimeUnit.SECONDS))
             await(repo, timeout = 2_000) { it.connected && it.bots.firstOrNull()?.name == "Recovered" }
+            Unit
         } finally {
             repo.close()
         }
