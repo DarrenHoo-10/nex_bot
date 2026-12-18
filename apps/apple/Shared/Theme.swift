@@ -190,7 +190,7 @@ extension UIColor {
 }
 #endif
 
-/// The NexBot companion mark (`nexbot-mark.svg`) or matching NexAgent companion mark (`nexagent-mark.svg`).
+/// NexBot uses the light and dark app artwork. NexAgent keeps its green mark.
 struct BrandMark: View {
     var size: CGFloat = 28
     var agent: Bool = false
