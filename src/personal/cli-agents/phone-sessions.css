@@ -7,6 +7,9 @@
   .na-stage .cli-app .cli-list::-webkit-scrollbar {
     display: none;
   }
+  .na-stage .cli-app .cli-list {
+    padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+  }
   .na-stage .cli-app .cli-list .cli-row { min-height: 48px; padding: 0; }
   .na-stage .cli-app .cli-list .na-new-session { margin-block: 0 4px; min-height: 44px; }
   .na-stage .cli-app .cli-list .cli-row.is-worker .cli-row-title { opacity: 1; }

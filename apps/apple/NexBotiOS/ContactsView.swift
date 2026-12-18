@@ -315,6 +315,26 @@ struct ContactsView: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if tab != .me && !nav.showMenu && !searchOpen {
+                    PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
+                        if $0 != tab { nav.selectTab($0) }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        LinearGradient(
+                            colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.85), Theme.canvas],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                        .allowsHitTesting(false)
+                    )
+                }
+            }
         }
         .toolbar(.hidden, for: .tabBar)
         .toolbarBackground(.hidden, for: .tabBar)
@@ -543,10 +563,9 @@ struct ContactsView: View {
             }
             .iosTonePress(.icon)
             .accessibilityLabel("我的")
-            Spacer(minLength: 0)
-            PhoneWorkspaceSwitch(active: tab, botUnread: totalBotUnread, agentWaiting: agentWaitingCount) {
-                if $0 != tab { nav.selectTab($0) }
-            }
+            Text(tab == .agent ? "Agent" : tab == .me ? "我的" : "Bot")
+                .font(.system(size: 19, weight: .bold))
+                .padding(.leading, 2)
             Spacer(minLength: 0)
             Group {
                 if tab == .bot {
