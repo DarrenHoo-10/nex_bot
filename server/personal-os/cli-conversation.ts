@@ -14,6 +14,11 @@ export interface ProjectedTurn {
   details: CliItem[];
 }
 
+export interface ProjectConversationOptions {
+  /** Stream worded `thinking` items alongside replies while a turn runs (default true). */
+  streamThinking?: boolean;
+}
+
 export interface ConversationPageOptions {
   view: "conversation" | "detail";
   before?: string;
@@ -50,7 +55,7 @@ function activityLabel(tool: Extract<CliItem, { kind: "tool" }>): string {
   return "正在调用工具";
 }
 
-function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
+function projectTurn(raw: readonly CliItem[], active: boolean, streamThinking = true): ProjectedTurn {
   const first = raw[0], last = raw[raw.length - 1];
   const turnId = first.id;
   const items: CliItem[] = [], details: CliItem[] = [];
@@ -84,8 +89,9 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
       continue;
     }
     // Thinking with words streams with the replies while the turn runs: some harnesses store their progress notes
-    // as thinking, and the person saw nothing for minutes. A finished turn keeps it in the process log only.
-    if (item.kind === "thinking" && active && !explicit && !interrupted && !failed && item.text.trim()) {
+    // as thinking, and the person saw nothing for minutes. Claude opts out so its reasoning stays in the process
+    // log only; a finished turn always keeps thinking in the process log only.
+    if (streamThinking && item.kind === "thinking" && active && !explicit && !interrupted && !failed && item.text.trim()) {
       items.push({ kind: "assistant", id: item.id, ts: item.ts, ...(item.seq !== undefined ? { seq: item.seq } : {}), turnId, text: item.text });
       details.push(item);
       revision.update(detailSignature(item));
@@ -174,11 +180,12 @@ function projectTurn(raw: readonly CliItem[], active: boolean): ProjectedTurn {
 
 /** Explicit harness boundaries take precedence over steering prompts. Older logs
  * lack boundaries, so a new ordinary user prompt closes their previous turn. */
-export function projectConversation(items: readonly CliItem[], active: boolean): ProjectedTurn[] {
+export function projectConversation(items: readonly CliItem[], active: boolean, options?: ProjectConversationOptions): ProjectedTurn[] {
+  const streamThinking = options?.streamThinking ?? true;
   const turns: ProjectedTurn[] = [];
   let pending: CliItem[] = [], marked = false;
   const flush = (running: boolean) => {
-    if (pending.length) turns.push(projectTurn(pending, running));
+    if (pending.length) turns.push(projectTurn(pending, running, streamThinking));
     pending = [];
     marked = false;
   };
