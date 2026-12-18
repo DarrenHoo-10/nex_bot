@@ -94,8 +94,11 @@ describe("TokenDanceClient", () => {
   it("reuses today's summary only until Shanghai midnight even inside the GET cache TTL", async () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-01T15:59:58Z"));
     let summaries = 0;
+    const summaryQueries: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
-      if (!new URL(String(url)).pathname.endsWith("/summary")) return Response.json({});
+      const parsed = new URL(String(url));
+      if (!parsed.pathname.endsWith("/summary")) return Response.json({});
+      summaryQueries.push(parsed.search);
       return Response.json({ metrics: { totalTokens: ++summaries === 1 ? 100_000 : 0 } });
     });
     const client = new TokenDanceClient({ baseUrl: "https://example.invalid", internalSecret: "test-secret" });
@@ -105,6 +108,10 @@ describe("TokenDanceClient", () => {
     now.mockReturnValue(Date.parse("2026-12-01T16:00:01Z"));
     expect((await today()).summary?.totalTokens).toBe(0);
     expect(summaries).toBe(2);
+    expect(summaryQueries).toEqual([
+      "?range=custom&from=2026-12-01&to=2026-12-01",
+      "?range=custom&from=2026-12-02&to=2026-12-02",
+    ]);
   });
 
   it("drops reset windows and stops presenting old samples as ready", async () => {

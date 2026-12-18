@@ -331,8 +331,8 @@ export class TokenDanceClient {
   private buildQuery(params: StatsQueryParams, installationId?: string, extra?: Record<string, string | undefined>): string {
     const search = new URLSearchParams();
     const effectiveRange = extra?.range ?? params.range;
-    if (effectiveRange === "90d" && !params.from && !params.to) {
-      const { from, to } = beijingDateRangeDays(90);
+    if ((effectiveRange === "today" || effectiveRange === "90d") && !params.from && !params.to) {
+      const { from, to } = beijingDateRangeDays(effectiveRange === "today" ? 1 : 90);
       search.set("range", "custom");
       search.set("from", from);
       search.set("to", to);
