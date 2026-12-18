@@ -955,15 +955,25 @@
     font-size: .9375rem;
   }
   .na-stage .cli-app .cli-list .na-tasks-entry {
-    min-height: 58px;
-    gap: 10px;
-    padding: 10px 14px;
-    font-size: 1rem;
+    width: auto;
+    min-height: 44px;
+    gap: 6px;
+    padding: 0 12px;
+    font-size: .875rem;
     font-weight: 600;
-    border-radius: 16px;
+    border-radius: 24px;
     background: var(--na-inset);
+    border-block: 5px solid transparent;
+    background-clip: padding-box;
   }
-  .na-stage .cli-app .cli-list .na-tasks-count { font-size: .875rem; white-space: normal; }
+  .na-stage .cli-app .cli-list .na-tasks-count { font-size: .8125rem; white-space: normal; }
   .na-stage .cli-app .cli-list .na-tasks-count[data-waiting] { color: var(--na-warn); font-weight: 600; }
-  .na-stage .cli-app .na-tasks-entry > span + svg { margin-inline-start: auto; }
+  .tb-steps-heading { padding: 4px 6px; font-size: .8125rem; font-weight: 600; color: var(--tb-muted); }
+  .task-board .tb-task-list .tb-task-row {
+    margin-block: 4px;
+    padding-inline-start: 8px;
+    border-radius: 10px;
+    background: var(--tb-wash);
+    border-inline-start: 2px solid var(--na-line);
+  }
 }

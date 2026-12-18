@@ -4,7 +4,27 @@ import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { newlyWaiting, notifyWaiting, sessionStates } from "./notifications";
 import { computeSessionSortUpdates } from "../../../shared/cli-agents";
-import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, recentSessionOutline, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+
+describe("recent session branches", () => {
+  it("retains orphans, drops ineligible ancestors and safely cuts cycles", () => {
+    const [a, b, solo, hidden] = ["a", "b", "solo", "hidden"].map(nativeId => session({ nativeId }));
+    const parent = new Map([[a.key, b.key], [b.key, a.key], [solo.key, hidden.key]]);
+    const rows = recentSessionOutline([a, b, solo], [a, b, solo, hidden, solo], s => parent.get(s.key), () => false);
+    expect(rows.map(r => [r.session.key, r.depth])).toEqual([[b.key, 0], [a.key, 1], [solo.key, 0]]);
+  });
+
+  it("keeps a sibling rail under the grandchild and counts direct children when folded", () => {
+    const [lead, worker, review, qa] = ["lead", "worker", "review", "qa"].map(nativeId => session({ nativeId }));
+    const parent = new Map([[worker.key, lead.key], [review.key, worker.key], [qa.key, lead.key]]);
+    const rows = recentSessionOutline([lead, worker, review, qa], [review, qa], s => parent.get(s.key), key => key === worker.key);
+    expect(rows.map(r => [r.session.nativeId, r.childCount, r.guides])).toEqual([
+      ["lead", 2, []], ["worker", 1, [1]], ["qa", 0, []],
+    ]);
+    const open = recentSessionOutline([lead, worker, review, qa], [review, qa], s => parent.get(s.key), () => false);
+    expect(open[2].guides).toEqual([1]);
+  });
+});
 
 describe("grouping", () => {
   it("groups by computer, then agent, newest first, online computers first", () => {

@@ -1,6 +1,6 @@
 // Task overview ("任务") pane: summarizes Bot dispatches and collaboration runs.
 import { FeltTaskMark } from "./FeltTaskMark";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   Ban,
@@ -50,19 +50,12 @@ import {
 } from "./board";
 import { sessionTitle } from "./session-model";
 import type { CliStream } from "./stream";
+import { usePhoneWidth } from "./use-phone-width";
 import "./task-board.css";
 
 const STREAM_DEBOUNCE_MS = 500;
 const STREAM_THROTTLE_MS = 1_500;
 const REFRESH_INTERVAL_MS = 15_000;
-const PHONE_QUERY = "(max-width: 720px)";
-
-function subscribePhoneWidth(onChange: () => void) {
-  const media = window.matchMedia?.(PHONE_QUERY);
-  media?.addEventListener?.("change", onChange);
-  return () => media?.removeEventListener?.("change", onChange);
-}
-
 function boardAttentionSignature(board: CliBoard): string {
   const parts: string[] = [];
   for (const d of board.dispatches) {
@@ -612,6 +605,7 @@ function RunSteps({ run, narrow, onSelect, onPeek, onPin }: Pick<TaskBoardProps,
   return (
     <div className="tb-task-list">
       {held > 0 && <span className="tb-task-sub tb-task-wait">{held} 条协作消息待投递</span>}
+      {narrow && run.tasks.length > 0 && <span className="tb-steps-heading">子任务 · {run.tasks.length}</span>}
       {run.tasks.map((task) => (
         <RunTaskRow
           key={task.id}
@@ -642,7 +636,7 @@ function RunProgress({ run, fallback }: { run: CliBoardRun; fallback: string }) 
   return (
     <>
       <span className="tb-run-progress">
-        {total > 0 && <span className="tb-run-count">已完成 {completed}/{total}</span>}
+        {total > 0 && <span className="tb-run-count">子任务已完成 {completed}/{total}</span>}
         <span className="tb-run-step" data-obstacle={obstacle ? "1" : undefined}>
           {current ? `${BOARD_TASK_STATUS_LABEL[current.status]} · ${current.title}` : fallback}
         </span>
@@ -736,7 +730,7 @@ export function TaskBoard({
   onAnswerRequest,
   permissionDetail,
 }: TaskBoardProps) {
-  const narrow = useSyncExternalStore(subscribePhoneWidth, () => !!window.matchMedia?.(PHONE_QUERY).matches, () => false);
+  const narrow = usePhoneWidth();
   const snoozeKey = waitingSnoozeStorageKey(storageScope);
   const [board, setBoard] = useState<CliBoard | null>(null);
   const [refreshing, setRefreshing] = useState(false);

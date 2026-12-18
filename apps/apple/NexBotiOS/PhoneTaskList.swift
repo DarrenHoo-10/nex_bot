@@ -269,6 +269,10 @@ struct PhoneTaskList: View {
         if let held = run.heldCount, held > 0 {
             Text("\(held) 条协作消息待投递").font(.footnote).foregroundStyle(Theme.nexAgentWarn)
         }
+        if !run.tasks.isEmpty {
+            Label("子任务 · \(run.tasks.count)", systemImage: "list.bullet.indent")
+                .font(.footnote.weight(.semibold)).foregroundStyle(Theme.muted)
+        }
         ForEach(run.tasks) { task in
             if let key = task.sessionKey {
                 Button { open(key) } label: { stepLabel(task, run: run) }
@@ -306,7 +310,13 @@ struct PhoneTaskList: View {
         }
         .multilineTextAlignment(.leading)
         .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .padding(.leading, 19).padding(.trailing, 8).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .background(Theme.ink.opacity(0.026), in: RoundedRectangle(cornerRadius: 11))
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1).fill(tone.opacity(failed ? 0.85 : 0.35))
+                .frame(width: 2).padding(.leading, 6).padding(.vertical, 8)
+        }
         .contentShape(Rectangle())
     }
 
@@ -421,7 +431,7 @@ private struct RunProgress: View {
                         Text(complete == total ? "全部完成" : "已结束").foregroundStyle(Theme.muted)
                     }
                     Spacer(minLength: 0)
-                    Text("\(complete)/\(total)").monospacedDigit().foregroundStyle(Theme.ink)
+                    Text("子任务 \(complete)/\(total)").monospacedDigit().foregroundStyle(Theme.ink)
                         .fixedSize().accessibilityLabel("已完成 \(complete) 项，共 \(total) 项")
                 }
                 .font(.footnote)
