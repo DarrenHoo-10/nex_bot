@@ -216,7 +216,7 @@ it("opens the authenticated Feishu settings from a Stock management link", async
 function mockPhoneWidth() {
   const originalMatchMedia = window.matchMedia;
   window.matchMedia = ((query: string) => ({
-    matches: query === "(min-width: 721px)" ? false : originalMatchMedia(query).matches,
+    matches: query === "(min-width: 721px)" ? false : query === "(max-width: 720px)" || originalMatchMedia(query).matches,
     media: query,
     onchange: null,
     addListener: () => {},
@@ -1362,8 +1362,14 @@ function mockAgentDirectory() {
     notes: [],
     available: false,
   };
-  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-    new Response(JSON.stringify(payload), {
+  const board = {
+    at: sampleSession.lastActivityAt, dispatches: [], runs: [{
+      id: "run", leadKey: sampleSession.key, title: "登录联调", status: "active",
+      createdAt: sampleSession.lastActivityAt, updatedAt: sampleSession.lastActivityAt, tasks: [],
+    }],
+  };
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async url =>
+    new Response(JSON.stringify(url === "/api/cli-agents/board" ? board : payload), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }),
@@ -1404,6 +1410,18 @@ it("keeps one mobile tab bar in sync with the directory on header and Android ba
       expect(container.querySelector(".cli-side")).toBe(directory);
       expect(directory.hasAttribute("inert")).toBe(false);
     }
+    await press(".cli-side .na-tasks-entry");
+    await press(".tb-run-card .tb-row-main");
+    await press(".tb-run-lead");
+    expect(container.querySelector('.cli-pane [aria-label="返回任务"]')).not.toBeNull();
+    await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+    expect(container.querySelector(".task-board:not([hidden]) .tb-run-card")?.getAttribute("data-expanded")).toBe("1");
+    expect(directory.hasAttribute("inert")).toBe(true);
+    expect(bar.hidden).toBe(true);
+    await press(".tb-back");
+    expect(directory.hasAttribute("inert")).toBe(false);
+    expect(tabs()).toBe(bar);
+    expect(bar.hidden).toBe(false);
     expect(commits).toContainEqual(["pane", true]);
     expect(commits).toContainEqual(["list", false]);
     expect(commits.every(([view, hidden]) => hidden === (view === "pane"))).toBe(true);

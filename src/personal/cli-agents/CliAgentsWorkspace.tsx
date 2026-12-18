@@ -10,7 +10,7 @@ import { type CliAnswerDecision, type CliDeviceView, type CliForkPoint, type Cli
 import { desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
 import { closeTopLayer, type BackStep } from "../android-back";
-import { BrandMark } from "../components/BrandMark";
+import { PlushTabMark } from "../components/WorkspaceTabs";
 import { WorkspaceFrame } from "../components/WorkspaceFrame";
 import { CliApiError, answerRequest, cancelDispatch, cliErrorText, hideSession, hideSessions, markSeen, materializeHandoff, switchSessionAccount } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
@@ -305,8 +305,18 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const [confirmSwitch, setConfirmSwitch] = useState<{ key: CliSessionKey; accountId: string; accountName: string; reason: "session_busy" | "handoff_start_unknown"; expectedStartOpId?: string } | null>(null);
   const [switchingAccount, setSwitchingAccount] = useState(false);
 
+  // Remember only a jump from the current lead to its own worker. A worker
+  // opened directly from the board or directory goes straight back there.
+  const [origin, setOrigin] = useState<{ key: CliSessionKey; board: boolean; lead?: CliSessionKey } | null>(null);
+  // Rotation can temporarily show the desktop sidebar. Keep the originating
+  // board mounted until navigation actually changes the selection.
+  const paneOrigin = mobileView === "pane" && !creating && origin?.key === selectedKey ? origin : null;
+  const fromBoard = !!paneOrigin?.board;
+  const leadKey = !sidebarList ? paneOrigin?.lead : undefined;
+  const returnLead = leadKey && !pendingRemoval.has(leadKey) && sessions.some(s => s.key === leadKey) ? leadKey : null;
   const select = useCallback((key: CliSessionKey | null, keepComposerFocus = false) => {
     didSelect.current=true;
+    setOrigin(null);
     setCreating(null);
     setPeek(null);
     setAutoFocusKey(keepComposerFocus ? key : null);
@@ -314,6 +324,30 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     if (key) setMobileView("pane");
     onExitSettings?.();
   }, [onExitSettings, setMobileView]);
+  const openBoardSession = (key: CliSessionKey) => {
+    select(key);
+    if (!sidebarList) setOrigin({ key, board: true });
+  };
+  const openRelatedSession = useCallback((key: CliSessionKey) => {
+    if (key === selectedKey) return;
+    select(key);
+    if (sidebarList || !selectedKey) return;
+    if (teams.index.workerBySession.get(key)?.run.leadKey === selectedKey) {
+      setOrigin({ key, board: fromBoard, lead: selectedKey });
+    } else if (fromBoard && teams.index.workerBySession.get(selectedKey)?.run.leadKey === key) {
+      setOrigin({ key, board: true });
+    }
+  }, [select, selectedKey, sidebarList, teams.index, fromBoard]);
+  const leavePane = useCallback(() => {
+    if (returnLead) {
+      select(returnLead);
+      if (fromBoard) setOrigin({ key: returnLead, board: true });
+      return;
+    }
+    setOrigin(null);
+    if (fromBoard) setSelectedKey("tasks");
+    else setMobileView("list");
+  }, [returnLead, select, fromBoard, setMobileView]);
   const visibleOrder = useRef<CliSessionKey[]>([]);
   const slotted = typeof sidebar === "function" && sidebarList;
   const listMounted = slotted ? !collapsed : !settingsView;
@@ -368,6 +402,11 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
       paneKeyAliases.current.set(next, paneKeyAliases.current.get(previous) ?? previous);
       rekeyPinnedRef.current(previous, next);
     }
+    setOrigin(current => {
+      if (current?.key === previous) return { ...current, key: next };
+      if (current?.lead === previous) return { ...current, lead: next };
+      return current;
+    });
     setSelectedKey((current) => current === previous ? next : current);
   }, []);
 
@@ -443,7 +482,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const inspectPaste = useCallback((card: PastedTextCard, onExpand: () => void) => {
     setPastePreview({ card, onExpand });
   }, []);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setPastePreview(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings, setMobileView]);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setPastePreview(null); setOrigin(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings, setMobileView]);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -459,8 +498,8 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const paneSession = launching ? launchRow(launching) : selected;
   const emptyPane = !paneSession && !creating && selection !== "timeline" && selection !== "tasks";
   useEffect(() => {
-    if (!sidebarList && mobileView === "pane" && loaded && emptyPane) setMobileView("list");
-  }, [sidebarList, mobileView, loaded, emptyPane, setMobileView]);
+    if (!sidebarList && mobileView === "pane" && loaded && emptyPane) leavePane();
+  }, [sidebarList, mobileView, loaded, emptyPane, leavePane]);
   const openComposer = () => {
     if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
@@ -649,13 +688,13 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
       if (pastePreview) { setPastePreview(null); return; }
       if (sideChats.selected) { collapseSide(); return; }
       if (paneBack.current?.()) return;
-      if (!sidebarList && mobileView === "pane") { setMobileView("list"); return; }
+      if (!sidebarList && mobileView === "pane") { leavePane(); return; }
       if (listBack.current?.()) return;
       void desktop?.minimize?.();
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [active, showingSettings, peek, forking, pastePreview, sideChats, sidebarList, mobileView, setMobileView]);
+  }, [active, showingSettings, peek, forking, pastePreview, sideChats, sidebarList, mobileView, leavePane]);
 
   if (!active) return null;
 
@@ -716,7 +755,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
         <main className="cli-main">
           {showingSettings ? settingsView : <>
           {showDirectoryHeader && <header className="workspace-brand na-workspace-status">
-            <div className="na-directory-brand"><BrandMark agent size={26}/><strong>NexAgent</strong></div>
+            <div className="na-directory-brand"><PlushTabMark variant="agent" size={32}/><strong>NexAgent</strong></div>
           </header>}
           {!review && paused && <div role="status" className="cli-banner cli-pause-banner">
             <span>已暂停所有自动派活、协作和自动续跑，你自己发的消息不受影响。</span>
@@ -729,6 +768,13 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
             {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded} inert={!sidebarList && mobileView === "pane"}>{list}</aside>}
             <div className="cli-content glass" inert={mobileExecution}>
+              {!review && !creating && (selection === "tasks" || fromBoard) && (
+                <TaskBoard key={accountScope} suspended={fromBoard || (!sidebarList && mobileView === "list")}
+                  stream={stream} sessions={sessions} titleOf={sessionDisplayTitle} onSelect={openBoardSession}
+                  onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>}
+                  paused={paused} pauseBusy={pauseBusy} onTogglePause={togglePause}
+                  storageScope={accountScope} permissionDetail={permissionDetail} onAnswerRequest={answer} />
+              )}
               {creating ? (
                 <NewSessionComposer
                   key={`${creating.deviceId ?? ""}\n${creating.cwd ?? ""}`}
@@ -749,12 +795,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                     select(launcher.launch(request).key, keepFocus);
                   }}
                 />
-              ) : !review && selection === "tasks" ? (
-                <TaskBoard stream={stream} sessions={sessions} titleOf={sessionDisplayTitle} onSelect={select}
-                  onPeek={openPeek} onPin={pin} onBack={() => setMobileView("list")} settings={<SupervisionPanel/>}
-                  paused={paused} pauseBusy={pauseBusy} onTogglePause={togglePause}
-                  storageScope={accountScope} permissionDetail={permissionDetail} onAnswerRequest={answer} />
-              ) : canViewTimeline && selection === "timeline" ? (
+              ) : !review && selection === "tasks" ? null : canViewTimeline && selection === "timeline" ? (
                 <TimelinePane stream={stream} names={timelineNames} onModelSettings={onModelSettings} onSelect={select} onBack={() => setMobileView("list")} />
               ) : paneSession ? (() => {
                 const selectedWorker = teams.index.workerBySession.get(paneSession.key);
@@ -800,7 +841,8 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                   onKeyChange={(next) => replaceSelection(paneSession.key, next)}
                   onOpenFloat={openFloat && !launching && !isLaunchKey(paneSession.key) && !paneSession.hidden && !paneSession.archived && !listMeta.get(paneSession.key)?.archived
                     ? () => { void openFloat(paneSession.key).catch(() => setActionError("无法打开悬浮窗，请重新登录后再试")); } : undefined}
-                  onBack={() => setMobileView("list")}
+                  onBack={leavePane}
+                  backLabel={returnLead ? "返回主会话" : fromBoard ? "返回任务" : undefined}
                   back={paneBack}
                   requests={requests.store.get(launching?.target ?? paneSession.key)}
                   now={requests.now}
@@ -825,7 +867,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
                   teamRuns={selectedTeamRuns}
                   workerBinding={selectedWorker}
                   leadTitle={leadTitle}
-                  onSelectSession={select}
+                  onSelectSession={openRelatedSession}
                   onTeamPause={teams.pause}
                   onTeamResume={teams.resume}
                   onTeamCancel={teams.cancel}
@@ -993,7 +1035,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
             now={requests.now}
             teamCounts={peekTeamCounts}
             dark={dark}
-            onOpen={select}
+            onOpen={mobileView !== "pane" || creating || sidebarList ? select : selection === "tasks" ? openBoardSession : openRelatedSession}
             onPin={peekCanPin ? pinSession : undefined}
             onClose={closePeek}
           />

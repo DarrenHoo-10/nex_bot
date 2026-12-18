@@ -27,6 +27,7 @@ struct PlushTabIcon: View {
     let variant: Variant
     var size: CGFloat = 26
     var active: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(variant: Variant, size: CGFloat = 26, active: Bool = true) {
         self.variant = variant
@@ -88,6 +89,56 @@ struct PlushTabIcon: View {
         .scaleEffect(active ? 1.06 : 1.0)
         .saturation(active ? 1.0 : 0.84)
         .opacity(active ? 1.0 : 0.80)
-        .animation(.easeOut(duration: 0.16), value: active)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: active)
     }
 }
+
+#if os(iOS)
+/// The task shortcut and the board title share a small felt pocket.
+/// Reuse the cached Agent texture. No additional downloads or raster generation.
+struct FeltTaskMark: View {
+    let size: CGFloat
+
+    var body: some View {
+        let pocket = RoundedRectangle(cornerRadius: size * 0.19, style: .continuous)
+        let paper = RoundedRectangle(cornerRadius: size * 0.10, style: .continuous)
+        ZStack(alignment: .bottom) {
+            pocket.fill(Color(hex: 0x08725E)).frame(height: size * 0.77)
+            paper.fill(Color(hex: 0xBCDFD3))
+                .frame(width: size * 0.73, height: size * 0.71)
+                .rotationEffect(.degrees(10))
+                .offset(x: size * 0.03, y: -size * 0.18)
+            paper.fill(Color(hex: 0xFFFCF1))
+                .overlay(paper.strokeBorder(.black.opacity(0.10), lineWidth: 0.6))
+                .overlay(alignment: .topLeading) {
+                    Capsule().fill(Color(hex: 0xAAC9BB))
+                        .frame(width: size * 0.40, height: size * 0.055)
+                        .padding(size * 0.11)
+                }
+                .frame(width: size * 0.73, height: size * 0.71)
+                .rotationEffect(.degrees(-8))
+                .offset(x: -size * 0.045, y: -size * 0.23)
+            pocket.fill(Color(hex: 0x079978))
+                .overlay {
+                    if let fur = PlushTabArtwork.image("green") {
+                        Image(decorative: fur, scale: 2)
+                            .resizable().scaledToFill().scaleEffect(1.34)
+                    }
+                }
+                .clipShape(pocket)
+                .overlay(pocket.strokeBorder(.white.opacity(0.24), lineWidth: 0.7))
+                .overlay {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: size * 0.39, weight: .heavy, design: .rounded))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.22), radius: 0.7, y: 0.8)
+                }
+                .frame(height: size * 0.63)
+                .shadow(color: .black.opacity(0.12), radius: 1, y: -0.6)
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.12), radius: 1.4, y: 1.2)
+        .accessibilityHidden(true)
+    }
+}
+#endif

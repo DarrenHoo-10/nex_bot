@@ -266,6 +266,55 @@ export function treeParents(rows: readonly CliSessionView[], parentOf: (row: Cli
   return parents;
 }
 
+/** Follow only eligible parents. The newest hit ranks its entire branch,
+ * including when the hit is a grandchild and its parent missed the search. */
+export function recentSessionOutline(
+  eligible: readonly CliSessionView[],
+  ranked: readonly CliSessionView[],
+  parentOf: (row: CliSessionView) => CliSessionKey | null | undefined,
+  isClosed: (key: CliSessionKey) => boolean,
+) {
+  const byKey = new Map(eligible.map(s => [s.key, s]));
+  const children = new Map<CliSessionKey | null, CliSessionView[]>();
+  const added = new Set<CliSessionKey>();
+  for (const hit of ranked) {
+    if (added.has(hit.key)) continue;
+    const path: CliSessionView[] = [];
+    const visiting = new Set<CliSessionKey>();
+    let node = byKey.get(hit.key);
+    // Cut cycles at the first repeated node. Each eligible row attaches once.
+    while (node && !added.has(node.key) && !visiting.has(node.key)) {
+      visiting.add(node.key);
+      path.push(node);
+      const key = parentOf(node);
+      node = key ? byKey.get(key) : undefined;
+    }
+    let anchor = node && added.has(node.key) ? node.key : null;
+    for (const entry of path.reverse()) {
+      const siblings: CliSessionView[] = children.get(anchor) ?? [];
+      siblings.push(entry);
+      children.set(anchor, siblings);
+      added.add(entry.key);
+      anchor = entry.key;
+    }
+  }
+  const rows: Array<{ session: CliSessionView; depth: number; childCount: number; guides: number[] }> = [];
+  const stack = (children.get(null) ?? []).map(session => ({ session, depth: 0, guides: [] as number[] })).reverse();
+  while (stack.length) {
+    const node = stack.pop()!;
+    const kids = children.get(node.session.key) ?? [];
+    rows.push({ ...node, childCount: kids.length });
+    if (!isClosed(node.session.key)) {
+      for (let i = kids.length - 1; i >= 0; --i) {
+        const depth = node.depth + 1;
+        const guides = i === kids.length - 1 || depth > 4 ? node.guides : [...node.guides, depth];
+        stack.push({ session: kids[i], depth, guides });
+      }
+    }
+  }
+  return rows;
+}
+
 export const RECENT_MS = 7 * 24 * 3600 * 1000;
 /** A toggle row for a single older session saves no space, so history folds from this many sessions up. */
 export const FOLD_MIN = 2;

@@ -416,6 +416,46 @@ describe("session order", () => {
 });
 
 describe("time view", () => {
+  it("keeps nested session forks through phone recent sort, folding and search", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    try {
+      const lead = session({ nativeId: "lead", title: "主任务", lastActivityAt: recent(20) });
+      const worker = forked("lead", { nativeId: "worker", title: "实现", lastActivityAt: recent(10) });
+      const review = forked("worker", { nativeId: "review", title: "检查对比度", lastActivityAt: recent(1) });
+      const solo = session({ nativeId: "solo", title: "独立会话", lastActivityAt: recent(3) });
+      await mount([lead, worker, review, solo]);
+      await click(container.querySelector('[aria-label="按时间排序"]'));
+      expect(titles()).toEqual(["主任务", "实现", "检查对比度", "独立会话"]);
+      expect(container.querySelector('[data-level="2"] .cli-row-title')?.textContent).toBe("检查对比度");
+      await click(container.querySelector(".na-child-count"));
+      expect(titles()).toEqual(["主任务", "独立会话"]);
+      expect(onSelect).not.toHaveBeenCalled();
+      await search("对比度");
+      expect(titles()).toEqual(["主任务", "实现", "检查对比度"]);
+      await click(container.querySelector('[data-level="2"] .cli-row-main'));
+      expect(onSelect).toHaveBeenCalledWith(review.key);
+      await search("");
+      expect(titles()).toEqual(["主任务", "独立会话"]);
+    } finally {
+      match.mockRestore();
+    }
+  });
+
+  it("groups nested legacy workbench rows across checkouts without a team snapshot", async () => {
+    const lead = session({ nativeId: "lead", title: "主任务", cwd: "/app/main", lastActivityAt: now });
+    const worker = session({ nativeId: "worker", title: "实现", cwd: "/app/mobile", lastActivityAt: now });
+    const child = session({ nativeId: "child", title: "联调", cwd: "/app/api", lastActivityAt: now });
+    const workbench = new Map<CliSessionKey, WorkbenchMeta>([
+      [worker.key, { title: worker.title, kind: "worker", parent: lead.key }],
+      [child.key, { title: child.title, kind: "worker", parent: worker.key }],
+    ]);
+    await mount([lead, worker, child], { workbench });
+    expect(folders()).toEqual(["main"]);
+    expect(titles(project("main"))).toEqual(["主任务", "实现", "联调"]);
+  });
+
   it("lists every session by time alone, without computers, projects or branches", async () => {
     await mount([
       session({ nativeId: "a", title: "甲", cwd: String.raw`D:\work\alpha`, lastActivityAt: recent(5) }),

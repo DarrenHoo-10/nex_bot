@@ -1269,7 +1269,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       const worker = eligibleDispatches[dispatchIdx]!;
       if (untilTs !== undefined && worker.createdAt >= untilTs) break;
       renderedRows.push(
-        <div key={`team-dispatch:${worker.id}`} data-testid="cli-team-dispatch">
+        <div key={`team-dispatch:${worker.id}`} className="na-dispatch-row" data-testid="cli-team-dispatch">
           <TeamMessageCard card={teamDispatchCard(worker, engine)} liveStatus={worker.status} onSelectSession={onSelectSession} />
         </div>,
       );

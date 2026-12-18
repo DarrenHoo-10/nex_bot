@@ -57,6 +57,7 @@
 @import "./credentials.css" layer(tone);
 @import "./cli-agents/insights.css" layer(tone);
 @import "./plush.css" layer(plush);
+@import "./cli-agents/phone-sessions.css" layer(plush);
 
 @custom-variant dark (&:where([data-dark="1"], [data-dark="1"] *));
 

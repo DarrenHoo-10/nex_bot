@@ -41,7 +41,7 @@ const PLUSH_SPECS = {
   },
 } as const;
 
-function PlushTabMark({ variant, size }: { variant: WorkspaceTab; size: number }) {
+export function PlushTabMark({ variant, size }: { variant: WorkspaceTab; size: number }) {
   const spec = PLUSH_SPECS[variant];
   const eyesStyle = {
     left: `${spec.x}%`,

@@ -12,6 +12,7 @@ import type { CliAttentionDispatch, CliAttentionView } from "./attention";
 
 const fixture = vi.hoisted(() => ({
   fetchSnapshot: vi.fn(),
+  fetchBoard: vi.fn(),
   fetchTeams: vi.fn(async () => []),
   fetchTranslationEnabled: vi.fn(async () => false),
   fetchItems: vi.fn(),
@@ -672,6 +673,84 @@ describe("session list", () => {
       expect(stream.status).toBe("open");
       expect(notice()).toBeNull();
     } finally { vi.useRealTimers(); }
+  });
+
+  it("restores the ended board and its expanded run after rotating in a session", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia");
+    const lead = session({ title: "主会话" });
+    const now = Date.now();
+    fixture.fetchBoard.mockReset().mockResolvedValue({
+      at: now, dispatches: [], runs: [{
+        id: "ended", leadKey: lead.key, title: "联调", status: "finished",
+        createdAt: now, updatedAt: now, finishedAt: now, tasks: [],
+      }],
+    });
+    const resize = async (wide: boolean) => {
+      match.mockImplementation(query => media(query === "(max-width: 720px)"
+        ? (wide ? "(max-width: 0px)" : "(min-width: 0px)") : query));
+      await mount({ devices: [device()], sessions: [lead] }, undefined, { sidebarList: wide });
+    };
+    try {
+      await resize(false);
+      await click(container.querySelector(".na-tasks-entry"));
+      await click(button("已结束"));
+      await click(container.querySelector(".tb-run-card .tb-row-main"));
+      const scroll = container.querySelector(".tb-scroll");
+      await click(container.querySelector(".tb-run-lead"));
+      await resize(true);
+      expect(container.querySelector(".task-board")?.hasAttribute("hidden")).toBe(true);
+      await resize(false);
+      expect(fixture.fetchBoard).toHaveBeenCalledTimes(1);
+      await click(button("返回任务"));
+      expect(container.querySelector(".tb-scroll")).toBe(scroll);
+      expect(button("已结束")?.getAttribute("aria-selected")).toBe("true");
+      expect(container.querySelector(".tb-run-card")?.getAttribute("data-expanded")).toBe("1");
+    } finally {
+      fixture.fetchBoard.mockReset();
+      match.mockRestore();
+    }
+  });
+
+  it("keeps parallel workers at one level and returns to the lead only for jumps from it", async () => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
+    try {
+      const now = Date.now();
+      const lead = session({ nativeId: "lead", title: "移动端更新", lastActivityAt: now });
+      const workers = ["实现交互", "检查阅读顺序"].map((title, i) =>
+        session({ nativeId: "member-" + i, engine: "codex", title, cwd: "/work/review-" + i, lastActivityAt: now - i }));
+      await mount({ devices: [device()], sessions: [lead, ...workers] }, undefined, { sidebarList: false });
+      await act(async () => socket.open());
+      await act(async () => socket.push({ type: "cli.team", run: {
+        id: "team", leadKey: lead.key, title: lead.title, status: "active", createdAt: now, updatedAt: now,
+        workers: workers.map((row, i) => ({
+          id: "w" + i, runId: "team", name: "codex-" + i, engine: row.engine, sessionKey: row.key,
+          title: row.title, status: i ? "waiting" : "running", permissions: "readonly", createdAt: now + i, updatedAt: now + i,
+        })),
+      } }));
+      const levels = () => [...container.querySelectorAll(".cli-list .cli-row")].map(row => row.getAttribute("data-level"));
+      expect(levels()).toEqual(["0", "1", "1"]);
+      await click(container.querySelector(".na-child-count"));
+      expect(levels()).toEqual(["0"]);
+      expect(container.querySelector(".na-row-sub")?.textContent).toContain("1 项待处理");
+      await click(container.querySelector(".na-child-count"));
+      await click(container.querySelector(".cli-row[data-parent] .cli-row-main"));
+      await flush();
+      expect(container.querySelectorAll("button.na-assignment")).toHaveLength(2);
+      await click(container.querySelectorAll("button.na-assignment")[1]);
+      expect(container.querySelector(".na-worker-back")?.textContent).toContain(lead.title);
+      await click(button("返回主会话"));
+      expect(container.querySelector(".cli-pane-title")?.textContent).toContain(lead.title);
+      await click(button("返回会话列表"));
+      await click(container.querySelector(".cli-row[data-worker] .cli-row-main"));
+      expect(button("返回主会话")).toBeNull();
+      await click(button("返回会话列表"));
+      expect(container.querySelector(".cli-app")?.getAttribute("data-mobile")).toBe("list");
+    } finally {
+      match.mockRestore();
+    }
   });
 
   it("shows static mobile directory brand with bottom footer and reopens the directory from the new-session title without losing the draft", async () => {

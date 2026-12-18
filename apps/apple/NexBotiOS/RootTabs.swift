@@ -13,15 +13,25 @@ struct PhoneWorkspaceSwitch: View {
     let onSelect: (Navigation.RootTab) -> Void
     @Environment(WorkspaceStore.self) private var workspace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
     @Namespace private var selection
+
+    // The same control also fits next to the back and inspector buttons inside a chat.
+    private var inChat: Bool { selectAssistant != nil }
+    private var iconSize: CGFloat { inChat ? 22 : 29 }
 
     var body: some View {
         HStack(spacing: 1) {
             segment(.bot, count: botUnread)
             segment(.agent, count: agentWaiting)
         }
-        .padding(.horizontal, 3)
-        .background { Capsule().fill(Theme.secondary).padding(.vertical, 2) }
+        .padding(.horizontal, inChat ? 3 : 4)
+        .background {
+            Capsule()
+                .fill(Theme.secondary)
+                .overlay(Capsule().strokeBorder(Theme.border.opacity(0.45)))
+                .padding(.vertical, inChat ? 2 : 0)
+        }
         .fixedSize(horizontal: false, vertical: true)
         .simultaneousGesture(DragGesture(minimumDistance: 22).onEnded { drag in
             let x = drag.translation.width
@@ -40,34 +50,40 @@ struct PhoneWorkspaceSwitch: View {
             if current != nil, let selectAssistant { selectAssistant() }
             else { onSelect(tab) }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: inChat ? 5 : 6) {
                 Group {
                     if let current {
-                        workspace.avatar(of: current, size: 22, animated: false)
+                        workspace.avatar(of: current, size: iconSize, animated: false)
                     } else {
-                        PlushTabIcon(agent: tab == .agent, size: 22, active: selected)
+                        PlushTabIcon(agent: tab == .agent, size: iconSize, active: selected)
+                            .scaleEffect(selected || inChat ? 1 : 0.92)
+                            .shadow(color: .black.opacity(selected && !inChat ? 0.13 : 0), radius: 1.4, y: 1)
                     }
                 }
                 .overlay(alignment: .topTrailing) {
                     if count > 0 && !selected {
                         Circle().fill(Theme.danger).frame(width: 8, height: 8)
-                            .overlay(Circle().stroke(Theme.canvas, lineWidth: 1))
+                            .overlay(Circle().stroke(Theme.secondary, lineWidth: 1.5))
+                            .offset(x: 1)
                     }
                 }
                 Text(current?.name ?? tab.rawValue)
-                    .font(Theme.font(14, weight: selected ? .semibold : .medium))
+                    .font(Theme.font(inChat ? 14 : 15, weight: selected ? .semibold : .medium))
                     .lineLimit(1).truncationMode(.tail).minimumScaleFactor(0.86)
                 if current != nil {
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                 }
             }
             .foregroundStyle(selected ? Theme.ink : Theme.muted)
-            .padding(.horizontal, assistant == nil ? 13 : 9)
-            .frame(minWidth: 64, minHeight: 34)
+            .padding(.leading, inChat ? 9 : 10)
+            .padding(.trailing, inChat ? 9 : 13)
+            .frame(minWidth: 64, minHeight: inChat ? 34 : 37)
             .background {
                 if selected {
-                    Capsule().fill(Theme.card)
-                        .shadow(color: .black.opacity(0.09), radius: 2, y: 1)
+                    Capsule()
+                        .fill(scheme == .dark ? Theme.ink.opacity(0.11) : Theme.card)
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(scheme == .dark ? 0.09 : 0.85)))
+                        .shadow(color: .black.opacity(0.10), radius: 2.5, y: 1)
                         .matchedGeometryEffect(id: "tab", in: selection)
                 }
             }

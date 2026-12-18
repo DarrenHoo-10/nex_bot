@@ -452,6 +452,175 @@ private struct WorkerRowContextMenu: ViewModifier {
     }
 }
 
+#if os(iOS)
+/// Keep the old session covered during the sheet's dismissal animation.
+struct AgentTeamSwitchState {
+    var showing = false
+    private(set) var destination: CliSessionKey?
+    var coversDetail: Bool { showing || destination != nil }
+
+    mutating func choose(_ key: CliSessionKey) {
+        destination = key
+        showing = false
+    }
+}
+
+/// A single run has one lead and a flat roster. Keep the server's order
+/// stable while status updates arrive, including for agents of the same engine.
+struct AgentTeamSwitcher: View {
+    let model: CliAgentsModel
+    let run: CliTeamRunView
+    let selectedKey: CliSessionKey
+    let onSelect: (CliSessionKey) -> Void
+    @Binding var picker: AgentTeamSwitchState
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private struct Peer: Identifiable {
+        let worker: CliTeamWorkerView
+        let key: CliSessionKey?
+        let status: CliTeamWorkerStatus
+        var id: String { worker.id }
+    }
+
+    private var roster: [Peer] {
+        let visible = run.visibleWorkers
+        guard visible.count > 1 else { return [] }
+        let keys = Set(visible.compactMap(\.sessionKey))
+        let sessions = model.sessions.reduce(into: [CliSessionKey: CliSession]()) { result, session in
+            if keys.contains(session.key) { result[session.key] = session }
+        }
+        let pending = model.pendingCounts
+        return visible.compactMap { worker in
+            let session = worker.sessionKey.flatMap { sessions[$0] }
+            if let session, model.isDeleted(session) || model.isArchived(session) { return nil }
+            let waiting = worker.sessionKey.map { (pending[$0] ?? 0) > 0 } == true
+            var status = worker.status
+            if waiting || (session?.online == true && session?.state == .waiting) {
+                status = .waiting
+            } else if status != .waiting && session?.online == true && session?.state == .running {
+                status = .running
+            }
+            return Peer(worker: worker, key: session?.key, status: status)
+        }
+    }
+
+    private func summary(_ peers: [Peer]) -> String {
+        let waiting = peers.filter { $0.status == .waiting }.count
+        let working = peers.filter { $0.status.isWorking }.count
+        let done = peers.filter { $0.status == .reported }.count
+        return [
+            waiting > 0 ? "\(waiting) 待处理" : nil,
+            run.status == .paused ? "已暂停" : working > 0 ? "\(working) 工作中" : nil,
+            done > 0 ? "\(done) 已汇报" : nil
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let peers = roster
+        let lead = selectedKey == run.leadKey
+        if peers.count > 1 || picker.coversDetail {
+            Button { picker.showing = true } label: {
+                if lead {
+                    HStack(spacing: 12) {
+                        HStack(spacing: -6) {
+                            ForEach(peers.prefix(3)) { peer in
+                                AgentEngineIcon(engine: peer.worker.engine, tone: .idle, size: 24, showStatusDot: false)
+                                    .background(Circle().fill(Theme.nexAgentInset).padding(-2))
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(peers.count) 个 Agent").font(.subheadline.weight(.semibold))
+                            Text(summary(peers)).font(.caption)
+                                .foregroundStyle(peers.contains { $0.status == .waiting } ? Theme.nexAgentWarn : Theme.muted)
+                        }
+                        .multilineTextAlignment(.leading)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.down").font(.footnote.weight(.medium)).foregroundStyle(Theme.muted)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 7)
+                    .frame(minHeight: 44).background(Theme.nexAgentInset)
+                    .contentShape(Rectangle())
+                } else {
+                    HStack(spacing: 3) {
+                        Image(systemName: "person.2").font(.body)
+                        Image(systemName: "chevron.down").font(.caption2.bold())
+                    }
+                    .frame(minWidth: 48, minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+            }
+            .foregroundStyle(Theme.ink)
+            .chatPress(.row)
+            .accessibilityLabel(lead ? "查看协作，\(peers.count) 个 Agent" : "切换协作 Agent")
+            .accessibilityValue(summary(peers))
+            .onDisappear { picker = AgentTeamSwitchState() }
+            .sheet(isPresented: $picker.showing, onDismiss: {
+                defer { picker = AgentTeamSwitchState() }
+                if let destination = picker.destination, peers.contains(where: { $0.key == destination }) { onSelect(destination) }
+            }) {
+                NavigationStack {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(peers) { peer in
+                                row(peer)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                    .background(Theme.nexAgentCanvas)
+                    .navigationTitle("协作 Agent")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭", systemImage: "xmark") { picker.showing = false }
+                                .accessibilityLabel("关闭协作列表")
+                        }
+                    }
+                }
+                .presentationDetents(typeSize >= .xxLarge || peers.count > 4 ? [.large] : [.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+    }
+
+    private func row(_ peer: Peer) -> some View {
+        let worker = peer.worker
+        let selected = peer.key == selectedKey
+        let info = [worker.name, worker.role].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                                          : AnyLayout(HStackLayout(spacing: 8))
+        return Button {
+            if let key = peer.key { picker.choose(key) }
+        } label: {
+            HStack(spacing: 12) {
+                AgentEngineIcon(engine: worker.engine, tone: cliTone(for: peer.status), size: 30, showStatusDot: false)
+                layout {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(worker.title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.ink)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        Text(info).font(.footnote).foregroundStyle(Theme.muted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    teamStatusPill(peer.status.label, tone: workerTone(peer.status)).fixedSize()
+                }
+                Image(systemName: selected ? "checkmark" : "chevron.right")
+                    .font(.caption.weight(.semibold)).foregroundStyle(selected ? Theme.ink : Theme.muted)
+                    .frame(width: 14).opacity(peer.key == nil ? 0 : 1)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(12).frame(minHeight: 56)
+            .background(selected ? Theme.nexAgentSelected : Color.clear, in: RoundedRectangle(cornerRadius: 14))
+            .contentShape(Rectangle())
+        }
+        .chatPress(.row)
+        .accessibilityLabel("\(selected ? "当前" : "切换到")，\(worker.title)，\(worker.name)，\(peer.status.label)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(peer.key == nil || selected)
+    }
+}
+#endif
+
 // MARK: - Worker Back-to-Lead Banner
 
 struct AgentTeamWorkerBanner: View {
@@ -477,7 +646,48 @@ struct AgentTeamWorkerBanner: View {
         }
     }
 
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var phoneBanner: some View {
+        let title = leadTitle.isEmpty ? binding.run.title : leadTitle
+        let permission = CliPermissions.label(engine: binding.worker.engine, mode: binding.worker.permissions)
+        let detail = [binding.worker.name, binding.worker.role, permission].compactMap { $0 }
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        let layout = typeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return Button { onOpenLead(binding.run.leadKey) } label: {
+            layout {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "arrow.turn.up.left").font(.footnote.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("来自 \(title)").font(.subheadline.weight(.medium)).foregroundStyle(Theme.ink)
+                            .lineLimit(typeSize.isAccessibilitySize ? 3 : 2)
+                        Text(detail).font(.caption).foregroundStyle(Theme.muted)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                teamStatusPill(statusLabel, tone: statusTone).fixedSize()
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .frame(minHeight: 44)
+            .background(Theme.nexAgentInset)
+            .contentShape(Rectangle())
+        }
+        .chatPress(.row)
+        .accessibilityLabel("打开主会话，\(title)")
+        .accessibilityValue("\(detail)，\(statusLabel)")
+    }
+    #endif
+
     var body: some View {
+        #if os(iOS)
+        phoneBanner
+        #else
         HStack(spacing: 8) {
             Button { onOpenLead(binding.run.leadKey) } label: {
                 HStack(spacing: 5) {
@@ -509,6 +719,7 @@ struct AgentTeamWorkerBanner: View {
         .padding(.horizontal, 16).padding(.vertical, 7)
         .background(Theme.nexAgentInset)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
+        #endif
     }
 }
 
@@ -609,6 +820,50 @@ struct AgentTeamMessageCard: View {
         .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.nexAgentBorder))
     }
 
+    // The synthetic worker row has a live status, a session and an assignee.
+    // Keep transcript messages with their original metadata and disclosure.
+    private var phoneAssignment: Bool {
+        #if os(iOS)
+        liveStatus != nil && card.kind == .task && card.assignee?.isEmpty == false
+        #else
+        false
+        #endif
+    }
+
+    #if os(iOS)
+    @ViewBuilder private func assignmentHeader(_ status: (label: String, tone: TeamStatusTone)?) -> some View {
+        let title = card.taskTitle ?? card.subtitle ?? card.heading
+        let info = [card.heading, card.role].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let row = HStack(spacing: 10) {
+            if let engine = card.targetEngine {
+                AgentEngineIcon(engine: engine, tone: .idle, size: 24, showStatusDot: false)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.subheadline.weight(.medium)).foregroundStyle(Theme.ink)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                Text(info).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let status { teamStatusPill(status.label, tone: status.tone).fixedSize() }
+            if card.jumpKey != nil && onSelectSession != nil {
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Theme.muted)
+            }
+        }
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .frame(minHeight: 48).contentShape(Rectangle())
+
+        if let key = card.jumpKey, let onSelectSession {
+            Button { onSelectSession(key) } label: { row }
+                .chatPress(.row)
+                .accessibilityLabel("打开子会话，\(title)")
+                .accessibilityValue([info, status?.label].compactMap { $0 }.joined(separator: "，"))
+        } else {
+            row
+        }
+    }
+    #endif
+
     var body: some View {
         let badge = card.outcome == "failed" ? "失败" : card.kind.badge
         let statusPill: (label: String, tone: TeamStatusTone)? = if card.outcome == "failed" {
@@ -668,7 +923,7 @@ struct AgentTeamMessageCard: View {
         let hasFindingsDetails = !card.findings.isEmpty
         let canExpand = isSummaryCard && (hasExtraBody || hasExtraFiles || hasFindingsDetails)
 
-        let showDispatchMeta = isDispatch && (card.assignee?.isEmpty == false)
+        let showDispatchMeta = isDispatch && !phoneAssignment && (card.assignee?.isEmpty == false)
         let showReportMeta = isReportLike && ((card.workerName?.isEmpty == false) || (card.taskTitle?.isEmpty == false))
         let hasContent = showDispatchMeta
             || showReportMeta
@@ -681,39 +936,45 @@ struct AgentTeamMessageCard: View {
             || canExpand
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                if let engine = card.actorEngine {
-                    AgentEngineIcon(engine: engine, tone: .idle, size: 18)
-                } else {
-                    Image(systemName: symbol).font(.system(size: 12.5)).foregroundStyle(accentColor).frame(width: 18, height: 18)
-                }
-                Text(badge)
-                    .font(Theme.font(10.5, weight: .semibold))
-                    .foregroundStyle(accentColor)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                HStack(spacing: 4) {
-                    Text(card.heading).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
-                    if let sub = card.subtitle, !sub.isEmpty {
-                        Text("· \(sub)").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+            if phoneAssignment {
+                #if os(iOS)
+                assignmentHeader(statusPill)
+                #endif
+            } else {
+                HStack(spacing: 8) {
+                    if let engine = card.actorEngine {
+                        AgentEngineIcon(engine: engine, tone: .idle, size: 18)
+                    } else {
+                        Image(systemName: symbol).font(.system(size: 12.5)).foregroundStyle(accentColor).frame(width: 18, height: 18)
                     }
-                }
-                Spacer(minLength: 6)
-                if let statusPill {
-                    teamStatusPill(statusPill.label, tone: statusPill.tone)
-                }
-                if let jumpKey = card.jumpKey, let onSelectSession {
-                    Button { onSelectSession(jumpKey) } label: {
-                        HStack(spacing: 2) {
-                            Text("查看").font(Theme.font(11.5, weight: .medium))
-                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                    Text(badge)
+                        .font(Theme.font(10.5, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    HStack(spacing: 4) {
+                        Text(card.heading).font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk).lineLimit(1)
+                        if let sub = card.subtitle, !sub.isEmpty {
+                            Text("· \(sub)").font(Theme.font(12)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                         }
-                        .foregroundStyle(Theme.nexAgentAccent)
                     }
-                    .buttonStyle(.plain)
+                    Spacer(minLength: 6)
+                    if let statusPill {
+                        teamStatusPill(statusPill.label, tone: statusPill.tone)
+                    }
+                    if let jumpKey = card.jumpKey, let onSelectSession {
+                        Button { onSelectSession(jumpKey) } label: {
+                            HStack(spacing: 2) {
+                                Text("查看").font(Theme.font(11.5, weight: .medium))
+                                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(Theme.nexAgentAccent)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
+                .padding(.horizontal, 12).padding(.vertical, 9)
             }
-            .padding(.horizontal, 12).padding(.vertical, 9)
 
             if hasContent {
                 Divider().overlay(Theme.nexAgentBorder)
