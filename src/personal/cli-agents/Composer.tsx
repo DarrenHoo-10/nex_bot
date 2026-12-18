@@ -1,5 +1,6 @@
 import { DictationButton } from "../dictation/DictationButton";
 import { Select } from "../ui";
+import { shouldPreserveKeyboard } from "../ui/keep-keyboard";
 // The composer always accepts drafts. The session's capabilities govern queueing and interrupting.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUp, BookOpen, Square, Plus, LoaderCircle, ChevronDown, CircleDashed, MessageSquareText, Paperclip, Target, X, Check, Pencil, ImagePlus, Film, Play, Trash2, Shield, ChevronRight, GitBranch } from "lucide-react";
@@ -260,7 +261,7 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   );
   useEffect(()=>{
     if(!panel)return;
-    if(panel==="add")formRef.current?.querySelector<HTMLButtonElement>(".na-add-menu button")?.focus();
+    if(panel==="add" && !shouldPreserveKeyboard())formRef.current?.querySelector<HTMLButtonElement>(".na-add-menu button")?.focus();
     // A press anywhere but the open panel and the button that opened it closes the panel, the
     // message field included. The CLI model menu is its own popover and closes itself.
     const dismiss=(e:Event)=>{

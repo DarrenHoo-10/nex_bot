@@ -68,7 +68,8 @@
 /* ---------- Mobile bottom tab bar ---------- */
 /* Keep decoded tab artwork mounted without reserving space over a conversation. */
 .workspace-tabs-bottom[hidden],
-.workspace-tabs-top[hidden] { display: none; }
+.workspace-tabs-top[hidden],
+.workspace-bottom-dock { display: none; }
 
 .workspace-tabs-bottom {
   flex: 0 0 auto;
@@ -782,6 +783,14 @@
     font-size: 15px;
     font-weight: 650;
   }
+  .workspace-top-heading {
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-inline-end: auto;
+    color: inherit;
+    line-height: 1.2;
+  }
   .workspace-top-title {
     display: inline-flex;
     align-items: center;
@@ -837,6 +846,56 @@
     background: #2b2d2c;
     color: #f5f5f3;
     box-shadow: none;
+  }
+  .workspace-bottom-dock {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 64;
+    display: flex;
+    justify-content: center;
+    padding: 24px 18px calc(18px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--background, #f6f5f0) 96%, transparent) 0%,
+      color-mix(in srgb, var(--background, #f6f5f0) 65%, transparent) 55%,
+      transparent 100%
+    );
+    pointer-events: none;
+  }
+  .nex-app-shell[data-mode="agent"] .workspace-bottom-dock {
+    background: linear-gradient(
+      to top,
+      color-mix(in srgb, var(--na-nav, #0f0f0e) 96%, transparent) 0%,
+      color-mix(in srgb, var(--na-nav, #0f0f0e) 65%, transparent) 55%,
+      transparent 100%
+    );
+  }
+  .nex-app-shell:has(.is-searching, .phone-inline-search) .workspace-bottom-dock {
+    display: none;
+  }
+  .workspace-bottom-dock .workspace-top-switch {
+    pointer-events: auto;
+    padding: 4px;
+    background: color-mix(in srgb, var(--card, #ffffff) 82%, transparent);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    backdrop-filter: blur(20px) saturate(160%);
+    border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+    box-shadow: 0 8px 28px rgba(15, 15, 14, 0.14), 0 1px 3px rgba(15, 15, 14, 0.06);
+  }
+  [data-dark="1"] .workspace-bottom-dock .workspace-top-switch {
+    background: rgba(28, 29, 28, 0.8);
+    border-color: rgba(255, 255, 255, 0.09);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  }
+  .workspace-bottom-dock .workspace-top-switch .workspace-tab {
+    min-height: 40px;
+    padding: 0 18px 0 13px;
+    gap: 7px;
+  }
+  .nex-app-shell .contact-sidebar .contact-groups {
+    padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
   }
   .workspace-top-switch .workspace-tab-badge {
     position: static;

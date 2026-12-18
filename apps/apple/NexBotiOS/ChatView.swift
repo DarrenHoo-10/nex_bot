@@ -885,7 +885,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func jumpToBottomButton(_ conv: ConversationStore, proxy: ScrollViewProxy) -> some View {
-        if (follow.reading && !conv.timelineIsEmpty) || focusedID != nil {
+        if (follow.showJump && !conv.timelineIsEmpty) || focusedID != nil {
             let showBadge = focusedID == nil && follow.unseen > 0
             Button {
                 if focusedID != nil { workspace.showLatest(botID: botID) }

@@ -1,5 +1,7 @@
 /* Docked queue tray tucked directly above the NexAgent composer. */
 .na-composer-dock {
+  position: relative;
+  z-index: 10;
   flex: none;
   box-sizing: border-box;
   width: min(var(--chat-measure, 760px), calc(100% - clamp(24px, 5vw, 80px)));

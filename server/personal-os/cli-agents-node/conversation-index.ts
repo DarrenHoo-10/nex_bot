@@ -5,7 +5,7 @@ import {
   type CliItem,
 } from "../../../shared/cli-agents.ts";
 import {
-  conversationPage, projectConversation, type ConversationPageOptions, type ProjectedTurn,
+  conversationPage, projectConversation, type ConversationPageOptions, type ProjectConversationOptions, type ProjectedTurn,
 } from "../cli-conversation.ts";
 import type { ReaderPage, TranscriptReader } from "./reader.ts";
 
@@ -53,6 +53,7 @@ interface Window { raw: CliItem[]; turns: ProjectedTurn[]; more: boolean }
 
 export class ConversationIndex {
   private readonly source: ConversationSource;
+  private readonly projection?: ProjectConversationOptions;
   private readonly positions = new Map<string, number>();
   /** Older detail requests can jump to the end of their turn without retaining its body. */
   private readonly successors = new Map<string, string>();
@@ -63,9 +64,10 @@ export class ConversationIndex {
   private active: boolean;
   private closed = false;
 
-  constructor(source: ConversationSource, active: boolean) {
+  constructor(source: ConversationSource, active: boolean, projection?: ProjectConversationOptions) {
     this.source = source;
     this.active = active;
+    this.projection = projection;
   }
 
   close(): void {
@@ -116,7 +118,7 @@ export class ConversationIndex {
     }
     if (this.closed || (target && !found)) return { raw: [], turns: [], more: false };
     const raw = blocks.reverse().flat();
-    const turns = projectConversation(raw, !before && this.active);
+    const turns = projectConversation(raw, !before && this.active, this.projection);
     this.remember(turns, before);
     return { raw, turns, more };
   }
@@ -196,7 +198,7 @@ export class ConversationIndex {
     while (cut > 0 && (this.positions.get(this.turns[cut].turnId) ?? 0) >= firstChange && this.positions.has(this.turns[cut - 1].turnId)) cut--;
     const start = cut > 0 ? this.positions.get(this.turns[cut].turnId)! : 0;
     const previous = this.turns.splice(Math.max(0, cut));
-    const next = projectConversation(this.raw.slice(start), this.active);
+    const next = projectConversation(this.raw.slice(start), this.active, this.projection);
     const delta = difference(previous, next);
     this.remember(next);
     this.turns = this.turns.concat(next);

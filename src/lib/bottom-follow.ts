@@ -100,8 +100,8 @@ export function useTranscriptScroll({
   scrollRef,
   contentRef,
   observeKey,
-  pillShowDistance = 240,
-  pillHideDistance = 120,
+  pillShowDistance = 480,
+  pillHideDistance = 200,
   onFollowingChange,
   onPillChange,
 }: TranscriptScrollOptions): TranscriptScrollController {

@@ -4,16 +4,34 @@ import SwiftUI
 import UIKit
 #endif
 
+fileprivate enum ScrollBand: Equatable {
+    case near
+    case close
+    case mid
+    case far
+
+    init(distance: CGFloat) {
+        switch distance {
+        case ...100: self = .near
+        case ...200: self = .close
+        case ...480: self = .mid
+        default: self = .far
+        }
+    }
+}
+
 /// One owner per transcript. Growing content may move the bottom out of view without
 /// changing the reader's intent. Only a user scroll or an explicit jump changes it.
 @MainActor @Observable
 final class TranscriptFollow: NSObject {
     static let bottom = "bottom"
-    private(set) var reading = false
+    private(set) var reading = false { didSet { updateJump() } }
+    private(set) var showJump = false
     private(set) var unseen = 0
     @ObservationIgnored private(set) var generation = 0
     @ObservationIgnored private var lastObservedSeq = 0
-    @ObservationIgnored private var near = true
+    @ObservationIgnored private var band: ScrollBand = .near
+    private var near: Bool { band == .near }
     @ObservationIgnored private var settlingUnread = false
     @ObservationIgnored private var animating = false
     @ObservationIgnored private var touching = false
@@ -46,8 +64,20 @@ final class TranscriptFollow: NSObject {
         if reading || touching || paused { unseen += count() }
     }
 
-    fileprivate func measured(near: Bool) {
-        self.near = near
+    fileprivate func measured(_ band: ScrollBand) {
+        self.band = band
+        updateJump()
+    }
+
+    private func updateJump() {
+        let next: Bool = if !reading {
+            false
+        } else if showJump {
+            band != .near && band != .close
+        } else {
+            band == .far
+        }
+        if showJump != next { showJump = next }
     }
 
     func refresh(_ proxy: ScrollViewProxy) {
@@ -197,17 +227,17 @@ final class TranscriptFollow: NSObject {
 private struct LegacyGeometry: Equatable {
     var viewport = CGRect.zero
     var contentHeight: CGFloat = 0
-    var near: Bool { contentHeight - viewport.maxY <= 100 }
+    var band: ScrollBand { ScrollBand(distance: contentHeight - viewport.maxY) }
 }
 
 private struct TranscriptGeometry: Equatable {
-    let near: Bool
+    let band: ScrollBand
     let height: CGFloat
 
     @available(iOS 18, macOS 15, *)
     init(_ geometry: ScrollGeometry) {
         height = geometry.containerSize.height - geometry.contentInsets.bottom
-        near = geometry.contentSize.height - geometry.contentOffset.y - height <= 100
+        band = ScrollBand(distance: geometry.contentSize.height - geometry.contentOffset.y - height)
     }
 }
 
@@ -239,7 +269,7 @@ extension View {
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .defaultScrollAnchor(.bottom, for: .alignment)
                     .onScrollGeometryChange(for: TranscriptGeometry.self, of: { TranscriptGeometry($0) }) { old, new in
-                        follow.measured(near: new.near)
+                        follow.measured(new.band)
                         if old.height != new.height { follow.refresh(proxy) }
                     }
                     .onScrollPhaseChange { old, phase, context in
@@ -248,7 +278,7 @@ extension View {
                         } else if phase == .animating {
                             follow.animationBegan()
                         } else if phase == .idle {
-                            follow.measured(near: TranscriptGeometry(context.geometry).near)
+                            follow.measured(TranscriptGeometry(context.geometry).band)
                             follow.release(proxy, tapped: old == .tracking)
                         }
                     }
@@ -271,7 +301,7 @@ extension View {
             } action: { new in
                 let old = follow.legacyGeometry
                 follow.legacyGeometry = new
-                follow.measured(near: new.near)
+                follow.measured(new.band)
                 if old.viewport.height != new.viewport.height { follow.refresh(proxy) }
                 guard old.viewport.minY != new.viewport.minY else { return }
                 #if os(macOS)

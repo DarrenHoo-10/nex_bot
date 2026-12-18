@@ -1332,9 +1332,9 @@ it("jumps to the earliest unread message or unread topic card on open, and offer
     expect(unreadMsgRow?.querySelector(".unread-divider")?.textContent).toBe("以下为未读消息");
     expect(scrolled).toContain(unreadMsgRow);
 
-    // Scrolling far up (> 220px) shows the floating "回到底部" capsule even with only 3 messages; clicking it returns to bottom.
+    // Scrolling far up (> 480px) shows the floating "回到底部" capsule even with only 3 messages; clicking it returns to bottom.
     const scroller = container.querySelector<HTMLDivElement>(".transcript")!;
-    let scrollTop = 400;
+    let scrollTop = 200;
     Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 400 });
     Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 1200 });
     Object.defineProperty(scroller, "scrollTop", { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value; } });

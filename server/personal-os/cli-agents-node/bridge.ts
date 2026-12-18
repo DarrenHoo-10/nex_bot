@@ -1979,7 +1979,7 @@ export class CliAgentBridge {
         this.sendItems(watch.ref, [], { view: "conversation", epoch, reset: true });
         return;
       }
-      const index = new ConversationIndex(source, isActive(this.discovery.get(watch.ref)));
+      const index = new ConversationIndex(source, isActive(this.discovery.get(watch.ref)), { streamThinking: watch.engine !== "claude" });
       watch.compact = { epoch, index, ready: index.load(watch.app ? page : undefined) };
     }
     const compact = watch.compact;
@@ -2856,7 +2856,7 @@ export class CliAgentBridge {
           await driver.read!(args.ref, row, before, limit) ?? { items: [], more: false });
       } else return { items: [], more: false };
     }
-    const index = new ConversationIndex(source, isActive(row));
+    const index = new ConversationIndex(source, isActive(row), { streamThinking: row.engine !== "claude" });
     try { return await index.read(options); } finally { index.close(); close?.(); }
   }
 

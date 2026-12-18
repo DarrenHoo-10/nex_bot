@@ -115,45 +115,7 @@ export function WorkspaceTabs({
       </button>
 
       {showAgent ? (
-        <div className="workspace-top-switch" role="group" aria-label="切换 Bot 或 Agent">
-          <button
-            type="button"
-            className={`workspace-tab ${active === "bot" ? "is-active" : ""}`}
-            data-tab="bot"
-            aria-label={showBotBadge ? `Bot，${botUnread} 条未读` : "Bot"}
-            aria-current={active === "bot" ? "page" : undefined}
-            onClick={() => onSelect("bot")}
-          >
-            <span className="workspace-tab-icon">
-              <PlushTabMark variant="bot" size={iconSize} />
-            </span>
-            <span className="workspace-tab-label">Bot</span>
-            {showBotBadge ? (
-              <span className="workspace-tab-badge">
-                {botUnread > 99 ? "99+" : botUnread}
-              </span>
-            ) : null}
-          </button>
-
-          <button
-            type="button"
-            className={`workspace-tab ${active === "agent" ? "is-active" : ""}`}
-            data-tab="agent"
-            aria-label={showAgentBadge ? `Agent，${agentWaiting} 个等你处理` : "Agent"}
-            aria-current={active === "agent" ? "page" : undefined}
-            onClick={() => onSelect("agent")}
-          >
-            <span className="workspace-tab-icon">
-              <PlushTabMark variant="agent" size={iconSize} />
-            </span>
-            <span className="workspace-tab-label">Agent</span>
-            {showAgentBadge ? (
-              <span className="workspace-tab-badge" data-testid="cli-waiting">
-                {agentWaiting > 99 ? "99+" : agentWaiting}
-              </span>
-            ) : null}
-          </button>
-        </div>
+        <strong className="workspace-top-heading">{active === "agent" ? "Agent" : active === "me" ? "我的" : "Bot"}</strong>
       ) : (
         <div className="workspace-top-title">
           <PlushTabMark variant="bot" size={24} />
@@ -174,6 +136,50 @@ export function WorkspaceTabs({
       ) : (
         <span className="workspace-top-spacer" aria-hidden="true" />
       )}
+
+      {showAgent && active !== "me" ? (
+        <div className="workspace-bottom-dock">
+          <div className="workspace-top-switch" role="group" aria-label="切换 Bot 或 Agent">
+            <button
+              type="button"
+              className={`workspace-tab ${active === "bot" ? "is-active" : ""}`}
+              data-tab="bot"
+              aria-label={showBotBadge ? `Bot，${botUnread} 条未读` : "Bot"}
+              aria-current={active === "bot" ? "page" : undefined}
+              onClick={() => onSelect("bot")}
+            >
+              <span className="workspace-tab-icon">
+                <PlushTabMark variant="bot" size={iconSize} />
+              </span>
+              <span className="workspace-tab-label">Bot</span>
+              {showBotBadge ? (
+                <span className="workspace-tab-badge">
+                  {botUnread > 99 ? "99+" : botUnread}
+                </span>
+              ) : null}
+            </button>
+
+            <button
+              type="button"
+              className={`workspace-tab ${active === "agent" ? "is-active" : ""}`}
+              data-tab="agent"
+              aria-label={showAgentBadge ? `Agent，${agentWaiting} 个等你处理` : "Agent"}
+              aria-current={active === "agent" ? "page" : undefined}
+              onClick={() => onSelect("agent")}
+            >
+              <span className="workspace-tab-icon">
+                <PlushTabMark variant="agent" size={iconSize} />
+              </span>
+              <span className="workspace-tab-label">Agent</span>
+              {showAgentBadge ? (
+                <span className="workspace-tab-badge" data-testid="cli-waiting">
+                  {agentWaiting > 99 ? "99+" : agentWaiting}
+                </span>
+              ) : null}
+            </button>
+          </div>
+        </div>
+      ) : null}
     </nav>
   );
 }

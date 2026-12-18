@@ -931,6 +931,8 @@
     max-width: 100%;
   }
   .rk-workspace .composer-area {
+    position: relative;
+    z-index: 10;
     padding: 0 0 max(18px, env(safe-area-inset-bottom));
   }
   .rk-workspace .conversation-input {
