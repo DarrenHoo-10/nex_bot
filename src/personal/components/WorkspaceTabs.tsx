@@ -5,6 +5,7 @@ export type WorkspaceTab = "bot" | "agent" | "me";
 /** Phone main navigation. Desktop uses ModeSwitch at the top of the sidebar and the account row at its foot. */
 export interface WorkspaceTabsProps {
   active: WorkspaceTab;
+  hidden?: boolean;
   showAgent: boolean;
   botUnread?: number;
   agentWaiting: number;
@@ -70,6 +71,7 @@ export function PlushTabMark({ variant, size }: { variant: WorkspaceTab; size: n
 
 export function WorkspaceTabs({
   active,
+  hidden,
   showAgent,
   botUnread = 0,
   agentWaiting,
@@ -80,7 +82,7 @@ export function WorkspaceTabs({
   const showAgentBadge = active !== "agent" && agentWaiting > 0;
 
   return (
-    <nav className="workspace-tabs workspace-tabs-bottom" aria-label="主导航" data-active={active}>
+    <nav hidden={hidden} className="workspace-tabs workspace-tabs-bottom" aria-label="主导航" data-active={active}>
       <button
         type="button"
         className={`workspace-tab ${active === "bot" ? "is-active" : ""}`}

@@ -1,3 +1,4 @@
+import { FailureNotice } from "./FailureNotice";
 import { DictationButton } from "../dictation/DictationButton";
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -16,6 +17,7 @@ type Entry = {
   count?: number;
   steps?: ToolStep[];
   pending?: boolean;
+  failed?: boolean;
 };
 const clock = (value: unknown) => value ? new Date(Number(value)).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "";
 const INTERNAL_JOB_TOOLS = new Set(["job.report", "job.progress"]);
@@ -107,7 +109,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
   const reportProgress = new Map<string, string>();
   for (const [taskId, report] of reportByTask) {
     const finalAnswer = finalAnswerByTask.get(taskId);
-    if (!finalAnswer) continue;
+    if (!finalAnswer || report.state === "failed") continue;
     const isAuto = Number(report.automatic) === 1;
     if (isAuto) {
       // Core auto-clipped the assistant's final answer into a report: keep the full transcript reply once.
@@ -120,6 +122,15 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
     }
   }
 
+  // An intermediate answer cannot stand in for a later failure. Collapse
+  // only its matching system row and keep any work already shown.
+  for (const message of timeline) {
+    if (message.role !== "system") continue;
+    const report = reportByTask.get(str(message.task_id));
+    if (report?.state !== "failed") continue;
+    suppressedMessages.add(str(message.id));
+    if (message.stream_progress) reportProgress.set(str(report.id), str(message.stream_progress));
+  }
   const keptTimeline = timeline.filter((message) => !suppressedMessages.has(str(message.id)));
   const replies = new Set(keptTimeline.filter(message => message.role !== "user").map(message => str(message.content).trim()));
   const messageEntries: Entry[] = [];
@@ -129,11 +140,12 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
       if (!parsed.content) continue;
       messageEntries.push({ key: `m:${str(message.id)}`, at: Number(message.created_at), role: parsed.kind, content: parsed.content });
     } else {
-      messageEntries.push({ key: `m:${str(message.id)}`, at: Number(message.created_at), role: "assistant", content: str(message.content), progress: str(message.stream_progress) });
+      messageEntries.push({ key: `m:${str(message.id)}`, at: Number(message.created_at), role: "assistant", failed: message.role === "system", content: str(message.content), progress: str(message.stream_progress) });
     }
   }
   const reportEntries: Entry[] = reports
     .filter((report) => {
+      if (report.state === "failed") return true;
       if (suppressedReports.has(str(report.id))) return false;
       const taskId = str(report.task_id);
       if (taskId) return !!(str(report.summary) || str(report.question));
@@ -145,6 +157,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
       at: Number(report.created_at),
       role: "assistant" as const,
       content: str(report.summary),
+      failed: report.state === "failed",
       progress: reportProgress.get(str(report.id)),
       question: str(report.question) || undefined,
     }));
@@ -226,7 +239,7 @@ export function JobChat({ id, botName, avatar, back, renderContent }: { id: stri
                 {entry.role === "assistant" ? avatar : null}
                 <div className="message-body">
                   {entry.progress && <MoreContent onDetach={scroll.detach}>{renderContent(entry.progress)}</MoreContent>}
-                  <div className="bubble">{renderContent(entry.content)}{entry.question ? <p className="job-question">{entry.question}</p> : null}</div>
+                  {entry.failed ? <FailureNotice text={entry.content}/> : <div className="bubble">{renderContent(entry.content)}{entry.question ? <p className="job-question">{entry.question}</p> : null}</div>}
                   {entry.pending || entry.role !== "user" ? <div className="message-meta">{entry.pending ? "发送中…" : <time>{clock(entry.at)}</time>}</div> : null}
                 </div>
               </article>)}

@@ -1,3 +1,4 @@
+import { userErrorText } from "../../lib/http-errors";
 // One open session: header, transcript, and composer. The composer talks to
 // the workbench contracts: sends carry idempotency ids, a running session
 // queues or steers, stopping pauses the outbox in Core, and edit-and-resend
@@ -725,7 +726,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
             <div className="cli-msg is-assistant na-launch-reply">
               <div className="na-byline"><HarnessMark agentId={session.engine}/><b>{AGENT_LABEL[session.engine]}</b></div>
               <div className="cli-notice na-launch-error" data-level="error" role="alert">
-                <span>{startFailure.error}</span>
+                <span>{userErrorText(startFailure.error, "无法启动会话")}</span>
                 <ConversationActionButton onClick={startFailure.onRetry}><RotateCcw size={13} aria-hidden="true"/>重试</ConversationActionButton>
                 <ConversationActionButton tone="dark" onClick={startFailure.onDismiss}><X size={13} aria-hidden="true"/>关闭</ConversationActionButton>
               </div>
@@ -780,8 +781,8 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
         ) : null}
       </div>
       {compactEntry && <div className="na-compact-status" role="status" aria-busy={compactBusy}>
-        <span title={compactEntry.errorMessage}>{compactClaimed ? "正在压缩上下文…" : compactEntry.status === "pending" ? "本轮结束后压缩"
-          : compactEntry.status === "failed" ? compactEntry.errorMessage || "压缩失败" : "压缩结果待确认"}</span>
+        <span title={compactEntry.errorMessage ? userErrorText(compactEntry.errorMessage, "压缩失败") : undefined}>{compactClaimed ? "正在压缩上下文…" : compactEntry.status === "pending" ? "本轮结束后压缩"
+          : compactEntry.status === "failed" ? userErrorText(compactEntry.errorMessage, "压缩失败") : "压缩结果待确认"}</span>
         {compactEntry.status === "failed" && <button type="button" disabled={compactBusy || !canCompact} onClick={() => void changeCompact("retry")}>重试</button>}
         {!compactClaimed && <button type="button" disabled={compactBusy} onClick={() => void changeCompact("withdraw")}>
           {compactEntry.status === "pending" ? "撤销" : compactEntry.status === "failed" ? "取消" : "关闭"}

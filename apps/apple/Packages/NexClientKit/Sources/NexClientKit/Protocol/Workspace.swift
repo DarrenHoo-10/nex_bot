@@ -26,7 +26,10 @@ public struct Bot: RowBacked {
     public var startsNewTopic: Bool { row.string("chat_mode") == "topics" }
     /// Unread non-user messages inside this agent's non-deleted topics.
     public var topicUnreadCount: Int { row.int("topic_unread_count") ?? 0 }
-    public var lastMessage: String? { row.string("last_message") }
+    public var lastMessage: String? {
+        guard let text = row.string("last_message") else { return nil }
+        return FailureText.preview(text, kind: row.string("last_message_kind"))
+    }
     public var lastMessageAt: Date? { dateFromMilliseconds(row.double("last_message_at")) }
     /// Optimistic-concurrency version of the name and instructions (`bots/update`, `bots/archive`).
     public var version: Int { row.int("version") ?? 1 }
@@ -388,7 +391,12 @@ public struct AgentMessage: RowBacked {
     public var role: String { row.string("role") ?? "" }
     /// `message`, `request`, `result`, `activity` or `error`.
     public var kind: String { row.string("kind") ?? "" }
-    public var content: String { row.string("content") ?? "" }
+    public var content: String {
+        let text = row.string("content") ?? ""
+        guard !isFromUser, jobState != "blocked",
+              kind == "error" || jobState == "failed" || (role == "system" && kind.isEmpty) else { return text }
+        return FailureText.report(text)
+    }
     public var taskID: String? { row.string("task_id") }
     public var streamProgress: String { row.string("stream_progress") ?? "" }
     public var senderBotID: String? { row.string("sender_bot_id") }

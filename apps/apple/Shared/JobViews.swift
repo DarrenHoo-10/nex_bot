@@ -1,23 +1,6 @@
 import SwiftUI
 import NexClientKit
 
-/// Splits a failed job report into its readable first sentence and collapsible technical details (`JobReportCard.tsx`).
-func splitJobFailure(_ text: String) -> (lead: String, rest: String) {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let firstSentence = trimmed.split(whereSeparator: { "。！？!?".contains($0) }).first.map(String.init) ?? ""
-    let technicalPattern = #"^\s*\d{3}\b|^\s*[\{\[]|https?://"#
-    if firstSentence.range(of: technicalPattern, options: .regularExpression) != nil {
-        return ("执行时出错了。", trimmed)
-    }
-    if let range = trimmed.range(of: #"[。！？!?]"#, options: .regularExpression),
-       range.upperBound < trimmed.endIndex {
-        let lead = String(trimmed[..<range.upperBound])
-        let rest = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (lead, rest)
-    }
-    return (trimmed, "")
-}
-
 /// Strips internal main-chat relay framing (`用户在主对话中说（...）：` and `主对话备注：...`) so relayed messages
 /// read cleanly as user speech and wake/note-only messages render as subtle notices (`JobChat.tsx`).
 func parseJobUserMessage(_ raw: String) -> (isNotice: Bool, content: String) {
@@ -119,30 +102,11 @@ struct JobReportCard<Media: View>: View {
                     .foregroundStyle(jobStageInk(job.stage)).fixedSize()
                 }
             }
-            media()
-            if isFailed && !bodyText.isEmpty {
-                let failure = splitJobFailure(bodyText)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(failure.lead)
-                        .font(Theme.font(14))
-                        .foregroundStyle(Theme.foreground)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !failure.rest.isEmpty {
-                        DisclosureGroup("详细信息") {
-                            Text(failure.rest)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(Theme.muted)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 4)
-                        }
-                        .font(.caption)
-                        .tint(Theme.muted)
-                    }
-                }
-            } else if !bodyText.isEmpty {
-                MarkdownText(source: bodyText)
+            if isFailed {
+                FailureNotice(text: bodyText)
+            } else {
+                media()
+                if !bodyText.isEmpty { MarkdownText(source: bodyText) }
             }
             if isCurrentReport, let job, (job.stage == "failed" || (job.stage == "review" && job.todoID != nil)) {
                 cardActions(job)
@@ -240,6 +204,7 @@ struct JobDetailView: View {
         case user(pending: Bool)
         case assistant(progress: String, question: String?)
         case notice
+        case failure(progress: String)
         case steps([ToolStep])
     }
 
@@ -282,7 +247,7 @@ struct JobDetailView: View {
         var suppressedReports = Set<String>()
         var reportProgress: [String: String] = [:]
         for (taskID, report) in reportByTask {
-            guard let finalAnswer = finalAnswerByTask[taskID] else { continue }
+            guard report.state != "failed", let finalAnswer = finalAnswerByTask[taskID] else { continue }
             if report.automatic {
                 suppressedReports.insert(report.id)
             } else if !report.summary.isEmpty || report.question != nil {
@@ -293,6 +258,11 @@ struct JobDetailView: View {
             }
         }
 
+        for message in timeline where message.role == "system" {
+            guard let taskID = message.taskID, let report = reportByTask[taskID], report.state == "failed" else { continue }
+            suppressedMessages.insert(message.id)
+            if !message.streamProgress.isEmpty { reportProgress[report.id] = message.streamProgress }
+        }
         let keptTimeline = timeline.filter { !suppressedMessages.contains($0.id) }
         let replies = Set(keptTimeline.filter { $0.role != "user" }.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) })
 
@@ -313,7 +283,7 @@ struct JobDetailView: View {
                     id: "m:\(m.id)",
                     at: at,
                     content: m.content,
-                    kind: .assistant(progress: m.streamProgress, question: nil)
+                    kind: m.role == "system" ? .failure(progress: m.streamProgress) : .assistant(progress: m.streamProgress, question: nil)
                 ))
             }
         }
@@ -325,12 +295,12 @@ struct JobDetailView: View {
             } else {
                 include = report.question != nil || (!report.summary.isEmpty && !replies.contains(report.summary.trimmingCharacters(in: .whitespacesAndNewlines)))
             }
-            guard include else { continue }
+            guard include || report.state == "failed" else { continue }
             built.append(TimelineEntry(
                 id: "r:\(report.id)",
                 at: report.createdAt?.timeIntervalSince1970 ?? 0,
                 content: report.summary,
-                kind: .assistant(progress: reportProgress[report.id] ?? "", question: report.question)
+                kind: report.state == "failed" ? .failure(progress: reportProgress[report.id] ?? "") : .assistant(progress: reportProgress[report.id] ?? "", question: report.question)
             ))
         }
 
@@ -514,6 +484,11 @@ struct JobDetailView: View {
             }
             .padding(.leading, 34)
 
+        case .failure(let progress):
+            VStack(alignment: .leading, spacing: 6) {
+                if !progress.isEmpty { MoreContent { MarkdownText(source: progress) } }
+                FailureNotice(text: entry.content)
+            }
         case .notice:
             Text(entry.content)
                 .font(.caption)

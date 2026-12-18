@@ -1,3 +1,4 @@
+import { publicFailureText } from "../../../shared/public-errors.ts";
 import { appOnlyApproval, channelOrigin } from "../channel-tasks.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -15,6 +16,7 @@ import { connectorAccess } from "../connectors.ts";
 import { feishuOrigins, FeishuApi, FeishuApiError, missingScope, type Brand, type UserTokenGrant } from "./api.ts";
 import { wsTransportFactory, type FeishuTransport, type TransportFactory, type RegisterAppFn, normalizeFeishuEvent } from "./transport.ts";
 import { feishuTools, parseToolCall, queryString } from "./tools.ts";
+import { chatFormat, chatPayload, markdownParts, postFits } from "./chat-content.ts";
 import { ensureFeishuDeliverySchema, recentFeishuChatRows, postWindowExpired, retryAt, FEISHU_UUID_WINDOW_MS } from "./delivery.ts";
 import { FeishuStickerStore, type FeishuStickerView } from "./stickers.ts";
 import { decisionStatus } from "../decisions.ts";
@@ -82,6 +84,21 @@ function extractPostBody(data: Record<string, unknown>): Record<string, unknown>
       );
 }
 
+function matchesDeliveryContent(part: Row, body: Record<string, unknown>) {
+  const post = part.msg_type === "post";
+  const received = post ? body.content_v2 ?? body.content : body.content;
+  if (typeof received !== "string") return false;
+  try {
+    const actual = canonical(JSON.parse(received));
+    const expected = JSON.parse(String(part.content));
+    if (actual === canonical(expected)) return true;
+    // GET can return just the selected locale, with an empty default title.
+    // Never accept a lossy plain-text rendering as proof of Markdown delivery.
+    if (!post || !expected?.zh_cn || Object.keys(expected).length !== 1) return false;
+    return actual === canonical(expected.zh_cn) || actual === canonical({ title: "", ...expected.zh_cn });
+  } catch { return false; }
+}
+
 /** 从飞书 image / post 消息中按出现顺序提取所有唯一 image_key。 */
 function extractImageKeys(message: Record<string, unknown>, limit = 10): string[] {
   const msgType = pick(message, ["message_type", "msg_type"]) ?? "";
@@ -116,18 +133,23 @@ function extractImageKeys(message: Record<string, unknown>, limit = 10): string[
 
 /** 飞书富文本（post）与文本消息的纯文本提取；传入 imageRefs 时将图片节点替换为真实附件引用。 */
 function extractText(message: Record<string, unknown>, imageRefs?: ReadonlyMap<string, string>): string {
-  let payload: unknown;
-  try { payload = JSON.parse(String(message.content ?? "{}")); } catch { return ""; }
-  const data = record(payload);
-  if (pick(message, ["message_type", "msg_type"]) === "text") return typeof data.text === "string" ? data.text : "";
-  const postBody = extractPostBody(data);
+  const type = pick(message, ["message_type", "msg_type"]);
+  const body = record(message.body);
+  const data = record(safeJson(message.content ?? body.content));
+  if (type === "text") return typeof data.text === "string" ? data.text : "";
+  // Legacy content flattens Markdown. Keep it for image nodes when attaching files.
+  const original = message.content_v2 ?? body.content_v2;
+  const v2 = type === "post" && original && !imageRefs?.size ? extractPostBody(record(safeJson(original))) : {};
+  const postBody = Array.isArray(v2.content) && v2.content.length ? v2 : extractPostBody(data);
   const out: string[] = [];
+  let hasMarkdown = false;
   if (typeof postBody.title === "string" && postBody.title.trim()) out.push(postBody.title.trim());
   const walk = (value: unknown, depth = 0) => {
     if (depth > 6) return;
     if (Array.isArray(value)) { value.forEach((item) => walk(item, depth + 1)); return; }
     const node = record(value);
     const tag = typeof node.tag === "string" ? node.tag : "";
+    if (tag === "md" && typeof node.text === "string") { hasMarkdown = true; out.push(node.text); return; }
     if (tag === "text" || tag === "a") { if (typeof node.text === "string") out.push(node.text); return; }
     if (tag === "at") { out.push(`@${typeof node.user_name === "string" ? node.user_name : "成员"}`); return; }
     if (tag === "img") {
@@ -139,7 +161,7 @@ function extractText(message: Record<string, unknown>, imageRefs?: ReadonlyMap<s
     for (const child of Object.values(node)) if (child && typeof child === "object") walk(child, depth + 1);
   };
   walk(postBody.content);
-  return out.join(" ").replace(/[ \t]+/g, " ");
+  return hasMarkdown ? out.join("\n") : out.join(" ").replace(/[ \t]+/g, " ");
 }
 
 function resolveMentions(message: Record<string, unknown>, content: string): string {
@@ -167,7 +189,7 @@ function extractQuotedText(message: Record<string, unknown>, limit = 1500, image
   if (type === "text") {
     extracted = typeof data.text === "string" ? resolveMentions(message, data.text) : "";
   } else if (type === "post") {
-    extracted = resolveMentions(message, extractText({ message_type: "post", content: rawContent }, imageRefs));
+    extracted = resolveMentions(message, extractText(message, imageRefs));
   } else if (type === "interactive") {
     const out: string[] = [];
     const headerTitle = pick(record(record(data.header).title), ["content"]);
@@ -422,11 +444,11 @@ export class FeishuModule {
 
   state() {
     return {
-      ...(this.job ? { job: { stage: this.job.stage, ...(this.job.url ? { url: this.job.url } : {}), ...(this.job.stage === "qr" && this.job.scanToken ? { scanPath: feishuScanPrefix + this.job.scanToken } : {}), ...(this.job.expiresAt ? { expiresAt: this.job.expiresAt } : {}), ...(this.job.error ? { error: this.job.error } : {}) } } : {}),
-      ...(this.userAuth ? { userAuth: { id: this.userAuth.id, stage: this.userAuth.stage, ...(this.userAuth.url ? { url: this.userAuth.url } : {}), ...(this.userAuth.expiresAt ? { expiresAt: this.userAuth.expiresAt } : {}), ...(this.userAuth.error ? { error: this.userAuth.error } : {}) } } : {}),
+      ...(this.job ? { job: { stage: this.job.stage, ...(this.job.url ? { url: this.job.url } : {}), ...(this.job.stage === "qr" && this.job.scanToken ? { scanPath: feishuScanPrefix + this.job.scanToken } : {}), ...(this.job.expiresAt ? { expiresAt: this.job.expiresAt } : {}), ...(this.job.error ? { error: publicFailureText(this.job.error, "飞书连接失败，请稍后重试") } : {}) } } : {}),
+      ...(this.userAuth ? { userAuth: { id: this.userAuth.id, stage: this.userAuth.stage, ...(this.userAuth.url ? { url: this.userAuth.url } : {}), ...(this.userAuth.expiresAt ? { expiresAt: this.userAuth.expiresAt } : {}), ...(this.userAuth.error ? { error: publicFailureText(this.userAuth.error, "飞书授权失败，请稍后重试") } : {}) } } : {}),
       apps: this.store.all("SELECT a.connector_id AS id, a.app_id, a.brand, a.connection AS status, a.error, a.owner_open_id, a.bot_id, a.bot_name, a.bot_avatar, a.profile_status, a.user_token, a.user_scopes_json, a.user_token_expires_at, c.enabled, c.version FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE a.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted') ORDER BY a.created_at")
         .map((row) => ({
-          id: String(row.id), appId: String(row.app_id), brand: String(row.brand), status: String(row.status), error: row.error === null ? null : String(row.error),
+          id: String(row.id), appId: String(row.app_id), brand: String(row.brand), status: String(row.status), error: row.error === null ? null : publicFailureText(row.error, "飞书连接失败，请稍后重试"),
           ownerBound: !!row.owner_open_id, botId: String(row.bot_id), botName: String(this.store.get("SELECT name FROM bots WHERE id=?", String(row.bot_id))?.name ?? ""),
           enabled: row.enabled === 1, version: Number(row.version),
           name: row.bot_name ? String(row.bot_name) : null, avatarUrl: row.bot_avatar ? String(row.bot_avatar) : null,
@@ -978,11 +1000,9 @@ export class FeishuModule {
       const items=record(result.data).items;
       const message=Array.isArray(items)&&items.length===1 ? record(items[0]) : {};
       const sender=record(message.sender);
-      const receivedContent=record(message.body).content;
-      let sameContent=false;
-      try {sameContent=typeof receivedContent==="string" && canonical(JSON.parse(receivedContent))===canonical(JSON.parse(String(part.content)));} catch { /* Malformed or transformed cards cannot establish delivery. */ }
+      const sameContent = matchesDeliveryContent(part, record(message.body));
       const expectedMsgType = String(part.msg_type || "interactive");
-      if(message.message_id!==messageId || message.chat_id!==part.chat_id || message.msg_type!==expectedMsgType || message.deleted===true || sender.sender_type!=="app" || sender.id_type!=="app_id" || sender.id!==part.app_id || !sameContent || (part.root_id && message.root_id!==part.root_id && message.parent_id!==part.root_id))throw new Error("飞书消息的应用、群、发送者、话题或完整卡片内容不匹配，未登记");
+      if(message.message_id!==messageId || message.chat_id!==part.chat_id || message.msg_type!==expectedMsgType || message.deleted===true || sender.sender_type!=="app" || sender.id_type!=="app_id" || sender.id!==part.app_id || !sameContent || (part.root_id && message.root_id!==part.root_id && message.parent_id!==part.root_id))throw new Error("飞书消息的应用、群、发送者、话题或完整内容不匹配，未登记");
     } else if(action!=="not_delivered" || data.confirmedNotDelivered!==true) {
       throw new Error("必须明确核实未送达后才能重试");
     }
@@ -2046,7 +2066,8 @@ export class FeishuModule {
     const jobId = report ? this.store.get("SELECT job_id FROM agent_job_reports WHERE id=?", String(message.source_key).slice(11))?.job_id : null;
     const rawText = report ? String(message.content) : message.role === "system" ? `出错了：${message.content}` : String(message.content);
     const safeText = this.redactOutboundText(appId, rawText);
-    const chunks = report ? [reportBody(safeText)] : splitChunks(safeText);
+    const format = !report && message.role === "assistant" && chatFormat(safeText) === "post" ? "post" : "text";
+    const chunks = report ? [reportBody(safeText)] : format === "post" ? markdownParts(safeText) : splitChunks(safeText);
     this.store.transaction(() => {
       this.store.run("INSERT OR IGNORE INTO personal_feishu_outbound(source_key,app_id,chat_id,created_at,job_id) VALUES(?,?,?,?,?)", source, appId, chatId, now(), jobId ?? null);
       const placeholder = !report ? this.store.get("SELECT message_id FROM feishu_delivery_parts WHERE app_id=? AND chat_id=? AND source_key=? AND state='sent'", appId, chatId, `placeholder:${appId}:${chatId}:${mapping.message_id}`) : undefined;
@@ -2059,8 +2080,7 @@ export class FeishuModule {
           chatId,
           conversationId,
           rootId: String(mapping.root_id ?? mapping.message_id),
-          content: useCard ? markdownCard(chunk) : JSON.stringify({ text: chunk }),
-          msgType: useCard ? "interactive" : "text",
+          ...(useCard ? { content: markdownCard(chunk), msgType: "interactive" } : chatPayload(chunk, format)),
           actor: String(mapping.sender_open_id),
           audience: mapping.chat_type === "group" ? "public" : "private",
           part,
@@ -2675,8 +2695,8 @@ export class FeishuModule {
     }
 
     if (tool === "feishu_send") {
-      const rawContent = text(params.content, 16_000);
-      const format = params.format === "card" || params.format === "post" ? params.format : "text";
+      const rawContent = this.redactOutboundText(appId, text(params.content, 16_000));
+      const format = chatFormat(rawContent, params.format);
       const replyTo = typeof params.reply_to === "string" && params.reply_to.trim() ? params.reply_to.trim() : undefined;
       const replyInThread = typeof params.reply_in_thread === "boolean"
         ? params.reply_in_thread
@@ -2685,46 +2705,27 @@ export class FeishuModule {
       const resolvedMentions: Array<{ openId: string; name: string }> = [];
       for (const ref of rawMentions.slice(0, 10)) {
         const resolved = await this.resolveMentionTarget(appId, chatId, ref);
-        if (resolved && !resolvedMentions.some((m) => m.openId === resolved.openId)) resolvedMentions.push(resolved);
+        if (resolved && /^ou_[\w-]+$/.test(resolved.openId) && !resolvedMentions.some((m) => m.openId === resolved.openId)) resolvedMentions.push(resolved);
       }
 
-      let msgType: "text" | "post" | "interactive" = "text";
-      let payloadContent: string;
-      let readableSummary = rawContent;
-      if (format === "post") {
-        msgType = "post";
-        const paragraphs: Array<Array<Record<string, unknown>>> = [];
-        const lines = rawContent.split(/\r?\n/);
-        lines.forEach((line, index) => {
-          const nodes: Array<Record<string, unknown>> = [];
-          if (index === 0) {
-            for (const m of resolvedMentions) {
-              nodes.push({ tag: "at", user_id: m.openId, user_name: m.name });
-              nodes.push({ tag: "text", text: " " });
-            }
-          }
-          nodes.push({ tag: "text", text: line });
-          paragraphs.push(nodes);
-        });
-        payloadContent = JSON.stringify({ zh_cn: { content: paragraphs } });
-      } else {
-        let formatted = rawContent;
-        const prepended: string[] = [];
-        for (const m of resolvedMentions) {
-          const atMarkup = `<at user_id="${m.openId}">${m.name}</at>`;
-          const needle = `@${m.name}`;
-          if (m.name && formatted.includes(needle)) formatted = formatted.replace(needle, atMarkup);
-          else prepended.push(atMarkup);
-        }
-        if (prepended.length) formatted = `${prepended.join(" ")} ${formatted}`;
-        readableSummary = formatted.replace(/<at\s+user_id="[^"]+">([^<]*)<\/at>/g, "@$1");
-        if (format === "card") {
-          msgType = "interactive";
-          payloadContent = markdownCard(formatted);
-        } else {
-          msgType = "text";
-          payloadContent = JSON.stringify({ text: formatted });
-        }
+      let formatted = rawContent;
+      const prepended: string[] = [];
+      for (const m of resolvedMentions) {
+        const name = m.name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+        const atMarkup = `<at user_id="${m.openId}">${name}</at>`;
+        const needle = `@${m.name}`;
+        if (m.name && formatted.includes(needle)) formatted = formatted.replace(needle, () => atMarkup);
+        else prepended.push(atMarkup);
+      }
+      if (prepended.length) formatted = prepended.join(" ") + (format === "post" ? "\n" : " ") + formatted;
+      const readableSummary = formatted.replace(/<at\s+user_id="([^"]+)">([^<]*)<\/at>/g,
+        (_, openId, name) => "@" + (resolvedMentions.find((m) => m.openId === openId)?.name ?? name));
+      const { msgType, content: payloadContent } = format === "card"
+        ? { msgType: "interactive", content: markdownCard(formatted) }
+        : chatPayload(formatted, format);
+      // A tool invocation represents a single send. Never partially deliver it or retry as text.
+      if (format === "post" && !postFits(payloadContent)) {
+        return { text: JSON.stringify({ error: "飞书富文本过长，请按段落拆成多条消息发送。" }), images: [], isError: true };
       }
 
       const endpoint = replyTo

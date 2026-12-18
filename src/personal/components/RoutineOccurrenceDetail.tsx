@@ -1,3 +1,4 @@
+import { FailureNotice } from "./FailureNotice";
 import { userErrorText } from "../../lib/http-errors";
 import { useEffect, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
@@ -27,7 +28,7 @@ export function RunTranscript({ messages, steps, renderContent }: { messages: Re
   }, [step]);
   return <>
     <details className="routine-disclosure routine-process"><summary>查看过程{steps.length ? <span>{steps.length} 个步骤</span> : null}</summary>
-      {messages.map((message) => <div key={str(message.id)} className="routine-detail-message">{renderContent(str(message.content))}</div>)}
+      {messages.map((message) => <div key={str(message.id)} className="routine-detail-message">{message.role === "system" ? <FailureNotice text={str(message.content)}/> : renderContent(str(message.content))}</div>)}
       {steps.length ? <div className="step-list">{steps.map((item) => <div className="step-item" key={item.id}>
         <button type="button" className="step-row" aria-expanded={step?.id === item.id ? "true" : undefined} onClick={() => setStep(step?.id === item.id ? undefined : item)} title={step?.id === item.id ? "点击收起" : "点击展开详情"}><span className={`step-dot ${item.status}`}/><strong>{toolLabel(item.tool_name)}</strong><small>{routineStatusLabel(item.status)}</small></button>
         {step?.id === item.id ? <div className="step-detail"><ToolStepDetail tool={item.tool_name} item={preview} loading={!preview && !previewError} error={previewError || undefined} fallback={step.preview}/></div> : null}
@@ -78,9 +79,9 @@ export function RoutineOccurrenceDetail({ id, close, renderContent }: { id: stri
     {occurrence ? <>
       <section className="routine-result" aria-label="本次结果">
         <h3>{status === "running" ? "最新进展" : "本次结果"}</h3>
-        {result ? renderContent(result) : detail?.streaming ? renderContent(detail.streaming, true) : latest ? renderContent(str(latest.content)) : null}
-        {occurrence.reason ? <p className="routine-detail-reason">{reasons[str(occurrence.reason)] ?? occurrence.reason}</p> : null}
-        {!hasResult && !occurrence.reason ? <p className="muted">{status === "skipped" || status === "cancelled" ? "本次未执行" : active.has(status) ? "有新进展会显示在这里" : "暂无结果"}</p> : null}
+        {status === "failed" ? <FailureNotice text={result || str(occurrence.reason)}/> : result ? renderContent(result) : detail?.streaming ? renderContent(detail.streaming, true) : latest ? renderContent(str(latest.content)) : null}
+        {status !== "failed" && occurrence.reason ? <p className="routine-detail-reason">{reasons[str(occurrence.reason)] ?? occurrence.reason}</p> : null}
+        {status !== "failed" && !hasResult && !occurrence.reason ? <p className="muted">{status === "skipped" || status === "cancelled" ? "本次未执行" : active.has(status) ? "有新进展会显示在这里" : "暂无结果"}</p> : null}
       </section>
       <RunTranscript messages={output} steps={detail?.steps ?? []} renderContent={renderContent}/>
       <details className="routine-disclosure"><summary>任务安排</summary>

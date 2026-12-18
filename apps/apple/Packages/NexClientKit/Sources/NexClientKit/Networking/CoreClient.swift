@@ -168,7 +168,9 @@ public struct CoreClient: Sendable {
     static func httpError(status: Int, data: Data, requestID: String? = nil) -> CoreError {
         let body = try? JSONDecoder().decode(JSONValue.self, from: data)
         // a proxy's HTML page (Core restarting) has no `error`: the status says what happened
-        let message = body?["error"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? CoreError.statusText(status)
+        let detail = body?["error"]?.stringValue ?? ""
+        let control = body?["code"]?.stringValue == "busy" && FailureText.isSwitchSignal(detail)
+        let message = control ? detail : FailureText.message(detail, fallback: CoreError.statusText(status))
         let resolvedRequestID = requestID ?? body?["requestId"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         return CoreError(kind: .http, message: message, status: status, code: body?["code"]?.stringValue, requestID: resolvedRequestID)
     }

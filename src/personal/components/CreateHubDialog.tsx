@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { Check, ChevronLeft, Plus, Shield, Upload, Users, X } from "lucide-react";
 import { plushArt } from "../../../shared/plush-art";
 import { userErrorText } from "../../lib/http-errors";
@@ -13,7 +13,7 @@ export interface CreateHubDialogProps {
   initialMode?: CreateHubMode;
   bots: RecordRow[];
   onClose(): void;
-  onBotCreated(id: string): void;
+  onBotCreated(bot: { id: string; name: string; instructions: string; appearance_json: string }): void;
   onGroupCreated(id: string): void;
 }
 
@@ -61,7 +61,7 @@ export function CreateHubDialog({
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     dialog.dataset.dark =
@@ -122,7 +122,7 @@ export function CreateHubDialog({
         appearance,
       });
       if (!mountedRef.current) return;
-      onBotCreated(id);
+      onBotCreated({ id, name: trimmed, instructions: botInstructions.trim(), appearance_json: JSON.stringify(appearance) });
     } catch (cause) {
       if (mountedRef.current) {
         setError(userErrorText(cause, "创建失败，请重试"));

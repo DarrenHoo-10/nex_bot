@@ -105,7 +105,10 @@ public struct RoutineOccurrenceDetail: Decodable, Sendable {
         if let status = task?.status, !status.isEmpty { return status }
         return occurrence.displayStatus
     }
-    public var resultSummary: String { task?.row.string("result_summary") ?? "" }
+    public var resultSummary: String {
+        let text = task?.row.string("result_summary") ?? ""
+        return status == "failed" && !text.isEmpty ? FailureText.message(text) : text
+    }
 }
 
 // MARK: - Background jobs
@@ -157,7 +160,10 @@ public struct JobReport: Sendable, Hashable {
     public var id: String { row.string("id") ?? "" }
     /// `ready`, `question`, `blocked`, `failed` or `dropped`.
     public var state: String { row.string("state") ?? "" }
-    public var summary: String { row.string("summary") ?? "" }
+    public var summary: String {
+        let text = row.string("summary") ?? ""
+        return state == "failed" ? FailureText.message(text) : text
+    }
     public var question: String? { row.string("question") }
     public var messageID: String? { row.string("messageId") }
 }
@@ -179,7 +185,10 @@ public struct JobRoundReport: RowBacked {
     public init(row: Row) { self.row = row }
     public var taskID: String? { row.string("task_id") }
     public var state: String { row.string("state") ?? "" }
-    public var summary: String { row.string("summary") ?? "" }
+    public var summary: String {
+        let text = row.string("summary") ?? ""
+        return state == "failed" ? FailureText.message(text) : text
+    }
     public var question: String? { row.string("question").flatMap { $0.isEmpty ? nil : $0 } }
     public var automatic: Bool { row.int("automatic") == 1 }
     public var createdAt: Date? { dateFromMilliseconds(row.double("created_at")) }

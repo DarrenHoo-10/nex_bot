@@ -249,6 +249,8 @@ struct AgentSessionsView: View {
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .toolbar(.visible, for: .navigationBar)
+            // Both the root and its workers are pushed outside the phone's Route stack.
+            .toolbar(.hidden, for: .tabBar)
         }
     }
 
@@ -372,6 +374,7 @@ struct AgentSessionsView: View {
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .toolbar(.visible, for: .navigationBar)
+            .toolbar(.hidden, for: .tabBar)
         }
         .onAppear {
             mountedStack = navigation?.stackID

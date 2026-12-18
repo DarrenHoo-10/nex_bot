@@ -1,3 +1,4 @@
+import { userErrorText } from "../../lib/http-errors";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ComponentProps } from "react";
 import { Check, CornerDownRight, Film, MessageCirclePlus, MoreHorizontal, Paperclip, Pencil, Trash2, X, type LucideIcon } from "lucide-react";
@@ -202,7 +203,7 @@ function QueueTrayRow({
   const stale = !busy && draft && (!mutable || draft.version !== entry.version || draft.status !== entry.status);
   const statusLabel = statusLabels[entry.status];
   const statusDetail = engine === "codex" && entry.status === "failed" && entry.errorCode === "read_only"
-    ? entry.errorMessage ?? "Codex 未就绪，请检查终端"
+    ? userErrorText(entry.errorMessage, "Codex 未就绪，请检查终端")
     : undefined;
   const terminal = entry.status === "sent" || entry.status === "confirmed" || entry.status === "withdrawn";
   const optimistic = entry.version === 0 && entry.status === "pending";

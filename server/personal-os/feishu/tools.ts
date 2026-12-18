@@ -28,7 +28,7 @@ export const feishuTools = [
   },
   {
     name: "feishu_send",
-    description: "在当前飞书会话发送消息（限定当前会话，免审批）。普通回复优先用 format='text'；复杂分析、汇报、汇总或长结构化内容才用 format='card'。传 reply_to（某条 message_id）可引用回复该消息；不传则直接往群里单独发消息。传 mentions 可 @ 群成员（填姓名或 open_id）。调用后本轮不再自动重发最终文本。",
+    description: "在当前飞书会话发送消息（限定当前会话，免审批）。普通回复省略 format，自动识别纯文本和 Markdown。format='post' 渲染 Markdown，format='text' 原样发送；复杂分析、汇报、汇总或长结构化内容才用 format='card'。传 reply_to（某条 message_id）可引用回复该消息；不传则直接往群里单独发消息。传 mentions 可 @ 群成员（填姓名或 open_id）。调用后本轮不再自动重发最终文本。",
     inputSchema: {
       type: "object",
       properties: {

@@ -262,6 +262,33 @@ describe("TaskBoard", () => {
     vi.spyOn(window, "matchMedia").mockImplementation(query => media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
   }
 
+  it.each(["phone", "desktop"])("filters task failures on %s including tooltips and deferred items", async layout => {
+    const phone = layout === "phone";
+    if (phone) phoneViewport();
+    const board = sampleBoard();
+    const raw = '{"error":{"type":"service_unavailable_error","message":"private upstream detail"}}';
+    const safe = "模型服务暂时繁忙，请稍后再试。";
+    board.waiting = [{
+      id: "error:lead", kind: "error", sessionKey: LEAD_KEY, sessionTitle: "主控", text: raw, since: NOW,
+    }];
+    board.runs[0]!.tasks.find(task => task.status === "failed")!.note = raw;
+    vi.mocked(fetchBoard).mockResolvedValue(board);
+    await renderBoard();
+    const waiting = container.querySelector<HTMLElement>(".tb-waiting-text")!;
+    expect(waiting.textContent).toBe(safe);
+    expect(waiting.title).toBe(safe);
+    if (phone) await act(async () => container.querySelector<HTMLButtonElement>(".tb-run-card .tb-row-main")!.click());
+    const note = container.querySelector<HTMLElement>('.tb-task-row[data-status="failed"] .tb-task-error')!;
+    expect(note.textContent).toBe(safe);
+    expect(note.title).toBe(safe);
+    if (phone) {
+      await act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-item .tb-row-main")!.click());
+      await act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-tools [data-tone=muted]")!.click());
+      expect(container.querySelector(".tb-later")?.textContent).toContain(safe);
+    }
+    expect(container.innerHTML).not.toContain("private upstream detail");
+  });
+
   it("expands a phone request in place and only allows a live, disclosed approval", async () => {
     phoneViewport();
     vi.mocked(fetchBoard).mockResolvedValue({ at: NOW, dispatches: [], runs: [], waiting: [{
@@ -518,7 +545,8 @@ describe("TaskBoard", () => {
     vi.useFakeTimers();
     fakeStream.emit({ type: "message", message: { type: "attention", sessions: [], needsYou: 0, unread: 0 } });
     await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
-    expect(container.querySelector(".tb-banner")?.textContent).toContain("刷新超时");
+    expect(container.querySelector(".tb-banner > span")?.textContent).toBe("服务响应超时，请稍后重试");
+    expect(container.querySelector(".tb-banner button")?.textContent).toBe("重试");
     expect(container.querySelector(".tb-dispatch-item")).not.toBeNull();
   });
 

@@ -252,10 +252,12 @@
   .cli-app { display: flex !important; padding: 0 !important; }
   .cli-app .cli-main { width: 100%; }
   .cli-app .cli-main > header { padding: 0 16px; }
-  .cli-app .cli-body { display: block; padding: 0 9px 9px; }
+  .cli-app .cli-body { display: block; position: relative; padding: 0 9px 9px; }
   .cli-app .cli-side, .cli-app .cli-content { height: 100%; }
   .cli-app[data-mobile="list"] .cli-content { display: none; }
-  .cli-app[data-mobile="pane"] .cli-side { display: none; }
+  /* Preserve the directory's row layout and scroll container behind the detail. */
+  .cli-app .cli-body > .cli-side { position: absolute; inset: 0; }
+  .cli-app[data-mobile="pane"] .cli-side { visibility: hidden; pointer-events: none; }
   .cli-app .cli-back { display: inline-flex; }
   .cli-app .cli-open-local { padding: 6px 8px; }
   .cli-app .cli-row-hide { opacity: 1; }

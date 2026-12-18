@@ -215,6 +215,21 @@ describe("FeishuModule Jev mode & atomic tools", () => {
     expect(sent[2]).toMatchObject({ path: "/open-apis/im/v1/messages/om_joke/reply", body: { msg_type: "image", content: JSON.stringify({ image_key: "img_uploaded_1" }) } });
     expect(channel.stickers.get(sticker.id)?.useCount).toBe(1);
 
+    await exec("feishu_send", { content: "@ou_demo **看这里**", mentions: ["ou_demo"], reply_to: "om_joke", reply_in_thread: true });
+    expect(sent[3]).toMatchObject({ path: "/open-apis/im/v1/messages/om_joke/reply", body: { msg_type: "post", reply_in_thread: true } });
+    expect(JSON.parse(String(sent[3].body.content))).toEqual({
+      zh_cn: { content: [[{ tag: "md", text: '<at user_id="ou_demo">ou_demo</at> **看这里**' }]] },
+    });
+    await exec("feishu_send", { content: "- 甲\n- 乙", format: "post", mentions: ["ou_demo"] });
+    expect(JSON.parse(String(sent[4].body.content))).toEqual({
+      zh_cn: { content: [[{ tag: "md", text: '<at user_id="ou_demo">ou_demo</at>\n- 甲\n- 乙' }]] },
+    });
+    await exec("feishu_send", { content: "**汇报**", format: "card" });
+    expect(sent[5].body.msg_type).toBe("interactive");
+    const oversize = await exec("feishu_send", { content: "**汇报**\n" + "字".repeat(11_000) });
+    expect(oversize).toMatchObject({ isError: true });
+    expect(sent).toHaveLength(6);
+
     // Fallback reply on onPublished must be suppressed because task-1 already took atomic Feishu actions.
     const beforeCount = sent.length;
     // agent_messages.task_id references tasks(id): create the routing task row first

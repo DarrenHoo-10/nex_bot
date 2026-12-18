@@ -1,3 +1,4 @@
+import { publicModelFailure } from "../model-errors.ts";
 // Read-only task overview ("任务总览") for the Agent area: aggregates waiting-on-user items
 // (pending requests, dispatch decisions, unseen errors), Bot dispatches (`bot_cli_dispatches`)
 // and multi-agent collaboration runs (`cli_team_*`) into one snapshot.
@@ -124,7 +125,7 @@ function failedTaskNote(
   sessionKey: CliSessionKey | null,
 ): string | undefined {
   const reported = extractResultSummary(store, resultRaw);
-  if (reported) return clipNote(reported);
+  if (reported) return clipNote(publicModelFailure(reported));
 
   const dispatch = store.get(
     `SELECT d.status, d.failures, o.error_code
@@ -141,7 +142,7 @@ function failedTaskNote(
   const status = String(dispatch.status);
   const errorCode = typeof dispatch.error_code === "string" ? dispatch.error_code.trim() : "";
   if (errorCode) {
-    const detail = isCliErrorCode(errorCode) ? CLI_ERROR_TEXT[errorCode] : errorCode;
+    const detail = isCliErrorCode(errorCode) ? CLI_ERROR_TEXT[errorCode] : publicModelFailure(errorCode);
     return clipNote(failures > 1 ? `启动失败（${detail}，失败 ${failures} 次）` : `启动失败（${detail}）`);
   }
   if (failures > 0) {
@@ -549,7 +550,7 @@ function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources)
           sessionKey: view.key,
           sessionTitle: entry.title,
           kind: "error",
-          text: clipNote(view.error, BOARD_WAITING_TEXT_MAX) ?? "上一轮执行出错",
+          text: clipNote(view.error && publicModelFailure(view.error), BOARD_WAITING_TEXT_MAX) ?? "上一轮执行出错",
           since: view.since,
         });
       }

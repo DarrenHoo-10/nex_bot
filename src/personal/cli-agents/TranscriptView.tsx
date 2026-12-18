@@ -1,3 +1,4 @@
+import { FailureNotice } from "../components/FailureNotice";
 import { createPortal } from "react-dom";
 import { formatWorkDuration } from "../components/MoreContent";
 import { ExecutionDock, ExecutionDetails, toolCategory } from "./ExecutionDetails";
@@ -273,7 +274,7 @@ const BlockView = memo(function BlockView({
     case "notice": {
       const teamCard = parseTeamCard(block.text);
       if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
-      return wrapAnnotated(<div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.text}</div>);
+      return wrapAnnotated(<div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.level === "error" ? <FailureNotice text={block.text}/> : block.text}</div>);
     }
   }
 });
@@ -1420,12 +1421,12 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {more ? <button type="button" className="cli-older" disabled={loading || loadingOlder} onClick={() => void loadOlder()}>
             {loadingOlder ? "正在读取…" : olderError ? "重试加载更早的记录" : "加载更早的记录"}
           </button> : null}
-          {more && olderError ? <div className="cli-notice" data-level="error" role="alert">{olderError}</div> : null}
+          {more && olderError ? <div className="cli-notice" data-level="error" role="alert"><FailureNotice text={olderError}/></div> : null}
           {renderedRows}
           {queueNotice}
           {loading && !showWorking && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
           {!loading && !showWorking && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size && !eligibleDispatches.length ? <div className="cli-empty">暂无记录</div> : null}
-          {error ? <div className="cli-notice" data-level="error" role="alert">{error}<button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
+          {error ? <div className="cli-notice" data-level="error" role="alert"><FailureNotice text={error}/><button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>
       {showScrollPill ? (

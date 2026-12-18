@@ -66,6 +66,9 @@
 }
 
 /* ---------- Mobile bottom tab bar ---------- */
+/* Keep decoded tab artwork mounted without reserving space over a conversation. */
+.workspace-tabs-bottom[hidden] { display: none; }
+
 .workspace-tabs-bottom {
   flex: 0 0 auto;
   width: 100%;
@@ -485,10 +488,6 @@
     border-radius: 0;
     box-shadow: none;
     padding: 0 12px 0;
-  }
-
-  .nex-app-body .rk-workspace .contact-sidebar.is-open {
-    position: absolute;
   }
 
   .nex-app-body .rk-workspace .contact-sidebar.is-open {

@@ -57,6 +57,7 @@ targetTemplates:
       - path: ../Shared/AgentSessionPeek.swift
       - path: ../Shared/AgentPinnedSessions.swift
       - path: ../Shared/AgentSessionDetail.swift
+      - path: ../Shared/FailureNotice.swift
       - path: ../Shared/SessionFindBar.swift
       - path: ../Shared/SecretViews.swift
       - path: ../Shared/AgentMessageTimeline.swift

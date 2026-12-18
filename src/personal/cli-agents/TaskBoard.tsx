@@ -1,3 +1,4 @@
+import { publicTaskFailure } from "../../../shared/public-errors";
 // Task overview ("任务") pane: summarizes Bot dispatches and collaboration runs.
 import { FeltTaskMark } from "./FeltTaskMark";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -199,6 +200,11 @@ function SessionActionButtons({
   );
 }
 
+function waitingPrompt(item: CliBoardWaitingItem, narrow: boolean) {
+  if (item.kind === "error") return publicTaskFailure(item.text);
+  return narrow && item.requestKind === "question" && item.question ? item.question : item.text;
+}
+
 function WaitingRow({
   item,
   narrow,
@@ -242,7 +248,7 @@ function WaitingRow({
   const isSecret = item.kind === "request" && (item.requestKind === "secret-fill" || item.requestKind === "secret-reveal");
   const dotStatus = item.kind === "error" ? "error" : "needs_user";
   const inline = (isPermission && !!detail) || isSingleChoice;
-  const prompt = narrow && item.requestKind === "question" && item.question ? item.question : item.text;
+  const prompt = waitingPrompt(item, narrow);
 
   return (
     <div className="tb-dispatch-item tb-waiting-item" data-kind={item.kind} data-expanded={expanded ? "1" : undefined}>
@@ -548,7 +554,7 @@ function RunTaskRow({
   onPin?(key: CliSessionKey): void;
 }) {
   const waitingText = formatWaitingDependencies(task, allTasks);
-  const errorNote = (task.status === "failed" || task.status === "blocked") && task.note ? task.note : null;
+  const errorNote = (task.status === "failed" || task.status === "blocked") && task.note ? publicTaskFailure(task.note) : null;
   const assignee = task.workerName || task.role;
   const assigneeTitle = task.workerName && task.role ? `${task.workerName} · ${task.role}` : assignee;
   const content = (
@@ -1202,7 +1208,7 @@ export function TaskBoard({
                 <summary>稍后处理 · {later.length}</summary>
                 {later.map(item => (
                   <div key={item.id}>
-                    <span>{item.text}
+                    <span>{waitingPrompt(item, narrow)}
                       <small>{new Date(snoozes[item.id].until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} 回到列表</small>
                     </span>
                     <button type="button" className="tb-waiting-btn" onClick={() => restore(item.id)}>放回</button>

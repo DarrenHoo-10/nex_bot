@@ -3978,7 +3978,11 @@ private struct AgentBlockView: View, Equatable {
             }
         case .activity: EmptyView()
         case .notice(_, let level, let text):
-            Text(text).font(.caption).foregroundStyle(level == .error ? Theme.danger : Theme.nexAgentMuted).frame(maxWidth: .infinity, alignment: .center)
+            if level == .error {
+                FailureNotice(text: text).frame(maxWidth: .infinity)
+            } else {
+                Text(text).font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(maxWidth: .infinity, alignment: .center)
+            }
         }
     }
 }
@@ -5849,7 +5853,7 @@ struct AgentCompactStatus: View {
             case "claimed":
                 Text("正在压缩上下文…")
             case "failed":
-                Text(entry.errorMessage ?? "压缩失败")
+                Text(FailureText.message(entry.errorMessage ?? "", fallback: "压缩失败"))
                 action("重试", retry: true).disabled(!model.supportsCompact(session))
                 action("取消")
             case "uncertain":

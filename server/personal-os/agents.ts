@@ -1,3 +1,4 @@
+import { publicMessage, publicModelFailure, publicTask, publicToolFailure } from "./model-errors.ts";
 import { retentionKey, retrySafeTools } from "./call-retention.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { CoreStore, hash, id, now, optionalText, text, canonical, type Row } from "./store.ts";
@@ -237,6 +238,7 @@ export class AgentModule {
     this.runtime.changed();
   }
   publish(botId: string, role: string, kind: string, content: string, source: string, taskId: Row[string] = null, sender: Row[string] = null, timestamp = now(), conversationId: string | null = null) {
+    if (kind === "error" && role === "system") content = publicModelFailure(content);
     // Routine and background job transcripts (including delegated work and generated media) belong to execution
     // details. Only the durable settlement reports, and the user's own direct replies to a job, reach the inbox.
     if (taskId && this.isBackground(String(taskId)) && source !== `routine-report:${taskId}` && !source.startsWith("job-report:") && !source.startsWith("job-input:") && !source.startsWith("secret:")) return;
@@ -383,7 +385,7 @@ export class AgentModule {
   }
   topics(botId: string, compact = false, conversationId?: string) {
     this.ensure(botId);
-    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN ${humanUnread} AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => ({...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext:JSON.parse(String(row.source_context)),messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse()) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null}));
+    return this.store.all(`SELECT p.*,c.title,c.status,COALESCE(MAX(m.created_at),p.created_at) last_activity_at,COUNT(m.id) message_count,COALESCE(MAX(m.seq),0) last_seq,SUM(CASE WHEN ${humanUnread} AND m.seq>p.read_seq THEN 1 ELSE 0 END) unread_count FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN visible_agent_messages m ON m.conversation_id=p.conversation_id AND m.bot_id=p.bot_id WHERE p.bot_id=? AND c.status!='deleted' ${conversationId ? 'AND p.conversation_id=?' : ''} GROUP BY p.conversation_id ORDER BY last_activity_at DESC`,botId,...(conversationId ? [conversationId] : [])).map(row => ({...row, conversationId:row.conversation_id,unread_count:Number(row.unread_count??0),sourceContext:JSON.parse(String(row.source_context)),messages:compact ? (conversationId ? [] : this.store.all("SELECT id,role,kind,SUBSTR(content,1,180) content FROM visible_agent_messages WHERE bot_id=? AND conversation_id=? ORDER BY seq DESC LIMIT 2",botId,row.conversation_id).reverse().map(publicMessage)) : this.topicMessages(botId,String(row.conversation_id),undefined,undefined,2),activeTask:this.store.get('SELECT id,status FROM tasks WHERE (conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?)) AND ended_at IS NULL ORDER BY created_at LIMIT 1',row.conversation_id,row.conversation_id)??null}));
   }
   topicMessages(botId: string, conversationId: string, before = Number.MAX_SAFE_INTEGER, after = -1, limit = 200, until?: number) {
     this.topic(botId,conversationId);
@@ -460,7 +462,7 @@ export class AgentModule {
   }
   topicTasks(botId: string, conversationId: string) {
     this.topic(botId,conversationId);
-    return this.store.all('SELECT id,bot_id,conversation_id,objective,status,result_summary,created_at,ended_at FROM tasks WHERE conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?) ORDER BY created_at,rowid',conversationId,conversationId).map(task=>({...task,effects:this.store.all('SELECT id,tool_name,status FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid',task.id)}));
+    return this.store.all('SELECT id,bot_id,conversation_id,objective,status,result_summary,created_at,ended_at FROM tasks WHERE conversation_id=? OR conversation_id IN (SELECT conversation_id FROM agent_topic_children WHERE root_conversation_id=?) ORDER BY created_at,rowid',conversationId,conversationId).map(publicTask).map(task=>({...task,effects:this.store.all('SELECT id,tool_name,status FROM tool_calls WHERE task_id=? AND retention_stage<2 ORDER BY created_at,rowid',task.id)}));
   }
   retryTopic(botId: string, conversationId: string, taskId: string, clientId: string, sessionId = this.store.session) {
     this.topic(botId,conversationId);
@@ -598,7 +600,8 @@ export class AgentModule {
       const occurrence = this.store.get("SELECT name,status,reason FROM routine_occurrences WHERE task_id=?", taskId);
       if (occurrence?.status === "skipped") return;
       const name = String(occurrence?.name || String(task.title).replace(/^例行任务：/, "")).split("\n")[0];
-      const result = String(task.result_summary ?? "").trim() || (task.status === "succeeded" ? "已完成" : task.status === "cancelled" ? "已停止" : "执行失败");
+      const summary = String(task.result_summary ?? "").trim() || (task.status === "succeeded" ? "已完成" : task.status === "cancelled" ? "已停止" : "执行失败");
+      const result = task.status === "succeeded" ? summary : publicModelFailure(summary);
       const source = `routine-report:${taskId}`;
       const images = task.status === "succeeded" ? this.reportImages(taskId, result) : [];
       const content = [`定时任务「${name}」\n${result}`, ...images].join("\n\n");
@@ -632,7 +635,8 @@ export class AgentModule {
       this.publish(sender, "system", "request", `已联系 ${name}：${link.payload}`, `a2a-sent:${link.id}`, link.parent_task_id, receiver, Number(link.created_at));
       this.publish(receiver, "peer", "request", String(link.payload), `a2a-received:${link.id}`, link.child_task_id, sender, Number(link.created_at));
     } else {
-      const result = link.result ? JSON.parse(String(link.result)).result : "任务已取消";
+      const detail = link.result ? JSON.parse(String(link.result)).result : "任务已取消";
+      const result = link.status === "failed" ? publicModelFailure(String(detail ?? "")) : detail;
       this.publish(sender, "peer", "result", String(result ?? "任务已结束"), `a2a-returned:${link.id}`, link.parent_task_id, receiver, Number(link.finished_at));
       this.publish(receiver, link.status === "succeeded" ? "assistant" : "system", link.status === "succeeded" ? "result" : "error", String(result ?? "任务已结束"), `a2a-replied:${link.id}`, link.child_task_id, null, Number(link.finished_at));
     }
@@ -649,7 +653,7 @@ export class AgentModule {
     // data block at request boundaries so a running or subsequent owner turn can
     // know the outcome without a synthetic input, steering, or history mutation.
     const owner = this.store.get("SELECT task_id FROM agent_task_links WHERE task_id=? AND origin='owner'", taskId);
-    const reports = owner ? this.store.all("SELECT m.id,m.task_id,m.content,m.created_at FROM visible_agent_messages m WHERE m.bot_id=? AND m.source_key='routine-report:'||m.task_id AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse().map(row => ({ ref: `message:${row.id}`, taskId: row.task_id, completedReportAt: row.created_at, summary: String(row.content).slice(0, 1200), truncated: String(row.content).length > 1200 })) : [];
+    const reports = owner ? this.store.all("SELECT m.id,m.task_id,m.role,m.kind,m.content,m.created_at FROM visible_agent_messages m WHERE m.bot_id=? AND m.source_key='routine-report:'||m.task_id AND m.content!='[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY m.seq DESC LIMIT 6", botId).reverse().map(publicMessage).map(row => ({ ref: `message:${row.id}`, taskId: row.task_id, completedReportAt: row.created_at, summary: String(row.content).slice(0, 1200), truncated: String(row.content).length > 1200 })) : [];
     // The main chat also sees its background jobs: the open ones and the latest published reports, as read-only data,
     // and the references of this turn's user messages, which job.start and job.message cite.
     const jobs = owner ? {
@@ -664,8 +668,8 @@ export class AgentModule {
   /** A public audience (a group chat, memory-scope.ts) searches and opens only what was said in public conversations. */
   search(botId: string, query: string, page?: { offset?: number; limit?: number }, audience: Audience = 'private') {
     const shown = (conversationId: unknown) => audience === 'private' || conversationAudience(this.store, conversationId) === 'public';
-    const strip = (rows: Row[]) => rows.filter(row => shown(row.conversation_id)).map(({ conversation_id: _conversation, ...row }) => row as Row);
-    if(query.startsWith('message:')) return strip(this.store.all('SELECT id,role,content,created_at,conversation_id FROM ' + visibleInbox + ' WHERE bot_id=? AND id=?',botId,query.slice(8)));
+    const strip = (rows: Row[]) => rows.filter(row => shown(row.conversation_id)).map(publicMessage).map(({ conversation_id: _conversation, ...row }) => row as Row);
+    if(query.startsWith('message:')) return strip(this.store.all('SELECT id,role,kind,content,created_at,conversation_id FROM ' + visibleInbox + ' WHERE bot_id=? AND id=?',botId,query.slice(8)));
     if(query.startsWith('episode:')) { const episode=this.runtime.episodes.get(botId,query.slice(8)); return episode && shown(episode.conversation_id) ? [this.runtime.episodes.view(episode) as unknown as Row] : []; }
     if(query.startsWith('entry:')) {
       const entryId=query.slice(6);
@@ -681,15 +685,15 @@ export class AgentModule {
     }
     const needle = "%" + text(query, 200).replace(/[\\%_]/g, "\\$&") + "%";
     if (audience === 'public') return strip(this.store.all("SELECT id,role,kind,content,created_at,conversation_id FROM " + visibleInbox + " WHERE bot_id=? AND content LIKE ? ESCAPE '\\' ORDER BY seq DESC LIMIT 200", botId, needle)).slice(0, 10);
-    return this.store.all("SELECT id,role,kind,content,created_at FROM " + visibleInbox + " WHERE bot_id=? AND content LIKE ? ESCAPE '\\' ORDER BY seq DESC LIMIT 10", botId, needle);
+    return this.store.all("SELECT id,role,kind,content,created_at FROM " + visibleInbox + " WHERE bot_id=? AND content LIKE ? ESCAPE '\\' ORDER BY seq DESC LIMIT 10", botId, needle).map(publicMessage);
   }
   searchConversations(query: string, before?: number) {
     const value = text(query,200), needle = '%' + value.replace(/[\\%_]/g,'\\$&') + '%';
     if (before!==undefined && (!Number.isSafeInteger(before)||before<=0)) throw new Error('搜索位置无效');
-    const rows = this.store.all("SELECT m.rowid position,m.id,m.bot_id,m.seq,m.content,m.created_at,b.name bot_name FROM " + visibleInbox + " m JOIN bots b ON b.id=m.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND b.status='active' AND m.rowid<? AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) AND m.content LIKE ? ESCAPE '\\' ORDER BY m.rowid DESC LIMIT 51",this.store.workspace,this.store.owner,before??Number.MAX_SAFE_INTEGER,needle);
+    const rows = this.store.all("SELECT m.rowid position,m.id,m.bot_id,m.seq,m.role,m.kind,m.content,m.created_at,b.name bot_name FROM " + visibleInbox + " m JOIN bots b ON b.id=m.bot_id WHERE b.workspace_id=? AND b.owner_user_id=? AND b.status='active' AND m.rowid<? AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT 1 FROM memory_forgotten_tasks f WHERE f.task_id=m.task_id) AND m.content LIKE ? ESCAPE '\\' ORDER BY m.rowid DESC LIMIT 51",this.store.workspace,this.store.owner,before??Number.MAX_SAFE_INTEGER,needle);
     const page=rows.slice(0,50);
     return { results:page.map(row=>{
-      const content=String(row.content),index=content.toLowerCase().indexOf(value.toLowerCase()),start=Math.max(0,index-45);
+      const content=String(publicMessage(row).content),index=content.toLowerCase().indexOf(value.toLowerCase()),start=Math.max(0,index-45);
       return {id:row.id,botId:row.bot_id,botName:row.bot_name,createdAt:row.created_at,snippet:(start?'…':'')+content.slice(start,start+180)+(content.length>start+180?'…':'')};
     }), nextBefore:rows.length>50?Number(page.at(-1)!.position):null };
   }
@@ -732,6 +736,7 @@ export class AgentModule {
             // Read projection also presents 0.3.0/0.3.1 system reply records as the
             // receiver's own reply. Keep persisted IDs, sequence and original facts.
             projected = { ...message, a2a_direction: direction, a2a_peer_id: outgoing ? link.receiver_bot_id : link.sender_bot_id,
+              ...(direction === "returned" && link.status === "failed" ? { content: publicModelFailure(String(message.content)) } : {}),
               ...(direction === "replied" ? { role: link.status === "succeeded" ? "assistant" : "system", kind: link.status === "succeeded" ? "result" : "error", sender_bot_id: null, content: link.result ? String(JSON.parse(String(link.result)).result ?? "任务已结束") : "任务已取消" } : {}) };
           }
         }
@@ -834,7 +839,9 @@ export class AgentModule {
                 }
               } catch { /* ignore */ }
               let preview = "", screen = false;
-              if (c.result_json) {
+              if (c.status === "failed") {
+                preview = publicToolFailure(String(c.result_json ?? ""));
+              } else if (c.result_json) {
                 let parsed: unknown, valid = true;
                 try { parsed = JSON.parse(String(c.result_json)); } catch { valid = false; }
                 const { images, ...rest } = (valid && parsed && typeof parsed === "object" ? parsed : { value: parsed }) as Record<string, unknown>;
@@ -856,7 +863,7 @@ export class AgentModule {
           };
         }
       }
-      return projected as Row;
+      return publicMessage(projected as Row);
     });
   }
   contacts(compact = false) {
@@ -864,6 +871,7 @@ export class AgentModule {
     const mainUnread = `(SELECT COUNT(*) FROM ${visibleInbox} m WHERE m.bot_id=b.id AND m.seq>i.read_seq AND ${humanUnread} AND NOT EXISTS (SELECT 1 FROM agent_topics p WHERE p.conversation_id=m.conversation_id AND p.bot_id=m.bot_id))`;
     const topicUnread = `(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id JOIN visible_agent_messages m ON m.bot_id=p.bot_id AND m.conversation_id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted' AND m.seq>p.read_seq AND ${humanUnread})`;
     const topicCount = "(SELECT COUNT(*) FROM agent_topics p JOIN conversations c ON c.id=p.conversation_id WHERE p.bot_id=b.id AND c.status!='deleted')";
-    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at");
+    return this.store.all("SELECT (SELECT bot_id FROM bot_lifecycle_operations WHERE replacement_id=b.id) replaces_id,b.id,b.name,b.instructions,b.version,b.memory_epoch,b.created_at,i.read_seq,a.appearance_json,COALESCE(a.version,0) appearance_version,(" + mainUnread + "+" + topicUnread + ") unread_count," + topicCount + " topic_count," + topicUnread + " topic_unread_count,(SELECT " + preview + " FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message,(SELECT kind FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_kind,(SELECT created_at FROM " + visibleInbox + " WHERE bot_id=b.id ORDER BY seq DESC LIMIT 1) last_message_at FROM bots b JOIN agent_inboxes i ON i.bot_id=b.id LEFT JOIN bot_appearance a ON a.bot_id=b.id WHERE b.status='active' ORDER BY b.created_at")
+      .map((row): Row => row.last_message_kind === "error" ? { ...row, last_message: publicModelFailure(String(row.last_message ?? "")) } : row);
   }
 }

@@ -1,0 +1,27 @@
+.failure-notice {
+  --notice-accent: var(--destructive, #b64038);
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  padding: 10px 13px;
+  border: 1px solid color-mix(in srgb, var(--notice-accent) 20%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--notice-accent) 6%, var(--card, #fff));
+  color: var(--foreground, inherit);
+  text-align: start;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.failure-notice[data-stopped] { --notice-accent: var(--muted-foreground, #777); }
+.failure-notice > svg { flex: none; margin-top: 2px; color: var(--notice-accent); }
+.failure-notice > div { min-width: 0; }
+.failure-notice strong { display: block; margin-bottom: 2px; font-weight: 600; }
+.failure-notice p { margin: 0; color: inherit; font: inherit; }
+.rk-workspace .message.system.error .message-body { max-width: min(100%, 36rem); }
+.rk-workspace .message.system.error .failure-notice { align-self: stretch; }
+.cli-notice .failure-notice { margin-inline: auto; }

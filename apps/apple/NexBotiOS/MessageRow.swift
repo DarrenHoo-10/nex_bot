@@ -119,7 +119,11 @@ struct MessageRow: View {
             } else if message.role == "system" {
                 VStack(alignment: .leading) {
                     if !message.streamProgress.isEmpty { MoreContent { ChatMarkdown(source: message.streamProgress) } }
-                    Text(message.content).font(.caption).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                    if message.kind == "error" {
+                        FailureNotice(text: message.content).frame(maxWidth: .infinity)
+                    } else {
+                        Text(message.content).font(.caption).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                    }
                 }
             } else if message.isFromUser {
                 userColumn.padding(.leading, 56).frame(maxWidth: .infinity, alignment: .trailing)
@@ -229,9 +233,7 @@ struct MessageRow: View {
         let tail = groupEnd && message.role == "assistant"
         let shape = IOSToneBubble.assistant(tail: tail)
         if message.kind == "error" {
-            Text(content).foregroundStyle(Theme.danger).textSelection(.enabled)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(Theme.assistantBubble, in: shape)
+            FailureNotice(text: content)
         } else if replied {
             VStack(alignment: .leading, spacing: 6) {
                 Text(botName).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted).padding(.leading, 4)

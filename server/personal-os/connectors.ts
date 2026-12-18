@@ -1,3 +1,4 @@
+import { publicFailureText } from "../../shared/public-errors.ts";
 import { githubMonitorCapability } from "./github-monitor-capability.ts";
 import type { GithubMonitorModule } from "./github-monitor.ts";
 import { isIP } from "node:net";
@@ -73,7 +74,7 @@ export class ConnectorModule {
       this.store.owner,
     ).map((row) => ({
       id: String(row.id), kind: row.kind === "feishu" ? "feishu" : "mcp", provider: row.provider as "mcp" | "gmail" | "github", account: row.account as string | null, name: String(row.name), url: String(row.url), transport: row.transport as "http" | "sse", enabled: row.enabled === 1, version: Number(row.version), hasToken: !!row.credential,
-      tools: JSON.parse(String(row.tools_json)), checkedAt: row.checked_at as number | null, error: row.error as string | null,
+      tools: JSON.parse(String(row.tools_json)), checkedAt: row.checked_at as number | null, error: row.error ? publicFailureText(row.error, "连接失败，请稍后重试") : null,
       grants: [],
     }));
   }

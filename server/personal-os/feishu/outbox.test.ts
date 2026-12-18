@@ -104,6 +104,19 @@ describe('Feishu provider UUID window and owner reconciliation',()=>{
     expect(f.store.all('SELECT * FROM feishu_topic_aliases')).toHaveLength(0);
     expect(f.requests.every(r=>r.method==='GET')).toBe(true);
   });
+  it('checks the original Markdown from content_v2, never just the flattened post',async()=>{
+    const f=fixture();
+    const content=[[{tag:'md',text:'**完成**'}]];
+    const part=f.queue('md',{state:'needs_reconciliation',attempts:1,msg_type:'post',content:JSON.stringify({zh_cn:{content}})});
+    const receipt={id:'md',action:'delivered',messageId:'om_verified',evidence:'checked history'};
+    const flattened=JSON.stringify({content:[[{tag:'text',text:'完成'}]]});
+    f.message(part,{msg_type:'post',body:{content:flattened}});
+    await expect(f.channel.reconcileDelivery(receipt,'owner')).rejects.toThrow('不匹配');
+    f.message(part,{msg_type:'post',body:{content:flattened,content_v2:JSON.stringify({title:'',content})}});
+    await f.channel.reconcileDelivery(receipt,'owner');
+    expect(f.store.get("SELECT state FROM feishu_delivery_parts WHERE id='md'")?.state).toBe('sent');
+    expect(f.requests.every(r=>r.method==='GET')).toBe(true);
+  });
   it('verifies the original card, commits receipt and alias with an audit, then releases later parts',async()=>{
     const f=fixture(),part=f.queue('a',{state:'needs_reconciliation',attempts:1,first_post_at:Date.now()-7200000});
     f.queue('b',{source_key:'a',part:1,conversation_id:part.conversation_id});f.message(part);
