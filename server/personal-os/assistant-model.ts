@@ -1,5 +1,5 @@
 import { CoreStore, id, now } from './store.ts';
-import { toAnthropic, fromAnthropic } from './memory-gateway.ts';
+import { toAnthropic, fromAnthropic } from './anthropic-messages.ts';
 
 import { dayStart, shanghaiDate } from '../../shared/cli-timeline.ts';
 import { tokens } from './token-estimate.ts';

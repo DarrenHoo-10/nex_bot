@@ -200,25 +200,6 @@ describe('recall once per task', () => {
     expect(recallQuery(['看这个 ![图](/api/attachments/abc) 和 [部署手册.md](/api/attachments/def)'])).toBe('看这个 图 和 部署手册.md');
   }, 60000);
 
-  it('takes the legacy engine path through the same once-per-task cache for an assistant that is still on it', async () => {
-    const { app, chat, bot } = await fixture();
-    // An assistant without personal-memory settings and a connected engine is on the legacy path.
-    app.runtime.memory.ledger.client = {} as never;
-    const legacy = vi.spyOn(app.runtime.memory.ledger, 'recall').mockResolvedValue({ status: 'available', facts: [{ ref: 'src-1', refs: ['src-1'], scope: 'bot', text: '旧引擎事实：周五上线东京', sourceClass: 'user_stated' }, { ref: 'src-2', refs: ['src-2'], scope: 'workspace', text: '旧引擎共享事实', sourceClass: 'user_stated' }] });
-    chat.scripts.push(...Array.from({ length: 3 }, () => ({ action: 'agent.directory', args: {} })), '完成');
-    const first = await turn(app, bot, '请问部署流程怎么走', 'legacy-1');
-    const parts = streamed(chat).map((request) => recallPart(volatileOf(request)));
-    expect(parts).toHaveLength(4); expect(new Set(parts).size).toBe(1);
-    expect(parts[0]).toContain('- [src-1] 私有：旧引擎事实：周五上线东京'); expect(parts[0]).toContain('- [src-2] 共享：旧引擎共享事实');
-    expect(legacy).toHaveBeenCalledTimes(1); expect(legacy).toHaveBeenCalledWith(bot, '请问部署流程怎么走');
-    expect(task(app, first)).toMatchObject({ status: 'recalled', block: parts[0] });
-    // The engine failing is no different from any other failure.
-    legacy.mockRejectedValue(new Error('engine down'));
-    const second = await turn(app, bot, '请问上线流程怎么走', 'legacy-2');
-    expect(task(app, second)).toMatchObject({ status: 'failed', block: '' });
-    expect(app.store.get('SELECT status FROM tasks WHERE id=?', second)?.status).toBe('succeeded');
-  }, 60000);
-
   it('renders items in score order into the budget, each cut at 400 tokens, and drops what does not fit', () => {
     const items = Array.from({ length: 8 }, (_, index) => ({ ref: `memory:m${index}`, title: `标题${index}`, text: `内容${index} ` + '细节'.repeat(600) }));
     const full = renderRecall(items, 2000);

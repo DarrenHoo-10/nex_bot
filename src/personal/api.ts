@@ -48,11 +48,6 @@ export interface FeishuGroupView {
   version: number;
 }
 export type RecordRow = Record<string, string | number | null>;
-export interface MemoryPluginState {
-  providers: Array<{ id: string; name: string; protocol: string }>;
-  provider: string; enabled: boolean; endpoint: string; hasToken: boolean;
-  restartRequired: boolean; status: string; error: string | null;
-}
 export interface ToolStep { id: string; tool_name: string; status: string; summary: string; preview: string; created_at: number; /** device.computer / device.phone: the call returned a screen (fetched via preview). */ screen?: boolean }
 export interface RoutineOccurrenceDetail { occurrence: RecordRow; task: RecordRow | null; messages: RecordRow[]; steps: ToolStep[]; streaming: string }
 /** A background job as Core derives it; the stage is never computed on the client. */
@@ -167,8 +162,6 @@ export interface State {
   jobs?: Job[];
   /** Task plans of the open assistant's recent tasks; absent before plans (2026-12-16). */
   plans?: NexBotPlanView[];
-  memoryEngine?: { provider: string; release: string; status: string; service: string; pending: number; failed: number; quarantined: number; forgetting: number; revision: string; error: string | null };
-  memoryPlugin?: MemoryPluginState;
   hostDeviceId?: string;
   /** Agent mode summary; absent from a Core that predates it. */
   cliAgents?: { waiting: number; running: number; needsYou?: number; paused?: boolean };

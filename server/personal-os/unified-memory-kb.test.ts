@@ -33,7 +33,6 @@ function createFixture() {
   const memory = new MemoryModule(store);
   const bookshelf = new MemoryBookshelf(memory);
   cleanups.push(async () => {
-    await memory.ledger.close();
     store.close();
     if (path.dirname(root) !== os.tmpdir() || !path.basename(root).startsWith("nex-unified-mem-")) {
       throw new Error("Unsafe cleanup path");
@@ -709,8 +708,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     }
     // Restart replay must leave unrelated untagged memory active
     const restarted = new MemoryModule(store);
-    await restarted.ledger.close();
-    expect(memory.unified.get(untagged.item.id).status).toBe("active");
+    expect(restarted.unified.get(untagged.item.id).status).toBe("active");
     // Exactly one unified memory.forget audit row (no duplicate audit from MemoryModule.forget)
     const forgetAudits = store.all("SELECT details_json FROM audit_records WHERE action='memory.forget'");
     expect(forgetAudits.length).toBe(1);
@@ -750,8 +748,7 @@ describe("Unified Memory & LLM Wiki KB", () => {
     expect(afterCollideSlug).not.toBe(collidingSlug);
     // Simulate restart replay of the journaled forget rule with the colliding active book still present
     store.run("UPDATE memory_forget_rules SET status='pending'");
-    const replayedAfterCollide = new MemoryModule(store);
-    await replayedAfterCollide.ledger.close();
+    new MemoryModule(store);
     expect(String(store.get("SELECT slug FROM kb_books WHERE id=?", targetBook.book.id)?.slug ?? "")).toBe(afterCollideSlug);
 
     // 1e. Unicode & NFKC project keys preserve distinctness (including reserved dir names like "workspace"),

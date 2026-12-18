@@ -47,7 +47,6 @@ it('imports exact pages once, scopes aliases, does not publish/run/retain, suppo
         expect((await f.history.get('owner-a', 'legacy-session')).messages).toHaveLength(16);
         expect(published).not.toHaveBeenCalled();
         expect(f.app.agents.contacts()[0].unread_count).toBe(0);
-        expect(f.app.store.all('SELECT * FROM memory_source_registry')).toHaveLength(0);
         await f.history.sync('owner-a');
         expect(f.app.store.all('SELECT * FROM stock_history_messages')).toHaveLength(16);
         expect(f.calls).toContain(16);
