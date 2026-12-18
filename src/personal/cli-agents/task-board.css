@@ -319,6 +319,15 @@
   text-overflow: clip;
   overflow-wrap: anywhere;
 }
+.tb-approval-detail {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-size: 0.875em;
+}
+
 .tb-waiting-actions {
   display: flex;
   align-items: center;

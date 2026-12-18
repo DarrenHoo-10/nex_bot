@@ -36,6 +36,22 @@ async function fixture(provider?: ApnsProvider) {
 }
 
 describe("APNs", () => {
+  it("reassigns a token across accounts even when the old installation id is unavailable", async () => {
+    const send = vi.fn(async () => ({ status: 200 }));
+    const old = await fixture({ topic, send });
+    const next = await fixture({ topic, send });
+    next.app.push!.otherWorkspaces = () => [old.app.store];
+    expect((await old.post("register", registration)).status).toBe(200);
+    expect((await next.post("register", { ...registration, environment: "production" })).status).toBe(200);
+    expect(old.devices()).toHaveLength(1);
+    expect((await next.post("register", registration)).status).toBe(200);
+    expect(old.devices()).toHaveLength(0);
+    await old.app.push!.deliver(reply);
+    expect(send).not.toHaveBeenCalled();
+    await next.app.push!.deliver(reply);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("signs raw ES256 provider JWTs and reuses them for 50 minutes", () => {
     const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
     const token = providerToken(privateKey, "kid", "team");

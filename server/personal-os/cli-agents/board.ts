@@ -496,22 +496,21 @@ function readWaiting(store: CoreStore, at: number, sources: BoardWaitingSources)
   if (!eligible.size) return [];
 
   const items: CliBoardWaitingItem[] = [];
-  const sessionsWithRequests = new Set<CliSessionKey>();
   for (const req of sources.hub.requests()) {
     const entry = eligible.get(req.key);
     if (!entry) continue;
     if (Number.isFinite(req.expiresAt) && req.expiresAt <= at) continue;
-    sessionsWithRequests.add(req.key);
     items.push(waitingItemFromRequest(req, entry.title));
   }
 
+  const allPending = new Set(sources.hub.requests(undefined, { includeHidden: true }).map(req => req.key));
   const attention = sources.attention?.snapshot();
   if (attention) {
     for (const view of attention.sessions) {
       const entry = eligible.get(view.key);
       if (!entry) continue;
       if (view.phase === "needs_you") {
-        if (sessionsWithRequests.has(view.key) || entry.session.state !== "waiting") continue;
+        if (allPending.has(view.key) || entry.session.state !== "waiting") continue;
         items.push({
           id: `waiting:${view.key}`,
           sessionKey: view.key,

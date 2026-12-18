@@ -239,6 +239,7 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     await act(async () => {
       root.render(createElement(TeamPanel, {
         runs: [parseTeamRun(run)!], selectedKey: LEAD_KEY, onOpenSession, onAnswer, onRetryWorker,
+        permissionDetail: (key, id) => key === OK_KEY && id === "p1" ? "cat README.md" : undefined,
         onPause: vi.fn(), onResume: vi.fn(), onCancel: vi.fn(), onStopWorker: vi.fn(),
       }));
     });
@@ -249,8 +250,9 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     await act(async () => button(3, "去处理")!.click());
     expect(onOpenSession).toHaveBeenCalledWith(REV_KEY);
     expect(rows[2]?.textContent).toContain("读取项目文件");
-    expect(rows[2]?.textContent).toContain("用时 12 分 · 38K token · 5 文件 +120/-30");
+    expect(rows[2]?.textContent).toContain("用时 12 分 · 38K token · 未提交 5 文件 +120/-30");
     expect(rows[3]?.textContent).not.toContain("用时");
+    expect(rows[2]?.querySelector("details")?.textContent).toContain("cat README.md");
     await act(async () => button(2, "允许")!.click());
     expect(onAnswer).toHaveBeenCalledWith(OK_KEY, "p1", "allow");
     await act(async () => button(2, "拒绝")!.click());

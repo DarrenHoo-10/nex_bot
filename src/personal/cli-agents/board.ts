@@ -1,5 +1,7 @@
 // Task overview ("任务") strict parser and pure view helpers for `GET /api/cli-agents/board`.
 // Pure TypeScript with no React or DOM APIs so view logic stays unit-testable.
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { CLI_REQUEST_KINDS, isCliKey, type CliRequestKind, type CliSessionKey } from "../../../shared/cli-agents";
 import {
   BOARD_MAX_DISPATCHES,
@@ -395,7 +397,7 @@ export function waitingSnoozeStorageKey(scope?: string): string {
 
 /** Content fingerprint so a snoozed item reappears immediately if its request, text, options or `since` changes. */
 export function waitingItemSignature(item: CliBoardWaitingItem): string {
-  return JSON.stringify([
+  const content = JSON.stringify([
     item.id,
     item.sessionKey,
     item.kind,
@@ -409,12 +411,13 @@ export function waitingItemSignature(item: CliBoardWaitingItem): string {
     item.text,
     item.since,
   ]);
+  return bytesToHex(sha256(new TextEncoder().encode(content)));
 }
 
 export function pruneWaitingSnoozes(map: WaitingSnoozeMap, now: number): Record<string, WaitingSnoozeEntry> {
   const active: Array<[string, WaitingSnoozeEntry]> = [];
   for (const [id, entry] of Object.entries(map)) {
-    if (!id || !entry || typeof entry.until !== "number" || !Number.isFinite(entry.until) || typeof entry.sig !== "string") continue;
+    if (!id || !entry || typeof entry.until !== "number" || !Number.isFinite(entry.until) || typeof entry.sig !== "string" || !/^[a-f0-9]{64}$/.test(entry.sig)) continue;
     if (entry.until <= now) continue;
     active.push([id, { until: entry.until, sig: entry.sig }]);
   }

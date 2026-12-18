@@ -1213,7 +1213,7 @@ export interface CliOpArgs {
    * `always` (with allow, only for a request that offered it) also allows such calls for the rest of the session */
   answer: { id: string; decision: CliAnswerDecision; answers?: Record<string, string>; message?: string; always?: boolean };
   /** a Git query or worktree creation for the session's repository on the device */
-  git: { ref: CliSessionRef; action: "info" } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
+  git: { ref: CliSessionRef; action: "info"; base?: string } | { ref: CliSessionRef; action: "worktree"; branch: string; requestId: string };
   /** every listed session's user and assistant text, newest sessions first */
   search: { query: string; limit?: number };
   /** writes a file next to the session's other attachments; `data` is base64 */
@@ -1252,7 +1252,17 @@ export interface CliSearchHit {
 
 /** What a device answers for `git` (workbench plan section 3: Git lives on the
  * device that owns the repository). `source` says how much the answer knows. */
+export interface CliGitCounts { files: number; added: number; removed: number }
+export function isGitObjectId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{7,64}$/i.test(value);
+}
+
 export interface CliGitInfo {
+  /** Totals before the file-name preview is capped. Line counts exclude untracked files. */
+  fileCount?: number;
+  untracked?: number;
+  committed?: CliGitCounts;
+  incomplete?: boolean;
   source: "worktree" | "folder" | "none" | "failed";
   /** the repository root the device resolved */
   project?: string;
@@ -2425,7 +2435,11 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   interrupt: (o) => ({ ref: ref(o.ref) }),
   git: (o) => {
     const action = oneOf(o.action, ["info", "worktree"] as const);
-    if (action === "info") return { ref: ref(o.ref), action };
+    if (action === "info") {
+      const base = optStr(o, "base", 64, 7);
+      if (base !== undefined && !isGitObjectId(base)) fail();
+      return pick({ ref: ref(o.ref), action, base });
+    }
     const branch = str(o.branch, 120, 1);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(branch)) fail();
     return { ref: ref(o.ref), action, branch, requestId: str(o.requestId, 128, 1) };
@@ -2482,6 +2496,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   git: (o) => {
     const source = oneOf(o.source, ["worktree", "folder", "none", "failed"] as const);
     const files = present(o, "files") ? arr(o.files, 500).map((entry) => str(entry, 1024, 1)) : undefined;
+    const committed = present(o, "committed") ? rec(o.committed) : undefined;
     return pick({
       source,
       project: optStr(o, "project", CLI_LIMITS.cwd, 1),
@@ -2490,6 +2505,14 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       branch: optStr(o, "branch", CLI_LIMITS.gitBranch, 1),
       head: optStr(o, "head", 64, 1),
       files,
+      fileCount: optInt(o, "fileCount", 0, 4_194_304),
+      untracked: optInt(o, "untracked", 0, 4_194_304),
+      incomplete: optBool(o, "incomplete"),
+      committed: committed && {
+        files: int(committed.files, 0, 4_194_304),
+        added: int(committed.added, 0, 1_000_000),
+        removed: int(committed.removed, 0, 1_000_000),
+      },
       added: optInt(o, "added", 0, 1_000_000),
       removed: optInt(o, "removed", 0, 1_000_000),
       error: optStr(o, "error", CLI_LIMITS.message, 1),

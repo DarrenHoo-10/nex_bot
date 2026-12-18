@@ -308,7 +308,12 @@ describe("worker statistics", () => {
     expect(parseTeamWorker(worker)?.stats).toBeUndefined();
     expect(parseTeamWorker({ ...worker, stats: { elapsedMs: -1, tokens: 1.5, changes: { files: 2 } } })?.stats).toBeUndefined();
     const stats = parseTeamWorker({ ...worker, stats: { elapsedMs: 12_000, tokens: NaN, changes: { files: 0, added: 0, removed: 0 } } })?.stats;
-    expect(formatWorkerStats(stats)).toBe("用时 12 秒 · 0 文件 +0/-0");
+    expect(formatWorkerStats(stats)).toBe("用时 12 秒 · 未提交 0 文件 +0/-0");
+    expect(formatWorkerStats({ gitUnavailable: true })).toBe("Git 统计不可用");
+    const changed = parseTeamWorker({ ...worker, stats: { changes: {
+      files: 504, added: 2, removed: 1, untracked: 501, committed: { files: 4, added: 90, removed: 2 },
+    } } });
+    expect(formatWorkerStats(changed?.stats)).toBe("已提交 4 文件 +90/-2 · 未提交 3 文件 +2/-1 · 未跟踪 501 文件（不计行数）");
   });
 });
 
@@ -1402,9 +1407,9 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     const status = await dev.teamCall(leadRef, "status");
     const row = f.app.store.get("SELECT created_at,settled_at FROM cli_team_dispatches WHERE worker_id=?", worker().id)!;
     expect(status.data.run.workers[0].stats).toEqual({
-      elapsedMs: Number(row.settled_at) - Number(row.created_at), tokens: 38_000, changes: { files: 2, added: 120, removed: 30 },
+      elapsedMs: Number(row.settled_at) - Number(row.created_at), tokens: 38_000, changes: { files: 2, added: 120, removed: 30, incomplete: true },
     });
-    expect(status.text).toContain("用时 12 分 · 38K token · 2 文件 +120/-30");
+    expect(status.text).toContain("用时 12 分 · 38K token · 未提交 2 文件 +120/-30 · 统计不完整");
     expect(refs).toEqual([ref, ref]);
   });
 
@@ -1517,6 +1522,26 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
       .toEqual([{ subject: "用户重试了 codex-1，新工人 agy-2（agy/MODEL_PLACEHOLDER_M500）" }]);
     expect((await f.call(path, { requestId: "over-limit" })).data.error).toContain("上限");
     expect(dev.started).toHaveLength(2);
+  });
+
+  it("retries the failed follow-up without replaying the successful initial task", async () => {
+    const { f, dev, leadRef } = await launchFixture();
+    const started = await dev.teamCall(leadRef, "start", {
+      agent: "codex", title: "更新", body: "执行原任务", goal: "旧目标", brief: "旧简报",
+    });
+    const ref = dev.started[0]!.ref as CliSessionRef;
+    await until(() => dev.sentTexts.some(entry => entry.ref === ref), "original delivered");
+    expect((await dev.teamCall(ref, "report", { outcome: "succeeded", body: "完成" })).ok).toBe(true);
+    expect((await dev.teamCall(leadRef, "send", {
+      worker: "codex-1", body: "只检查结果", goal: "新目标", brief: "新简报",
+    })).ok).toBe(true);
+    await until(() => dev.sentTexts.filter(entry => entry.ref === ref).length >= 2, "follow-up delivered");
+    expect((await dev.teamCall(ref, "report", { outcome: "failed", body: "中断" })).ok).toBe(true);
+    const path = `cli-agents/teams/${started.data.runId}/workers/codex-1/retry`;
+    expect((await f.call(path, { requestId: "follow-up-only" })).status).toBe(200);
+    const task = f.app.store.get("SELECT spec, launch_json FROM cli_team_tasks WHERE id LIKE 'retry_%'")!;
+    expect(f.app.store.decrypt(String(task.spec))).toBe("只检查结果");
+    expect(JSON.parse(String(task.launch_json))).toMatchObject({ goal: "新目标", brief: "新简报" });
   });
 
   it("retries a failed report with the same model and a distinct worktree on the original branch", async () => {

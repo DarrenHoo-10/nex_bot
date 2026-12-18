@@ -1027,6 +1027,12 @@ CREATE TABLE personal_connector_deliveries (
       }
       this.insert("schema_migrations", { version: 103, checksum: hash("v103-reconcile-pr33-migrations"), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=104")) this.transaction(() => {
+      const schema = `ALTER TABLE cli_team_dispatches ADD COLUMN followup_spec TEXT;
+        ALTER TABLE bot_cli_dispatches ADD COLUMN git_base TEXT;`;
+      this.db.exec(schema);
+      this.insert("schema_migrations", { version: 104, checksum: hash(schema), applied_at: now() });
+    });
   }
   scope() { return { workspace_id: this.workspace, owner_user_id: this.owner }; }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }

@@ -24,7 +24,7 @@ function cardBody(card: CliRequestView) {
 }
 
 export class WorkspacePush {
-  onRegistered?: (tokenHash: string, deviceId: string) => void;
+  otherWorkspaces?: () => CoreStore[];
   private closed = false;
   private recent = new Set<string>();
 
@@ -59,8 +59,15 @@ export class WorkspacePush {
         cli_enabled=excluded.cli_enabled,reply_bot_ids=excluded.reply_bot_ids,updated_at=MAX(updated_at+1,excluded.updated_at)`,
         tokenHash, this.store.encrypt(token.toLowerCase()), this.store.workspace, this.store.owner, sessionId, deviceId,
         environment, bundleId, Number(cliEnabled), JSON.stringify([...new Set(replyBotIds)]), at, at);
+      // An APNs address can outlive a login or installation id. Revoke other
+      // owners synchronously before committing the replacement registration.
+      for (const other of this.otherWorkspaces?.() ?? []) {
+        if (other !== this.store) other.run(
+          "DELETE FROM apns_devices WHERE token_hash=? AND bundle_id=? AND environment=?",
+          tokenHash, bundleId, environment,
+        );
+      }
     });
-    this.onRegistered?.(tokenHash, deviceId);
   }
 
   unregister(sessionId: string) {

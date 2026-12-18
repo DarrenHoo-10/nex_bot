@@ -30,7 +30,7 @@
 | `/api/client/push/register` | `platform` 固定 ios，`token` 为十六进制设备令牌，`environment` 为 sandbox 或 production，`bundleId` 必须匹配 topic，`cliEnabled` 为布尔值，`replyBotIds` 为允许回复提醒的 Bot ID 数组 |
 | `/api/client/push/unregister` | 空对象，仅删除本次登录绑定的令牌。iOS 登出前调用，发现系统撤权时也会调用 |
 
-迁移 102 在各工作区创建 `apns_devices`。令牌用工作区密钥加密，按 SHA-256 去重，安装标识取登录时已有的 `client_instance_hash`，旧客户端回退到会话 ID。同安装、同应用和环境下轮换令牌会替换旧值。会话被撤销时触发器删除绑定。多工作区服务在同一安装、同一令牌换号注册时清理旧绑定，避免离线退出后继续收到原账号消息。发送前再次校验登录有效性和绑定版本。
+迁移 102 在各工作区创建 `apns_devices`。令牌用工作区密钥加密，按 SHA-256 去重，安装标识取登录时已有的 `client_instance_hash`，旧客户端回退到会话 ID。同安装、同应用和环境下轮换令牌会替换旧值。会话被撤销时触发器删除绑定。多工作区服务在同一应用、环境及令牌换号注册时清理旧绑定，即使安装标识已变化，避免离线退出后继续收到原账号消息。发送前再次校验登录有效性和绑定版本。
 
 ## 触发和展示
 

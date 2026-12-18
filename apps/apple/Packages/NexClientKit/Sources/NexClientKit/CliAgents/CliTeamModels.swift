@@ -586,15 +586,25 @@ public struct CliTeamPendingRequest: Sendable, Hashable, Identifiable, Decodable
 }
 
 public struct CliTeamWorkerStats: Sendable, Hashable, Decodable {
-    public struct Changes: Sendable, Hashable, Decodable {
+    public struct Counts: Sendable, Hashable, Decodable {
         public let files: Int
         public let added: Int
         public let removed: Int
     }
 
+    public struct Changes: Sendable, Hashable, Decodable {
+        public let files: Int
+        public let added: Int
+        public let removed: Int
+        public let untracked: Int?
+        public let committed: Counts?
+        public let incomplete: Bool?
+    }
+
     public let elapsedMs: Int?
     public let tokens: Int?
     public let changes: Changes?
+    public let gitUnavailable: Bool?
 
     public var summary: String {
         var parts: [String] = []
@@ -605,8 +615,14 @@ public struct CliTeamWorkerStats: Sendable, Hashable, Decodable {
             parts.append("\(CliContext.tokens(tokens)) token")
         }
         if let changes, changes.files >= 0, changes.added >= 0, changes.removed >= 0 {
-            parts.append("\(changes.files) 文件 +\(changes.added)/-\(changes.removed)")
-        }
+            if let committed = changes.committed {
+                parts.append("已提交 \(committed.files) 文件 +\(committed.added)/-\(committed.removed)")
+            }
+            let untracked = max(0, changes.untracked ?? 0)
+            parts.append("未提交 \(max(0, changes.files - untracked)) 文件 +\(changes.added)/-\(changes.removed)")
+            if untracked > 0 { parts.append("未跟踪 \(untracked) 文件（不计行数）") }
+            if changes.incomplete == true { parts.append("统计不完整") }
+        } else if gitUnavailable == true { parts.append("Git 统计不可用") }
         return parts.joined(separator: " · ")
     }
 }

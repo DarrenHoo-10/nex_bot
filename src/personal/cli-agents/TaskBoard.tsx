@@ -98,6 +98,7 @@ function waitingAnswerErrorText(cause: unknown): string {
 }
 
 export interface TaskBoardProps {
+  permissionDetail?(key: CliSessionKey, id: string): string | undefined;
   stream: CliStream;
   sessions: CliSessionView[];
   titleOf(key: CliSessionKey): string;
@@ -187,6 +188,7 @@ function SessionActionButtons({
 
 function WaitingRow({
   item,
+  detail,
   sessionName,
   relativeTime,
   expanded,
@@ -200,6 +202,7 @@ function WaitingRow({
   onSnooze,
 }: {
   item: CliBoardWaitingItem;
+  detail?: string;
   sessionName: string;
   relativeTime: string;
   expanded: boolean;
@@ -264,8 +267,11 @@ function WaitingRow({
           </button>
         </div>
       </div>
+      {expanded && isPermission && detail && <pre className="tb-approval-detail">{detail}</pre>}
       <div className="tb-waiting-actions">
-        {isPermission ? (
+        {isPermission && detail && !expanded ? (
+          <button type="button" className="tb-waiting-btn" onClick={() => onToggleExpand(item.id)}>查看详情</button>
+        ) : isPermission && detail ? (
           <>
             <button
               type="button"
@@ -313,7 +319,7 @@ function WaitingRow({
             className="tb-waiting-btn"
             onClick={() => onSelect(item.sessionKey)}
           >
-            {isSecret ? "去处理" : "去回复"}
+            {isSecret || isPermission ? "去处理" : "去回复"}
           </button>
         )}
         <button
@@ -576,6 +582,7 @@ export function TaskBoard({
   settings,
   storageScope,
   onAnswerRequest,
+  permissionDetail,
 }: TaskBoardProps) {
   const snoozeKey = waitingSnoozeStorageKey(storageScope);
   const [board, setBoard] = useState<CliBoard | null>(null);
@@ -881,6 +888,7 @@ export function TaskBoard({
                       item={item}
                       sessionName={resolveWaitingTitle(item)}
                       relativeTime={formatRelativeTime(item.since, now)}
+                      detail={item.requestKind === "permission" && item.requestId ? permissionDetail?.(item.sessionKey, item.requestId) : undefined}
                       expanded={expandedWaiting.has(item.id)}
                       busyAction={busyWaiting[item.id]}
                       errorText={waitingErrors[item.id]}

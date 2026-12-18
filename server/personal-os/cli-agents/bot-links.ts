@@ -5,9 +5,11 @@
 // is recorded and the Agent that dispatched it is woken in the conversation it dispatched from, to review the result
 // with cli.review. What the user does in the Agent area is never restricted.
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   CLI_LIMITS,
   isCliBranchName,
+  isGitObjectId,
   parseCliKey,
   type CliAttentionDispatch,
   type CliAttentionDispatchStatus,
@@ -16,6 +18,7 @@ import {
   type CliSessionView,
   type ServerMessage,
 } from "../../../shared/cli-agents.ts";
+import { formatGitChanges } from "../../../shared/cli-team.ts";
 import { isTeamPromptText, LEADING_MEMORY_CONTEXT } from "../../../shared/cli-turn-text.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { TASK_CANCEL_AUTH_LOST_SUMMARY } from "../runtime.ts";
@@ -39,8 +42,10 @@ export const DISPATCH_REVIEWING_STALE_MS = 2 * 60 * 60_000;
 /** How long to wait before retrying a failed or cancelled review wakeup delivery. */
 export const DELIVERY_RETRY_MS = 60_000;
 export const DELIVERY_RETRY_MAX = 3;
-/** Maximum transcript pages fetched backwards via `before` when locating the matching dispatch prompt. */
+/** Bound each burst of device reads and keep its cursor across progressively slower batches. */
 export const TRANSCRIPT_VERIFY_MAX_PAGES = 5;
+const TRANSCRIPT_BATCHES = 10;
+const RECOVERY_DELAYS = [60_000, 120_000, 240_000];
 const ACTIVE = "('running','reviewing','needs_user')";
 const ACTOR = "bot-links";
 /** Refusal shown to Agents when a session waits for a user permission or question. */
@@ -199,13 +204,12 @@ function inspectTranscript(
   }
 
   let matchIndex = -1;
-  let sawUser = false;
   let sawNonTeamUser = false;
   for (let index = chronological.length - 1; index >= 0; index -= 1) {
     const item = chronological[index]!;
     if (item.kind !== "user") continue;
-    sawUser = true;
-    if (!isTeamPromptText(item.text)) sawNonTeamUser = true;
+    if (isTeamPromptText(item.text)) continue;
+    sawNonTeamUser = true;
     if (matchIndex === -1 && dispatchPromptHash(item.text) === expectedHash) {
       matchIndex = index;
     }
@@ -239,19 +243,9 @@ function inspectTranscript(
     return { status: "matched_prompt", reply, ...(start > 0 && end !== undefined && end >= start ? { elapsedMs: end - start } : {}) };
   }
 
-  if (sawUser) {
-    if (hasEndedTeamRun && !sawNonTeamUser) {
-      return { status: "matched_prompt", reply: latestReplyIn(chronological) };
-    }
-    return { status: "mismatch", reply: "" };
-  }
-
-  // No user item appears on this page (e.g. >40 tool calls or synthetic replies without user echoes).
-  const reply = latestReplyIn(chronological);
-  if (fromTranscriptOnly) {
-    return hasEndedTeamRun ? { status: "matched_prompt", reply } : { status: "pending", reply: "" };
-  }
-  return { status: "unverified", reply };
+  // Neither a team message nor a completed collaboration proves which prompt started it.
+  if (sawNonTeamUser) return { status: "mismatch", reply: "" };
+  return { status: fromTranscriptOnly ? "pending" : "unverified", reply: "" };
 }
 
 export class BotLinks {
@@ -259,6 +253,8 @@ export class BotLinks {
   // Keep collection-time facts separate from the reply budget while a wake waits or retries.
   private readonly resultFacts = new Map<string, string>();
   private readonly seen = new Map<string, { turn: number; endedAt: number }>();
+  private readonly recovering = new Map<string, symbol>();
+  private readonly recoveryRetries = new Map<string, { sentAt: number; due: number; attempts: number; activity?: number }>();
   private readonly probedActivity = new Map<string, string>();
   private readonly needsTranscriptRecovery = new Set<string>();
   private readonly off: () => void;
@@ -292,18 +288,21 @@ export class BotLinks {
     this.offSend = hub.onSend((actor, key) => this.onSend(actor, key));
     // Deliveries postponed for a busy conversation also go out when the runtime becomes idle (index.ts).
     this.sweep = setInterval(() => {
+      this.retryPending();
       this.expireStale();
       this.drain();
     }, 60_000);
     this.sweep.unref?.();
   }
 
-  private clearTimer(dispatchId: string) {
+  private clearTimer(dispatchId: string, preserveRetry = false) {
     const old = this.timers.get(dispatchId);
     if (old !== undefined) {
       clearTimeout(old);
       this.timers.delete(dispatchId);
     }
+    this.recovering.delete(dispatchId);
+    if (!preserveRetry) this.recoveryRetries.delete(dispatchId);
     this.probedActivity.delete(dispatchId);
     this.needsTranscriptRecovery.delete(dispatchId);
   }
@@ -318,6 +317,8 @@ export class BotLinks {
     for (const handle of this.timers.values()) clearTimeout(handle);
     this.timers.clear();
     this.resultFacts.clear();
+    this.recovering.clear();
+    this.recoveryRetries.clear();
     this.probedActivity.clear();
     this.needsTranscriptRecovery.clear();
   }
@@ -514,7 +515,7 @@ export class BotLinks {
       for (const row of runningRows) {
         const key = String(row.session_key);
         // A result being collected right now (settle or recheck timer) is not stale.
-        if (this.timers.has(String(row.id)) || this.hasActiveTeamRun(key)) continue;
+        if (this.timers.has(String(row.id)) || this.recovering.has(String(row.id)) || this.hasActiveTeamRun(key)) continue;
         const session = this.hub.session(key);
         if (session?.online && (session.state === "running" || session.state === "waiting")) continue;
         // An offline computer may come back with the result; give it much longer than an idle online session.
@@ -544,7 +545,7 @@ export class BotLinks {
   }
 
   /** cli.send by an Agent. `deliver` puts the text into the session (hub.send). */
-  async send(call: Row, key: string, args: Record<string, unknown>, deliver: () => Promise<unknown>): Promise<Record<string, unknown>> {
+  async send(call: Row, key: string, args: Record<string, unknown>, deliver: () => Promise<unknown>, gitBase?: string): Promise<Record<string, unknown>> {
     const botId = String(call.bot_id);
     const title = typeof args.title === "string" ? args.title.trim() : "";
     const textBody = typeof args.text === "string" ? args.text : "";
@@ -563,7 +564,7 @@ export class BotLinks {
         const at = this.clock();
         const base = this.turnBase(key);
         this.store.insert("bot_cli_dispatches", {
-          id: dispatchId, bot_id: botId, session_key: key, conversation_id: conversationId === null ? null : String(conversationId),
+          id: dispatchId, bot_id: botId, session_key: key, git_base: gitBase ?? null, conversation_id: conversationId === null ? null : String(conversationId),
           session_id: task?.authorized_session_id === undefined || task.authorized_session_id === null ? null : String(task.authorized_session_id),
           title: Array.from(title).slice(0, DISPATCH_TITLE_MAX).join(""), done_when_json: JSON.stringify(criteria), status: "running", rework_count: 0,
           after_turn: base.afterTurn, base_turn: base.baseTurn, base_ended_at: base.baseEndedAt, prompt_hash: hash, sent_at: at, created_at: at, updated_at: at,
@@ -773,23 +774,35 @@ export class BotLinks {
     catch { return ""; }
   }
 
-  private async collectFacts(key: string, elapsedMs?: number): Promise<string> {
-    const parts: string[] = [];
-    if (elapsedMs !== undefined) parts.push(`本轮用时 ${Math.floor(elapsedMs / 1000)} 秒`);
-    // A slow or unsupported Git operation must not hold up review for the device timeout.
+  private async gitSnapshot(key: string, base?: unknown) {
+    // Don't let an unsupported or slow device block either dispatch or review.
     let timer: NodeJS.Timeout | undefined;
     try {
-      const info = await Promise.race([
-        this.hub.git(ACTOR, key).catch(() => undefined),
+      return await Promise.race([
+        this.hub.git(ACTOR, key, base).catch(() => undefined),
         new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 1000); }),
       ]);
-      const changes = gitChanges(info);
-      if (changes) {
-        const branch = isCliBranchName(info?.branch) ? `（分支 ${info.branch}）` : "";
-        parts.push(`会话工作目录改动 ${changes.files} 个文件 +${changes.added}/-${changes.removed}${branch}`);
-      }
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  async gitBaseline(key: string) {
+    const git = await this.gitSnapshot(key);
+    return git?.source === "worktree" && isGitObjectId(git.head) ? git.head : undefined;
+  }
+
+  private async collectFacts(key: string, base: unknown, elapsedMs?: number): Promise<string> {
+    const parts: string[] = [];
+    if (elapsedMs !== undefined) parts.push(`本轮用时 ${Math.floor(elapsedMs / 1000)} 秒`);
+    const info = await this.gitSnapshot(key, base);
+    const changes = gitChanges(info);
+    if (changes) {
+      const branch = isCliBranchName(info?.branch) ? `（分支 ${info.branch}）` : "";
+      const scope = changes.committed ? `自派活基线 ${base} 起` : "无提交对比";
+      parts.push(`会话工作目录${branch}（${scope}）${formatGitChanges(changes)}`);
+    } else if (info?.source !== "none") {
+      parts.push("Git 统计不可用");
     }
     return parts.join(" · ");
   }
@@ -799,6 +812,8 @@ export class BotLinks {
       if (this.resultFacts.size >= 512) this.resultFacts.delete(this.resultFacts.keys().next().value!);
       this.resultFacts.set(`${dispatchId}:${sentAt}`, facts);
     }
+    this.recovering.delete(dispatchId);
+    this.recoveryRetries.delete(dispatchId);
     this.probedActivity.delete(dispatchId);
     this.needsTranscriptRecovery.delete(dispatchId);
     this.hooks.changed("dispatch");
@@ -876,17 +891,22 @@ export class BotLinks {
       const session = byKey.get(key);
       if (!session) continue;
       const dispatchId = String(row.id);
+      const retry = this.recoveryRetries.get(dispatchId);
       if (!session.online) {
+        if (retry) retry.activity = undefined;
         // The device disconnected while this dispatch was running; recover from transcript when it comes back idle.
         this.needsTranscriptRecovery.add(dispatchId);
         this.probedActivity.delete(dispatchId);
         continue;
       }
       if (session.state === "running" || session.state === "waiting") continue;
-      if (this.hasActiveTeamRun(key) || this.timers.has(dispatchId)) continue;
+      if (this.hasActiveTeamRun(key) || this.timers.has(dispatchId) || this.recovering.has(dispatchId)) continue;
+      // Telemetry-only list updates must not defeat backoff or reset its attempt counter.
+      if (retry && retry.activity === session.lastActivityAt) continue;
+      if (retry) retry.activity = session.lastActivityAt;
       const last = this.hub.lastTurn(key);
       if (last && this.counts(row, last)) {
-        this.schedule(row, last);
+        this.schedule(row, last, true);
         continue;
       }
       if (this.needsTranscriptRecovery.has(dispatchId)) {
@@ -925,9 +945,9 @@ export class BotLinks {
     this.timers.set(dispatchId, handle);
   }
 
-  private schedule(row: Row, event: CliTurnEvent) {
+  private schedule(row: Row, event: CliTurnEvent, preserveRetry = false) {
     const dispatchId = String(row.id);
-    this.clearTimer(dispatchId);
+    this.clearTimer(dispatchId, preserveRetry);
     const expected = { afterTurn: Number(row.after_turn), sentAt: Number(row.sent_at) };
     const handle = setTimeout(() => {
       this.timers.delete(dispatchId);
@@ -952,7 +972,7 @@ export class BotLinks {
     const handle = setTimeout(() => {
       this.timers.delete(dispatchId);
       void this.collectFromTranscript(dispatchId, key, expected).catch((error) => {
-        this.probedActivity.delete(dispatchId);
+        this.markPendingRecovery(dispatchId, expected.sentAt);
         console.warn("Dispatch transcript recovery will retry on reconnect:", error instanceof Error ? error.message : error);
       });
     }, this.settleMs);
@@ -960,12 +980,58 @@ export class BotLinks {
     this.timers.set(dispatchId, handle);
   }
 
-  private markPendingRecovery(dispatchId: string) {
+  private markPendingRecovery(dispatchId: string, sentAt: number) {
+    if (this.closed) return;
+    const row = this.store.get("SELECT session_key FROM bot_cli_dispatches WHERE id=? AND sent_at=? AND status='running'", dispatchId, sentAt);
+    if (!row) return;
     this.needsTranscriptRecovery.add(dispatchId);
     this.probedActivity.delete(dispatchId);
+    if (this.recoveryRetries.has(dispatchId)) return;
+    const session = this.hub.session(String(row.session_key));
+    this.recoveryRetries.set(dispatchId, {
+      sentAt, due: this.clock() + RECOVERY_DELAYS[0]!, attempts: 0,
+      activity: session?.online ? session.lastActivityAt : undefined,
+    });
+  }
+
+  private retryPending() {
+    for (const [dispatchId, retry] of this.recoveryRetries) {
+      if (retry.due > this.clock() || this.timers.has(dispatchId) || this.recovering.has(dispatchId)) continue;
+      const row = this.store.get("SELECT * FROM bot_cli_dispatches WHERE id=? AND sent_at=? AND status='running'", dispatchId, retry.sentAt);
+      if (!row) { this.recoveryRetries.delete(dispatchId); continue; }
+      const key = String(row.session_key);
+      const session = this.hub.session(key);
+      if (!session?.online || session.state === "running" || session.state === "waiting" || this.hasActiveTeamRun(key)) continue;
+      if (retry.attempts >= RECOVERY_DELAYS.length) {
+        this.recoveryFailed(row);
+        continue;
+      }
+      retry.attempts++;
+      retry.due = this.clock() + (RECOVERY_DELAYS[retry.attempts] ?? 60_000);
+      this.probedActivity.delete(dispatchId);
+      const last = this.hub.lastTurn(key);
+      const expected = { sentAt: retry.sentAt, afterTurn: Number(row.after_turn) };
+      const work = last && this.counts(row, last)
+        ? this.collect(dispatchId, last, expected)
+        : this.collectFromTranscript(dispatchId, key, expected);
+      void work.catch(() => this.markPendingRecovery(dispatchId, retry.sentAt));
+    }
+  }
+
+  private recoveryFailed(row: Row) {
+    const question = "无法从会话记录核实本轮结果，请打开会话核对后继续或取消派活。";
+    const changed = this.store.run(
+      "UPDATE bot_cli_dispatches SET status='needs_user',question=?,updated_at=? WHERE id=? AND status='running' AND sent_at=?",
+      question, this.clock(), row.id, row.sent_at,
+    ).changes;
+    if (!changed) return;
+    this.clearTimer(String(row.id));
+    this.hooks.publish(String(row.bot_id), `需要你决定（${row.title}）：${question}`, `cli-dispatch-recovery:${row.id}:${row.sent_at}`);
+    this.hooks.changed("dispatch");
   }
 
   private async readTranscriptForDispatch(
+    row: Row,
     key: string,
     expectedHash: string | null,
     sentAt: number,
@@ -977,39 +1043,58 @@ export class BotLinks {
     const usedCursors = new Set<string>();
     let before: string | undefined;
 
-    for (let pageIndex = 0; pageIndex < TRANSCRIPT_VERIFY_MAX_PAGES; pageIndex += 1) {
-      const page = await this.hub.items(ACTOR, key, before);
-      if (this.closed) return null;
-      // When the device is offline, hub.items() falls back to cached pages; never treat cache fallback as verified.
-      if (expectedHash && !this.hub.session(key)?.online) return null;
-      const older = page.items.filter((item) => {
-        if (seenIds.has(item.id)) return false;
-        seenIds.add(item.id);
-        return true;
-      });
-      if (older.length) combined = [...older, ...combined];
-      const teamRun = this.latestEndedTeamRun(key, sentAt);
-      const inspected = inspectTranscript(combined, expectedHash, Boolean(teamRun), fromTranscriptOnly, endedAt);
-      if (inspected.status === "matched_prompt" || inspected.status === "mismatch") {
-        return inspected;
+    let epoch: number | undefined;
+    const dispatchId = String(row.id);
+    const token = Symbol();
+    this.recovering.set(dispatchId, token);
+    try {
+      for (let pageIndex = 0; pageIndex < TRANSCRIPT_VERIFY_MAX_PAGES * TRANSCRIPT_BATCHES; pageIndex += 1) {
+        if (pageIndex && pageIndex % TRANSCRIPT_VERIFY_MAX_PAGES === 0) {
+          await delay(Math.min(2000, 250 * 2 ** (pageIndex / TRANSCRIPT_VERIFY_MAX_PAGES - 1)));
+        }
+        if (this.closed || this.recovering.get(dispatchId) !== token || this.hasActiveTeamRun(key)) return null;
+        const page = await this.hub.items(ACTOR, key, before, { epoch, requireLive: !!expectedHash });
+        if (this.closed || this.recovering.get(dispatchId) !== token) return null;
+        epoch ??= page.epoch;
+        // A device can disconnect while replying. Never join a new live page to an offline fallback.
+        if (expectedHash && !this.hub.session(key)?.online) return null;
+        const older = page.items.filter((item) => {
+          if (seenIds.has(item.id)) return false;
+          seenIds.add(item.id);
+          return true;
+        });
+        if (older.length) combined = [...older, ...combined];
+        const teamRun = this.latestEndedTeamRun(key, sentAt);
+        const inspected = inspectTranscript(combined, expectedHash, Boolean(teamRun), fromTranscriptOnly, endedAt);
+        if (inspected.status === "matched_prompt" || inspected.status === "mismatch") {
+          return inspected;
+        }
+        if (!expectedHash || !page.more || page.items.length === 0) {
+          return inspected;
+        }
+        // Once a real (non-team) user message has been reached, no older page can change this turn's prompt match.
+        if (combined.some((item) => item.kind === "user" && !isTeamPromptText(item.text))) {
+          return inspected;
+        }
+        const nextBefore = page.items[0]?.id;
+        if (!nextBefore || usedCursors.has(nextBefore)) {
+          return inspected;
+        }
+        usedCursors.add(nextBefore);
+        before = nextBefore;
+        // Retain the reply and timing/output evidence, not pages of large tool results.
+        const boundary = combined.find(item => item.kind === "turn" || item.kind === "user");
+        const output = combined.find(item => item.kind === "tool" || item.kind === "notice" || item.kind === "assistant"
+          || (item.kind === "turn" && item.phase === "ended"));
+        const reply = combined.findLast(item => item.kind === "assistant" && item.text.trim());
+        combined = combined.filter(item => item === boundary || item === output || item === reply);
       }
-      if (!expectedHash || !page.more || page.items.length === 0) {
-        return inspected;
-      }
-      // Once a real (non-team) user message has been reached, no older page can change this turn's prompt match.
-      if (combined.some((item) => item.kind === "user" && !isTeamPromptText(item.text))) {
-        return inspected;
-      }
-      const nextBefore = page.items[0]?.id;
-      if (!nextBefore || usedCursors.has(nextBefore)) {
-        return inspected;
-      }
-      usedCursors.add(nextBefore);
-      before = nextBefore;
+      const session = this.hub.session(key);
+      if (session?.online && session.state !== "running" && session.state !== "waiting" && !this.hasActiveTeamRun(key)) this.recoveryFailed(row);
+      return null;
+    } finally {
+      if (this.recovering.get(dispatchId) === token) this.recovering.delete(dispatchId);
     }
-
-    const teamRun = this.latestEndedTeamRun(key, sentAt);
-    return inspectTranscript(combined, expectedHash, Boolean(teamRun), fromTranscriptOnly, endedAt);
   }
 
   private async collect(dispatchId: string, event: CliTurnEvent, expected: { afterTurn: number; sentAt: number }) {
@@ -1027,21 +1112,21 @@ export class BotLinks {
     let verified = cached.status === "matched_prompt" && Boolean(cached.reply);
     if (!verified) {
       if (expectedHash && !this.hub.session(event.key)?.online) {
-        this.markPendingRecovery(dispatchId);
+        this.markPendingRecovery(dispatchId, expected.sentAt);
         return;
       }
       try {
-        const fresh = await this.readTranscriptForDispatch(event.key, expectedHash, expected.sentAt, false, event.endedAt);
+        const fresh = await this.readTranscriptForDispatch(row, event.key, expectedHash, expected.sentAt, false, event.endedAt);
         if (!fresh) {
-          if (expectedHash) this.markPendingRecovery(dispatchId);
+          if (expectedHash) this.markPendingRecovery(dispatchId, expected.sentAt);
           return;
         }
         if (fresh.status === "mismatch" || fresh.status === "pending") {
-          if (expectedHash && fresh.status === "pending") this.markPendingRecovery(dispatchId);
+          if (expectedHash && fresh.status === "pending") this.markPendingRecovery(dispatchId, expected.sentAt);
           return;
         }
         if (expectedHash && fresh.status !== "matched_prompt") {
-          this.markPendingRecovery(dispatchId);
+          this.markPendingRecovery(dispatchId, expected.sentAt);
           return;
         }
         elapsedMs = fresh.elapsedMs;
@@ -1049,7 +1134,7 @@ export class BotLinks {
         verified = true;
       } catch {
         if (expectedHash) {
-          this.markPendingRecovery(dispatchId);
+          this.markPendingRecovery(dispatchId, expected.sentAt);
           return;
         }
         // Legacy dispatches without prompt_hash: refuse if the cache already proves mismatch.
@@ -1058,7 +1143,7 @@ export class BotLinks {
       }
     }
     if (!verified || this.closed) return;
-    const facts = await this.collectFacts(event.key, elapsedMs);
+    const facts = await this.collectFacts(event.key, row.git_base, elapsedMs);
     // Re-check after async read in case a collaboration run became active meanwhile.
     if (this.closed || this.hasActiveTeamRun(event.key)) return;
     const teamRun = this.latestEndedTeamRun(event.key, expected.sentAt);
@@ -1080,12 +1165,16 @@ export class BotLinks {
     const session = this.hub.session(key);
     if (!session?.online || session.state === "running" || session.state === "waiting") return;
     const expectedHash = typeof row.prompt_hash === "string" && row.prompt_hash ? row.prompt_hash : null;
-    const checked = await this.readTranscriptForDispatch(key, expectedHash, expected.sentAt, true);
-    if (!checked || this.closed || this.hasActiveTeamRun(key)) return;
+    const checked = await this.readTranscriptForDispatch(row, key, expectedHash, expected.sentAt, true);
+    if (this.closed || this.hasActiveTeamRun(key)) return;
+    if (!checked || checked.status === "pending" || checked.status === "unverified") {
+      if (expectedHash) this.markPendingRecovery(dispatchId, expected.sentAt);
+      return;
+    }
     const latestSession = this.hub.session(key);
     if (!latestSession?.online || latestSession.state === "running" || latestSession.state === "waiting") return;
     if (checked.status !== "matched_prompt") return;
-    const facts = await this.collectFacts(key, checked.elapsedMs);
+    const facts = await this.collectFacts(key, row.git_base, checked.elapsedMs);
     if (this.closed || this.hasActiveTeamRun(key)) return;
     const current = this.hub.session(key);
     if (!current?.online || current.state === "running" || current.state === "waiting") return;

@@ -941,7 +941,7 @@ describe("readBoard", () => {
       makeSession(kNativeArchived, { archived: true, state: "waiting" }),
       makeSession(kWbArchived, { state: "waiting" }),
       makeSession(kWbDeleted, { state: "waiting" }),
-      makeSession(kLeadHeld, { state: "idle" }),
+      makeSession(kLeadHeld, { state: "waiting" }),
     ];
 
     const requests: CliRequestView[] = [
@@ -1038,7 +1038,9 @@ describe("readBoard", () => {
     const sources: BoardWaitingSources = {
       hub: {
         visibleSessions: () => sessions,
-        requests: () => requests,
+        requests: (_, options) => options?.includeHidden
+          ? [...requests, { ...requests[0]!, id: "held", key: kLeadHeld }]
+          : requests,
       },
       attention: {
         snapshot: () => ({ sessions: attentionViews, needsYou: attentionViews.length, unread: 0 }),

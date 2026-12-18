@@ -21,6 +21,7 @@ import {
 } from "./team";
 
 export interface TeamPanelProps {
+  permissionDetail?(key: CliSessionKey, id: string): string | undefined;
   runs: readonly CliTeamRunView[];
   selectedKey: CliSessionKey;
   onOpenSession(key: CliSessionKey): void;
@@ -107,6 +108,7 @@ function WorkerRow({
   onOpen,
   onStop,
   onAnswer,
+  permissionDetail,
   children,
   onPeek,
   onPin,
@@ -118,6 +120,7 @@ function WorkerRow({
   busyKey: string | null;
   onOpen(key: CliSessionKey): void;
   onStop(runId: string, name: string): void;
+  permissionDetail?: TeamPanelProps["permissionDetail"];
   onAnswer?(key: CliSessionKey, id: string, decision: CliAnswerDecision): void;
   children?: ReactNode;
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
@@ -131,6 +134,7 @@ function WorkerRow({
   const permLabel = cliPermissionLabel(worker.engine, worker.permissions);
   const reason = worker.status === "failed" ? failedReason(worker) : null;
   const { pendingRequest, sessionKey } = worker;
+  const detail = sessionKey && pendingRequest?.kind === "permission" ? permissionDetail?.(sessionKey, pendingRequest.id) : undefined;
   const summary = pendingRequest?.trust ? "等你确认目录信任" : pendingRequest?.summary || pendingRequest?.tool;
   return (
     <div
@@ -207,19 +211,20 @@ function WorkerRow({
         ) : null}
       </div>
       {pendingRequest && sessionKey ? (
-        <>
-          <div className="na-team-worker-top"><strong title={pendingRequest.summary}>{summary}</strong></div>
-          <div className="na-team-worker-slot">
-            {pendingRequest.kind === "permission" && onAnswer ? (
-              <>
-                <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "allow")}>允许</button>
-                <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "deny")}>拒绝</button>
-              </>
-            ) : (
-              <button type="button" className="text-button" onClick={() => onOpen(sessionKey)}>去处理</button>
-            )}
+        <div className="na-team-approval">
+          <div className="na-team-worker-top">
+            <strong title={pendingRequest.summary}>{summary}</strong>
+            <button type="button" className="text-button" onClick={() => onOpen(sessionKey)}>去处理</button>
           </div>
-        </>
+          {detail && onAnswer ? (
+            <details key={pendingRequest.id}>
+              <summary>查看详情</summary>
+              <pre className="tb-approval-detail">{detail}</pre>
+              <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "allow")}>允许</button>
+              <button type="button" className="text-button" disabled={!!busyKey} onClick={() => onAnswer(sessionKey, pendingRequest.id, "deny")}>拒绝</button>
+            </details>
+          ) : null}
+        </div>
       ) : null}
       {children}
     </div>
@@ -289,6 +294,7 @@ export function TeamPanel({
   onStopWorker,
   onRetryWorker,
   onAnswer,
+  permissionDetail,
   device,
   onPeek: peekProp,
   onPin: pinProp,
@@ -388,6 +394,7 @@ export function TeamPanel({
                   busyKey={busyKey}
                   onOpen={onOpenSession}
                   onStop={(runId, name) => void runAction(`stop:${runId}:${name}`, () => onStopWorker(runId, name))}
+                  permissionDetail={permissionDetail}
                   onAnswer={onAnswer && ((key, id, decision) => void runAction(`answer:${id}`, () => onAnswer(key, id, decision)))}
                   onPeek={onPeek}
                   onPin={onPin}

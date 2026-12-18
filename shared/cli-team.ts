@@ -1,7 +1,7 @@
 // Shared contract for NexAgent multi-agent collaboration ("协作", code name `team`).
 // Pure TypeScript with no Node or DOM APIs so Core, device executor, and Web UI share
 // the same types, strict wire parsers, and pure-`nex` command validator.
-import type { CliContextUsage, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
+import type { CliContextUsage, CliGitCounts, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { formatCompactTokens } from "./token-count.ts";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
@@ -57,7 +57,18 @@ export interface CliTeamRetryOptions {
 export interface CliTeamWorkerStats {
   elapsedMs?: number;
   tokens?: number;
-  changes?: { files: number; added: number; removed: number };
+  gitUnavailable?: boolean;
+  changes?: CliGitCounts & { committed?: CliGitCounts; untracked?: number; incomplete?: boolean };
+}
+
+export function formatGitChanges(changes: NonNullable<CliTeamWorkerStats["changes"]>): string {
+  const parts: string[] = [];
+  const { committed, untracked, files, added, removed } = changes;
+  if (committed) parts.push(`已提交 ${committed.files} 文件 +${committed.added}/-${committed.removed}`);
+  parts.push(`未提交 ${Math.max(0, files - (untracked ?? 0))} 文件 +${added}/-${removed}`);
+  if (untracked) parts.push(`未跟踪 ${untracked} 文件（不计行数）`);
+  if (changes.incomplete) parts.push("统计不完整");
+  return parts.join(" · ");
 }
 
 export function formatWorkerStats(stats?: CliTeamWorkerStats): string {
@@ -69,7 +80,8 @@ export function formatWorkerStats(stats?: CliTeamWorkerStats): string {
     parts.push(minutes ? `用时 ${minutes} 分` : `用时 ${Math.floor(elapsedMs / 1000)} 秒`);
   }
   if (tokens !== undefined) parts.push(`${formatCompactTokens(tokens)} token`);
-  if (changes) parts.push(`${changes.files} 文件 +${changes.added}/-${changes.removed}`);
+  if (changes) parts.push(formatGitChanges(changes));
+  else if (stats.gitUnavailable) parts.push("Git 统计不可用");
   return parts.join(" · ");
 }
 
@@ -994,9 +1006,17 @@ function parseWorkerStats(value: unknown): CliTeamWorkerStats | undefined {
   const stats: CliTeamWorkerStats = {};
   if (count(row.elapsedMs)) stats.elapsedMs = row.elapsedMs;
   if (count(row.tokens)) stats.tokens = row.tokens;
+  if (row.gitUnavailable === true) stats.gitUnavailable = true;
   const changes = asRecord(row.changes);
   if (changes && count(changes.files) && count(changes.added) && count(changes.removed)) {
-    stats.changes = { files: changes.files, added: changes.added, removed: changes.removed };
+    const committed = asRecord(changes.committed);
+    stats.changes = {
+      files: changes.files, added: changes.added, removed: changes.removed,
+      ...(count(changes.untracked) && { untracked: changes.untracked }),
+      ...(changes.incomplete === true && { incomplete: true }),
+      ...(committed && count(committed.files) && count(committed.added) && count(committed.removed)
+        && { committed: { files: committed.files, added: committed.added, removed: committed.removed } }),
+    };
   }
   return Object.keys(stats).length ? stats : undefined;
 }

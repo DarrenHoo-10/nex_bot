@@ -16,6 +16,7 @@ struct AgentTeamPanel: View {
     let onCancel: (String) async throws -> Void
     let onStopWorker: (String, String) async throws -> Void
     let onRetryWorker: (String, String) async throws -> Void
+    let permissionDetail: (CliSessionKey, String) -> String?
     let onAnswer: (CliSessionKey, String, CliDecision) async throws -> Void
     var onPeekSession: ((CliSessionKey) -> Void)? = nil
     var onOpenSideSession: ((CliSessionKey) -> Void)? = nil
@@ -228,19 +229,22 @@ struct AgentTeamPanel: View {
     }
 
     private func pendingRow(_ request: CliTeamPendingRequest, key: CliSessionKey) -> some View {
-        HStack {
-            Text(request.trust == true ? "等你确认目录信任" : (request.summary.isEmpty ? request.tool : request.summary))
-                .lineLimit(1)
-            Spacer()
-            if request.kind == .permission {
-                Button("允许") {
-                    runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .allow) }
-                }
-                Button("拒绝") {
-                    runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .deny) }
-                }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(request.trust == true ? "等你确认目录信任" : (request.summary.isEmpty ? request.tool : request.summary))
+                    .lineLimit(1)
+                Spacer()
+                Button("去处理") { onOpenSession(key) }
             }
-            Button("去处理") { onOpenSession(key) }
+            if request.kind == .permission, let detail = permissionDetail(key, request.id) {
+                DisclosureGroup("查看详情") {
+                    Text(detail).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("允许") { runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .allow) } }
+                        Button("拒绝") { runAction("answer:\(request.id)") { try await onAnswer(key, request.id, .deny) } }
+                    }
+                }.id(request.id)
+            }
         }
         .buttonStyle(.bordered).controlSize(.small).disabled(busyKey != nil)
     }

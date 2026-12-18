@@ -183,12 +183,15 @@ export function cliToolExecutor(hub: CliAgentHub, store: CliToolStore, links?: B
         if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
         await guard?.wait(key, { shouldAbort: isTaskStopped });
         if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
+        const gitBase = links && args.title ? await links.gitBaseline(key) : undefined;
+        if (links && args.title) await guard?.wait(key, { shouldAbort: isTaskStopped });
+        if (isTaskStopped()) throw new Error(INPUT_GUARD_ABORTED_MESSAGE);
         if (hub.session(key)?.state === "waiting") throw new Error(WAITING_SESSION_ERROR);
         const auditSend = () => {
           // length only: what the assistant typed into the session is never stored in the audit log
           store.audit("cli.send", "cli_session", key, { ...detail, length: body.length, ...(typeof args.title === "string" ? { dispatch: true } : {}) });
         };
-        if (links) return await links.send(call, key, args, () => { auditSend(); return hub.send(actor, key, body); });
+        if (links) return await links.send(call, key, args, () => { auditSend(); return hub.send(actor, key, body); }, gitBase);
         auditSend();
         await hub.send(actor, key, body);
         return { sent: true, key };

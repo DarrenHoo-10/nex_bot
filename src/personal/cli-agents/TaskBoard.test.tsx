@@ -508,6 +508,19 @@ describe("TaskBoard", () => {
     expect(pendingSignal?.aborted).toBe(true);
   });
 
+  it("opens the original session when approval details cannot be verified", async () => {
+    vi.mocked(fetchBoard).mockResolvedValue({ at: NOW, dispatches: [], runs: [], waiting: [{
+      id: "request:no-detail", sessionKey: LEAD_KEY, sessionTitle: "主控", kind: "request",
+      requestId: "no-detail", requestKind: "permission", text: "删除知识库", since: NOW,
+    }] });
+    const onSelect = vi.fn();
+    await renderBoard({ onSelect });
+    const row = container.querySelector(".tb-waiting-item")!;
+    expect(row.textContent).not.toContain("允许");
+    await act(async () => [...row.querySelectorAll("button")].find(b => b.textContent === "去处理")!.click());
+    expect(onSelect).toHaveBeenCalledWith(LEAD_KEY);
+  });
+
   it("renders waiting section at the top with inline actions, expand/collapse, row click and peek", async () => {
     const waiting: CliBoardWaitingItem[] = [
       {
@@ -574,7 +587,7 @@ describe("TaskBoard", () => {
     const onSelect = vi.fn();
     const onPeek = vi.fn();
     const onAnswerRequest = vi.fn().mockResolvedValue({ outcome: "ok" });
-    await renderBoard({ onSelect, onPeek, onAnswerRequest });
+    await renderBoard({ onSelect, onPeek, onAnswerRequest, permissionDetail: () => "审核完整命令" });
 
     // Waiting section renders even when dispatches and runs are empty
     const section = container.querySelector('section[aria-label="等你处理"]');
@@ -583,11 +596,13 @@ describe("TaskBoard", () => {
     const rows = section!.querySelectorAll(".tb-waiting-item");
     expect(rows).toHaveLength(5);
 
+    expect(rows[0]!.textContent).not.toContain("允许");
     // Expand verbatim text on first row
     const firstText = rows[0]!.querySelector(".tb-waiting-text")!;
     expect(firstText.getAttribute("data-expanded")).toBeNull();
     await act(async () => rows[0]!.querySelector<HTMLButtonElement>(".tb-expand-btn")!.click());
     expect(firstText.getAttribute("data-expanded")).toBe("1");
+    expect(rows[0]!.textContent).toContain("审核完整命令");
 
     // Click row main -> onSelect; click peek -> onPeek
     await act(async () => rows[0]!.querySelector<HTMLButtonElement>(".tb-row-main")!.click());

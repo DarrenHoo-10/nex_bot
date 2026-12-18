@@ -185,6 +185,12 @@ interface PlannedLaunchSpec {
   brief?: string;
 }
 
+interface FollowUpSpec {
+  body: string;
+  goal?: string;
+  brief?: string;
+}
+
 interface UserRetry {
   actor: string;
   runId: string;
@@ -192,6 +198,7 @@ interface UserRetry {
   taskId: string;
   sourceName: string;
   sourceTaskId: string;
+  sourceDispatchId: string;
   worktree?: PlannedLaunchSpec["worktree"];
   baseRef: string | null;
 }
@@ -305,7 +312,7 @@ export class CliAgentTeamScheduler {
   /** Worker permission requests held for lead-session review (in memory: Core restart fails open to the user). */
   private readonly leadHeldApprovals = new Map<string, HeldLeadApproval>();
   private readonly deliveryTimers = new Map<string, NodeJS.Timeout>();
-  private readonly workerGit = new Map<string, { at: number; changes?: CliTeamWorkerStats["changes"] }>();
+  private readonly workerGit = new Map<string, { at: number; changes?: CliTeamWorkerStats["changes"]; unavailable?: boolean }>();
   private readonly delivering = new Set<string>();
   private readonly sweepTimer: NodeJS.Timeout;
   private closed = false;
@@ -683,14 +690,16 @@ export class CliAgentTeamScheduler {
     const prior = this.workerGit.get(key);
     const at = this.clock();
     if (!final && prior && at - prior.at < 30_000) return;
-    const entry = { at, changes: prior?.changes };
+    const entry = { at, changes: prior?.changes, unavailable: prior?.unavailable };
     this.workerGit.delete(key);
     this.workerGit.set(key, entry);
     if (this.workerGit.size > 1000) this.workerGit.delete(this.workerGit.keys().next().value!);
-    void this.hub.git(`team:${runId}`, key).catch(() => undefined).then((info) => {
+    const worker = this.store.get("SELECT base_ref FROM cli_team_workers WHERE run_id=? AND session_key=?", runId, key);
+    void this.hub.git(`team:${runId}`, key, worker?.base_ref).catch(() => undefined).then((info) => {
       if (this.closed || this.workerGit.get(key) !== entry) return;
       entry.changes = gitChanges(info);
-      if (entry.changes || prior?.changes) this.notifyRun(runId);
+      entry.unavailable = !entry.changes && info?.source !== "none" && info?.source !== "folder";
+      if (entry.changes || prior?.changes || entry.unavailable || prior?.unavailable) this.notifyRun(runId);
     });
   }
 
@@ -729,8 +738,9 @@ export class CliAgentTeamScheduler {
       stats.elapsedMs = Math.max(0, end - Number(latestDispatch.created_at));
     }
     if (liveSession?.context?.totalTokens !== undefined) stats.tokens = liveSession.context.totalTokens;
-    const changes = sessionKey ? this.workerGit.get(sessionKey)?.changes : undefined;
-    if (changes) stats.changes = changes;
+    const git = sessionKey ? this.workerGit.get(sessionKey) : undefined;
+    if (git?.changes) stats.changes = git.changes;
+    if (git?.unavailable) stats.gitUnavailable = true;
 
     return {
       id: workerId,
@@ -869,14 +879,19 @@ export class CliAgentTeamScheduler {
     return this.runView(runId)!;
   }
 
-  private failedWorkerTask(runId: string, workerName: string): { worker: Row; task: Row } {
+  private failedWorkerTask(runId: string, workerName: string) {
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) throw new CliOpError("not_found", `找不到工人 ${workerName}`);
     // A failed report leaves the session active, unlike a failed launch or a crash.
     if (this.workerView(worker).status !== "failed") throw new CliOpError("conflict", "只能重试失败的工人");
     const task = this.store.get("SELECT * FROM cli_team_tasks WHERE worker_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", String(worker.id));
     if (!task) throw new CliOpError("not_found", "找不到原任务");
-    return { worker, task };
+    const dispatch = this.store.get(
+      "SELECT id,followup_spec FROM cli_team_dispatches WHERE task_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+      task.id,
+    );
+    if (!dispatch) throw new CliOpError("conflict", "找不到失败的派活轮次");
+    return { worker, task, dispatch };
   }
 
   async retryWorkerByUser(
@@ -888,7 +903,11 @@ export class CliAgentTeamScheduler {
     const taskId = "retry_" + createHash("sha256").update(JSON.stringify([runId, workerName, requestId])).digest("hex");
     if (this.store.get("SELECT 1 FROM cli_team_tasks WHERE id=?", taskId)) return this.runView(runId)!;
     if (run.status !== "active") throw new CliOpError("conflict", "只能在协作进行中重试");
-    const { worker, task } = this.failedWorkerTask(runId, workerName);
+    const { worker, task, dispatch } = this.failedWorkerTask(runId, workerName);
+    const followUp = this.decryptJson<FollowUpSpec>(dispatch.followup_spec);
+    if ((Number(task.rounds) > 1 || dispatch.followup_spec != null) && !followUp?.body?.trim()) {
+      throw new CliOpError("conflict", "缺少本轮跟进要求，请重新派活");
+    }
     const launch = this.parseLaunchSpec(task.launch_json, worker);
     const lead = parseCliKey(run.lead_key);
     if (!lead) throw new CliOpError("not_found", "找不到主会话");
@@ -896,10 +915,11 @@ export class CliAgentTeamScheduler {
     const model = options.model ?? (engine === launch.engine ? launch.model : undefined);
     const effort = options.effort ?? (engine === launch.engine ? launch.effort : undefined);
     const result = await this.cmdStart(lead.deviceId, lead.ref, String(run.lead_key) as CliSessionKey, {
-      engine, model, effort, title: task.title, body: this.decryptText(task.spec), role: task.role ?? worker.role,
-      in: launch.inTarget, after: this.parseJson<string[]>(task.after_json), goal: launch.goal, brief: launch.brief,
+      engine, model, effort, title: task.title, body: followUp?.body ?? this.decryptText(task.spec), role: task.role ?? worker.role,
+      in: launch.inTarget, after: this.parseJson<string[]>(task.after_json),
+      goal: followUp ? followUp.goal : launch.goal, brief: followUp ? followUp.brief : launch.brief,
     }, {
-      actor, runId, requestId, taskId, sourceName: workerName, sourceTaskId: String(task.id),
+      actor, runId, requestId, taskId, sourceName: workerName, sourceTaskId: String(task.id), sourceDispatchId: String(dispatch.id),
       worktree: launch.worktree, baseRef: worker.base_ref ? String(worker.base_ref) : null,
     });
     if (!result.ok) throw new CliOpError("conflict", result.error);
@@ -1301,7 +1321,8 @@ export class CliAgentTeamScheduler {
     const duplicate = this.store.transaction(() => {
       if (retry) {
         if (this.store.get("SELECT 1 FROM cli_team_tasks WHERE id=?", taskId)) return true;
-        if (this.failedWorkerTask(runId, retry.sourceName).task.id !== retry.sourceTaskId) {
+        const source = this.failedWorkerTask(runId, retry.sourceName);
+        if (source.task.id !== retry.sourceTaskId || source.dispatch.id !== retry.sourceDispatchId) {
           throw new CliOpError("conflict", "工人任务已更新");
         }
       }
@@ -1975,49 +1996,49 @@ export class CliAgentTeamScheduler {
     const needsFollowUp = Boolean(
       latestTask && (!latestDispatch || ["reported", "stopped", "failed"].includes(String(latestDispatch.status))),
     );
-    let followUp = false;
-    if (needsFollowUp) {
-      followUp = true;
-      this.reopenWorkerFollowUp(runId, workerId, String(worker.session_key), String(latestTask!.id), ts);
-    }
-
-    const leadEngine = this.hub.session(leadKey)?.engine;
-    const taskTitle = String(worker.title || workerName);
-    const followUpBrief = buildTeamTaskBrief({
-      title: taskTitle,
-      goal: asStr(args.goal, 400).trim() || undefined,
+    const spec: FollowUpSpec = {
+      body, goal: asStr(args.goal, 400).trim() || undefined,
       brief: asStr(args.brief ?? args.summary, 2000).trim() || undefined,
-      body,
+    };
+    const mailId = this.store.transaction(() => {
+      if (needsFollowUp) {
+        this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), ts, spec);
+      }
+
+      const leadEngine = this.hub.session(leadKey)?.engine;
+      const taskTitle = String(worker.title || workerName);
+      const followUpBrief = buildTeamTaskBrief({ title: taskTitle, ...spec });
+      return this.enqueueMail({
+        runId,
+        sender: "lead",
+        recipient: `worker:${workerId}`,
+        type: "message",
+        subject: needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`,
+        body,
+        payload: {
+          cardKind: "followup",
+          taskTitle,
+          assignee: workerName,
+          workerName,
+          targetLabel: workerName,
+          role: worker.role ? String(worker.role) : undefined,
+          ...(followUpBrief.goal ? { goal: followUpBrief.goal } : {}),
+          ...(followUpBrief.brief ? { brief: followUpBrief.brief } : {}),
+          actorEngine: leadEngine,
+          targetEngine: String(worker.engine),
+          targetSessionKey: String(worker.session_key),
+        },
+      });
     });
-    const mailId = this.enqueueMail({
-      runId,
-      sender: "lead",
-      recipient: `worker:${workerId}`,
-      type: "message",
-      subject: needsFollowUp ? `跟进要求 · ${taskTitle}` : `补充说明 · ${taskTitle}`,
-      body,
-      payload: {
-        cardKind: "followup",
-        taskTitle,
-        assignee: workerName,
-        workerName,
-        targetLabel: workerName,
-        role: worker.role ? String(worker.role) : undefined,
-        ...(followUpBrief.goal ? { goal: followUpBrief.goal } : {}),
-        ...(followUpBrief.brief ? { brief: followUpBrief.brief } : {}),
-        actorEngine: leadEngine,
-        targetEngine: String(worker.engine),
-        targetSessionKey: String(worker.session_key),
-      },
-    });
-    this.store.audit("team.send", "cli_team_worker", workerId, { actor: `team:${runId}:lead`, runId, workerName, followUp });
+    if (needsFollowUp) this.resumeWorkerFollowUp(runId, String(worker.session_key));
+    this.store.audit("team.send", "cli_team_worker", workerId, { actor: `team:${runId}:lead`, runId, workerName, followUp: needsFollowUp });
     this.notifyRun(runId);
 
     this.scheduleDeliveryScan();
     return {
       ok: true,
-      text: `已把${followUp ? "跟进任务" : "消息"}交给 ${workerName}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`,
-      data: { mailId, worker: workerName, followUp },
+      text: `已把${needsFollowUp ? "跟进任务" : "消息"}交给 ${workerName}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`,
+      data: { mailId, worker: workerName, followUp: needsFollowUp },
     };
   }
 
@@ -3980,27 +4001,29 @@ export class CliAgentTeamScheduler {
     this.stoppedTimers.delete(workerId);
   }
 
-  private reopenWorkerFollowUp(runId: string, workerId: string, sessionKey: string, taskId: string, ts: number): void {
+  private reopenWorkerFollowUp(runId: string, workerId: string, taskId: string, ts: number, spec: FollowUpSpec): void {
     const dispatchId = id();
-    this.store.transaction(() => {
-      this.store.run("UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=?", ts, workerId);
-      this.store.run("UPDATE cli_team_tasks SET status='running', rounds=rounds+1, updated_at=? WHERE id=?", ts, taskId);
-      this.store.insert("cli_team_dispatches", {
-        id: dispatchId,
-        task_id: taskId,
-        worker_id: workerId,
-        start_op_id: null,
-        retry_of: null,
-        failures: 0,
-        status: "running",
-        nudged_turn: null,
-        last_action_turn: null,
-        created_at: ts,
-        updated_at: ts,
-        settled_at: null,
-      });
-      this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+    this.store.run("UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=?", ts, workerId);
+    this.store.run("UPDATE cli_team_tasks SET status='running', rounds=rounds+1, updated_at=? WHERE id=?", ts, taskId);
+    this.store.insert("cli_team_dispatches", {
+      id: dispatchId,
+      task_id: taskId,
+      worker_id: workerId,
+      start_op_id: null,
+      retry_of: null,
+      followup_spec: this.store.encrypt(JSON.stringify(spec)),
+      failures: 0,
+      status: "running",
+      nudged_turn: null,
+      last_action_turn: null,
+      created_at: ts,
+      updated_at: ts,
+      settled_at: null,
     });
+    this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+  }
+
+  private resumeWorkerFollowUp(runId: string, sessionKey: string) {
     // If the worker's workbench queue was paused by a prior stop, resume it so the new follow-up can deliver.
     const queue = this.workbench.queueForSessionKey(sessionKey);
     if (queue?.paused && queue.pauseReason === "stopped") {

@@ -641,7 +641,14 @@ final class CliBoardTests: XCTestCase {
             requestKind: .permission,
             tool: "Bash"
         )
+        let legacy = [item.id: CliBoardWaitingSnooze.Entry(until: now + 1_000, sig: item.text)]
+        let storageKey = CliBoardWaitingSnooze.storageKey(scope: "core-a")
+        defaults.set(try? JSONEncoder().encode(legacy), forKey: storageKey)
+        XCTAssertTrue(CliBoardWaitingSnooze.load(from: defaults, scope: "core-a", now: now).isEmpty)
+        XCTAssertNil(defaults.object(forKey: storageKey))
         let snoozed = CliBoardWaitingSnooze.snooze(item, in: [:], now: now)
+        XCTAssertEqual(snoozed[item.id]?.sig.count, 64)
+        XCTAssertFalse(CliBoardWaitingSnooze.signature(for: item).contains(item.text))
         CliBoardWaitingSnooze.save(snoozed, to: defaults, scope: "core-a", now: now)
 
         let loadedA = CliBoardWaitingSnooze.load(from: defaults, scope: "core-a", now: now + 1_000)

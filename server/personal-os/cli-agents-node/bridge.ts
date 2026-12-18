@@ -4103,7 +4103,7 @@ export class CliAgentBridge {
   private async opGit(args: CliOpArgs["git"]): Promise<unknown> {
     const row = this.session(args.ref);
     if (args.action === "worktree") return this.git.worktree(row.cwd, args.branch, args.requestId, { platform: this.platform });
-    return this.git.info(row.cwd);
+    return this.git.info(row.cwd, args.base);
   }
 
   /** Every listed session, newest first, hidden and archived ones included: the

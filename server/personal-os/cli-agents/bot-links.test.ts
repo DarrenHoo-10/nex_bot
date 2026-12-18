@@ -387,6 +387,7 @@ describe("dispatches", () => {
     const k1 = d1.key("s1");
     const wakes = () => f.app.store.all("SELECT * FROM agent_messages WHERE source_key LIKE 'cli-dispatch:%'");
 
+    d1.git = { source: "worktree", head: "abc1234", files: [], added: 0, removed: 0 };
     f.fake.scripts.push(f.tool("d-send", { action: "cli.send", key: k1, text: "修复解析器的空行问题", title: "修解析器", doneWhen: ["单测通过"] }), f.say("已派出"));
     const taskId = await f.chat(a, "让会话修解析器", "dispatch-1");
     const dispatchId = String(f.result("d-send").dispatchId);
@@ -407,7 +408,9 @@ describe("dispatches", () => {
       { kind: "user", id: "u1", ts: end - 12_000, text: "修复解析器的空行问题" },
       { kind: "assistant", id: "a1", ts: end, text: "已修复空行问题，单测全部通过" },
     ];
-    d1.git = { source: "worktree", files: ["private-name.ts"], added: 9, removed: 4, branch: "fix/parser" };
+    expect(f.dispatch(dispatchId)?.git_base).toBe("abc1234");
+    d1.git = { source: "worktree", files: ["private-name.ts"], fileCount: 1, untracked: 1,
+      added: 0, removed: 0, committed: { files: 2, added: 9, removed: 4 }, branch: "fix/parser" };
     d1.turn("s1", 1, "end", end);
     await until(() => f.dispatch(dispatchId)?.status === "reviewing", "reviewing");
     expect(f.dispatch(dispatchId)).toMatchObject({ result_turn: 1, result_reason: "end", result_text: "已修复空行问题，单测全部通过", delivered_at: null });
@@ -431,7 +434,8 @@ describe("dispatches", () => {
     expect(f.app.store.all("SELECT id FROM conversation_inputs WHERE client_message_id LIKE 'cli-dispatch:%'")).toHaveLength(1);
     const woken = f.fake.requests.find((request) => request.body.includes("Agent 会话「修解析器」这一轮已结束（完成）。"));
     expect(woken?.body).toContain("已修复空行问题，单测全部通过");
-    expect(woken?.body).toContain("Core 记录：本轮用时 12 秒 · 会话工作目录改动 1 个文件 +9/-4（分支 fix/parser）");
+    expect(d1.ops("git").at(-1)?.args.base).toBe("abc1234");
+    expect(woken?.body).toContain("Core 记录：本轮用时 12 秒 · 会话工作目录（分支 fix/parser）（自派活基线 abc1234 起）已提交 2 文件 +9/-4 · 未提交 0 文件 +0/-0 · 未跟踪 1 文件（不计行数）");
     expect(woken?.body).not.toContain("private-name.ts");
     expect(woken?.body).toContain("- 单测通过");
     expect(woken?.body).toContain("还可返工 2 次");
@@ -1081,6 +1085,20 @@ describe("scheduling fixes and directory isolation", () => {
     expect(f.dispatch(id6)?.result_text).toBe("普通完成");
     await f.idle(a);
 
+    fast.cancelDispatch({ id: id6 });
+    // A later team event is not proof that this dispatch's own prompt was ever delivered.
+    const unverified = await fast.send(caller(a), k6, { text: "新一轮的派活", title: "检查归属" }, deliver);
+    insertRun("unrelated-finish", k6, "finished", { summary: "不应验收", finishedAt: Date.now() });
+    d1.readItems["claude:s6"] = [
+      { kind: "user", id: "team-only", ts: Date.now(), text: "[NexAgent] You have 1 new team message" },
+      { kind: "assistant", id: "wrong-result", ts: Date.now(), text: "协作回复" },
+    ];
+    const readCount = d1.ops("read").length;
+    d1.turn("s6", 2);
+    await until(() => d1.ops("read").length > readCount, "checked team-only transcript");
+    await wait(100);
+    expect(f.dispatch(String(unverified.dispatchId))?.status).toBe("running");
+
     // 6. close() unsubscribes from hub.onTeam.
     fast.close();
     const afterClose = Date.now();
@@ -1432,21 +1450,26 @@ describe("PR #33 residual fixes", () => {
     expect(f.dispatch(id2)?.status).toBe("running");
     expect(d1.ops("read").some((op) => op.args?.ref === "claude:s2" && typeof op.args?.before === "string")).toBe(true);
 
-    // 3. Tool items exceeding the page cap with no user message: stays pending recovery, does NOT collect, respects cap.
+    // 3. Continue at the saved cursor after a bounded burst, even without another list delta.
     const k3 = d1.key("s3");
     const r3 = await fast.send(caller(a), k3, { text: "超页数上限", title: "超上限" }, deliver);
     const id3 = String(r3.dispatchId);
     const base3 = Date.now() - 20_000;
     const readsBeforeCap = d1.ops("read").filter((op) => op.args?.ref === "claude:s3").length;
     d1.readItems["claude:s3"] = [
+      { kind: "user", id: "u-cap", ts: base3 - 1, text: "超页数上限" },
       ...makeTools("cap", TRANSCRIPT_VERIFY_MAX_PAGES * 40 + 20, base3),
       { kind: "assistant", id: "a-cap", ts: base3 + 10_000, text: "找不到用户边界的回复" },
     ];
+    f.fake.scripts.push(f.say("收到长任务结果"));
     d1.turn("s3", 1);
     await wait(160);
     expect(f.dispatch(id3)?.status).toBe("running");
     const readsForCap = d1.ops("read").filter((op) => op.args?.ref === "claude:s3").length - readsBeforeCap;
     expect(readsForCap).toBe(TRANSCRIPT_VERIFY_MAX_PAGES);
+    await until(() => f.dispatch(id3)?.status === "reviewing", "continued older pages");
+    expect(d1.ops("read").filter(op => op.args?.ref === "claude:s3").length - readsBeforeCap).toBe(TRANSCRIPT_VERIFY_MAX_PAGES + 1);
+    await f.idle(a);
 
     // 4. Empty transcript page: stays running (pending recovery), never enters reviewing.
     const k4 = d1.key("s4");
@@ -1796,7 +1819,8 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
         DROP TABLE IF EXISTS cli_session_attention;
         DROP INDEX IF EXISTS cli_agent_ops_session;
         -- Retain 100–102 and their unrelated tables and columns from the fixture.
-        DELETE FROM schema_migrations WHERE version IN (97,98,99,103);
+        ALTER TABLE cli_team_dispatches DROP COLUMN followup_spec;
+        DELETE FROM schema_migrations WHERE version IN (97,98,99,103,104);
       `);
       preStore.db.exec(preMergeBotLinkSchema);
       preStore.insert("schema_migrations", { version: 97, checksum: hash(preMergeBotLinkSchema), applied_at: at });
@@ -1830,6 +1854,7 @@ CREATE INDEX IF NOT EXISTS cli_session_attention_scope ON cli_session_attention(
 
     // bot_cli_dispatches has all three new columns and preserves existing rows.
     const cols = new Set(preStore.all("PRAGMA table_info(bot_cli_dispatches)").map((c) => String(c.name)));
+    expect(cols.has("git_base")).toBe(true);
     expect(cols.has("prompt_hash")).toBe(true);
     expect(cols.has("delivery_task_id")).toBe(true);
     expect(cols.has("delivery_attempts")).toBe(true);

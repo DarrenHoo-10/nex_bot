@@ -54,11 +54,7 @@ export async function createWorkspaceService(options: AppOptions) {
   function installChannels(app:App) {
     app.wecom.otherWorkspaces = () => apps().filter(other => other !== app).map(other => other.wecom);
     // A device signing into a different account after an offline logout must stop receiving the old account's alerts.
-    if (app.push) app.push.onRegistered = (tokenHash, deviceId) => {
-      for (const other of apps()) if (other !== app) {
-        other.store.run("DELETE FROM apns_devices WHERE token_hash=? AND device_id=?", tokenHash, deviceId);
-      }
-    };
+    if (app.push) app.push.otherWorkspaces = () => apps().filter(other => other !== app).map(other => other.store);
     feishuRouter.install(app);
     app.setFeishuAccounts((action,data)=> action==='list'?feishuRouter.appsFor(app):action==='bind'?feishuRouter.startBinding(app,data):action==='unbind'?feishuRouter.unbind(app,data):feishuRouter.claim(app,data));
   }

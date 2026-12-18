@@ -271,7 +271,12 @@ describe("waiting snooze helpers", () => {
     expect(waitingSnoozeStorageKey()).toBe(BOARD_WAITING_SNOOZE_KEY);
 
     const snoozed = snoozeWaitingItem({}, item, now);
+    storage.setItem(keyA, JSON.stringify({ old: { until: now + 1000, sig: "old plaintext" } }));
+    expect(readWaitingSnoozes(keyA, now, storage)).toEqual({});
+    expect(storage.getItem(keyA)).toBeNull();
     writeWaitingSnoozes(keyA, snoozed, now, storage);
+    expect(snoozed[item.id]?.sig).toMatch(/^[a-f0-9]{64}$/);
+    expect(storage.getItem(keyA)).not.toContain(item.text);
 
     expect(isWaitingSnoozed(item, readWaitingSnoozes(keyA, now + 1_000, storage), now + 1_000)).toBe(true);
     expect(visibleWaitingItems([item], readWaitingSnoozes(keyA, now + BOARD_SNOOZE_MS - 1, storage), now + BOARD_SNOOZE_MS - 1)).toEqual([]);

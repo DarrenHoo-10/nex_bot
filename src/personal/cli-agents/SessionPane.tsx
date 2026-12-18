@@ -86,6 +86,7 @@ export interface SessionPaneProps extends DispatchActions {
   onTeamCancel?(runId: string): Promise<void>;
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
   onTeamRetryWorker?: TeamPanelProps["onRetryWorker"];
+  permissionDetail?: TeamPanelProps["permissionDetail"];
   onTeamAnswer?: TeamPanelProps["onAnswer"];
   workspaceTelemetry?: WorkspaceTelemetryState;
   companionsEnabled?: boolean;
@@ -102,7 +103,7 @@ export interface SessionPaneProps extends DispatchActions {
 const NO_REQUESTS: readonly RequestRecord[] = [];
 export { settlePending, type PendingSend };
 
-export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+export function SessionPane({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, back, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onFork, onForkTakeover, onBranchReply, onSideOpen, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, workspaceTelemetry, companionsEnabled, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -746,6 +747,7 @@ export function SessionPane({ session, device, stream, attention, bots, onOpenBo
               onStopWorker={onTeamStopWorker ?? (async () => {})}
               onRetryWorker={onTeamRetryWorker}
               onAnswer={onTeamAnswer}
+              permissionDetail={permissionDetail}
               device={device}
             />
           </div>

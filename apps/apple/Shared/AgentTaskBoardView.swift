@@ -286,6 +286,7 @@ struct AgentTaskBoardView: View {
 
     private func waitingRow(_ item: CliBoardWaitingItem) -> some View {
         let expanded = expandedWaiting.contains(item.id)
+        let detail = item.requestId.flatMap { model.permissionDetail(item.sessionKey, $0) }
         let titleText = waitingTitle(for: item)
         let relative = CliBoard.relativeTime(item.since, now: nowMs)
         let busyKey = busyWaiting[item.id]
@@ -357,8 +358,13 @@ struct AgentTaskBoardView: View {
                 .accessibilityLabel(expanded ? "收起内容" : "展开内容")
             }
 
+            if expanded, item.isPermissionRequest, let detail {
+                Text(detail).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 6) {
-                if item.isPermissionRequest {
+                if item.isPermissionRequest && detail != nil && !expanded {
+                    waitingActionButton("查看详情", tone: .neutral) { expandedWaiting.insert(item.id) }
+                } else if item.isPermissionRequest && detail != nil {
                     waitingActionButton(busyKey == "allow" ? "允许中…" : "允许", tone: .primary, disabled: isBusy) {
                         answerWaiting(item, decision: .allow, busyKey: "allow")
                     }
@@ -380,7 +386,7 @@ struct AgentTaskBoardView: View {
                         onOpenSession(item.sessionKey)
                     }
                 } else {
-                    waitingActionButton(item.isSecretRequest ? "去处理" : "去回复", tone: .neutral) {
+                    waitingActionButton(item.isSecretRequest || item.isPermissionRequest ? "去处理" : "去回复", tone: .neutral) {
                         onOpenSession(item.sessionKey)
                     }
                 }

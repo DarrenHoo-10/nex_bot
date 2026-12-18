@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Agent area phase 3: Task overview ("任务") models, lossy wire decoders and pure helpers.
@@ -632,11 +633,13 @@ public enum CliBoardWaitingSnooze {
             item.text,
             String(item.since),
         ]
-        return parts.joined(separator: "\u{1E}")
+        let data = (try? JSONEncoder().encode(parts)) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     public static func prune(_ entries: [String: Entry], now nowMs: Int) -> [String: Entry] {
-        var live = entries.filter { !$0.key.isEmpty && $0.value.until > nowMs }
+        var live = entries.filter { !$0.key.isEmpty && $0.value.until > nowMs &&
+            $0.value.sig.utf8.count == 64 && $0.value.sig.allSatisfy(\.isHexDigit) }
         if live.count > maxEntries {
             let kept = live.sorted { $0.value.until > $1.value.until }.prefix(maxEntries)
             live = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })

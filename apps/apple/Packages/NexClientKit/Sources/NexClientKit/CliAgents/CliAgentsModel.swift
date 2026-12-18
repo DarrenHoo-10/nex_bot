@@ -1965,6 +1965,12 @@ public final class CliAgentsModel {
         try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
     }
 
+    public func permissionDetail(_ key: CliSessionKey, _ id: String) -> String? {
+        let card = requests.pending(key, now: now).first { $0.view.id == id && $0.view.kind == .permission }
+        guard let detail = card?.view.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty else { return nil }
+        return detail
+    }
+
     public func answerTeamPermission(key: CliSessionKey, id: String, decision: CliDecision) async throws {
         try await submitAnswer(key: key, id: id, decision: decision, answers: nil, always: false)
     }
