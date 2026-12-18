@@ -79,6 +79,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.OutputStream
@@ -176,6 +177,12 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     private var pendingBot: String? = null
     private var loaded = false
     private var bridgePort: WebMessagePort? = null
+    private data class OutboundFrame(val kind: String, val id: String, val type: String, val data: String)
+    private val frameLock = Any()
+    private val pendingFrames = ArrayList<OutboundFrame>()
+    private var flushScheduled = false
+    private var flushImmediateScheduled = false
+    @Volatile private var frameFlushJob: Job? = null
     private data class Save(val id: String, val write: (OutputStream) -> Unit, val discard: () -> Unit = {})
     private var preparingDownload = false
     private var save: Save? = null
@@ -361,11 +368,18 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                         "html" -> "text/html"; "js", "mjs" -> "application/javascript"; "css" -> "text/css"
                         "svg" -> "image/svg+xml"; "png" -> "image/png"; "webp" -> "image/webp"; else -> "application/octet-stream"
                     }
-                    response(200, mime, context.assets.open("workspace/$asset"), path == "/html-preview.html")
+                    val cacheControl = when {
+                        path.startsWith("/assets/") -> "private, max-age=31536000, immutable"
+                        path.startsWith("/companions/") || path.startsWith("/brand/") || path == "/feishu-logo.png" -> "private, max-age=86400"
+                        else -> "no-store"
+                    }
+                    val encoding = if (mime.startsWith("text/") || mime == "application/javascript" || mime == "image/svg+xml") "UTF-8" else null
+                    response(200, mime, context.assets.open("workspace/$asset"), path == "/html-preview.html", cacheControl, encoding)
                 } catch (_: Exception) { response(404, "text/plain", ByteArrayInputStream(ByteArray(0))) }
             }
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (url != "$origin/index.html" || view == null) return
+                clearPendingFrames()
                 bridgePort?.close()
                 cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false) // the new page knows none of the old ids
                 val channel = view.createWebMessageChannel()
@@ -395,8 +409,15 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     }
     init { updater.start(scope) }
 
-    private fun response(code: Int, mime: String, stream: java.io.InputStream, preview: Boolean = false) = WebResourceResponse(mime, "UTF-8", code, if (code == 200) "OK" else "Blocked", mapOf(
-        "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
+    private fun response(
+        code: Int,
+        mime: String,
+        stream: java.io.InputStream,
+        preview: Boolean = false,
+        cacheControl: String = "no-store",
+        encoding: String? = "UTF-8",
+    ) = WebResourceResponse(mime, encoding, code, if (code == 200) "OK" else "Blocked", mapOf(
+        "Cache-Control" to cacheControl, "X-Content-Type-Options" to "nosniff",
         "Content-Security-Policy" to if (preview) "sandbox allow-scripts" else "default-src 'self'; script-src 'self' $THEME_BOOT_CSP_HASH; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'",
     ), stream)
 
@@ -420,17 +441,71 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         return true
     }
 
+    private fun clearPendingFrames() {
+        val job = synchronized(frameLock) {
+            pendingFrames.clear()
+            flushScheduled = false
+            flushImmediateScheduled = false
+            frameFlushJob.also { frameFlushJob = null }
+        }
+        job?.cancel()
+    }
+    private fun postToPage(payload: String) {
+        if (closed) return
+        val port = bridgePort ?: return
+        runCatching { port.postMessage(WebMessage(payload)) }
+    }
+    private fun flushFrames() {
+        val batch = synchronized(frameLock) {
+            flushScheduled = false
+            flushImmediateScheduled = false
+            frameFlushJob = null
+            if (pendingFrames.isEmpty()) return
+            ArrayList(pendingFrames).also { pendingFrames.clear() }
+        }
+        if (closed || bridgePort == null) return
+        val items = JSONArray()
+        for (frame in batch) {
+            items.put(JSONArray().put(frame.kind).put(frame.id).put(frame.type).put(frame.data))
+        }
+        postToPage(JSONObject().put("k", "b").put("m", items).toString())
+    }
+    private fun enqueueFrame(kind: String, id: String, type: String, data: String, immediate: Boolean) {
+        if (closed) return
+        var launchImmediate = false
+        var launchDelayed = false
+        synchronized(frameLock) {
+            pendingFrames.add(OutboundFrame(kind, id, type, data))
+            if (immediate || pendingFrames.size >= 64) {
+                if (!flushImmediateScheduled) {
+                    flushImmediateScheduled = true
+                    flushScheduled = true
+                    launchImmediate = true
+                }
+            } else if (!flushScheduled) {
+                flushScheduled = true
+                launchDelayed = true
+            }
+        }
+        if (launchImmediate) {
+            frameFlushJob?.cancel()
+            frameFlushJob = scope.launch { flushFrames() }
+        } else if (launchDelayed) {
+            frameFlushJob = scope.launch {
+                delay(16)
+                flushFrames()
+            }
+        }
+    }
     private fun reply(id: String, result: JSONObject) {
-        if (!closed) web.evaluateJavascript("window.__nexReply?.(${JSONObject.quote(id)},$result)", null)
+        postToPage(JSONObject().put("k", "r").put("i", id).put("v", result).toString())
     }
     private fun event(id: String, type: String, data: String = "") {
-        if (!closed) web.evaluateJavascript("window.__nexEvent?.(${JSONObject.quote(id)},${JSONObject.quote(type)},${JSONObject.quote(data)})", null)
+        enqueueFrame("e", id, type, data, immediate = type != "delta")
     }
-    /** Frames arrive on OkHttp threads; the WebView is only touched from the main one. */
+    /** Frames arrive on OkHttp threads; coalesce bursts and post over the WebMessagePort on the main thread. */
     private fun streamEvent(id: String, type: String, data: String = "") {
-        scope.launch {
-            if (!closed) web.evaluateJavascript("window.__nexStream?.(${JSONObject.quote(id)},${JSONObject.quote(type)},${JSONObject.quote(data)})", null)
-        }
+        enqueueFrame("s", id, type, data, immediate = type == "open" || type == "close")
     }
     private fun cachedImage(path: String): WorkspaceTransport.Reply {
         val directory = if (WorkspaceTransport.isCliImage(path)) imageDir else File(imageDir, "chat-${repository.imagePrivacyEpoch}")
@@ -440,14 +515,14 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
     private fun request(id: String, path: String, method: String, body: String) {
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
+                val payload = withContext(Dispatchers.IO) {
                     val route = path.substringBefore('?')
                     val query = path.substringAfter('?', "")
                     val compact = method == "GET" && (WorkspaceTransport.isCliImagePreview(route, query) || WorkspaceTransport.isCompactAttachment(route, query))
                     val response = if (compact) cachedImage(route) else transport.request(path, method, body)
                     val preview = compact || (method == "GET" && WorkspaceTransport.isAttachmentPreview(route, query))
                     val mime = response.contentType.substringBefore(';').trim()
-                    if (method == "GET" && WorkspaceTransport.isFileRaw(route) && response.status == 200) {
+                    val result = if (method == "GET" && WorkspaceTransport.isFileRaw(route) && response.status == 200) {
                         if (response.body.size <= 8 * 1024 * 1024) JSONObject().put("status", 200).put("mime", "application/octet-stream")
                             .put("binary", Base64.encodeToString(response.body, Base64.NO_WRAP))
                         else JSONObject().put("status", 413)
@@ -456,8 +531,9 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
                             .put("binary", Base64.encodeToString(response.body, Base64.NO_WRAP))
                         else JSONObject().put("status", 413)
                     } else JSONObject().put("status", response.status).put("body", response.body.toString(Charsets.UTF_8))
+                    JSONObject().put("k", "r").put("i", id).put("v", result).toString()
                 }
-                reply(id, result)
+                postToPage(payload)
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 reply(id, JSONObject().put("error", failure.message ?: "连接失败"))
@@ -756,6 +832,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         if (!microphonePromptInFlight) discardMicrophoneRequest()
         streams.values.forEach { it.cancel() }; streams.clear()
         cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = true)
+        flushFrames()
         web.onPause(); web.pauseTimers()
     }
     fun resume() {
@@ -775,7 +852,7 @@ internal class AndroidWorkspace(private val context: Context, private val reposi
         subscriptions.keys.toList().forEach(::startStream)
         web.evaluateJavascript("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('online'))", null)
     }
-    fun close() { closed = true; microphonePromptInFlight = false; microphoneActionIds.clear(); discardMicrophoneRequest(); setContentProtection(false); (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, systemDark()) }; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
+    fun close() { closed = true; clearPendingFrames(); microphonePromptInFlight = false; microphoneActionIds.clear(); discardMicrophoneRequest(); setContentProtection(false); (context as? ComponentActivity)?.let { applyWorkspaceSystemBars(it, systemDark()) }; exitFullscreen(); transport.clearAssets(); cliStream.closeAll(CliStreamRelay.CLOSE_GOING_AWAY, report = false); bridgePort?.close(); updater.stop(); scope.cancel(); fileCallback?.onReceiveValue(null); save?.discard(); save = null; web.resumeTimers(); web.stopLoading(); web.destroy() }
 }
 
 private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()

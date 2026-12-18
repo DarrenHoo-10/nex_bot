@@ -2558,6 +2558,29 @@
   }
 
   /* ---------- 9. Mobile Viewport Polish ---------- */
+  /* Android WebView: avoid full-screen blur/SVG-noise compositing and residual backdrop-filter passes. */
+  html[data-platform="android"] .workspace-stage > .app.rk-workspace::before,
+  html[data-platform="android"] .workspace-stage > .app.rk-workspace::after {
+    display: none;
+  }
+  html[data-platform="android"] .rk-workspace .glass,
+  html[data-platform="android"] .rk-workspace .scroll-pill,
+  html[data-platform="android"] .rk-workspace .modal-backdrop,
+  html[data-platform="android"] .rk-workspace :is(.account-menu, .composer-popover, .composer-menu, .model-picker-popover, .modal) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  html[data-platform="android"] .rk-workspace .composer.glass,
+  html[data-platform="android"] .rk-workspace .scroll-pill {
+    background: var(--card);
+  }
+  html[data-platform="android"] .rk-workspace :is(.contact-sidebar, .inspector.ds-drawer) {
+    background: var(--drawer-surface);
+  }
+  html[data-platform="android"] .rk-workspace .hero-halo::before {
+    animation: none;
+    filter: none;
+  }
   @media (max-width: 1040px) {
     .rk-workspace .inspector.ds-drawer {
       background: var(--drawer-surface);
@@ -2568,6 +2591,16 @@
   @media (max-width: 720px) {
     .rk-workspace .contact-sidebar {
       background: var(--drawer-surface);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+    .rk-workspace .composer.glass {
+      background: var(--card);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+    .rk-workspace .scroll-pill {
+      background: var(--card);
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
     }

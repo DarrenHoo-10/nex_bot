@@ -8,7 +8,7 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicContextSubtitle, type FinanceTopic } from './FinanceTopics';
 import { universalActions } from '../../shared/personal-capabilities';
-import { createContext, lazy, memo, startTransition, Suspense, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
+import { createContext, lazy, memo, startTransition, Suspense, useMemo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode, type RefObject } from "react";
 import { BOTTOM_FOLLOW_THRESHOLD, useTranscriptScroll } from "../lib/bottom-follow";
 import Markdown, { type ExtraProps } from "react-markdown";
 import type { ComponentProps } from "react";
@@ -356,6 +356,97 @@ function NexBotProcessingRow({ bot, bots, phrase }: { bot?: RecordRow; bots: Rec
   );
 }
 
+interface DraftStore {
+  get: () => string;
+  hasText: () => boolean;
+  set: (update: string | ((current: string) => string)) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+function createDraftStore(): DraftStore {
+  let value = "";
+  const listeners = new Set<() => void>();
+  return {
+    get: () => value,
+    hasText: () => Boolean(value.trim()),
+    set: (update) => {
+      const next = typeof update === "function" ? update(value) : update;
+      if (next === value) return;
+      value = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+function AgentSendAction({ store, showStop, stopDisabled, sendDisabled, hasPayload, onStop }: {
+  store: DraftStore; showStop: boolean; stopDisabled: boolean; sendDisabled: boolean; hasPayload: boolean; onStop: () => void;
+}) {
+  const hasText = useSyncExternalStore(store.subscribe, store.hasText);
+  return showStop && !hasText
+    ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={stopDisabled} onClick={onStop}><Square size={12} fill="currentColor" strokeWidth={0}/></button>
+    : <button className="send" aria-label="发送消息" disabled={sendDisabled || (!hasText && !hasPayload)} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>;
+}
+function AgentComposerForm({ store, composerRef, peers, allBots, layoutKey, running, placeholder, onChange, onPaste, onSubmit, onDragOver, onDrop, fileInput, beforeField, afterField }: {
+  store: DraftStore; composerRef: RefObject<HTMLTextAreaElement | null>; peers: RecordRow[]; allBots: RecordRow[]; layoutKey: string;
+  running: boolean; placeholder: string; onChange: (value: string) => void; onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
+  onSubmit: (event: FormEvent) => void; onDragOver: (event: DragEvent<HTMLFormElement>) => void; onDrop: (event: DragEvent<HTMLFormElement>) => void;
+  fileInput: ReactNode; beforeField: ReactNode; afterField: ReactNode;
+}) {
+  const draft = useSyncExternalStore(store.subscribe, store.get);
+  const [atState, setAtState] = useState({ forDraft: "", index: 0, dismissed: false });
+  const atIndex = atState.forDraft === draft ? atState.index : 0;
+  const atDismissed = atState.forDraft === draft && atState.dismissed;
+  const imeEndedAt = useRef(0);
+  const lastWidthRef = useRef(-1);
+  const mountedDraftRef = useRef(false);
+  const fit = useCallback(() => {
+    const field = composerRef.current;
+    if (!field) return;
+    field.style.height = "auto";
+    if (field.scrollHeight > 0) field.style.height = `${Math.min(140, field.scrollHeight)}px`;
+  }, [composerRef]);
+  // Keep ResizeObserver and resize listeners across keystrokes instead of rebuilding them per character.
+  useLayoutEffect(() => {
+    const field = composerRef.current;
+    if (!field) return;
+    lastWidthRef.current = field.parentElement?.clientWidth ?? -1;
+    fit();
+    const onParentResize = () => {
+      const width = field.parentElement?.clientWidth ?? -1;
+      if (width > 0 && width === lastWidthRef.current) return;
+      lastWidthRef.current = width;
+      fit();
+    };
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onParentResize) : null;
+    if (observer && field.parentElement) observer.observe(field.parentElement);
+    window.addEventListener("resize", fit);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", fit); };
+  }, [composerRef, fit, layoutKey]);
+  useLayoutEffect(() => {
+    if (!mountedDraftRef.current) { mountedDraftRef.current = true; return; }
+    fit();
+  }, [draft, fit]);
+  const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
+  const matchingPeers = atMatch && !atDismissed ? peers.filter((p) => str(p.name).toLowerCase().includes(atMatch[1].toLowerCase())) : [];
+  const applyMention = (name: string) => {
+    const next = draft.replace(/@([^\s@]*)$/, `@${name} `);
+    setAtState({ forDraft: next, index: 0, dismissed: true });
+    onChange(next);
+    composerRef.current?.focus();
+  };
+  return <>
+    {matchingPeers.length > 0 ? <div className="at-menu" role="listbox" aria-label="提及同伴 Agent">{matchingPeers.map((peer, index) => <button type="button" key={str(peer.id)} className={index === atIndex ? "selected" : ""} onMouseDown={(e) => { e.preventDefault(); applyMention(str(peer.name)); }}><Avatar bot={peer} allBots={allBots} size={28}/><div><strong>@{peer.name}</strong><span>{str(peer.instructions) || "同伴 Agent"}</span></div></button>)}</div> : null}
+    {fileInput}
+    <form className="composer conversation-input message-composer glass" data-running={running ? "1" : undefined} onSubmit={onSubmit} onDragOver={onDragOver} onDrop={onDrop}>
+      {beforeField}
+      <textarea ref={composerRef} aria-label="发送给 Agent 的消息" placeholder={placeholder} value={draft} onChange={(e) => onChange(e.target.value)} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={onPaste} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtState({ forDraft: draft, index: (atIndex + 1) % matchingPeers.length, dismissed: false }); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtState({ forDraft: draft, index: (atIndex - 1 + matchingPeers.length) % matchingPeers.length, dismissed: false }); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtState({ forDraft: draft, index: 0, dismissed: true }); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
+      {afterField}
+    </form>
+  </>;
+}
+
 export function AgentDesktop() {
   const { status: accountStatus, logout } = useAccount();
   if (accountStatus?.sessionId && !localCacheScope()) restoreLocalCacheScope(accountStatus.sessionId);
@@ -581,7 +672,7 @@ export function AgentDesktop() {
   };
   const expandPasteCard = (card: PastedTextCard) => {
     const el = composerRef.current;
-    const currentText = drafts.current.get(draftKey) ?? draft;
+    const currentText = drafts.current.get(draftKey) ?? draftStore.get();
     const nextText = insertPasteCardIntoText(
       currentText,
       card.content,
@@ -646,10 +737,10 @@ export function AgentDesktop() {
   const [optimisticMediaById, setOptimisticMediaById] = useState<Map<string, MessageImage[]>>(() => new Map());
   const [streaming, setStreaming] = useState<Array<{ taskId: string; text: string }>>([]);
   const [sendPinNonce, setSendPinNonce] = useState(0);
-  const [draft, setDraft] = useState(""), [search, setSearch] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  const draftStore = useMemo(createDraftStore, []), setDraft = draftStore.set;
+  const [search, setSearch] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [sendingBotId, setSendingBotId] = useState<string>();
   const [connected, setConnected] = useState(true), [detail, setDetail] = useState(() => window.innerWidth > 1040), [tab, setTab] = useState("profile"), [dialog, setDialog] = useState<ReactNode>(null);
-  const imeEndedAt = useRef(0);
   const [modelChooserOpen, setModelChooserOpen] = useState(false);
   const currentModelStatus = state ? resolveModelStatus(state, bot ? str(bot.id) : undefined) : undefined;
   const modelReady = currentModelStatus?.ready ?? false;
@@ -663,7 +754,7 @@ export function AgentDesktop() {
   const [showScrollPill, setShowScrollPill] = useState(false);
   const [newBelowCount, setNewBelowCount] = useState(0);
   const [unreadAnchor, setUnreadAnchor] = useState<{ key: string; kind: UnreadJumpTarget["kind"]; id: string }>();
-  const [memoryNotice, setMemoryNotice] = useState<MemoryUpdateNotice | null>(null), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<ChatPreviewTarget>();
+  const [memoryNotice, setMemoryNotice] = useState<MemoryUpdateNotice | null>(null), [preview, setPreview] = useState<ChatPreviewTarget>();
   const chatVisible = page === "agent" && !jobView;
   const hasUnfinishedReply = useRef(false);
   hasUnfinishedReply.current = chatVisible && !!state?.tasks.some(task => task.bot_id === botId && task.origin === "owner" && !terminal.includes(str(task.status)));
@@ -1528,7 +1619,7 @@ export function AgentDesktop() {
   const closeFilePreview = useCallback(() => setPreview(undefined), []);
   const run = useCallback(async (operation: () => Promise<unknown>) => { setBusy(true); setError(""); try { await operation(); await reload(); } catch (e) { setError(userErrorText(e, "操作失败")); } finally { setBusy(false); } }, [reload]);
   const loadSkills = useCallback(async (signal: AbortSignal) => (await api<SkillCatalog>("agents/skills", undefined, signal)).skills, []);
-  const changeDraft = useCallback((value: string) => { setDraft(value); drafts.current.set(draftKey, value); setAtDismissed(false); setAtIndex(0); }, [draftKey]);
+  const changeDraft = useCallback((value: string) => { setDraft(value); drafts.current.set(draftKey, value); }, [setDraft, draftKey]);
   const copyText = useCallback(async (id: string, value: string) => { if (await writeCopyText(value) !== "copied") return; setCopiedId(id); setTimeout(() => setCopiedId((current) => current === id ? "" : current), 1800); }, []);
   const deleteMessageImage = useCallback(async (messageId: string, image: MessageImage) => {
     await api("agents/messages/image/delete", { botId, messageId, attachmentId: image.id });
@@ -1573,7 +1664,7 @@ export function AgentDesktop() {
   askHandlers.current = { answerAsk, connectAsk };
   const askActions = useMemo<AskActions>(() => ({ answer: (text, card) => askHandlers.current.answerAsk(text, card), connect: (tool) => askHandlers.current.connectAsk(tool) }), []);
   const send = (event: FormEvent) => {
-    event.preventDefault(); const raw = combineTextAndPasteCards(draft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
+    event.preventDefault(); const currentDraft = draftStore.get(), raw = combineTextAndPasteCards(currentDraft, pasteCards), target = botId; if ((!raw && !attachments.length) || dictating || busy || uploading || modelSelection.isSaving() || !bot) return;
     if (editInput && attachments.length) { setError("编辑排队消息时请先移除附件"); return; }
     const keepFocus = document.activeElement === composerRef.current || Boolean(composerRef.current?.form?.contains(document.activeElement));
     if (replyJob) {
@@ -1596,7 +1687,7 @@ export function AgentDesktop() {
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
     setShowScrollPill(false);
-    const savedDraft = draft, savedQuote = quote, savedPastes = pasteCards;
+    const savedDraft = currentDraft, savedQuote = quote, savedPastes = pasteCards;
     drafts.current.delete(draftKey);
     pasteDrafts.current.delete(draftKey);
     if (destination.current === draftKey) { setDraft(""); setPasteCards([]); setPastePreview(null); setQuote(undefined); }
@@ -1666,7 +1757,7 @@ export function AgentDesktop() {
     if (!raw || attachments.length || pending.length) { setError("回复后台任务时不能附带文件"); return; }
     const requestKey = `job:${job.id}:${raw}`;
     if (!retry.current || retry.current.botId !== target || retry.current.text !== requestKey) retry.current = { botId: target, text: requestKey, id: crypto.randomUUID() };
-    const clientId = retry.current.id, savedDraft = draft;
+    const clientId = retry.current.id, savedDraft = draftStore.get();
     stickToBottom.current = true;
     setUnreadAnchor(undefined);
     setNewBelowCount(0);
@@ -1811,30 +1902,10 @@ export function AgentDesktop() {
     const raf = requestAnimationFrame(scrollToEnd);
     return () => cancelAnimationFrame(raf);
   }, [chatInView, chatEntrySeq, draftKey, focusedMessage, unreadAnchor, messages, syncScrollPill, transcriptScroll.pinToBottom]);
-  useLayoutEffect(() => {
-    const field = composerRef.current;
-    if (!field) return;
-    // Re-fit synchronously on text or composer width changes without a 400ms delayed reflow jump.
-    const fit = () => {
-      field.style.height = "auto";
-      if (field.scrollHeight > 0) field.style.height = `${Math.min(140, field.scrollHeight)}px`;
-    };
-    fit();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(fit) : null;
-    if (observer && field.parentElement) observer.observe(field.parentElement);
-    window.addEventListener("resize", fit);
-    return () => { observer?.disconnect(); window.removeEventListener("resize", fit); };
-  }, [draft, botId, page, detail, rail]);
   const descendantTasks = new Set(tasks.map((task) => task.id));
   for (let depth = 0; depth < 3; depth++) for (const link of state?.delegations ?? []) if (descendantTasks.has(link.parent_task_id)) descendantTasks.add(link.child_task_id);
   const waitingPeers = state?.approvals.filter((approval) => approval.bot_id !== botId && descendantTasks.has(approval.task_id)) ?? [];
   const peers = state?.bots.filter((b) => b.id !== botId) ?? [];
-  const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
-  const matchingPeers = atMatch && !atDismissed ? peers.filter((p) => str(p.name).toLowerCase().includes(atMatch[1].toLowerCase())) : [];
-  const applyMention = (name: string) => {
-    const next = draft.replace(/@([^\s@]*)$/, `@${name} `);
-    changeDraft(next); setAtDismissed(true); composerRef.current?.focus();
-  };
   useEffect(()=>{
     if(!focusedMessage||scrolledTarget.current===focusedMessage)return;
     const message=scroll.current?.querySelector<HTMLElement>('[data-search-match="true"]');
@@ -2423,11 +2494,23 @@ export function AgentDesktop() {
           {waitingPeers.map((approval) => <div className="task-status" key={str(approval.id)}><span>{state.bots.find((peer) => peer.id === approval.bot_id)?.name ?? "同伴"} 等待你的批准</span><button onClick={() => select(str(approval.bot_id))}>前往处理</button></div>)}
           {replyJob ? <div className="quote-bar reply-job-bar"><div><strong>回复后台任务：{replyJob.title}</strong></div><button type="button" aria-label="取消回复" onClick={() => setReplyJob(undefined)}><X size={14}/></button></div> : null}
           {quote ? <div className="quote-bar"><div><strong>引用 {quote.author}</strong><span>{quote.text}</span></div><button type="button" aria-label="取消引用" onClick={() => setQuote(undefined)}><X size={14}/></button></div> : null}
-          {matchingPeers.length > 0 ? <div className="at-menu" role="listbox" aria-label="提及同伴 Agent">{matchingPeers.map((peer, index) => <button type="button" key={str(peer.id)} className={index === atIndex ? "selected" : ""} onMouseDown={(e) => { e.preventDefault(); applyMention(str(peer.name)); }}><Avatar bot={peer} allBots={state.bots} size={28}/><div><strong>@{peer.name}</strong><span>{str(peer.instructions) || "同伴 Agent"}</span></div></button>)}</div> : null}
-          <input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/>
-          <form className="composer conversation-input message-composer glass" data-running={tasks.length ? "1" : undefined} onSubmit={send} onDragOver={(e) => { if (!replyJob && e.dataTransfer?.types.includes("Files")) e.preventDefault(); }} onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}>
-            {showComposerPets && <PixelCompanions running={avatarState === "working" || avatarState === "thinking"} celebrateNonce={avatarState === "done" ? 1 : 0}/>}
-            {(attachments.length > 0 || pending.length > 0) && <div className="attachment-drafts" role="list" aria-label="待发送附件">
+          <AgentComposerForm
+            store={draftStore}
+            composerRef={composerRef}
+            peers={peers}
+            allBots={state.bots}
+            layoutKey={JSON.stringify([botId, page, detail, rail])}
+            running={tasks.length > 0}
+            placeholder={editInput ? "编辑排队消息…" : replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "Agent"} 发消息…`}
+            onChange={changeDraft}
+            onPaste={pasteImages}
+            onSubmit={send}
+            onDragOver={(e) => { if (!replyJob && e.dataTransfer?.types.includes("Files")) e.preventDefault(); }}
+            onDrop={(e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); if (replyJob) setError("回复后台任务时不能附带文件"); else void upload(e.dataTransfer.files); }}
+            fileInput={<input ref={fileInput} type="file" hidden multiple aria-label="上传附件" onChange={(event) => void upload(event.target.files)}/>}
+            beforeField={<>
+              {showComposerPets && <PixelCompanions running={avatarState === "working" || avatarState === "thinking"} celebrateNonce={avatarState === "done" ? 1 : 0}/>}
+              {(attachments.length > 0 || pending.length > 0) && <div className="attachment-drafts" role="list" aria-label="待发送附件">
               {attachments.map((file) => file.previewUrl
                 ? <div className={`attachment-image-draft ${file.mediaKind === "video" ? "is-video" : ""}`} key={file.id} role="listitem">
                     <button type="button" className="attachment-image-preview" aria-label={file.mediaKind === "video" ? `预览视频 ${file.name}` : `查看图片 ${file.name}`} onClick={() => setDraftPreview({ src: file.previewUrl!, label: file.name, kind: file.mediaKind ?? "image" })}>
@@ -2458,16 +2541,16 @@ export function AgentDesktop() {
                       <span className="attachment-upload-state" aria-hidden="true"><Loader2 size={13}/></span>
                       <button type="button" className="attachment-file-remove" aria-label={`取消上传 ${item.file.name}`} onClick={() => removePending(item)}><X size={12}/></button>
                     </div>)}
-            </div>}
-            <PastedTextCards
-              cards={pasteCards}
-              disabled={busy}
-              onInspect={(card) => setPastePreview(card)}
-              onExpand={expandPasteCard}
-              onRemove={removePasteCard}
-            />
-            <textarea ref={composerRef} aria-label="发送给 Agent 的消息" placeholder={editInput ? "编辑排队消息…" : replyJob ? `回复后台任务：${replyJob.title}` : `给 ${bot?.name ?? "Agent"} 发消息…`} value={draft} onChange={(e) => changeDraft(e.target.value)} onCompositionEnd={() => { imeEndedAt.current = Date.now(); }} onPaste={pasteImages} onKeyDown={(e) => { if (e.nativeEvent.isComposing || Date.now() - imeEndedAt.current < 150) return; if (e.key === "Enter" && e.shiftKey) return; if (matchingPeers.length > 0) { if (e.key === "ArrowDown") { e.preventDefault(); setAtIndex((i) => (i + 1) % matchingPeers.length); return; } if (e.key === "ArrowUp") { e.preventDefault(); setAtIndex((i) => (i - 1 + matchingPeers.length) % matchingPeers.length); return; } if (e.key === "Tab") { e.preventDefault(); applyMention(str(matchingPeers[atIndex]?.name ?? matchingPeers[0].name)); return; } if (e.key === "Escape") { e.preventDefault(); setAtDismissed(true); return; } } if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && Date.now() - imeEndedAt.current >= 150) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} rows={1}/>
-            <ComposerControls onRoutine={bot ? async (draft) => { await api("routines", { botId, ...draft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draft}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
+              </div>}
+              <PastedTextCards
+                cards={pasteCards}
+                disabled={busy}
+                onInspect={(card) => setPastePreview(card)}
+                onExpand={expandPasteCard}
+                onRemove={removePasteCard}
+              />
+            </>}
+            afterField={<ComposerControls onRoutine={bot ? async (routineDraft) => { await api("routines", { botId, ...routineDraft }); await reload(); } : undefined} loadSkills={loadSkills} onSkill={skill => { changeDraft(`请用 skill.read 读取并使用「${skill.name}」技能。\n${draftStore.get()}`); composerRef.current?.focus(); }} approvalRules={state.approvalRules?.filter((rule) => rule.bot_id === botId)} onRevokeRule={(id) => void run(() => api("approvals/revoke", { id, botId }))} key={JSON.stringify([botId,state.config?.provider_id,state.config?.endpoint])} connections={connections} choice={modelChoice} modelLabel={modelLabel} mode={str(bot?.approval_setting) || "full"} disabled={busy || !connected || !bot} uploading={uploading} canExport={messages.length > 0} onFile={() => { if (replyJob) setError("回复后台任务时不能附带文件"); else fileInput.current?.click(); }} onModel={modelSelection.choose} onExport={() => void run(downloadTranscript)} onNewTopic={() => startsNewTopic ? (openTopic(), composerRef.current?.focus()) : void run(() => api("agents/topic", { botId }))} onMode={(mode) => void run(() => api("bots/approval-mode", { id: botId, mode, version: Number(bot?.approval_setting_version ?? 0) }))}
               onToolPolicy={openToolPolicy} context={{ botId, conversationId: conversation, connected: connected && !!bot,
                 modelKey: JSON.stringify([botConnection?.id, botConnection?.version, chosenModel]),
                 activityKey: JSON.stringify([rawMessages.at(-1)?.id, tasks.map(task => [task.id, task.status])]) }}>
@@ -2475,11 +2558,16 @@ export function AgentDesktop() {
                 change={changeDraft} error={setError} disabled={busy || !connected || !bot || !chatInView} activeChange={setDictating}
                 canSend={Boolean(modelReady && bot && !modelSelection.saving && !uploading)}/>
               {/* While the Agent works and nothing is typed, the send key stops it; typing turns it back into send. */}
-              {tasks.length > 0 && !draft.trim() && !pasteCards.length && !attachments.length && !pending.length
-                ? <button type="button" className="send stop" aria-label="停止任务" title="停止任务" disabled={busy || !connected || tasks.every((task) => task.status === "cancelling")} onClick={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}><Square size={12} fill="currentColor" strokeWidth={0}/></button>
-                : <button className="send" aria-label="发送消息" disabled={dictating || busy || modelSelection.saving || uploading || (!draft.trim() && !pasteCards.length && !attachments.length) || !modelReady || !bot} onMouseDown={(event) => event.preventDefault()}><ArrowUp size={19}/></button>}
-            </ComposerControls>
-          </form>
+              <AgentSendAction
+                store={draftStore}
+                showStop={tasks.length > 0 && !pasteCards.length && !attachments.length && !pending.length}
+                stopDisabled={busy || !connected || tasks.every((task) => task.status === "cancelling")}
+                sendDisabled={dictating || busy || modelSelection.saving || uploading || !modelReady || !bot}
+                hasPayload={pasteCards.length > 0 || attachments.length > 0}
+                onStop={() => void run(async () => { if (conversation) await api("agents/cancel",{botId,conversationId:conversation}); else for (const task of tasks) await api("cancel", { taskId: task.id }); })}
+              />
+            </ComposerControls>}
+          />
         </div>}
         </div>
       </> : null }
@@ -2491,7 +2579,7 @@ export function AgentDesktop() {
       copy={value => void copyText(`file:${preview.attachmentId ?? preview.path}`, value)} copied={copiedId === `file:${preview.attachmentId ?? preview.path}`}/>}
     {page === "agent" && displayBot ? <aside id="assistant-inspector" className="inspector ds-drawer glass" aria-label="Agent 资料" inert={!panelOpen}><div className="inspector-heading"><button aria-label="关闭助手详情面板" className="icon-button" onClick={() => setDetail(false)}><X size={17}/></button></div>
       <div className="profile-top">
-        <button type="button" className="profile-avatar-button" title="更换头像" aria-label={`更换 ${displayBot.name} 的头像`} disabled={!bot} onClick={editAvatar}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate/></span></button>
+        <button type="button" className="profile-avatar-button" title="更换头像" aria-label={`更换 ${displayBot.name} 的头像`} disabled={!bot} onClick={editAvatar}><span className="hero-halo"><Avatar bot={displayBot} allBots={state.bots} size={96} state={avatarState} animate={panelOpen}/></span></button>
         <button type="button" className="profile-name-button" title="修改名称" aria-label={`修改 ${displayBot.name} 的名称`} disabled={!bot} onClick={() => editBot(bot)}>{displayBot.name}</button>
         <span className="hero-state" data-state={avatarState}><i/>{heroState}</span>
       </div>

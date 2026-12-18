@@ -30,3 +30,12 @@ it("never publishes a zero height, which would collapse the layout again", () =>
   installViewportHeight(host as never, root);
   expect(set).not.toHaveBeenCalled();
 });
+it("skips redundant writes when the effective viewport height is unchanged", () => {
+  const { host, listeners, visualListeners } = fakeHost(800, 500), root = rootStyle(), set = vi.spyOn(root.style, "setProperty");
+  installViewportHeight(host as never, root);
+  expect(set).toHaveBeenCalledTimes(1);
+  listeners.get("resize")!();
+  visualListeners.get("resize")!();
+  listeners.get("load")!();
+  expect(set).toHaveBeenCalledTimes(1);
+});

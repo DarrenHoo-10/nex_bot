@@ -3,6 +3,7 @@ import { installAndroidBridge } from "./android-bridge";
 
 let host: Record<string, any>;
 let connectNative: () => void;
+let sendFromNative: (payload: unknown) => void;
 let native: Record<"request" | "action" | "subscribe" | "unsubscribe" | "streamOpen" | "streamText" | "streamBinary" | "streamClose", ReturnType<typeof vi.fn>>;
 beforeEach(() => {
   native = { request: vi.fn(), action: vi.fn(), subscribe: vi.fn(), unsubscribe: vi.fn(), streamOpen: vi.fn(), streamText: vi.fn(), streamBinary: vi.fn(), streamClose: vi.fn() };
@@ -13,7 +14,10 @@ beforeEach(() => {
   vi.stubGlobal("document", { documentElement: { dataset: {} } });
   vi.stubGlobal("navigator", {});
   installAndroidBridge();
-  const port = { postMessage: (text: string) => { const { method, args } = JSON.parse(text); (native[method as keyof typeof native] as (...args: string[]) => unknown)(...args); } };
+  const port: { postMessage: (text: string) => void; onmessage?: (event: MessageEvent) => void } = {
+    postMessage: (text: string) => { const { method, args } = JSON.parse(text); (native[method as keyof typeof native] as (...args: string[]) => unknown)(...args); },
+  };
+  sendFromNative = (payload: unknown) => { port.onmessage?.(new MessageEvent("message", { data: JSON.stringify(payload) })); };
   const handshake = new MessageEvent('message', { data: 'nex-workspace-port' });
   Object.defineProperty(handshake, 'ports', { value: [port] });
   connectNative = () => host.dispatchEvent(handshake);
@@ -246,4 +250,36 @@ it("forwards theme updates through the existing workspace action channel and que
   expect([secondAction, secondValue]).toEqual(["theme", "light"]);
   host.__nexReply(secondId, { value: true });
   await second;
+});
+
+it("dispatches replies and batched events/streams over WebMessagePort in order", async () => {
+  connectNative();
+  const pending = host.fetch("/api/state");
+  const reqId = native.request.mock.calls[0][0];
+  sendFromNative({ k: "r", i: reqId, v: { status: 200, body: '{"ok":true}' } });
+  expect(await (await pending).json()).toEqual({ ok: true });
+
+  const events = new host.EventSource("/api/events");
+  const evId = native.subscribe.mock.calls[0][0];
+  const deltas: string[] = [];
+  events.addEventListener("delta", (e: MessageEvent) => deltas.push(e.data));
+
+  const socket = host.nex.openCliSocket() as Handlers & { readyState: number };
+  const sockId = native.streamOpen.mock.calls[0][0];
+  const frames: unknown[] = [];
+  socket.onmessage = (e) => frames.push(e.data);
+
+  sendFromNative({
+    k: "b",
+    m: [
+      ["e", evId, "delta", "a"],
+      ["s", sockId, "open", ""],
+      ["e", evId, "delta", "b"],
+      ["s", sockId, "text", "hi"],
+      ["s", sockId, "close", "1000"],
+    ],
+  });
+  expect(deltas).toEqual(["a", "b"]);
+  expect(frames).toEqual(["hi"]);
+  expect(socket.readyState).toBe(3);
 });

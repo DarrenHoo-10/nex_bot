@@ -41,9 +41,25 @@ export function installAndroidBridge() {
     const message = JSON.stringify({ method, args });
     if (port) port.postMessage(message); else queued.push(message);
   };
+  const dispatchNative = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    let payload: { k?: string; i?: string; v?: Reply; t?: string; d?: string; m?: Array<[string, string, string, string]> };
+    try { payload = JSON.parse(raw); } catch { return; }
+    if (payload.k === "r" && typeof payload.i === "string" && payload.v) host.__nexReply?.(payload.i, payload.v);
+    else if (payload.k === "e" && typeof payload.i === "string" && typeof payload.t === "string") host.__nexEvent?.(payload.i, payload.t, payload.d ?? "");
+    else if (payload.k === "s" && typeof payload.i === "string" && typeof payload.t === "string") host.__nexStream?.(payload.i, payload.t, payload.d ?? "");
+    else if (payload.k === "b" && Array.isArray(payload.m)) {
+      for (const item of payload.m) {
+        const [kind, id, type, data] = item;
+        if (kind === "e") host.__nexEvent?.(id, type, data);
+        else if (kind === "s") host.__nexStream?.(id, type, data);
+      }
+    }
+  };
   window.addEventListener('message', event => {
     if (port || event.source !== null || event.data !== 'nex-workspace-port' || event.ports.length !== 1) return;
     port = event.ports[0];
+    port.onmessage = (incoming) => dispatchNative(incoming.data);
     for (const message of queued.splice(0)) port.postMessage(message);
   });
   const native: NativeWorkspace = {
