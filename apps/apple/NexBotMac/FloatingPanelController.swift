@@ -117,6 +117,7 @@ final class FloatingPanelController {
     @ObservationIgnored private var tuckTask: Task<Void, Never>?
     @ObservationIgnored private var hotKeyRef: EventHotKeyRef?
     @ObservationIgnored private var screenObserver: NSObjectProtocol?
+    @ObservationIgnored private var windowObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var dragState: DragState?
     @ObservationIgnored private var lastDragMoved = false
     @ObservationIgnored private var pointerInsideDock = false
@@ -199,7 +200,8 @@ final class FloatingPanelController {
         isOpen = true
         registerHotKey()
         applyFrame(makeKey: panelKind != .compact)
-        if hideMain {
+        let mainExpanded = findMainWindow().map { $0.isVisible && ($0.styleMask.contains(.fullScreen) || $0.isZoomed) } ?? false
+        if hideMain || mainExpanded {
             hideMainWindow()
         }
     }
@@ -217,6 +219,10 @@ final class FloatingPanelController {
             NotificationCenter.default.removeObserver(obs)
             screenObserver = nil
         }
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
         panel?.orderOut(nil)
         panel = nil
         isOpen = false
@@ -529,6 +535,27 @@ final class FloatingPanelController {
             MainActor.assumeIsolated {
                 guard let self, self.isOpen else { return }
                 self.applyFrame(makeKey: false)
+            }
+        }
+        let closeNames: [Notification.Name] = [
+            NSWindow.willEnterFullScreenNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didBecomeKeyNotification,
+        ]
+        windowObservers = closeNames.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let window = note.object as? NSWindow
+                MainActor.assumeIsolated {
+                    guard let self, self.isOpen, let window, window !== self.panel else { return }
+                    let isMain = window.identifier?.rawValue.contains("main") == true || window.canBecomeMain
+                    guard isMain else { return }
+                    if name == NSWindow.didBecomeKeyNotification
+                        && !window.styleMask.contains(.fullScreen)
+                        && !window.isZoomed {
+                        return
+                    }
+                    self.close()
+                }
             }
         }
     }

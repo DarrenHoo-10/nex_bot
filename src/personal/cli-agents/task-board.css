@@ -951,13 +951,17 @@
   .tb-expand-btn svg { transition: none; }
 }
 
-/* the 「任务」 entry in the session directory, under 「时间线」, styled like it */
-.na-stage .cli-app .na-tasks-entry { display: flex; align-items: center; justify-content: flex-start; gap: 5px; box-sizing: border-box; width: 100%; min-height: var(--directory-nav-height); margin: 0; padding: 0 7px; border: 0; border-radius: 10px; background: transparent; font-size: 13px; font-weight: 500; color: var(--na-ink); }
-.na-stage .cli-app .na-tasks-entry svg { width: 19px; flex: none; color: var(--na-muted); }
-.na-stage .cli-app .na-tasks-entry:hover { background: var(--na-hover); }
-.na-stage .cli-app .na-tasks-entry[aria-pressed="true"] { background: var(--na-soft); color: var(--na-accent); font-weight: 600; }
-.na-stage .cli-app .na-tasks-entry[aria-pressed="true"] svg { color: var(--na-accent); }
-.na-stage .cli-app .na-tasks-entry .na-tasks-count { margin-inline-start: auto; min-width: 18px; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; text-align: right; color: var(--na-muted, #6b6b67); }
+/* Match the cascade layer of workbench.css so the unlayered base rule never overrides
+   the compact pill toolbar in plush.css / workbench.css (e.g. width: 100% pushing icons off-screen). */
+@layer legacy {
+  /* the 「任务」 entry in the session directory, under 「时间线」, styled like it */
+  .na-stage .cli-app .na-tasks-entry { display: flex; align-items: center; justify-content: flex-start; gap: 5px; box-sizing: border-box; width: 100%; min-height: var(--directory-nav-height); margin: 0; padding: 0 7px; border: 0; border-radius: 10px; background: transparent; font-size: 13px; font-weight: 500; color: var(--na-ink); }
+  .na-stage .cli-app .na-tasks-entry svg { width: 19px; flex: none; color: var(--na-muted); }
+  .na-stage .cli-app .na-tasks-entry:hover { background: var(--na-hover); }
+  .na-stage .cli-app .na-tasks-entry[aria-pressed="true"] { background: var(--na-soft); color: var(--na-accent); font-weight: 600; }
+  .na-stage .cli-app .na-tasks-entry[aria-pressed="true"] svg { color: var(--na-accent); }
+  .na-stage .cli-app .na-tasks-entry .na-tasks-count { margin-inline-start: auto; min-width: 18px; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; text-align: right; color: var(--na-muted, #6b6b67); }
+}
 
 @media (max-width: 720px) {
   .na-stage .cli-app .cli-list :is(.na-tasks-entry, .na-timeline-entry, .na-new-session) {

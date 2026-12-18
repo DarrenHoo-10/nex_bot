@@ -56,9 +56,11 @@
 .seg.seg-vertical { flex-direction: column; }
 
 /* ---------- Sidebar head: Bot | Agent ---------- */
-.rk-workspace .workspace-brand.side-switch { gap: 6px; padding: 0; }
+.rk-workspace .workspace-brand.side-switch { gap: 5px; padding: 0; }
+.rk-workspace .workspace-brand.side-switch > .icon-button { width: 34px; height: 34px; flex-basis: 34px; }
 .rk-workspace .side-switch .mode-switch { flex: 1; min-width: 0; }
-.rk-workspace .mode-switch > button { flex: 1; min-width: 0; height: 30px; padding: 0 8px; }
+.rk-workspace .mode-switch > button { flex: 1; min-width: 0; height: 36px; padding: 0 6px; gap: 5px; font-size: 14px; }
+.rk-workspace .mode-switch > button[aria-pressed="true"] { font-weight: 600; }
 .mode-switch > button[aria-pressed="true"] .workspace-tab-plush { transform: scale(1.06); }
 .mode-switch > button[aria-pressed="false"] .workspace-tab-plush { opacity: 0.8; filter: saturate(0.84); }
 .rk-workspace .mode-badge {

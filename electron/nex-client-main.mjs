@@ -311,6 +311,8 @@ else {
         },
         expired: () => window.webContents.send("nex:session-expired"),
       });
+      const closeFloat = () => floating?.close();
+      for (const event of ["show", "restore", "maximize", "enter-full-screen"]) window.on(event, closeFloat);
       window.once("closed", resetFloat);
       ipcMain.handle("client:open-float", (event, key) => {
         validate(event);
@@ -350,7 +352,9 @@ else {
         getWindow: () => window,
         floatMenu: () => floating && floatOrigin() ? {
           open: floating.isOpen(),
-          toggle: () => floating.isOpen() ? floating.close() : floating.open(),
+          toggle: () => floating.isOpen()
+            ? floating.close()
+            : floating.open(undefined, { hideMain: window.isVisible() && (window.isFullScreen() || window.isMaximized()) }),
         } : undefined,
         onQuit: quitApp,
       });

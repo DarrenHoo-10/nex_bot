@@ -516,7 +516,7 @@ struct FloatingAgentView: View {
             }
         }
         Button("会话列表") { controller.showList() }
-        Button("打开 NexBot") { controller.showMainWindow(closeFloat: false) }
+        Button("打开 NexBot") { controller.showMainWindow(closeFloat: true) }
         Divider()
         Button("关闭悬浮窗") { controller.close() }
     }

@@ -20,12 +20,12 @@ export function ModeSwitch({ active, botUnread, agentWaiting, compact = false, o
     {
       value: "bot", title: compact ? "Bot" : undefined, data: { "data-tab": "bot" },
       ariaLabel: showBot ? `Bot，${botUnread} 条未读` : "Bot",
-      label: <><PlushTabMark variant="bot" size={16}/>{compact ? null : <span>Bot</span>}{showBot ? <span className="mode-badge">{compact ? "" : count(botUnread)}</span> : null}</>,
+      label: <><PlushTabMark variant="bot" size={20}/>{compact ? null : <span>Bot</span>}{showBot ? <span className="mode-badge">{compact ? "" : count(botUnread)}</span> : null}</>,
     },
     {
       value: "agent", title: compact ? "Agent" : undefined, data: { "data-tab": "agent" },
       ariaLabel: showAgent ? `Agent，${agentWaiting} 个等你处理` : "Agent",
-      label: <><PlushTabMark variant="agent" size={16}/>{compact ? null : <span>Agent</span>}{showAgent ? <span className="mode-badge" data-testid="cli-waiting">{compact ? "" : count(agentWaiting)}</span> : null}</>,
+      label: <><PlushTabMark variant="agent" size={20}/>{compact ? null : <span>Agent</span>}{showAgent ? <span className="mode-badge" data-testid="cli-waiting">{compact ? "" : count(agentWaiting)}</span> : null}</>,
     },
   ];
   return (

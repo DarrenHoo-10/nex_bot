@@ -94,7 +94,7 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
       popup.show();
       popup.focus();
     }
-    if (hideOwnerOnShow && popup.isVisible() && !compact(view)) {
+    if (hideOwnerOnShow && popup.isVisible() && (!requestedKey || !compact(view))) {
       hideOwnerOnShow = false;
       hideMain?.();
     }
@@ -126,7 +126,7 @@ export function createClientFloat({ owner, getOrigin, changed, expired, showMain
         send("dock", { permanent });
       } },
       { label: "会话列表", click: () => send("list") },
-      { label: "打开 NexBot", click: showMain },
+      { label: "打开 NexBot", click: () => { showMain(); close(); } },
       { type: "separator" },
       { label: "关闭悬浮窗", click: () => { if (win === popup) close(); } },
     ]).popup({ window: win });
