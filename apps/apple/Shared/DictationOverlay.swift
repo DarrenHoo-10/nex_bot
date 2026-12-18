@@ -19,7 +19,7 @@ struct DictationComposerMorph<Content: View>: View {
             .background {
                 DictationOverlayHost(
                     controller: controller,
-                    isActive: controller.isActive,
+                    isActive: controller.showsOverlay,
                     isInteractive: controller.isEditing
                 )
             }

@@ -551,6 +551,7 @@ private extension String {
 struct AgentInspectorAccountRow: View {
     let model: CliAgentsModel
     let session: CliSession
+    var cardStyle = false
     @State private var managing = false
     @State private var confirmBusy: CliAccountView?
     @State private var confirmBusyReason: String?
@@ -569,36 +570,77 @@ struct AgentInspectorAccountRow: View {
         model.device(session.deviceId)?.cliAgents?.features.contains("accounts") == true
     }
 
+    private var accountMenu: some View {
+        Menu {
+            ForEach(list) { acc in
+                let selected = active?.id == acc.id
+                let quotaSuffix = cliAccountQuotaSummary(acc.weekly)
+                let stSuffix = cliAccountStatusLabel(acc.status).map { " · \($0.text)" } ?? ""
+                Button {
+                    Task { await performSwitch(acc, forceStop: false) }
+                } label: {
+                    let label = acc.name + (acc.isDefault ? " (默认)" : "") + stSuffix + quotaSuffix
+                    if selected { Label(label, systemImage: "checkmark") } else { Text(label) }
+                }
+            }
+            Divider()
+            Button { managing = true } label: { Label("管理账号…", systemImage: "key") }
+        } label: {
+            if cardStyle {
+                Text("切换")
+                    .font(Theme.font(11.5, weight: .medium))
+                    .foregroundStyle(Theme.nexAgentInk)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else {
+                Text("切换")
+                    .font(.caption)
+            }
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        #endif
+        .fixedSize()
+    }
+
     var body: some View {
         if list.count > 1 && supportsAccounts {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text("账号").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
-                    Text(active?.name ?? "默认")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Theme.nexAgentInk)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Menu("切换") {
-                        ForEach(list) { acc in
-                            let selected = active?.id == acc.id
-                            let quotaSuffix = cliAccountQuotaSummary(acc.weekly)
-                            let stSuffix = cliAccountStatusLabel(acc.status).map { " · \($0.text)" } ?? ""
-                            Button {
-                                Task { await performSwitch(acc, forceStop: false) }
-                            } label: {
-                                let label = acc.name + (acc.isDefault ? " (默认)" : "") + stSuffix + quotaSuffix
-                                if selected { Label(label, systemImage: "checkmark") } else { Text(label) }
-                            }
-                        }
-                        Divider()
-                        Button { managing = true } label: { Label("管理账号…", systemImage: "key") }
+                if cardStyle {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .frame(width: 16, alignment: .center)
+                        Text("账号")
+                            .font(Theme.font(13))
+                            .foregroundStyle(Theme.nexAgentInk)
+                        Spacer(minLength: 8)
+                        Text(active?.name ?? "默认")
+                            .font(Theme.font(13, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        accountMenu
                     }
-                    .font(.caption)
-                    .fixedSize()
+                    .frame(minHeight: 31)
+                } else {
+                    HStack(spacing: 6) {
+                        Text("账号").font(.caption).foregroundStyle(Theme.nexAgentMuted).frame(width: 56, alignment: .leading)
+                        Text(active?.name ?? "默认")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Theme.nexAgentInk)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        accountMenu
+                    }
                 }
                 if let switchError {
-                    Text(switchError).font(.caption2).foregroundStyle(Theme.danger).padding(.leading, 62)
+                    Text(switchError)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.danger)
+                        .padding(.leading, cardStyle ? 24 : 62)
                 }
             }
             .sheet(isPresented: $managing) {

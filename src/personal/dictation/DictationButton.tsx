@@ -32,9 +32,15 @@ interface Session {
   host: HTMLElement | null;
   captureEl: HTMLElement | null;
   fromField: boolean;
+  handsFree: boolean;
+  overlay: boolean;
+  allowTapUpgrade: boolean;
+  holdTimer?: ReturnType<typeof setTimeout>;
   original: string;
   selectionStart: number;
   selectionEnd: number;
+  lastAppliedDraft?: string;
+  draftDiverged: boolean;
   startedAt: number;
   startX: number;
   startY: number;
@@ -56,8 +62,10 @@ interface PendingFieldHold {
 }
 
 const interruptedMessage = "录音已中断，请重新按住说话";
+const tapInterruptedMessage = "听写已中断，请重试";
 const noSpeechMessage = "未识别到语音，请重试";
 const shortTapMs = 180;
+const holdPromoteMs = 260;
 const shortTapMovePx = 14;
 const fieldHoldDelayMs = 180;
 const pillHitPadPx = 18;
@@ -90,6 +98,8 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   const pendingSend = useRef<{ editor: HTMLTextAreaElement; expected: string } | null>(null);
   const [audioCache] = useState(() => new DictationAudioCache());
   const [phase, setPhase] = useState<Phase>("idle");
+  const [handsFree, setHandsFree] = useState(false);
+  const [overlayOpen, setOverlayOpen] = useState(false);
   const [dragZone, setZone] = useState<Zone>("edit");
   const [editError, setEditError] = useState("");
   const [micReady, setMicReady] = useState(false);
@@ -109,6 +119,12 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   const callbacks = useRef({ change, error, activeChange, send, canSend });
   useLayoutEffect(() => { callbacks.current = { change, error, activeChange, send, canSend }; });
 
+  function clearHoldTimer(session: Session | null) {
+    if (!session?.holdTimer) return;
+    clearTimeout(session.holdTimer);
+    session.holdTimer = undefined;
+  }
+
   function clearFieldHold() {
     if (!fieldHold.current) return;
     clearTimeout(fieldHold.current.timer);
@@ -126,10 +142,13 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   }
 
   function clear() {
+    clearHoldTimer(hold.current);
     clearFieldHold();
     releasePointer(hold.current);
     hold.current = null;
     setPhase("idle");
+    setHandsFree(false);
+    setOverlayOpen(false);
     setZone("edit");
     setEditError("");
     setMicReady(false);
@@ -144,18 +163,106 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     callbacks.current.activeChange?.(false);
   }
 
-  function cancel() {
+  function syncLiveDraft(session: Session, text: string) {
+    if (!session.handsFree || session.draftDiverged || field.current !== session.editor) return;
+    const expected = session.lastAppliedDraft ?? session.original;
+    if (session.editor.value !== expected) {
+      session.draftDiverged = true;
+      return;
+    }
+    const next = session.original.slice(0, session.selectionStart) + text + session.original.slice(session.selectionEnd);
+    session.lastAppliedDraft = next;
+    callbacks.current.change(next);
+  }
+
+  function rollbackLiveDraft(session: Session | null) {
+    if (!session || !session.handsFree || session.draftDiverged || session.lastAppliedDraft === undefined) return;
+    if (field.current === session.editor && session.editor.value === session.lastAppliedDraft) {
+      callbacks.current.change(session.original);
+    }
+    session.lastAppliedDraft = undefined;
+  }
+
+  function promoteToOverlay(session: Session) {
+    if (hold.current !== session || session.releaseAction || session.handsFree || session.overlay) return;
+    clearHoldTimer(session);
+    session.overlay = true;
+    setOverlayOpen(true);
+  }
+
+  function completeHandsFree(session: Session, text: string) {
+    const resolved = text.trim() ? text : session.preview;
+    const { editor, original, selectionStart, selectionEnd, lastAppliedDraft, draftDiverged, host } = session;
+    if (!resolved.trim()) {
+      rollbackLiveDraft(session);
+      clear();
+      callbacks.current.error(noSpeechMessage);
+      return;
+    }
+    clear();
+    if (field.current !== editor) return;
+    const expected = lastAppliedDraft ?? original;
+    if (!draftDiverged && editor.value === expected) {
+      const next = original.slice(0, selectionStart) + resolved + original.slice(selectionEnd);
+      callbacks.current.change(next);
+      flashHost(host);
+      requestAnimationFrame(() => {
+        if (field.current === editor && editor.value === next && !hold.current) {
+          editor.focus();
+          editor.setSelectionRange(selectionStart + resolved.length, selectionStart + resolved.length);
+        }
+      });
+    } else {
+      flashHost(host);
+    }
+  }
+
+  function enterHandsFree(session: Session) {
+    clearHoldTimer(session);
+    releasePointer(session);
+    session.handsFree = true;
+    session.allowTapUpgrade = false;
+    session.input = "accessible";
+    session.zone = "edit";
+    setZone("edit");
+    setHandsFree(true);
+    haptic(10);
+    if (session.final !== undefined) {
+      completeHandsFree(session, session.final);
+      return;
+    }
+    if (session.preview.trim()) {
+      syncLiveDraft(session, session.preview);
+    }
+  }
+
+  function cancelSession(rollback: boolean) {
     clearFieldHold();
     if (!hold.current) return;
     pendingSend.current = null;
+    if (rollback) rollbackLiveDraft(hold.current);
     hold.current.recording.cancel();
     clear();
   }
 
+  function cancel() {
+    cancelSession(true);
+  }
+
   function interrupt() {
     const session = hold.current;
-    cancel();
-    if (session && session.zone !== "cancel") callbacks.current.error(interruptedMessage);
+    if (!session) {
+      clearFieldHold();
+      return;
+    }
+    if (session.handsFree) {
+      const keepLive = Boolean(session.lastAppliedDraft !== undefined && session.preview.trim());
+      cancelSession(!keepLive);
+      if (!keepLive) callbacks.current.error(tapInterruptedMessage);
+      return;
+    }
+    cancelSession(false);
+    if (session.zone !== "cancel") callbacks.current.error(interruptedMessage);
   }
 
   function markEdited() {
@@ -217,7 +324,18 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
   function release(action: ReleaseAction = "edit") {
     const session = hold.current;
     if (!session || session.releaseAction) return;
+    clearHoldTimer(session);
     releasePointer(session);
+    if (session.handsFree) {
+      session.releaseAction = "draft";
+      if (session.final !== undefined) {
+        completeHandsFree(session, session.final);
+        return;
+      }
+      setPhase("finishing");
+      session.recording.stop();
+      return;
+    }
     session.releaseAction = action === "send" && !canDirectSend(session) ? (floating ? "draft" : "edit") : action;
     setZone(session.releaseAction === "send" ? "send" : "edit");
     if (session.releaseAction === "edit") {
@@ -430,6 +548,10 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       if (!session || typeof session.input !== "number" || session.input !== event.pointerId || session.releaseAction) return;
       const moved = Math.hypot(event.clientX - session.startX, event.clientY - session.startY);
       session.maxMove = Math.max(session.maxMove, moved);
+      if (!floating && !session.handsFree && !session.overlay) {
+        if (moved < shortTapMovePx) return;
+        promoteToOverlay(session);
+      }
       const nextZone = resolveZone(session, event.clientX, event.clientY);
       if (nextZone !== session.zone) {
         session.zone = nextZone;
@@ -451,6 +573,15 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
           session.input = "accessible";
         } else release("draft");
         return;
+      }
+      if (session.allowTapUpgrade && !session.overlay && !session.handsFree) {
+        const heldMs = performance.now() - session.startedAt;
+        const moved = Math.max(session.maxMove, Math.hypot(event.clientX - session.startX, event.clientY - session.startY));
+        if (heldMs < holdPromoteMs && moved < shortTapMovePx) {
+          enterHandsFree(session);
+          return;
+        }
+        promoteToOverlay(session);
       }
       if (session.fromField) event.preventDefault();
       const finalZone = resolveZone(session, event.clientX, event.clientY);
@@ -477,6 +608,15 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       if (floating || session.zone === "cancel" || document.hidden || session.recording.awaitingPermission) {
         interrupt();
         return;
+      }
+      if (session.allowTapUpgrade && !session.overlay && !session.handsFree) {
+        const heldMs = performance.now() - session.startedAt;
+        const moved = Math.max(session.maxMove, Math.hypot(event.clientX - session.startX, event.clientY - session.startY));
+        if (heldMs < holdPromoteMs && moved < shortTapMovePx) {
+          enterHandsFree(session);
+          return;
+        }
+        promoteToOverlay(session);
       }
       // A system interruption is not an explicit release on Send.
       release("draft");
@@ -505,6 +645,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
       clearFieldHold();
       pendingSend.current = null;
       if (hold.current) {
+        clearHoldTimer(hold.current);
         releasePointer(hold.current);
         hold.current.recording.cancel();
         hold.current = null;
@@ -544,6 +685,9 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         if (text.trim() || !session.preview.trim()) {
           session.preview = text;
           setPreview(text);
+          if (session.handsFree && !session.releaseAction) {
+            syncLiveDraft(session, text);
+          }
         }
       },
       level: value => {
@@ -557,6 +701,17 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         const session = hold.current;
         if (session?.recording !== recording || session.final !== undefined) return;
         session.final = text;
+        if (session.handsFree) {
+          if (problem) {
+            const keepLive = Boolean(session.lastAppliedDraft !== undefined && session.preview.trim());
+            if (!keepLive) rollbackLiveDraft(session);
+            clear();
+            callbacks.current.error(problem);
+            return;
+          }
+          completeHandsFree(session, text);
+          return;
+        }
         if (session.releaseAction === "edit") {
           if (session.editTouched) return;
           if (problem) setEditError(problem);
@@ -573,11 +728,22 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
         }
       },
     }, audioCache);
-    hold.current = {
+    const initialHandsFree = !floating && input === "accessible";
+    const allowTapUpgrade = !floating && !fromField && typeof input === "number";
+    const initialOverlay = !floating && !initialHandsFree && !allowTapUpgrade;
+    const session: Session = {
       recording, input, editor, host, captureEl, fromField,
+      handsFree: initialHandsFree, overlay: initialOverlay, allowTapUpgrade,
       original: editor.value, selectionStart: editor.selectionStart, selectionEnd: editor.selectionEnd,
+      draftDiverged: false,
       startedAt: performance.now(), startX, startY, maxMove: 0, zone: "edit", editTouched: false, preview: "",
     };
+    if (allowTapUpgrade) {
+      session.holdTimer = setTimeout(() => promoteToOverlay(session), holdPromoteMs);
+    }
+    hold.current = session;
+    setHandsFree(initialHandsFree);
+    setOverlayOpen(initialOverlay);
     setZone("edit");
     setLevel(0);
     setPreview("");
@@ -700,7 +866,7 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     </span>}
   </span>;
 
-  const overlay = active ? (
+  const overlay = active && overlayOpen ? (
     <div
       className="dictation-backdrop"
       role="dialog"
@@ -794,28 +960,60 @@ export function DictationButton({ field, change, error, disabled, activeChange, 
     </span>
   ) : null;
 
-  return <span className="dictation-control">
-    <button
-      type="button"
-      className="dictation-key"
-      aria-label={editing ? "编辑语音文字" : finishing ? "等待识别结果" : active ? "结束听写" : "按住说话"}
-      title="按住说话"
-      aria-pressed={active && !finishing && !editing}
-      aria-busy={finishing}
-      aria-disabled={disabled || finishing || editing}
-      disabled={finishing || editing}
-      onPointerDown={pointerDown}
-      onContextMenu={event => event.preventDefault()}
-      onKeyDown={event => key(event, true)}
-      onKeyUp={event => key(event, false)}
-      onClick={event => {
-        if (event.detail !== 0) return;
-        if (hold.current?.input === "accessible") release();
-        else begin("accessible");
-      }}
-    >
-      <Mic size={17} aria-hidden="true"/>
-    </button>
+  return <span className="dictation-control" data-hands-free={active && handsFree || undefined}>
+    {active && handsFree ? (
+      <span className="dictation-listening-bar" data-finishing={finishing || undefined}>
+        <button
+          type="button"
+          className="dictation-cancel-mini"
+          aria-label="取消听写"
+          title="取消听写"
+          onClick={() => cancel()}
+        >
+          <X size={14} aria-hidden="true"/>
+        </button>
+        <button
+          type="button"
+          className="dictation-listening-pill"
+          aria-label={finishing ? "等待识别结果" : "正在听，点击结束听写"}
+          title={finishing ? "等待识别结果" : "点击结束听写"}
+          aria-pressed={!finishing}
+          aria-busy={finishing}
+          disabled={finishing}
+          onClick={() => release("draft")}
+        >
+          <span
+            className="dictation-listening-dot"
+            data-connecting={!micReady || finishing || undefined}
+            style={micReady && !finishing ? { "--dic-level": (0.85 + Math.min(1, level * 1.4) * 0.45).toFixed(3) } as CSSProperties : undefined}
+            aria-hidden="true"
+          />
+          <span>{finishing ? "识别中" : nearLimit ? `正在听 · ${remainSec}s` : "正在听"}</span>
+        </button>
+      </span>
+    ) : (
+      <button
+        type="button"
+        className="dictation-key"
+        aria-label={editing ? "编辑语音文字" : finishing ? "等待识别结果" : active ? "结束听写" : "轻点听写，长按说话"}
+        title="轻点听写，长按说话"
+        aria-pressed={active && !finishing && !editing}
+        aria-busy={finishing}
+        aria-disabled={disabled || finishing || editing}
+        disabled={finishing || editing}
+        onPointerDown={pointerDown}
+        onContextMenu={event => event.preventDefault()}
+        onKeyDown={event => key(event, true)}
+        onKeyUp={event => key(event, false)}
+        onClick={event => {
+          if (event.detail !== 0) return;
+          if (hold.current?.input === "accessible") release("draft");
+          else begin("accessible");
+        }}
+      >
+        <Mic size={17} aria-hidden="true"/>
+      </button>
+    )}
     {fieldBar && composerHost && createPortal(fieldBar, composerHost)}
     {overlay && (typeof document !== "undefined" ? createPortal(overlay, document.body) : overlay)}
   </span>;

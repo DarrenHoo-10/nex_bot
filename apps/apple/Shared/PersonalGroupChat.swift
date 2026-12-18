@@ -299,8 +299,6 @@ struct NativeGroupPanel: View {
                     }
                 }
             }
-            .padding(dictating ? 10 : 0)
-            .background(dictating ? Theme.glassStrong : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .dictationComposerChrome(controller: dictation, accent: Theme.brand, cornerRadius: 16)
             .onChange(of: groupID) { dictation.cancel() }
             .onChange(of: assigning?.id) { dictation.cancel() }

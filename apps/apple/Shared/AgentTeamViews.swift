@@ -17,6 +17,8 @@ struct AgentTeamPanel: View {
     let onStopWorker: (String, String) async throws -> Void
     var onPeekSession: ((CliSessionKey) -> Void)? = nil
     var onOpenSideSession: ((CliSessionKey) -> Void)? = nil
+    /// When rendered as a top-right floating card (matching Android/Web `.na-workspace-layer`), hug content height until constrained.
+    var embedded = false
     // Callers may pass actions; otherwise the Agent area injects them (AgentPinnedSessions.swift).
     @Environment(\.agentPeekSession) private var envPeek
     @Environment(\.agentPinSession) private var envPin
@@ -56,45 +58,61 @@ struct AgentTeamPanel: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if let run = activeRun {
-                    activeSection(run)
-                } else {
-                    HStack(spacing: 6) {
-                        Text("历史协作").font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                        Spacer()
-                        Text("共 \(historyRuns.count) 次").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+        Group {
+            if embedded {
+                ViewThatFits(in: .vertical) {
+                    panelBody
+                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollView {
+                        panelBody
                     }
                 }
-
-                if !historyRuns.isEmpty {
-                    if activeRun != nil {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button { withAnimation(.easeOut(duration: 0.16)) { historyExpanded.toggle() } } label: {
-                                HStack(spacing: 6) {
-                                    Text("历史协作").font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
-                                    Text("\(historyRuns.count) 次").font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                                    Spacer()
-                                    Image(systemName: historyExpanded ? "chevron.down" : "chevron.right")
-                                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                                }
-                                .padding(.vertical, 4).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            if historyExpanded {
-                                historyList
-                            }
-                        }
-                        .padding(.top, 4)
-                    } else {
-                        historyList
-                    }
+            } else {
+                ScrollView {
+                    panelBody
                 }
             }
-            .padding(14)
         }
         .background(Theme.nexAgentSurface)
+    }
+
+    private var panelBody: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let run = activeRun {
+                activeSection(run)
+            } else {
+                HStack(spacing: 6) {
+                    Text("历史协作").font(Theme.font(14, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                    Spacer()
+                    Text("共 \(historyRuns.count) 次").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                }
+            }
+
+            if !historyRuns.isEmpty {
+                if activeRun != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button { withAnimation(.easeOut(duration: 0.16)) { historyExpanded.toggle() } } label: {
+                            HStack(spacing: 6) {
+                                Text("历史协作").font(Theme.font(12.5, weight: .semibold)).foregroundStyle(Theme.nexAgentInk)
+                                Text("\(historyRuns.count) 次").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                                Spacer()
+                                Image(systemName: historyExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                            }
+                            .padding(.vertical, 4).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if historyExpanded {
+                            historyList
+                        }
+                    }
+                    .padding(.top, 4)
+                } else {
+                    historyList
+                }
+            }
+        }
+        .padding(14)
     }
 
     @ViewBuilder

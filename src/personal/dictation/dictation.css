@@ -43,6 +43,96 @@
   background: var(--na-soft, var(--brand-soft, rgba(53, 105, 232, 0.11)));
 }
 
+/* Hands-free tap-to-dictate inline status ("正在听") beside the composer actions */
+.dictation-listening-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.dictation-cancel-mini {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--muted-foreground, var(--na-muted, #6b6a63));
+  background: var(--na-inset, var(--wash, rgba(26, 26, 23, 0.06)));
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.dictation-cancel-mini:hover {
+  color: var(--foreground, var(--na-ink, #1a1a17));
+  background: var(--na-selected, rgba(26, 26, 23, 0.1));
+}
+
+.dictation-listening-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--na-accent, var(--brand, #3569e8)) 28%, transparent);
+  border-radius: 999px;
+  background: var(--na-soft, rgba(53, 105, 232, 0.11));
+  color: var(--na-accent, var(--brand, #3569e8));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.dictation-listening-pill:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--na-accent, var(--brand, #3569e8)) 16%, transparent);
+}
+
+.dictation-listening-pill:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+.dictation-listening-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+  transform: scale(var(--dic-level, 1));
+  transition: transform 95ms ease-out;
+}
+
+.dictation-listening-dot[data-connecting="true"] {
+  animation: dictation-dot-pulse 900ms ease-in-out infinite alternate;
+}
+
+@keyframes dictation-dot-pulse {
+  from { opacity: 0.45; transform: scale(0.85); }
+  to { opacity: 1; transform: scale(1.18); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dictation-listening-dot,
+  .dictation-listening-dot[data-connecting="true"] {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+}
+
 /* Desktop composers use 32px squares beside the send key (composer.css, Tone §9.5). */
 .composer .dictation-control .dictation-key,
 .na-message-box .dictation-control .dictation-key {
