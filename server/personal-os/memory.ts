@@ -37,6 +37,50 @@ export class MemoryModule {
     if (!row) throw new Error("记忆不存在");
     return row;
   }
+  /** Full document plus the previous stored version so the UI can show what changed in an update. */
+  detail(documentId: string, fromVersion?: number) {
+    const docId = text(documentId, 100);
+    if (!docId) return null;
+    const row = this.store.get(
+      `SELECT d.id,d.title,d.scope,d.bot_id,d.version,d.updated_at,c.content
+       FROM memory_documents d
+       JOIN memory_content c ON c.document_id=d.id
+       WHERE d.id=? AND d.workspace_id=? AND d.owner_user_id=? AND d.status='active'
+         AND (d.scope='workspace' OR d.bot_id NOT IN (SELECT id FROM bots WHERE status='deleted'))`,
+      docId,
+      this.store.workspace,
+      this.store.owner,
+    );
+    if (!row) return null;
+    const version = Number(row.version ?? 1);
+    let previous: Row | undefined;
+    if (fromVersion !== 0 && typeof fromVersion === "number" && Number.isSafeInteger(fromVersion) && fromVersion >= 1 && fromVersion < version) {
+      previous = this.store.get(
+        "SELECT version,title,content FROM memory_document_versions WHERE document_id=? AND version=?",
+        docId,
+        fromVersion,
+      );
+    }
+    if (!previous && fromVersion !== 0 && version > 1) {
+      previous = this.store.get(
+        "SELECT version,title,content FROM memory_document_versions WHERE document_id=? AND version<? ORDER BY version DESC LIMIT 1",
+        docId,
+        version,
+      );
+    }
+    return {
+      id: String(row.id),
+      title: String(row.title ?? ""),
+      scope: row.scope === "workspace" ? "workspace" : "bot",
+      botId: row.bot_id ? String(row.bot_id) : null,
+      version,
+      updatedAt: Number(row.updated_at ?? 0),
+      content: String(row.content ?? ""),
+      previous: previous
+        ? { version: Number(previous.version), title: String(previous.title ?? ""), content: String(previous.content ?? "") }
+        : null,
+    };
+  }
   /** Documents matching a query, best first: those of a hybrid retrieval the caller already made, else BM25. */
   search(botId: string, query: string, found?: RetrievalResult): Row[] {
     const needle = text(query, 200);

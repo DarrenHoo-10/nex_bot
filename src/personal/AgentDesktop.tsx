@@ -3,6 +3,7 @@ import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, MessageSelectionBar, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { AssistantActionDialog } from "./components/AssistantActions";
+import { MemoryUpdateDetail, type MemoryUpdateNotice } from "./components/MemoryUpdateDetail";
 import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { GroupWorkspace } from "./groups";
 import { TopicBubble, topicTimeline, topicContextSubtitle, type FinanceTopic } from './FinanceTopics';
@@ -676,7 +677,7 @@ export function AgentDesktop() {
   const [showScrollPill, setShowScrollPill] = useState(false);
   const [newBelowCount, setNewBelowCount] = useState(0);
   const [unreadAnchor, setUnreadAnchor] = useState<{ key: string; kind: UnreadJumpTarget["kind"]; id: string }>();
-  const [memoryNotice, setMemoryNotice] = useState(""), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<ChatPreviewTarget>();
+  const [memoryNotice, setMemoryNotice] = useState<MemoryUpdateNotice | null>(null), [atIndex, setAtIndex] = useState(0), [atDismissed, setAtDismissed] = useState(false), [preview, setPreview] = useState<ChatPreviewTarget>();
   const chatVisible = page === "agent" && !jobView;
   const hasUnfinishedReply = useRef(false);
   hasUnfinishedReply.current = chatVisible && !!state?.tasks.some(task => task.bot_id === botId && task.origin === "owner" && !terminal.includes(str(task.status)));
@@ -984,7 +985,19 @@ export function AgentDesktop() {
     }
     if (memoryVersions.current.size > 0) {
       const updated = next.memories.find((m) => (m.scope === "workspace" || m.bot_id === current) && memoryVersions.current.get(str(m.id)) !== `${m.version}:${m.updated_at}`);
-      if (updated) setMemoryNotice(str(updated.title));
+      if (updated) {
+        const docId = str(updated.id);
+        const toVersion = Number(updated.version ?? 1) || 1;
+        const prevSig = memoryVersions.current.get(docId);
+        const parsedPrev = prevSig ? Number(prevSig.split(":")[0]) : 0;
+        const fromVersion = prevSig ? (parsedPrev > 0 && parsedPrev < toVersion ? parsedPrev : Math.max(0, toVersion - 1)) : 0;
+        setMemoryNotice((existing) => ({
+          id: docId,
+          title: str(updated.title),
+          fromVersion: existing?.id === docId ? existing.fromVersion : fromVersion,
+          toVersion,
+        }));
+      }
     }
     memoryVersions.current = new Map(next.memories.map((m) => [str(m.id), `${m.version}:${m.updated_at}`]));
 
@@ -1445,7 +1458,7 @@ export function AgentDesktop() {
       setQuote(undefined);
       setReplyJob(undefined);
       setJobView(undefined);
-      setMemoryNotice("");
+      setMemoryNotice(null);
       setPreview(undefined);
       setMessages(cached?.messages ?? []);
       setStreaming([]); liveOffsets.current.clear();
@@ -1870,6 +1883,20 @@ export function AgentDesktop() {
   const editAvatar = () => { if (bot && state) setDialog(<AvatarPicker bot={bot} firstId={firstCreatedBotId(state.bots)} onChange={async () => { await reload(); }} close={closeDialog}/>); };
   const editBot = (existing?: RecordRow) => existing ? setDialog(<Editor title="Agent 身份" onClose={closeDialog} fields={[{ name: "name", label: "名字", value: str(existing?.name), required: true }, { name: "instructions", label: "补充身份、职责与沟通方式（选填）", value: str(existing?.instructions), multiline: true, hint: "名字也是身份的一部分，留空也可以。修改后，其他 Agent 会自动获取最新资料。" }]} onSubmit={(data) => run(async () => { await api("bots/update", { ...data, id: existing.id, version: existing.version }); closeDialog(); })}/>)
     : setDialog("create-bot");
+  const openMemoryUpdate = (notice: MemoryUpdateNotice) => {
+    const dismiss = () => setMemoryNotice((current) => (current?.id === notice.id ? null : current));
+    setDialog(
+      <MemoryUpdateDetail
+        key={`${notice.id}:${notice.fromVersion}:${notice.toVersion}`}
+        notice={notice}
+        onClose={() => { dismiss(); closeDialog(); }}
+        onEdit={(doc) => {
+          dismiss();
+          editMemory({ id: doc.id, title: doc.title, content: doc.content, scope: doc.scope, bot_id: doc.botId, version: doc.version });
+        }}
+      />,
+    );
+  };
   const editMemory = (existing?: RecordRow) => setDialog(<Editor title={existing ? "编辑记忆" : "添加记忆"} onClose={closeDialog} fields={[{ name: "title", label: "标题", value: str(existing?.title), required: true }, { name: "content", label: "记忆内容", value: str(existing?.content), multiline: true, required: true }, { name: "scope", label: "可见范围", value: str(existing?.scope) || "bot", choices: [{ value: "bot", label: `仅 ${bot?.name}` }, { value: "workspace", label: "与所有 Agent 共享" }] }]} onSubmit={(data) => run(async () => { await api("memory", { ...data, botId: existing?.bot_id ?? botId, documentId: existing?.id, expectedVersion: existing?.version ?? 0 }); closeDialog(); })}/>);
   const viewRoutine = (routine: RecordRow) => setDialog(<RoutineDetail routine={routine} latest={state?.occurrences.find((o) => o.routine_id === routine.id)} close={closeDialog} showResult={(id) => openOccurrence(id)} disable={async () => { await api("routines/toggle", { id: routine.id, version: routine.version, enabled: false }); await reload(); closeDialog(); }} remove={async () => { await api("routines/delete", { id: routine.id, version: routine.version }); await reload(); closeDialog(); }}/>);
   const openOccurrence = (id: string) => setDialog(<RoutineOccurrenceDetail key={id} id={id} close={closeDialog} renderContent={(value, pending) => <RichText value={value} pending={pending}/>}/>);
@@ -2302,7 +2329,7 @@ export function AgentDesktop() {
             </AssistantSwitcher>
           : <div className="contact-heading who"><strong>你的 Agent</strong></div>}
         <div className="header-actions">
-          {page === "agent" && bot && memoryNotice ? <span className="memory-pill" role="status"><Sparkles size={13}/>已更新记忆：{memoryNotice}</span> : null}
+          {page === "agent" && bot && memoryNotice ? <button type="button" className="memory-pill" title={`查看「${memoryNotice.title}」的更新详情`} onClick={() => openMemoryUpdate(memoryNotice)}><Sparkles size={13} aria-hidden="true"/><span className="memory-pill-text">已更新记忆：{memoryNotice.title}</span><ChevronRight size={12} className="memory-pill-arrow" aria-hidden="true"/></button> : null}
           {page === "agent" && displayBot ? <button type="button" className="bt-round glass assistant-inspector-toggle"
             data-jobs={openJobs.length > 0 && !panelOpen ? openJobs.length : undefined}
             aria-label={panelOpen ? "收起助手详情" : "助手详情"} title={panelOpen ? "收起助手详情" : "打开助手详情"}

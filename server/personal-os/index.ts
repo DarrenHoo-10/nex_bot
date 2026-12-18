@@ -1205,6 +1205,19 @@ export async function createPersonalApp(options: AppOptions) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有读取核心记忆的权限" }); return; }
         json(response, 200, runtime.memory.core.view(text(url.searchParams.get("botId"), 100))); return;
       }
+      if (url.pathname === "/api/memory/document" && request.method === "GET") {
+        if (session.user_id !== store.owner || finance.hasSession(String(session.id))) {
+          json(response, 403, { error: "此账号没有读取记忆的权限" }); return;
+        }
+        const docId = text(url.searchParams.get("id"), 100);
+        if (!docId) { json(response, 400, { error: "缺少记忆 ID" }); return; }
+        const rawFrom = url.searchParams.get("fromVersion");
+        const parsedFrom = rawFrom !== null && rawFrom !== "" ? Number(rawFrom) : undefined;
+        const fromVersion = parsedFrom !== undefined && Number.isSafeInteger(parsedFrom) && parsedFrom >= 0 ? parsedFrom : undefined;
+        const item = runtime.memory.detail(docId, fromVersion);
+        if (!item) { json(response, 404, { error: "记忆不存在或已撤回" }); return; }
+        json(response, 200, item); return;
+      }
       if (url.pathname === "/api/cli-agents/file/raw" && isReadMethod) {
         if (session.user_id !== store.owner) { json(response, 403, { error: "此账号没有使用 Agent 会话的权限" }); return; }
         const key = fileSessionKey(url.searchParams.get("key")), path = url.searchParams.get("path") ?? "";

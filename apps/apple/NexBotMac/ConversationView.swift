@@ -24,7 +24,8 @@ struct ConversationView: View {
     @State private var switchingAssistant = false
     @State private var dropTargeted = false
     @State private var memoryBaseline: [String: String]?
-    @State private var memoryNotice = ""
+    @State private var memoryNotice: MemoryUpdateNotice?
+    @State private var memoryDetail: MemoryUpdateNotice?
     @State private var imagePreview: ChatImagePreview?
     @State private var videoPreview: ChatVideoPreview?
     @State private var openTopicID: String?
@@ -111,7 +112,13 @@ struct ConversationView: View {
             }
         }
         .overlay { if dropTargeted { dropHighlight } }
-        .onChange(of: botID) { messageSelection = nil; computerPreviewTarget = nil }
+        .onChange(of: botID) {
+            messageSelection = nil
+            computerPreviewTarget = nil
+            memoryNotice = nil
+            memoryDetail = nil
+            memoryBaseline = memorySignatures
+        }
         .onChange(of: openTopicID) { messageSelection = nil }
         .onChange(of: modelBanner) { _, next in if next == nil { modelChooserOpen = false } }
         .onChange(of: workspace.state == nil) { _, isNil in if isNil { computerPreviewTarget = nil } }
@@ -128,6 +135,23 @@ struct ConversationView: View {
         .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
         .onDisappear { conv.isActive = false }
         .sheet(item: Bindable(AgentUI.shared).job) { JobDetailView(workspace: workspace, jobID: $0.id) }
+        .sheet(item: $memoryDetail) { target in
+            MemoryUpdateDetailView(
+                workspace: workspace,
+                notice: target,
+                onClose: {
+                    if memoryNotice?.id == target.id { memoryNotice = nil }
+                    memoryDetail = nil
+                },
+                onEdit: { memory in
+                    if memoryNotice?.id == target.id { memoryNotice = nil }
+                    memoryDetail = nil
+                    AgentUI.shared.editMemory(botID: botID, existing: memory)
+                }
+            )
+            .id("\(target.id)|\(target.fromVersion)|\(target.toVersion)")
+            .frame(minWidth: 520, idealWidth: 660, minHeight: 360, idealHeight: 520)
+        }
         .sheet(item: $computerPreviewTarget) { target in
             ComputerPreviewMacViewer(
                 workspace: workspace,
@@ -148,7 +172,15 @@ struct ConversationView: View {
             if workspace.state != nil { memoryBaseline = new }
             return
         }
-        if let changed = (workspace.state?.memories(botID: botID) ?? []).first(where: { baseline[$0.id] != new[$0.id] }) { memoryNotice = changed.title }
+        if let changed = (workspace.state?.memories(botID: botID) ?? []).first(where: { baseline[$0.id] != new[$0.id] }) {
+            let fromVersion = MemoryUpdateNotice.fromVersion(in: baseline[changed.id], toVersion: changed.version)
+            memoryNotice = MemoryUpdateNotice(
+                id: changed.id,
+                title: changed.title,
+                fromVersion: memoryNotice?.id == changed.id ? (memoryNotice?.fromVersion ?? fromVersion) : fromVersion,
+                toVersion: changed.version
+            )
+        }
         memoryBaseline = new
     }
 
@@ -159,13 +191,21 @@ struct ConversationView: View {
         ZStack {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
-                if !memoryNotice.isEmpty {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkles").font(.system(size: 10))
-                        Text("已更新记忆：\(memoryNotice)").font(Theme.font(11.5)).lineLimit(1)
+                if let notice = memoryNotice {
+                    Button { memoryDetail = notice } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles").font(.system(size: 10))
+                            Text("已更新记忆：\(notice.title)").font(Theme.font(11.5)).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).opacity(0.65)
+                        }
+                        .foregroundStyle(Theme.identityAccent).padding(.leading, 12).padding(.trailing, 9).frame(height: 28)
+                        .glass(Capsule(), strong: true, lift: .card).frame(maxWidth: 260)
+                        .contentShape(Capsule())
                     }
-                    .foregroundStyle(Theme.identityAccent).padding(.horizontal, 12).frame(height: 28)
-                    .glass(Capsule(), strong: true, lift: .card).frame(maxWidth: 240)
+                    .buttonStyle(TonePressStyle(.button))
+                    .help("查看更新详情")
+                    .accessibilityLabel("已更新记忆：\(notice.title)")
+                    .accessibilityHint("点按查看更新详情")
                 }
                 if showsInspectorToggle {
                     let hasOpenJobs = !(workspace.state?.openJobs(botID: botID).isEmpty ?? true)

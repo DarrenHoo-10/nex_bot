@@ -229,6 +229,41 @@ public struct MemorySaveResult: RowBacked {
     public var version: Int { row.int("version") ?? 0 }
 }
 
+/// Snapshot of a prior stored version of a memory document.
+public struct MemoryDocumentSnapshot: Decodable, Sendable, Equatable {
+    public let version: Int
+    public let title: String
+    public let content: String
+}
+
+/// `GET /api/memory/document`: full current document plus the prior version for diffing.
+public struct MemoryDocumentDetail: Decodable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let title: String
+    public let scope: String
+    public let botId: String?
+    public let version: Int
+    public let updatedAt: Double
+    public let content: String
+    public let previous: MemoryDocumentSnapshot?
+
+    public var isShared: Bool { scope == "workspace" }
+    public var scopeLabel: String { isShared ? "所有 Agent 共享" : "仅当前 Agent" }
+    public var updatedDate: Date? { updatedAt > 0 ? Date(timeIntervalSince1970: updatedAt / 1000) : nil }
+
+    public var asMemory: Memory {
+        Memory(row: [
+            "id": .string(id),
+            "title": .string(title),
+            "scope": .string(scope),
+            "bot_id": botId.map(JSONValue.string) ?? .null,
+            "version": .number(Double(version)),
+            "updated_at": .number(updatedAt),
+            "content": .string(content),
+        ])
+    }
+}
+
 /// `memory/forget-preview`: what a forget would remove. Pass ``revision`` to `forget`.
 public struct ForgetPreview: RowBacked {
     public let row: Row
@@ -700,6 +735,11 @@ extension CoreClient {
 
     // Memory
     public func memoryLibrary() async throws -> MemoryLibrary { try await get("/api/memory/library") }
+    public func memoryDocument(id: String, fromVersion: Int? = nil) async throws -> MemoryDocumentDetail {
+        var query: [(String, String)] = [("id", id)]
+        if let fromVersion { query.append(("fromVersion", String(fromVersion))) }
+        return try await get("/api/memory/document", query: query)
+    }
     public func saveMemory(_ draft: MemoryDraft) async throws -> MemorySaveResult { try await post("/api/memory", body: draft) }
     public func deleteMemory(id: String, version: Int) async throws { try await post("/api/memory/delete", body: MemoryDeleteBody(id: id, version: version)) }
     public func recallMemory(bot: String, query: String) async throws -> MemoryRecall {

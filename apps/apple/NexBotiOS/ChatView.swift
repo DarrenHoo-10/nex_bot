@@ -19,7 +19,10 @@ struct ChatView: View {
     @State private var switchingAssistant = false
     @State private var follow = TranscriptFollow()
     @State private var knownMemories: [String: String]?
-    @State private var memoryNotice: String?
+    @State private var memoryNotice: MemoryUpdateNotice?
+    @State private var memoryDetail: MemoryUpdateNotice?
+    @State private var editingMemory: Memory?
+    @State private var pendingEditMemory: Memory?
     @State private var jobSheet: JobSheetItem?
     /// iPad: the file open beside the chat, as on Web; iPhone pushes the file page.
     @State private var reader: ChatFileTarget?
@@ -66,7 +69,7 @@ struct ChatView: View {
         return nav.path.last == .chat(botID)
     }
     private var isMainChatActive: Bool {
-        isTopChat && scenePhase == .active && !showMemory && jobSheet == nil && imagePreview == nil
+        isTopChat && scenePhase == .active && !showMemory && memoryDetail == nil && editingMemory == nil && jobSheet == nil && imagePreview == nil
             && !switchingAssistant && !promptPresented && !modelChooserOpen && computerPreviewTarget == nil
     }
     private var approvals: [Approval] { workspace.approvals.filter { $0.botID == botID && !$0.isPlanProposal } }
@@ -88,7 +91,7 @@ struct ChatView: View {
     private var pendingPromptIDs: [String] { pendingPrompts.map(\.id) }
     private var activeSheetPrompt: PendingPrompt? {
         guard isPhone, isTopChat, messageSelection == nil,
-              !showMemory, jobSheet == nil, imagePreview == nil, computerPreviewTarget == nil, !switchingAssistant else { return nil }
+              !showMemory, memoryDetail == nil, editingMemory == nil, jobSheet == nil, imagePreview == nil, computerPreviewTarget == nil, !switchingAssistant else { return nil }
         return pendingPrompts.first { !dismissedPromptIDs.contains($0.id) }
     }
     private var activeSheetPromptBinding: Binding<PendingPrompt?> {
@@ -161,6 +164,31 @@ struct ChatView: View {
         chatShell(conv)
             .errorAlert($errorText)
             .sheet(isPresented: $showMemory) { MemoryEditorSheet(workspace: workspace, botID: botID) }
+            .sheet(item: $editingMemory) { memory in MemoryEditorSheet(workspace: workspace, botID: botID, existing: memory) }
+            .sheet(item: $memoryDetail, onDismiss: {
+                if let pending = pendingEditMemory {
+                    pendingEditMemory = nil
+                    editingMemory = pending
+                }
+            }) { target in
+                MemoryUpdateDetailView(
+                    workspace: workspace,
+                    notice: target,
+                    onClose: {
+                        if memoryNotice?.id == target.id { memoryNotice = nil }
+                        memoryDetail = nil
+                    },
+                    onEdit: { memory in
+                        if memoryNotice?.id == target.id { memoryNotice = nil }
+                        pendingEditMemory = memory
+                        memoryDetail = nil
+                    }
+                )
+                .id("\(target.id)|\(target.fromVersion)|\(target.toVersion)")
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(IOSToneRadius.xl)
+            }
             .sheet(item: $jobSheet) {
                 JobDetailView(workspace: workspace, jobID: $0.id)
                     .presentationDetents([.medium, .large])
@@ -188,7 +216,13 @@ struct ChatView: View {
                 guard workspace.state != nil else { return }
                 if let known = knownMemories,
                    let changed = workspace.state?.memories(botID: botID).first(where: { known[$0.id] != signature[$0.id] }) {
-                    memoryNotice = "已更新记忆：\(changed.title)"
+                    let fromVersion = MemoryUpdateNotice.fromVersion(in: known[changed.id], toVersion: changed.version)
+                    memoryNotice = MemoryUpdateNotice(
+                        id: changed.id,
+                        title: changed.title,
+                        fromVersion: memoryNotice?.id == changed.id ? (memoryNotice?.fromVersion ?? fromVersion) : fromVersion,
+                        toVersion: changed.version
+                    )
                 }
                 knownMemories = signature
             }
@@ -385,7 +419,7 @@ struct ChatView: View {
         VStack(spacing: 0) {
             if let notice = workspace.notice { NoticeBanner(text: notice) }
             if let banner = modelBanner { noModelBanner(banner) }
-            if let title = memoryNotice { memoryPill(title) }
+            if let notice = memoryNotice { memoryPill(notice) }
         }
     }
 
@@ -952,14 +986,19 @@ struct ChatView: View {
         .padding(.horizontal, 12).padding(.vertical, 4)
     }
 
-    private func memoryPill(_ title: String) -> some View {
-        Button { memoryNotice = nil } label: {
-            Label(title, systemImage: "sparkles").font(.footnote.weight(.medium)).lineLimit(1)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .iosToneFloatingSurface(Capsule())
+    private func memoryPill(_ notice: MemoryUpdateNotice) -> some View {
+        Button { memoryDetail = notice } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles").font(.footnote.weight(.medium))
+                Text("已更新记忆：\(notice.title)").font(.footnote.weight(.medium)).lineLimit(1)
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).opacity(0.65)
+            }
+            .padding(.leading, 12).padding(.trailing, 10).padding(.vertical, 6)
+            .iosToneFloatingSurface(Capsule())
         }
         .chatPress(.button).foregroundStyle(Theme.brandInk)
-        .accessibilityHint("点按关闭")
+        .accessibilityLabel("已更新记忆：\(notice.title)")
+        .accessibilityHint("点按查看更新详情")
         .frame(maxWidth: .infinity).padding(.vertical, 6)
     }
 

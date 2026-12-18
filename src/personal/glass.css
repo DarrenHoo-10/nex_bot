@@ -97,7 +97,8 @@
 .rk-workspace .header-actions .bt-round:hover { background: var(--glass-strong); }
 .rk-workspace .header-actions .bt-round.selected { background: var(--foreground); color: var(--background); border-color: transparent; }
 .rk-workspace .header-actions .assistant-inspector-toggle[aria-expanded="true"] { color: var(--identity-accent); background: var(--secondary); border-color: var(--identity-accent); }
-.rk-workspace .memory-pill { display: inline-flex; align-items: center; gap: 5px; max-width: 240px; padding: 5px 12px; border: 0; border-radius: 999px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--glass-strong); color: var(--identity-accent); font-size: 11.5px; box-shadow: var(--shadow-card); }
+.rk-workspace .memory-pill { display: inline-flex; align-items: center; gap: 5px; max-width: 260px; padding: 5px 10px 5px 12px; border: 0; border-radius: 999px; background: var(--glass-strong); color: var(--identity-accent); font-size: 11.5px; box-shadow: var(--shadow-card); cursor: pointer; }
+.rk-workspace .memory-pill:hover { background: var(--card); box-shadow: var(--shadow-float, var(--shadow-card)); }
 
 .rk-workspace .update-banner, .rk-workspace .error-banner {
   flex: none; align-self: center; display: flex; align-items: center; justify-content: center; gap: 10px;

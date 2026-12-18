@@ -514,14 +514,25 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 
 /* Center Workspace & Floating Header Pill */
 .memory-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: inherit;
   font-size: 11px;
   color: var(--accent);
   background: var(--accent-soft);
   border: 1px solid rgba(77, 107, 254, 0.24);
   border-radius: 999px;
-  padding: 5px 12px;
+  padding: 5px 10px 5px 12px;
   font-weight: 550;
+  cursor: pointer;
+  transition: background 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
 }
+.memory-pill svg { flex: none; }
+.memory-pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-pill-arrow { opacity: 0.65; }
+.memory-pill:hover { box-shadow: 0 2px 10px rgba(77, 107, 254, 0.16); }
+.memory-pill:active { transform: scale(0.985); }
 .ds-role-badge {
   display: inline-flex;
   align-items: center;
@@ -1318,6 +1329,30 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
 .modal-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
 .modal-heading h2 { font-size: 17px; margin: 0; }
 .modal-heading button { border: 0; background: transparent; padding: 3px; }
+.modal:has(.memory-update-detail) { width: min(680px, calc(100vw - 32px)); }
+.memory-update-detail { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.memory-update-detail .modal-heading { margin-bottom: 2px; gap: 12px; }
+.memory-update-detail .modal-heading h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-update-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.memory-update-tags { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted-foreground, var(--bt-fg-3)); }
+.memory-update-badge { padding: 2px 8px; border-radius: 999px; background: var(--secondary, var(--bt-bg-2)); color: var(--foreground, var(--bt-fg)); font-size: 11px; font-weight: 500; }
+.memory-update-version { font-variant-numeric: tabular-nums; font-weight: 500; }
+.memory-update-tabs { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--secondary, var(--bt-bg-2)); border: 1px solid var(--border, var(--bt-border)); }
+.memory-update-tabs button { border: 0; background: transparent; color: var(--muted-foreground, var(--bt-fg-3)); font-size: 11.5px; font-weight: 500; padding: 3px 11px; border-radius: 999px; cursor: pointer; }
+.memory-update-tabs button[aria-selected="true"] { background: var(--card, var(--bt-card)); color: var(--foreground, var(--bt-fg)); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+.memory-update-title-change { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; padding: 8px 11px; border-radius: 10px; background: var(--secondary, var(--bt-bg-2)); font-size: 12px; }
+.memory-update-title-label { color: var(--muted-foreground, var(--bt-fg-3)); font-size: 11px; }
+.memory-update-title-change del { color: var(--code-del, #d3423a); text-decoration: line-through; }
+.memory-update-title-change ins { color: var(--code-add, #1f8a5b); text-decoration: none; font-weight: 500; }
+.memory-update-body { max-height: min(56dvh, 460px); overflow: auto; min-width: 0; }
+.memory-update-diff .diff-lines { margin: 0; overflow-x: hidden; }
+.memory-update-diff .diff-row { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-update-diff .diff-text { font-family: var(--font-sans, inherit); font-size: 12.5px; line-height: 1.65; }
+.memory-update-diff .code-head { display: flex; }
+.memory-update-content { margin: 0; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border, var(--bt-border)); background: var(--background, var(--bt-bg)); font-family: var(--font-sans, inherit); font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.memory-update-state { margin: 6px 0; font-size: 12.5px; }
+.memory-update-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 4px; }
+.memory-update-actions button { display: inline-flex; align-items: center; gap: 5px; }
 .boot { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100dvh; color: var(--bt-fg-3); gap: 8px; }
 .boot h1 { margin: 8px 0 2px; color: var(--bt-fg); }
 .boot p { font-size: 13px; }
