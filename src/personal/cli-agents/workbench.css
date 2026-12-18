@@ -441,7 +441,7 @@
 @container session-row (max-width:148px){
   .na-row-context{display:none}
 }
-.na-sr{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.na-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 
 /* the dot on the CLI mark carries the state */
 .na-engine{position:relative}

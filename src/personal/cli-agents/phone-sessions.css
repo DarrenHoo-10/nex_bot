@@ -13,7 +13,7 @@
   .na-stage .cli-app .cli-list .na-row-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 3px 0 0; font-size: .8125rem; line-height: 1.45; color: var(--na-muted); }
   .na-stage .cli-app .cli-list .cli-row .cli-waiting-tag { font-size: .8125rem; height: auto; }
   .na-stage .cli-app .cli-list .cli-row-main:not(:has(.cli-waiting-tag, .na-dot)) .na-sr.cli-chip {
-    position: static!important; clip: auto; width: auto; height: auto; font-size: .8125rem;
+    position: static; clip: auto; width: auto; height: auto; margin: 0; padding: 3px 8px; overflow: visible; flex: none; font-size: .8125rem;
   }
   .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-nav-icon, .na-folder-new, .na-project-more) {
     width: 44px; min-width: 44px; height: 44px; opacity: 1;

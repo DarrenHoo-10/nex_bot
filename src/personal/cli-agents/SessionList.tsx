@@ -85,6 +85,8 @@ export interface SessionListProps extends Pick<DispatchActions, "onCancelDispatc
   reloadSessions(): Promise<void>;
   /** Android's back gesture: the open search closes first, then the archive returns to the list */
   back?: BackStep;
+  /** False when the list stays mounted behind the mobile detail pane or collapsed sidebar; closes portalled menus. */
+  active?: boolean;
 }
 
 
@@ -121,7 +123,7 @@ function readOrderMap(key:string):OrderMap{
 function writeOrderMap(key:string,order:OrderMap){try{localStorage.setItem(key,JSON.stringify(order))}catch{/* the order lasts for the page */}}
 function readTimeSort(){try{return localStorage.getItem(TIME_KEY)==="1"}catch{return false}}
 const sameList=(a:readonly string[],b:readonly string[])=>a.length===b.length&&a.every((entry,i)=>entry===b[i]);
-export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListProps) {
+export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,companionsEnabled,onCompanionsChange,reloadSessions,back,active=true,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListProps) {
   const review=useReview();
   const wbActions = review ? undefined : onWorkbenchAction;
   const [closed,setClosed]=useState<Set<string>>(()=>new Set());
@@ -162,13 +164,16 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
   const menuRef=useRef<HTMLDivElement>(null);
   const trigger=useRef<HTMLElement|null>(null);
   function dismissDialog(){setDialog(null);trigger.current?.focus()}
-  useEffect(()=>{if(menu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[menu]);
-  useEffect(()=>{if(projectMenu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[projectMenu]);
+  useEffect(()=>{if(active&&menu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[active,menu]);
+  useEffect(()=>{if(active&&projectMenu)menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()},[active,projectMenu]);
+  useEffect(()=>{if(!active){setMenu(null);setProjectMenu(null)}},[active]);
+  useEffect(()=>{setMenu(null);setProjectMenu(null)},[selectedKey]);
   useEffect(()=>{
+    if(!menu&&!projectMenu&&!dialog)return;
     const outside=(e:PointerEvent)=>{if(!menuRef.current?.contains(e.target as Node) && !trigger.current?.contains(e.target as Node)){setMenu(null);setProjectMenu(null)}};
-    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape" && (menu||projectMenu||dialog)){setMenu(null);setProjectMenu(null);dismissDialog()}};
-    document.addEventListener("pointerdown",outside);document.addEventListener("keydown",escape);
-    return ()=>{document.removeEventListener("pointerdown",outside);document.removeEventListener("keydown",escape)};
+    const escape=(e:KeyboardEvent)=>{if(e.key==="Escape"){setMenu(null);setProjectMenu(null);if(dialog)dismissDialog()}};
+    document.addEventListener("pointerdown",outside,true);document.addEventListener("keydown",escape);
+    return ()=>{document.removeEventListener("pointerdown",outside,true);document.removeEventListener("keydown",escape)};
   },[menu,projectMenu,dialog]);
   useEffect(() => {
     const list = listRef.current;
@@ -447,7 +452,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
           data-worker={child ? "1" : undefined}
           data-child-waiting={counts?.waiting ? "1" : undefined}
           style={narrow && depth ? { "--tree-indent": String(treeIndent(depth)) + "px" } as CSSProperties : undefined}
-          draggable={options?.draggable||undefined} data-dragging={options?.dragging?"1":undefined} onDragStart={options?.onDragStart} onDragEnd={options?.onDragEnd} onContextMenu={e=>{e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
+          draggable={options?.draggable||undefined} data-dragging={options?.dragging?"1":undefined} onDragStart={options?.onDragStart} onDragEnd={options?.onDragEnd} onContextMenu={e=>{if(!active)return;e.preventDefault();trigger.current=e.currentTarget.querySelector(".na-more");setMenu({row:s,x:e.clientX,y:e.clientY,slot})}}>
           {narrow && options?.guides?.map(level =>
             <span className="na-tree-guide" aria-hidden key={level}
               style={{ insetInlineStart: treeIndent(level) - 11, top: level === depth ? "var(--tree-joint)" : 0 }} />)}
@@ -476,7 +481,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
                 e.preventDefault();
               }
             }}
-            aria-current={selectedKey===s.key?"true":undefined} onClick={()=>onSelect(s.key)}>
+            aria-current={selectedKey===s.key?"true":undefined} onClick={()=>{setMenu(null);setProjectMenu(null);onSelect(s.key)}}>
             {!narrow && engineMark}
             {child ? <span className="na-row-copy">
               {title}
@@ -507,7 +512,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             aria-expanded={open} onClick={() => toggle(s.key)}>
             <span>{childCount}{open ? <ChevronDown size={13}/> : <ChevronRight size={13}/>}</span>
           </button>}
-          <button type="button" className="icon-button na-more" title="会话操作" aria-haspopup="menu" aria-expanded={menu?.row.key===s.key} aria-label={label(s)+"的操作"} onClick={e=>{if(menu?.row.key===s.key){setMenu(null);return}trigger.current=e.currentTarget;const b=e.currentTarget.getBoundingClientRect();setMenu({row:s,x:b.right,y:b.bottom,slot})}}>{narrow ? engineMark : <Ellipsis size={15}/>}</button>
+          <button type="button" className="icon-button na-more" title="会话操作" aria-haspopup="menu" aria-expanded={menu?.row.key===s.key} aria-label={label(s)+"的操作"} onClick={e=>{if(!active)return;if(menu?.row.key===s.key){setMenu(null);return}trigger.current=e.currentTarget;const b=e.currentTarget.getBoundingClientRect();setMenu({row:s,x:b.right,y:b.bottom,slot})}}>{narrow ? engineMark : <Ellipsis size={15}/>}</button>
         </div>
         {snippet?<p className="na-snippet" title={snippet}>{snippet}</p>:null}
       </>;
@@ -678,7 +683,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
             onDragEnd={()=>{setDrag(null);setDrop(null)}}>
             {twist(id,project.label)}<strong title={project.roots.length>1?project.roots.join("\n"):project.root||project.label}>{project.label}</strong>
             {!project.scratch&&project.root?<button type="button" className="icon-button na-folder-new" aria-label={"在 "+project.label+" 中新建会话"} title="新建会话" onClick={()=>onNew(device.id,project.root)}><Plus size={14}/></button>:null}
-            <button type="button" className="icon-button na-project-more" aria-label={project.label+" 的项目操作"} title="项目操作" aria-haspopup="menu" aria-expanded={projectMenu?.device===device.id&&projectMenu.key===project.key} onClick={e=>{e.stopPropagation();const b=e.currentTarget.getBoundingClientRect();setProjectMenu({device:device.id,key:project.key,label:project.label,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button></div>{filter||!closed.has(id)?<div className="na-branch">{sessions(shown,parents,null,0,new Set(),{deviceId:device.id,projectKey:project.key})}
+            <button type="button" className="icon-button na-project-more" aria-label={project.label+" 的项目操作"} title="项目操作" aria-haspopup="menu" aria-expanded={projectMenu?.device===device.id&&projectMenu.key===project.key} onClick={e=>{e.stopPropagation();if(!active)return;const b=e.currentTarget.getBoundingClientRect();setProjectMenu({device:device.id,key:project.key,label:project.label,x:b.right,y:b.bottom})}}><Ellipsis size={15}/></button></div>{filter||!closed.has(id)?<div className="na-branch">{sessions(shown,parents,null,0,new Set(),{deviceId:device.id,projectKey:project.key})}
           {olderCount>0?<button type="button" className="na-older" aria-expanded={open} onClick={()=>toggleEarlier(id)}>{open?<ChevronDown size={13}/>:<ChevronRight size={13}/>}<span>更早 {olderCount}</span></button>:null}
         </div>:null}</div>
       })}</section>
@@ -689,7 +694,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
       <ul>{Object.entries(HARNESS_SAMPLES).map(([id,label])=><li key={id}><HarnessMark agentId={id} size="sm"/><span>{label}</span></li>)}</ul>
     </details>}
     {review||wbActions?<button className="text-button na-archive-toggle" onClick={()=>{setStatusFilter(null);setArchived(!archived)}}><Archive size={14}/>{archived?"返回会话目录":"已归档"}</button>:null}
-    {menu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="会话操作" onKeyDown={focusMenuItem}
+    {active&&menu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="会话操作" onKeyDown={focusMenuItem}
       onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget))setMenu(null)}}
       style={{left:Math.max(5,Math.min(menu.x-140,innerWidth-198)),top:menuTop,
         maxHeight:(attention || onPeek || onPin) ? Math.max(0, innerHeight-menuTop-5) : undefined, overflowY:(attention || onPeek || onPin) ? "auto" : undefined}}>
@@ -728,7 +733,7 @@ export function SessionList({groups,emptyMessage,selectedKey,pending,timeline,ta
         return <button key={action} role="menuitem" className={action==="delete"?"na-danger":""} disabled={!!limit||unavailable||(action==="fork" && !!forking)} title={unavailable?hint:undefined} onClick={()=>choose(menu.row,action,menu.slot)}><Icon size={14}/>{limit?"已达两级分支上限":actions[action]}</button>
       })}
     </div>,document.body)}
-    {projectMenu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="项目操作" onKeyDown={e=>{
+    {active&&projectMenu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="项目操作" onKeyDown={e=>{
       if(!["ArrowDown","ArrowUp","Home","End"].includes(e.key))return;
       e.preventDefault();
       const buttons=Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));

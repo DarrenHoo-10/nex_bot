@@ -709,6 +709,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const reading = !loaded && !groups.length && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
       <SessionList
+        active={active && listMounted && (sidebarList || mobileView === "list")}
         back={listBack}
         groups={groups}
         attention={attention}
