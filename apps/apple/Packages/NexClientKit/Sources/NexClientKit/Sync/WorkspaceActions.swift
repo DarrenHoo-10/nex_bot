@@ -55,7 +55,11 @@ extension WorkspaceStore {
     /// Creates an agent and returns its id (select it with ``select(_:)``).
     @discardableResult
     public func createAgent(name: String, instructions: String = "", appearance: AppearanceChoice? = nil) async throws -> String {
-        try await act { try await client.createBot(name: name, instructions: instructions, appearance: appearance) }
+        let id = try await act { try await client.createBot(name: name, instructions: instructions, appearance: appearance) }
+        // A competing refresh can supersede the post-create directory snapshot.
+        if !ended, bot(id) == nil, !Task.isCancelled { await refresh() }
+        if !ended { conversation(for: id).showNewConversationPreview() }
+        return id
     }
     /// Saves name and instructions; `expertise` is only sent when non-nil.
     public func updateIdentity(botID: String, name: String, instructions: String, expertise: [String]? = nil) async throws {

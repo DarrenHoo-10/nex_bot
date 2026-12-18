@@ -111,8 +111,8 @@ export interface CliAgentsWorkspaceProps {
   /** false on narrow screens: the list keeps its own full-width view and the sidebar drawer leaves it out */
   sidebarList?: boolean;
   directoryFooter?: ReactNode;
-  /** Reports whether narrow-screen NexAgent is showing the root session list or a detail pane. */
-  onMobileViewChange?(view: "list" | "pane"): void;
+  /** The phone shell owns the pane and tab bar together. Standalone workspaces use local navigation. */
+  mobileNavigation?: readonly [view: "list" | "pane", select: (view: "list" | "pane") => void];
   overlay?: ReactNode;
   dark: boolean;
   collapsed: boolean;
@@ -155,8 +155,8 @@ function SideDraftComposer(props: ComposerProps) {
 
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
-}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope);
-function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, onMobileViewChange, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
+}, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
+function Workspace({ active = true, prefetch = false, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, onOpenTopic, settingsView, readOnlyBanner, onExitSettings, stream: provided }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const [companionsEnabled, setCompanionsEnabled] = useState<boolean>(readCompanionsEnabled);
   const handleCompanionsChange = useCallback((next: boolean) => {
@@ -289,10 +289,8 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     reload,
     (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
   );
-  const [mobileView, setMobileView] = useState<"list" | "pane">("list");
-  useEffect(() => {
-    if (active) onMobileViewChange?.(mobileView);
-  }, [active, mobileView, onMobileViewChange]);
+  const localNavigation = useState<"list" | "pane">("list");
+  const [mobileView, setMobileView] = mobileNavigation ?? localNavigation;
   const [creating, setCreating] = useState<{ deviceId?: string; cwd?: string } | null>(null);
   const [autoFocusKey, setAutoFocusKey] = useState<CliSessionKey | null>(null);
   const [forking, setForking] = useState<{ session: CliSessionView; itemId?: string } | null>(null);
@@ -315,7 +313,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     setSelectedKey(key);
     if (key) setMobileView("pane");
     onExitSettings?.();
-  }, [onExitSettings]);
+  }, [onExitSettings, setMobileView]);
   const visibleOrder = useRef<CliSessionKey[]>([]);
   const slotted = typeof sidebar === "function" && sidebarList;
   const listMounted = slotted ? !collapsed : !settingsView;
@@ -445,7 +443,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const inspectPaste = useCallback((card: PastedTextCard, onExpand: () => void) => {
     setPastePreview({ card, onExpand });
   }, []);
-  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setPastePreview(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings]);
+  const create = useCallback((next: { deviceId?: string; cwd?: string }) => { setPastePreview(null); setCreating(next); setPeek(null); setMobileView("pane"); onExitSettings?.(); }, [onExitSettings, setMobileView]);
   // A background launch can replace the placeholder without taking the user out of the directory.
   useEffect(() => {
     const moved = launcher.done.find((launch) => launch.key === selectedKey);
@@ -462,7 +460,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
   const emptyPane = !paneSession && !creating && selection !== "timeline" && selection !== "tasks";
   useEffect(() => {
     if (!sidebarList && mobileView === "pane" && loaded && emptyPane) setMobileView("list");
-  }, [sidebarList, mobileView, loaded, emptyPane]);
+  }, [sidebarList, mobileView, loaded, emptyPane, setMobileView]);
   const openComposer = () => {
     if (!sidebarList && creating) { setMobileView("pane"); onExitSettings?.(); }
     else create({ deviceId: selected?.deviceId, cwd: selected ? projectOf(selected, review?.checkouts?.[selected.cwd]?.project).root || undefined : undefined });
@@ -657,7 +655,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
     };
     window.addEventListener("nex-android-back", back);
     return () => window.removeEventListener("nex-android-back", back);
-  }, [active, showingSettings, peek, forking, pastePreview, sideChats, sidebarList, mobileView]);
+  }, [active, showingSettings, peek, forking, pastePreview, sideChats, sidebarList, mobileView, setMobileView]);
 
   if (!active) return null;
 
@@ -729,7 +727,7 @@ function Workspace({ active = true, prefetch = false, accountScope, sidebar, sid
           <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
             data-side-sized={sideOpen && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
-            {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded}>{list}</aside>}
+            {slotted ? null : <aside className="cli-side glass" aria-label="会话目录" aria-busy={!loaded} inert={!sidebarList && mobileView === "pane"}>{list}</aside>}
             <div className="cli-content glass" inert={mobileExecution}>
               {creating ? (
                 <NewSessionComposer

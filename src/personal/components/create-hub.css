@@ -198,7 +198,6 @@
   scrollbar-width: none;
   display: grid;
   gap: 15px;
-  animation: createHubStageIn 220ms var(--hub-ease);
 }
 
 .create-hub-body > * {
@@ -211,17 +210,6 @@
 
 .create-hub-body::-webkit-scrollbar {
   display: none;
-}
-
-@keyframes createHubStageIn {
-  from {
-    opacity: 0;
-    transform: translateY(7px) scale(0.985);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
 }
 
 /* ==================== ENTRY BENTO SHOWCASE ==================== */
@@ -796,7 +784,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .create-hub-vessel,
-  .create-hub-body,
   .create-hub-orbit-av {
     animation: none;
   }

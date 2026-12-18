@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement } from "react";
+import { act, createElement, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State } from "./api";
@@ -213,7 +213,7 @@ it("opens the authenticated Feishu settings from a Stock management link", async
   }
 });
 
-it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
+function mockPhoneWidth() {
   const originalMatchMedia = window.matchMedia;
   window.matchMedia = ((query: string) => ({
     matches: query === "(min-width: 721px)" ? false : originalMatchMedia(query).matches,
@@ -225,6 +225,11 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     removeEventListener: () => {},
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
+  return originalMatchMedia;
+}
+
+it("uses a two-level index-to-detail settings flow on narrow screens", async () => {
+  const originalMatchMedia = mockPhoneWidth();
   try {
     fixture.api.mockImplementation(async (route: string) => {
       if (route.startsWith("state?view=workspace")) return state;
@@ -239,7 +244,7 @@ it("uses a two-level index-to-detail settings flow on narrow screens", async () 
     expect(container.querySelector(".workspace-tabs-bottom")).toBeTruthy();
     const openSettingsBtn = [...container.querySelectorAll<HTMLButtonElement>(".me-menu-row")].find((el) => el.textContent?.includes("设置"))!;
     await act(async () => { openSettingsBtn.click(); });
-    expect(container.querySelector(".workspace-tabs-bottom")).toBeNull();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-bottom")?.hidden).toBe(true);
     expect(container.querySelector(".preferences-page")?.getAttribute("data-mobile-view")).toBe("index");
     expect(container.querySelector("main > header .contact-heading")?.textContent).toBe("设置");
     expect(container.querySelector('button[aria-label="返回设置"]')).toBeNull();
@@ -313,10 +318,60 @@ it("guides an empty workspace to create its first Agent", async () => {
     name.dispatchEvent(new Event("input", { bubbles: true }));
   });
   const fallback = fixture.api.getMockImplementation()!;
-  fixture.api.mockImplementation(async (route: string) => route === "bots" ? { id: "new-agent" } : fallback(route));
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route !== "bots") return fallback(route);
+    state = { ...state, bots: [{ id: "new-agent", name: "总管", instructions: "" }] };
+    return { id: "new-agent" };
+  });
   await act(async () => { dialog.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
   expect(fixture.api).toHaveBeenCalledWith("bots", expect.objectContaining({ name: "总管" }));
   expect(fixture.api.mock.calls.find(([route]) => route === "bots")?.[1]).not.toHaveProperty("main");
+  expect(container.querySelector(".ds-welcome h1")?.textContent).toBe("总管");
+});
+
+it("keeps the new assistant visible through a stale directory read and a delayed first feed", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  try {
+    let releaseFeed!: () => void;
+    const waitForFeed = new Promise<void>(resolve => { releaseFeed = resolve; });
+    let reads = 0;
+    const fallback = fixture.api.getMockImplementation()!;
+    const created = { id: "new-agent", name: "新助手", instructions: "已同步" };
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route === "bots") return { id: created.id };
+      if (route.startsWith("state?view=workspace") && route.includes("bot=new-agent")) {
+        if (++reads === 1) return state;
+        return { ...state, bots: [...state.bots, created] };
+      }
+      if (route.startsWith("agents/messages?bot=new-agent")) await waitForFeed;
+      return fallback(route);
+    });
+    const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    await act(async () => { root.render(createElement(AgentDesktop, { key: "create-mobile" })); });
+    await press('.contact-sidebar button[aria-label="新建"]');
+    const dialog = container.querySelector("dialog.create-hub-dialog")!;
+    await press(".create-hub-tile.is-bot");
+    expect(container.querySelector("dialog.create-hub-dialog")).toBe(dialog);
+    const input = dialog.querySelector<HTMLInputElement>('input[name="name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, created.name);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { dialog.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(reads).toBe(2);
+    expect(container.querySelector("dialog.create-hub-dialog")).toBeNull();
+    expect(container.querySelector(".assistant-switch-trigger strong")?.textContent).toBe(created.name);
+    const welcome = container.querySelector(".ds-welcome");
+    expect(welcome?.querySelector("h1")?.textContent).toBe(created.name);
+    expect(container.querySelector(".history-loading")).toBeNull();
+    expect(container.querySelector<HTMLElement>(".workspace-tabs-bottom")?.hidden).toBe(true);
+    await act(async () => { releaseFeed(); });
+    expect(container.querySelector(".ds-welcome")).toBe(welcome);
+    expect(welcome?.querySelector("p")?.textContent).toBe(created.instructions);
+    expect(fixture.api.mock.calls.filter(([route]) => route === "bots")).toHaveLength(1);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+  }
 });
 
 describe("Personal composer (Web, Electron and Android WebView)", () => {
@@ -1282,7 +1337,7 @@ it("fits a saved wide sidebar to a narrow window without losing its preferred wi
   expect(localStorage.getItem("nexagent.railWidth")).toBe("510");
 });
 
-it("keeps the NexAgent session list sidebar when opening settings from NexAgent and exits settings cleanly", async () => {
+function mockAgentDirectory() {
   class FakeWebSocket {
     static OPEN = 1;
     readyState = 1;
@@ -1313,6 +1368,55 @@ it("keeps the NexAgent session list sidebar when opening settings from NexAgent 
       headers: { "Content-Type": "application/json" },
     }),
   );
+  return fetchSpy;
+}
+
+it("keeps one mobile tab bar in sync with the directory on header and Android back", async () => {
+  const originalMatchMedia = mockPhoneWidth();
+  const fetchSpy = mockAgentDirectory();
+  fixture.desktop = { platform: "android", minimize: vi.fn() };
+  try {
+    await import("./cli-agents/CliAgentsWorkspace");
+    const commits: [string, boolean][] = [];
+    const tabs = () => container.querySelector<HTMLElement>(".workspace-tabs-bottom")!;
+    const onRender = () => {
+      const view = container.querySelector(".cli-app")?.getAttribute("data-mobile");
+      if (view) commits.push([view, tabs().hidden]);
+    };
+    await act(async () => { root.render(createElement(Profiler, { id: "mobile", onRender }, createElement(AgentDesktop))); });
+    const bar = tabs();
+    const icon = bar.querySelector("img");
+    expect(icon).toBeTruthy();
+    const press = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+    await press('.workspace-tabs-bottom [data-tab="agent"]');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const directory = container.querySelector<HTMLElement>(".cli-side")!;
+    for (const back of ["header", "android"]) {
+      await press('.cli-side button[title="修复登录"]');
+      expect(tabs()).toBe(bar);
+      expect(bar.hidden).toBe(true);
+      expect(directory.hasAttribute("inert")).toBe(true);
+      if (back === "header") await press(".cli-pane .cli-back");
+      else await act(async () => { window.dispatchEvent(new Event("nex-android-back")); });
+      expect(tabs()).toBe(bar);
+      expect(bar.hidden).toBe(false);
+      expect(bar.querySelector("img")).toBe(icon);
+      expect(container.querySelector(".cli-side")).toBe(directory);
+      expect(directory.hasAttribute("inert")).toBe(false);
+    }
+    expect(commits).toContainEqual(["pane", true]);
+    expect(commits).toContainEqual(["list", false]);
+    expect(commits.every(([view, hidden]) => hidden === (view === "pane"))).toBe(true);
+    expect(fixture.desktop.minimize).not.toHaveBeenCalled();
+    expect(fetchSpy.mock.calls.filter(([url]) => url === "/api/cli-agents")).toHaveLength(1);
+  } finally {
+    window.matchMedia = originalMatchMedia;
+    fetchSpy.mockRestore();
+  }
+});
+
+it("keeps the NexAgent session list sidebar when opening settings from NexAgent and exits settings cleanly", async () => {
+  const fetchSpy = mockAgentDirectory();
   const clickTab = async (tab: "bot" | "agent") => {
     await act(async () => { container.querySelector<HTMLButtonElement>(`.side-switch [data-tab="${tab}"]`)!.click(); });
   };

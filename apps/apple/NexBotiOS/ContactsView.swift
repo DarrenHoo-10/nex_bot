@@ -12,6 +12,7 @@ struct ContactsView: View {
     @State private var query = ""
     @State private var showCreate = false
     @State private var showCreateHub = false
+    @State private var pendingCreatedBotID: String?
     @State private var pendingCreatedGroupID: String?
     @State private var groupTarget: NativeGroupTarget?
     @State private var errorText: String?
@@ -115,21 +116,19 @@ struct ContactsView: View {
             if let id = pendingCreatedGroupID {
                 pendingCreatedGroupID = nil
                 groupTarget = NativeGroupTarget(id: id)
+            } else {
+                openCreatedBot()
             }
         }) {
             CreateHubSheet(workspace: workspace, initialMode: .menu) { id in
-                workspace.select(id)
-                preferences.selectedAgentID = id
-                if isSplit { nav.path = [] } else { nav.openChat(id) }
+                pendingCreatedBotID = id
             } onGroupCreated: { id in
                 pendingCreatedGroupID = id
             }
         }
-        .sheet(isPresented: $showCreate) {
+        .sheet(isPresented: $showCreate, onDismiss: openCreatedBot) {
             AgentEditorSheet(workspace: workspace) { id in
-                workspace.select(id)
-                preferences.selectedAgentID = id
-                if isSplit { nav.path = [] } else { nav.openChat(id) }
+                pendingCreatedBotID = id
             }
         }
         .errorAlert($errorText)
@@ -277,6 +276,20 @@ struct ContactsView: View {
         content
     }
 
+    // Push only once the sheet has finished dismissing. Otherwise the stack
+    // and the sheet animate at the same time and can expose the old chat.
+    private func openCreatedBot() {
+        guard let id = pendingCreatedBotID else { return }
+        pendingCreatedBotID = nil
+        guard workspace.bot(id) != nil else {
+            errorText = "助手已创建，列表尚未同步，请稍后刷新。"
+            return
+        }
+        workspace.select(id)
+        preferences.selectedAgentID = id
+        if isSplit { nav.path = [] } else { nav.openChat(id) }
+    }
+
     private func phoneStack(_ tab: Navigation.RootTab) -> some View {
         NavigationStack(path: nav.phonePath(tab)) {
             VStack(spacing: 0) {
@@ -284,15 +297,19 @@ struct ContactsView: View {
                 sidebarColumn(for: tab)
             }
             .background(Theme.canvas.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
+            // Both sides of an interactive pop must agree about the system bar.
+            // Workspace switching already lives in phoneHeader.
+            .toolbar(.hidden, for: .navigationBar, .tabBar)
             .navigationDestination(for: Navigation.Route.self) { route in
                 nav.destination(for: route, model: model, workspace: workspace, agents: agents)
+                    .toolbar(.hidden, for: .tabBar)
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if workspace.state != nil, let notice = workspace.notice { NoticeBanner(text: notice) }
             }
         }
         .toolbar(.hidden, for: .tabBar)
+        .toolbarBackground(.hidden, for: .tabBar)
     }
 
     @ViewBuilder private func sidebarColumn(for tab: Navigation.RootTab) -> some View {

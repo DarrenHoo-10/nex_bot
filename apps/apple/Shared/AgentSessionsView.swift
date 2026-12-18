@@ -287,6 +287,8 @@ struct AgentSessionsView: View {
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .toolbar(.visible, for: .navigationBar)
+            // The session is pushed locally, outside the phone stack's Route destinations.
+            .toolbar(.hidden, for: .tabBar)
         }
         .navigationDestination(item: $composing) { target in
             AgentNewSessionPage(model: model, client: workspace.client, target: target) { key in
@@ -296,6 +298,7 @@ struct AgentSessionsView: View {
             }
             .background { WorkspaceSurface(kind: .nexAgent) }
             .toolbar(.visible, for: .navigationBar)
+            .toolbar(.hidden, for: .tabBar)
         }
         .onAppear {
             mountedStack = navigation?.stackID

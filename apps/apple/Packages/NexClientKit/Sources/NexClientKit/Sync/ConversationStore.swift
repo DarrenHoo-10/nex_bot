@@ -26,7 +26,7 @@ public final class ConversationStore {
     /// More history exists before ``messages``.first; call ``loadOlder()``.
     public private(set) var hasOlder = false
     public private(set) var isLoadingOlder = false
-    /// The first page for the current generation has arrived.
+    /// A first page or a local preview is ready to display. Only loadedSync confirms a server page.
     public private(set) var isLoaded = false
     /// A search hit is being viewed: ``messages`` is the window around that message (up to 40 before, 60 from it), not the
     /// latest page. Older history, read receipts and "back to bottom" are off until ``WorkspaceStore/showLatest(botID:)``
@@ -136,6 +136,13 @@ public final class ConversationStore {
         unreadAnchorID = nil
         unreadTopicAnchorID = nil
         awaitingFreshUnread = false
+    }
+
+    /// The create acknowledgement establishes an empty conversation. Leave
+    /// loadedSync unset so opening it still fetches the first page normally.
+    func showNewConversationPreview() {
+        guard !isLoaded, loadedSync == nil, messages.isEmpty else { return }
+        isLoaded = true
     }
 
     /// Shows cached messages immediately before the first Core sync returns without claiming an authoritative sync.
