@@ -134,6 +134,12 @@ export interface CliOpSettledEvent {
   errorCode?: CliErrorCode;
 }
 
+/** Keep a clean tree distinct from missing diff data. Never expose the filenames. */
+export function gitChanges(info?: CliGitInfo) {
+  if (info?.source !== "worktree" || !info.files || info.added === undefined || info.removed === undefined) return undefined;
+  return { files: info.files.length, added: info.added, removed: info.removed };
+}
+
 /** What the Git card says when the computer runs an executor without the `git` op. */
 export const GIT_UNSUPPORTED = "电脑端版本过旧，升级后可查看更改";
 export const FORK_UNSUPPORTED = "电脑端版本过旧，升级后可分叉会话";
@@ -1105,7 +1111,7 @@ export class CliAgentHub {
         if (wire.repoRoot || wire.forkOf || wire.sideOf) this.placement.set(key, { ...(wire.repoRoot ? { repoRoot: wire.repoRoot } : {}), ...(wire.forkOf ? { forkOf: wire.forkOf } : {}), ...(wire.sideOf ? { sideOf: wire.sideOf } : {}) });
         else this.placement.delete(key);
         const context = this.contexts.get(key);
-        const contextChanged = context?.used !== wire.context?.used || context?.window !== wire.context?.window;
+        const contextChanged = context?.used !== wire.context?.used || context?.window !== wire.context?.window || context?.totalTokens !== wire.context?.totalTokens;
         if (wire.context) this.contexts.set(key, wire.context); else this.contexts.delete(key);
         const prevTelemetry = this.telemetries.get(key);
         const nextTelemetry = wire.telemetry;

@@ -28,7 +28,12 @@ export function codexContext(payload: unknown): CliContextUsage | undefined {
   const used = count(last.total_tokens) || count(last.input_tokens) + count(last.output_tokens);
   if (!used) return undefined;
   const window = count(info?.model_context_window);
-  return { used, ...(window ? { window } : {}) };
+  // Codex includes cached input in input_tokens and reasoning in output_tokens.
+  const total = rec(info?.total_token_usage);
+  const valid = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const totalTokens = total?.total_tokens ?? (valid(total?.input_tokens) && valid(total?.output_tokens)
+    ? total.input_tokens + total.output_tokens : undefined);
+  return { used, ...(window ? { window } : {}), ...(valid(totalTokens) ? { totalTokens } : {}) };
 }
 
 const settingsCache = new Map<string, { mtimeMs: number; value: Rec | null }>();

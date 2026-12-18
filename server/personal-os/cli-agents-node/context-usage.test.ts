@@ -20,6 +20,12 @@ describe("context usage", () => {
   it("reads Codex's last request and window from token_count", () => {
     expect(codexContext({ type: "token_count", info: { last_token_usage: { input_tokens: 144266, output_tokens: 450, total_tokens: 144716 }, model_context_window: 475000 } }))
       .toEqual({ used: 144716, window: 475000 });
+    const last = { total_tokens: 500 };
+    expect(codexContext({ info: { last_token_usage: last, total_token_usage: { total_tokens: 38_000 } } }))
+      .toEqual({ used: 500, totalTokens: 38_000 });
+    expect(codexContext({ info: { last_token_usage: last, total_token_usage: {
+      input_tokens: 35_000, cached_input_tokens: 31_000, output_tokens: 3000, reasoning_output_tokens: 2000,
+    } } })).toEqual({ used: 500, totalTokens: 38_000 });
     expect(codexContext({ type: "token_count", info: null })).toBeUndefined();
   });
 
@@ -78,6 +84,8 @@ describe("context usage", () => {
   it("travels on the session row, and a usage the other side cannot read drops only itself", () => {
     const row = { engine: "claude", nativeId: "s1", configDir: "", cwd: "/w", title: "t", state: "idle", lastActivityAt: 1 };
     expect(parseCliSessionWire({ ...row, context: { used: 5100, window: 200000 } })?.context).toEqual({ used: 5100, window: 200000 });
+    expect(parseCliSessionWire({ ...row, context: { used: 500, totalTokens: 38_000 } })?.context).toEqual({ used: 500, totalTokens: 38_000 });
+    expect(parseCliSessionWire({ ...row, context: { used: 500, totalTokens: -1 } })?.context).toEqual({ used: 500 });
     const odd = parseCliSessionWire({ ...row, context: { used: -1 } });
     expect(odd).not.toBeNull();
     expect(odd?.context).toBeUndefined();

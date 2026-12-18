@@ -2,6 +2,7 @@
 import { useState, type ReactNode } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Eye, PanelRight, Pause, Play, Square, XCircle } from "lucide-react";
 import { cliPermissionLabel, hasCliFeature, type CliAnswerDecision, type CliDeviceView, type CliEngine, type CliSessionKey } from "../../../shared/cli-agents";
+import { formatWorkerStats } from "../../../shared/cli-team";
 import { userErrorText } from "../../lib/http-errors";
 import { fetchTeamSettings } from "./api";
 import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
@@ -124,6 +125,7 @@ function WorkerRow({
 }) {
   const tone = workerTone(worker.status);
   const ctx = contextPercent(worker);
+  const stats = formatWorkerStats(worker.stats);
   const canStop = allowStop && isWorkerLive(worker.status);
   const stopping = busyKey === `stop:${runId}:${worker.name}`;
   const permLabel = cliPermissionLabel(worker.engine, worker.permissions);
@@ -160,6 +162,7 @@ function WorkerRow({
             {worker.findingsCount ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{worker.findingsCount} 个问题</span></> : null}
             {ctx ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{ctx}</span></> : null}
           </span>
+          {stats ? <span className="na-team-worker-meta">{stats}</span> : null}
           {reason ? (
             <span className="na-team-worker-reason" title={reason}>{reason}</span>
           ) : null}

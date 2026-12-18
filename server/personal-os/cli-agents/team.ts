@@ -36,7 +36,9 @@ import {
   buildTeamReportBrief,
   buildTeamTaskBrief,
   extractTeamBlockerInfo,
+  formatWorkerStats,
   isRunLive,
+  isWorkerLive,
   isWorkerVisible,
   parseTeamSettings,
   type CliTeamCardKind,
@@ -49,11 +51,12 @@ import {
   type CliTeamRunView,
   type CliTeamSettings,
   type CliTeamStartMeta,
+  type CliTeamWorkerStats,
   type CliTeamWorkerStatus,
   type CliTeamWorkerView,
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
-import { CORE_REQUEST_PREFIX, CliOpError, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
+import { CORE_REQUEST_PREFIX, CliOpError, gitChanges, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import { readView } from "./tools.ts";
 import type { CliAgentWorkbench } from "./workbench.ts";
 
@@ -302,6 +305,7 @@ export class CliAgentTeamScheduler {
   /** Worker permission requests held for lead-session review (in memory: Core restart fails open to the user). */
   private readonly leadHeldApprovals = new Map<string, HeldLeadApproval>();
   private readonly deliveryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly workerGit = new Map<string, { at: number; changes?: CliTeamWorkerStats["changes"] }>();
   private readonly delivering = new Set<string>();
   private readonly sweepTimer: NodeJS.Timeout;
   private closed = false;
@@ -341,6 +345,7 @@ export class CliAgentTeamScheduler {
     clearInterval(this.sweepTimer);
     for (const timer of this.nudgeTimers.values()) clearTimeout(timer);
     this.nudgeTimers.clear();
+    this.workerGit.clear();
     for (const timer of this.stoppedTimers.values()) clearTimeout(timer);
     this.stoppedTimers.clear();
     for (const timer of this.deliveryTimers.values()) clearTimeout(timer);
@@ -672,6 +677,23 @@ export class CliAgentTeamScheduler {
     };
   }
 
+  // Sample during live activity and once more when the dispatch settles. Reading a view (including
+  // the full history on reconnect) must never fan out Git operations to devices.
+  private refreshWorkerGit(runId: string, key: string, final = false): void {
+    const prior = this.workerGit.get(key);
+    const at = this.clock();
+    if (!final && prior && at - prior.at < 30_000) return;
+    const entry = { at, changes: prior?.changes };
+    this.workerGit.delete(key);
+    this.workerGit.set(key, entry);
+    if (this.workerGit.size > 1000) this.workerGit.delete(this.workerGit.keys().next().value!);
+    void this.hub.git(`team:${runId}`, key).catch(() => undefined).then((info) => {
+      if (this.closed || this.workerGit.get(key) !== entry) return;
+      entry.changes = gitChanges(info);
+      if (entry.changes || prior?.changes) this.notifyRun(runId);
+    });
+  }
+
   private workerView(row: Row): CliTeamWorkerView {
     const workerId = String(row.id);
     const runId = String(row.run_id);
@@ -700,6 +722,15 @@ export class CliAgentTeamScheduler {
     } else if (dispStatus === "running" || (liveSession?.online && liveSession.state === "running")) status = "running";
     else status = "reported";
     const unused = status === "stopped" && !this.workerEngaged(runId, workerId);
+    const stats: CliTeamWorkerStats = {};
+    // A dependency may wait long before its dispatch. Follow-ups have their own clock.
+    if (latestDispatch) {
+      const end = Number(latestDispatch.settled_at ?? (isWorkerLive(status) ? this.clock() : latestDispatch.updated_at));
+      stats.elapsedMs = Math.max(0, end - Number(latestDispatch.created_at));
+    }
+    if (liveSession?.context?.totalTokens !== undefined) stats.tokens = liveSession.context.totalTokens;
+    const changes = sessionKey ? this.workerGit.get(sessionKey)?.changes : undefined;
+    if (changes) stats.changes = changes;
 
     return {
       id: workerId,
@@ -719,6 +750,7 @@ export class CliAgentTeamScheduler {
       ...(findingsCount > 0 ? { findingsCount } : {}),
       ...(unreadCount > 0 ? { unreadCount } : {}),
       ...(liveSession?.context ? { context: { ...liveSession.context } } : {}),
+      ...(Object.keys(stats).length ? { stats } : {}),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
@@ -1840,6 +1872,7 @@ export class CliAgentTeamScheduler {
           `权限=${worker.permissions}`,
           worker.findingsCount ? `问题=${worker.findingsCount}` : "",
           worker.summary ? `摘要=${firstLine(worker.summary, 80)}` : "",
+          formatWorkerStats(worker.stats),
         ].filter(Boolean);
         return parts.join(" · ");
       }),
@@ -2439,6 +2472,7 @@ export class CliAgentTeamScheduler {
       readyDownstream = this.applyWorkerSettledTx(runId, String(worker.name), outcome);
     });
 
+    if (worker.session_key) this.refreshWorkerGit(runId, String(worker.session_key), true);
     this.store.audit("team.report", "cli_team_worker", workerId, {
       actor: `team:${runId}:${String(worker.name)}`,
       outcome,
@@ -2685,6 +2719,7 @@ export class CliAgentTeamScheduler {
     });
 
     if (sessionKey) {
+      if (hadUnsettled) this.refreshWorkerGit(runId, sessionKey, true);
       await this.stopWorkerSession(actor, sessionKey, reason);
     }
 
@@ -3563,6 +3598,7 @@ export class CliAgentTeamScheduler {
     const runId = String(worker.live_run_id);
     const dispatch = this.store.get("SELECT * FROM cli_team_dispatches WHERE worker_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", workerId);
     if (!dispatch || dispatch.status !== "running") return;
+    this.refreshWorkerGit(runId, event.key);
     if (dispatch.last_action_turn !== null && Number(dispatch.last_action_turn) >= event.turn) return;
     if (this.hub.requests(event.key, { includeHidden: true }).length > 0) return;
 
@@ -3657,6 +3693,7 @@ export class CliAgentTeamScheduler {
         this.notifyRun(runId);
         continue;
       }
+      if (session.state === "running" && worker.status === "active") this.refreshWorkerGit(runId, session.key);
       if (session.state === "stopped" && worker.status === "active") {
         // Wait briefly before failing so a reconnect resync (which reports `stopped` until herdr-core terminals load)
         // never falsely kills a still-running worker.
@@ -3713,6 +3750,7 @@ export class CliAgentTeamScheduler {
       });
       this.applyWorkerSettledTx(runId, String(worker.name), "failed");
     });
+    this.refreshWorkerGit(runId, sessionKey, true);
     this.notifyRun(runId);
     this.scheduleDeliveryScan();
   }

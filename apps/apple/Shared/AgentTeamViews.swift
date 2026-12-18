@@ -287,6 +287,11 @@ struct AgentTeamPanel: View {
                         .font(Theme.font(11))
                         .foregroundStyle(Theme.nexAgentMuted)
                         .lineLimit(1)
+                        if let stats = worker.stats?.summary, !stats.isEmpty {
+                            Text(stats)
+                                .font(Theme.font(11))
+                                .foregroundStyle(Theme.nexAgentMuted)
+                        }
                         if let reason = failureReason(for: worker) {
                             Text(reason)
                                 .font(Theme.font(11.5))

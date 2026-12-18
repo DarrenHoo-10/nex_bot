@@ -19,6 +19,14 @@ final class CliTeamVisibilityTests: XCTestCase {
         XCTAssertNil(permission.pendingRequest?.trust)
     }
 
+    func testOptionalWorkerStats() throws {
+        XCTAssertNil(try worker("").stats)
+        let current = try worker(#","stats":{"elapsedMs":720000,"tokens":38000,"changes":{"files":5,"added":120,"removed":30}}"#)
+        XCTAssertEqual(current.stats?.summary, "用时 12 分 · 38K token · 5 文件 +120/-30")
+        XCTAssertEqual(try worker(#","stats":{"elapsedMs":12500}"#).stats?.summary, "用时 12 秒")
+        XCTAssertNil(try worker(#","stats":{"tokens":"bad"}"#).stats)
+    }
+
     func testUnusedStoppedWorkerIsHidden() throws {
         let unused = try worker(#","unused":true"#)
         XCTAssertTrue(unused.unused)
